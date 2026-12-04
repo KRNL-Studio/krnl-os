@@ -66,7 +66,7 @@ export function isMenuItem(spec: MenuItemSpec): spec is MenuItem {
 /** On a phone, a menu longer than this opens as a sheet (spec 3.10). */
 export const SHEET_AFTER = 6;
 
-/** How many items a menu shows, counting submenus' own items too. */
+/** How many items a menu shows at its top level (separators and group labels do not count). */
 export function menuSize(items: MenuItemSpec[]): number {
   return items.filter(isMenuItem).length;
 }
@@ -124,7 +124,7 @@ function ItemBody({ item }: { item: MenuItem }) {
   );
 }
 
-function Items({ items, width }: { items: MenuItemSpec[]; width?: MenuWidth }) {
+function Items({ items }: { items: MenuItemSpec[] }) {
   return (
     <>
       {sections(items).map((section, i) => {
@@ -134,8 +134,9 @@ function Items({ items, width }: { items: MenuItemSpec[]; width?: MenuWidth }) {
               <DropdownMenuSubTrigger disabled={item.disabled} data-danger={item.danger || undefined}>
                 <ItemBody item={item} />
               </DropdownMenuSubTrigger>
-              <DropdownMenuSubContent width={width ?? 'sm'}>
-                <Items items={item.items} width={width} />
+              {/* A submenu is always sm. Its own w-auto would win over `width`, so the width goes in as a class. */}
+              <DropdownMenuSubContent width="sm" className={menuWidth.sm}>
+                <Items items={item.items} />
               </DropdownMenuSubContent>
             </DropdownMenuSub>
           ) : (
@@ -169,8 +170,13 @@ function Items({ items, width }: { items: MenuItemSpec[]; width?: MenuWidth }) {
 }
 
 /** The items of a menu, from data, for any Base UI menu popup (a DropdownMenuContent, a context menu). */
-export function MenuItems({ items, width }: { items: MenuItemSpec[]; width?: MenuWidth }) {
-  return <Items items={items} width={width} />;
+export function MenuItems({
+  items,
+}: {
+  items: MenuItemSpec[];
+  /** Kept for callers; the popup sets the width. */ width?: MenuWidth;
+}) {
+  return <Items items={items} />;
 }
 
 const popupClass =
@@ -181,8 +187,11 @@ export function ContextMenuPopup({ items, width = 'md' }: { items: MenuItemSpec[
   return (
     <ContextMenuPrimitive.Portal>
       <ContextMenuPrimitive.Positioner className="isolate z-(--z-layer) outline-none">
-        <ContextMenuPrimitive.Popup data-slot="context-menu-content" className={cn(popupClass, menuMotion, menuWidth[width])}>
-          <Items items={items} width={width} />
+        <ContextMenuPrimitive.Popup
+          data-slot="context-menu-content"
+          className={cn(popupClass, menuMotion, menuWidth[width])}
+        >
+          <Items items={items} />
         </ContextMenuPrimitive.Popup>
       </ContextMenuPrimitive.Positioner>
     </ContextMenuPrimitive.Portal>
@@ -195,7 +204,7 @@ export function MenuPopup({ items, width = 'md' }: { items: MenuItemSpec[]; widt
     <MenuPrimitive.Portal>
       <MenuPrimitive.Positioner className="isolate z-(--z-layer) outline-none" align="end" sideOffset={4}>
         <MenuPrimitive.Popup data-slot="dropdown-menu-content" className={cn(popupClass, menuMotion, menuWidth[width])}>
-          <Items items={items} width={width} />
+          <Items items={items} />
         </MenuPrimitive.Popup>
       </MenuPrimitive.Positioner>
     </MenuPrimitive.Portal>
@@ -226,7 +235,12 @@ export function MenuSheet({
   };
   return (
     <Sheet open={open} onOpenChange={close}>
-      <SheetContent side="bottom" showCloseButton={false} data-slot="menu-sheet" className="menu-sheet gap-0 px-2 pt-2 pb-[calc(8px+env(safe-area-inset-bottom))]">
+      <SheetContent
+        side="bottom"
+        showCloseButton={false}
+        data-slot="menu-sheet"
+        className="menu-sheet gap-0 px-2 pt-2 pb-[calc(8px+env(safe-area-inset-bottom))]"
+      >
         <SheetTitle className="sr-only">{parent?.label ?? title}</SheetTitle>
         <div role="menu" aria-label={parent?.label ?? title} className="flex flex-col">
           {parent && (
@@ -260,7 +274,12 @@ export function MenuSheet({
                       item.onSelect?.();
                     }}
                   >
-                    {Icon && <Icon aria-hidden className={cn('size-4', item.danger ? 'text-danger-fg' : 'text-faint-foreground')} />}
+                    {Icon && (
+                      <Icon
+                        aria-hidden
+                        className={cn('size-4', item.danger ? 'text-danger-fg' : 'text-faint-foreground')}
+                      />
+                    )}
                     <span className="flex-1 truncate text-left">{item.label}</span>
                     {item.checked && <Check aria-hidden className="size-3.5 text-foreground" />}
                     {item.items?.length ? <ChevronRight aria-hidden className="size-4 text-faint-foreground" /> : null}

@@ -57,20 +57,20 @@ export type ListLayout = 'column' | 'full' | 'flush';
 
 export type ListProps = {
   'aria-label': string;
-  density?: ListDensity;
+  'density'?: ListDensity;
   /** Widths of the lead cells, e.g. ['16px', '56px', '16px']. */
-  columns?: string[];
+  'columns'?: string[];
   /** Widths of the trailing cells, e.g. ['20px', '64px']. */
-  trailingColumns?: string[];
+  'trailingColumns'?: string[];
   /** 'tree' switches the roles to tree and treeitem (Knowledge, folders). */
-  mode?: 'grid' | 'tree';
+  'mode'?: 'grid' | 'tree';
   /** A virtualiser owns the arrow keys, since not every row is mounted. */
-  virtual?: boolean;
-  layout?: ListLayout;
-  className?: string;
-  style?: CSSProperties;
-  ref?: Ref<HTMLDivElement>;
-  children?: ReactNode;
+  'virtual'?: boolean;
+  'layout'?: ListLayout;
+  'className'?: string;
+  'style'?: CSSProperties;
+  'ref'?: Ref<HTMLDivElement>;
+  'children'?: ReactNode;
 };
 
 export type ListRowProps = {
@@ -132,7 +132,7 @@ export type ListGroupProps = {
 /** The MIME type a dragged row carries its ref under. */
 export const DRAG_TYPE = 'application/x-krnl-ref';
 
-const HEIGHT: Record<ListDensity, string> = { compact: 'h-8', default: 'h-9', 'two-line': 'h-13' };
+const HEIGHT: Record<ListDensity, string> = { 'compact': 'h-8', 'default': 'h-9', 'two-line': 'h-13' };
 
 type ListShape = {
   density: ListDensity;
@@ -350,7 +350,16 @@ const ROW_PAD: Record<ListLayout, string> = {
   full: 'pr-6 pl-3 rounded-none',
 };
 
-export function ListGroup({ label, count, icon, collapsible, collapsed, onCollapsedChange, onAdd, addLabel }: ListGroupProps) {
+export function ListGroup({
+  label,
+  count,
+  icon,
+  collapsible,
+  collapsed,
+  onCollapsedChange,
+  onAdd,
+  addLabel,
+}: ListGroupProps) {
   const { layout, mode } = useList();
   const tree = mode === 'tree';
   const heading = (
@@ -358,7 +367,10 @@ export function ListGroup({ label, count, icon, collapsible, collapsed, onCollap
       {collapsible && (
         <ChevronRight
           aria-hidden
-          className={cn('size-4 shrink-0 text-faint-foreground transition-transform duration-(--dur-fast) ease-(--ease-standard)', !collapsed && 'rotate-90')}
+          className={cn(
+            'size-4 shrink-0 text-faint-foreground transition-transform duration-(--dur-fast) ease-(--ease-standard)',
+            !collapsed && 'rotate-90',
+          )}
         />
       )}
       {icon && <span className="flex size-4 shrink-0 items-center justify-center">{icon}</span>}
@@ -385,7 +397,7 @@ export function ListGroup({ label, count, icon, collapsible, collapsed, onCollap
             type="button"
             aria-expanded={!collapsed}
             onClick={() => onCollapsedChange?.(!collapsed)}
-            className="-ml-1 flex min-w-0 items-center gap-2 self-stretch rounded-md pr-2 pl-1 outline-none hover:text-muted-foreground"
+            className="-ml-1 flex min-w-0 items-center gap-2 self-stretch rounded-md pr-2 pl-1 hover:text-muted-foreground"
           >
             {heading}
           </button>
@@ -394,25 +406,28 @@ export function ListGroup({ label, count, icon, collapsible, collapsed, onCollap
         )}
       </div>
       {onAdd && (
-        <Hint label={addLabel ?? `Add to ${label}`}>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            aria-label={addLabel ?? `Add to ${label}`}
-            onClick={onAdd}
-            data-slot="group-add"
-            className="text-faint-foreground"
-          >
-            <Plus aria-hidden />
-          </Button>
-        </Hint>
+        <span role={tree ? undefined : 'gridcell'} className="flex shrink-0 items-center">
+          <Hint label={addLabel ?? `Add to ${label}`}>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label={addLabel ?? `Add to ${label}`}
+              onClick={onAdd}
+              data-slot="group-add"
+              className="text-faint-foreground"
+            >
+              <Plus aria-hidden />
+            </Button>
+          </Hint>
+        </span>
       )}
     </div>
   );
 }
 
 /** Controls inside a row act on their own: a click on them never opens the row. */
-const CONTROL = 'button, a, input, textarea, select, label, [role=checkbox], [role=button], [role=menuitem], [role=combobox], [data-slot=tree-toggle]';
+const CONTROL =
+  'button, a, input, textarea, select, label, [role=checkbox], [role=button], [role=menuitem], [role=combobox], [data-slot=tree-toggle]';
 
 export function ListRow({
   title,
@@ -498,7 +513,8 @@ export function ListRow({
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.target !== e.currentTarget || e.defaultPrevented || e.altKey || e.metaKey || e.ctrlKey || composing(e)) return;
+    if (e.target !== e.currentTarget || e.defaultPrevented || e.altKey || e.metaKey || e.ctrlKey || composing(e))
+      return;
     if (e.key === 'Enter') {
       e.preventDefault();
       open();
@@ -581,7 +597,11 @@ export function ListRow({
       )}
     >
       {/* The gutter: the waiting dot and nothing else (spec 5.7 c). */}
-      <span data-slot="row-gutter" className="mr-1 flex w-2 shrink-0 items-center justify-center self-stretch" aria-hidden>
+      <span
+        data-slot="row-gutter"
+        className="mr-1 flex w-2 shrink-0 items-center justify-center self-stretch"
+        aria-hidden
+      >
         {waiting && <span data-slot="waiting-dot" className="size-1.5 rounded-full bg-brand" />}
       </span>
       <div className="flex min-w-0 flex-1 items-center gap-3 self-stretch">
@@ -613,7 +633,10 @@ export function ListRow({
                 className="relative z-1 flex size-4 items-center justify-center rounded-xs text-faint-foreground hover:text-foreground"
               >
                 <ChevronRight
-                  className={cn('size-4 transition-transform duration-(--dur-fast) ease-(--ease-standard)', expanded && 'rotate-90')}
+                  className={cn(
+                    'size-4 transition-transform duration-(--dur-fast) ease-(--ease-standard)',
+                    expanded && 'rotate-90',
+                  )}
                 />
               </span>
             ) : (
@@ -639,7 +662,9 @@ export function ListRow({
           style={{ marginLeft: !tree && !lead.length && indent ? indent : undefined }}
         >
           <span className="flex min-w-0 items-baseline gap-2">
-            <span className={cn('max-w-full min-w-0 shrink-0 truncate', (titleWeight === 500 || active) && 'font-medium')}>
+            <span
+              className={cn('max-w-full min-w-0 shrink-0 truncate', (titleWeight === 500 || active) && 'font-medium')}
+            >
               {href ? (
                 <Link
                   ref={link}
@@ -663,12 +688,20 @@ export function ListRow({
                 title
               )}
             </span>
-            {meta && <span className="flex min-w-0 shrink items-center gap-1.5 truncate text-xs text-subtle-foreground">{meta}</span>}
+            {meta && (
+              <span data-slot="row-meta" className="min-w-0 shrink truncate text-xs text-subtle-foreground">
+                {meta}
+              </span>
+            )}
           </span>
           {secondary && <span className="truncate text-xs text-muted-foreground">{secondary}</span>}
         </span>
         {attention && (
-          <span data-slot="row-attention" className="relative z-1 shrink-0 items-center">
+          <span
+            role={tree ? undefined : 'gridcell'}
+            data-slot="row-attention"
+            className="relative z-1 shrink-0 items-center"
+          >
             {attention}
           </span>
         )}
@@ -688,14 +721,29 @@ export function ListRow({
           </span>
         )}
         {persistentActions && (
-          <span data-slot="row-persistent" className="relative z-1 flex shrink-0 items-center gap-1">
+          <span
+            role={tree ? undefined : 'gridcell'}
+            data-slot="row-persistent"
+            className="relative z-1 flex shrink-0 items-center gap-1"
+          >
             {persistentActions}
           </span>
         )}
         {hasMenu && (
-          <span data-slot="row-menu" className="relative z-1 -mr-1 flex shrink-0 items-center">
+          <span
+            role={tree ? undefined : 'gridcell'}
+            data-slot="row-menu"
+            className="relative z-1 -mr-1 flex shrink-0 items-center"
+          >
             {asSheet ? (
-              <Button ref={menuButton} variant="ghost" size="icon-xs" aria-label={menuLabel} tabIndex={-1} onClick={() => openSheet(menu)}>
+              <Button
+                ref={menuButton}
+                variant="ghost"
+                size="icon-xs"
+                aria-label={menuLabel}
+                tabIndex={-1}
+                onClick={() => openSheet(menu)}
+              >
                 <MoreHorizontal aria-hidden />
               </Button>
             ) : (
@@ -704,7 +752,9 @@ export function ListRow({
                   handle={handle}
                   payload={menu}
                   ref={menuButton}
-                  render={<Button variant="ghost" size="icon-xs" aria-label={menuLabel} tabIndex={-1} />}
+                  // The name sits on the trigger, where the Hint reads it, so the hint is not said twice.
+                  aria-label={menuLabel}
+                  render={<Button variant="ghost" size="icon-xs" tabIndex={-1} />}
                 >
                   <MoreHorizontal aria-hidden />
                 </MenuPrimitive.Trigger>

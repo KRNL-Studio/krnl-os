@@ -1,41 +1,107 @@
 import { Fragment, useState } from 'react';
-import { Archive, Copy, FileText, Folder, Link2, Pencil, Trash2, UserRound, CircleDot, SignalHigh, Bot } from 'lucide-react';
+import {
+  Archive,
+  Copy,
+  FileText,
+  Folder,
+  Link2,
+  Pencil,
+  Trash2,
+  UserRound,
+  CircleDot,
+  SignalHigh,
+  Bot,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { List, ListGroup, ListRow } from '@/components/ui/list-row';
 import type { MenuItemSpec } from '@/components/ui/context-menu';
 import { PriorityGlyph, StatusGlyph, statusName, type StatusKind } from '@/components/StatusGlyph';
 import { Avatar } from '@/shell/Avatar';
 import { AgentGlyph } from '@/components/texture/AgentGlyph';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { Specimen } from '../specimen';
 import type { GalleryEntry } from '../entry';
 
-type Issue = { key: string; title: string; who: string; when: string; p: number; s: StatusKind; waiting?: boolean; running?: boolean; labels?: string[] };
+type Issue = {
+  key: string;
+  title: string;
+  who: string;
+  when: string;
+  p: number;
+  s: StatusKind;
+  waiting?: boolean;
+  running?: boolean;
+  labels?: string[];
+};
 
 const GROUPS: { s: StatusKind; issues: Issue[] }[] = [
   {
     s: 'in_progress',
     issues: [
-      { key: 'WR-1', title: 'Pricing page shows the wrong currency for EU visitors', who: 'Maya Chen', when: '2h', p: 1, s: 'in_progress', waiting: true },
-      { key: 'WR-11', title: 'Lighthouse score under 80 on the home page', who: 'Claude', when: '5m', p: 2, s: 'in_progress', running: true, labels: ['Performance'] },
+      {
+        key: 'WR-1',
+        title: 'Pricing page shows the wrong currency for EU visitors',
+        who: 'Maya Chen',
+        when: '2h',
+        p: 1,
+        s: 'in_progress',
+        waiting: true,
+      },
+      {
+        key: 'WR-11',
+        title: 'Lighthouse score under 80 on the home page',
+        who: 'Claude',
+        when: '5m',
+        p: 2,
+        s: 'in_progress',
+        running: true,
+        labels: ['Performance'],
+      },
     ],
   },
   {
     s: 'todo',
     issues: [
-      { key: 'WR-2', title: 'Hero image is blurry on retina screens', who: 'Grace Hopper', when: '1d', p: 3, s: 'todo', labels: ['Design'] },
+      {
+        key: 'WR-2',
+        title: 'Hero image is blurry on retina screens',
+        who: 'Grace Hopper',
+        when: '1d',
+        p: 3,
+        s: 'todo',
+        labels: ['Design'],
+      },
       { key: 'WR-3', title: 'Add Plausible analytics to every page', who: 'Alan Turing', when: '3d', p: 4, s: 'todo' },
-      { key: 'WR-6', title: 'Cookie banner covers the sign-up button on phones', who: 'Maya Chen', when: '1w', p: 0, s: 'todo' },
+      {
+        key: 'WR-6',
+        title: 'Cookie banner covers the sign-up button on phones',
+        who: 'Maya Chen',
+        when: '1w',
+        p: 0,
+        s: 'todo',
+      },
     ],
   },
   {
     s: 'in_review',
-    issues: [{ key: 'WR-5', title: 'Footer links 404 on the blog', who: 'Ada Lovelace', when: '2w', p: 2, s: 'in_review' }],
+    issues: [
+      { key: 'WR-5', title: 'Footer links 404 on the blog', who: 'Ada Lovelace', when: '2w', p: 2, s: 'in_review' },
+    ],
   },
 ];
 
 const issueMenu = (key: string): MenuItemSpec[] => [
-  { id: 'status', label: 'Status', icon: CircleDot, shortcut: 'issue.status', items: (['backlog', 'todo', 'in_progress', 'in_review', 'done'] as const).map((s) => ({ id: s, label: statusName(s), checked: s === 'todo' })) },
+  {
+    id: 'status',
+    label: 'Status',
+    icon: CircleDot,
+    shortcut: 'issue.status',
+    items: (['backlog', 'todo', 'in_progress', 'in_review', 'done'] as const).map((s) => ({
+      id: s,
+      label: statusName(s),
+      checked: s === 'todo',
+    })),
+  },
   { id: 'priority', label: 'Priority', icon: SignalHigh, shortcut: 'issue.priority' },
   { id: 'assign', label: 'Assign to me', icon: UserRound, shortcut: 'issue.assignMe' },
   { id: 'agent', label: 'Assign agent', icon: Bot },
@@ -51,9 +117,16 @@ function IssueList({ initial = ['WR-2'] }: { initial?: string[] }) {
   const [picked, setPicked] = useState<Set<string>>(new Set(initial));
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [cursor, setCursor] = useState('WR-1');
+  // A phone has room for the glyphs and the title, so the key goes (the screen decides, as here).
+  const phone = useIsMobile();
   return (
     <div className="overflow-hidden rounded-lg border border-border">
-      <List aria-label="Issues" layout="full" columns={['14px', '48px', '14px']} trailingColumns={['20px', '32px']}>
+      <List
+        aria-label="Issues"
+        layout="full"
+        columns={phone ? ['14px', '14px'] : ['14px', '48px', '14px']}
+        trailingColumns={['20px', '32px']}
+      >
         {GROUPS.map((g) => (
           <Fragment key={g.s}>
             <ListGroup
@@ -74,24 +147,28 @@ function IssueList({ initial = ['WR-2'] }: { initial?: string[] }) {
                   onOpen={() => setCursor(r.key)}
                   waiting={r.waiting}
                   selected={picked.has(r.key)}
-                  onSelectedChange={(v) => setPicked((s) => new Set(v ? [...s, r.key] : [...s].filter((k) => k !== r.key)))}
+                  onSelectedChange={(v) =>
+                    setPicked((s) => new Set(v ? [...s, r.key] : [...s].filter((k) => k !== r.key)))
+                  }
                   lead={[
                     <PriorityGlyph p={r.p} />,
-                    <span className="font-mono text-xs text-subtle-foreground">{r.key}</span>,
+                    ...(phone ? [] : [<span className="font-mono text-xs text-subtle-foreground">{r.key}</span>]),
                     <StatusGlyph s={r.s} />,
                   ]}
                   title={
-                    <span className="flex items-center gap-2">
-                      {r.running && <AgentGlyph state="running" />}
+                    <>
+                      {r.running && <AgentGlyph state="running" className="mr-2 inline-block align-text-bottom" />}
                       {r.title}
-                    </span>
+                    </>
                   }
-                  meta={r.labels?.map((l) => (
-                    <Badge key={l} variant="outline">
-                      {l}
-                    </Badge>
-                  ))}
-                  attention={r.waiting ? <Button variant="attention" size="xs">Review</Button> : undefined}
+                  meta={r.labels?.join(', ')}
+                  attention={
+                    r.waiting ? (
+                      <Button variant="attention" size="xs">
+                        Review
+                      </Button>
+                    ) : undefined
+                  }
                   trailing={[<Avatar name={r.who} agent={r.who === 'Claude'} size="sm" />, r.when]}
                   menu={issueMenu(r.key)}
                 />
@@ -103,7 +180,15 @@ function IssueList({ initial = ['WR-2'] }: { initial?: string[] }) {
   );
 }
 
-const DOCS: { id: string; title: string; folder?: string; depth: number; kind: 'folder' | 'doc'; when: string; children?: boolean }[] = [
+const DOCS: {
+  id: string;
+  title: string;
+  folder?: string;
+  depth: number;
+  kind: 'folder' | 'doc';
+  when: string;
+  children?: boolean;
+}[] = [
   { id: 'research', title: 'Research', depth: 0, kind: 'folder', when: '', children: true },
   { id: 'interviews', title: 'Interview notes', depth: 1, kind: 'doc', when: '2h' },
   { id: 'competitors', title: 'Competitor teardown', depth: 1, kind: 'doc', when: '1d' },
@@ -168,7 +253,18 @@ function States() {
           ['Active route', { active: true }],
           ['Disabled', { disabled: true }],
           ['Waiting', { waiting: true }],
-          ['Waiting, current', { waiting: true, current: true, attention: <Button variant="attention" size="xs">Answer</Button> }],
+          [
+            'Waiting, current',
+            {
+              waiting: true,
+              current: true,
+              attention: (
+                <Button variant="attention" size="xs">
+                  Answer
+                </Button>
+              ),
+            },
+          ],
         ] as const
       ).map(([label, props]) => (
         <Specimen key={label} label={label} className="block">
@@ -212,7 +308,11 @@ export const listRow: GalleryEntry = {
             title="Claude asked you about WR-1"
             titleWeight={500}
             secondary="WR-1 · Website relaunch"
-            attention={<Button variant="attention" size="xs">Answer</Button>}
+            attention={
+              <Button variant="attention" size="xs">
+                Answer
+              </Button>
+            }
             trailing={['4m']}
             onOpen={() => {}}
           />
@@ -222,7 +322,11 @@ export const listRow: GalleryEntry = {
             title="Grace asked for your review on WR-5"
             titleWeight={500}
             secondary="WR-5 · Website relaunch"
-            attention={<Button variant="attention" size="xs">Review</Button>}
+            attention={
+              <Button variant="attention" size="xs">
+                Review
+              </Button>
+            }
             trailing={['1h']}
             onOpen={() => {}}
           />
@@ -243,8 +347,23 @@ export const listRow: GalleryEntry = {
       <div>
         <p className="mb-2 type-label">Devices (compact 32, persistent actions)</p>
         <List aria-label="Devices" density="compact" trailingColumns={['72px']}>
-          <ListRow title="Maya's MacBook Pro" meta="Online" trailing={['Just now']} persistentActions={<Button variant="ghost" size="xs">Rename</Button>} />
-          <ListRow title="Build server" trailing={['3 days ago']} menu={[{ id: 'revoke', label: 'Revoke', icon: Trash2, danger: true }]} />
+          {[
+            { name: "Maya's MacBook Pro", meta: 'Online', seen: 'Just now' },
+            { name: 'Build server', seen: '3 days ago' },
+          ].map((d) => (
+            <ListRow
+              key={d.name}
+              title={d.name}
+              meta={d.meta}
+              trailing={[d.seen]}
+              persistentActions={
+                <Button variant="ghost" size="xs">
+                  Rename
+                </Button>
+              }
+              menu={[{ id: 'revoke', label: 'Revoke', icon: Trash2, danger: true }]}
+            />
+          ))}
         </List>
       </div>
     </div>

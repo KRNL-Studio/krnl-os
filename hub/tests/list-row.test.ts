@@ -55,10 +55,14 @@ const click = (el: Element, init: MouseEventInit = {}) =>
 describe('ListRow anatomy', () => {
   test('heights follow the density, and the gutter holds the waiting dot and nothing else', () => {
     render(
-      h(List, { 'aria-label': 'Issues', density: 'two-line', columns: ['24px'], trailingColumns: ['20px', '64px'] }, [
-        h(ListRow, { key: 'a', title: 'Waits', waiting: true, lead: [h('i', { key: 1 })], trailing: ['x', '2h'] }),
-        h(ListRow, { key: 'b', title: 'Rests', secondary: 'WR-1 · Website relaunch' }),
-      ]),
+      h(
+        List,
+        { 'aria-label': 'Issues', 'density': 'two-line', 'columns': ['24px'], 'trailingColumns': ['20px', '64px'] },
+        [
+          h(ListRow, { key: 'a', title: 'Waits', waiting: true, lead: [h('i', { key: 1 })], trailing: ['x', '2h'] }),
+          h(ListRow, { key: 'b', title: 'Rests', secondary: 'WR-1 · Website relaunch' }),
+        ],
+      ),
     );
     const [a, b] = rows();
     expect(a.className).toContain('h-13');
@@ -74,12 +78,21 @@ describe('ListRow anatomy', () => {
     expect(b.textContent).toContain('WR-1 · Website relaunch');
   });
 
+  test('inline meta truncates with an ellipsis: a block, not a flex box', () => {
+    render(h(List, { 'aria-label': 'Docs' }, h(ListRow, { title: 'Spec', meta: 'Website relaunch' })));
+    const meta = host.querySelector<HTMLElement>('[data-slot=row-meta]')!;
+    expect(meta.textContent).toBe('Website relaunch');
+    expect(meta.className).toContain('truncate');
+    // text-overflow draws nothing on the anonymous text of a flex container.
+    expect(meta.className.split(' ')).not.toContain('flex');
+  });
+
   test('compact and default rows are 32 and 36, and a column list bleeds 12 px', () => {
     render(
       h('div', null, [
-        h(List, { key: 1, 'aria-label': 'One', density: 'compact' }, h(ListRow, { title: 'a' })),
-        h(List, { key: 2, 'aria-label': 'Two' }, h(ListRow, { title: 'b' })),
-        h(List, { key: 3, 'aria-label': 'Three', layout: 'full' }, h(ListRow, { title: 'c' })),
+        h(List, { 'key': 1, 'aria-label': 'One', 'density': 'compact' }, h(ListRow, { title: 'a' })),
+        h(List, { 'key': 2, 'aria-label': 'Two' }, h(ListRow, { title: 'b' })),
+        h(List, { 'key': 3, 'aria-label': 'Three', 'layout': 'full' }, h(ListRow, { title: 'c' })),
       ]),
     );
     const [a, b, c] = rows();
@@ -112,7 +125,13 @@ describe('ListRow anatomy', () => {
   });
 
   test('a link row stretches one link over the row and nests no control in it', () => {
-    render(h(List, { 'aria-label': 'Docs' }, h(ListRow, { title: 'Spec', href: '/docs/1', menu: [{ id: 'a', label: 'Archive' }] })));
+    render(
+      h(
+        List,
+        { 'aria-label': 'Docs' },
+        h(ListRow, { title: 'Spec', href: '/docs/1', menu: [{ id: 'a', label: 'Archive' }] }),
+      ),
+    );
     const link = host.querySelector<HTMLAnchorElement>('[data-slot=row-link]')!;
     expect(link.getAttribute('href')).toBe('/docs/1');
     expect(link.tabIndex).toBe(-1);
@@ -127,7 +146,9 @@ describe('ListRow keys and pointer', () => {
     h(
       List,
       { 'aria-label': 'Issues' },
-      ['One', 'Two', 'Three'].map((t, i) => h(ListRow, { key: t, title: t, ...(typeof props[i] === 'object' ? (props[i] as object) : {}) })),
+      ['One', 'Two', 'Three'].map((t, i) =>
+        h(ListRow, { key: t, title: t, ...(typeof props[i] === 'object' ? (props[i] as object) : {}) }),
+      ),
     );
 
   test('the list is one tab stop and the arrows, J, K, Home and End move it', () => {
@@ -162,7 +183,13 @@ describe('ListRow keys and pointer', () => {
   test('Enter opens, Space and X select, Shift selects a range', () => {
     const open = vi.fn();
     const pick = vi.fn();
-    render(h(List, { 'aria-label': 'Issues' }, h(ListRow, { title: 'One', onOpen: open, selected: false, onSelectedChange: pick })));
+    render(
+      h(
+        List,
+        { 'aria-label': 'Issues' },
+        h(ListRow, { title: 'One', onOpen: open, selected: false, onSelectedChange: pick }),
+      ),
+    );
     const [row] = rows();
     key(row, 'Enter');
     expect(open).toHaveBeenCalledTimes(1);
@@ -186,7 +213,12 @@ describe('ListRow keys and pointer', () => {
       h(
         List,
         { 'aria-label': 'Issues' },
-        h(ListRow, { title: 'One', onOpen: open, onSelectedChange: pick, persistentActions: h('button', { id: 'own', type: 'button' }, 'Role') }),
+        h(ListRow, {
+          title: 'One',
+          onOpen: open,
+          onSelectedChange: pick,
+          persistentActions: h('button', { id: 'own', type: 'button' }, 'Role'),
+        }),
       ),
     );
     const [row] = rows();
@@ -208,7 +240,12 @@ describe('ListRow keys and pointer', () => {
   });
 
   test('a virtual list leaves the arrows to its virtualiser', () => {
-    render(h(List, { 'aria-label': 'Big', virtual: true }, [h(ListRow, { key: 1, title: 'a' }), h(ListRow, { key: 2, title: 'b' })]));
+    render(
+      h(List, { 'aria-label': 'Big', 'virtual': true }, [
+        h(ListRow, { key: 1, title: 'a' }),
+        h(ListRow, { key: 2, title: 'b' }),
+      ]),
+    );
     const [a] = rows();
     act(() => a.focus());
     key(a, 'ArrowDown');
@@ -220,7 +257,7 @@ describe('Tree mode', () => {
   test('tree roles, levels, indentation; Right expands, Left steps out and collapses', () => {
     const toggle = vi.fn();
     render(
-      h(List, { 'aria-label': 'Knowledge', mode: 'tree' }, [
+      h(List, { 'aria-label': 'Knowledge', 'mode': 'tree' }, [
         h(ListRow, { key: 'f', title: 'Research', expanded: true, onExpandedChange: toggle }),
         h(ListRow, { key: 'd', title: 'Notes', depth: 1 }),
         h(ListRow, { key: 'g', title: 'Specs', expanded: false, onExpandedChange: toggle }),
@@ -250,7 +287,18 @@ describe('ListGroup', () => {
     const collapse = vi.fn();
     const add = vi.fn();
     render(
-      h(List, { 'aria-label': 'Issues', layout: 'full' }, h(ListGroup, { label: 'Todo', count: 3, collapsible: true, collapsed: false, onCollapsedChange: collapse, onAdd: add })),
+      h(
+        List,
+        { 'aria-label': 'Issues', 'layout': 'full' },
+        h(ListGroup, {
+          label: 'Todo',
+          count: 3,
+          collapsible: true,
+          collapsed: false,
+          onCollapsedChange: collapse,
+          onAdd: add,
+        }),
+      ),
     );
     const group = host.querySelector<HTMLElement>('[data-slot=list-group]')!;
     expect(group.className).toContain('h-8');
@@ -263,6 +311,38 @@ describe('ListGroup', () => {
     expect(collapse).toHaveBeenCalledWith(true);
     click(group.querySelector('[aria-label="Add to Todo"]')!);
     expect(add).toHaveBeenCalled();
+    // The toggle keeps the one focus ring (spec 2.10): nothing on it turns the outline off.
+    expect(toggle.className).not.toContain('outline-none');
+  });
+
+  test('in a grid every part of a row or header a reader reaches is a cell', () => {
+    render(
+      h(List, { 'aria-label': 'Issues', 'columns': ['14px'], 'trailingColumns': ['32px'] }, [
+        h(ListGroup, { key: 'g', label: 'Todo', onAdd: () => {} }),
+        h(ListRow, {
+          key: 'r',
+          title: 'One',
+          current: true,
+          onSelectedChange: () => {},
+          lead: ['P'],
+          trailing: ['2h'],
+          attention: h('button', null, 'Review'),
+          persistentActions: h('button', null, 'Rename'),
+          menu: [{ id: 'a', label: 'Archive' }],
+        }),
+      ]),
+    );
+    const cells = (el: Element) =>
+      [...el.querySelectorAll('[role=gridcell], [role=columnheader]')].filter(
+        (c) => !c.parentElement!.closest('[role=gridcell], [role=columnheader]'),
+      );
+    // Every button sits inside a cell, so a screen reader walking the grid finds it.
+    for (const row of host.querySelectorAll('[role=row]')) {
+      for (const button of row.querySelectorAll('button'))
+        expect(button.closest('[role=gridcell], [role=columnheader]')).not.toBeNull();
+    }
+    const row = rows()[0];
+    expect(cells(row).length).toBe(7);
   });
 });
 
@@ -275,7 +355,12 @@ describe('The row menu', () => {
 
   test('right click on a row opens its menu at the pointer, and an item acts', async () => {
     const del = vi.fn();
-    render(h(List, { 'aria-label': 'Issues' }, [h(ListRow, { key: 1, title: 'One', menu: menu(del) }), h(ListRow, { key: 2, title: 'Two' })]));
+    render(
+      h(List, { 'aria-label': 'Issues' }, [
+        h(ListRow, { key: 1, title: 'One', menu: menu(del) }),
+        h(ListRow, { key: 2, title: 'Two' }),
+      ]),
+    );
     const [one, two] = rows();
     const plain = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 });
     await act(async () => {
@@ -303,11 +388,18 @@ describe('The row menu', () => {
   });
 
   test('the hover "⋯" is there only with a menu, and opens the same items', async () => {
-    render(h(List, { 'aria-label': 'Issues' }, [h(ListRow, { key: 1, title: 'One', menu: menu(() => {}) }), h(ListRow, { key: 2, title: 'Two', menu: [] })]));
+    render(
+      h(List, { 'aria-label': 'Issues' }, [
+        h(ListRow, { key: 1, title: 'One', menu: menu(() => {}) }),
+        h(ListRow, { key: 2, title: 'Two', menu: [] }),
+      ]),
+    );
     const [one, two] = rows();
     expect(two.querySelector('[data-slot=row-menu]')).toBeNull();
     const button = one.querySelector<HTMLButtonElement>('[data-slot=row-menu] button')!;
     expect(button.getAttribute('aria-label')).toBe('More actions');
+    // Its Hint says the same words, so a reader hears them once.
+    expect(button.hasAttribute('aria-description')).toBe(false);
     await act(async () => {
       button.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
       button.click();
@@ -315,6 +407,28 @@ describe('The row menu', () => {
     const popup = document.querySelector('[data-slot=dropdown-menu-content]');
     expect(popup).not.toBeNull();
     expect([...popup!.querySelectorAll('[role=menuitem]')].map((i) => i.textContent)).toEqual(['Rename', 'Delete']);
+  });
+
+  test('a submenu opens at the sm width, not squeezed to its longest label', async () => {
+    const items: MenuItemSpec[] = [
+      { id: 'status', label: 'Status', items: [{ id: 'todo', label: 'Todo', checked: true }] },
+    ];
+    render(h(List, { 'aria-label': 'Issues' }, h(ListRow, { title: 'One', menu: items })));
+    await act(async () => {
+      rows()[0].dispatchEvent(
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }),
+      );
+    });
+    const trigger = document.querySelector<HTMLElement>('[data-slot=context-menu-content] [role=menuitem]')!;
+    expect(trigger.textContent).toBe('Status');
+    await act(async () => {
+      trigger.click();
+    });
+    const sub = document.querySelector<HTMLElement>('[data-slot=dropdown-menu-sub-content]')!;
+    expect(sub).not.toBeNull();
+    // The sub popup carries w-auto of its own; the sm width (w-48, 192 px) has to win over it.
+    expect(sub.className).toContain('w-48');
+    expect(sub.className).not.toContain('w-auto');
   });
 
   test('the standalone ContextMenu leaves the browser menu alone when it has nothing', async () => {
@@ -338,7 +452,12 @@ describe('The row menu', () => {
       { id: 'b', label: 'B' },
       { separator: true },
     ];
-    expect(tidyMenu(items)).toEqual([{ group: 'Empty' }, { id: 'a', label: 'A' }, { group: 'More' }, { id: 'b', label: 'B' }]);
+    expect(tidyMenu(items)).toEqual([
+      { group: 'Empty' },
+      { id: 'a', label: 'A' },
+      { group: 'More' },
+      { id: 'b', label: 'B' },
+    ]);
     expect(menuSize(items)).toBe(2);
   });
 });
@@ -385,7 +504,13 @@ describe('Drag and drop', () => {
 
 describe('Glyphs', () => {
   test('a status is a 14 px glyph in its hue with its name', () => {
-    render(h('div', null, (['backlog', 'in_progress', 'review', 'done'] as const).map((s) => h(StatusGlyph, { key: s, s }))));
+    render(
+      h(
+        'div',
+        null,
+        (['backlog', 'in_progress', 'review', 'done'] as const).map((s) => h(StatusGlyph, { key: s, s })),
+      ),
+    );
     const glyphs = [...host.querySelectorAll('[data-slot=status-glyph]')];
     expect(glyphs.map((g) => g.getAttribute('aria-label'))).toEqual(['Backlog', 'In progress', 'In review', 'Done']);
     expect(glyphs.every((g) => g.getAttribute('width') === '14')).toBe(true);
@@ -395,7 +520,13 @@ describe('Glyphs', () => {
   });
 
   test('priority fills bars by level; urgent is a red square; anything else is none', () => {
-    render(h('div', null, [2, 3, 4, 1, 0, 9].map((p, i) => h(PriorityGlyph, { key: i, p }))));
+    render(
+      h(
+        'div',
+        null,
+        [2, 3, 4, 1, 0, 9].map((p, i) => h(PriorityGlyph, { key: i, p })),
+      ),
+    );
     const glyphs = [...host.querySelectorAll('[data-slot=priority-glyph]')];
     const filled = (g: Element) => g.querySelectorAll('rect.text-foreground').length;
     expect(glyphs.slice(0, 3).map(filled)).toEqual([3, 2, 1]);

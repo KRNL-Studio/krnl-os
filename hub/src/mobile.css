@@ -198,18 +198,21 @@
   [data-slot='list-row']:has(> div > [data-slot='row-menu']) { padding-right: 0; }
   [data-slot='list-row'][data-layout='full']:has(> div > [data-slot='row-menu']) { padding-right: 4px; }
   /* Trailing keeps its first column only. */
+  /* While the attention button shows, it takes the trailing column's room, so the title keeps its own. */
+  [data-slot='list-row']:is(:hover, [data-current], :focus-within) [data-slot='row-attention'] + [data-slot='row-trailing'] { display: none; }
   [data-slot='row-trailing-cell']:not(:first-child) { display: none; }
   /* The "⋯" is always there, a 44 px target; long press opens the same menu. */
   [data-slot='list-row'] [data-slot='row-menu'] { opacity: 1; margin-right: 0; }
-  [data-slot='row-menu'] [data-slot='button'] { width: 44px; height: 44px; }
+  /* Any button: a Hint's trigger renames the slot. */
+  [data-slot='row-menu'] button { width: 44px; height: 44px; }
   /* Hover-only affordances are always visible on touch; the tick box keeps its 16 px face and a 44 px hit. */
   [data-slot='list-row'] [data-slot='row-check'], [data-slot='list-group'] [data-slot='group-add'] { opacity: 1; }
   /* Buttons in a row keep their small face inside a 44 px hit, so the row does not turn into a slab of buttons. */
-  :is([data-slot='row-attention'], [data-slot='row-persistent']) [data-slot='button'] {
+  :is([data-slot='row-attention'], [data-slot='row-persistent']) button {
     position: relative;
     min-height: 0;
   }
-  :is([data-slot='row-attention'], [data-slot='row-persistent']) [data-slot='button']::after {
+  :is([data-slot='row-attention'], [data-slot='row-persistent']) button::after {
     content: '';
     position: absolute;
     inset: auto 0;
