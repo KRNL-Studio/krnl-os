@@ -13,7 +13,7 @@ vi.mock('../src/homes/active', () => ({
   },
 }));
 
-const { importWorkspaceExport, IMPORT_PATH, NOT_HERE, summary } = await import('../src/export/importer');
+const { importWorkspaceExport, IMPORT_PATH, NOT_HERE, summary, welcomeHold } = await import('../src/export/importer');
 
 const zip = () => new File([new Uint8Array([80, 75, 5, 6])], 'krnl-os-studio.zip', { type: 'application/zip' });
 const token = () => Promise.resolve('launch-token');
@@ -69,5 +69,18 @@ describe('summary', () => {
   test('names what came in', () => {
     expect(summary(report)).toBe('1 project, 3 issues, 2 pages and 1 file came in.');
     expect(summary({ ...report, imported: {}, files: 0 })).toBe('The workspace came in empty.');
+  });
+});
+
+describe('welcomeHold', () => {
+  test('tells the root screen to keep the welcome screen while an import is read', () => {
+    const seen: boolean[] = [];
+    const stop = welcomeHold.subscribe(() => seen.push(welcomeHold.get()));
+    welcomeHold.set(true);
+    welcomeHold.set(false);
+    stop();
+    welcomeHold.set(true);
+    expect(seen).toEqual([true, false]);
+    welcomeHold.set(false);
   });
 });

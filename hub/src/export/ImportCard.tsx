@@ -4,14 +4,15 @@ import { LoaderCircle, Upload } from 'lucide-react';
 import { useAuth } from '@/auth';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import { importWorkspaceExport, summary, type ImportReport } from './importer';
+import { importWorkspaceExport, summary, welcomeHold, type ImportReport } from './importer';
 
 /*
  * "Import a workspace export": choose the ZIP, wait while the core reads it, then see what came in, what stayed
  * out and why, and a way into the new workspace. Used on first run (Welcome) and in Settings.
  */
 
-export function ImportCard() {
+/** `onWelcome`: on the first-run screen, which stays open until the report has been read. */
+export function ImportCard({ onWelcome = false }: { onWelcome?: boolean }) {
   const { getAccessToken } = useAuth();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -21,9 +22,11 @@ export function ImportCard() {
     setBusy(file.name);
     setError(null);
     setReport(null);
+    if (onWelcome) welcomeHold.set(true);
     try {
       setReport(await importWorkspaceExport(file, getAccessToken));
     } catch (e) {
+      if (onWelcome) welcomeHold.set(false);
       setError(e instanceof Error ? e.message : 'The import failed.');
     } finally {
       setBusy(null);
@@ -82,7 +85,10 @@ export function ImportCard() {
               </ul>
             </div>
           )}
-          <Button className="h-9" render={<Link to={`/w/${report.workspaceId}/inbox`} />}>
+          <Button
+            className="h-9"
+            render={<Link to={`/w/${report.workspaceId}/inbox`} onClick={() => welcomeHold.set(false)} />}
+          >
             Open {report.name}
           </Button>
         </div>

@@ -71,7 +71,7 @@ export function Welcome() {
           <p className="mt-2 mb-3 text-base text-muted-foreground">
             Bring in a workspace from the ZIP that Settings › Export workspace made.
           </p>
-          <ImportCard />
+          <ImportCard onWelcome />
         </details>
         {/* In a paragraph, so the phone's tap-target rule for links (mobile.css) keeps it centred. */}
         <p className="mt-6 text-center">

@@ -23,6 +23,21 @@ export type ImportReport = {
   leftOut: { table: string; rows: number; why: string }[];
 };
 
+let holding = false;
+const holders = new Set<() => void>();
+/** Keeps the welcome screen open while an import started there runs and its report is read. */
+export const welcomeHold = {
+  get: () => holding,
+  set: (value: boolean) => {
+    holding = value;
+    holders.forEach((l) => l());
+  },
+  subscribe: (listener: () => void) => {
+    holders.add(listener);
+    return () => void holders.delete(listener);
+  },
+};
+
 export const NOT_HERE = 'This server cannot import a workspace export. Import it in the KRNL OS desktop app.';
 
 export async function importWorkspaceExport(
