@@ -18,13 +18,13 @@ function AlertDialogContent({ className, children, ...props }: AlertDialogPrimit
     <AlertDialogPrimitive.Portal>
       <AlertDialogPrimitive.Backdrop
         data-slot="dialog-overlay"
-        className={cn(scrimClass, 'duration-200 ease-out data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-100 data-closed:ease-in')}
+        className={cn(scrimClass, 'duration-(--dur-slow) ease-out data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-(--dur-fast) data-closed:ease-in')}
       />
       <AlertDialogPrimitive.Popup
         data-slot="dialog-content"
         data-variant="alert"
         className={cn(
-          'fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 grid-cols-[minmax(0,1fr)] gap-4 overflow-y-auto rounded-2xl bg-popover p-5 text-base text-popover-foreground shadow-float outline-none',
+          'fixed top-1/2 left-1/2 z-(--z-layer) grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 grid-cols-[minmax(0,1fr)] gap-4 overflow-y-auto rounded-2xl bg-popover p-5 text-base text-popover-foreground shadow-float outline-none',
           dialogWidth.sm,
           dialogMotion,
           className,

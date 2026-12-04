@@ -49,6 +49,8 @@ const buttonVariants = cva(
   }
 )
 
+const FILLED = new Set<string>(["primary", "default", "attention"])
+
 function Button({
   className,
   variant = "primary",
@@ -59,6 +61,8 @@ function Button({
     <ButtonPrimitive
       data-slot="button"
       data-variant={variant}
+      // Filled grounds (ink or orange): a Kbd inside draws as an outline in the button's text colour.
+      data-filled={FILLED.has(variant ?? "primary") ? "" : undefined}
       className={cn(buttonVariants({ variant, size, className }))}
       // Rendered as a link (render={<Link/>}), it is not a native button.
       nativeButton={props.render ? false : undefined}

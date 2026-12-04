@@ -8,7 +8,7 @@ import * as React from "react"
  * highlighted row; an icon that sets its own colour (a status glyph) keeps it.
  */
 export const menuMotion =
-  "duration-150 ease-out data-open:animate-in data-open:fade-in-0 data-open:zoom-in-98 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-100 data-closed:ease-in"
+  "duration-(--dur-base) ease-out data-open:animate-in data-open:fade-in-0 data-open:zoom-in-98 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-(--dur-fast) data-closed:ease-in"
 export const menuRow =
   "relative flex min-h-7 cursor-default items-center gap-2 rounded-md px-2 py-1 text-sm text-popover-foreground outline-hidden select-none focus:bg-fill-selected focus-visible:outline-solid data-highlighted:bg-fill-selected data-disabled:pointer-events-none data-disabled:opacity-45 data-inset:pl-8 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 [&_svg:not([class*='text-'])]:text-faint-foreground focus:[&_svg:not([class*='text-'])]:text-muted-foreground data-highlighted:[&_svg:not([class*='text-'])]:text-muted-foreground"
 import { Menu as MenuPrimitive } from "@base-ui/react/menu"
@@ -42,7 +42,7 @@ function DropdownMenuContent({
   return (
     <MenuPrimitive.Portal>
       <MenuPrimitive.Positioner
-        className="isolate z-50 outline-none"
+        className="isolate z-(--z-layer) outline-none"
         align={align}
         alignOffset={alignOffset}
         side={side}
@@ -50,7 +50,7 @@ function DropdownMenuContent({
       >
         <MenuPrimitive.Popup
           data-slot="dropdown-menu-content"
-          className={cn("z-50 max-h-(--available-height) w-(--anchor-width) min-w-32 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-lg bg-popover p-1 text-popover-foreground shadow-float outline-none data-closed:overflow-hidden", menuMotion, className)}
+          className={cn("z-(--z-layer) max-h-(--available-height) w-(--anchor-width) min-w-32 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-lg bg-popover p-1 text-popover-foreground shadow-float outline-none data-closed:overflow-hidden", menuMotion, className)}
           {...props}
         />
       </MenuPrimitive.Positioner>

@@ -291,3 +291,18 @@ describe('colour classes in the app', () => {
     expect(found).toEqual([]);
   });
 });
+
+// A Kbd inside a filled button (New issue C in the issues header). A translucent cap with text-2 took the button's
+// colour and read 2.16:1 in dark and 2.46:1 in light, so there it draws its letters in the button's own text colour
+// (src/components/ui/kbd.tsx). The ink button at rest and hovered, and the attention orange.
+describe.each(['light', 'dark'] as const)('a Kbd in a filled button, %s mode', (theme) => {
+  it('reads at 4.5:1 or more', () => {
+    expect(ratio(theme, 'background', 'foreground')).toBeGreaterThanOrEqual(TEXT);
+    expect(ratio(theme, 'background', 'ink-800')).toBeGreaterThanOrEqual(TEXT);
+    expect(ratio(theme, 'primary-foreground', 'primary-fill')).toBeGreaterThanOrEqual(TEXT);
+  });
+
+  it('a translucent cap with text-2 would not', () => {
+    expect(ratio(theme, 'muted-foreground', 'foreground', [['fill-selected', 1]])).toBeLessThan(TEXT);
+  });
+});

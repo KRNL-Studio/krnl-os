@@ -168,7 +168,7 @@
      popovers, cards and toasts; 12 for the panel, dialogs, the palette and sheets. sm and xl only keep old class
      names working: sm draws 4, xl draws 8. CSS uses var(--radius-*), 9999px, 50% or 0 only. */
   --radius-xs: 4px;
-  --radius-sm: 4px;
+  --radius-sm: var(--radius-xs);
   --radius-md: 6px;
   --radius-lg: 8px;
   --radius-xl: 8px;
@@ -181,7 +181,7 @@
   --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in: cubic-bezier(0.4, 0, 1, 1);
-  --default-transition-duration: 100ms;
+  --default-transition-duration: var(--dur-fast);
   --default-transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
 
   --shadow-panel: var(--elev-2);
@@ -612,8 +612,19 @@
 
 /* Thin, quiet scrollbars. */
 @layer base {
-  /* In the base layer so a utility such as .no-scrollbar can still switch it off. */
-  * { scrollbar-width: thin; scrollbar-color: var(--fill-pressed) transparent; }
+  /* In the base layer so a utility such as .no-scrollbar can still switch it off. Overlay style (spec 4.6): the
+     thumb shows while the pointer is over its container, with no track. Chrome and Firefox read the standard
+     properties; WebKit (Safari and the Mac app's window) reads the pseudo-elements. Chrome ignores those once
+     scrollbar-color is set, and the @supports keeps a WebKit that knows scrollbar-width but not scrollbar-color
+     on the pseudo-elements. */
+  @supports (scrollbar-color: auto) {
+    * { scrollbar-width: thin; scrollbar-color: transparent transparent; }
+    *:hover { scrollbar-color: var(--fill-pressed) transparent; }
+  }
+  ::-webkit-scrollbar { width: 8px; height: 8px; background: transparent; }
+  ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: transparent; border-radius: 9999px; }
+  :hover::-webkit-scrollbar-thumb { background: var(--fill-pressed); }
   /* Scroll containers keep their scroll to themselves. */
   [data-slot='sidebar-inset'], [data-slot='sidebar-content'] { overscroll-behavior: contain; }
 }

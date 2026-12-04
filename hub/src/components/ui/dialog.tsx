@@ -25,11 +25,11 @@ function DialogClose({ ...props }: DialogPrimitive.Close.Props) {
 }
 
 /** What is behind every dialog, question and sheet: one plain dim scrim (--overlay), no blur. */
-export const scrimClass = "fixed inset-0 isolate z-50 bg-overlay"
+export const scrimClass = "fixed inset-0 isolate z-(--z-layer) bg-overlay"
 
 /** Enter over 200 ms with a 4 px rise, leave over 100 ms (spec 2.12). */
 export const dialogMotion =
-  "duration-200 ease-out data-open:animate-in data-open:fade-in-0 data-open:slide-in-from-bottom-1 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-100 data-closed:ease-in"
+  "duration-(--dur-slow) ease-out data-open:animate-in data-open:fade-in-0 data-open:slide-in-from-bottom-1 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-(--dur-fast) data-closed:ease-in"
 
 /** Dialog widths: sm 400 (a question), md 520 (a form), lg 640 (a sheet of shortcuts, an import). */
 export const dialogWidth = { sm: "sm:max-w-100", md: "sm:max-w-130", lg: "sm:max-w-160" } as const
@@ -43,7 +43,7 @@ function DialogOverlay({
       data-slot="dialog-overlay"
       className={cn(
         scrimClass,
-        "duration-200 ease-out data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-100 data-closed:ease-in",
+        "duration-(--dur-slow) ease-out data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-(--dur-fast) data-closed:ease-in",
         className
       )}
       {...props}
@@ -68,7 +68,7 @@ function DialogContent({
       <DialogPrimitive.Popup
         data-slot="dialog-content"
         className={cn(
-          "fixed top-1/2 left-1/2 z-50 grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto rounded-2xl bg-popover p-5 shadow-float text-base text-popover-foreground outline-none",
+          "fixed top-1/2 left-1/2 z-(--z-layer) grid w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 gap-4 max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto rounded-2xl bg-popover p-5 shadow-float text-base text-popover-foreground outline-none",
           dialogWidth[size],
           dialogMotion,
           className

@@ -37,8 +37,10 @@ const fixed = decls(block('@theme static'));
 
 describe('radii', () => {
   it('collapse to 4, 6, 8 and 12', () => {
-    const radii = Object.entries(theme).filter(([k]) => /^--radius-/.test(k));
+    const radii = Object.entries(theme).filter(([k]) => /^--radius-/.test(k) && k !== '--radius-sm');
     expect(new Set(radii.map(([, v]) => v))).toEqual(new Set(['4px', '6px', '8px', '12px']));
+    // sm is an alias of xs only, so it tracks it.
+    expect(theme['--radius-sm']).toBe('var(--radius-xs)');
     expect(theme['--radius-md']).toBe('6px');
     expect(theme['--radius-lg']).toBe('8px');
     expect(theme['--radius-2xl']).toBe('12px');
@@ -47,6 +49,13 @@ describe('radii', () => {
   it('the inset panel takes 12', () => {
     const sidebar = ui.find((f) => f.name === 'sidebar.tsx')!.text;
     expect(sidebar).toMatch(/peer-data-\[variant=inset\]:rounded-2xl/);
+  });
+
+  it('the command menu takes 12 and its chosen row the selected fill', () => {
+    const command = ui.find((f) => f.name === 'command.tsx')!.text;
+    expect(command).toMatch(/"top-1\/3 translate-y-0 overflow-hidden rounded-2xl! p-0"/);
+    expect(command).toMatch(/data-selected:bg-fill-selected/);
+    expect(command).not.toMatch(/data-selected:bg-muted/);
   });
 });
 
@@ -83,7 +92,28 @@ describe('grid, motion and layers', () => {
     expect(theme['--ease-standard']).toBe('cubic-bezier(0.4, 0, 0.2, 1)');
     expect(theme['--ease-out']).toBe('cubic-bezier(0.23, 1, 0.32, 1)');
     expect(theme['--ease-in']).toBe('cubic-bezier(0.4, 0, 1, 1)');
-    expect(theme['--default-transition-duration']).toBe('100ms');
+    expect(theme['--default-transition-duration']).toBe('var(--dur-fast)');
+  });
+
+  it('the primitives take their durations and layers from the tokens', () => {
+    const layered = ['alert-dialog', 'dialog', 'dropdown-menu', 'popover', 'select', 'sheet', 'switch', 'tooltip'];
+    for (const name of layered) {
+      const text = ui.find((f) => f.name === `${name}.tsx`)!.text;
+      expect(text, name).not.toMatch(/duration-(?:100|150|200)(?![\d])/);
+      expect(text, name).not.toMatch(/(?<![\w-])z-50(?![\d])/);
+    }
+    const tooltip = ui.find((f) => f.name === 'tooltip.tsx')!.text;
+    expect(tooltip).toContain('isolate z-(--z-tooltip)');
+    const popover = ui.find((f) => f.name === 'popover.tsx')!.text;
+    expect(popover).toContain('isolate z-(--z-layer)');
+    const sonner = ui.find((f) => f.name === 'sonner.tsx')!.text;
+    expect(sonner).toContain('zIndex: "var(--z-toast)"');
+  });
+
+  it('scrollbars are overlay style in WebKit too (spec 4.6)', () => {
+    expect(css).toMatch(/::-webkit-scrollbar \{ width: 8px; height: 8px; background: transparent; \}/);
+    expect(css).toMatch(/::-webkit-scrollbar-thumb \{ background: transparent; border-radius: 9999px; \}/);
+    expect(css).toMatch(/:hover::-webkit-scrollbar-thumb \{ background: var\(--fill-pressed\); \}/);
   });
 
   it('the rise is 200 ms and only plays while the route is new', () => {
@@ -115,6 +145,17 @@ describe('the shared primitives', () => {
     expect(buttonVariants({ variant: 'destructive' })).toBe(buttonVariants({ variant: 'danger' }));
     expect(buttonVariants({ variant: 'ghost' })).toContain('hover:bg-fill-hover');
     expect(buttonVariants()).not.toMatch(/translate-y/);
+  });
+
+  it('a Kbd in a filled button is an outline in the button colour, not a translucent cap', () => {
+    const kbd = ui.find((f) => f.name === 'kbd.tsx')!.text;
+    for (const cls of ['bg-transparent', 'text-current', 'ring-1', 'ring-current/40', 'ring-inset']) {
+      expect(kbd).toContain(`group-data-filled/button:${cls}`);
+    }
+    const button = ui.find((f) => f.name === 'button.tsx')!.text;
+    expect(button).toMatch(/new Set<string>\(\["primary", "default", "attention"\]\)/);
+    expect(button).toContain('data-filled=');
+    expect(buttonVariants()).toContain('group/button');
   });
 
   it('avatars land on 16, 20, 24 or 32', () => {

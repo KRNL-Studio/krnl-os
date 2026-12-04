@@ -35,6 +35,8 @@ const Toaster = ({ ...props }: ToasterProps) => {
           "--normal-border": "var(--border)",
           "--border-radius": "var(--radius-lg)",
           "--width": "360px",
+          // Above dialogs and menus, under tooltips (spec 2.11).
+          zIndex: "var(--z-toast)",
         } as React.CSSProperties
       }
       toastOptions={{
