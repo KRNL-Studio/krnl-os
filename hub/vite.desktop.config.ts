@@ -1,7 +1,7 @@
 import { defineConfig, type Alias } from 'vite';
 import path from 'path';
 import base from './vite.config';
-import { agentKitManifest } from './scripts/kit-build';
+import { agentKitManifest } from './scripts/kit-build.ts';
 
 /* The UI for the desktop app: the same app, served by the Rust core (../krnl) on 127.0.0.1 and
    talking to it on the page's own origin. Sign-in is swapped for desktop/authkit.tsx, which takes
