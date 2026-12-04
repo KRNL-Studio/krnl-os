@@ -21,6 +21,10 @@ fn main() {
         "remote_home_socket_next",
         "remote_home_socket_send",
         "remote_home_socket_close",
+        "remote_home_move",
+        "remote_home_move_status",
+        "remote_home_move_cancel",
+        "remote_home_move_finish",
         "save_core_file",
     ];
     tauri_build::try_build(

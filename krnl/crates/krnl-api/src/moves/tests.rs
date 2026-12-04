@@ -46,7 +46,9 @@ fn the_summary_follows_every_row_and_file_but_not_the_sign_in() {
     };
     w.app
         .store
-        .write(|x| x.insert(Table::Storage, fields(json!({ "key": "k1", "size": 5, "contentType": "text/plain" }))).map(drop))
+        .write(|x| {
+            x.insert(Table::Storage, fields(json!({ "key": "k1", "size": 5, "contentType": "text/plain" }))).map(drop)
+        })
         .unwrap();
     file(b"hello");
     let one = summary_of(&w);
