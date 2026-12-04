@@ -359,9 +359,9 @@ async fn the_runner_needs_a_config_or_a_paired_home() {
 #[tokio::test(flavor = "multi_thread")]
 async fn with_parent_krnld_stops_once_the_program_that_started_it_has_gone() {
     let t = Temp::new();
-    // A shell starts krnld and exits at once, as an app killed outright would.
+    // A shell starts krnld and, a moment later, exits, as an app killed outright would.
     let script = format!(
-        "{} serve --dir {} --with-parent >/dev/null 2>&1 </dev/null & echo $!",
+        "{} serve --dir {} --with-parent >/dev/null 2>&1 </dev/null & echo $!; sleep 2",
         env!("CARGO_BIN_EXE_krnld"),
         t.0.join("krnld").display()
     );

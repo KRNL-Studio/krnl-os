@@ -383,9 +383,14 @@ mod unix {
         // SAFETY: getppid(2) cannot fail and touches no memory.
         let parent = unsafe { libc::getppid() };
         loop {
+            // Adopted by init (1) is gone too: the program may have gone before krnld first looked.
+            if parent == 1 {
+                return;
+            }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             // SAFETY: as above.
-            if unsafe { libc::getppid() } != parent {
+            let now = unsafe { libc::getppid() };
+            if now != parent || now == 1 {
                 return;
             }
         }
