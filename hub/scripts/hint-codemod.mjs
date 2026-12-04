@@ -138,12 +138,8 @@ function indentAt(text, pos) {
 function attrRange(a, sf, text) {
   let start = a.getStart(sf);
   while (start > 0 && /[ \t]/.test(text[start - 1])) start--;
-  if (text[start - 1] === '\n') {
-    // On a line of its own: take the whole line.
-    let s = start - 1;
-    while (s > 0 && /[ \t]/.test(text[s - 1])) s--;
-    if (text[s - 1] === '\n' || s === 0) return [start - 1, a.getEnd()];
-  }
+  // On a line of its own: take the line break before it too, so no empty line is left.
+  if (text[start - 1] === '\n') return [start - 1, a.getEnd()];
   return [start, a.getEnd()];
 }
 
@@ -247,7 +243,7 @@ export function transform(text, file = 'file.tsx', options = {}) {
       edits.push({ start, end: start, text: open });
       edits.push({ start: end, end, text: '</Hint>' });
     }
-    changes.push({ line: lineOf(start), element: opening.getText(sf).split('\n')[0].slice(0, 100), label: label.slice(0, 80) });
+    changes.push({ line: lineOf(start), element: opening.getText(sf).split('\n')[0].slice(0, 100), label: label.replace(/\s+/g, ' ').slice(0, 80) });
   }
 
   walk(sf, (node) => {
@@ -366,7 +362,8 @@ function main(argv) {
       if (SKIP_FILES.some((s) => file.endsWith(s))) continue;
       const text = readFileSync(file, 'utf8');
       const { code, changes, skipped } = transform(text, file, { safe, iconButtons: flags.has('--icon-buttons') });
-      const name = relative(process.cwd(), file);
+      const near = relative(process.cwd(), file);
+      const name = near.startsWith('..') ? file : near;
       for (const s of skipped) console.log(`${name}:${s.line}  left alone: ${s.why}\n    ${s.element}`);
       left += skipped.length;
       if (code === text) continue;
