@@ -70,3 +70,45 @@ export async function githubDevice(
   }
   return body as GitHubDeviceState;
 }
+
+/** Why the desktop's GitHub poller is not reading GitHub right now. */
+export type GitHubPollPause = {
+  reason: 'background' | 'rate_limited' | 'offline' | 'signed_out';
+  /** When it reads again, in milliseconds since the epoch, when that is known. */
+  until?: number;
+};
+
+/** What the desktop's GitHub poller says about a project's repositories (krnl `github_poll.rs`). */
+export type GitHubPollStatus = {
+  pause: GitHubPollPause | null;
+  repos: { id: string; checkedAt: number | null; error: string | null }[];
+};
+
+/** When the core last read GitHub for each of the project's repositories. Null from a core without the poller
+ *  (one built before it) or when the core could not say: then the desktop hears nothing between imports. */
+export async function githubPoll(
+  token: string,
+  projectId: Id<'projects'>,
+  operation: 'pollStatus' | 'pollNow',
+  signal?: AbortSignal,
+): Promise<GitHubPollStatus | null> {
+  try {
+    const response = await fetch('/api/native/github', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId, command: { operation } }),
+      cache: 'no-store',
+      credentials: 'omit',
+      mode: 'same-origin',
+      redirect: 'error',
+      signal,
+    });
+    if (!response.ok) return null;
+    const body: unknown = await response.json().catch(() => null);
+    if (!body || typeof body !== 'object' || !Array.isArray((body as { repos?: unknown }).repos)) return null;
+    return body as GitHubPollStatus;
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    return null;
+  }
+}
