@@ -46,6 +46,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+// A refusal is the message a person acts on: say it, without a stack trace around it.
+process.on('uncaughtException', (e) => { console.error('Error: ' + (e?.message ?? e)); process.exit(1); });
 const PINNED_KEY = 'MCowBQYDK2VwAyEAhgBx5x5sTa+HPYtEc4OwZ+antMMIZt2CVfShOqCRQY8=';
 const [web, dir, localKey = ''] = process.argv.slice(2);
 const base = String(web).replace(/\/+$/, '');

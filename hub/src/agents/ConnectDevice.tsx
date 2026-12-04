@@ -13,7 +13,7 @@ import { PermsEditor } from '@/shell/PermsEditor';
 import { PRESETS, type Perms } from '@/shell/access';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
-import { fetchKitKey, setupCommand } from './setupCommand';
+import { fetchKitKey, setupCommand, setupCommandState } from './setupCommand';
 
 // The agent API is served from this origin.
 const SITE = import.meta.env.VITE_ATLAS_API_URL || window.location.origin;
@@ -30,7 +30,8 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
   const [os, setOs] = useState<'unix' | 'windows'>(/Windows/i.test(navigator.userAgent) ? 'windows' : 'unix');
   const status = useQuery(api.keys.pairing, pairing ? { pairingId: pairing.id } : 'skip');
   // KRNL OS on this computer vouches for the kit it ships with a key of its own; the command carries it.
-  const [kitKey, setKitKey] = useState<string | null>(null);
+  // Undefined while it is being asked for; the command waits for it on this computer.
+  const [kitKey, setKitKey] = useState<string | null | undefined>(undefined);
   useEffect(() => {
     let live = true;
     void fetchKitKey(window.location.origin).then((k) => live && setKitKey(k));
@@ -38,6 +39,7 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
       live = false;
     };
   }, []);
+  const commandState = setupCommandState(window.location.origin, kitKey);
   const command = pairing ? setupCommand({ origin: window.location.origin, api: SITE, code: pairing.code, os, kitKey }) : '';
   const connected = status?.state === 'connected';
 
@@ -75,7 +77,18 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
                 </Button>
               ))}
             </div>
-            <Copyable text={command} label="setup command" />
+            {commandState === 'ready' ? (
+              <Copyable text={command} label="setup command" />
+            ) : commandState === 'loading' ? (
+              <p className="flex items-center gap-2 text-base text-muted-foreground" role="status">
+                <Loader2 className="size-4 animate-spin" aria-hidden /> Getting the setup command…
+              </p>
+            ) : (
+              <p className="text-base text-destructive" role="status">
+                This copy of KRNL OS cannot vouch for its device kit, so a device cannot check what it installs. Update
+                KRNL OS, then connect again.
+              </p>
+            )}
             {!status || status.state === 'waiting' ? (
               <p className="flex items-center gap-2 text-base text-muted-foreground" role="status">
                 <Loader2 className="size-4 animate-spin" aria-hidden /> Waiting for the device… the code works once, for 15 minutes.

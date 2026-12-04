@@ -24,7 +24,7 @@ import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { SummonDialog } from './SummonDialog';
 import { ConnectDevice } from './ConnectDevice';
-import { kitManifestPath, kitUpdateCommand } from './setupCommand';
+import { kitUpdateCommand, latestKitVersion } from './setupCommand';
 import { NewAgent } from './NewAgent';
 import { DeviceRunLimits, HeldRuns } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
@@ -519,12 +519,9 @@ function useLatestKit() {
   const [latest, setLatest] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
-    fetch(kitManifestPath(window.location.origin), { cache: 'no-store' })
-      .then((r) => (r.ok ? (r.json() as Promise<{ version?: unknown }>) : null))
-      .then((k) => {
-        if (live && typeof k?.version === 'string') setLatest(k.version);
-      })
-      .catch(() => {});
+    void latestKitVersion(window.location.origin).then((v) => {
+      if (live && v) setLatest(v);
+    });
     return () => {
       live = false;
     };

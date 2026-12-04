@@ -62,6 +62,34 @@ export function kitUpdateCommand({ origin, os }: { origin: string; os: 'unix' | 
 /** Where this KRNL OS publishes the kit's manifest: its own signed one on this computer, KRNL OS's otherwise. */
 export const kitManifestPath = (origin: string) => (isLoopbackOrigin(origin) ? '/agent/kit-local.json' : '/agent/kit.json');
 
+/**
+ * The newest kit this KRNL OS offers its devices, or null when it offers none. On this computer that is the
+ * core's own kit-local.json. Where that is not a manifest (the dev server on localhost answers with the app
+ * page), the published kit.json is the next best answer.
+ */
+export async function latestKitVersion(origin: string, fetchImpl: typeof fetch = fetch): Promise<string | null> {
+  for (const path of new Set([kitManifestPath(origin), '/agent/kit.json'])) {
+    try {
+      const res = await fetchImpl(path, { cache: 'no-store' });
+      const doc = res.ok ? ((await res.json()) as { version?: unknown }) : null;
+      if (typeof doc?.version === 'string') return doc.version;
+    } catch {
+      // Not JSON, or not reachable: try the next.
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether Connect a device can show its command yet. A hosted site always can. On this computer the command
+ * is only any use with the core's kit key in it, so it waits for the key (`undefined` while asking) and is
+ * withheld when there is none (`null`): a command without it is sure to fail.
+ */
+export function setupCommandState(origin: string, kitKey: string | null | undefined): 'ready' | 'loading' | 'unvouched' {
+  if (!isLoopbackOrigin(origin) || kitKey) return 'ready';
+  return kitKey === undefined ? 'loading' : 'unvouched';
+}
+
 /** This computer's KRNL OS's kit key, from `origin`; null on a hosted site, or when the core has none (an older one). */
 export async function fetchKitKey(origin: string, fetchImpl: typeof fetch = fetch): Promise<string | null> {
   if (!isLoopbackOrigin(origin)) return null;

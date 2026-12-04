@@ -4,7 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fetchKitKey, kitManifestPath, kitUpdateCommand, setupCommand } from '../src/agents/setupCommand';
+import {
+  fetchKitKey,
+  kitManifestPath,
+  kitUpdateCommand,
+  latestKitVersion,
+  setupCommand,
+  setupCommandState,
+} from '../src/agents/setupCommand';
 
 const AGENT = path.resolve(import.meta.dirname, '../public/agent');
 const origin = 'https://os.krnl.studio';
@@ -63,6 +70,31 @@ test('the kit key is taken only from a core on this computer, and only when it i
   expect(hosted).not.toHaveBeenCalled();
 });
 
+test('on this computer the command waits for the kit key, and is withheld when the core has none', () => {
+  const local = 'http://127.0.0.1:47105';
+  expect(setupCommandState(local, undefined)).toBe('loading');
+  expect(setupCommandState(local, null)).toBe('unvouched');
+  expect(setupCommandState(local, KEY)).toBe('ready');
+  // A hosted site needs no key: its kit carries KRNL OS's own signature.
+  expect(setupCommandState(origin, undefined)).toBe('ready');
+  expect(setupCommandState(origin, null)).toBe('ready');
+});
+
+test("the latest kit is this computer's own manifest, or the published one where that is not a manifest", async () => {
+  const site = (answers: Record<string, () => Response>) =>
+    vi.fn(async (url: string) => (answers[url] ?? (() => new Response('Not found', { status: 404 })))()) as unknown as typeof fetch;
+  const json = (v: string) => () => new Response(JSON.stringify({ version: v, files: {} }));
+  const local = 'http://127.0.0.1:47105';
+  expect(await latestKitVersion(local, site({ '/agent/kit-local.json': json('aaa'), '/agent/kit.json': json('bbb') }))).toBe('aaa');
+  // The dev server on localhost answers kit-local.json with the app page.
+  const dev = site({ '/agent/kit-local.json': () => new Response('<!doctype html>'), '/agent/kit.json': json('bbb') });
+  expect(await latestKitVersion('http://localhost:5173', dev)).toBe('bbb');
+  const hosted = site({ '/agent/kit-local.json': json('aaa'), '/agent/kit.json': json('bbb') });
+  expect(await latestKitVersion(origin, hosted)).toBe('bbb');
+  expect(hosted).not.toHaveBeenCalledWith('/agent/kit-local.json', expect.anything());
+  expect(await latestKitVersion(local, site({}))).toBeNull();
+});
+
 /** Run setup.sh against an address that refuses connections, in a throwaway home. It stops at the kit download. */
 function setup(...args: string[]) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-setup-'));
@@ -97,7 +129,11 @@ test('setup.sh takes <site> <code>, and still the older <site> <api> <code>, and
     expect(r.out, args.join(' ')).toMatch(/fetch failed|ECONNREFUSED/);
   }
   // A key for a hosted address is refused before anything is downloaded.
-  expect(setup('https://os.krnl.studio', 'AB12-CD34', '--kit-key', KEY).out).toContain('accepted only from KRNL OS on this computer');
+  const hosted = setup('https://os.krnl.studio', 'AB12-CD34', '--kit-key', KEY);
+  expect(hosted.out).toContain('Error: a kit key is accepted only from KRNL OS on this computer');
+  // A refusal says what is wrong, without a stack trace around it.
+  expect(hosted.code).toBe(1);
+  expect(hosted.out).not.toMatch(/^\s+at /m);
   for (const args of [[], ['http://127.0.0.1:9'], ['a', 'b', 'c', 'd'], ['http://127.0.0.1:9', ''], ['http://127.0.0.1:9', 'AB12-CD34', '--kit-key']]) {
     const r = setup(...args);
     expect(r.code, args.join(' ')).toBe(1);

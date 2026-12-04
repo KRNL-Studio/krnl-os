@@ -29,6 +29,12 @@ already trusts, and every file matches the signed manifest. Which key depends on
 from any address that is not on this computer must carry that signature, with or without a kit key. Nothing
 below changes this.
 
+That deploy is the Vercel one. A hosted `krnl-serve` (`krnl/Dockerfile.serve`, KRNL Cloud workspaces) is
+built with `npm run build:desktop`, and nothing signs the kit before that build, so it ships no `kit.json`
+and Connect a device on it stops at "kit.json: HTTP 404". A build keeps a `kit.json` that matches its kit
+and drops a stale one (`hub/scripts/kit-build.ts`), so signing the kit before the image is built is enough
+to fix it. That is still to do before the Fly.io cutover.
+
 **KRNL OS on this computer (the desktop app, at 127.0.0.1).** The app cannot hold KRNL OS's signing key:
 anyone who unpacks the app would then hold it. Being served from 127.0.0.1 proves nothing either. Another
 program, or another account on this computer, can listen on the port once the app is closed, and a device
@@ -40,7 +46,7 @@ ships with a key of its own:
   install, or another profile, has another key.
 - The core serves the manifest of the kit files in its own UI folder (`/agent/kit-local.json`, the files named
   in `agent/kit-files.json`), its signature (`/agent/kit-local.sig`) and the public half
-  (`/agent/kit-local.pub`). A hosted core serves none of these. The desktop bundle ships no `kit.json`.
+  (`/agent/kit-local.pub`). A hosted core serves none of these.
 - Connect a device fetches the public half from the core that is showing the page and puts it in the setup
   command: `--kit-key <key>` (`-KitKey` on Windows). The trust comes from the person, who copied the command
   out of their own app, not from whatever answers on the port.
@@ -53,10 +59,17 @@ ships with a key of its own:
   same key only.
 
 What this does not cover. The first `curl ... | sh` trusts whatever answers on the port at that moment. While
-the app is open it holds the port, so that is the core that showed the command. A program that already runs
-as the same person can change `~/.atlas` directly, and no signature stops that. A wrong port, or another
-program on the port later, cannot get a kit run: it cannot sign with this install's key. A device still sends
-its device key to the address it is paired with, so pair only with a port your own app shows.
+the app is open it holds the port, so that is the core that showed the command. Updating a device by hand (the
+command on its card) is the same: `update.sh` comes from the port unchecked, then checks the kit against the
+saved key, but not itself. A program that already runs as the same person can change `~/.atlas` directly,
+and no signature stops that. A wrong port, or another program on the port later, cannot get a kit run: it
+cannot sign with this install's key. A device still sends its device key to the address it is paired with,
+so pair only with a port your own app shows.
+
+The core signs whatever kit files are in the UI folder it serves, at the moment it is asked. Its signature
+says which install served the kit, not that KRNL OS made those files. So the app's folder must not be
+writable by another account. A program that can write it as the same person is already outside what any
+signature can stop.
 
 A missing file under `/agent/` is a 404 on every KRNL OS, never the app's page in its place.
 

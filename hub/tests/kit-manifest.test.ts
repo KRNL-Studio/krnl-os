@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, test } from 'vitest';
-import { staleKitManifest } from '../scripts/kit-build';
+import { agentKitManifest, staleKitManifest } from '../scripts/kit-build';
 // @ts-expect-error plain JS script
 import { KIT_FILES, manifestFor } from '../scripts/kit-sign.mjs';
 
@@ -41,6 +41,36 @@ test('a manifest is stale once any kit file changes, or the kit gains a file it 
   delete m.files['atlas-kit.mjs'];
   fs.writeFileSync(path.join(fresh, 'kit.json'), JSON.stringify(m));
   expect(staleKitManifest(fresh)).toBe('kit.json does not cover atlas-kit.mjs');
+});
+
+test('every build, the desktop one too, keeps a manifest that matches its kit and drops a stale one', () => {
+  // Run the plugin as Vite would, on a built folder's agent/.
+  const build = (dir: string) => {
+    const plugin = agentKitManifest() as unknown as {
+      configResolved: (c: { root: string; build: { outDir: string } }) => void;
+      writeBundle: (this: { warn: (m: string) => void }) => void;
+    };
+    const warnings: string[] = [];
+    plugin.configResolved({ root: path.dirname(dir), build: { outDir: '.' } });
+    plugin.writeBundle.call({ warn: (m) => warnings.push(m) });
+    return warnings;
+  };
+  const wrap = (dir: string) => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-build-'));
+    dirs.push(out);
+    fs.renameSync(dir, path.join(out, 'agent'));
+    fs.writeFileSync(path.join(out, 'agent', 'kit.sig'), 'sig');
+    return path.join(out, 'agent');
+  };
+  const fresh = wrap(built());
+  expect(build(fresh)).toEqual([]);
+  expect(fs.existsSync(path.join(fresh, 'kit.json'))).toBe(true);
+  expect(fs.existsSync(path.join(fresh, 'kit.sig'))).toBe(true);
+  const stale = wrap(built());
+  fs.appendFileSync(path.join(stale, 'atlas-mcp.mjs'), '\n// changed\n');
+  expect(build(stale)[0]).toContain('kit.json no longer matches atlas-mcp.mjs');
+  expect(fs.existsSync(path.join(stale, 'kit.json'))).toBe(false);
+  expect(fs.existsSync(path.join(stale, 'kit.sig'))).toBe(false);
 });
 
 test('the kit has one file list, every file in it exists, and it is only scripts a device runs', () => {

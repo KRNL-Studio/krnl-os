@@ -10,7 +10,7 @@ export default defineConfig(({ mode, command }) => {
   // `npm run dev` serves /api too: give it the server's settings from .env.local.
   if (command === 'serve') Object.assign(process.env, loadEnv(mode, process.cwd(), ''));
   return {
-    plugins: [react(), tailwindcss(), atlasApi(), devmodeScripts(), canvasVersions(), agentKitManifest({ desktop: false })],
+    plugins: [react(), tailwindcss(), atlasApi(), devmodeScripts(), canvasVersions(), agentKitManifest()],
     resolve: {
       alias: [
         { find: '@', replacement: path.resolve(import.meta.dirname, './src') },
