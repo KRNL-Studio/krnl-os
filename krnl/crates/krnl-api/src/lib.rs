@@ -18,6 +18,7 @@ pub mod hosted;
 pub mod inbox_history;
 pub mod live;
 mod mcp_handoff;
+pub mod moves;
 pub mod native_auth;
 pub mod outbound;
 mod pair;
@@ -193,6 +194,8 @@ pub struct App {
     pub shutdown: shutdown::Shutdown,
     /// Realtime sockets open, by caller address, for the upgrade limits (`websocket`).
     pub(crate) sockets: SocketLimits,
+    /// A workspace moving in or out (moves.rs).
+    pub(crate) moves: moves::Moves,
 }
 
 /// The most realtime sockets a core holds open, and (on a hosted core) the most from one address.
@@ -304,6 +307,7 @@ impl App {
             trust_proxy: Default::default(),
             shutdown: Default::default(),
             sockets: Default::default(),
+            moves: Default::default(),
         };
         // A fence kept from before a restart is in force before anything else runs (hosted.rs).
         app.restore_fence();
@@ -523,6 +527,7 @@ async fn health(State(app): State<Arc<App>>, req: Request) -> Response {
         "commit": commit,
         "mode": app.mode(),
         "readOnly": app.read_only(),
+        "moved": app.moved_to().is_some(),
         "version": env!("CARGO_PKG_VERSION"),
         "blobs": if app.blobs.get().is_some() { "s3" } else { "sqlite" },
     });
@@ -1203,7 +1208,13 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(functions::github_http::router())
         .fallback(static_ui);
     if app.provisioned_workspace.is_none() {
-        routes = routes.route(hosted::ADMIN_FENCE, any(hosted::admin_fence));
+        routes = routes
+            .route(hosted::ADMIN_FENCE, any(hosted::admin_fence))
+            .route(moves::STATE, any(moves::state))
+            .route(moves::EXPORT, any(moves::export))
+            .route(moves::IMPORT, any(moves::import))
+            .route(moves::SUMMARY, any(moves::summary_route))
+            .route(moves::MARK, any(moves::mark));
     }
     if app.github_desktop {
         routes = routes.route(functions::github_device::PATH, post(functions::github_device::handle));
