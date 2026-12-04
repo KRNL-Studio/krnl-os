@@ -11,6 +11,7 @@ import {
   Hash,
   History,
   Inbox as InboxIcon,
+  Keyboard,
   KeyRound,
   Link2,
   LogOut,
@@ -77,7 +78,9 @@ import { listedProjects, offersAgents, offersKnowledge, projectPages } from './p
 import { ProjectsEmpty } from './ProjectsEmpty';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
-import { modalOpen, modifierShortcut } from '@/lib/keys';
+import { modalOpen, modifierShortcut, pageKey } from '@/lib/keys';
+import { useTexture, type Texture } from '@/lib/texture';
+import { ShortcutSheet } from './ShortcutSheet';
 import { listenForDesktopMenu, rememberDesktopPlace, useSidebarBranch } from '@/lib/desktopNavigation';
 import { HomeSwitcher } from '@/homes/HomeSwitcher';
 import { useDockSwitcher, useHomesContext } from '@/homes/context';
@@ -124,6 +127,17 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newProject, setNewProject] = useState(false);
   const [invite, setInvite] = useState(false);
+  const [shortcuts, setShortcuts] = useState(false);
+  useEffect(() => {
+    // `?` outside a field opens the shortcut sheet (spec 4.5). It never stacks on an open dialog.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== '?' || !pageKey(e) || modalOpen()) return;
+      e.preventDefault();
+      setShortcuts(true);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
   useEffect(() => listenForDesktopMenu(
     () => { void navigate(`/w/${workspaceId}/settings`); },
     () => { if (!modalOpen()) setPaletteOpen(true); },
@@ -143,6 +157,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
       openPalette: () => setPaletteOpen(true),
       newProject: () => setNewProject(true),
       invite: () => setInvite(true),
+      openShortcuts: () => setShortcuts(true),
     }),
     [],
   );
@@ -174,6 +189,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
         />
         <NewProjectDialog open={newProject} onOpenChange={setNewProject} />
         <InviteDialog open={invite} onOpenChange={setInvite} />
+        <ShortcutSheet open={shortcuts} onOpenChange={setShortcuts} />
         <Suspense fallback={null}>
           <KnowledgeWebMcp key={data.workspace._id} />
         </Suspense>
@@ -421,6 +437,8 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
 function UserMenu({ data }: { data: WorkspaceData }) {
   const { signOut, user } = useAuth();
   const { theme, setTheme } = useTheme();
+  const [texture, setTexture] = useTexture();
+  const { openShortcuts } = useShellActions();
   const navigate = useNavigate();
   const base = `/w/${data.workspace._id}`;
   return (
@@ -439,6 +457,10 @@ function UserMenu({ data }: { data: WorkspaceData }) {
         <DropdownMenuItem onClick={() => navigate('/connections')}>
           <Link2 aria-hidden /> MCP connections
         </DropdownMenuItem>
+        <DropdownMenuItem onClick={openShortcuts}>
+          <Keyboard aria-hidden /> Keyboard shortcuts
+          <Kbd className="ml-auto">?</Kbd>
+        </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuGroup>
           <DropdownMenuLabel>Appearance</DropdownMenuLabel>
@@ -452,6 +474,15 @@ function UserMenu({ data }: { data: WorkspaceData }) {
             <DropdownMenuRadioItem value="dark">
               <Moon aria-hidden /> Dark
             </DropdownMenuRadioItem>
+          </DropdownMenuRadioGroup>
+        </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>Texture</DropdownMenuLabel>
+          <DropdownMenuRadioGroup value={texture} onValueChange={(v) => setTexture(v as Texture)}>
+            <DropdownMenuRadioItem value="none">None</DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="dither">Dither</DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="grain">Grain</DropdownMenuRadioItem>
           </DropdownMenuRadioGroup>
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
