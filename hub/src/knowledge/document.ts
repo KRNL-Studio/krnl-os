@@ -40,6 +40,21 @@ type ImportedDocument = {
 };
 
 /**
+ * Names for a page of saved revisions, newest first. Every change takes the next number, so a stale
+ * expectedRevision is refused, but one person's editing session is kept as one revision that takes each new number
+ * as it goes. A list of 1, 3, 4 looked as if revision 2 were lost: it is in 3, so that one is "Revisions 2 to 3".
+ * The oldest on a page that is not the last has no neighbour to compare with and keeps its plain name.
+ */
+export function revisionNames(page: readonly { revision: number }[], isDone: boolean): string[] {
+  return page.map(({ revision }, i) => {
+    const older = i + 1 < page.length ? page[i + 1].revision : isDone ? 0 : undefined;
+    return older !== undefined && revision - older > 1
+      ? `Revisions ${older + 1} to ${revision}`
+      : `Revision ${revision}`;
+  });
+}
+
+/**
  * A Markdown file that opens with a heading names its page by that heading, and the heading leaves the body so the
  * page does not show its title twice. Download Markdown writes the title this way, so a page comes back as it left.
  */

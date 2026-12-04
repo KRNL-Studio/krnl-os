@@ -240,6 +240,19 @@ fn ids(v: &Value) -> Vec<Value> {
     v.as_array().unwrap().iter().map(|d| d["_id"].clone()).collect()
 }
 
+/// New page in the app makes its page through importDocument with a `template:` source. Its first
+/// revision said "Source import" although nothing was imported (feature walk, 2026-12-04).
+#[test]
+fn a_page_made_from_a_template_starts_as_created_and_a_real_import_as_source_import() {
+    let l = library("knowledge-new-page-reason");
+    let made = l.imported("template:7f9c1d2e-0000-4000-8000-000000000001", json!({ "title": "Untitled" }));
+    let first = l.revisions(&made["docId"]);
+    assert_eq!((&first[0]["revision"], &first[0]["reason"]), (&json!(1), &json!("created")));
+    let imported = l.imported("file:notes.md", json!({}));
+    let first = l.revisions(&imported["docId"]);
+    assert_eq!((&first[0]["revision"], &first[0]["reason"]), (&json!(1), &json!("Source import")));
+}
+
 // TS: hub/convex/knowledge.test.ts:112, its details and exportPage parts. The search parts are in
 // search_tests.rs.
 #[test]

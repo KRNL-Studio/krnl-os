@@ -18,7 +18,7 @@ import {
 } from '@/components/ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { errorText } from '@/lib/errors';
-import { documentUrl, isConflict, localDate } from './document';
+import { documentUrl, isConflict, localDate, revisionNames } from './document';
 import { PagePicker } from './PagePicker';
 import { DocumentAttachments } from './DocumentAttachments';
 import { Markdown } from '@/chat/Markdown';
@@ -533,6 +533,7 @@ export function RevisionHistory({
   const [expanded, setExpanded] = useState<string | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
   const snapshot = useQuery(api.docs.revision, selected === null ? 'skip' : { docId: doc._id, revision: selected });
+  const names = revisions ? revisionNames(revisions.page, revisions.isDone) : [];
   const [restoring, setRestoring] = useState(false);
   const [latest, setLatest] = useState<Latest | null>(null);
   const [busy, setBusy] = useState(false);
@@ -563,13 +564,13 @@ export function RevisionHistory({
         </p>
       ) : (
         <Card variant="list" render={<ol />}>
-          {revisions.page.map((revision) => {
+          {revisions.page.map((revision, i) => {
             const open = expanded === revision._id;
             return (
               <li key={revision._id} className="px-3 py-2.5">
                 <div className="flex items-start gap-2">
                   <div className="min-w-0 flex-1">
-                    <p className="text-sm font-medium">Revision {revision.revision}</p>
+                    <p className="text-sm font-medium">{names[i]}</p>
                     <p className="text-xs text-muted-foreground">
                       <time dateTime={new Date(revision.createdAt).toISOString()}>
                         {new Date(revision.createdAt).toLocaleString(undefined, {
