@@ -257,6 +257,18 @@
 /* == owner: 2e controls (segmented, filter chip, toolbar, OptionSelect, DateField) == */
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   [data-slot='tabs-list'] { min-height: 48px; height: auto; }
+  /* SegmentedControl (spec 3.7): a 44 px track, 40 px segments inside its 2 px inset. */
+  [data-slot='segmented'] { height: var(--h-44); }
+  [data-slot='segmented'] > [data-slot='segment'] { min-height: 0; min-width: 44px; height: 40px; padding-inline: 12px; }
+  [data-slot='segmented'][data-block] > [data-slot='segment'] { padding-inline: 4px; }
+  /* FilterChip (spec 3.6): a 32 px face; each segment reaches 44 px to the touch, above and below the face. */
+  [data-slot='filter-chip'] { height: 32px; }
+  [data-slot='filter-chip'] > button { min-height: 0; min-width: 0; padding-inline: 10px; }
+  [data-slot='filter-chip'] > button:last-child { width: 32px; padding-inline: 0; }
+  [data-slot='filter-chip'] > button::after { content: ''; position: absolute; inset: -6px 0; }
+  [data-slot='filter-chips'] { min-height: var(--h-44); gap: 8px; }
+  /* The Display popover's rows are touch rows. */
+  [data-slot='display-row'] { min-height: var(--h-44); }
 }
 
 /* == owner: S2 issues == */
