@@ -293,6 +293,12 @@ async fn a_workspace_moves_to_a_server_and_back_and_the_copy_left_behind_refuses
     assert_eq!(left["movedTo"]["name"], "the VPS");
     assert_eq!(left["movedTo"]["url"], p.server.url.origin().ascii_serialization());
     assert!(!writes(&p.laptop.url, LAPTOP_TOKEN, &p.ws, "Written on the laptop").await);
+    // The refusal says where the workspace went, not to try again in a moment.
+    let (status, said) =
+        rpc(&p.laptop.url, LAPTOP_TOKEN, "mutation", "docs:create", json!({ "workspaceId": p.ws })).await;
+    assert_eq!(status, 503, "{said}");
+    assert_eq!(said["movedTo"]["name"], "the VPS", "{said}");
+    assert!(said["errorMessage"].as_str().unwrap().contains("moved to the VPS"), "{said}");
     let (status, said) =
         http(&p.laptop.url, "POST", "/api/admin/fence", Some(LAPTOP_TOKEN), Some(json!({ "readOnly": false }))).await;
     assert_eq!((status, said["error"].as_str()), (409, Some("moved")), "{said}");

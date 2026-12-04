@@ -506,14 +506,25 @@ impl App {
     }
 }
 
-fn fenced() -> Response {
+/// A write refused by the fence. A copy that moved away says where it went, since trying again here will
+/// never work (moves.rs).
+fn fenced(app: &App) -> Response {
+    let moved = app.moved_to();
+    let message = match &moved {
+        Some(m) if !m.name.is_empty() => {
+            format!("This copy moved to {}. It is read-only here, so open the workspace there to change it.", m.name)
+        }
+        Some(_) => "This copy moved to another home. It is read-only here.".to_owned(),
+        None => "This workspace is read-only while it moves to another server. Try again in a moment.".to_owned(),
+    };
     json_answer(
         StatusCode::SERVICE_UNAVAILABLE,
         json!({
             "error": "workspace_fenced",
             "code": "workspace_fenced",
             "status": "error",
-            "errorMessage": "This workspace is read-only while it moves to another server. Try again in a moment.",
+            "errorMessage": message,
+            "movedTo": moved,
         }),
     )
 }
@@ -548,7 +559,7 @@ pub(crate) async fn fence(State(app): State<Arc<App>>, req: Request, next: Next)
     // A rewritten route (`__path`) is not looked into: refused.
     let rewritten = req.uri().query().is_some_and(|q| q.contains("__path"));
     if rewritten {
-        return fenced();
+        return fenced(&app);
     }
     if FENCED_ALLOWED.contains(&path.as_str()) {
         return next.run(req).await;
@@ -556,7 +567,7 @@ pub(crate) async fn fence(State(app): State<Arc<App>>, req: Request, next: Next)
     if path == "/api/rpc" {
         // Only a signed-in caller's body is read at all; anyone else is refused before it is buffered.
         if !crate::signed_in(&app, req.headers()) {
-            return fenced();
+            return fenced(&app);
         }
         let declared = req
             .headers()
@@ -564,19 +575,19 @@ pub(crate) async fn fence(State(app): State<Arc<App>>, req: Request, next: Next)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<usize>().ok());
         if declared.is_some_and(|n| n > RPC_BODY_LIMIT) {
-            return fenced();
+            return fenced(&app);
         }
         let (parts, body) = req.into_parts();
-        let Ok(bytes) = axum::body::to_bytes(body, RPC_BODY_LIMIT).await else { return fenced() };
+        let Ok(bytes) = axum::body::to_bytes(body, RPC_BODY_LIMIT).await else { return fenced(&app) };
         let calls: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let only_queries =
             calls["calls"].as_array().is_some_and(|calls| calls.iter().all(|c| c["kind"].as_str() == Some("query")));
         if !only_queries {
-            return fenced();
+            return fenced(&app);
         }
         return next.run(Request::from_parts(parts, Body::from(bytes))).await;
     }
-    fenced()
+    fenced(&app)
 }
 
 /// Whether the caller may use the admin routes: a hosted caller marked admin, the admin token

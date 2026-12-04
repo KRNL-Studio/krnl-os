@@ -237,7 +237,8 @@ export function MoveDialog({
 
   return (
     <Dialog open onOpenChange={(o) => !o && !running && onClose()}>
-      <DialogContent data-testid="move-dialog">
+      {/* While a move runs it is not closed from the corner: Cancel stops it, or it runs to the end. */}
+      <DialogContent data-testid="move-dialog" showCloseButton={!running}>
         <DialogHeader>
           <DialogTitle>
             {progress ? (ENDED[progress.standing] ?? `Moving to ${progress.target}`) : `Move to ${to}`}
