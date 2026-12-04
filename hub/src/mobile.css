@@ -198,9 +198,9 @@
   [data-slot='list-row']:has(> div > [data-slot='row-menu']) { padding-right: 0; }
   [data-slot='list-row'][data-layout='full']:has(> div > [data-slot='row-menu']) { padding-right: 4px; }
   /* Trailing keeps its first column only. */
+  [data-slot='row-trailing-cell']:not(:first-child) { display: none; }
   /* While the attention button shows, it takes the trailing column's room, so the title keeps its own. */
   [data-slot='list-row']:is(:hover, [data-current], :focus-within) [data-slot='row-attention'] + [data-slot='row-trailing'] { display: none; }
-  [data-slot='row-trailing-cell']:not(:first-child) { display: none; }
   /* The "⋯" is always there, a 44 px target; long press opens the same menu. */
   [data-slot='list-row'] [data-slot='row-menu'] { opacity: 1; margin-right: 0; }
   /* Any button: a Hint's trigger renames the slot. */
