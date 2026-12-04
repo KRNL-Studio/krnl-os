@@ -8,7 +8,7 @@ import { menu } from './primitives/menu';
 import { contextMenu, selectionBar } from './primitives/selection';
 import { notFound, pageHeader, projectColour } from './primitives/shell';
 import { empty, queryState, skeleton } from './primitives/states';
-import { agentGlyph, textureField } from './primitives/texture';
+import { agentGlyph, coldStart, textureField } from './primitives/texture';
 
 /**
  * The one registration: every primitive in the order the spec lists them (docs/design/kernel-ui-spec.md 3). A new
@@ -33,4 +33,5 @@ export const GALLERY: GalleryEntry[] = [
   projectColour,
   agentGlyph,
   textureField,
+  coldStart,
 ];
