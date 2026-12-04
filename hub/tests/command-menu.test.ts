@@ -186,6 +186,34 @@ test('G then I goes to the Inbox from anywhere, but never while typing', async (
   }
 });
 
+test('a live workspace update between G and its second key keeps the sequence', async () => {
+  await mount('/w/w1/my-issues', { open: false });
+  await press('g');
+  // The shell re-renders with fresh workspace data, as a live query does.
+  await mount('/w/w1/my-issues', { open: false, w: workspace() });
+  await press('i');
+  expect(where()).toBe('/w/w1/inbox');
+});
+
+test('on a phone the field row has Cancel, which closes the menu, and a placeholder short enough to show', async () => {
+  const real = window.matchMedia;
+  window.matchMedia = ((q: string) => {
+    const list = real.call(window, q);
+    return Object.defineProperty(list, 'matches', { value: true });
+  }) as typeof window.matchMedia;
+  try {
+    await mount('/w/w1/p/p1/issues');
+    expect(input().placeholder).toBe('Search…');
+    const cancel = document.querySelector<HTMLButtonElement>('[data-slot="command-close"]');
+    expect(cancel?.textContent).toBe('Cancel');
+    await act(async () => cancel!.click());
+    await settle();
+    expect(document.querySelector('[data-slot="command-dialog"][data-open]')).toBeNull();
+  } finally {
+    window.matchMedia = real;
+  }
+});
+
 test('C with several projects opens the menu on the New issue step, unless the page took the key', async () => {
   await mount('/w/w1/inbox', { open: false });
   const taken = (e: Event) => e.preventDefault();

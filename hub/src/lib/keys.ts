@@ -107,7 +107,8 @@ type SequenceKey = Pick<KeyboardEvent, 'key' | 'timeStamp' | 'shiftKey'>;
  * and not when a handler happened to run. A key that completes nothing may start a sequence of its own. Shift is
  * never part of one.
  */
-export function sequences<T>(bindings: readonly SequenceBinding<T>[]) {
+export function sequences<T>(source: readonly SequenceBinding<T>[] | (() => readonly SequenceBinding<T>[])) {
+  const list = typeof source === 'function' ? source : () => source;
   const norm = (k: string) => k.toLowerCase();
   let first: { key: string; at: number } | null = null;
   const press = (e: SequenceKey): T | null => {
@@ -116,10 +117,10 @@ export function sequences<T>(bindings: readonly SequenceBinding<T>[]) {
     first = null;
     if (e.shiftKey || key.length !== 1) return null;
     if (held && e.timeStamp - held.at <= SEQUENCE_MS) {
-      const hit = bindings.find((b) => norm(b.keys[0]) === held.key && norm(b.keys[1]) === key);
+      const hit = list().find((b) => norm(b.keys[0]) === held.key && norm(b.keys[1]) === key);
       if (hit) return hit.value;
     }
-    if (bindings.some((b) => norm(b.keys[0]) === key)) first = { key, at: e.timeStamp };
+    if (list().some((b) => norm(b.keys[0]) === key)) first = { key, at: e.timeStamp };
     return null;
   };
   /** Forget a first key: something else took the keyboard. */
@@ -137,12 +138,15 @@ export function sequences<T>(bindings: readonly SequenceBinding<T>[]) {
  */
 export function useKeySequences<T>(bindings: readonly SequenceBinding<T>[], onMatch: (value: T) => void, enabled = true) {
   const latest = useRef(onMatch);
+  // Read at each key, so new bindings (a live workspace update) never drop a G pressed a moment before.
+  const current = useRef(bindings);
   useEffect(() => {
     latest.current = onMatch;
+    current.current = bindings;
   });
   useEffect(() => {
     if (!enabled) return;
-    const seq = sequences(bindings);
+    const seq = sequences(() => current.current);
     const onKey = (e: KeyboardEvent) => {
       if (!plainKey(e)) return seq.reset();
       const hit = seq.press(e);
@@ -152,7 +156,7 @@ export function useKeySequences<T>(bindings: readonly SequenceBinding<T>[], onMa
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [bindings, enabled]);
+  }, [enabled]);
 }
 
 /** What a list does with a key (spec 4.5): J and K or the arrows move, Enter opens, X selects, E edits, H hides. */

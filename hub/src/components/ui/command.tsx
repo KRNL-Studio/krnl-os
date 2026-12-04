@@ -145,6 +145,22 @@ function CommandChip({
   )
 }
 
+/**
+ * "Cancel" at the end of the field row, on a phone only (mobile.css, section 2f). A phone has no Escape key and the
+ * full-screen sheet covers the overlay, so without it the menu could not be closed. The desktop menu has no close
+ * button (spec 4.5).
+ */
+function CommandClose({ children = "Cancel" }: { children?: React.ReactNode }) {
+  return (
+    <DialogPrimitive.Close
+      data-slot="command-close"
+      className="hidden h-11 shrink-0 items-center px-1 text-sm text-muted-foreground select-none"
+    >
+      {children}
+    </DialogPrimitive.Close>
+  )
+}
+
 /** A step the field row is on ("New issue", "Theme"): a quiet label before the field. */
 function CommandStep({ children }: { children: React.ReactNode }) {
   return (
@@ -326,6 +342,7 @@ export {
   CommandDialog,
   CommandInput,
   CommandChip,
+  CommandClose,
   CommandStep,
   CommandList,
   CommandEmpty,

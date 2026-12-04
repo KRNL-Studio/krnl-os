@@ -402,7 +402,11 @@
   [data-slot='command-dialog'] [data-slot='command'] { border-radius: 0 !important; }
   [data-slot='command-dialog'] [data-slot='command-input-wrapper'] { height: 52px; padding: 0 16px; }
   [data-slot='command-dialog'] [data-slot='command-list'] { flex: 1; max-height: none; }
-  [data-slot='command-dialog'] [data-slot='command-item'] { min-height: 44px; }
+  /* Rows grow with their content: a result's title may take two lines over its context (the phone list rule). */
+  [data-slot='command-dialog'] [data-slot='command-item'] { min-height: 44px; height: auto; }
+  [data-slot='command-dialog'] [data-slot='command-item'].search-result { min-height: 60px; column-gap: 12px; }
+  /* No Escape key on a phone, and the sheet covers the overlay: Cancel closes it. */
+  [data-slot='command-close'] { display: inline-flex; margin-right: -4px; }
   [data-slot='command-dialog'] [data-slot='command-shortcut'], [data-slot='command-dialog'] [data-slot='command-footer'] { display: none; }
   /* The chip's remove button keeps its 24 px face; a 44 px square takes the touch. */
   [data-slot='command-chip'] button { position: relative; min-width: 24px; min-height: 24px; }

@@ -36,9 +36,11 @@ import { afterPages, modifierShortcut, plainKey, useKeySequences, type SequenceB
 import { keyLabel, sequenceOf, type ShortcutId } from '@/lib/shortcuts';
 import { errorText } from '@/lib/errors';
 import { useSidebar } from '@/components/ui/sidebar';
+import { useIsMobile } from '@/hooks/use-mobile';
 import {
   Command,
   CommandChip,
+  CommandClose,
   CommandDialog,
   CommandEmpty,
   CommandFooter,
@@ -302,6 +304,8 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
   const { openShortcuts } = useShellActions();
   const local = useLocality() === 'local';
   const registered = useRegisteredSuggestions();
+  // A phone's field row also holds Cancel, so its placeholders are short enough never to be cut.
+  const phone = useIsMobile();
 
   const [page, setPage] = useState<Page>(start);
   const [q, setQ] = useState('');
@@ -613,18 +617,20 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
       }}
     >
       <CommandInput
-        placeholder={step?.placeholder ?? 'Search or type a command…'}
+        placeholder={phone ? (step ? 'Choose…' : 'Search…') : (step?.placeholder ?? 'Search or type a command…')}
         value={q}
         onValueChange={setQ}
         onKeyDown={onKeyDown}
         lead={step && <CommandStep>{step.step}</CommandStep>}
         trail={
-          page === 'root' &&
-          scope && (
-            <CommandChip onRemove={() => setScoped(false)} removeLabel={`Search everywhere, not only in ${scope.project.name}`}>
-              in {scope.project.name}
-            </CommandChip>
-          )
+          <>
+            {page === 'root' && scope && (
+              <CommandChip onRemove={() => setScoped(false)} removeLabel={`Search everywhere, not only in ${scope.project.name}`}>
+                in {scope.project.name}
+              </CommandChip>
+            )}
+            <CommandClose />
+          </>
         }
       />
       <CommandList>
