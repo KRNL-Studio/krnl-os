@@ -6,7 +6,7 @@ import { CrumbMark } from '@/components/ui/breadcrumb';
 import { Empty } from '@/components/ui/empty';
 import { List, ListGroup, ListRow } from '@/components/ui/list-row';
 import { ListSkeleton } from '@/components/ui/skeleton';
-import { PageHeader } from '@/shell/PageHeader';
+import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { QueryState } from '@/shell/QueryState';
 import { markColour } from '@/shell/projectColour';
 import { useWorkspace } from '@/shell/workspace';
@@ -37,7 +37,7 @@ const PHONE_COLUMNS = ['56px'];
 /** Wide enough for "Overdue · 12 Dec". */
 const TRAIL = ['112px'];
 
-/** Every issue assigned to the viewer, across projects (spec 7, My issues). */
+/** Every issue assigned to the viewer, across projects (spec 7, My issues): a `list` column, grouped by status. */
 export function MyIssues() {
   const w = useWorkspace();
   const mobile = useIsMobile();
@@ -49,26 +49,15 @@ export function MyIssues() {
       <QueryState
         data={rows}
         skeleton={
-          <div className="pb-16">
-            <ListSkeleton
-              layout="full"
-              group
-              columns={mobile ? PHONE_COLUMNS : COLUMNS}
-              trailingColumns={TRAIL}
-              rows={10}
-            />
-          </div>
+          <PageBody width="list">
+            <ListSkeleton group columns={mobile ? PHONE_COLUMNS : COLUMNS} trailingColumns={TRAIL} rows={10} />
+          </PageBody>
         }
         empty={<Empty line="Nothing assigned to you" />}
       >
         {(data) => (
-          <div className="pb-16">
-            <List
-              aria-label="My issues"
-              layout="full"
-              columns={mobile ? PHONE_COLUMNS : COLUMNS}
-              trailingColumns={TRAIL}
-            >
+          <PageBody width="list">
+            <List aria-label="My issues" columns={mobile ? PHONE_COLUMNS : COLUMNS} trailingColumns={TRAIL}>
               {groupMine(data).flatMap((g) => [
                 <ListGroup
                   key={`g-${g.status}`}
@@ -109,7 +98,7 @@ export function MyIssues() {
                     ))),
               ])}
             </List>
-          </div>
+          </PageBody>
         )}
       </QueryState>
     </div>

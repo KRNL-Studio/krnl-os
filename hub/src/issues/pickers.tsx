@@ -147,7 +147,7 @@ export function AssigneePicker({
       <DropdownMenu open={open} onOpenChange={setOpen}>
         {label ? (
           <DropdownMenuTrigger disabled={disabled} render={<Button size="sm" variant="ghost" />}>
-            {label}
+            <UserRound /> {label}
           </DropdownMenuTrigger>
         ) : (
           <DropdownMenuTrigger

@@ -20,7 +20,7 @@ import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
 import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { Avatar } from '@/shell/Avatar';
-import { useWorkspace } from '@/shell/workspace';
+import { atLeast, useWorkspace } from '@/shell/workspace';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { errorText } from '@/lib/errors';
 import { copyText } from '@/lib/clipboard';
@@ -107,7 +107,8 @@ export function IssuesPage() {
   const { projectId } = useParams();
   const mobile = useIsMobile();
   const w = useWorkspace();
-  const projectName = w.projects.find((p) => p.project._id === projectId)?.project.name;
+  const entry = w.projects.find((p) => p.project._id === projectId);
+  const projectName = entry?.project.name;
   const [closedLimit, setClosedLimit] = useState(CLOSED_PAGE);
   const { filters, set, replace, clearFilters } = useIssueView();
   const [view, setView] = useState<View>(savedView);
@@ -215,6 +216,9 @@ export function IssuesPage() {
   };
 
   const canEdit = !!data?.canEdit;
+  // While the list loads, the header already shows New issue when the project lets this person edit issues, so
+  // Filter and Display do not jump left when the answer comes.
+  const canCreate = data === undefined ? !!entry && atLeast(entry.perms.issues, 'edit') : canEdit;
   const listKeys = view === 'list' && shown.length > 0;
   useListKeys(
     {
@@ -301,7 +305,7 @@ export function IssuesPage() {
             }
             view={{ 'value': view, 'onValueChange': setView, 'items': VIEWS, 'iconOnly': true, 'aria-label': 'View' }}
             action={
-              canEdit
+              canCreate
                 ? { label: 'New issue', icon: Plus, shortcut: 'issue.new', onClick: () => setCreating('todo') }
                 : undefined
             }
@@ -327,7 +331,6 @@ export function IssuesPage() {
               columns={mobile ? ['56px'] : LEAD}
               trailingColumns={mobile ? ['20px'] : TRAIL}
               rows={12}
-              className="pt-2"
             />
           ))
         ) : data === null ? (
@@ -388,7 +391,7 @@ export function IssuesPage() {
         )}
       </div>
       {(working || selecting) && (
-        <div className="selection-dock">
+        <div className="selection-dock issues-dock">
           {working ? (
             <BulkJobBar job={bulk.job} />
           ) : (

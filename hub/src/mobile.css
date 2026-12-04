@@ -286,6 +286,9 @@
   .project-row .project-issue-title { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
   [data-header-actions] > .folder-filter { max-width: 132px; }
   .phone-add-issue, .phone-agent-run, .phone-fit-map { width: auto; gap: 4px; padding-inline: 8px; }
+  /* The selection dock spans the panel on a phone, 8 px in from each side, above the safe area. */
+  .issues-dock { padding-inline: 8px; }
+  .issues-dock > .selection-bar { max-width: none; }
   /* The board scrolls a column at a time. */
   .issue-board { scroll-snap-type: x mandatory; scroll-padding-inline: 12px; overscroll-behavior-x: contain; }
   .issue-board > section { scroll-snap-align: start; width: min(280px, calc(100vw - 48px)); }

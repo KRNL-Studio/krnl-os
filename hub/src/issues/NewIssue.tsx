@@ -176,11 +176,11 @@ export function NewIssueDialog({
           {who?.kind === 'agent' && (
             <p className="px-5 pb-3 text-xs text-subtle-foreground">Assigning {who.name} hands it the work</p>
           )}
-          <div className="flex items-center justify-between gap-2 border-t border-border px-4 py-3">
+          <div className="flex items-center justify-between gap-2 border-t border-border px-5 py-4">
             <label className="flex items-center gap-2 text-sm text-muted-foreground">
               <Switch checked={more} onCheckedChange={(on) => setMore(on === true)} /> Create more
             </label>
-            <Button type="submit" size="sm" disabled={!title.trim() || busy}>
+            <Button type="submit" disabled={!title.trim() || busy}>
               Create issue
               <Kbd className="max-md:hidden">{isMac ? '⌘' : 'Ctrl'}↵</Kbd>
             </Button>
