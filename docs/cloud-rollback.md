@@ -23,8 +23,8 @@ database only when its contents are wrong.
 
 | What went wrong | Do this |
 |---|---|
-| The new image misbehaves, and its commit added no file under `krnl/crates/krnl-cloud/migrations/` | [Roll the image back](#roll-the-image-back) |
-| The new image added a migration | Roll forward with a fix. An older build refuses a newer database ("the control database needs a newer build"), so going back means [restoring the database](#restore-the-control-database) from before the deploy too, and losing what was written since |
+| The new image misbehaves, and no file under `krnl/crates/krnl-cloud/migrations/` changed between the release you roll back to and the one running (`git diff <good commit>..<running commit> --stat -- krnl/crates/krnl-cloud/migrations`). Check the whole range, not only the last commit: the bad deploy may hold several commits, and the last good release may be older than the previous one | [Roll the image back](#roll-the-image-back) |
+| A migration landed in that range | Roll forward with a fix. An older build refuses a newer database ("the control database needs a newer build"), so going back means [restoring the database](#restore-the-control-database) from before the deploy too, and losing what was written since |
 | A secret or setting is wrong | [Fix the setting](#fix-a-setting) |
 | Billing misbehaves | [Turn billing off](#turn-billing-and-provisioning-off) |
 | The control database is damaged or wrong | [Restore the control database](#restore-the-control-database) |

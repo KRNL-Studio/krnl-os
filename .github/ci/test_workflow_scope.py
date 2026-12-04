@@ -382,7 +382,8 @@ class CloudImageWorkflowTests(unittest.TestCase):
             "krnl/Dockerfile.cloud.dockerignore": True,
             "fly.cloud.toml": True,
             "krnl/tools/cloud-smoke.mjs": True,
-            "krnl/Cargo.lock": True,
+            "krnl/Cargo.lock": False,
+            "krnl/rust-toolchain.toml": False,
             "fly.toml": False,
             "krnl/Dockerfile.serve": False,
             "hub/src/app/App.tsx": False,
@@ -390,6 +391,12 @@ class CloudImageWorkflowTests(unittest.TestCase):
         }.items():
             with self.subTest(path=path):
                 self.assertEqual(matches_paths(path, patterns), expected)
+
+    def test_main_rebuilds_after_a_dependency_or_toolchain_bump(self):
+        patterns = read_workflow(self.NAME)["on"]["push"]["paths"]
+        for path in ("krnl/Cargo.lock", "krnl/rust-toolchain.toml", "krnl/crates/krnl-cloud/src/lib.rs"):
+            with self.subTest(path=path):
+                self.assertTrue(matches_paths(path, patterns))
 
 
 if __name__ == "__main__":

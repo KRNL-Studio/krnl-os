@@ -36,8 +36,10 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} CARGO_TERM_COLOR=never
 # Fly's remote builder has 4 GB and no swap. The same settings as krnl/Dockerfile.serve keep the
-# krnl-api dependency under that.
-ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=2
+# krnl-api dependency under that. A builder with more memory, such as the CI guest, passes a
+# larger CARGO_BUILD_JOBS with --build-arg.
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 WORKDIR /src/krnl
 COPY krnl/ ./
 # The one file outside krnl/ the build compiles in (include_str! in
@@ -71,7 +73,13 @@ COPY --chmod=0755 <<'EOF' /usr/local/bin/krnl-entrypoint
 set -eu
 if [ "$*" = krnl-cloud ] && [ -e /data/krnl-cloud.hold ]; then
   echo "krnl-entrypoint: /data/krnl-cloud.hold is present, so krnl-cloud is not running. Remove it and restart the machine to serve again." >&2
-  exec sleep infinity
+  # Wait in this shell, not in `sleep`: as PID 1 under Docker, a process without its own handler
+  # ignores SIGINT and SIGTERM, and every stop would wait for SIGKILL.
+  trap 'exit 0' INT TERM
+  while :; do
+    sleep 3600 &
+    wait $! || true
+  done
 fi
 if [ "$(id -u)" = 0 ]; then
   chown krnl:krnl /data

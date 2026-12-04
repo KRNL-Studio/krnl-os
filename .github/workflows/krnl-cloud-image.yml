@@ -9,12 +9,12 @@ on:
       - 'krnl/crates/krnl-cloud/**'
       - 'krnl/Dockerfile.cloud'
       - 'krnl/Dockerfile.cloud.dockerignore'
-      - 'krnl/Cargo.lock'
-      - 'krnl/rust-toolchain.toml'
       - 'krnl/tools/cloud-smoke.mjs'
       - 'krnl/tools/cloud-smoke.test.mjs'
       - 'fly.cloud.toml'
       - '.github/workflows/krnl-cloud-image.yml'
+  # A dependency or toolchain bump rebuilds the image only once it lands on main, so pull requests
+  # that touch only those do not hold the shared runner for a cold image build.
   push:
     branches: [main]
     paths:
@@ -83,6 +83,7 @@ jobs:
           sudo docker buildx build --load \
             --file krnl/Dockerfile.cloud \
             --build-arg KRNL_BUILD_COMMIT="$GITHUB_SHA" \
+            --build-arg CARGO_BUILD_JOBS="$(nproc)" \
             --tag "$IMAGE" .
           sudo docker image inspect "$IMAGE" --format 'size {{.Size}} bytes, user "{{.Config.User}}", stop {{.Config.StopSignal}}'
       - name: Start it with throwaway settings
@@ -115,11 +116,30 @@ jobs:
           # The hold file the rollback runbook uses: the container starts, the control plane does not.
           sudo docker exec "$CONTAINER" touch /data/krnl-cloud.hold
           sudo docker restart -t 30 "$CONTAINER"
-          held=$(sudo docker exec "$CONTAINER" cat /proc/1/cmdline | tr '\0' ' ')
-          test "$held" = 'sleep infinity ' || { echo "held container runs: $held"; exit 1; }
+          sudo docker exec "$CONTAINER" test -e /data/krnl-cloud.hold
+          # Wait for the entrypoint to say it is holding, then check nothing else started.
+          held=no
+          for _ in $(seq 60); do
+            if sudo docker logs "$CONTAINER" 2>&1 | grep -F 'krnl-cloud.hold is present' >/dev/null; then
+              held=yes; break
+            fi
+            sleep 1
+          done
+          test "$held" = yes || { sudo docker logs "$CONTAINER"; echo "the entrypoint never held"; exit 1; }
+          running=$(sudo docker exec "$CONTAINER" sh -c 'cat /proc/[0-9]*/comm 2>/dev/null || true')
+          if printf '%s\n' "$running" | grep -qx krnl-cloud; then
+            echo "krnl-cloud runs while held"; exit 1
+          fi
+          if curl -fsS -H 'Host: app.krnlcloud.test' http://127.0.0.1:18080/healthz; then
+            echo "a held container answers"; exit 1
+          fi
           sudo docker exec "$CONTAINER" test -s /data/control.db
           sudo docker exec "$CONTAINER" rm /data/krnl-cloud.hold
-          sudo docker restart -t 30 "$CONTAINER"
+          # A held container stops on SIGINT at once and exits 0. SIGKILL after the timeout gives 137.
+          sudo docker stop -t 30 "$CONTAINER"
+          code=$(sudo docker inspect -f '{{.State.ExitCode}}' "$CONTAINER")
+          test "$code" = 0 || { echo "held container exit code $code"; exit 1; }
+          sudo docker start "$CONTAINER"
           curl -fsS --retry 60 --retry-delay 1 --retry-all-errors -H 'Host: app.krnlcloud.test' http://127.0.0.1:18080/healthz
           echo
           sudo docker stop -t 30 "$CONTAINER"

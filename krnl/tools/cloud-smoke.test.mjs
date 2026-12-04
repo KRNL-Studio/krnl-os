@@ -107,6 +107,15 @@ test('a different running commit fails the health check', async (t) => {
   assert.match(health.detail, /expected fff0000/);
 });
 
+test('a short running commit does not match a longer expected one', async (t) => {
+  const server = await fakeControlPlane(t, (req, answer) => {
+    if (req.url === '/healthz') answer.body = answer.body.replace('abc1234def', 'abc12');
+  });
+  const [health] = await run(options(server.connect, { commit: 'abc1234' }));
+  assert.equal(health.ok, false);
+  assert.match(health.detail, /running commit "abc12", expected abc1234/);
+});
+
 test('an unreachable control plane fails rather than hangs', async () => {
   const results = await run(options('127.0.0.1:9'));
   assert.ok(results.length > 0 && results.every((r) => !r.ok));

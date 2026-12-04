@@ -122,7 +122,9 @@ export function checks(options, send = request) {
         expect(header(res, 'cache-control') === 'no-store', 'health is cacheable');
         if (options.commit) {
           expect(
-            typeof body.commit === 'string' && (body.commit.startsWith(options.commit) || options.commit.startsWith(body.commit)),
+            // The given commit is at least 7 characters. The running one must be it or start with it, so
+            // a short or partial running commit never matches a longer SHA that happens to start with it.
+            typeof body.commit === 'string' && body.commit.startsWith(options.commit),
             `running commit ${JSON.stringify(body.commit)}, expected ${options.commit}`,
           );
         }

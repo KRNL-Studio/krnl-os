@@ -93,7 +93,7 @@ without a commit, so they are kept with the secrets.
 | `KRNL_CLOUD_OPERATOR_TOKEN` | Bearer token for `/api/operator/ops` and telemetry. Without it those answer 404 | A random token (`openssl rand -hex 32`), into VaultOS |
 | `KRNL_CLOUD_RESEND_API_KEY` | Customer email. Without it, notices queue | Resend, after verifying the sending domain `krnl.studio` |
 
-**Control database backups** (all four or none; partial settings stop the start)
+**Control database backups** (off when none of the seven `KRNL_CLOUD_OPS_` names below is set. Setting any one of them, even an optional one, turns backups on and then needs the four required ones, or the start stops)
 
 | Name | What it is for | Where the value comes from |
 |---|---|---|
@@ -101,6 +101,7 @@ without a commit, so they are kept with the secrets.
 | `KRNL_CLOUD_OPS_S3_BUCKET` | Snapshots every 15 minutes, 96 kept | The dedicated operations bucket (not the escrow bucket: the start refuses that) |
 | `KRNL_CLOUD_OPS_S3_ACCESS_KEY_ID`, `KRNL_CLOUD_OPS_S3_SECRET_ACCESS_KEY` | Access to that bucket only | An R2 API token: Object Read & Write, that bucket only |
 | `KRNL_CLOUD_OPS_S3_REGION`, `KRNL_CLOUD_OPS_S3_PREFIX` | Optional | Defaults `auto` and the bucket root |
+| `KRNL_CLOUD_OPS_BACKUP_INTERVAL_SECS` | Optional, for tests only. Seconds between snapshots, 1 to 86400 | Leave it unset in production: the default is 900 (15 minutes) |
 
 **Billing** (with `KRNL_CLOUD_DODO_MODE=live`; test mode reads the same names with `_TEST_`)
 
@@ -249,6 +250,11 @@ fly logs --config fly.cloud.toml --no-tail
 
 The log says `KRNL Cloud listening on 0.0.0.0:8080`, and `fly status` shows the `/healthz` check
 passing. A configuration error stops the start with a message naming the setting.
+
+The ops counters count health answers like any other request. The Fly check sends the dashboard
+Host header, so a failing check adds to `server_errors` only. A check that reaches `/healthz` on a
+bare IP address counts as workspace traffic, so its 503s also add to `route_failures`. Point any
+other monitor at `https://app.krnlcloud.app/healthz`, not at the machine's address.
 
 ### 4. DNS and certificates
 
