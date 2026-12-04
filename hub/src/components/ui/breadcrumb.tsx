@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { ArrowLeft, ChevronRight } from 'lucide-react';
+import { ArrowLeft, ChevronRight, type LucideIcon } from 'lucide-react';
 import { Link } from 'react-router';
 import { cn } from '@/lib/utils';
 
@@ -7,6 +7,11 @@ export type Crumb = {
   label: ReactNode;
   /** Where the crumb goes. The last crumb is the current page and is not a link. */
   to?: string;
+  /** The spec's name for `to` (docs/design/kernel-ui-spec.md 3.3). Either works until wave 2a settles on one. */
+  href?: string;
+  /** A project crumb's 8 px mark (through markColour). Drawn from wave 2a. */
+  markColour?: string;
+  icon?: LucideIcon;
   /** A short last crumb read whole, such as an issue key: it is never cut short, and the crumb before it gives way. */
   whole?: boolean;
 };
@@ -24,7 +29,8 @@ export function Breadcrumb({ items, className, headless }: { items: Crumb[]; cla
   return (
     <nav aria-label="Breadcrumb" className={cn('min-w-0', className)}>
       <ol className="flex min-w-0 items-center gap-1 text-sm">
-        {items.map((c, i) => {
+        {items.map((crumb, i) => {
+          const c = crumb.href && !crumb.to ? { ...crumb, to: crumb.href } : crumb;
           const current = i === last && !headless;
           const parent = i === last - 1;
           return (

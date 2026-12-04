@@ -37,7 +37,7 @@ export function Avatar({
 }) {
   const px = avatarPx(size);
   if (url && !agent) {
-    return <img src={url} alt="" className={cn('shrink-0 rounded-full object-cover', className)} style={{ width: px, height: px }} />;
+    return <img data-slot="avatar" src={url} alt="" className={cn('shrink-0 rounded-full object-cover', className)} style={{ width: px, height: px }} />;
   }
   const initials = name
     .split(/[\s@._-]+/)
@@ -48,6 +48,7 @@ export function Avatar({
   const style = { width: px, height: px, '--h': hueOf(name) } as CSSProperties;
   return (
     <span
+      data-slot="avatar"
       aria-hidden
       className={cn(
         // Initials are 10 px in the 16 and 20 px avatars and 12 px in the 24 and 32 px ones. Before leading-none,
