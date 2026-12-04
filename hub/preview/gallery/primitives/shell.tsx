@@ -23,7 +23,6 @@ export const pageHeader: GalleryEntry = {
   name: 'PageHeader, PageBody, PageSection',
   source: 'shell/PageHeader.tsx',
   owner: '2a',
-  stub: true,
   render: () => (
     <Frame>
       <PageHeader
