@@ -248,8 +248,8 @@ describe('Empty', () => {
     const empty = rect(488, 76, 704, 400);
     const line = rect(800, 364, 80, 18);
     expect(fieldBox(empty, line, panel, body)).toEqual({ left: -240, top: -24, width: 1184, height: 312 });
-    // No page body: from the panel's top.
-    expect(fieldBox(empty, line, panel, null)).toEqual({ left: -240, top: -68, width: 1184, height: 356 });
+    // No page body (NotFound, straight under the header): from the Empty's own top, never under the header.
+    expect(fieldBox(empty, line, panel, null)).toEqual({ left: -240, top: 0, width: 1184, height: 288 });
     // A line above the body's top never gives a negative field.
     expect(fieldBox(empty, rect(0, 30, 10, 10), panel, body).height).toBe(0);
   });

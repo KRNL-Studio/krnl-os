@@ -44,11 +44,13 @@ const BODY = '[data-slot=page-body]';
 type Box = { left: number; top: number; width: number; height: number };
 
 /**
- * The field's box relative to the Empty: from the top of the page body (or the panel) to the line, across the whole
- * panel. Pure, so the geometry is tested without a layout engine.
+ * The field's box relative to the Empty: from the top of the page body to the line, across the whole panel. With no
+ * page body (NotFound puts its Empty straight under the header) the field starts at the Empty's own top, so it never
+ * sits under the header, where the header's ground would hide its densest corner. Pure, so the geometry is tested
+ * without a layout engine.
  */
 export function fieldBox(empty: DOMRect, line: DOMRect, panel: DOMRect, body: DOMRect | null): Box {
-  const top = Math.max(panel.top, body?.top ?? panel.top);
+  const top = Math.max(panel.top, body?.top ?? empty.top);
   return {
     left: panel.left - empty.left,
     top: top - empty.top,
