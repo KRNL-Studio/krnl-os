@@ -450,6 +450,14 @@ impl App {
         Ok(())
     }
 
+    /// The desktop window came to the front (`true`) or went to the background. The GitHub poller stops after a
+    /// while in the background and catches up when the window is back (`functions::github_poll`).
+    pub fn github_window_focus(&self, focused: bool) {
+        if let Some(device) = &self.github_device {
+            device.poll.focus(focused, functions::now_ms());
+        }
+    }
+
     /// Install the shell's way to show one of this core's pages, named by its relative URL, in the app's
     /// window, brought to the front; false when it cannot open the page. Install before sharing or serving this
     /// App. An MCP connection request a browser opens is shown there (`mcp_handoff`); with none installed,
@@ -1289,6 +1297,7 @@ pub fn serve_on_until(
     app.port.set(port).ok();
     scheduler::start(&app);
     storage::start_offloader(&app);
+    functions::github_poll::start(&app);
     let router = router(app.clone());
     let stopping = async move {
         tokio::select! {

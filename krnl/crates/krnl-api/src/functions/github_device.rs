@@ -334,6 +334,8 @@ pub(crate) struct Device {
     open_browser: fn(&str) -> bool,
     // Also serializes refresh, account confirmation, disconnect and credential-backed actions.
     flow: Mutex<Option<Flow>>,
+    /// Asks GitHub what changed in the connected repositories, with this credential (github_poll.rs).
+    pub(crate) poll: super::github_poll::Poller,
 }
 
 impl Device {
@@ -349,6 +351,7 @@ impl Device {
             keychain: Box::new(keychain),
             open_browser,
             flow: Mutex::default(),
+            poll: Default::default(),
         }
     }
 
@@ -536,6 +539,11 @@ impl Device {
             Command::Start => return self.start(ctx, owner),
             Command::Poll { id } => return self.poll(ctx, owner, &id),
             Command::UseToken { token } => return self.use_token(ctx, owner, &token),
+            Command::PollStatus => return self.poll.status(ctx, &owner.project, super::now_ms()),
+            Command::PollNow => {
+                self.poll.kick();
+                return self.poll.status(ctx, &owner.project, super::now_ms());
+            }
             _ => {}
         }
         let mut slot = self.flow.lock().expect("GitHub state");
@@ -594,9 +602,14 @@ impl Device {
                 self.save(record)?;
                 let connected = json!({ "state": "connected", "login": record.account.login });
                 *slot = None;
+                self.poll.kick();
                 return Ok(connected);
             }
-            Command::Start | Command::Poll { .. } | Command::UseToken { .. } => unreachable!(),
+            Command::Start
+            | Command::Poll { .. }
+            | Command::UseToken { .. }
+            | Command::PollStatus
+            | Command::PollNow => unreachable!(),
         }
         self.idle(&owner.owner)
     }
@@ -631,6 +644,7 @@ impl Device {
         let via = Via::Token { kind: TokenTag::Token, token: Some(token.to_owned()) };
         self.save(&Record { owner: owner.owner, account, via })?;
         *slot = None;
+        self.poll.kick();
         let mut view = json!({ "state": "connected", "login": login, "via": "token" });
         self.describe(&mut view);
         Ok(view)
@@ -780,13 +794,27 @@ fn read_account(out: &Outbound, token: &str, timeout: Duration) -> AppResult<Acc
 enum Command {
     Status,
     Start,
-    Poll { id: String },
-    Open { id: String },
-    Confirm { id: String },
-    Cancel { id: String },
+    Poll {
+        id: String,
+    },
+    Open {
+        id: String,
+    },
+    Confirm {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
     Disconnect,
     Install,
-    UseToken { token: String },
+    UseToken {
+        token: String,
+    },
+    /// When the poller last read each of the project's repositories, and why it is paused (github_poll.rs).
+    PollStatus,
+    /// Read GitHub now, then answer as `PollStatus`.
+    PollNow,
 }
 
 #[derive(Deserialize)]
