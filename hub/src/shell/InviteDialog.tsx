@@ -15,6 +15,7 @@ import { useCopy } from '@/lib/clipboard';
 import { INVITE_DEFAULTS, INVITE_EXPIRY, INVITE_USES } from './access';
 import { PermsEditor } from './PermsEditor';
 import { useWorkspace } from './workspace';
+import { agentInviteIntro, agentInviteMessage, isLocalOrigin } from './agentInvite';
 
 export function InviteDialog({
   open,
@@ -108,11 +109,13 @@ export function InviteDialog({
           </DialogTitle>
           <DialogDescription>
             {agentInvite
-              ? `Send this to ${agentInvite.name}. It joins as its own agent with no sign-in.`
+              ? isLocalOrigin(window.location.origin)
+                ? `Give this to ${agentInvite.name} on this computer. It joins as its own agent with no sign-in.`
+                : `Send this to ${agentInvite.name}. It joins as its own agent with no sign-in.`
               : made
                 ? `Anyone who enters this code joins ${roomName}. Share it however you like.`
                 : who === 'agent'
-                  ? 'An agent (a hosted bot, an assistant with its own computer) joins with its own key. No account or sign-in.'
+                  ? agentInviteIntro(window.location.origin)
                   : 'Make a code. Whoever enters it gets in with the access you choose.'}
           </DialogDescription>
         </DialogHeader>
@@ -136,7 +139,7 @@ export function InviteDialog({
                 id="invite-agent-name"
                 value={agentName}
                 maxLength={60}
-                placeholder="Grok"
+                placeholder={isLocalOrigin(window.location.origin) ? 'My script' : 'Grok'}
                 onChange={(e) => setAgentName(e.target.value)}
               />
               <p className="text-xs text-muted-foreground">How it shows up in chat, issues and docs.</p>
@@ -256,22 +259,7 @@ function AgentInviteReady({
 }) {
   const status = useQuery(api.keys.pairing, { pairingId: invite.pairingId });
   const { copied, copy } = useCopy();
-  const origin = window.location.origin;
-  const device = invite.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'agent';
-  const message = [
-    `You're invited to the KRNL OS workspace "${workspace}" as the agent "${invite.name}". No sign-in or account is needed.`,
-    '',
-    '1. Get your key (one-time code, valid for 15 minutes):',
-    `   POST ${origin}/api/pair`,
-    '   Content-Type: application/json',
-    `   {"code":"${invite.code}","device":"${device}"}`,
-    `   If you only have a browser, open ${origin}/agent/join.html#${invite.code} and press "Get my key".`,
-    '',
-    `2. The reply has your key and how to connect: the MCP server ${origin}/api/mcp with the header`,
-    '   "Authorization: Bearer <key>", or the HTTP API. Keep the key secret.',
-    '',
-    `3. Start with checkin, as "${invite.name}".`,
-  ].join('\n');
+  const message = agentInviteMessage({ origin: window.location.origin, workspace, name: invite.name, code: invite.code });
   const state = status?.state ?? 'waiting';
   return (
     <div className="min-w-0 space-y-3 py-2">

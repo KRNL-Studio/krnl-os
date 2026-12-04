@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Check, CircleAlert, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -13,7 +13,7 @@ import { PermsEditor } from '@/shell/PermsEditor';
 import { PRESETS, type Perms } from '@/shell/access';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
-import { setupCommand } from './setupCommand';
+import { fetchKitKey, setupCommand } from './setupCommand';
 
 // The agent API is served from this origin.
 const SITE = import.meta.env.VITE_ATLAS_API_URL || window.location.origin;
@@ -29,7 +29,16 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   const [os, setOs] = useState<'unix' | 'windows'>(/Windows/i.test(navigator.userAgent) ? 'windows' : 'unix');
   const status = useQuery(api.keys.pairing, pairing ? { pairingId: pairing.id } : 'skip');
-  const command = pairing ? setupCommand({ origin: window.location.origin, api: SITE, code: pairing.code, os }) : '';
+  // KRNL OS on this computer vouches for the kit it ships with a key of its own; the command carries it.
+  const [kitKey, setKitKey] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    void fetchKitKey(window.location.origin).then((k) => live && setKitKey(k));
+    return () => {
+      live = false;
+    };
+  }, []);
+  const command = pairing ? setupCommand({ origin: window.location.origin, api: SITE, code: pairing.code, os, kitKey }) : '';
   const connected = status?.state === 'connected';
 
   return (

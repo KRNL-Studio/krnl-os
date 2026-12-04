@@ -24,6 +24,7 @@ import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { SummonDialog } from './SummonDialog';
 import { ConnectDevice } from './ConnectDevice';
+import { kitManifestPath, kitUpdateCommand } from './setupCommand';
 import { NewAgent } from './NewAgent';
 import { DeviceRunLimits, HeldRuns } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
@@ -512,12 +513,13 @@ function devicesOf(agents: Member[]): Device[] {
   });
 }
 
-/** The newest agent kit, as published next to the site at deploy (scripts/kit-sign.mjs); null until known. */
+/** The newest agent kit, as published next to the site at deploy (scripts/kit-sign.mjs), or as a core on this
+ *  computer signs the kit it ships (kit-local.json); null until known. */
 function useLatestKit() {
   const [latest, setLatest] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
-    fetch('/agent/kit.json', { cache: 'no-store' })
+    fetch(kitManifestPath(window.location.origin), { cache: 'no-store' })
       .then((r) => (r.ok ? (r.json() as Promise<{ version?: unknown }>) : null))
       .then((k) => {
         if (live && typeof k?.version === 'string') setLatest(k.version);
@@ -530,8 +532,6 @@ function useLatestKit() {
   return latest;
 }
 
-const UPDATE_SH = 'curl -fsSL https://os.krnl.studio/agent/update.sh | sh';
-const UPDATE_PS1 = '& ([scriptblock]::Create((irm https://os.krnl.studio/agent/setup.ps1))) -Update';
 const PROJECTS_SH = 'node ~/.atlas/atlas-runner.mjs --projects <folder>';
 const PROJECTS_PS1 = 'node "$env:USERPROFILE\\.atlas\\atlas-runner.mjs" --projects <folder>';
 const Command = ({ text }: { text: string }) => <code className="font-mono break-all text-foreground">{text}</code>;
@@ -556,6 +556,9 @@ function DeviceRow({
   const behind = needsUpdate || (!!s.kit && !!latest && s.kit !== latest);
   const updating = behind && !!s.updateRequestedAt && now - s.updateRequestedAt < UPDATE_WAIT_MS;
   const update = () => void request({ memberId: device.hosts[0].member._id }).catch((e) => toast.error(errorText(e)));
+  // A device is paired with the KRNL OS whose Agents page lists it: this one, whatever its address.
+  const updateSh = kitUpdateCommand({ origin: window.location.origin, os: 'unix' });
+  const updatePs1 = kitUpdateCommand({ origin: window.location.origin, os: 'windows' });
   return (
     <div className="agent-list-row flex items-center gap-3 px-3 py-2.5">
       <span className="min-w-0 flex-1">
@@ -571,18 +574,18 @@ function DeviceRow({
             To update the kit manually,{' '}
             {s.platform === 'win32' ? (
               <>
-                in PowerShell, run <Command text={UPDATE_PS1} /> once
+                in PowerShell, run <Command text={updatePs1} /> once
               </>
             ) : (
               <>
-                run <Command text={UPDATE_SH} /> once
+                run <Command text={updateSh} /> once
               </>
             )}
             {/* Runners this old do not say which platform they are on, so name both. */}
             {!s.platform && (
               <>
                 {' '}
-                (on Windows, in PowerShell: <Command text={UPDATE_PS1} />)
+                (on Windows, in PowerShell: <Command text={updatePs1} />)
               </>
             )}
           </span>
