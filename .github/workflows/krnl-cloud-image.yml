@@ -107,11 +107,21 @@ jobs:
           fi
       - name: Smoke it as the edge would reach it
         run: node krnl/tools/cloud-smoke.mjs --domain krnlcloud.test --connect 127.0.0.1:18080 --commit "$GITHUB_SHA"
-      - name: It runs as krnl, keeps its database on the volume and stops cleanly
+      - name: It runs as krnl, keeps its database on the volume, holds and stops cleanly
         run: |
           uid=$(sudo docker exec "$CONTAINER" awk '/^Uid:/ { print $2 }' /proc/1/status)
           test "$uid" = 10001 || { echo "runs as uid $uid"; exit 1; }
           sudo docker exec "$CONTAINER" test -s /data/control.db
+          # The hold file the rollback runbook uses: the container starts, the control plane does not.
+          sudo docker exec "$CONTAINER" touch /data/krnl-cloud.hold
+          sudo docker restart -t 30 "$CONTAINER"
+          held=$(sudo docker exec "$CONTAINER" cat /proc/1/cmdline | tr '\0' ' ')
+          test "$held" = 'sleep infinity ' || { echo "held container runs: $held"; exit 1; }
+          sudo docker exec "$CONTAINER" test -s /data/control.db
+          sudo docker exec "$CONTAINER" rm /data/krnl-cloud.hold
+          sudo docker restart -t 30 "$CONTAINER"
+          curl -fsS --retry 60 --retry-delay 1 --retry-all-errors -H 'Host: app.krnlcloud.test' http://127.0.0.1:18080/healthz
+          echo
           sudo docker stop -t 30 "$CONTAINER"
           code=$(sudo docker inspect -f '{{.State.ExitCode}}' "$CONTAINER")
           test "$code" = 0 || { sudo docker logs "$CONTAINER"; echo "exit code $code"; exit 1; }
