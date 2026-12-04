@@ -63,11 +63,18 @@ export function DevmodePage() {
           issues in this project can connect.
         </p>
         {onThisComputer(window.location.origin) && (
-          <p role="note" className="rounded-lg bg-muted px-3 py-2 text-base text-muted-foreground">
-            This KRNL OS runs on this computer, at {window.location.host}. The snippet and the Test panel work only
-            for apps you open in a browser on this computer, such as one running at http://localhost:5173. Nobody
-            else can reach them.
-          </p>
+          <div role="note" className="space-y-1 rounded-lg bg-muted px-3 py-2 text-base text-muted-foreground">
+            <p>
+              This KRNL OS runs on this computer, at {window.location.host}. The snippet and the Test panel work only
+              for apps that run on this computer too, such as one at http://localhost:5173, opened in a browser here.
+              Nobody else can reach them.
+            </p>
+            <p>
+              For the Test panel, give the app's dev mode handler this issuer:{' '}
+              <code className="font-mono text-sm">{window.location.origin}</code>. It checks each pass against
+              that address, so the app's server must run here as well.
+            </p>
+          </div>
         )}
         {signing === false && (
           <p role="status" className="rounded-lg bg-muted px-3 py-2 text-base text-muted-foreground">

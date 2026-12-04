@@ -747,6 +747,28 @@ async fn a_local_core_makes_and_keeps_its_own_keys_when_none_are_configured() {
     assert_eq!(verify(response.2["result"]["token"].as_str().unwrap(), &configured).unwrap().0["kid"], "configured");
 }
 
+// A kept set that no longer signs (damaged or edited by hand) does not leave the profile without passes for
+// good: the next pass replaces it with a new one, which is then kept.
+#[tokio::test]
+async fn a_local_core_replaces_a_kept_key_set_that_no_longer_signs() {
+    let f = Fixture::new("dev-http-local-keys-damaged");
+    f.w.app
+        .store
+        .write(|w| {
+            Ok(w.conn().execute("insert into meta (key, value) values (?1, 'not a key set')", [pass::LOCAL_KEYS])?)
+        })
+        .unwrap();
+    let response = f.call("pass", json!({})).await;
+    assert_eq!(response.0, 200, "{}", response.2);
+    let kept = pass::local_keys(&f.w.app.store).unwrap();
+    assert_ne!(kept, "not a key set");
+    assert!(pass::signs(Some(&kept)));
+    let jwks: Value = serde_json::from_str(&f.get("/.well-known/devmode-jwks.json").await.2).unwrap();
+    let (header, _) = verify(response.2["result"]["token"].as_str().unwrap(), &jwks).unwrap();
+    assert!(header["kid"].as_str().unwrap().starts_with("local-"));
+    assert_eq!(pass::local_keys(&f.w.app.store).unwrap(), kept);
+}
+
 // A hosted core never makes keys of its own: without ATLAS_DEVMODE_KEYS it issues no passes and says so.
 #[tokio::test]
 async fn a_hosted_core_without_configured_keys_makes_none() {

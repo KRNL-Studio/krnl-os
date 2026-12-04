@@ -72,12 +72,14 @@ async function show(origin: string, signing: boolean | undefined) {
 }
 
 const BANNER = 'Signing is not configured on this server';
-const LOCAL = 'The snippet and the Test panel work only for apps you open in a browser on this computer';
+const LOCAL = 'The snippet and the Test panel work only for apps that run on this computer too';
 
 test('the local app says the snippet works only on this computer, and has no signing banner once it signs', async () => {
   const text = await show('http://127.0.0.1:47107', true);
   expect(text).toContain(LOCAL);
   expect(text).toContain('at 127.0.0.1:47107');
+  // The issuer the app's handler needs, since the package's example names the hosted one.
+  expect(text).toContain("give the app's dev mode handler this issuer: http://127.0.0.1:47107.");
   expect(text).toContain('<script src="http://127.0.0.1:47107/devmode.js" data-site="site1" async></script>');
   expect(text).toContain('It loads from this computer, so it works only here.');
   expect(text).not.toContain(BANNER);

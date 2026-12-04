@@ -93,19 +93,26 @@ pub(in crate::functions) fn configured(raw: Option<String>) -> Option<String> {
 }
 
 /// A local core's own key set, read from its database, or made and kept the first time it is needed. A
-/// desktop profile has nobody to set ATLAS_DEVMODE_KEYS, so it signs its passes with this one.
+/// desktop profile has nobody to set ATLAS_DEVMODE_KEYS, so it signs its passes with this one. A kept set that
+/// no longer signs (damaged or edited by hand) is replaced, so the profile never stays without keys.
 pub(in crate::functions) fn local_keys(store: &krnl_store::Store) -> anyhow::Result<String> {
     use krnl_store::rusqlite::{Connection, OptionalExtension};
     let kept = |conn: &Connection| {
         conn.query_row("select value from meta where key = ?1", [LOCAL_KEYS], |row| row.get::<_, String>(0)).optional()
     };
-    if let Some(raw) = store.read(|r| Ok(kept(r.conn())?))? {
+    if let Some(raw) = store.read(|r| Ok(kept(r.conn())?))?.filter(|raw| signs(Some(raw))) {
         return Ok(raw);
     }
     store.write(|w| {
         // Two first calls at once both get here: the first one's set stays.
-        w.conn().execute("insert or ignore into meta (key, value) values (?1, ?2)", [LOCAL_KEYS, &new_key_set()])?;
-        kept(w.conn())?.ok_or_else(|| anyhow::anyhow!("the dev mode key set was not kept"))
+        match kept(w.conn())? {
+            Some(raw) if signs(Some(&raw)) => return Ok(raw),
+            Some(_) => tracing::warn!("[devmode] this profile's dev mode key set was unusable, so it was replaced"),
+            None => {}
+        }
+        let made = new_key_set();
+        w.conn().execute("insert or replace into meta (key, value) values (?1, ?2)", [LOCAL_KEYS, &made])?;
+        Ok(made)
     })
 }
 
