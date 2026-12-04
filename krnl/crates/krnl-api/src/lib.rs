@@ -152,7 +152,7 @@ pub struct App {
     github_desktop: bool,
     github_device: Option<functions::github_device::Device>,
     /// Settings, Connectors on the desktop (`native_connectors`): the shell's keychain and sidecar.
-    connectors: Option<Arc<dyn native_connectors::ConnectorsHost>>,
+    connectors: Option<native_connectors::Installed>,
     /// The network and the configuration other services need (`outbound`): a route table in tests.
     pub outbound: outbound::Outbound,
     /// Where MCP's address comes from (D7): the process environment, or the address the app was given

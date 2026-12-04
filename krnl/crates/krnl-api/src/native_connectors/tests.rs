@@ -18,6 +18,8 @@ struct FakeHost {
     keys: Mutex<Vec<String>>,
     saves: Mutex<Vec<String>>,
     refuse: AtomicBool,
+    /// Holds each save open a moment, as the keychain does, so two saves sent together overlap.
+    slow: AtomicBool,
 }
 
 impl ConnectorsHost for FakeHost {
@@ -36,6 +38,9 @@ impl ConnectorsHost for FakeHost {
                             "GitHub needs the rate in rupees per US dollar.",
                         ));
                     }
+                    if self.slow.load(Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
                     if let Some(c) = setup.credential {
                         self.keys.lock().unwrap().push(c.key);
                         *self.held.lock().unwrap() = Some(Held {
@@ -52,6 +57,12 @@ impl ConnectorsHost for FakeHost {
                         secrets.join(",")
                     ));
                     Ok(json!({ "saved": setup.connector }).into())
+                }
+                HostRequest::Renew(c) => {
+                    self.keys.lock().unwrap().push(c.key);
+                    let mut held = self.held.lock().unwrap();
+                    let old = held.as_mut().map(|h| std::mem::replace(&mut h.key_id, c.key_id));
+                    Ok(HostReply { value: Value::Null, release: old })
                 }
                 HostRequest::Enable { connector, enabled } => Ok(json!({ "enabled": [connector, enabled] }).into()),
                 HostRequest::Sync { connector } => Ok(json!({ "started": connector }).into()),
@@ -242,6 +253,74 @@ async fn setup_checks_the_workspace_and_project() {
         (StatusCode::BAD_REQUEST, Some("That project is not in this workspace."))
     );
     assert!(f.host.keys.lock().unwrap().is_empty());
+}
+
+/// How many of the workspace's keys are not revoked.
+fn live_keys(f: &Fixture) -> u64 {
+    ActionCtx::new(&f.app, Some(&f.app.identity))
+        .query(|_, r| Ok(r.count(Table::ApiKeys, &[("workspaceId", json!(f.workspace)), ("revoked", json!(false))])?))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_saves_at_once_leave_one_live_key() {
+    let f = Fixture::new(true);
+    f.host.slow.store(true, Ordering::SeqCst);
+    let (a, b) = tokio::join!(f.call(true, f.save(0)), f.call(true, f.save(0)));
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK));
+    // The second save found the first's key and kept it.
+    assert_eq!(f.host.keys.lock().unwrap().len(), 1);
+    assert_eq!(live_keys(&f), 1);
+}
+
+/// Sets the held key to end in `days` days.
+fn ends_in(f: &Fixture, key_id: &str, days: f64) {
+    let mut scope = f.key(key_id)["scope"].clone();
+    scope["expiresAt"] = json!(now_ms() + days * 24.0 * 60.0 * 60_000.0);
+    ActionCtx::new(&f.app, Some(&f.app.identity))
+        .mutation(|_, w| {
+            let mut fields = krnl_store::Doc::new();
+            fields.insert("scope".into(), scope);
+            Ok(w.patch(Table::ApiKeys, key_id, fields)?)
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_key_near_its_end_is_renewed_and_the_old_one_revoked() {
+    let f = Fixture::new(true);
+    f.call(true, f.save(0)).await;
+    let first = f.held().key_id;
+
+    // Months left: nothing changes.
+    ends_in(&f, &first, 200.0);
+    f.call(true, json!({ "operation": "status" })).await;
+    assert_eq!(f.held().key_id, first);
+
+    // A week left: the page's next look renews it, for the same project.
+    ends_in(&f, &first, 7.0);
+    let (status, _) = f.call(true, json!({ "operation": "status" })).await;
+    assert_eq!(status, StatusCode::OK);
+    let second = f.held().key_id;
+    assert_ne!(second, first);
+    assert_eq!(f.key(&first)["revoked"], true);
+    assert_eq!(f.key(&second)["scope"]["projects"], json!([f.projects[0]]));
+    assert_eq!(f.key(&second)["label"], "Connectors 2");
+    assert_eq!(live_keys(&f), 1);
+
+    // The desktop's own check, with no page open, does the same.
+    ends_in(&f, &second, 1.0);
+    renew_if_due(&f.app).await;
+    let third = f.held().key_id;
+    assert_ne!(third, second);
+    assert_eq!(f.key(&second)["revoked"], true);
+
+    // A key a person revoked is not brought back.
+    mutate(&f.app, "keys:revoke", json!({ "keyId": third }));
+    ends_in(&f, &third, 1.0);
+    renew_if_due(&f.app).await;
+    assert_eq!(f.held().key_id, third);
+    assert_eq!(live_keys(&f), 0);
 }
 
 #[tokio::test]

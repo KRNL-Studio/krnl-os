@@ -104,7 +104,10 @@ async fn keys_go_to_the_keychain_and_never_back_to_the_page() {
     let shown = reply["connectors"].as_array().unwrap().iter().find(|c| c["id"] == "github").unwrap();
     assert_eq!(shown["secrets"], json!({ "pat": true }));
     assert_eq!(shown["config"], github());
-    assert_eq!(reply["workspace"], json!({ "id": "ws_1", "projectId": "pr_1", "projectName": "Finance" }));
+    assert_eq!(
+        reply["workspace"],
+        json!({ "id": "ws_1", "projectId": "pr_1", "projectName": "Finance", "keyEndsAt": 1.0e13 })
+    );
 
     // Saved again with the key left blank: the one kept stays, and so does the master key.
     let mut changed = github();
@@ -175,6 +178,51 @@ async fn without_node_nothing_runs_and_the_page_is_told() {
     assert_eq!(refused.code, "connectors_not_running");
 }
 
+/// The sidecar's encrypted copy of the keys, as a run of it leaves it.
+fn leave_vault(dir: &Path) -> PathBuf {
+    let vault = dir.join("krnl.db.connectors/connectors/ws_1/vault.json");
+    std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+    std::fs::write(&vault, "{}").unwrap();
+    vault
+}
+
+/// A Node that starts and waits, never ready: enough for the sidecar to count as running.
+#[cfg(unix)]
+fn idle_node(dir: &Path) -> node::Found {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("idle-node");
+    std::fs::write(&path, "#!/bin/sh\ncat > /dev/null\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    node::Found::Ready { path, version: node::Version(22, 14, 0) }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_connector_deletes_its_keys_even_when_the_one_left_is_off() {
+    let dir = Scratch::new("connectors-remove-off");
+    let keychain = Arc::new(Memory::default());
+    let h = host(keychain.clone(), dir.path(), idle_node(dir.path()), Some(dir.path().join("bin.js")));
+    save(&h, setup("github", github(), &[("pat", PAT)], true)).await.unwrap();
+    save(&h, setup("stripe", json!({}), &[("api_key", STRIPE)], false)).await.unwrap();
+    let vault = leave_vault(dir.path());
+
+    // Stripe removed, GitHub still on: the sidecar starts again and drops Stripe's keys (host.ts).
+    h.handle(HostRequest::Remove { connector: "stripe".into() }).await.unwrap();
+    assert!(vault.is_file());
+
+    // Stripe again, but off, and GitHub removed: nothing runs to drop GitHub's keys, so the vault goes.
+    let mut off = setup("stripe", json!({}), &[("api_key", STRIPE)], false);
+    off.enabled = false;
+    save(&h, off).await.unwrap();
+    let vault = leave_vault(dir.path());
+    let reply = h.handle(HostRequest::Remove { connector: "github".into() }).await.unwrap();
+    assert_eq!(reply.release, None, "Stripe still holds the workspace key");
+    assert_eq!(h.supervisor.state(), State::Stopped);
+    assert!(!vault.exists(), "the GitHub token was left in the vault");
+    assert!(!keychain.record().to_string().contains(PAT));
+    h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn removing_the_last_connector_deletes_its_keys_everywhere() {
     let dir = Scratch::new("connectors-remove");
@@ -182,16 +230,15 @@ async fn removing_the_last_connector_deletes_its_keys_everywhere() {
     let h = host(keychain.clone(), dir.path(), node::Found::Missing, None);
     save(&h, setup("github", github(), &[("pat", PAT)], true)).await.unwrap();
     save(&h, setup("stripe", json!({}), &[("api_key", STRIPE)], false)).await.unwrap();
-    // The sidecar's encrypted copy, as a run of it leaves it.
-    let vault = dir.path().join("krnl.db.connectors/connectors/ws_1/vault.json");
-    std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
-    std::fs::write(&vault, "{}").unwrap();
+    let vault = leave_vault(dir.path());
 
-    // One left: its keys stay, and the sidecar drops the other's at its next start (host.ts).
+    // One left, but nothing can run it here (no Node): the vault goes, and the keychain keeps its keys.
     let reply = h.handle(HostRequest::Remove { connector: "stripe".into() }).await.unwrap();
     assert_eq!(reply.release, None);
     assert!(keychain.record()["connectors"].get("stripe").is_none());
-    assert!(vault.is_file());
+    assert_eq!(keychain.record()["connectors"]["github"]["secrets"]["pat"], PAT);
+    assert!(!vault.exists());
+    let vault = leave_vault(dir.path());
 
     // None left: the workspace key is given back to be revoked, and the vault goes.
     let reply = h.handle(HostRequest::Remove { connector: "github".into() }).await.unwrap();
@@ -315,6 +362,60 @@ async fn a_set_up_connector_runs_the_sidecar_with_its_settings_on_stdin() {
     assert_eq!(reply.release.as_deref(), Some("key_1"));
     assert_eq!(reply.value["workspace"], Value::Null);
     h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewed_key_replaces_the_old_in_the_keychain() {
+    let dir = Scratch::new("connectors-renew");
+    let keychain = Arc::new(Memory::default());
+    let h = host(keychain.clone(), dir.path(), node::Found::Missing, None);
+    let renew = || {
+        HostRequest::Renew(Credential {
+            key_id: "key_2".into(),
+            key: "wk_dummy_renewed_key_00000002".into(),
+            expires_at: 2.0e13,
+        })
+    };
+    // Nothing set up: nothing to renew.
+    assert_eq!(h.handle(renew()).await.err().unwrap().code, "not_found");
+
+    save(&h, setup("github", github(), &[("pat", PAT)], true)).await.unwrap();
+    let reply = h.handle(renew()).await.unwrap();
+    assert_eq!(reply.release.as_deref(), Some("key_1"));
+    assert!(!reply.value.to_string().contains("wk_dummy"));
+    let record = keychain.record();
+    assert_eq!(record["workspace"]["key"], "wk_dummy_renewed_key_00000002");
+    assert_eq!(record["workspace"]["keyId"], "key_2");
+    assert_eq!(record["workspace"]["expiresAt"], 2.0e13);
+    assert_eq!(record["connectors"]["github"]["secrets"]["pat"], PAT);
+    assert_eq!(h.held().await.unwrap().unwrap().key_id, "key_2");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_has_gone_is_looked_for_again() {
+    let dir = Scratch::new("connectors-node-gone");
+    let first = idle_node(dir.path());
+    let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = looks.clone();
+    let h = Host::new(
+        Arc::new(Memory::default()),
+        &tokio::runtime::Handle::current(),
+        "http://127.0.0.1:9".into(),
+        dir.path().join("krnl.db.connectors"),
+        None,
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            first.clone()
+        }),
+        quick(),
+    );
+    h.node(false).await;
+    h.node(false).await;
+    assert_eq!(looks.load(Ordering::SeqCst), 1, "a Node that is still there is kept");
+    std::fs::remove_file(dir.path().join("idle-node")).unwrap();
+    h.node(false).await;
+    assert_eq!(looks.load(Ordering::SeqCst), 2, "a Node that has gone is looked for again");
 }
 
 #[test]

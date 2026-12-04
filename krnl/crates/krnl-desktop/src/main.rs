@@ -360,6 +360,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     let app = Arc::new(app);
     // The server task runs until the core stops (`Core`); its handle is not needed.
     let (_, _task) = core.block_on(async { krnl_api::serve_on(app.clone(), listener) })?;
+    connectors::keep_key_fresh(&core.handle(), &app);
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);

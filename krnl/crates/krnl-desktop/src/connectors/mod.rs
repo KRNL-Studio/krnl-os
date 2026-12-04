@@ -296,7 +296,13 @@ impl Host {
 
     async fn node(&self, fresh: bool) -> node::Found {
         if let Some((at, found)) = self.node.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            if !fresh && (matches!(found, node::Found::Ready { .. }) || at.elapsed() < NODE_RECHECK) {
+            // A Node found once is kept while its program is still there. One removed or moved (an
+            // upgrade through nvm, say) is looked for again, so a restart does not keep failing.
+            let kept = match &found {
+                node::Found::Ready { path, .. } => path.is_file(),
+                _ => at.elapsed() < NODE_RECHECK,
+            };
+            if !fresh && kept {
                 return found;
             }
         }
@@ -391,10 +397,12 @@ impl Host {
         })
     }
 
-    /// Runs, restarts or stops the sidecar to match `record`.
-    async fn apply(&self, record: &Record) {
+    /// Runs, restarts or stops the sidecar to match `record`. False when nothing runs now.
+    async fn apply(&self, record: &Record) -> bool {
         let spec = self.spec(record).await;
+        let runs = spec.is_some();
         self.supervisor.set(spec);
+        runs
     }
 
     /// Starts the sidecar if a connector is set up. Called once, when the app starts.
@@ -472,7 +480,7 @@ impl Host {
         json!({
             "runtime": { "node": node, "minimumNode": node::MINIMUM.to_string(), "bundled": self.runtime.is_some() },
             "sidecar": sidecar,
-            "workspace": record.workspace.as_ref().map(|w| json!({ "id": w.id, "projectId": w.project_id, "projectName": w.project_name })),
+            "workspace": record.workspace.as_ref().map(|w| json!({ "id": w.id, "projectId": w.project_id, "projectName": w.project_name, "keyEndsAt": w.expires_at })),
             "connectors": connectors,
         })
     }
@@ -562,20 +570,39 @@ impl Host {
                 let record = self.loaded(&mut slot).await?;
                 let mut next = record.clone();
                 next.connectors.remove(&connector);
+                let workspace_id = next.workspace.as_ref().map(|w| w.id.clone());
                 // With nothing left, the sidecar's workspace key goes too. The master key stays, so
                 // the vault on disk can still be opened if a connector is set up again.
                 let gone = if next.connectors.is_empty() { next.workspace.take() } else { None };
                 self.save(&next).await?;
                 *record = next.clone();
-                self.apply(&next).await;
-                // A sidecar still running copies the keys it was given into its vault, and drops the
-                // removed connector's at its restart (packages/connectors host.ts). With nothing left it
-                // does not start again, so its vault, holding the old keys, is deleted here once it stops.
-                if let Some(w) = &gone {
+                // A sidecar that starts again drops the removed connector's keys from its vault
+                // (packages/connectors host.ts). One that does not (nothing left on, no Node, no
+                // runtime) would leave them there, so the vault is deleted once it has stopped. The
+                // keychain holds every key the vault is made from, and the next start makes it again.
+                if !self.apply(&next).await {
                     self.supervisor.stop(Duration::from_secs(8)).await;
-                    self.forget_vault(&w.id);
+                    if let Some(id) = &workspace_id {
+                        self.forget_vault(id);
+                    }
                 }
                 Ok(HostReply { value: self.status(&next, false).await, release: gone.map(|w| w.key_id) })
+            }
+            HostRequest::Renew(Credential { key_id, key, expires_at }) => {
+                let mut slot = self.record.lock().await;
+                let record = self.loaded(&mut slot).await?;
+                let mut next = record.clone();
+                let Some(w) = next.workspace.as_mut() else {
+                    return Err(HostError::new("not_found", "Connectors are not set up."));
+                };
+                let old = std::mem::replace(&mut w.key_id, key_id);
+                w.key = key;
+                w.expires_at = expires_at;
+                self.save(&next).await?;
+                *record = next.clone();
+                // The sidecar starts again with the new key.
+                self.apply(&next).await;
+                Ok(HostReply { value: Value::Null, release: Some(old) })
             }
             HostRequest::Sync { connector } => {
                 let State::Running { admin, .. } = self.supervisor.state() else {
@@ -674,6 +701,23 @@ pub(crate) fn install(
     let resumed = host.clone();
     runtime.spawn(async move { resumed.resume().await });
     host
+}
+
+/// How often the app checks whether the sidecar's workspace key nears its end.
+const RENEW_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// Renews the sidecar's workspace key when it nears its end (krnl-api `renew_if_due`): now, and every
+/// `RENEW_EVERY` while the app is open. Holds the app weakly, so it never keeps the core alive.
+pub(crate) fn keep_key_fresh(runtime: &tokio::runtime::Handle, app: &Arc<krnl_api::App>) {
+    let app = Arc::downgrade(app);
+    runtime.spawn(async move {
+        let mut every = tokio::time::interval(RENEW_EVERY);
+        loop {
+            every.tick().await;
+            let Some(app) = app.upgrade() else { return };
+            krnl_api::native_connectors::renew_if_due(&app).await;
+        }
+    });
 }
 
 #[cfg(test)]

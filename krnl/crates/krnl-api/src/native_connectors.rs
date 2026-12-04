@@ -9,7 +9,11 @@
 //! The one thing done here rather than in the host is the sidecar's way into the core: a workspace API
 //! key of its own (`keys:createWorkspaceKey`), write access to one project, made when a connector is
 //! first set up and again when the project changes or the key was revoked or is near its end. The key
-//! goes to the host and the keychain, never to the page, and the key it replaces is revoked.
+//! goes to the host and the keychain, never to the page, and the key it replaces is revoked. A key near
+//! its end is also renewed without a setup (`renew_if_due`), so connectors set up once keep working.
+//!
+//! Commands run one at a time (`Installed::turn`): two saves at once would each make a key, and the
+//! one the host kept second would leave the first live and unrevoked.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -99,9 +103,19 @@ pub struct Setup {
 pub enum HostRequest {
     Status,
     Save(Setup),
-    Enable { connector: String, enabled: bool },
-    Sync { connector: Option<String> },
-    Remove { connector: String },
+    /// A new workspace key for the workspace and project held, whose key nears its end. The host
+    /// answers with the key it replaced as `release`.
+    Renew(Credential),
+    Enable {
+        connector: String,
+        enabled: bool,
+    },
+    Sync {
+        connector: Option<String>,
+    },
+    Remove {
+        connector: String,
+    },
 }
 
 /// What the host answers: the page's reply, and a workspace key it no longer uses, to revoke.
@@ -138,11 +152,23 @@ pub trait ConnectorsHost: Send + Sync + 'static {
     fn handle(&self, request: HostRequest) -> HostFuture<'_, HostReply>;
 }
 
+/// The installed host, and the lock each command holds from its first look to its last write.
+#[derive(Clone)]
+pub(crate) struct Installed {
+    host: Arc<dyn ConnectorsHost>,
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
 impl App {
     /// Serve Settings, Connectors from `host`. Only the desktop shell calls this, before serving.
     pub fn install_connectors(&mut self, host: Arc<dyn ConnectorsHost>) {
-        self.connectors = Some(host);
+        self.connectors = Some(Installed { host, turn: Arc::default() });
     }
+}
+
+/// When a workspace key ends (its `scope.expiresAt`), or 0 if it says nothing.
+fn key_ends(key: &krnl_store::Doc) -> f64 {
+    key.get("scope").and_then(|s| s.get("expiresAt")).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
 /// The person this core is for, and nobody else: the local identity, signed in.
@@ -178,10 +204,9 @@ fn prepare(
         let project_name = str_of(&project, "name").to_owned();
         let usable = held.filter(|h| h.workspace_id == workspace_id && h.project_id == project_id).is_some_and(|h| {
             w.get(Table::ApiKeys, &h.key_id).ok().flatten().is_some_and(|k| {
-                let ends = k.get("scope").and_then(|s| s.get("expiresAt")).and_then(Value::as_f64).unwrap_or(0.0);
                 str_of(&k, "workspaceId") == workspace_id
                     && k.get("revoked") != Some(&Value::Bool(true))
-                    && ends - now_ms() > RENEW_WITHIN_MS
+                    && key_ends(&k) - now_ms() > RENEW_WITHIN_MS
             })
         });
         if usable {
@@ -237,12 +262,69 @@ async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|_| Err(AppError::app("connectors_failed", "Connectors could not answer. Try again.")))
 }
 
-async fn run(app: Arc<App>, host: Arc<dyn ConnectorsHost>, command: Command) -> Result<Value, AppError> {
+fn host_error(e: HostError) -> AppError {
+    AppError::app(e.code, e.message)
+}
+
+/// Whether the held key is live and ends within `RENEW_WITHIN_MS`. A key a person revoked stays
+/// revoked: only a setup makes another.
+fn ending(r: &krnl_store::Read, held: &Held) -> AppResult<bool> {
+    let Some(key) = r.get(Table::ApiKeys, &held.key_id)? else { return Ok(false) };
+    Ok(str_of(&key, "workspaceId") == held.workspace_id
+        && key.get("revoked") != Some(&Value::Bool(true))
+        && key_ends(&key) - now_ms() <= RENEW_WITHIN_MS)
+}
+
+/// Gives the host a new key for the same workspace and project when the held one nears its end, and
+/// revokes whichever key is left unused. The caller holds `Installed::turn`.
+async fn renew(app: &Arc<App>, host: &dyn ConnectorsHost) -> AppResult<()> {
+    let Some(held) = host.held().await.map_err(host_error)? else { return Ok(()) };
+    let kept = held.clone();
+    if !blocking(app, move |ctx| ctx.query(|_, r| ending(r, &kept))).await? {
+        return Ok(());
+    }
+    let (_, credential) =
+        blocking(app, move |ctx| prepare(ctx, Some(&held), &held.workspace_id, &held.project_id)).await?;
+    let Some(credential) = credential else { return Ok(()) };
+    let made = credential.key_id.clone();
+    match host.handle(HostRequest::Renew(credential)).await {
+        Ok(reply) => {
+            if let Some(old) = reply.release.filter(|old| *old != made) {
+                blocking(app, move |ctx| release(ctx, &old)).await?;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            blocking(app, move |ctx| release(ctx, &made)).await?;
+            Err(host_error(e))
+        }
+    }
+}
+
+/// Renews the sidecar's workspace key once it is within `RENEW_WITHIN_MS` of its end. The desktop calls
+/// this when it starts and twice a day after, so connectors keep working past the key's year.
+pub async fn renew_if_due(app: &Arc<App>) {
+    let Some(installed) = app.connectors.clone() else { return };
+    let _turn = installed.turn.lock().await;
+    if let Err(error) = renew(app, &*installed.host).await {
+        tracing::warn!(%error, "could not renew the connectors' workspace key");
+    }
+}
+
+async fn run(app: Arc<App>, installed: Installed, command: Command) -> Result<Value, AppError> {
     // Every command is the local person's own.
     blocking(&app, |ctx| ctx.query(local_person)).await?;
-    let host_error = |e: HostError| AppError::app(e.code, e.message);
+    // One command at a time, from reading what the host holds to revoking what it let go.
+    let _turn = installed.turn.lock().await;
+    let host = installed.host.clone();
     let request = match command {
-        Command::Status => HostRequest::Status,
+        Command::Status => {
+            // A key near its end is renewed while the page looks. A failure leaves the old key in use.
+            if let Err(error) = renew(&app, &*host).await {
+                tracing::warn!(%error, "could not renew the connectors' workspace key");
+            }
+            HostRequest::Status
+        }
         Command::Enable { connector, enabled } => HostRequest::Enable { connector, enabled },
         Command::Sync { connector } => HostRequest::Sync { connector },
         Command::Remove { connector } => HostRequest::Remove { connector },
@@ -275,7 +357,7 @@ async fn run(app: Arc<App>, host: Arc<dyn ConnectorsHost>, command: Command) -> 
 }
 
 pub(crate) async fn handle(State(app): State<Arc<App>>, request: HttpRequest) -> Response {
-    let Some(host) = app.connectors.clone() else { return crate::no_route() };
+    let Some(installed) = app.connectors.clone() else { return crate::no_route() };
     let headers = request.headers();
     if !crate::authorized(&app, headers) || headers.contains_key(crate::PERSON) {
         return answer(Err(AppError::Unauthenticated));
@@ -288,7 +370,7 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, request: HttpRequest) ->
         return answer(Err(AppError::app("bad_request", "Invalid connectors request.")));
     };
     // Never log a request here: a setup carries keys.
-    answer(run(app, host, command).await)
+    answer(run(app, installed, command).await)
 }
 
 fn answer(result: AppResult<Value>) -> Response {
