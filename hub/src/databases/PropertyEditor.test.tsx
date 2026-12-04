@@ -102,7 +102,8 @@ test('Add property saves a formula with the default result type', async () => {
   await type(document.querySelector('[aria-label="Formula expression"]'), 'prop("Points") * 2');
   await click(button('Add property'));
   expect(update).toHaveBeenCalledTimes(1);
-  const saved = update.mock.calls[0][0].properties.at(-1)!;
+  const sent = update.mock.calls[0][0].properties;
+  const saved = sent[sent.length - 1];
   expect(saved).toMatchObject({
     type: 'formula',
     settings: { formula: { expression: 'prop("Points") * 2', resultType: 'text' } },
