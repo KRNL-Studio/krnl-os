@@ -253,6 +253,15 @@
 }
 
 /* == owner: 2c states (skeleton, QueryState, Empty) == */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  /* Skeleton rows keep ListRow's phone heights (2.7), so the list does not jump when the rows arrive. */
+  [data-slot='skeleton-row'][data-density='compact'] { height: 44px; }
+  [data-slot='skeleton-row'][data-density='default'] { height: 52px; }
+  [data-slot='skeleton-row'][data-density='two-line'] { height: 60px; }
+  [data-slot='skeleton-group'] { height: 44px; }
+  /* Trailing keeps its first column only, as the real rows do. */
+  [data-slot='skeleton-trailing'] > [data-slot='skeleton-cell']:not(:first-child) { display: none; }
+}
 
 /* == owner: 2e controls (segmented, filter chip, toolbar, OptionSelect, DateField) == */
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
