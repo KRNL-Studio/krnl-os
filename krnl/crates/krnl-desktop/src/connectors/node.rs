@@ -97,35 +97,48 @@ pub(crate) fn candidates(
     out
 }
 
-/// The first candidate new enough, or else the newest too old, or `Missing`. `version_of` runs
-/// `--version` (None when the file is not there or not Node).
-pub(crate) fn choose(candidates: &[PathBuf], version_of: impl Fn(&Path) -> Option<Version>) -> Found {
+/// The first candidate new enough, or else the newest too old, or `Missing`. `version_of` asks a
+/// candidate its version and where its real program is (None when the file is not there or not
+/// Node), so a version manager's shim is gone through once here, and the sidecar runs Node itself.
+pub(crate) fn choose(candidates: &[PathBuf], version_of: impl Fn(&Path) -> Option<(Version, PathBuf)>) -> Found {
     let mut old: Option<(PathBuf, Version)> = None;
-    for path in candidates {
-        let Some(version) = version_of(path) else { continue };
+    for candidate in candidates {
+        let Some((version, path)) = version_of(candidate) else { continue };
         if version >= MINIMUM {
-            return Found::Ready { path: path.clone(), version };
+            return Found::Ready { path, version };
         }
         if old.as_ref().is_none_or(|(_, v)| version > *v) {
-            old = Some((path.clone(), version));
+            old = Some((path, version));
         }
     }
     old.map_or(Found::Missing, |(path, version)| Found::TooOld { path, version })
 }
 
-/// Runs `path --version`, with no environment of ours and a few seconds at most.
-pub(crate) fn version_of(path: &Path) -> Option<Version> {
+/// What `node -p ANSWER` prints: its version, a space, and its real program's path.
+const ANSWER: &str = "process.version + ' ' + process.execPath";
+
+pub(crate) fn parse_answer(text: &str) -> Option<(Version, PathBuf)> {
+    let (version, path) = text.trim_end_matches(['\r', '\n']).split_once(' ')?;
+    let path = PathBuf::from(path);
+    let version = parse_version(version)?;
+    path.is_absolute().then_some((version, path))
+}
+
+/// Asks `path` its version and its real program, a few seconds at most. Of our environment it gets
+/// only HOME and PATH, which a version manager's shim needs; nothing like `NODE_OPTIONS` reaches it.
+pub(crate) fn version_of(path: &Path) -> Option<(Version, PathBuf)> {
     if !path.is_file() {
         return None;
     }
-    let mut child = Command::new(path)
-        .arg("--version")
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut command = Command::new(path);
+    command.env_clear();
+    for name in ["HOME", "USERPROFILE", "PATH", "SystemRoot"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child =
+        command.args(["-p", ANSWER]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match child.try_wait() {
@@ -140,7 +153,7 @@ pub(crate) fn version_of(path: &Path) -> Option<Version> {
     }
     let mut text = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take()?, &mut text).ok()?;
-    parse_version(&text)
+    parse_answer(&text)
 }
 
 /// Looks for Node on this computer.
@@ -198,20 +211,22 @@ mod tests {
     #[test]
     fn the_first_new_enough_node_wins_and_an_old_one_is_named() {
         let paths: Vec<PathBuf> = ["a", "b", "c", "d"].iter().map(PathBuf::from).collect();
+        // Each answers with its real program, as a shim does: that is the one chosen.
+        let real = |p: &Path| p.with_extension("real");
         let versions = |p: &Path| match p.to_str() {
             Some("a") => None,
-            Some("b") => Some(Version(20, 11, 0)),
-            Some("c") => Some(Version(22, 14, 0)),
-            Some("d") => Some(Version(24, 0, 0)),
+            Some("b") => Some((Version(20, 11, 0), real(p))),
+            Some("c") => Some((Version(22, 14, 0), real(p))),
+            Some("d") => Some((Version(24, 0, 0), real(p))),
             _ => None,
         };
-        assert_eq!(choose(&paths, versions), Found::Ready { path: "c".into(), version: Version(22, 14, 0) });
+        assert_eq!(choose(&paths, versions), Found::Ready { path: "c.real".into(), version: Version(22, 14, 0) });
         let old = |p: &Path| match p.to_str() {
-            Some("b") => Some(Version(20, 11, 0)),
-            Some("c") => Some(Version(22, 12, 0)),
+            Some("b") => Some((Version(20, 11, 0), real(p))),
+            Some("c") => Some((Version(22, 12, 0), real(p))),
             _ => None,
         };
-        assert_eq!(choose(&paths, old), Found::TooOld { path: "c".into(), version: Version(22, 12, 0) });
+        assert_eq!(choose(&paths, old), Found::TooOld { path: "c.real".into(), version: Version(22, 12, 0) });
         assert_eq!(choose(&paths, |_| None), Found::Missing);
     }
 
@@ -222,9 +237,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("krnl-node-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fake = dir.join("node");
-        std::fs::write(&fake, "#!/bin/sh\necho v22.13.1\n").unwrap();
+        // A shim: it answers with the program it really runs.
+        std::fs::write(&fake, "#!/bin/sh\n[ \"$1\" = -p ] && echo 'v22.13.1 /opt/node 22/bin/node'\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(version_of(&fake), Some(Version(22, 13, 1)));
+        assert_eq!(version_of(&fake), Some((Version(22, 13, 1), PathBuf::from("/opt/node 22/bin/node"))));
+        assert_eq!(parse_answer("v22.13.1 relative/node\n"), None);
+        assert_eq!(parse_answer("v22.13.1\n"), None);
         assert_eq!(version_of(&dir.join("absent")), None);
         let _ = std::fs::remove_dir_all(dir);
     }
