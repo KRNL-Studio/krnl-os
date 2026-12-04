@@ -41,6 +41,8 @@ import { isAgent } from '@/lib/members';
 import { KEY_DAYS, KEY_DAY, keyDay } from '../../shared/workspaceKeys';
 import { Card } from '@/components/ui/card';
 import { SettingsSection as Section } from '@/pages/SettingsSection';
+import { ConnectorsSettings } from '@/connectors/ConnectorsSettings';
+import { useConnectorsStatus } from '@/connectors/useConnectorsStatus';
 
 const TABS = [
   { key: 'general', label: 'General' },
@@ -50,6 +52,8 @@ const TABS = [
   { key: 'agents', label: 'Devices', admin: true },
   { key: 'archive', label: 'Archive', admin: true },
   { key: 'export', label: 'Export' },
+  // Only where this core runs connectors: the desktop app's own core, which says so by answering.
+  { key: 'connectors', label: 'Connectors', admin: true, local: true },
 ];
 
 export function Settings() {
@@ -57,6 +61,7 @@ export function Settings() {
   const activeTab = useRef<HTMLAnchorElement>(null);
   const w = useWorkspace();
   const base = `/w/${w.workspace._id}/settings`;
+  const local = useConnectorsStatus().status;
   useLayoutEffect(() => {
     const link = activeTab.current;
     const nav = link?.parentElement;
@@ -74,7 +79,7 @@ export function Settings() {
       <PageHeader trail={[{ label: w.workspace.name, to: `/w/${w.workspace._id}/inbox` }, { label: 'Settings' }]} />
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 sm:px-6 md:flex-row">
         <nav aria-label="Settings sections" className="-mx-4 flex shrink-0 gap-1 overflow-x-auto scroll-px-4 px-4 [scrollbar-width:none] sm:-mx-6 sm:scroll-px-6 sm:px-6 md:mx-0 md:w-48 md:flex-col md:overflow-visible md:px-0">
-          {TABS.filter((t) => !t.admin || isAdmin(w)).map((t) => (
+          {TABS.filter((t) => (!t.admin || isAdmin(w)) && (!t.local || local)).map((t) => (
             <NavLink
               key={t.key}
               ref={t.key === tab ? activeTab : undefined}
@@ -96,6 +101,7 @@ export function Settings() {
           {tab === 'agents' && isAdmin(w) && <Keys />}
           {tab === 'archive' && isAdmin(w) && <SettingsArchive />}
           {tab === 'export' && <Exports />}
+          {tab === 'connectors' && isAdmin(w) && <ConnectorsSettings />}
         </section>
       </div>
     </>
