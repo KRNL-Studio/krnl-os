@@ -45,6 +45,10 @@ import { MergeBanner } from '@/github/MergeBanner';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { Card } from '@/components/ui/card';
 import { DateField } from '@/components/DateField';
+import { AttachedFiles } from '@/attachments/AttachUI';
+import { issueFiles, removeFromIssue, withFiles } from '@/attachments/files';
+import { useAttachLimits, useFileDrop, useMayRemoveIssueFile, useUploads } from '@/attachments/useUploads';
+import { IssueAttachments } from './IssueAttachments';
 
 /** The agent working on the issue, and whether its claim has lapsed (KOB-14). Ticks, so a claim lapses on screen too. */
 function ClaimState({ claim }: { claim: { by: string; session?: string; lapsesAt: number } }) {
@@ -102,6 +106,13 @@ function IssueDetailView() {
   const runAvailability = useRunAvailability();
   const update = useUpdateIssue();
   const comment = useMutation(api.issues.comment);
+  const removeFile = useMutation(removeFromIssue);
+  const mayRemoveFile = useMayRemoveIssueFile();
+  // Files on the issue, where the backend takes them (the core's own; today's backend has none).
+  const limits = useAttachLimits();
+  const files = useQuery(issueFiles, limits ? { issueId: issueId as Id<'issues'> } : 'skip');
+  const descriptionUploads = useUploads(limits ? { issueId: issueId as Id<'issues'> } : null, limits);
+  const pasteFiles = useFileDrop(descriptionUploads);
   const navigate = useNavigate();
   const [title, setTitle] = useState('');
   const [editingDesc, setEditingDesc] = useState(false);
@@ -323,9 +334,10 @@ function IssueDetailView() {
             <IssueTriage issue={issue} issueKey={data.key} filedBy={data.creator?.name} canEdit={canEdit} />
 
             <div className="mt-4">
+              <IssueAttachments issueId={issue._id} files={files} uploads={descriptionUploads} canEdit={canEdit}>
               {editingDesc ? (
                 <div className="space-y-2">
-                  <Textarea value={desc} onChange={(e) => setDesc(e.target.value)} rows={10} autoFocus aria-label="Description (Markdown)" />
+                  <Textarea value={desc} onChange={(e) => setDesc(e.target.value)} onPaste={pasteFiles.onPaste} rows={10} autoFocus aria-label="Description (Markdown)" />
                   <div className="flex justify-end gap-2">
                     <Button variant="ghost" size="sm" className="touch-face" onClick={() => setEditingDesc(false)}>Cancel</Button>
                     <Button size="sm" className="touch-face" onClick={() => void saveDescription()}>Save</Button>
@@ -352,6 +364,7 @@ function IssueDetailView() {
                   Add a description…
                 </button>
               ) : null}
+              </IssueAttachments>
             </div>
 
             <IssueChecklist issue={issue} tickers={data.tickers} canEdit={canEdit} />
@@ -412,6 +425,11 @@ function IssueDetailView() {
                         </time>
                       </div>
                       <Markdown body={entry.body} names={names} className="text-base" />
+                      <AttachedFiles
+                        files={(files ?? []).filter((f) => f.activityId === entry._id)}
+                        onRemove={(f) => removeFile({ issueId: issue._id, storageId: f.storageId })}
+                        canRemove={(f) => canComment && mayRemoveFile(f)}
+                      />
                     </Card>
                   ),
                 )}
@@ -422,9 +440,10 @@ function IssueDetailView() {
                     allowQuestion={false}
                     projectId={issue.projectId}
                     placeholder="Leave a comment. @mention a person or an agent"
-                    onSend={async (body) => {
+                    attach={{ issueId: issue._id }}
+                    onSend={async (body, { files: attached }) => {
                       try {
-                        await comment({ issueId: issue._id, body });
+                        await comment(withFiles({ issueId: issue._id, body }, attached));
                       } catch (e) {
                         toast.error(errorText(e));
                         throw e;

@@ -62,18 +62,37 @@ async function request(client: ConvexReactClient | null, path: string, init: Req
   return response;
 }
 
+/** What an upload is for: a page, which it is attached to at once, or an issue or a channel, whose comment,
+ *  attach or message claims it afterwards (the core's own; today's backend takes only pages). */
+export type UploadTarget = { docId: Id<'docs'> } | { issueId: Id<'issues'> } | { channelId: Id<'channels'> };
+
+/** An upload for an issue or a channel: stored, but claimed by nothing yet, so it has no link. */
+export type PendingUpload = { storageId: Id<'_storage'>; name: string; size: number; contentType: string };
+
 export async function uploadDocumentAttachment(
   docId: Id<'docs'>,
   file: File,
   getAccessToken: TokenReader,
   options: { signal?: AbortSignal; onProgress?: (value: number) => void } = {},
 ): Promise<DocumentAttachment> {
+  const result = await uploadAttachment({ docId }, file, getAccessToken, options);
+  if (!('url' in result) || !result.url) throw new Error('The upload service returned an invalid file.');
+  return result;
+}
+
+/** Upload `file` for `target`, with progress, stopping when `signal` aborts or its home closes. */
+export async function uploadAttachment(
+  target: UploadTarget,
+  file: File,
+  getAccessToken: TokenReader,
+  options: { signal?: AbortSignal; onProgress?: (value: number) => void } = {},
+): Promise<PendingUpload | DocumentAttachment> {
   // The home this upload is for, taken before anything is awaited: every request goes to it, and the upload
   // stops if that home closes (another home opened), so no chunk of it reaches another home.
   const client = activeHomeClient();
   const signal = eitherSignal(options.signal, client?.signal);
   try {
-    return await uploadTo(client, client?.homeId ?? activeHomeId(), signal, docId, file, getAccessToken, options);
+    return await uploadTo(client, client?.homeId ?? activeHomeId(), signal, target, file, getAccessToken, options);
   } catch (e) {
     // However it was stopped (cancelled, or its home closed), it reads as a cancelled upload.
     if (signal.aborted || client?.isClosed) throw cancelled();
@@ -85,11 +104,11 @@ async function uploadTo(
   client: ConvexReactClient | null,
   homeId: string,
   signal: AbortSignal,
-  docId: Id<'docs'>,
+  target: UploadTarget,
   file: File,
   getAccessToken: TokenReader,
   options: { onProgress?: (value: number) => void },
-): Promise<DocumentAttachment> {
+): Promise<PendingUpload | DocumentAttachment> {
   const check = () => {
     if (signal.aborted || client?.isClosed) throw cancelled();
   };
@@ -107,7 +126,7 @@ async function uploadTo(
       signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        docId,
+        ...target,
         name: file.name,
         size: file.size,
         contentType: file.type || 'application/octet-stream',
@@ -150,12 +169,13 @@ async function uploadTo(
     { method: 'POST', signal, headers: { 'x-atlas-upload-key': session.uploadKey } },
     getAccessToken,
   );
-  const result = (await finished.json()) as DocumentAttachment;
+  const result = (await finished.json()) as PendingUpload | DocumentAttachment;
   check();
-  if (!result.storageId || !result.url) throw new Error('The upload service returned an invalid file.');
+  if (!result.storageId) throw new Error('The upload service returned an invalid file.');
   options.onProgress?.(100);
   // Named by home as well as page: a page with this id in another home has nothing new.
-  window.dispatchEvent(new CustomEvent('atlas:attachment-uploaded', { detail: { docId, homeId } }));
+  if ('docId' in target)
+    window.dispatchEvent(new CustomEvent('atlas:attachment-uploaded', { detail: { docId: target.docId, homeId } }));
   return result;
 }
 

@@ -27,8 +27,14 @@ import { decodeMentions, firstLine } from './mentionText';
 import { useFeedScroll } from './use-feed-scroll';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { rowAction } from '@/lib/labels';
+import { AttachedFiles } from '@/attachments/AttachUI';
+import { removeFromMessage, withFiles, type AttachedFile } from '@/attachments/files';
 
 type Item = FunctionReturnType<typeof api.messages.list>['page'][number];
+
+/** A message's arguments with the files it carries. Only sent when there are files: today's backend takes none. */
+/** The files a message carries (the core's own field; today's backend keeps none). */
+const filesOf = (m: Item['message']): AttachedFile[] => (m as { files?: AttachedFile[] }).files ?? [];
 
 /** Sending shows the message at once; the server's copy replaces it a moment later. */
 function useSend() {
@@ -217,9 +223,10 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
           placeholder={`Message #${info?.channel.name ?? ''}`}
           disabled={!canPost}
           onArrowUpEmpty={() => canPost && mineLast && setEditing(mineLast.message._id)}
-          onSend={async (body, { needsReply }) => {
+          attach={{ channelId }}
+          onSend={async (body, { needsReply, files }) => {
             try {
-              const sent = await send({ channelId, body, needsReply });
+              const sent = await send(withFiles({ channelId, body, needsReply }, files));
               report(sent.id, sent);
             } catch (e) {
               toast.error(errorText(e));
@@ -340,9 +347,10 @@ function Thread({ rootId, canPost, projectId }: { rootId: Id<'messages'>; canPos
           projectId={projectId}
           placeholder="Reply in thread"
           disabled={!canPost}
-          onSend={async (body) => {
+          attach={{ channelId: t.root.message.channelId }}
+          onSend={async (body, { files }) => {
             try {
-              const sent = await send({ channelId: t.root.message.channelId, body, parentId: rootId });
+              const sent = await send(withFiles({ channelId: t.root.message.channelId, body, parentId: rootId }, files));
               report(sent.id, sent);
             } catch (e) {
               toast.error(errorText(e));
@@ -420,6 +428,7 @@ function Message({
   const edit = useMutation(api.messages.edit);
   const remove = useMutation(api.messages.remove);
   const resolve = useMutation(api.messages.resolve);
+  const removeFile = useMutation(removeFromMessage);
   const report = useReport();
   // The message the delete dialog is about, fixed when Delete is chosen: the dialog names it and
   // deletes it by id, whatever the list does while the dialog is open.
@@ -544,6 +553,12 @@ function Message({
           </div>
         ) : (
           <Markdown body={m.body} names={names} className="text-base text-foreground/90" />
+        )}
+        {!editing && (
+          <AttachedFiles
+            files={filesOf(m)}
+            onRemove={canDelete ? (f) => removeFile({ messageId: m._id, storageId: f.storageId }) : undefined}
+          />
         )}
         {m.editedAt && !editing && <span className="text-xs text-muted-foreground">(edited)</span>}
         {!inThread && !!m.replyCount && (

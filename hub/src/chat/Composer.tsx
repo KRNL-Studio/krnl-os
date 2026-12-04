@@ -13,6 +13,10 @@ import { agentDevice, agentOwnName, matchMentions, type Candidate } from './ment
 import { agentsToConfirm, skipAgents, skippedAgents } from './confirmAgents';
 import { RunConfirm } from './RunConfirm';
 import { composing } from '@/lib/keys';
+import type { UploadTarget } from '@/knowledge/attachments';
+import { AttachButton, UploadTray } from '@/attachments/AttachUI';
+import { useAttachLimits, useFileDrop, useUploads } from '@/attachments/useUploads';
+import type { FileArg } from '@/attachments/files';
 
 export type ComposerHandle = { focus: () => void; setText: (s: string) => void };
 
@@ -30,7 +34,7 @@ export const Composer = forwardRef<
   ComposerHandle,
   {
     placeholder: string;
-    onSend: (body: string, opts: { needsReply: boolean }) => Promise<unknown>;
+    onSend: (body: string, opts: { needsReply: boolean; files: FileArg[] }) => Promise<unknown>;
     disabled?: boolean;
     onArrowUpEmpty?: () => void;
     allowQuestion?: boolean;
@@ -44,8 +48,14 @@ export const Composer = forwardRef<
     action?: string;
     /** A mention here only tells them, so nobody is asked before a run starts. */
     noRuns?: boolean;
+    /** The channel or issue files are uploaded for. Without it, or where the backend takes no files, the box
+     *  offers no way to attach. */
+    attach?: UploadTarget;
   }
->(function Composer({ placeholder, onSend, disabled, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact, projectId, label, action, noRuns }, ref) {
+>(function Composer({ placeholder, onSend, disabled, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact, projectId, label, action, noRuns, attach }, ref) {
+  const limits = useAttachLimits();
+  const uploads = useUploads(attach ?? null, attach ? limits : null);
+  const fileDrop = useFileDrop(uploads, disabled);
   const people = useMentionables();
   const availability = useRunAvailability();
   const noRun = useNoRun(projectId);
@@ -57,6 +67,9 @@ export const Composer = forwardRef<
   // Agents this message would start a run of, while the person is asked. `n` makes each ask a fresh dialog.
   const [asking, setAsking] = useState<{ agents: Candidate[]; open: boolean; n: number } | null>(null);
   const mentions = useRef<Mention[]>(initial?.mentions ?? []);
+  // A message waits for its files: none still uploading, none that failed and is still in the box.
+  const filesSettled = !uploads.busy && !uploads.failed;
+  const [sendingFiles, setSendingFiles] = useState(false);
   const area = useRef<HTMLTextAreaElement>(null);
   // The text as last rendered, for a send that fails after the box has been reused.
   const latest = useRef(text);
@@ -120,7 +133,7 @@ export const Composer = forwardRef<
   const send = async () => {
     const body = encodeMentions(text, mentions.current).trim();
     // While it asks, an Enter that reaches the box before the question takes focus does not ask again.
-    if (!body || asking?.open) return;
+    if ((!body && !uploads.ready.length) || asking?.open || !filesSettled) return;
     // Editing a message only starts runs for agents it newly names (the server does the same).
     const agents = noRuns
       ? []
@@ -138,18 +151,25 @@ export const Composer = forwardRef<
 
   const deliver = async () => {
     const body = encodeMentions(text, mentions.current).trim();
-    if (!body) return;
-    // Clear at once so the next message can be typed; put it back if sending fails.
+    const files = uploads.ready;
+    if ((!body && !files.length) || !filesSettled || sendingFiles) return;
+    // Clear at once so the next message can be typed; put it back if sending fails. Files stay in the box
+    // until the message carrying them has landed.
     const sent: Unsent = { text, question, mentions: mentions.current };
     setText('');
     setQuestion(false);
     mentions.current = [];
     if (area.current) area.current.style.height = 'auto';
+    if (files.length) setSendingFiles(true);
     try {
-      await onSend(body, { needsReply: sent.question });
+      await onSend(body, { needsReply: sent.question, files });
+      if (files.length) uploads.clear();
     } catch {
+      if (!body) return;
       if (!latest.current.trim()) restore(sent);
       else setUnsent((list) => [...list, sent]);
+    } finally {
+      if (files.length) setSendingFiles(false);
     }
   };
 
@@ -179,7 +199,18 @@ export const Composer = forwardRef<
   const listId = useId();
 
   return (
-    <div className={cn('relative rounded-xl bg-card shadow-raised transition-shadow focus-within:ring-2 focus-within:ring-ring', compact && 'rounded-md', !onCancel && 'max-md:flex max-md:items-end max-md:rounded-[22px] max-md:p-1')}>
+    <div
+      className={cn('relative rounded-xl bg-card shadow-raised transition-shadow focus-within:ring-2 focus-within:ring-ring', compact && 'rounded-md', !onCancel && 'max-md:flex max-md:flex-wrap max-md:items-end max-md:rounded-[22px] max-md:p-1', fileDrop.over && 'ring-2 ring-primary')}
+      onDragOver={fileDrop.onDragOver}
+      onDragLeave={fileDrop.onDragLeave}
+      onDrop={fileDrop.onDrop}
+    >
+      {fileDrop.over && (
+        <span className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-[inherit] bg-card/90 text-sm font-medium">
+          Drop to attach
+        </span>
+      )}
+      <UploadTray uploads={uploads} className="w-full px-2 pt-2 max-md:order-first" />
       {query && matches.length > 0 && (
         <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(280px,45vh)] w-72 max-w-full overflow-y-auto rounded-xl bg-popover p-1 shadow-float">
           {[
@@ -255,6 +286,7 @@ export const Composer = forwardRef<
         value={text}
         onChange={onChange}
         onKeyDown={onKeyDown}
+        onPaste={fileDrop.onPaste}
         placeholder={disabled ? 'You can read this channel but not post in it' : placeholder}
         disabled={disabled}
         rows={1}
@@ -264,6 +296,11 @@ export const Composer = forwardRef<
         className={cn('block max-h-60 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-base outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed', !onCancel && 'max-md:min-h-11 max-md:min-w-0 max-md:flex-1 max-md:px-2 max-md:py-[11px] max-md:leading-[22px]')}
       />
       <div className={cn('flex items-center gap-1 px-2 pb-1.5', !onCancel && 'max-md:contents')}>
+        <AttachButton
+          uploads={uploads}
+          disabled={disabled}
+          className="text-muted-foreground max-md:order-first max-md:size-11 max-md:rounded-full max-md:p-0 [&_svg]:max-md:size-5"
+        />
         {allowQuestion && (
           <Button
             type="button"
@@ -290,7 +327,8 @@ export const Composer = forwardRef<
           size={onCancel ? 'sm' : 'icon-sm'}
           aria-label={action ?? (onCancel ? 'Save changes' : 'Send')}
           onClick={() => void send()}
-          disabled={disabled || !text.trim()}
+          disabled={disabled || (!text.trim() && !uploads.ready.length) || !filesSettled || sendingFiles}
+          title={uploads.busy ? 'Wait for the files to upload' : uploads.failed ? 'Remove the files that did not upload first' : undefined}
         >
           {onCancel ? (
             <><Check /> {action ?? 'Save'}</>

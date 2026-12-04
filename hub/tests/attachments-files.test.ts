@@ -1,0 +1,49 @@
+// What the attach box takes and refuses before anything uploads (src/attachments/files.ts).
+import { describe, expect, test } from 'vitest';
+import { admit, dragsFiles, filesIn, formatSize, isImage, named } from '../src/attachments/files';
+
+const file = (name: string, size: number, type = 'application/pdf') => new File([new Uint8Array(size)], name, { type });
+const limits = { maxBytes: 1000, filesAtOnce: 3 };
+
+describe('attaching files', () => {
+  test('a file too big, an empty one and one past the count are refused, each with the reason', () => {
+    const { take, refused } = admit([file('a.pdf', 10), file('big.pdf', 2000), file('empty.txt', 0), file('b.pdf', 5)], 1, limits);
+    expect(take.map((f) => f.name)).toEqual(['a.pdf', 'b.pdf']);
+    expect(refused).toEqual(['big.pdf is 2 KB. A file can be 1000 B at most.', 'empty.txt is empty.']);
+
+    const full = admit([file('c.pdf', 5), file('d.pdf', 5)], 2, limits);
+    expect(full.take.map((f) => f.name)).toEqual(['c.pdf']);
+    expect(full.refused).toEqual(['d.pdf was left out: attach up to 3 files at a time.']);
+  });
+
+  test('sizes read as bytes, KB or MB', () => {
+    expect(formatSize(512)).toBe('512 B');
+    expect(formatSize(1536)).toBe('2 KB');
+    expect(formatSize(100 * 1024 * 1024)).toBe('100.0 MB');
+  });
+
+  test('pictures a browser draws show inline; SVG and other files are rows to download', () => {
+    for (const t of ['image/png', 'image/jpeg', 'image/gif', 'image/webp']) expect(isImage(t), t).toBe(true);
+    for (const t of ['image/svg+xml', 'application/pdf', 'text/html', '']) expect(isImage(t), t).toBe(false);
+  });
+
+  test('a pasted picture gets a name that says when it was pasted, and a named file keeps its own', () => {
+    const at = new Date('2026-12-04T09:30:15Z');
+    expect(named(file('image.png', 3, 'image/png'), at).name).toBe('Pasted image 2026-12-04 09.30.15.png');
+    expect(named(file('', 3, 'image/jpeg'), at).name).toBe('Pasted image 2026-12-04 09.30.15.jpg');
+    expect(named(file('Plan.pdf', 3), at).name).toBe('Plan.pdf');
+  });
+
+  test('a paste or drop of text carries no files; one of files carries them', () => {
+    const pdf = file('a.pdf', 3);
+    const text = { files: [], items: [{ kind: 'string', getAsFile: () => null }], types: ['text/plain'] };
+    const files = { files: [pdf], items: [], types: ['Files'] };
+    const items = { files: [], items: [{ kind: 'file', getAsFile: () => pdf }], types: ['Files'] };
+    expect(filesIn(text as unknown as DataTransfer)).toEqual([]);
+    expect(filesIn(files as unknown as DataTransfer)).toEqual([pdf]);
+    expect(filesIn(items as unknown as DataTransfer)).toEqual([pdf]);
+    expect(filesIn(null)).toEqual([]);
+    expect(dragsFiles(text as unknown as DataTransfer)).toBe(false);
+    expect(dragsFiles(files as unknown as DataTransfer)).toBe(true);
+  });
+});
