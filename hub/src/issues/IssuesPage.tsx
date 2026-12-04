@@ -116,7 +116,12 @@ export function IssuesPage() {
   // their latest issues, are searched in full. The other filters apply to the issues loaded.
   const narrowed = filters.labels.length > 0 || filters.priorities.length > 0 || filters.statuses.length > 0;
   const args = { projectId: projectId as Id<'projects'>, closedLimit };
-  const fresh = useQuery(api.issues.list, narrowed && view !== 'queue' ? { ...args, filter: { labels: filters.labels, priorities: filters.priorities, statuses: filters.statuses } } : args);
+  const fresh = useQuery(
+    api.issues.list,
+    narrowed && view !== 'queue'
+      ? { ...args, filter: { labels: filters.labels, priorities: filters.priorities, statuses: filters.statuses } }
+      : args,
+  );
   const data = useKept(fresh, projectId ?? '');
   const tree = useFolders(projectId);
   const [creating, setCreating] = useState<Status | null>(null);
@@ -163,7 +168,8 @@ export function IssuesPage() {
       if (!matchesFolder(tree, filters.folder, r.issue.folderId)) return false;
       if (filters.pins && !r.issue.labels.includes(PIN_LABEL)) return false;
       if (filters.stale && staleSince(r.issue, now) === null) return false;
-      if (needle && !`${r.key} ${r.issue.title} ${r.issue.labels.join(' ')}`.toLowerCase().includes(needle)) return false;
+      if (needle && !`${r.key} ${r.issue.title} ${r.issue.labels.join(' ')}`.toLowerCase().includes(needle))
+        return false;
       return true;
     });
   }, [data, filters, tree, w.me._id, now]);
@@ -173,12 +179,18 @@ export function IssuesPage() {
   const folded = useMemo(
     () =>
       Object.fromEntries(
-        STATUSES.map((s) => [s, toggled[s] ?? (CLOSED_STATUSES.includes(s) && !showClosed && !filters.statuses.includes(s))]),
+        STATUSES.map((s) => [
+          s,
+          toggled[s] ?? (CLOSED_STATUSES.includes(s) && !showClosed && !filters.statuses.includes(s)),
+        ]),
       ) as Record<Status, boolean>,
     [toggled, filters.statuses, showClosed],
   );
   // The rows on screen, in the order they are drawn: by status, then as sorted. J and K walk this.
-  const shown = useMemo(() => STATUSES.flatMap((s) => (folded[s] ? [] : listRows.filter((r) => r.issue.status === s))), [listRows, folded]);
+  const shown = useMemo(
+    () => STATUSES.flatMap((s) => (folded[s] ? [] : listRows.filter((r) => r.issue.status === s))),
+    [listRows, folded],
+  );
   const at = cursor === null || !shown.length ? null : Math.max(0, Math.min(cursor, shown.length - 1));
   // Ticked issues still in the list: one filtered out, or gone, is not acted on (KOB-52).
   const checkedRows = rows.filter((r) => checked.has(r.issue._id));
@@ -239,10 +251,17 @@ export function IssuesPage() {
     issueMenu(r.issue, {
       setStatus: canEdit ? (status) => act(r.issue._id, { status }) : undefined,
       setPriority: canEdit ? (priority) => act(r.issue._id, { priority }) : undefined,
-      assignMe: canEdit && w.me.kind === 'human' && r.issue.assigneeId !== w.me._id ? () => act(r.issue._id, { assigneeId: w.me._id }) : undefined,
+      assignMe:
+        canEdit && w.me.kind === 'human' && r.issue.assigneeId !== w.me._id
+          ? () => act(r.issue._id, { assigneeId: w.me._id })
+          : undefined,
       unassign: canEdit && r.issue.assigneeId ? () => act(r.issue._id, { assigneeId: null }) : undefined,
-      copyLink: () => void copyText(`${window.location.origin}${base}/${r.issue._id}`).then((ok) => ok && toast.success('Link copied')),
-      copyBranch: () => void copyText(branchName(r.key, r.issue.title)).then((ok) => ok && toast.success('Branch name copied')),
+      copyLink: () =>
+        void copyText(`${window.location.origin}${base}/${r.issue._id}`).then(
+          (ok) => ok && toast.success('Link copied'),
+        ),
+      copyBranch: () =>
+        void copyText(branchName(r.key, r.issue.title)).then((ok) => ok && toast.success('Branch name copied')),
       remove: mayDeleteForever(w, r.issue.creatorId) ? () => setDeleting(r.issue._id) : undefined,
     });
 
@@ -262,7 +281,11 @@ export function IssuesPage() {
         trail={[homeCrumb(w, projectId), { label: 'Issues' }]}
         actions={
           <Toolbar
-            filter={view !== 'queue' ? { fields, value: active, onChange: (next) => replaceView(viewOf(next, filters)) } : undefined}
+            filter={
+              view !== 'queue'
+                ? { fields, value: active, onChange: (next) => replaceView(viewOf(next, filters)) }
+                : undefined
+            }
             display={
               view !== 'queue' ? (
                 <IssueDisplay
@@ -277,24 +300,57 @@ export function IssuesPage() {
               ) : undefined
             }
             view={{ 'value': view, 'onValueChange': setView, 'items': VIEWS, 'iconOnly': true, 'aria-label': 'View' }}
-            action={canEdit ? { label: 'New issue', icon: Plus, shortcut: 'issue.new', onClick: () => setCreating('todo') } : undefined}
+            action={
+              canEdit
+                ? { label: 'New issue', icon: Plus, shortcut: 'issue.new', onClick: () => setCreating('todo') }
+                : undefined
+            }
           />
         }
-        chips={view !== 'queue' && active.length ? <IssueChips fields={fields} value={active} onChange={(next) => replaceView(viewOf(next, filters))} /> : undefined}
+        chips={
+          view !== 'queue' && active.length ? (
+            <IssueChips fields={fields} value={active} onChange={(next) => replaceView(viewOf(next, filters))} />
+          ) : undefined
+        }
       />
       {notices}
 
       <div className={cn('relative flex flex-1 flex-col', board && 'min-h-0')}>
         {data === undefined ? (
-          loading && (board ? <BoardSkeleton /> : <ListSkeleton layout="full" group columns={mobile ? ['56px'] : LEAD} trailingColumns={mobile ? ['20px'] : TRAIL} rows={12} className="pt-2" />)
+          loading &&
+          (board ? (
+            <BoardSkeleton />
+          ) : (
+            <ListSkeleton
+              layout="full"
+              group
+              columns={mobile ? ['56px'] : LEAD}
+              trailingColumns={mobile ? ['20px'] : TRAIL}
+              rows={12}
+              className="pt-2"
+            />
+          ))
         ) : data === null ? (
           <Empty line="You cannot see issues here" />
         ) : view === 'queue' ? (
           <WorkQueue projectId={projectId as Id<'projects'>} issues={data.rows} canEdit={data.canEdit} base={base} />
         ) : !rows.length && filtering ? (
-          <Empty line="No issues match" action={{ label: 'Clear filters', onClick: () => { setCursor(null); clearFilters(); } }} />
+          <Empty
+            line="No issues match"
+            action={{
+              label: 'Clear filters',
+              onClick: () => {
+                setCursor(null);
+                clearFilters();
+              },
+            }}
+          />
         ) : !data.rows.length ? (
-          <Empty line="No issues yet" hint={data.canEdit && !mobile ? 'Press C to add one' : undefined} action={data.canEdit ? { label: 'New issue', icon: Plus, onClick: () => setCreating('todo') } : undefined} />
+          <Empty
+            line="No issues yet"
+            hint={data.canEdit && !mobile ? 'Press C to add one' : undefined}
+            action={data.canEdit ? { label: 'New issue', icon: Plus, onClick: () => setCreating('todo') } : undefined}
+          />
         ) : view === 'list' ? (
           <ListView
             rows={listRows}
@@ -318,7 +374,17 @@ export function IssuesPage() {
             showTriage={!!data.triage && !filters.statuses.includes('triage')}
           />
         ) : (
-          <BoardView rows={rows} data={data} tree={tree} base={base} onAdd={setCreating} onMore={more} busy={fresh === undefined} checked={checked} onCheck={(id, range) => toggle(boardIds, boardIds.indexOf(id), range)} />
+          <BoardView
+            rows={rows}
+            data={data}
+            tree={tree}
+            base={base}
+            onAdd={setCreating}
+            onMore={more}
+            busy={fresh === undefined}
+            checked={checked}
+            onCheck={(id, range) => toggle(boardIds, boardIds.indexOf(id), range)}
+          />
         )}
       </div>
       {(working || selecting) && (
@@ -329,7 +395,12 @@ export function IssuesPage() {
             data && (
               <IssueBulkBar
                 projectId={projectId as Id<'projects'>}
-                checked={checkedRows.map((r) => ({ id: r.issue._id, key: r.key, folderId: r.issue.folderId, assigneeId: r.issue.assigneeId }))}
+                checked={checkedRows.map((r) => ({
+                  id: r.issue._id,
+                  key: r.key,
+                  folderId: r.issue.folderId,
+                  assigneeId: r.issue.assigneeId,
+                }))}
                 labels={data.labels.map((l) => l.label)}
                 matching={view === 'list' ? shownIds.length : boardIds.length}
                 onSelectAll={() => checkAll(view === 'list' ? shownIds : boardIds)}
@@ -345,7 +416,11 @@ export function IssuesPage() {
         projectId={projectId as Id<'projects'>}
         open={creating !== null}
         onOpenChange={(o) => !o && setCreating(null)}
-        defaults={{ status: creating ?? 'todo', folderId: filters.folder !== 'all' && filters.folder !== 'none' ? (filters.folder as Id<'folders'>) : undefined }}
+        defaults={{
+          status: creating ?? 'todo',
+          folderId:
+            filters.folder !== 'all' && filters.folder !== 'none' ? (filters.folder as Id<'folders'>) : undefined,
+        }}
       />
       {deleting && (
         <DeleteForeverDialog
@@ -377,7 +452,9 @@ function RowMeta({ row, rounds, tree }: { row: Row; rounds: number; tree: Folder
   if (list) parts.push(`${list.done}/${list.total} done`);
   const folder = issue.folderId && tree.byId.has(issue.folderId) ? tree.path(issue.folderId) : null;
   if (folder) parts.push(folder);
-  return parts.length ? <span className={cn(issue.review?.blocking && 'text-danger-fg')}>{parts.join(' · ')}</span> : null;
+  return parts.length ? (
+    <span className={cn(issue.review?.blocking && 'text-danger-fg')}>{parts.join(' · ')}</span>
+  ) : null;
 }
 
 function ListView({
@@ -439,18 +516,37 @@ function ListView({
   };
   let index = -1;
   return (
-    <div className={cn('pb-16 transition-opacity duration-(--dur-base)', busy && 'opacity-60')} aria-busy={busy} onFocus={onFocus}>
+    <div
+      className={cn('pb-16 transition-opacity duration-(--dur-base)', busy && 'opacity-60')}
+      aria-busy={busy}
+      onFocus={onFocus}
+    >
       {showTriage && (
         <List aria-label="Triage" layout="full" density="default" columns={mobile ? undefined : ['24px']}>
           <ListRow
             title={`${data.triage} waiting for triage`}
-            lead={mobile ? undefined : [<span key="t" className="flex size-6 items-center justify-center"><StatusIcon status="triage" /></span>]}
+            lead={
+              mobile
+                ? undefined
+                : [
+                    <span key="t" className="flex size-6 items-center justify-center">
+                      <StatusIcon status="triage" />
+                    </span>,
+                  ]
+            }
             onOpen={onTriage}
             className="text-muted-foreground"
           />
         </List>
       )}
-      <List ref={list} aria-label="Issues" layout="full" density="default" columns={lead} trailingColumns={mobile ? ['20px'] : TRAIL}>
+      <List
+        ref={list}
+        aria-label="Issues"
+        layout="full"
+        density="default"
+        columns={lead}
+        trailingColumns={mobile ? ['20px'] : TRAIL}
+      >
         {STATUSES.map((s) => {
           const group = rows.filter((r) => r.issue.status === s);
           if (!group.length) return null;
@@ -476,7 +572,12 @@ function ListView({
                   const labels = rowLabels(r.issue.labels);
                   const updated = r.issue.updatedAt ?? r.issue.createdAt ?? r.issue._creationTime;
                   const avatar = r.assignee ? (
-                    <Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size="sm" />
+                    <Avatar
+                      name={r.assignee.name}
+                      url={r.assignee.avatarUrl}
+                      agent={r.assignee.kind === 'agent'}
+                      size="sm"
+                    />
                   ) : null;
                   return (
                     <ListRow
@@ -486,28 +587,64 @@ function ListView({
                       current={i === cursor}
                       selected={checked.has(r.issue._id)}
                       onSelectedChange={canEdit ? (_, range) => onCheck(i, range) : undefined}
-                      dragData={canEdit ? JSON.stringify({ kind: 'issue', id: r.issue._id, projectId: r.issue.projectId }) : undefined}
+                      dragData={
+                        canEdit
+                          ? JSON.stringify({ kind: 'issue', id: r.issue._id, projectId: r.issue.projectId })
+                          : undefined
+                      }
                       menu={menuFor(r)}
                       menuLabel={`More actions for ${r.key}`}
                       lead={
                         mobile
-                          ? [<span key="k" className="font-mono text-xs text-subtle-foreground tabular-nums">{r.key}</span>]
+                          ? [
+                              <span key="k" className="font-mono text-xs text-subtle-foreground tabular-nums">
+                                {r.key}
+                              </span>,
+                            ]
                           : [
                               <span key="p" className="relative z-1">
-                                <PriorityPicker compact row={name} value={r.issue.priority} disabled={!canEdit} onChange={(priority) => act(r.issue._id, { priority })} />
+                                <PriorityPicker
+                                  compact
+                                  row={name}
+                                  value={r.issue.priority}
+                                  disabled={!canEdit}
+                                  onChange={(priority) => act(r.issue._id, { priority })}
+                                />
                               </span>,
-                              <span key="k" className="truncate font-mono text-xs text-subtle-foreground tabular-nums">{r.key}</span>,
+                              <span key="k" className="truncate font-mono text-xs text-subtle-foreground tabular-nums">
+                                {r.key}
+                              </span>,
                               <span key="s" className="relative z-1">
-                                <StatusPicker compact row={name} value={r.issue.status} disabled={!canEdit} onChange={(status) => act(r.issue._id, { status })} />
+                                <StatusPicker
+                                  compact
+                                  row={name}
+                                  value={r.issue.status}
+                                  disabled={!canEdit}
+                                  onChange={(status) => act(r.issue._id, { status })}
+                                />
                               </span>,
-                              ...(live ? [isLive(r) ? <AgentGlyph key="a" state="running" label={`${r.assignee?.name ?? 'An agent'} is working on it`} /> : <span key="a" />] : []),
+                              ...(live
+                                ? [
+                                    isLive(r) ? (
+                                      <AgentGlyph
+                                        key="a"
+                                        state="running"
+                                        label={`${r.assignee?.name ?? 'An agent'} is working on it`}
+                                      />
+                                    ) : (
+                                      <span key="a" />
+                                    ),
+                                  ]
+                                : []),
                             ]
                       }
                       meta={
                         mobile ? undefined : (
                           <span className="flex min-w-0 items-center gap-2">
                             {labels.map((l) => (
-                              <Badge key={l} variant="outline" className="shrink-0 font-normal">{l}</Badge>
+                              <Badge key={l} variant="outline" className="shrink-0 font-normal">
+                                {l}
+                              </Badge>
                             ))}
                             <RowMeta row={r} rounds={data.reviewRounds} tree={tree} />
                             {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
@@ -519,9 +656,20 @@ function ListView({
                           ? [avatar]
                           : [
                               <span key="a" className="relative z-1 flex">
-                                <AssigneePicker compact row={name} projectId={r.issue.projectId} folderId={r.issue.folderId} value={r.assignee} disabled={!canEdit} onChange={(assigneeId) => act(r.issue._id, { assigneeId })} />
+                                <AssigneePicker
+                                  compact
+                                  row={name}
+                                  projectId={r.issue.projectId}
+                                  folderId={r.issue.folderId}
+                                  value={r.assignee}
+                                  disabled={!canEdit}
+                                  onChange={(assigneeId) => act(r.issue._id, { assigneeId })}
+                                />
                               </span>,
-                              <Hint key="t" label={`Updated ${new Date(updated).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}`}>
+                              <Hint
+                                key="t"
+                                label={`Updated ${new Date(updated).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}`}
+                              >
                                 <span>{shortAge(updated, now)}</span>
                               </Hint>,
                             ]
@@ -529,11 +677,22 @@ function ListView({
                     />
                   );
                 })),
-            !isFolded && <ClosedMore key={`m-${s}`} status={s} columns={columns} onMore={onMore} sorted={sorted} className="h-8 pl-6" />,
+            !isFolded && (
+              <ClosedMore
+                key={`m-${s}`}
+                status={s}
+                columns={columns}
+                onMore={onMore}
+                sorted={sorted}
+                className="h-8 pl-6"
+              />
+            ),
           ];
         })}
       </List>
-      {data.truncated && <p className="px-6 pt-3 text-xs text-subtle-foreground">Open columns show their first 1,000 issues</p>}
+      {data.truncated && (
+        <p className="px-6 pt-3 text-xs text-subtle-foreground">Open columns show their first 1,000 issues</p>
+      )}
     </div>
   );
 }
@@ -556,7 +715,27 @@ function BoardSkeleton() {
   );
 }
 
-function BoardView({ rows, data, tree, base, onAdd, onMore, busy, checked, onCheck }: { rows: Row[]; data: Data; tree: FolderTree; base: string; onAdd: (s: Status) => void; onMore: () => void; busy: boolean; checked: ReadonlySet<string>; onCheck: (id: Id<'issues'>, range: boolean) => void }) {
+function BoardView({
+  rows,
+  data,
+  tree,
+  base,
+  onAdd,
+  onMore,
+  busy,
+  checked,
+  onCheck,
+}: {
+  rows: Row[];
+  data: Data;
+  tree: FolderTree;
+  base: string;
+  onAdd: (s: Status) => void;
+  onMore: () => void;
+  busy: boolean;
+  checked: ReadonlySet<string>;
+  onCheck: (id: Id<'issues'>, range: boolean) => void;
+}) {
   const move = useMoveIssue();
   const { canEdit, columns } = data;
   const [dragging, setDragging] = useState<Id<'issues'> | null>(null);
@@ -575,7 +754,14 @@ function BoardView({ rows, data, tree, base, onAdd, onMore, busy, checked, onChe
   };
 
   return (
-    <div className={cn('issue-board flex min-h-0 min-w-0 flex-1 gap-2 overflow-x-auto px-6 pt-2 pb-4 transition-opacity duration-(--dur-base) max-md:px-4', busy && 'opacity-60')} aria-busy={busy} data-selecting={checked.size > 0 || undefined}>
+    <div
+      className={cn(
+        'issue-board flex min-h-0 min-w-0 flex-1 gap-2 overflow-x-auto px-6 pt-2 pb-4 transition-opacity duration-(--dur-base) max-md:px-4',
+        busy && 'opacity-60',
+      )}
+      aria-busy={busy}
+      data-selecting={checked.size > 0 || undefined}
+    >
       {STATUSES.map((s) => {
         const column = rows.filter((r) => r.issue.status === s);
         // Triage has a column only while the filter shows it.
@@ -584,7 +770,10 @@ function BoardView({ rows, data, tree, base, onAdd, onMore, busy, checked, onChe
           <section
             key={s}
             aria-label={`${STATUS[s].label}, ${countOf(s, column.length, columns)} issues`}
-            className={cn('group/column flex w-70 shrink-0 flex-col rounded-lg transition-colors duration-(--dur-fast)', over?.status === s && 'bg-fill-hover')}
+            className={cn(
+              'group/column flex w-70 shrink-0 flex-col rounded-lg transition-colors duration-(--dur-fast)',
+              over?.status === s && 'bg-fill-hover',
+            )}
             onDragOver={(e) => {
               if (!canEdit || !dragging) return;
               e.preventDefault();
@@ -597,10 +786,19 @@ function BoardView({ rows, data, tree, base, onAdd, onMore, busy, checked, onChe
           >
             <header className="flex h-8 shrink-0 items-center gap-2 px-2 text-sm font-medium">
               <StatusIcon status={s} /> {STATUS[s].label}
-              <span className="font-normal text-subtle-foreground tabular-nums">{countOf(s, column.length, columns)}</span>
+              <span className="font-normal text-subtle-foreground tabular-nums">
+                {countOf(s, column.length, columns)}
+              </span>
               {canEdit && (
                 <Hint label={`New ${STATUS[s].label} issue`}>
-                  <Button variant="ghost" size="icon-xs" className="phone-add-issue ml-auto text-faint-foreground opacity-0 group-hover/column:opacity-100 focus-visible:opacity-100 max-md:opacity-100" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    className="phone-add-issue ml-auto text-faint-foreground opacity-0 group-hover/column:opacity-100 focus-visible:opacity-100 max-md:opacity-100"
+                    aria-label={`New ${STATUS[s].label} issue`}
+                    aria-haspopup="dialog"
+                    onClick={() => onAdd(s)}
+                  >
                     <Plus />
                   </Button>
                 </Hint>
@@ -614,7 +812,10 @@ function BoardView({ rows, data, tree, base, onAdd, onMore, busy, checked, onChe
                   onDragStart={(e) => {
                     setDragging(r.issue._id);
                     // Also droppable on a folder in the sidebar.
-                    e.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ kind: 'issue', id: r.issue._id, projectId: r.issue.projectId }));
+                    e.dataTransfer.setData(
+                      DRAG_TYPE,
+                      JSON.stringify({ kind: 'issue', id: r.issue._id, projectId: r.issue.projectId }),
+                    );
                     e.dataTransfer.effectAllowed = 'move';
                   }}
                   onDragEnd={() => {
@@ -643,7 +844,14 @@ function BoardView({ rows, data, tree, base, onAdd, onMore, busy, checked, onChe
                     checked.has(r.issue._id) && 'border-border-strong bg-fill-selected',
                   )}
                 >
-                  <BoardCard row={r} tree={tree} base={base} canEdit={canEdit} checked={checked.has(r.issue._id)} onCheck={(range) => onCheck(r.issue._id, range)} />
+                  <BoardCard
+                    row={r}
+                    tree={tree}
+                    base={base}
+                    canEdit={canEdit}
+                    checked={checked.has(r.issue._id)}
+                    onCheck={(range) => onCheck(r.issue._id, range)}
+                  />
                 </li>
               ))}
             </ol>
@@ -656,38 +864,80 @@ function BoardView({ rows, data, tree, base, onAdd, onMore, busy, checked, onChe
 }
 
 /** A board card (spec 7): the key and the avatar, the title in 13, and one line of what matters. */
-function BoardCard({ row: r, tree, base, canEdit, checked, onCheck }: { row: Row; tree: FolderTree; base: string; canEdit: boolean; checked: boolean; onCheck: (range: boolean) => void }) {
+function BoardCard({
+  row: r,
+  tree,
+  base,
+  canEdit,
+  checked,
+  onCheck,
+}: {
+  row: Row;
+  tree: FolderTree;
+  base: string;
+  canEdit: boolean;
+  checked: boolean;
+  onCheck: (range: boolean) => void;
+}) {
   const level = priorityOf(r.issue.priority);
   const kids = r.issue.children;
   const list = checklistProgress(r.issue);
   const folder = r.issue.folderId && tree.byId.has(r.issue.folderId);
   const labels = rowLabels(r.issue.labels);
-  const meta = level === 1 || level === 2 || r.issue.dueDate || (kids && kids.total > 0) || list || folder || labels.length > 0 || r.issue.review;
+  const meta =
+    level === 1 ||
+    level === 2 ||
+    r.issue.dueDate ||
+    (kids && kids.total > 0) ||
+    list ||
+    folder ||
+    labels.length > 0 ||
+    r.issue.review;
   return (
     <>
       <div className="flex h-5 items-center gap-2 text-xs text-subtle-foreground">
         {canEdit && (
-          <span className="relative z-1 -ml-0.5 flex w-0 overflow-hidden transition-[width] duration-(--dur-fast) group-hover/card:w-4 group-focus-within/card:w-4 max-md:w-4 [&:has([data-checked])]:w-4 [[data-selecting]_&]:w-4">
+          <span className="relative z-1 -ml-0.5 flex w-0 overflow-hidden transition-[width] duration-(--dur-fast) group-hover/card:w-4 group-focus-within/card:w-4 max-md:hidden [&:has([data-checked])]:w-4 [[data-selecting]_&]:w-4">
             <SelectCheck name={r.key} checked={checked} onCheck={onCheck} />
           </span>
         )}
         <span className="font-mono tabular-nums">{r.key}</span>
         {isLive(r) && <AgentGlyph state="running" label={`${r.assignee?.name ?? 'An agent'} is working on it`} />}
-        <span className="ml-auto">{r.assignee && <Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size="xs" />}</span>
+        <span className="ml-auto">
+          {r.assignee && (
+            <Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size="xs" />
+          )}
+        </span>
       </div>
-      <Link to={`${base}/${r.issue._id}`} draggable={false} className="mt-1 block text-sm leading-snug text-foreground outline-none after:absolute after:inset-0 after:rounded-lg after:content-[''] focus-visible:after:outline-2 focus-visible:after:outline-ring">
+      <Link
+        to={`${base}/${r.issue._id}`}
+        draggable={false}
+        className="mt-1 block text-sm leading-snug text-foreground outline-none after:absolute after:inset-0 after:rounded-lg after:content-[''] focus-visible:after:outline-2 focus-visible:after:outline-ring"
+      >
         {r.issue.title}
       </Link>
       {meta && (
         <div className="mt-2 flex h-5 min-w-0 items-center gap-2 overflow-hidden text-xs text-subtle-foreground">
           {(level === 1 || level === 2) && <PriorityIcon priority={level} />}
           {labels.map((l) => (
-            <Badge key={l} variant="outline" className="shrink-0 font-normal">{l}</Badge>
+            <Badge key={l} variant="outline" className="shrink-0 font-normal">
+              {l}
+            </Badge>
           ))}
           {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
-          {kids && kids.total > 0 && <span className="shrink-0 tabular-nums">{kids.done}/{kids.total}</span>}
-          {list && <span className="shrink-0 tabular-nums">{list.done}/{list.total} done</span>}
-          {r.issue.review?.blocking ? <span className="shrink-0 text-danger-fg">{r.issue.review.blocking} blocking</span> : null}
+          {kids && kids.total > 0 && (
+            <span className="shrink-0 tabular-nums">
+              {kids.done}/{kids.total}
+            </span>
+          )}
+          {list && (
+            <span className="shrink-0 tabular-nums">
+              {list.done}/{list.total} done
+            </span>
+          )}
+          {r.issue.review?.blocking ? (
+            <span className="shrink-0 text-danger-fg">{r.issue.review.blocking} blocking</span>
+          ) : null}
           <FolderChip tree={tree} folderId={r.issue.folderId} className="min-w-0 text-subtle-foreground" />
         </div>
       )}
@@ -699,7 +949,19 @@ function BoardCard({ row: r, tree, base, canEdit, checked, onCheck }: { row: Row
  * Done and Canceled show their most recently closed issues first. When there are more, it says how many are shown
  * of how many, and loads the next ones on request.
  */
-function ClosedMore({ status, columns, onMore, sorted, className }: { status: Status; columns: Columns; onMore: () => void; sorted?: boolean; className?: string }) {
+function ClosedMore({
+  status,
+  columns,
+  onMore,
+  sorted,
+  className,
+}: {
+  status: Status;
+  columns: Columns;
+  onMore: () => void;
+  sorted?: boolean;
+  className?: string;
+}) {
   if (status !== 'done' && status !== 'canceled') return null;
   const c = columns[status];
   const more = c.shown < c.total;

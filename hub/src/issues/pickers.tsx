@@ -26,10 +26,26 @@ const trigger =
 const compactTrigger = 'size-6 justify-center gap-0 px-0';
 
 /** `row` names the issue when the picker repeats down a list: "Status: Todo. Change status: LAU-1 Write the checklist". */
-export function StatusPicker({ value, onChange, disabled, compact, row }: { value: Status; onChange: (s: Status) => void; disabled?: boolean; compact?: boolean; row?: string }) {
+export function StatusPicker({
+  value,
+  onChange,
+  disabled,
+  compact,
+  row,
+}: {
+  value: Status;
+  onChange: (s: Status) => void;
+  disabled?: boolean;
+  compact?: boolean;
+  row?: string;
+}) {
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger disabled={disabled} className={cn(trigger, compact && compactTrigger)} aria-label={rowAction(`Status: ${STATUS[value].label}. Change status`, row)}>
+      <DropdownMenuTrigger
+        disabled={disabled}
+        className={cn(trigger, compact && compactTrigger)}
+        aria-label={rowAction(`Status: ${STATUS[value].label}. Change status`, row)}
+      >
         <StatusIcon status={value} />
         {!compact && <span>{STATUS[value].label}</span>}
       </DropdownMenuTrigger>
@@ -45,11 +61,27 @@ export function StatusPicker({ value, onChange, disabled, compact, row }: { valu
   );
 }
 
-export function PriorityPicker({ value, onChange, disabled, compact, row }: { value: number; onChange: (p: number) => void; disabled?: boolean; compact?: boolean; row?: string }) {
+export function PriorityPicker({
+  value,
+  onChange,
+  disabled,
+  compact,
+  row,
+}: {
+  value: number;
+  onChange: (p: number) => void;
+  disabled?: boolean;
+  compact?: boolean;
+  row?: string;
+}) {
   const level = priorityOf(value);
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger disabled={disabled} className={cn(trigger, compact && compactTrigger)} aria-label={rowAction(`Priority: ${PRIORITIES[level].label}. Change priority`, row)}>
+      <DropdownMenuTrigger
+        disabled={disabled}
+        className={cn(trigger, compact && compactTrigger)}
+        aria-label={rowAction(`Priority: ${PRIORITIES[level].label}. Change priority`, row)}
+      >
         <PriorityIcon priority={level} />
         {!compact && <span>{PRIORITIES[level].label}</span>}
       </DropdownMenuTrigger>
@@ -106,7 +138,8 @@ export function AssigneePicker({
   // Also only while the menu is open; until it answers, picking an agent asks.
   const noRun = useNoRun(projectId, askBeforeRun && open);
   const pick = (p: Candidate) => {
-    if (askBeforeRun && (runsFor?.(p.id) ?? 1) > 0 && asksBeforeAssigning(p, value?._id, skippedAgents(), noRun)) setAsking((a) => ({ agent: p, open: true, n: (a?.n ?? 0) + 1 }));
+    if (askBeforeRun && (runsFor?.(p.id) ?? 1) > 0 && asksBeforeAssigning(p, value?._id, skippedAgents(), noRun))
+      setAsking((a) => ({ agent: p, open: true, n: (a?.n ?? 0) + 1 }));
     else onChange(p.id as Id<'members'>);
   };
   return (
@@ -117,9 +150,22 @@ export function AssigneePicker({
             {label}
           </DropdownMenuTrigger>
         ) : (
-          <DropdownMenuTrigger disabled={disabled} className={cn(trigger, 'max-w-48', compact && compactTrigger)} aria-label={rowAction(value ? `Assigned to ${value.name}. Change assignee` : 'Unassigned. Assign someone', row)}>
-            {value ? <Avatar name={value.name} url={value.avatarUrl} agent={value.kind === 'agent'} size="sm" /> : <UserRound className="size-4 text-faint-foreground" />}
-            {!compact && <span className={cn('truncate', !value && 'text-muted-foreground')}>{value?.name ?? 'Unassigned'}</span>}
+          <DropdownMenuTrigger
+            disabled={disabled}
+            className={cn(trigger, 'max-w-48', compact && compactTrigger)}
+            aria-label={rowAction(
+              value ? `Assigned to ${value.name}. Change assignee` : 'Unassigned. Assign someone',
+              row,
+            )}
+          >
+            {value ? (
+              <Avatar name={value.name} url={value.avatarUrl} agent={value.kind === 'agent'} size="sm" />
+            ) : (
+              <UserRound className="size-4 text-faint-foreground" />
+            )}
+            {!compact && (
+              <span className={cn('truncate', !value && 'text-muted-foreground')}>{value?.name ?? 'Unassigned'}</span>
+            )}
           </DropdownMenuTrigger>
         )}
         <DropdownMenuContent align="start" width="md" className="max-h-80">
@@ -127,7 +173,9 @@ export function AssigneePicker({
             <UserRound /> Unassigned
             {!value && !label && <Check className="ml-auto size-3.5" />}
           </DropdownMenuItem>
-          {projectId && open && allowed === undefined && <p className="flex h-7 items-center px-2 text-xs text-subtle-foreground">Checking who can see it…</p>}
+          {projectId && open && allowed === undefined && (
+            <p className="flex h-7 items-center px-2 text-xs text-subtle-foreground">Checking who can see it…</p>
+          )}
           {people.map((p) => (
             <DropdownMenuItem key={p.id} onClick={() => pick(p)}>
               <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size="sm" />
@@ -146,7 +194,11 @@ export function AssigneePicker({
           runsEach={runsFor?.(asking.agent.id)}
           confirmLabel="Assign"
           backLabel="Cancel"
-          description={label ? 'Nothing changes until you confirm. Cancel leaves the issues as they are.' : `Nothing changes until you confirm. Cancel leaves the issue ${value ? `with ${value.name}` : 'unassigned'}.`}
+          description={
+            label
+              ? 'Nothing changes until you confirm. Cancel leaves the issues as they are.'
+              : `Nothing changes until you confirm. Cancel leaves the issue ${value ? `with ${value.name}` : 'unassigned'}.`
+          }
           onBack={() => setAsking((a) => a && { ...a, open: false })}
           onConfirm={(dontAsk) => {
             skipAgents(dontAsk);

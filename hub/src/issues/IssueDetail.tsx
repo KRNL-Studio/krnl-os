@@ -129,7 +129,7 @@ function IssueDetailView() {
   if (data === undefined)
     return (
       <div className="flex min-h-(--shell-h) flex-col">
-        <PageHeader trail={[...parent, { label: '' }]} />
+        <PageHeader headless trail={parent} />
         {late && <PageSkeleton kind="record" />}
       </div>
     );
@@ -393,6 +393,7 @@ function Loaded({
   return (
     <div className="flex min-h-(--shell-h) flex-col">
       <PageHeader
+        headless
         trail={[...parent, { label: data.key, whole: true }]}
         actions={
           <div className="flex items-center gap-1">
@@ -730,17 +731,16 @@ function ServiceMark({ icon }: { icon: ReactNode }) {
 function MoreMenu({ items }: { items: MenuItemSpec[] }) {
   const asSheet = useMenuAsSheet(items);
   const [sheet, setSheet] = useState(false);
+  // Not wrapped in a Hint here: the trigger is also DropdownMenuTrigger's render, and a Hint inside it eats the menu.
   const trigger = (
-    <Hint label="More actions">
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        aria-label="More actions"
-        onClick={asSheet ? () => setSheet(true) : undefined}
-      >
-        <Ellipsis aria-hidden />
-      </Button>
-    </Hint>
+    <Button
+      variant="ghost"
+      size="icon-sm"
+      aria-label="More actions"
+      onClick={asSheet ? () => setSheet(true) : undefined}
+    >
+      <Ellipsis aria-hidden />
+    </Button>
   );
   if (asSheet)
     return (

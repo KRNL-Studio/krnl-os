@@ -55,25 +55,45 @@ export function IssueTriage({
   };
 
   return (
-    <section aria-label="Triage" className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 border-y border-border py-2">
+    <section
+      aria-label="Triage"
+      className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 border-y border-border py-2"
+    >
       <StatusIcon status="triage" />
       <p className="min-w-0 flex-1 text-sm">
         Waiting for triage
         <span className="text-subtle-foreground">
           {' · '}
-          {filedBy ?? 'An agent'}, {formatDistanceToNowStrict(issue.createdAt ?? issue._creationTime, { addSuffix: true })}
+          {filedBy ?? 'An agent'},{' '}
+          {formatDistanceToNowStrict(issue.createdAt ?? issue._creationTime, { addSuffix: true })}
           {findings > 0 && ` · ${findings} ${findings === 1 ? 'finding' : 'findings'} with it`}
         </span>
       </p>
       {canEdit && (
         <div className="flex flex-wrap gap-1">
-          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void decide({ decision: 'accept', status: 'todo' }, `${issueKey} accepted into Todo`)}>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={busy}
+            onClick={() => void decide({ decision: 'accept', status: 'todo' }, `${issueKey} accepted into Todo`)}
+          >
             Accept
           </Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void decide({ decision: 'accept', status: 'backlog' }, `${issueKey} accepted into Backlog`)}>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => void decide({ decision: 'accept', status: 'backlog' }, `${issueKey} accepted into Backlog`)}
+          >
             To backlog
           </Button>
-          <Button size="sm" variant="ghost" disabled={busy || findings > 0} aria-haspopup="dialog" onClick={() => setAsking('duplicate')}>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={busy || findings > 0}
+            aria-haspopup="dialog"
+            onClick={() => setAsking('duplicate')}
+          >
             Duplicate…
           </Button>
           <Button size="sm" variant="ghost" disabled={busy} aria-haspopup="dialog" onClick={() => setAsking('decline')}>

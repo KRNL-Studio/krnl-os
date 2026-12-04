@@ -27,7 +27,12 @@ export function issueMenu(issue: { status: Status; priority: number }, a: IssueM
       id: 'status',
       label: 'Status',
       icon: CircleDashed,
-      items: STATUSES.map((s) => ({ id: `status-${s}`, label: STATUS[s].label, checked: issue.status === s, onSelect: () => set(s) })),
+      items: STATUSES.map((s) => ({
+        id: `status-${s}`,
+        label: STATUS[s].label,
+        checked: issue.status === s,
+        onSelect: () => set(s),
+      })),
     });
   }
   if (a.setPriority) {
@@ -37,7 +42,12 @@ export function issueMenu(issue: { status: Status; priority: number }, a: IssueM
       id: 'priority',
       label: 'Priority',
       icon: SignalHigh,
-      items: PRIORITIES.map((p) => ({ id: `priority-${p.value}`, label: p.label, checked: level === p.value, onSelect: () => set(p.value) })),
+      items: PRIORITIES.map((p) => ({
+        id: `priority-${p.value}`,
+        label: p.label,
+        checked: level === p.value,
+        onSelect: () => set(p.value),
+      })),
     });
   }
   if (a.assignMe) items.push({ id: 'assign-me', label: 'Assign to me', icon: UserRound, onSelect: a.assignMe });
@@ -47,7 +57,8 @@ export function issueMenu(issue: { status: Status; priority: number }, a: IssueM
     { id: 'copy-link', label: 'Copy link', icon: Link2, onSelect: a.copyLink },
     { id: 'copy-branch', label: 'Copy branch name', icon: GitBranch, onSelect: a.copyBranch },
   );
-  if (a.remove) items.push({ separator: true }, { id: 'delete', label: 'Delete…', icon: Trash2, danger: true, onSelect: a.remove });
+  if (a.remove)
+    items.push({ separator: true }, { id: 'delete', label: 'Delete…', icon: Trash2, danger: true, onSelect: a.remove });
   return items;
 }
 
@@ -64,5 +75,8 @@ export function shortAge(at: number, now: number): string {
   if (d < 35) return `${Math.floor(d / 7)}w`;
   const date = new Date(at);
   const sameYear = date.getFullYear() === new Date(now).getFullYear();
-  return date.toLocaleDateString('en-GB', sameYear ? { day: 'numeric', month: 'short' } : { month: 'short', year: '2-digit' });
+  return date.toLocaleDateString(
+    'en-GB',
+    sameYear ? { day: 'numeric', month: 'short' } : { month: 'short', year: '2-digit' },
+  );
 }

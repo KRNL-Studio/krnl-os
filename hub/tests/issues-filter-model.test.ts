@@ -12,7 +12,9 @@ describe('activeFilters', () => {
   });
 
   test('each set filter is one chip, in the order the popover lists them', () => {
-    const chips = activeFilters(view({ who: 'me', folder: 'none', labels: ['ui', 'bug'], pins: true, stale: true, q: '  login  ' }));
+    const chips = activeFilters(
+      view({ who: 'me', folder: 'none', labels: ['ui', 'bug'], pins: true, stale: true, q: '  login  ' }),
+    );
     expect(chips).toEqual([
       { field: FIELD.assignee, op: 'is', values: ['me'] },
       { field: FIELD.folder, op: 'is', values: ['none'] },
@@ -25,12 +27,16 @@ describe('activeFilters', () => {
 
   test('a short status set reads as it is', () => {
     expect(activeFilters(view({ statuses: ['todo'] }))).toEqual([{ field: FIELD.status, op: 'is', values: ['todo'] }]);
-    expect(activeFilters(view({ statuses: ['todo', 'in_progress'] }))).toEqual([{ field: FIELD.status, op: 'is any of', values: ['todo', 'in_progress'] }]);
+    expect(activeFilters(view({ statuses: ['todo', 'in_progress'] }))).toEqual([
+      { field: FIELD.status, op: 'is any of', values: ['todo', 'in_progress'] },
+    ]);
   });
 
   test('a status set that is most of the list reads as "is not" what it leaves out', () => {
     const statuses = ['backlog', 'todo', 'in_progress', 'in_review', 'canceled'] as const;
-    expect(activeFilters(view({ statuses: [...statuses] }))).toEqual([{ field: FIELD.status, op: 'is not', values: ['done'] }]);
+    expect(activeFilters(view({ statuses: [...statuses] }))).toEqual([
+      { field: FIELD.status, op: 'is not', values: ['done'] },
+    ]);
   });
 
   test('a set with Triage in it never reads as "not", since Triage shows only when asked for', () => {
@@ -39,7 +45,9 @@ describe('activeFilters', () => {
   });
 
   test('a priority set that is most of the levels reads as "is none of"', () => {
-    expect(activeFilters(view({ priorities: [0, 1, 2] }))).toEqual([{ field: FIELD.priority, op: 'is none of', values: ['3', '4'] }]);
+    expect(activeFilters(view({ priorities: [0, 1, 2] }))).toEqual([
+      { field: FIELD.priority, op: 'is none of', values: ['3', '4'] },
+    ]);
     expect(activeFilters(view({ priorities: [1] }))).toEqual([{ field: FIELD.priority, op: 'is', values: ['1'] }]);
   });
 });
@@ -47,7 +55,14 @@ describe('activeFilters', () => {
 describe('viewOf', () => {
   test('the chips of a view give the view back, sort and all', () => {
     const cases: IssueView[] = [
-      view({ who: 'agents', folder: 'f1', labels: ['ui'], pins: true, q: 'login', sort: { by: 'priority', dir: 'desc' } }),
+      view({
+        who: 'agents',
+        folder: 'f1',
+        labels: ['ui'],
+        pins: true,
+        q: 'login',
+        sort: { by: 'priority', dir: 'desc' },
+      }),
       view({ statuses: ['backlog', 'todo', 'in_progress', 'in_review', 'canceled'] }),
       view({ statuses: ['triage'] }),
       view({ priorities: [0, 1, 2, 4] }),
@@ -83,14 +98,18 @@ describe('viewOf', () => {
 
 describe('issueMenu', () => {
   const base = { copyLink: vi.fn(), copyBranch: vi.fn() };
-  const ids = (items: ReturnType<typeof issueMenu>) => items.map((i) => ('separator' in i && i.separator ? '---' : (i as { id: string }).id));
+  const ids = (items: ReturnType<typeof issueMenu>) =>
+    items.map((i) => ('separator' in i && i.separator ? '---' : (i as { id: string }).id));
 
   test('a reader gets the copy items only', () => {
     expect(ids(issueMenu({ status: 'todo', priority: 0 }, base))).toEqual(['copy-link', 'copy-branch']);
   });
 
   test('an editor gets status, priority, assignment, copy and delete, grouped by separators', () => {
-    const items = issueMenu({ status: 'todo', priority: 2 }, { ...base, setStatus: vi.fn(), setPriority: vi.fn(), assignMe: vi.fn(), remove: vi.fn() });
+    const items = issueMenu(
+      { status: 'todo', priority: 2 },
+      { ...base, setStatus: vi.fn(), setPriority: vi.fn(), assignMe: vi.fn(), remove: vi.fn() },
+    );
     expect(ids(items)).toEqual(['status', 'priority', 'assign-me', '---', 'copy-link', 'copy-branch', '---', 'delete']);
     const del = items.at(-1) as { danger?: boolean; label: string };
     expect(del.danger).toBe(true);

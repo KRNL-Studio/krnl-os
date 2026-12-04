@@ -84,7 +84,14 @@ export function IssueReviews({
           <div className="mb-2 flex h-7 items-center gap-2">
             <h2 className="type-section">Reviews</h2>
             <span className="min-w-0 truncate text-sm text-subtle-foreground">
-              {reviewSummary({ round: latest.round, verdict: latest.verdict, blocking: latest.findings.filter((f) => f.blocking).length }, allowed)}
+              {reviewSummary(
+                {
+                  round: latest.round,
+                  verdict: latest.verdict,
+                  blocking: latest.findings.filter((f) => f.blocking).length,
+                },
+                allowed,
+              )}
             </span>
             {canDecide && atLimit && (
               <Button
@@ -108,7 +115,9 @@ export function IssueReviews({
               <li key={r._id} className="flex flex-col gap-1">
                 <div className="flex min-h-7 flex-wrap items-center gap-x-2 text-sm">
                   <span className="font-medium">Round {r.round}</span>
-                  <span className="text-muted-foreground">{r.verdict === 'approve' ? 'Approved' : 'Changes asked for'}</span>
+                  <span className="text-muted-foreground">
+                    {r.verdict === 'approve' ? 'Approved' : 'Changes asked for'}
+                  </span>
                   <span className="min-w-0 text-xs text-subtle-foreground">
                     {r.reviewer}
                     {r.model && ` (${r.model})`}
@@ -132,7 +141,10 @@ export function IssueReviews({
                         <span className="flex shrink-0 items-center gap-2">
                           {f.blocking && <span className="text-xs text-danger-fg">Blocking</span>}
                           {f.issueId ? (
-                            <Link to={`${issuesPath}/${f.issueId}`} className="font-mono text-xs text-subtle-foreground hover:text-foreground">
+                            <Link
+                              to={`${issuesPath}/${f.issueId}`}
+                              className="font-mono text-xs text-subtle-foreground hover:text-foreground"
+                            >
                               {f.issueKey ?? 'Issue'}
                             </Link>
                           ) : (
@@ -243,7 +255,9 @@ function RecordRound({
             <DialogTitle>
               Record review round {round} of {allowed}
             </DialogTitle>
-            <DialogDescription className="sr-only">Who reviewed what, the verdict, and what they found.</DialogDescription>
+            <DialogDescription className="sr-only">
+              Who reviewed what, the verdict, and what they found.
+            </DialogDescription>
           </DialogHeader>
           <div className="my-4 max-h-[60vh] space-y-3 overflow-y-auto pr-1">
             <div className="grid gap-3 sm:grid-cols-2">

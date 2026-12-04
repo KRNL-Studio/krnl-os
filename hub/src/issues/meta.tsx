@@ -1,4 +1,17 @@
-import { Circle, CircleCheck, CircleDashed, CircleDot, CircleSlash, CircleEllipsis, Inbox, SignalHigh, SignalLow, SignalMedium, AlertOctagon, Minus } from 'lucide-react';
+import {
+  Circle,
+  CircleCheck,
+  CircleDashed,
+  CircleDot,
+  CircleSlash,
+  CircleEllipsis,
+  Inbox,
+  SignalHigh,
+  SignalLow,
+  SignalMedium,
+  AlertOctagon,
+  Minus,
+} from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { PriorityGlyph, StatusGlyph } from '@/components/StatusGlyph';
@@ -50,17 +63,27 @@ export function PriorityIcon({ priority, className }: { priority: number; classN
 }
 
 /** A calendar day as YYYY-MM-DD in the viewer's own zone (toISOString would give the UTC day). */
-const localDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const localDay = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
-/** "Today", "Tomorrow", "Mon 22 Sep" and overdue in red. */
+/** "Today", "Tomorrow", "22 Sep" in the viewer's own order, and overdue in red. */
 export function DueLabel({ date, done }: { date: string; done?: boolean }) {
   const now = new Date();
   const t = localDay(now);
   const tomorrow = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1));
   const overdue = !done && date < t;
   const d = new Date(date + 'T00:00:00');
-  const label = date === t ? 'Today' : date === tomorrow ? 'Tomorrow' : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
-  return <span className={cn('text-xs whitespace-nowrap', overdue ? 'text-danger-fg' : 'text-subtle-foreground')}>{overdue ? `Overdue · ${label}` : label}</span>;
+  const label =
+    date === t
+      ? 'Today'
+      : date === tomorrow
+        ? 'Tomorrow'
+        : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  return (
+    <span className={cn('text-xs whitespace-nowrap', overdue ? 'text-danger-fg' : 'text-subtle-foreground')}>
+      {overdue ? `Overdue · ${label}` : label}
+    </span>
+  );
 }
 
 /** The server refuses longer labels, or more of them (convex/issues.ts). */

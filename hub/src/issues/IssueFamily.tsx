@@ -72,7 +72,11 @@ export function IssueChecklist({
           const tick = ticks.get(item.text);
           const words = plainItem(item.text);
           return (
-            <li key={n} className="flex min-h-7 items-start gap-3 py-1" style={{ paddingLeft: `${item.depth * 1.25}rem` }}>
+            <li
+              key={n}
+              className="flex min-h-7 items-start gap-3 py-1"
+              style={{ paddingLeft: `${item.depth * 1.25}rem` }}
+            >
               <Checkbox
                 className="mt-0.5"
                 checked={!!tick}
@@ -134,8 +138,23 @@ export function SubIssues({
                 key={c._id}
                 href={`${issuesPath}/${c._id}`}
                 title={<span className={cn(closed(c.status) && 'text-subtle-foreground')}>{c.title}</span>}
-                lead={[<StatusIcon key="s" status={c.status} />, <span key="k" className="font-mono text-xs text-subtle-foreground tabular-nums">{c.key}</span>]}
-                trailing={[c.assignee ? <Avatar key="a" name={c.assignee.name} url={c.assignee.avatarUrl} agent={c.assignee.kind === 'agent'} size="sm" /> : null]}
+                lead={[
+                  <StatusIcon key="s" status={c.status} />,
+                  <span key="k" className="font-mono text-xs text-subtle-foreground tabular-nums">
+                    {c.key}
+                  </span>,
+                ]}
+                trailing={[
+                  c.assignee ? (
+                    <Avatar
+                      key="a"
+                      name={c.assignee.name}
+                      url={c.assignee.avatarUrl}
+                      agent={c.assignee.kind === 'agent'}
+                      size="sm"
+                    />
+                  ) : null,
+                ]}
               />
             ))}
           </List>
@@ -181,7 +200,12 @@ export function ParentField({
         </Link>
         {canEdit && (
           <Hint label={`Take it out of ${parent.key}`}>
-            <Button variant="ghost" size="icon-xs" aria-label={`Take it out of ${parent.key}`} onClick={() => onChange(null)}>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label={`Take it out of ${parent.key}`}
+              onClick={() => onChange(null)}
+            >
               <X />
             </Button>
           </Hint>

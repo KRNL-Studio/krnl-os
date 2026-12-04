@@ -2,7 +2,15 @@
 // FilterChip per filter, read from and written back to the view in the address. Pure, so the round trip is tested.
 import type { ActiveFilter, FilterOp } from '@/lib/filters';
 import { opFor } from '@/lib/filters';
-import { EMPTY_VIEW, ISSUE_STATUSES, PRIORITY_LEVELS, WHO, type IssueStatus, type IssueView, type Who } from '../../shared/issueView';
+import {
+  EMPTY_VIEW,
+  ISSUE_STATUSES,
+  PRIORITY_LEVELS,
+  WHO,
+  type IssueStatus,
+  type IssueView,
+  type Who,
+} from '../../shared/issueView';
 
 /** The Filter fields, in the order the popover lists them. `title` is the text filter typing offers. */
 export const FIELD = {

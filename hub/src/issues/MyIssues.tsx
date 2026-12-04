@@ -6,7 +6,7 @@ import { CrumbMark } from '@/components/ui/breadcrumb';
 import { Empty } from '@/components/ui/empty';
 import { List, ListGroup, ListRow } from '@/components/ui/list-row';
 import { ListSkeleton } from '@/components/ui/skeleton';
-import { PageBody, PageHeader } from '@/shell/PageHeader';
+import { PageHeader } from '@/shell/PageHeader';
 import { QueryState } from '@/shell/QueryState';
 import { markColour } from '@/shell/projectColour';
 import { useWorkspace } from '@/shell/workspace';
@@ -34,6 +34,8 @@ export function groupMine(rows: Row[]): { status: Status; rows: Row[] }[] {
 
 const COLUMNS = ['24px', '56px', '24px'];
 const PHONE_COLUMNS = ['56px'];
+/** Wide enough for "Overdue · 12 Dec". */
+const TRAIL = ['112px'];
 
 /** Every issue assigned to the viewer, across projects (spec 7, My issues). */
 export function MyIssues() {
@@ -47,25 +49,25 @@ export function MyIssues() {
       <QueryState
         data={rows}
         skeleton={
-          <PageBody width="full" className="px-0 pt-0">
+          <div className="pb-16">
             <ListSkeleton
               layout="full"
               group
               columns={mobile ? PHONE_COLUMNS : COLUMNS}
-              trailingColumns={['64px']}
+              trailingColumns={TRAIL}
               rows={10}
             />
-          </PageBody>
+          </div>
         }
         empty={<Empty line="Nothing assigned to you" />}
       >
         {(data) => (
-          <PageBody width="full" className="px-0 pt-0">
+          <div className="pb-16">
             <List
               aria-label="My issues"
               layout="full"
               columns={mobile ? PHONE_COLUMNS : COLUMNS}
-              trailingColumns={['64px']}
+              trailingColumns={TRAIL}
             >
               {groupMine(data).flatMap((g) => [
                 <ListGroup
@@ -94,17 +96,20 @@ export function MyIssues() {
                               ]
                         }
                         meta={
-                          <span className="inline-flex min-w-0 items-center gap-1.5">
-                            <CrumbMark colour={markColour(r.project.color)} />
-                            <span className="truncate">{r.project.name}</span>
-                          </span>
+                          // On a phone the key already says which project: the title keeps the width.
+                          !mobile && (
+                            <span className="inline-flex min-w-0 items-center gap-1.5">
+                              <CrumbMark colour={markColour(r.project.color)} />
+                              <span className="truncate">{r.project.name}</span>
+                            </span>
+                          )
                         }
                         trailing={[r.issue.dueDate ? <DueLabel date={r.issue.dueDate} /> : null]}
                       />
                     ))),
               ])}
             </List>
-          </PageBody>
+          </div>
         )}
       </QueryState>
     </div>

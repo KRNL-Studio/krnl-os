@@ -1,6 +1,17 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { Bookmark, Check, CircleDashed, Clock, Folder, MapPin, MoreHorizontal, SignalHigh, Tag, UserRound } from 'lucide-react';
+import {
+  Bookmark,
+  Check,
+  CircleDashed,
+  Clock,
+  Folder,
+  MapPin,
+  MoreHorizontal,
+  SignalHigh,
+  Tag,
+  UserRound,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -9,7 +20,15 @@ import { Input } from '@/components/ui/input';
 import { Hint } from '@/components/Hint';
 import { FilterChip } from '@/components/ui/filter-chip';
 import { DisplayRow, DisplaySection, DisplaySwitch } from '@/components/ui/toolbar';
-import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandLabel, CommandList } from '@/components/ui/command';
+import {
+  Command,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandLabel,
+  CommandList,
+} from '@/components/ui/command';
 import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { MenuPopup } from '@/components/ui/context-menu';
 import { OptionSelect } from '@/components/OptionSelect';
@@ -18,7 +37,17 @@ import { errorText } from '@/lib/errors';
 import { composing } from '@/lib/keys';
 import { setNegated, setText, setValues, type ActiveFilter, type FilterField, type FilterValue } from '@/lib/filters';
 import { cn } from '@/lib/utils';
-import { FIRST_DIR, SORT_KEYS, cleanView, isDefaultView, sameView, type IssueView, type SavedIssueView, type SortDir, type SortKey } from '../../shared/issueView';
+import {
+  FIRST_DIR,
+  SORT_KEYS,
+  cleanView,
+  isDefaultView,
+  sameView,
+  type IssueView,
+  type SavedIssueView,
+  type SortDir,
+  type SortKey,
+} from '../../shared/issueView';
 import { PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon } from './meta';
 import { FIELD, NEGATABLE, YES } from './filterModel';
 
@@ -35,26 +64,65 @@ const WHO_VALUES: FilterValue[] = [
  * The fields of the issues list's one Filter control (spec 3.5): Assignee, Folder (when the project has folders),
  * Status, Priority, Label, Pinned and Stale. Typing a word no field matches offers "Title contains".
  */
-export function useIssueFields({ tree, labels, selectedLabels }: { tree: FolderTree; labels: LabelChoice[]; selectedLabels: string[] }) {
+export function useIssueFields({
+  tree,
+  labels,
+  selectedLabels,
+}: {
+  tree: FolderTree;
+  labels: LabelChoice[];
+  selectedLabels: string[];
+}) {
   const labelKey = [...labels.map((l) => l.label), '|', ...selectedLabels].join('\n');
   return useMemo<FilterField[]>(() => {
     const known = new Set(labels.map((l) => l.label));
-    const labelValues: FilterValue[] = [...labels.map((l) => l.label), ...selectedLabels.filter((l) => !known.has(l))].map((l) => ({ id: l, label: l }));
-    const fields: FilterField[] = [{ id: FIELD.assignee, label: 'Assignee', icon: UserRound, single: true, values: () => WHO_VALUES }];
+    const labelValues: FilterValue[] = [
+      ...labels.map((l) => l.label),
+      ...selectedLabels.filter((l) => !known.has(l)),
+    ].map((l) => ({ id: l, label: l }));
+    const fields: FilterField[] = [
+      { id: FIELD.assignee, label: 'Assignee', icon: UserRound, single: true, values: () => WHO_VALUES },
+    ];
     if (tree.folders.length)
       fields.push({
         id: FIELD.folder,
         label: 'Folder',
         icon: Folder,
         single: true,
-        values: () => [{ id: 'none', label: 'Not in a folder' }, ...tree.flat.map(({ folder }) => ({ id: folder._id, label: tree.path(folder._id) }))],
+        values: () => [
+          { id: 'none', label: 'Not in a folder' },
+          ...tree.flat.map(({ folder }) => ({ id: folder._id, label: tree.path(folder._id) })),
+        ],
       });
     fields.push(
-      { id: FIELD.status, label: 'Status', icon: CircleDashed, values: () => STATUSES.map((s) => ({ id: s, label: STATUS[s].label, glyph: <StatusIcon status={s} /> })) },
-      { id: FIELD.priority, label: 'Priority', icon: SignalHigh, values: () => PRIORITIES.map((p) => ({ id: String(p.value), label: p.label, glyph: <PriorityIcon priority={p.value} /> })) },
+      {
+        id: FIELD.status,
+        label: 'Status',
+        icon: CircleDashed,
+        values: () => STATUSES.map((s) => ({ id: s, label: STATUS[s].label, glyph: <StatusIcon status={s} /> })),
+      },
+      {
+        id: FIELD.priority,
+        label: 'Priority',
+        icon: SignalHigh,
+        values: () =>
+          PRIORITIES.map((p) => ({ id: String(p.value), label: p.label, glyph: <PriorityIcon priority={p.value} /> })),
+      },
       { id: FIELD.label, label: 'Label', icon: Tag, values: () => labelValues },
-      { id: FIELD.pinned, label: 'Pinned', icon: MapPin, single: true, values: () => [{ id: YES, label: 'Pinned in dev mode' }] },
-      { id: FIELD.stale, label: 'Stale', icon: Clock, single: true, values: () => [{ id: YES, label: 'Waiting over 3 days' }] },
+      {
+        id: FIELD.pinned,
+        label: 'Pinned',
+        icon: MapPin,
+        single: true,
+        values: () => [{ id: YES, label: 'Pinned in dev mode' }],
+      },
+      {
+        id: FIELD.stale,
+        label: 'Stale',
+        icon: Clock,
+        single: true,
+        values: () => [{ id: YES, label: 'Waiting over 3 days' }],
+      },
     );
     return fields;
     // The tree and labels are named by their contents, so a fresh array each render does not rebuild the fields.
@@ -63,7 +131,17 @@ export function useIssueFields({ tree, labels, selectedLabels }: { tree: FolderT
 }
 
 /** One field's values as a list to tick, in a chip's popover. */
-function ValuePicker({ field, value, onChange, close }: { field: FilterField; value: ActiveFilter[]; onChange: (v: ActiveFilter[]) => void; close: () => void }) {
+function ValuePicker({
+  field,
+  value,
+  onChange,
+  close,
+}: {
+  field: FilterField;
+  value: ActiveFilter[];
+  onChange: (v: ActiveFilter[]) => void;
+  close: () => void;
+}) {
   const [values] = useState(() => field.values() as FilterValue[]);
   const set = value.find((f) => f.field === field.id)?.values ?? [];
   return (
@@ -88,7 +166,13 @@ function ValuePicker({ field, value, onChange, close }: { field: FilterField; va
                   } else onChange(setValues(value, field.id, on ? set.filter((x) => x !== v.id) : [...set, v.id]));
                 }}
               >
-                {v.glyph ? <span aria-hidden className="grid size-4 shrink-0 place-items-center">{v.glyph}</span> : Icon ? <Icon aria-hidden /> : null}
+                {v.glyph ? (
+                  <span aria-hidden className="grid size-4 shrink-0 place-items-center">
+                    {v.glyph}
+                  </span>
+                ) : Icon ? (
+                  <Icon aria-hidden />
+                ) : null}
                 <CommandLabel>{v.label}</CommandLabel>
                 {on && <Check aria-hidden className="ml-auto size-3.5" />}
               </CommandItem>
@@ -147,7 +231,15 @@ function TextPicker({ initial, onSave }: { initial: string; onSave: (text: strin
  * The chips row under the header (spec 3.5, 3.6): one FilterChip per filter, then Clear. Status and priority can say
  * "is not"; the other fields hold one choice, so their operator is fixed.
  */
-export function IssueChips({ fields, value, onChange }: { fields: FilterField[]; value: ActiveFilter[]; onChange: (v: ActiveFilter[]) => void }) {
+export function IssueChips({
+  fields,
+  value,
+  onChange,
+}: {
+  fields: FilterField[];
+  value: ActiveFilter[];
+  onChange: (v: ActiveFilter[]) => void;
+}) {
   const labels = useMemo(() => {
     const out: Record<string, Record<string, string>> = {};
     for (const f of fields) out[f.id] = Object.fromEntries((f.values() as FilterValue[]).map((v) => [v.id, v.label]));
@@ -205,7 +297,13 @@ export function IssueChips({ fields, value, onChange }: { fields: FilterField[];
 
 /* ------------------------------------------------------------------ Display */
 
-const SORT_LABEL: Record<SortKey, string> = { priority: 'Priority', updated: 'Updated', created: 'Created', due: 'Due date', title: 'Title' };
+const SORT_LABEL: Record<SortKey, string> = {
+  priority: 'Priority',
+  updated: 'Updated',
+  created: 'Created',
+  due: 'Due date',
+  title: 'Title',
+};
 /** What ascending and descending mean for each sort, in words. */
 const DIR_LABEL: Record<SortKey, Record<SortDir, string>> = {
   priority: { desc: 'Highest first', asc: 'Lowest first' },
@@ -215,7 +313,10 @@ const DIR_LABEL: Record<SortKey, Record<SortDir, string>> = {
   title: { asc: 'A to Z', desc: 'Z to A' },
 };
 const BOARD_ORDER = 'rank';
-const SORT_CHOICES = [{ value: BOARD_ORDER, label: 'Manual' }, ...SORT_KEYS.map((k) => ({ value: k, label: SORT_LABEL[k] }))];
+const SORT_CHOICES = [
+  { value: BOARD_ORDER, label: 'Manual' },
+  ...SORT_KEYS.map((k) => ({ value: k, label: SORT_LABEL[k] })),
+];
 
 /**
  * What the Display popover holds for issues (spec 3.5): the order, whether Done and Canceled open folded, and the
@@ -248,7 +349,9 @@ export function IssueDisplay({
               size="sm"
               aria-label="Order by"
               value={sort?.by ?? BOARD_ORDER}
-              onChange={(by) => set({ sort: by === BOARD_ORDER ? null : { by: by as SortKey, dir: FIRST_DIR[by as SortKey] } })}
+              onChange={(by) =>
+                set({ sort: by === BOARD_ORDER ? null : { by: by as SortKey, dir: FIRST_DIR[by as SortKey] } })
+              }
               options={SORT_CHOICES}
             />
           </DisplayRow>
@@ -276,7 +379,15 @@ export function IssueDisplay({
 type SavedView = { _id: Id<'issueViews'>; name: string; view: SavedIssueView };
 
 /** Choose, keep, rename and delete the views that are mine. Nobody else sees them. */
-function SavedViews({ projectId, filters, replace }: { projectId: Id<'projects'>; filters: IssueView; replace: (view: IssueView) => void }) {
+function SavedViews({
+  projectId,
+  filters,
+  replace,
+}: {
+  projectId: Id<'projects'>;
+  filters: IssueView;
+  replace: (view: IssueView) => void;
+}) {
   const views: SavedView[] | undefined = useQuery(api.issueViews.list, { projectId });
   const save = useMutation(api.issueViews.save);
   const rename = useMutation(api.issueViews.rename);
@@ -357,7 +468,16 @@ function SavedViews({ projectId, filters, replace }: { projectId: Id<'projects'>
                 </Button>
                 <DropdownMenu>
                   <Hint label={`More actions for ${v.name}`}>
-                    <DropdownMenuTrigger render={<Button variant="ghost" size="icon-xs" aria-label={`More actions for ${v.name}`} className="mr-0.5" />}>
+                    <DropdownMenuTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label={`More actions for ${v.name}`}
+                          className="mr-0.5"
+                        />
+                      }
+                    >
                       <MoreHorizontal aria-hidden />
                     </DropdownMenuTrigger>
                   </Hint>
@@ -365,7 +485,12 @@ function SavedViews({ projectId, filters, replace }: { projectId: Id<'projects'>
                     width="sm"
                     items={[
                       { id: 'rename', label: 'Rename', onSelect: () => setEditing({ id: v._id, name: v.name }) },
-                      { id: 'delete', label: 'Delete', danger: true, onSelect: () => void run(() => remove({ viewId: v._id })) },
+                      {
+                        id: 'delete',
+                        label: 'Delete',
+                        danger: true,
+                        onSelect: () => void run(() => remove({ viewId: v._id })),
+                      },
                     ]}
                   />
                 </DropdownMenu>
