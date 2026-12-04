@@ -19,6 +19,7 @@
 compile_error!("the `smoke` feature prints the launch token: it is for the smoke test's debug builds, never a release");
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -147,38 +148,94 @@ fn token_script(origin: &str, token: &str, name: &str, window_label: &str) -> St
     format!("if (window.location.origin === {}) {{ Object.defineProperty(window, '__KRNL_LOCAL__', {{ value: Object.freeze({local}), configurable: false }}); }}", serde_json::to_string(origin).unwrap())
 }
 
-fn open_window(app: &tauri::AppHandle, label: &str, origin: &str, script: &str, started: Instant) -> Result<()> {
-    let url: tauri::Url = format!("{origin}/").parse()?;
-    let allowed = origin.to_owned();
-    WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
-        .title("KRNL OS")
-        .inner_size(1280.0, 820.0)
-        .min_inner_size(380.0, 560.0)
-        .initialization_script(script)
-        // The window stays on the core. A link elsewhere is not followed inside it, so no other
-        // site ever runs where the launch token is.
-        .on_navigation(move |url| {
-            let ok = navigation::allow_navigation(url.as_str(), &allowed, |release| {
-                if !open_github_browser(release) {
-                    tracing::warn!("could not open the desktop release in the system browser");
+/// What every window of the app needs: the core's address, and what its page is given before any of
+/// its scripts run. Kept in Tauri's state for the windows opened later, from File > New Window or a
+/// core page opened in a new window.
+struct Windows {
+    origin: String,
+    token: String,
+    name: String,
+    started: Instant,
+    /// The number in the next window's label, `main-N`.
+    next: AtomicUsize,
+}
+
+impl Windows {
+    /// Open another window on `url`, a page of the core.
+    fn open(self: &Arc<Self>, app: &tauri::AppHandle, url: tauri::Url) -> Result<()> {
+        let label = format!("main-{}", self.next.fetch_add(1, Ordering::SeqCst));
+        let script = token_script(&self.origin, &self.token, &self.name, &label);
+        let (windows, opener) = (self.clone(), app.clone());
+        let allowed = self.origin.clone();
+        let started = self.started;
+        WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+            .title("KRNL OS")
+            .inner_size(1280.0, 820.0)
+            .min_inner_size(380.0, 560.0)
+            .initialization_script(&script)
+            .initialization_script(navigation::link_script(&self.origin))
+            // The window stays on the core. A link elsewhere is not followed inside it, so no other
+            // site ever runs where the launch token is.
+            .on_navigation(move |url| {
+                let ok = navigation::allow_navigation(url.as_str(), &allowed, |release| {
+                    if !open_in_browser(release) {
+                        tracing::warn!("could not open the desktop release in the system browser");
+                    }
+                });
+                if !ok {
+                    tracing::info!("blocked navigation outside the core");
                 }
-            });
-            if !ok {
-                tracing::info!("blocked navigation outside the core");
+                ok
+            })
+            // A link that opens in a new tab, or `window.open`. Another site opens in the system
+            // browser and a page of the core in another window. This window stays where it is.
+            .on_new_window(move |url, _| {
+                match navigation::new_window(url.as_str(), &windows.origin) {
+                    navigation::NewWindow::App => windows.open_later(&opener, url),
+                    navigation::NewWindow::Browser(url) => {
+                        if open_in_browser(&url) {
+                            tracing::info!("opened a link in the system browser");
+                        } else {
+                            tracing::warn!("could not open a link in the system browser");
+                        }
+                    }
+                    navigation::NewWindow::Refused => tracing::info!("refused a new window that is not a web page"),
+                }
+                tauri::webview::NewWindowResponse::Deny
+            })
+            .on_page_load(move |w, payload| {
+                // The page is going: the remote homes' sockets it opened go with it.
+                if payload.event() == PageLoadEvent::Started {
+                    remote_homes::page_gone(w.app_handle(), w.label());
+                }
+                if payload.event() == PageLoadEvent::Finished {
+                    tracing::info!(target: "krnl::timing", "window {} loaded at {} ms", w.label(), started.elapsed().as_millis());
+                }
+            })
+            .build()?;
+        Ok(())
+    }
+
+    /// Open another window once the event loop is free again, never inside the webview's own callback.
+    fn open_later(self: &Arc<Self>, app: &tauri::AppHandle, url: tauri::Url) {
+        let (windows, handle) = (self.clone(), app.clone());
+        let queued = app.run_on_main_thread(move || {
+            if let Err(error) = windows.open(&handle, url) {
+                tracing::warn!(%error, "could not open another window");
             }
-            ok
-        })
-        .on_page_load(move |w, payload| {
-            // The page is going: the remote homes' sockets it opened go with it.
-            if payload.event() == PageLoadEvent::Started {
-                remote_homes::page_gone(w.app_handle(), w.label());
-            }
-            if payload.event() == PageLoadEvent::Finished {
-                tracing::info!(target: "krnl::timing", "window {} loaded at {} ms", w.label(), started.elapsed().as_millis());
-            }
-        })
-        .build()?;
-    Ok(())
+        });
+        if let Err(error) = queued {
+            tracing::warn!(%error, "could not open another window");
+        }
+    }
+
+    /// Another window on the core's home page, as File > New Window opens it.
+    fn open_new(self: &Arc<Self>, app: &tauri::AppHandle) {
+        match format!("{}/", self.origin).parse() {
+            Ok(url) => self.open_later(app, url),
+            Err(error) => tracing::warn!(%error, "could not open another window"),
+        }
+    }
 }
 
 fn window_url(origin: &str, path: &str) -> Option<tauri::Url> {
@@ -286,6 +343,15 @@ async fn listen(db: &Path) -> Result<(tokio::net::TcpListener, u16), Failure> {
 
 /// Open a fixed GitHub destination in the system browser.
 fn open_github_browser(url: &'static str) -> bool {
+    open_in_browser(url)
+}
+
+/// Open a web address in the system browser. Only an http or https address comes here
+/// (navigation.rs), so the command never reads it as one of its options.
+fn open_in_browser(url: &str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
     #[cfg(target_os = "macos")]
     let command = std::process::Command::new("/usr/bin/open").arg(url).status();
     #[cfg(target_os = "linux")]
@@ -355,12 +421,13 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);
-    for n in 0..windows {
-        let label = format!("main-{n}");
-        let script = token_script(&origin, &app.token, &name, &label);
-        open_window(&handle, &label, &origin, &script, started)?;
+    let home: tauri::Url = format!("{origin}/").parse().context("reading the core's address")?;
+    let opener = Arc::new(Windows { origin, token: app.token.clone(), name, started, next: AtomicUsize::new(0) });
+    for _ in 0..windows {
+        opener.open(&handle, home.clone())?;
     }
     // Kept only now: a failure before this lets go of the core, the database and its locks.
+    tauri_app.manage(opener);
     tauri_app.manage(app);
     tauri_app.manage(core);
     update::check_in_background(handle);
