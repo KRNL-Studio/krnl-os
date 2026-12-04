@@ -682,6 +682,14 @@ fn outside_refs(spec: &Value) -> Vec<(Option<String>, Option<String>)> {
 /// Checks a spec in full for this member: its size, its shape and caps before anything is read, then the
 /// stored widgets it embeds (by manifest, within the page's budget), then every binding.
 pub(crate) fn check_spec(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value) -> AppResult<()> {
+    check_spec_keeping(ctx, r, me, spec, &[])
+}
+
+/// `check_spec` for a change to a stored page: a binding that already failed in the stored spec, for the same
+/// reason, may stay as it is. A property or database deleted under a page breaks several blocks at once, and
+/// the "Repair binding" card mends them one at a time, so each save must be let through with the others
+/// still broken. Anything a change newly breaks is refused as before.
+fn check_spec_keeping(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value, known: &[Issue]) -> AppResult<()> {
     let bytes = serde_json::to_string(spec).map_or(usize::MAX, |s| s.len());
     if bytes > MAX_SPEC_BYTES {
         return Err(bad(format!(
@@ -712,7 +720,8 @@ pub(crate) fn check_spec(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value) -> AppResu
     if !stored.defs.is_empty() {
         validate_page_spec(spec, &stored.defs).map_err(|e| invalid("The page spec", e))?;
     }
-    let issues = check_bindings(ctx, r, me, &page_bindings(spec))?;
+    let mut issues = check_bindings(ctx, r, me, &page_bindings(spec))?;
+    issues.retain(|i| !known.iter().any(|k| k.message == i.message));
     if !issues.is_empty() {
         return Err(invalid("The page spec", issues));
     }
@@ -816,7 +825,9 @@ pub(crate) fn update_page(ctx: &Ctx, w: &Write, me: &Doc, id: &str, expected: f6
         patch["pinned"] = json!(p);
     }
     if let Some(spec) = c.spec {
-        check_spec(ctx, w, me, &spec)?;
+        // What the stored spec already lacks, said the way check_bindings says it, so it may stay as it is.
+        let known = check_bindings(ctx, w, me, &page_bindings(&page["spec"]))?;
+        check_spec_keeping(ctx, w, me, &spec, &known)?;
         patch["spec"] = spec;
     }
     if patch.as_object().is_some_and(serde_json::Map::is_empty) {

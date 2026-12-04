@@ -108,6 +108,45 @@ fn a_page_is_made_read_changed_against_its_version_and_archived() {
 }
 
 #[test]
+fn a_deleted_property_is_repaired_one_binding_at_a_time() {
+    let w = World::new("ui-pages-repair");
+    let s = w.studio("KRNL");
+    let db = ledger(&w, &s, None);
+    let id = create(&w, &s, json!({ "spec": spec(&db) }))["id"].as_str().unwrap().to_owned();
+    // The date goes: the card's filter and the table's sort and column all name it now.
+    w.ui(
+        "databases:properties",
+        json!({ "databaseId": db, "properties": [
+            { "id": "p_item", "name": "Item", "type": "title" },
+            { "id": "p_amount", "name": "Amount", "type": "number" },
+        ] }),
+    );
+    let got = w.ui("uiPages:get", json!({ "pageId": id }));
+    assert!(
+        got["bindings"].as_array().unwrap().iter().any(|b| b["status"] == "missing_property"),
+        "{}",
+        got["bindings"]
+    );
+
+    // The Repair binding card mends the table's sort alone: the others are still broken, as they were.
+    let mut mended = spec(&db);
+    mended["root"]["children"][1]["sort"][0]["propertyId"] = json!("p_item");
+    let changed = w.ui("uiPages:update", json!({ "pageId": id, "expectedVersion": 1, "spec": mended }));
+    assert_eq!(changed["version"], 2);
+    assert_eq!(w.ui("uiPages:get", json!({ "pageId": id }))["spec"], mended);
+
+    // A change that breaks something new is still refused, and says what.
+    let mut worse = mended.clone();
+    worse["root"]["children"][0]["propertyId"] = json!("p_gone");
+    let (code, message) = refused(&w, "uiPages:update", json!({ "pageId": id, "expectedVersion": 2, "spec": worse }));
+    assert_eq!(code, "bad_request");
+    assert!(message.contains("p_gone"), "{message}");
+    // And a new page gets no such leave: every binding must hold.
+    let (code, _) = refused(&w, "uiPages:create", json!({ "workspaceId": s.ws, "spec": mended }));
+    assert_eq!(code, "bad_request");
+}
+
+#[test]
 fn specs_are_checked_in_full_before_anything_is_stored() {
     let w = World::new("ui-pages-valid");
     let s = w.studio("KRNL");
