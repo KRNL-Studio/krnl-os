@@ -130,13 +130,16 @@ pub(crate) fn check_files(files: &[FileArg]) -> AppResult<()> {
 /// The stored file of an upload `me` may claim: theirs, in their workspace, recent, and claimed by nothing.
 fn claimable(w: &Write, me: &Doc, storage_id: &str) -> AppResult<Doc> {
     let meta = w.get(Table::Storage, storage_id)?;
+    // A missing number is NaN, which compares false, as in `files_access::attach_file`.
     let number = |m: &Doc, field: &str| m.get(field).and_then(Value::as_f64).unwrap_or(f64::NAN);
+    let too_big = |m: &Doc| number(m, "size") > ATTACH_MAX_BYTES;
+    let too_old = |m: &Doc| now_ms() - number(m, "_creationTime") > ATTACH_WITHIN_MS;
     // Someone else's upload is answered the same whether or not it is attached somewhere (KOB-440).
     let Some(meta) = meta.filter(|m| {
         m.get("workspaceId") == me.get("workspaceId")
             && m.get("owner") == me.get("_id")
-            && !(number(m, "size") > ATTACH_MAX_BYTES)
-            && !(now_ms() - number(m, "_creationTime") > ATTACH_WITHIN_MS)
+            && !too_big(m)
+            && !too_old(m)
             && !storage::ambiguous_claims(m)
     }) else {
         return Err(fail("bad_request", "No valid recent upload. Attach the file again."));
