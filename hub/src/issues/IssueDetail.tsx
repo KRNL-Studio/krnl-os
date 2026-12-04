@@ -22,6 +22,7 @@ import { useProject, useWorkspace } from '@/shell/workspace';
 import { Markdown } from '@/chat/Markdown';
 import { Composer } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
+import { isIdOf } from '@/lib/ids';
 import { branchName } from '../../shared/branchName';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { SummonDialog } from '@/agents/SummonDialog';
@@ -96,9 +97,15 @@ function IssueDetailView() {
   const { projectId, issueId } = useParams();
   const w = useWorkspace();
   const entry = useProject(projectId)!;
-  const data = useQuery(api.issues.get, { issueId: issueId as Id<'issues'> });
+  // A mistyped or cut-off link is not an issue id, and both backends refuse such an id with a plain error:
+  // ask for nothing and show the issue as not found.
+  const wellFormed = isIdOf(issueId, 'issues');
+  const fetched = useQuery(api.issues.get, wellFormed ? { issueId: issueId as Id<'issues'> } : 'skip');
+  const data = wellFormed ? fetched : null;
   // Newest first, a page at a time; the page on screen is the latest activity.
-  const activity = usePaginatedQuery(api.issues.activity, { issueId: issueId as Id<'issues'> }, { initialNumItems: 50 });
+  const activity = usePaginatedQuery(api.issues.activity, wellFormed ? { issueId: issueId as Id<'issues'> } : 'skip', {
+    initialNumItems: 50,
+  });
   const runAvailability = useRunAvailability();
   const update = useUpdateIssue();
   const comment = useMutation(api.issues.comment);
@@ -138,7 +145,12 @@ function IssueDetailView() {
     return (
       <>
         <PageHeader title="Not found" />
-        <Empty title="This issue is gone, or you cannot see it" action={{ label: 'Back to issues', render: <Link to={back} /> }} />
+        <Empty
+          title="This issue does not exist or was deleted"
+          action={{ label: 'Back to issues', render: <Link to={back} /> }}
+        >
+          Check the link, or ask whoever shared it. It may also be in a folder you cannot see.
+        </Empty>
       </>
     );
 
