@@ -215,8 +215,8 @@ As [docs/cloud.md](cloud.md#billing-in-test-mode) sets out:
 ## First deploy
 
 Run from the repository root, on the commit to deploy, with `flyctl` signed in to the workspace
-organisation. Check that the "Cloud image" CI job passed on that commit: it builds the image,
-starts it and runs the smoke check against it.
+organisation. Check that the "Cloud image" CI job passed on that commit (run it from Actions if
+the commit did not trigger it): it builds the image, starts it and runs the smoke check against it.
 
 ### 1. Create the app and its volume
 
