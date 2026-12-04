@@ -13,8 +13,21 @@ export type LocalRunnerStatus = {
   runs?: number;
   error?: string;
   device?: string;
+  /** The workspace krnld was paired with: its name, and its id. */
+  workspace?: string;
+  workspaceId?: string;
   keepRunning: boolean;
 };
+
+/**
+ * Whether krnld runs agents for a workspace other than `here`. The app pairs it with one workspace of its core; any
+ * other workspace's page says where it runs rather than showing its state as its own.
+ */
+export function pairedElsewhere(s: LocalRunnerStatus, here: { _id: string; name: string }): boolean {
+  if (s.state === 'unavailable' || s.state === 'not_installed') return false;
+  if (s.workspaceId) return s.workspaceId !== here._id;
+  return !!s.workspace && s.workspace !== here.name;
+}
 
 const STATES: readonly string[] = ['unavailable', 'not_installed', 'stopped', 'starting', 'idle', 'running', 'error'];
 
@@ -28,6 +41,8 @@ export function readStatus(value: unknown): LocalRunnerStatus | null {
     runs: typeof v.runs === 'number' ? v.runs : undefined,
     error: typeof v.error === 'string' ? v.error : undefined,
     device: typeof v.device === 'string' ? v.device : undefined,
+    workspace: typeof v.workspace === 'string' ? v.workspace : undefined,
+    workspaceId: typeof v.workspaceId === 'string' ? v.workspaceId : undefined,
     keepRunning: v.keepRunning === true,
   };
 }
@@ -103,7 +118,8 @@ export function localRunnerBridge(bridge: NativeBridge | null = nativeBridge()) 
         return null;
       }
     },
-    start: (code: string | undefined, keepRunning: boolean) => call('local_runner_start', { code, keepRunning }),
+    start: (code: string | undefined, keepRunning: boolean, workspaceId?: string) =>
+      call('local_runner_start', { code, keepRunning, workspaceId }),
     stop: () => call('local_runner_stop'),
   };
 }

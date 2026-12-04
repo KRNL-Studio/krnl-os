@@ -133,6 +133,43 @@ pub fn unpair(state: &Path, url: &str) -> anyhow::Result<bool> {
     }
 }
 
+/// Moves the home at `from` to `to`: the same KRNL OS, now at another port (the desktop app's core
+/// moves when its last port is taken). Its key, its settings and what its runner kept go with it,
+/// and nothing is left at the old address, so no krnld sends the key there again. Only the port or
+/// path may change: a key is never handed to another host.
+pub fn rehome(state: &Path, from: &str, to: &str) -> anyhow::Result<PathBuf> {
+    let (old, new) = (home_url(from)?, home_url(to)?);
+    if old.scheme() != new.scheme()
+        || !old.host_str().unwrap_or_default().eq_ignore_ascii_case(new.host_str().unwrap_or_default())
+    {
+        bail!("{from} and {to} are different hosts: pair with {to} instead");
+    }
+    let (old_file, new_file) = (file_for(state, from)?, file_for(state, to)?);
+    if old_file == new_file {
+        return Ok(new_file);
+    }
+    if !old_file.is_file() {
+        bail!("this machine is not paired with {from}");
+    }
+    if new_file.exists() {
+        bail!("this machine is paired with {to} already: unpair {from} instead");
+    }
+    let mut cfg = read(&old_file);
+    if !cfg.is_object() {
+        bail!("{} is not a home's config", old_file.display());
+    }
+    cfg["url"] = json!(shown(&new));
+    let text = serde_json::to_string_pretty(&cfg)? + "\n";
+    write_private(&new_file, text.as_bytes()).with_context(|| format!("could not write {}", new_file.display()))?;
+    // Claims, reports not sent yet and the last status belong to the same KRNL OS.
+    let (old_state, new_state) = (crate::runner::state_path_of(&old_file), crate::runner::state_path_of(&new_file));
+    if old_state.is_dir() && !new_state.exists() {
+        std::fs::rename(&old_state, &new_state).with_context(|| format!("could not move {}", old_state.display()))?;
+    }
+    std::fs::remove_file(&old_file).with_context(|| format!("could not remove {}", old_file.display()))?;
+    Ok(new_file)
+}
+
 fn read(config: &Path) -> Value {
     std::fs::read(config).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
 }
@@ -385,6 +422,46 @@ mod tests {
         {
             assert!(home_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_home_that_moved_port_keeps_its_key_and_leaves_nothing_at_the_old_port() {
+        let t = std::env::temp_dir().join(format!("krnld-rehome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        crate::paths::private_dir(&dir(&t)).unwrap();
+        let old = file_for(&t, "http://127.0.0.1:4001").unwrap();
+        let key = "atlas_k_0123456789abcdef0123";
+        let cfg = json!({ "url": "http://127.0.0.1:4001", "key": key, "device": "lab",
+                          "agents": { "agent": { "cmd": ["/bin/true", "{prompt}"] } } });
+        write_private(&old, cfg.to_string().as_bytes()).unwrap();
+        let kept = crate::runner::state_path_of(&old);
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("status.json"), "{}").unwrap();
+
+        // Another host is never given the key.
+        let e = rehome(&t, "http://127.0.0.1:4001", "http://localhost:4002").unwrap_err().to_string();
+        assert!(e.contains("different hosts"), "{e}");
+        assert!(old.is_file());
+
+        let new = rehome(&t, "http://127.0.0.1:4001", "http://127.0.0.1:4002/").unwrap();
+        assert_eq!(new.file_name().unwrap(), "127.0.0.1-4002.json");
+        assert!(!old.exists(), "the old address still has a config");
+        let moved: Value = serde_json::from_slice(&std::fs::read(&new).unwrap()).unwrap();
+        assert_eq!(moved["url"], "http://127.0.0.1:4002");
+        assert_eq!(moved["key"], key);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&new).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(crate::runner::state_path_of(&new).join("status.json").is_file());
+        assert!(!kept.exists());
+        let urls: Vec<String> = list(&t).into_iter().map(|h| h.url).collect();
+        assert_eq!(urls, ["http://127.0.0.1:4002"]);
+
+        // Nothing to move, or a home already at the new address, is refused and changes nothing.
+        assert!(rehome(&t, "http://127.0.0.1:4001", "http://127.0.0.1:4003").is_err());
+        write_private(&old, cfg.to_string().as_bytes()).unwrap();
+        assert!(rehome(&t, "http://127.0.0.1:4001", "http://127.0.0.1:4002").is_err());
+        assert!(old.is_file());
+        std::fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

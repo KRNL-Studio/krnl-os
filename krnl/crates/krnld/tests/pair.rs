@@ -26,23 +26,57 @@ struct Core {
     ws: String,
     client: reqwest::Client,
     task: tokio::task::JoinHandle<()>,
+    db: PathBuf,
+    /// The core's app, held only by the core itself, so a stopped core lets its database go.
+    app: std::sync::Weak<App>,
 }
 
 impl Core {
     async fn start(root: &Path, name: &str) -> Core {
         let dir = root.join(format!("core-{name}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::open_for_test(&dir.join("krnl.db"), &[7u8; 32]).unwrap();
-        let me = Identity { token_identifier: "local|tester".into(), name: "Tester".into(), email: String::new() };
-        let app = Arc::new(App::new(store, me, None));
-        let token = app.token.clone();
-        let (port, task) = krnl_api::serve(app, 0).await.unwrap();
+        let db = dir.join("krnl.db");
+        let (port, app, task) = Core::serve(&db).await;
+        let (token, app) = (app.token.clone(), Arc::downgrade(&app));
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(30)).build().unwrap();
-        let mut core = Core { url: format!("http://127.0.0.1:{port}"), token, ws: String::new(), client, task };
+        let mut core =
+            Core { url: format!("http://127.0.0.1:{port}"), token, ws: String::new(), client, task, db, app };
         core.call("mutation", "users:ensure", json!({})).await;
         core.ws = core.call("mutation", "workspaces:create", json!({ "name": name })).await.as_str().unwrap().into();
         core
+    }
+
+    /// The same core, now listening on another port, as the desktop app's core does when its last
+    /// port is taken. Nothing answers at the old one.
+    async fn move_port(&mut self) {
+        if let Some(app) = self.app.upgrade() {
+            app.begin_shutdown();
+            let _ = (&mut self.task).await;
+            let _ = app.finish_shutdown(tokio::time::Instant::now() + Duration::from_secs(10)).await;
+        }
+        let (port, app, task) = Core::serve(&self.db).await;
+        self.token = app.token.clone();
+        (self.task, self.app, self.url) = (task, Arc::downgrade(&app), format!("http://127.0.0.1:{port}"));
+    }
+
+    /// The core on the database at `db`, at a free port. A core shut down a moment ago may still
+    /// hold the database for a moment.
+    async fn serve(db: &Path) -> (u16, Arc<App>, tokio::task::JoinHandle<()>) {
+        let at = Instant::now();
+        let store = loop {
+            match Store::open_for_test(db, &[7u8; 32]) {
+                Ok(store) => break store,
+                Err(e) if at.elapsed() < Duration::from_secs(20) && e.to_string().contains("already open") => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+                Err(e) => panic!("{e:#}"),
+            }
+        };
+        let me = Identity { token_identifier: "local|tester".into(), name: "Tester".into(), email: String::new() };
+        let app = Arc::new(App::new(store, me, None));
+        let (port, task) = krnl_api::serve(app.clone(), 0).await.unwrap();
+        (port, app, task)
     }
 
     async fn call(&self, kind: &str, path: &str, args: Value) -> Value {
@@ -337,4 +371,49 @@ async fn a_pairing_that_cannot_work_says_why_and_keeps_nothing() {
     let (ok, _, err) = t.run(&["serve", "--runner", "--home", &core.url]).await;
     assert!(!ok);
     assert!(err.contains(&format!("this machine is not paired with {}", core.url)), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_core_that_moved_port_keeps_its_pairing_and_the_old_port_gets_nothing() {
+    let t = Temp::new();
+    let mut core = Core::start(&t.0, "Local").await;
+    let agent = t.script("stand-in", STAND_IN);
+    let (code, _) = core.code("lab").await;
+    let agent_arg = format!("agent={}", agent.display());
+    let (ok, out, err) = t.run(&["pair", &core.url, &code, "--device", "lab", "--agent", &agent_arg]).await;
+    assert!(ok, "{out}\n{err}");
+    let old = core.url.clone();
+    let old_file = std::fs::canonicalize(t.dir().join("state/homes"))
+        .unwrap()
+        .join(format!("127.0.0.1-{}.json", old.rsplit(':').next().unwrap()));
+    let key: Value = serde_json::from_slice(&std::fs::read(&old_file).unwrap()).unwrap();
+
+    core.move_port().await;
+    // Another host is refused: the key goes to no other machine.
+    let (ok, _, err) = t.run(&["rehome", &old, &core.url.replace("127.0.0.1", "localhost")]).await;
+    assert!(!ok);
+    assert!(err.contains("different hosts"), "{err}");
+    let (ok, out, err) = t.run(&["rehome", &old, &core.url]).await;
+    assert!(ok, "{out}\n{err}");
+    assert!(!old_file.exists(), "a config still names the old port");
+    let (_, out, _) = t.run(&["homes"]).await;
+    assert!(out.contains(&core.url) && !out.contains(&old), "{out}");
+    let (ok, _, err) = t.run(&["serve", "--runner", "--home", &old]).await;
+    assert!(!ok);
+    assert!(err.contains(&format!("this machine is not paired with {old}")), "{err}");
+
+    // The same key, at the new address, runs agents as before.
+    let new_file = old_file.with_file_name(format!("127.0.0.1-{}.json", core.url.rsplit(':').next().unwrap()));
+    let moved: Value = serde_json::from_slice(&std::fs::read(&new_file).unwrap()).unwrap();
+    assert_eq!(moved["key"], key["key"]);
+    assert_eq!(mode(&new_file), 0o600);
+    let mut serve = t.krnld(&["serve", "--runner", "--home", &core.url]).spawn().unwrap();
+    let agent_id = core.agent_of("lab").await;
+    let run = core.start_run(&agent_id, "say hello").await;
+    let ended = core.ended(&run, Duration::from_secs(60)).await;
+    assert_eq!(ended["status"], "done", "{ended}");
+    // SAFETY: kill(2) on the krnld this test started, which it has not reaped yet.
+    unsafe { libc::kill(serve.id().unwrap() as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(40), serve.wait()).await.unwrap().unwrap();
+    assert!(status.success(), "{status}");
 }

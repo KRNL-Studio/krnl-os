@@ -7,12 +7,13 @@
 //! krnld pair <home URL> <code> [--device NAME] [--agent NAME=PROGRAM]... [--projects DIR]
 //! krnld homes [--json]                list the KRNL OS homes this machine is paired with
 //! krnld unpair <home URL>
+//! krnld rehome <old URL> <new URL>    the same home at a new port keeps its key
 //! krnld pipe                          join stdin and stdout to the local daemon (for SSH)
 //! krnld ls                            list sessions
 //! krnld new <claude|codex|shell> [--cwd D] [--title T] [-- ARGS...]
 //! krnld attach <session> [--watch] [--from screen|start|N]    Ctrl-] detaches
 //! krnld end <session>
-//! krnld service install|uninstall|status [--name krnld-N] [--force] [--runner]
+//! krnld service install|uninstall|status [--name krnld-N] [--force] [--runner [--home URL]]
 //! krnld install --ssh HOST [--trust FINGERPRINT] [--binary FILE] [--force]
 //! krnld update [--check] [--name krnld-N] [--force] [--from URL]
 //! krnld version
@@ -299,6 +300,16 @@ mod unix {
                 }
                 Ok(())
             }
+            "rehome" => {
+                let (Some(from), Some(to)) = (a.words.get(1), a.words.get(2)) else {
+                    bail!("rehome needs the home's old address and its new one: krnld rehome <old> <new>");
+                };
+                krnld::homes::rehome(&dirs.state, from, to)?;
+                println!(
+                    "The pairing with {from} is now with {to}. Restart a krnld running it to use the new address."
+                );
+                Ok(())
+            }
             "service" => service(a, &dirs).await,
             "update" => update(a).await,
             "install" => {
@@ -566,6 +577,7 @@ mod unix {
         tokio::task::spawn_blocking(move || krnld::update::put(&to, &binary, &version)).await??;
         println!("krnld {} is at {}.", release.version, exe.display());
         let runs_runner = installed.as_ref().is_some_and(|d| d.args.iter().any(|a| a == "--runner"));
+        let runner_home = installed.as_ref().and_then(|d| d.arg("--home")).map(String::from);
         match (restart, installed) {
             (Some((socket, _)), _) if cfg!(target_os = "macos") => {
                 let (previous, note) = service.restart_launchd().with_context(|| {
@@ -582,6 +594,9 @@ mod unix {
                 // A service that ran the runner keeps running it.
                 if runs_runner {
                     args.push("--runner");
+                }
+                if let Some(home) = &runner_home {
+                    args.extend(["--home", home.as_str()]);
                 }
                 let done = tokio::process::Command::new(&exe).args(&args).status().await?;
                 if !done.success() {
@@ -602,7 +617,11 @@ mod unix {
         let dirs = Dirs { socket: std::path::absolute(&dirs.socket)?, state: std::path::absolute(&dirs.state)? };
         let dirs = &dirs;
         let s = krnld::service::Service::new(name, program, dirs)?;
-        let s = if a.has("--runner") { s.with_runner() } else { s };
+        let s = match (a.has("--runner"), a.flag("--home")) {
+            (true, home) => s.with_runner(home)?,
+            (false, Some(_)) => bail!("--home names a home to run agents for; give --runner too"),
+            (false, None) => s,
+        };
         let force = a.has("--force");
         // One install or uninstall of a service at a time, so one cannot replace the krnld another
         // has just checked and started.

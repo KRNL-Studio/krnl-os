@@ -312,7 +312,7 @@ fn state_path(cfg: &Config) -> PathBuf {
     state_path_of(&cfg.path)
 }
 
-fn state_path_of(config: &Path) -> PathBuf {
+pub(crate) fn state_path_of(config: &Path) -> PathBuf {
     let kit = config.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = config.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     kit.join(format!(".{name}.krnld"))

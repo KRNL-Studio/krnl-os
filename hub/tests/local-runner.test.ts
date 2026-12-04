@@ -15,6 +15,7 @@ import {
   type LocalRunnerStatus,
 } from '../src/agents/localRunnerBridge';
 import { krnldPairCommand } from '../src/agents/setupCommand';
+import { HomesContext, type HomesValue } from '../src/homes/context';
 
 const ui = vi.hoisted(() => ({
   role: 'owner',
@@ -63,8 +64,8 @@ function fakeBridge(first: LocalRunnerStatus) {
   const asked: unknown[] = [];
   const bridge: LocalRunnerBridge = {
     status: async () => now,
-    start: async (code, keepRunning) => {
-      asked.push({ start: { code, keepRunning } });
+    start: async (code, keepRunning, workspaceId) => {
+      asked.push({ start: { code, keepRunning, workspaceId } });
       now = { state: 'starting', keepRunning, device: 'mac' };
       return now;
     },
@@ -79,9 +80,11 @@ function fakeBridge(first: LocalRunnerStatus) {
 
 let shown = 0;
 /** Renders a fresh card, which asks the bridge for its status at once. */
-async function show(bridge: LocalRunnerBridge | null) {
+async function show(bridge: LocalRunnerBridge | null, home?: string) {
   shown += 1;
-  act(() => root.render(createElement(LocalRunner, { bridge, key: shown })));
+  const card = createElement(LocalRunner, { bridge, key: shown });
+  const homes = home ? ({ home: { id: home } } as unknown as HomesValue) : null;
+  act(() => root.render(homes ? createElement(HomesContext.Provider, { value: homes }, card) : card));
   await settle();
 }
 
@@ -102,7 +105,7 @@ test('Run agents on this computer makes a pairing code and hands it to the app, 
   await act(async () => button(/^Run agents on this/)!.click());
   await settle();
   expect(ui.calls).toEqual([{ path: 'keys:startPairing', args: { workspaceId: 'ws1', label: expect.any(String) } }]);
-  expect(fake.asked).toEqual([{ start: { code: 'CODE-1234', keepRunning: false } }]);
+  expect(fake.asked).toEqual([{ start: { code: 'CODE-1234', keepRunning: false, workspaceId: 'ws1' } }]);
   expect(state()).toBe('Starting');
   expect(button(/^Stop$/)).toBeTruthy();
 });
@@ -116,7 +119,7 @@ test('starting again after a stop needs no new code, and keeps running at login 
   await act(async () => button(/^Start$/)!.click());
   await settle();
   expect(ui.calls).toEqual([]);
-  expect(fake.asked).toEqual([{ start: { code: undefined, keepRunning: true } }]);
+  expect(fake.asked).toEqual([{ start: { code: undefined, keepRunning: true, workspaceId: 'ws1' } }]);
 });
 
 test('each state is shown as krnld reports it, with the error in its own words', async () => {
@@ -141,11 +144,36 @@ test('someone who cannot connect devices sees the state but no buttons', async (
   expect(host.querySelectorAll('button').length).toBe(0);
 });
 
-test('a build without krnld says so and offers nothing to press', async () => {
+test('a build without krnld shows no card, as before there was one', async () => {
   await show(fakeBridge({ state: 'unavailable', keepRunning: false }).bridge);
-  expect(state()).toBe('Not included');
-  expect(host.textContent).toContain('Connect a device');
+  expect(host.innerHTML).toBe('');
+});
+
+test('inside a remote home there is no card: the app runs krnld for its own core, and no code is made there', async () => {
+  const fake = fakeBridge({ state: 'not_installed', keepRunning: false });
+  await show(fake.bridge, 'vps-1');
+  expect(host.innerHTML).toBe('');
+  expect(button(/^Run agents on this/)).toBeUndefined();
+  await show(fake.bridge, 'local');
+  expect(state()).toBe('Not installed');
+  expect(ui.calls).toEqual([]);
+});
+
+test('another workspace of this core says which workspace krnld runs agents for, and offers nothing to press', async () => {
+  const fake = fakeBridge({ state: 'idle', keepRunning: false, device: 'mac', workspace: 'Lab', workspaceId: 'ws2' });
+  await show(fake.bridge);
+  expect(state()).toBe('Paired with Lab');
+  expect(host.textContent).toContain('Open Lab');
   expect(host.querySelectorAll('button').length).toBe(0);
+  // Paired before the app kept the workspace's id: told apart by its name.
+  fake.set({ state: 'running', runs: 1, keepRunning: false, workspace: 'Lab' });
+  await show(fake.bridge);
+  expect(state()).toBe('Paired with Lab');
+  fake.set({ state: 'running', runs: 1, keepRunning: false, workspace: 'KRNL', workspaceId: 'ws1' });
+  await show(fake.bridge);
+  expect(state()).toBe('Running');
+  expect(ui.calls).toEqual([]);
+  expect(fake.asked).toEqual([]);
 });
 
 test('only a status the app sent is read, and a refusal is said in its words', async () => {
@@ -155,6 +183,8 @@ test('only a status the app sent is read, and a refusal is said in its words', a
     device: 'mac',
     runs: undefined,
     error: undefined,
+    workspace: undefined,
+    workspaceId: undefined,
   });
   expect(readStatus({ state: 'flying' })).toBeNull();
   expect(readStatus('idle')).toBeNull();
@@ -171,7 +201,11 @@ test('only a status the app sent is read, and a refusal is said in its words', a
   // An older app without the commands: no card, not an error.
   expect(await bridge.status()).toBeNull();
   await expect(bridge.start(undefined, false)).rejects.toThrow('Pairing needs a code from this KRNL OS.');
-  expect(invoke).toHaveBeenCalledWith('local_runner_start', { code: undefined, keepRunning: false });
+  expect(invoke).toHaveBeenCalledWith('local_runner_start', {
+    code: undefined,
+    keepRunning: false,
+    workspaceId: undefined,
+  });
   expect(localRunnerBridge(null)).toBeNull();
 });
 

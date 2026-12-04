@@ -85,12 +85,17 @@ impl Service {
     }
 
     /// The same service, running the device runner too (`serve --runner`) for the homes paired
-    /// in its state folder.
-    pub fn with_runner(mut self) -> Service {
+    /// in its state folder, or only for `home` when one is named (`--home`).
+    pub fn with_runner(mut self, home: Option<&str>) -> anyhow::Result<Service> {
         if !self.args.iter().any(|a| a == "--runner") {
             self.args.push("--runner".into());
         }
-        self
+        if let Some(home) = home {
+            let url = crate::homes::home_url(home)?;
+            self.args.push("--home".into());
+            self.args.push(url.as_str().trim_end_matches('/').to_owned());
+        }
+        Ok(self)
     }
 
     /// Where the definition goes.
@@ -649,6 +654,16 @@ mod tests {
         let s = Service::new("krnld-2", "/opt/krnld".into(), &dirs("/srv/k")).unwrap();
         assert_eq!(s.args, ["serve", "--name", "krnld-2", "--socket", "/srv/k/krnld.sock", "--state", "/srv/k/state"]);
         assert_eq!(s.label(), "studio.krnl.krnld-2");
+    }
+
+    #[test]
+    fn a_runner_service_can_be_kept_to_one_home() {
+        let s = Service::new("krnld-d", "/opt/krnld".into(), &dirs("/k")).unwrap();
+        let all = s.clone().with_runner(None).unwrap();
+        assert_eq!(all.args[all.args.len() - 1], "--runner");
+        let one = s.clone().with_runner(Some("http://127.0.0.1:4001/")).unwrap();
+        assert_eq!(one.args[one.args.len() - 3..], ["--runner", "--home", "http://127.0.0.1:4001"]);
+        assert!(s.with_runner(Some("http://10.0.0.2:1")).is_err(), "a key in the clear");
     }
 
     #[test]

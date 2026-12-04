@@ -359,21 +359,52 @@ async fn the_runner_needs_a_config_or_a_paired_home() {
 #[tokio::test(flavor = "multi_thread")]
 async fn with_parent_krnld_stops_once_the_program_that_started_it_has_gone() {
     let t = Temp::new();
-    // A shell starts krnld and, a moment later, exits, as an app killed outright would.
+    let dir = t.0.join("krnld");
+    let go = t.0.join("go");
+    // A shell starts krnld and waits; it exits once told to, as an app killed outright would.
     let script = format!(
-        "{} serve --dir {} --with-parent >/dev/null 2>&1 </dev/null & echo $!; sleep 2",
+        "{} serve --dir {} --with-parent >/dev/null 2>&1 </dev/null & echo $!; while [ ! -e {} ]; do sleep 0.1; done",
         env!("CARGO_BIN_EXE_krnld"),
-        t.0.join("krnld").display()
+        dir.display(),
+        go.display()
     );
-    let out = std::process::Command::new("/bin/sh").args(["-c", &script]).env("HOME", &t.0).output().unwrap();
-    let pid: i32 = String::from_utf8(out.stdout).unwrap().trim().parse().unwrap();
-    let at = Instant::now();
+    let mut shell = std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .env("HOME", &t.0)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(shell.stdout.take().unwrap()), &mut line).unwrap();
+    let pid: i32 = line.trim().parse().unwrap();
     // Gone, or a zombie that whoever adopted it has not reaped yet.
     let running = |pid: i32| {
         let state = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
         let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
         !state.is_empty() && !state.starts_with('Z')
     };
+    // While its parent lives, krnld serves: it answers on its socket, and keeps running.
+    let at = Instant::now();
+    loop {
+        let ls = std::process::Command::new(env!("CARGO_BIN_EXE_krnld"))
+            .args(["ls", "--dir"])
+            .arg(&dir)
+            .env("HOME", &t.0)
+            .output()
+            .unwrap();
+        if ls.status.success() {
+            break;
+        }
+        assert!(running(pid), "krnld stopped while its parent was running");
+        assert!(at.elapsed() < Duration::from_secs(20), "krnld never answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(running(pid), "krnld stopped while its parent was running");
+
+    std::fs::write(&go, "").unwrap();
+    shell.wait().unwrap();
+    let at = Instant::now();
     while running(pid) {
         assert!(at.elapsed() < Duration::from_secs(20), "krnld outlived the program that started it");
         tokio::time::sleep(Duration::from_millis(100)).await;

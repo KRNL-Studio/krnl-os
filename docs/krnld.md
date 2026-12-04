@@ -11,6 +11,7 @@ stays as the fallback for machines krnld has no build for (Windows today).
 krnld pair <home address> <code>            # the code from Agents > Connect a device
 krnld homes                                 # the homes paired here, and what each runner is doing
 krnld unpair <home address>
+krnld rehome <old address> <new address>    # the same home at another port keeps its key
 ```
 
 `pair` trades the one-time code for a device key through the home's `POST /api/pair`, as the Node kit does. It
@@ -36,6 +37,7 @@ krnld serve --runner                        # runs agents for every home paired 
 krnld serve --runner --home <address>       # for one of them
 krnld serve --runner --config FILE          # for one config of the Node kit's shape
 krnld service install --runner              # the same, as a login service (launchd or systemd --user)
+krnld service install --runner --home <address>   # a login service for one home
 ```
 
 Each runner writes what it is doing to `status.json` in its state folder beside its config
@@ -55,14 +57,24 @@ stops krnld when the app quits, and starts it again with the app next time. The 
 the `krnld-desktop` login service from a copy of the binary in krnld's folder, so an app update never replaces a
 running service's file. krnld's folder is `krnld/` beside the database.
 
-The card shows what krnld itself says: not installed, starting, idle, running, error, or stopped. Outside the
-desktop app, and in an app without these commands, the card is not there.
+The card shows what krnld itself says: not installed, starting, idle, running, error, or stopped. Between two
+starts after a crash it says starting, not stopped. Outside the desktop app, in an app without these commands or
+without krnld, and inside a remote home, the card is not there: the app's krnld belongs to its own core. krnld
+is paired with one workspace of the core, the one it was started from, and the app remembers which. Another
+workspace's card says "Paired with <workspace>" and offers no buttons.
+
+The core keeps its port from one launch to the next, and moves only when that port is taken. The app remembers
+the address it paired krnld with. When the core has moved, the app moves the pairing with `krnld rehome <old>
+<new>` (or removes a stale one with `krnld unpair` if it was paired again at the new port) and installs the login
+service again with `--home <new>`. So no krnld goes on sending the device key to whatever now listens on the old
+port. `rehome` only moves a home to another port or path of the same host. A login service that starts before the
+app does still polls the old port until the app opens and moves it.
 
 ## What the release workflow must do
 
-The app finds krnld beside its own executable, where Tauri puts a sidecar. A build without it says "This build
-of KRNL OS does not include krnld" and offers Connect a device. `krnl-release.yml` does not bundle it yet. To
-bundle it:
+The app finds krnld beside its own executable, where Tauri puts a sidecar. A build without it shows no card, so
+it looks as it did before, and Connect a device is the way to run agents. `krnl-release.yml` does not bundle it
+yet. To bundle it:
 
 1. Build krnld for each target the app is built for, in release mode: `cargo build --release --locked -p krnld
    --target <triple>`. On the Mac job that is `aarch64-apple-darwin` and `x86_64-apple-darwin`, joined with
