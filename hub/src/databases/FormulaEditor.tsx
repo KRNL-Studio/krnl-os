@@ -79,6 +79,9 @@ export function FormulaEditor({
           value={formula.expression}
           onChange={(e) => change({ ...formula, expression: e.target.value })}
         />
+        {!formula.expression.trim() && (
+          <p className="text-xs text-muted-foreground">Write an expression to save this property.</p>
+        )}
         {error && (
           <p id={errorId} role="alert" className="flex items-start gap-1.5 text-sm text-destructive">
             <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
