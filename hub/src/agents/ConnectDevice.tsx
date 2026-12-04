@@ -13,7 +13,7 @@ import { PermsEditor } from '@/shell/PermsEditor';
 import { PRESETS, type Perms } from '@/shell/access';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
-import { fetchKitKey, setupCommand, setupCommandState } from './setupCommand';
+import { fetchKitKey, krnldPairCommand, setupCommand, setupCommandState } from './setupCommand';
 
 // The agent API is served from this origin.
 const SITE = import.meta.env.VITE_ATLAS_API_URL || window.location.origin;
@@ -42,6 +42,8 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
   const commandState = setupCommandState(window.location.origin, kitKey);
   const command = pairing ? setupCommand({ origin: window.location.origin, api: SITE, code: pairing.code, os, kitKey }) : '';
   const connected = status?.state === 'connected';
+  // krnld, the runner, first; the device kit for machines krnld has no build for.
+  const krnld = pairing ? krnldPairCommand({ api: SITE, code: pairing.code, os }) : null;
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -50,7 +52,7 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
           <DialogTitle>{connected ? `${status.device} is connected` : pairing ? 'Run this on the device' : 'Connect a device'}</DialogTitle>
           <DialogDescription>
             {pairing
-              ? 'Paste it into a terminal on the machine. It finds Claude Code and Codex, links this workspace, and keeps a small runner on so an @mention starts a fresh agent run. Only orchestrator sessions need a board watcher.'
+              ? 'Run it in a terminal on the machine. It finds Claude Code and Codex, links this workspace, and keeps the runner on so an @mention starts a fresh agent run. Only orchestrator sessions need a board watcher.'
               : 'Agents run on your own machines through Claude Code and Codex, signed in with your own subscription. KRNL OS never needs an API key.'}
           </DialogDescription>
         </DialogHeader>
@@ -77,6 +79,21 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
                 </Button>
               ))}
             </div>
+            {krnld && (
+              <div className="space-y-2">
+                <p className="text-sm font-medium">With krnld, the KRNL OS runner</p>
+                <Copyable text={krnld} label="krnld command" />
+                <p className="text-xs text-muted-foreground">
+                  For a Mac or Linux machine with krnld on it. To put krnld on another machine, run{' '}
+                  <code className="font-mono">krnld install --ssh &lt;machine&gt;</code> from one that has it. On the
+                  computer running the KRNL OS app, use Agents on this computer on the Agents page instead.
+                </p>
+                <p className="pt-2 text-sm font-medium">No krnld for this machine? Use the device kit</p>
+              </div>
+            )}
+            {!krnld && (
+              <p className="text-xs text-muted-foreground">krnld has no Windows build yet, so Windows uses the device kit.</p>
+            )}
             {commandState === 'ready' ? (
               <Copyable text={command} label="setup command" />
             ) : commandState === 'loading' ? (
@@ -110,9 +127,9 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
               </ul>
             )}
             <p className="text-xs text-muted-foreground">
-              Needs Node 18+ and at least one of{' '}
+              Both need at least one of{' '}
               <a className="underline" href="https://claude.com/product/claude-code" target="_blank" rel="noreferrer">Claude Code</a> or{' '}
-              <a className="underline" href="https://developers.openai.com/codex/cli" target="_blank" rel="noreferrer">Codex</a>, signed in.
+              <a className="underline" href="https://developers.openai.com/codex/cli" target="_blank" rel="noreferrer">Codex</a>, signed in. The device kit also needs Node 18+.
             </p>
           </div>
         )}
