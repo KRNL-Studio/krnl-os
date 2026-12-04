@@ -16,6 +16,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
+import { cannotUndo } from '@/lib/deleteForever';
 
 export type DeleteTarget = FunctionArgs<typeof api.deleteForever.remove>['target'];
 
@@ -148,7 +149,7 @@ function Confirm({
                   ? 'Deleting it for good started and stopped part way. What went is gone for good; finishing deletes the rest.'
                   : refused
                     ? 'You cannot delete this for good.'
-                    : 'This cannot be undone. Archiving can, if you are not sure.'}
+                    : cannotUndo(target.kind)}
         </AlertDialogDescription>
       </AlertDialogHeader>
       {preview && before}
