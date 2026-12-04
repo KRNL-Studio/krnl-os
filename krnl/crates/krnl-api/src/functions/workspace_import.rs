@@ -21,12 +21,14 @@
 //!
 //! What stays out, and is reported: secrets and anything that lets someone or something in (device and
 //! agent keys, room codes, grants, GitHub connections, what's true? links, public forms), agent runs,
-//! records of issues moving between projects of the old workspace, a row whose parent is not in the
-//! export, and an attachment whose file is not. Fields that hold a secret (the export map's `never`)
-//! or work in flight (a lease, a claim, a queue job, a pending conversion) are dropped from every row,
-//! whatever the file holds. An id that names nothing the import brings is dropped too.
+//! records of issues moving between projects of the old workspace, a row of another workspace or of
+//! none, a row whose parent is not in the export, and an attachment whose file is not. Fields that hold
+//! a secret (the export map's `never`) or work in flight (a lease, a claim, a queue job, a pending
+//! conversion) are dropped from every row, whatever the file holds. An id that names nothing the import
+//! brings is dropped too; one inside a text is kept, and counted in the report as a link to nowhere.
 //!
-//! The whole import is one write: it lands whole or not at all.
+//! The whole import is one write: it lands whole or not at all. One import runs at a time, within
+//! `Limits`, which are much lower on a hosted core.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read as _};
@@ -48,10 +50,42 @@ use crate::storage::{self, ATTACHMENT_MAX_BYTES};
 use crate::App;
 
 pub const PATH: &str = "/api/workspace-import";
-/// The largest export the route reads. It is held in memory while it is read.
-pub const MAX_BYTES: usize = 512 * 1024 * 1024;
-/// The most JSON the tables may unpack to.
-const TABLES_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// How much an import may take. The export is held in memory while it is read, and its tables are parsed
+/// whole, so a hosted core, which any of its members can send one to, takes much less than the desktop.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    /// The largest export the route reads.
+    pub body: usize,
+    /// The most JSON the tables may unpack to, counted as it is read, not as the ZIP declares it.
+    pub tables: u64,
+}
+
+pub(crate) const LOCAL_LIMITS: Limits = Limits { body: 512 * 1024 * 1024, tables: 1024 * 1024 * 1024 };
+pub(crate) const HOSTED_LIMITS: Limits = Limits { body: 256 * 1024 * 1024, tables: 128 * 1024 * 1024 };
+
+/// One import at a time on a core: each holds its export and its parsed tables in memory, so two at once
+/// would hold twice as much, and they would only wait on the write lock in turn anyway.
+static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct Running;
+
+impl Running {
+    fn take() -> Option<Running> {
+        use std::sync::atomic::Ordering;
+        RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Running)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn mb(bytes: u64) -> u64 {
+    bytes / (1024 * 1024)
+}
 
 const NOT_AN_EXPORT: &str =
     "This file is not a KRNL OS workspace export. Choose the ZIP that Settings > Export workspace made.";
@@ -136,24 +170,28 @@ struct Export {
     archive: zip::ZipArchive<Cursor<Vec<u8>>>,
 }
 
-fn read_export(bytes: Vec<u8>) -> AppResult<Export> {
+fn read_export(bytes: Vec<u8>, tables_max: u64) -> AppResult<Export> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| bad(NOT_AN_EXPORT))?;
     let mut tables = BTreeMap::new();
     let mut files = HashMap::new();
-    let mut unpacked = 0u64;
+    let too_large =
+        || bad(format!("This export's tables unpack to more than {} MB, too much to import here.", mb(tables_max)));
+    // What is left of `tables_max`, less each table as it is actually read: an entry's declared size is the
+    // ZIP author's word, and an entry can inflate to far more.
+    let mut left = tables_max;
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|_| bad(NOT_AN_EXPORT))?;
         let name = entry.name().map_err(|_| bad(NOT_AN_EXPORT))?.into_owned();
         if let Some(table) = name.strip_prefix("tables/").and_then(|n| n.strip_suffix(".json")) {
-            unpacked = unpacked.saturating_add(entry.size());
-            if unpacked > TABLES_MAX_BYTES {
-                return Err(bad("This export is too large to import here."));
+            if entry.size() > left {
+                return Err(too_large());
             }
             let mut text = String::new();
             entry
-                .take(TABLES_MAX_BYTES + 1)
+                .take(left + 1)
                 .read_to_string(&mut text)
                 .map_err(|_| bad(format!("{name} in this export could not be read.")))?;
+            left = left.checked_sub(text.len() as u64).ok_or_else(too_large)?;
             let rows: Vec<Value> = serde_json::from_str(&text)
                 .map_err(|_| bad(format!("{name} in this export is not a list of rows.")))?;
             let rows = rows
@@ -189,8 +227,9 @@ impl Export {
 
 /// Changes every id `map` has to its new one, in place. A string that is a whole id the import does
 /// not bring is dropped: returns false, and a list or object leaves it out. Ids inside a longer text
-/// (a link, a mention) are changed when the import brings them and left as they are otherwise.
-fn remap(value: &mut Value, map: &HashMap<String, String>) -> bool {
+/// (a link, a mention) are changed when the import brings them and left as they are otherwise; each one
+/// left is counted in `unlinked`, for the report, since that link now leads nowhere.
+fn remap(value: &mut Value, map: &HashMap<String, String>, unlinked: &mut u64) -> bool {
     static TOKEN: OnceLock<Regex> = OnceLock::new();
     match value {
         Value::String(s) => {
@@ -204,7 +243,15 @@ fn remap(value: &mut Value, map: &HashMap<String, String>) -> bool {
                 };
             }
             let token = TOKEN.get_or_init(|| Regex::new(r"\b[0-9a-z]{31,37}\b").expect("a valid pattern"));
-            if token.find_iter(s).any(|m| map.contains_key(m.as_str())) {
+            let mut mapped = false;
+            for m in token.find_iter(s) {
+                if map.contains_key(m.as_str()) {
+                    mapped = true;
+                } else if is_id(m.as_str()) {
+                    *unlinked += 1;
+                }
+            }
+            if mapped {
                 *s = token
                     .replace_all(s, |c: &regex::Captures| {
                         let old = &c[0];
@@ -215,11 +262,11 @@ fn remap(value: &mut Value, map: &HashMap<String, String>) -> bool {
             true
         }
         Value::Array(items) => {
-            items.retain_mut(|item| remap(item, map));
+            items.retain_mut(|item| remap(item, map, unlinked));
             true
         }
         Value::Object(fields) => {
-            fields.retain(|_, v| remap(v, map));
+            fields.retain(|_, v| remap(v, map, unlinked));
             true
         }
         _ => true,
@@ -234,6 +281,23 @@ fn whole_ids<'v>(value: &'v Value, out: &mut Vec<&'v str>) {
         Value::Object(fields) => fields.values().for_each(|v| whole_ids(v, out)),
         _ => {}
     }
+}
+
+const NOT_OF_WORKSPACE: &str = "It is not of the exported workspace.";
+
+/// Whether a row is of the exported workspace, as krnl-import checks it: a row of a table whose rows name
+/// their workspace names this one, and any other row names this one or none and has a parent (whose own
+/// workspace the parent check then follows). Without this a hand-made row of another workspace, or of
+/// none, would come in with no workspace: nothing would own it, and deleting the workspace would leave it.
+fn of_workspace(table: &str, t: Table, row: &Doc, old_ws: &str) -> bool {
+    let named = row.get("workspaceId");
+    if t.in_workspace() {
+        return named.and_then(Value::as_str) == Some(old_ws);
+    }
+    named.is_none_or(|n| n.as_str() == Some(old_ws))
+        && parents(table)
+            .iter()
+            .any(|(field, _)| row.get(*field).and_then(Value::as_str).is_some_and(|p| !p.is_empty()))
 }
 
 fn created_of(row: &Doc) -> f64 {
@@ -251,6 +315,8 @@ struct Report {
     left_out: BTreeMap<String, (u64, String)>,
     files: u64,
     former_members: u64,
+    /// Ids inside texts (a link, a mention) of things the import does not bring: those links lead nowhere.
+    unlinked: u64,
 }
 
 impl Report {
@@ -282,8 +348,8 @@ fn write_page(w: &Write, id: &str, ws: &str, blocks: Option<Value>, markdown: &s
 
 /// Imports the export in `bytes` as a new workspace of the caller. Returns its id, its name and what
 /// came in and what stayed out.
-pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>) -> AppResult<Value> {
-    let mut export = read_export(bytes)?;
+pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>, limits: Limits) -> AppResult<Value> {
+    let mut export = read_export(bytes, limits.tables)?;
     if export.tables.contains_key("users") || export.tables.contains_key("historySessions") {
         return Err(bad(
             "This is an export of one person's data (Export my data), not of a workspace. Choose a workspace export.",
@@ -318,14 +384,19 @@ pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>) -> AppResult<Value> {
     rows.sort_by(|a, b| order(a.0).cmp(&order(b.0)).then(created_of(&a.2).total_cmp(&created_of(&b.2))));
     let media = |table: &str| matches!(table, "issueMedia" | "docMedia" | "boardMedia");
     rows.retain(|(table, t, row)| {
-        let id = str_of(row, "_id");
-        let ok = table_number_of(id) == Some(t.number())
-            && (!media(table) || export.files.contains_key(str_of(row, "storageId")));
-        if !ok {
-            let why = if media(table) { "Its file is not in the export." } else { "Its id is not one of its table's." };
+        let why = if table_number_of(str_of(row, "_id")) != Some(t.number()) {
+            Some("Its id is not one of its table's.")
+        } else if !of_workspace(table, *t, row, &old_ws) {
+            Some(NOT_OF_WORKSPACE)
+        } else if media(table) && !export.files.contains_key(str_of(row, "storageId")) {
+            Some("Its file is not in the export.")
+        } else {
+            None
+        };
+        if let Some(why) = why {
             report.leave_out(table, 1, why);
         }
-        ok
+        why.is_none()
     });
     let mut seen = HashSet::new();
     rows.retain(|(_, _, row)| seen.insert(str_of(row, "_id").to_owned()));
@@ -460,7 +531,7 @@ pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>) -> AppResult<Value> {
             let in_flight = IN_FLIGHT.iter().find(|(t, _)| *t == table).map_or(&[][..], |(_, f)| f);
             let mut doc = row;
             doc.retain(|k, _| !k.starts_with('_') && !never.contains(&k.as_str()) && !in_flight.contains(&k.as_str()));
-            doc.retain(|_, v| remap(v, &map));
+            doc.retain(|_, v| remap(v, &map, &mut report.unlinked));
             doc
         };
         let id = &map[&old];
@@ -483,6 +554,7 @@ pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>) -> AppResult<Value> {
         "imported": report.imported,
         "files": report.files,
         "formerMembers": report.former_members,
+        "unlinked": report.unlinked,
         "leftOut": left_out,
     }))
 }
@@ -500,16 +572,23 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, req: Request) -> Respons
     let Some(caller) = crate::caller(&app, &headers) else {
         return answer(StatusCode::BAD_REQUEST, json!({ "code": "bad_request", "message": "Sign in first." }));
     };
-    let Ok(body) = storage::bounded_body(req, MAX_BYTES).await else {
+    let limits = if app.remote_auth.is_remote() { HOSTED_LIMITS } else { LOCAL_LIMITS };
+    // Taken before the body is read, so only one export is held in memory at a time.
+    let Some(running) = Running::take() else {
         return answer(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            json!({ "code": "too_large", "message": "A workspace export can be up to 512 MB to import here." }),
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "code": "busy", "message": "Another import is running here. Try again when it has finished." }),
         );
     };
+    let Ok(body) = storage::bounded_body(req, limits.body).await else {
+        let message = format!("A workspace export can be up to {} MB to import here.", mb(limits.body as u64));
+        return answer(StatusCode::PAYLOAD_TOO_LARGE, json!({ "code": "too_large", "message": message }));
+    };
     let run = tokio::task::spawn_blocking(move || {
+        let _running = running;
         let (value, writes) = app.store.write_tracked(|w| {
             let ctx = Ctx::new(&app, &caller);
-            import(&ctx, w, body).map_err(anyhow::Error::from)
+            import(&ctx, w, body, limits).map_err(anyhow::Error::from)
         })?;
         crate::scheduler::announce(&app, &writes);
         Ok::<_, anyhow::Error>(value)

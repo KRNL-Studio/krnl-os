@@ -155,9 +155,11 @@ fn export_zip(w: &World, who: &Identity, ws: &str, files: &[(&str, &[u8])]) -> (
 
 fn import_into(w: &World, who: &Identity, bytes: Vec<u8>) -> AppResult<Value> {
     let ctx = Ctx::new(&w.app, who);
-    w.app.store.write(|t| import(&ctx, t, bytes).map_err(anyhow::Error::from)).map_err(|e| match e.downcast() {
-        Ok(app) => app,
-        Err(e) => AppError::Internal(e),
+    w.app.store.write(|t| import(&ctx, t, bytes, LOCAL_LIMITS).map_err(anyhow::Error::from)).map_err(|e| {
+        match e.downcast() {
+            Ok(app) => app,
+            Err(e) => AppError::Internal(e),
+        }
     })
 }
 
@@ -210,7 +212,7 @@ fn comparable(rows: &[Value], map: &HashMap<String, String>, drop: &[&str]) -> V
         .map(|mut row| {
             row.retain(|k, _| !k.starts_with('_') && !drop.contains(&k.as_str()));
             let mut v = Value::Object(row);
-            remap(&mut v, map);
+            remap(&mut v, map, &mut 0);
             v
         })
         .collect()
@@ -525,4 +527,149 @@ fn a_row_whose_parent_is_missing_stays_out_and_is_reported() {
     // Rohit matched by name, so no second Rohit came in as a former member.
     let new_ws = report["workspaceId"].as_str().unwrap();
     assert_eq!(rows_of(&w, new_ws, Table::Members).len(), 1);
+}
+
+fn left_out_of(report: &Value) -> HashMap<String, Value> {
+    report["leftOut"].as_array().unwrap().iter().map(|l| (l["table"].as_str().unwrap().to_owned(), l.clone())).collect()
+}
+
+/// How many rows a table holds in the whole database, of any workspace or none.
+fn count_all(w: &World, table: Table) -> i64 {
+    w.app
+        .store
+        .read(|r| Ok(r.conn().query_row(&format!("select count(*) from {}", table.name()), [], |row| row.get(0))?))
+        .unwrap()
+}
+
+#[test]
+fn a_row_of_another_workspace_or_of_none_stays_out_and_is_reported() {
+    let w = World::new("import-foreign");
+    let ws = new_id(Table::Workspaces);
+    let other = new_id(Table::Workspaces);
+    let (mine, theirs, nobodys) = (new_id(Table::Projects), new_id(Table::Projects), new_id(Table::Projects));
+    let project = |id: &str, name: &str, ws: Option<&str>| {
+        let mut row = json!({ "_id": id, "_creationTime": 1.0, "name": name, "key": name, "color": "red",
+                              "status": "active", "nextIssueNumber": 1, "order": 0 });
+        if let Some(ws) = ws {
+            row["workspaceId"] = json!(ws);
+        }
+        row
+    };
+    let tables = [
+        ("tables/workspaces.json", json!([{ "_id": ws, "_creationTime": 1.0, "name": "Mixed", "color": "blue" }])),
+        (
+            "tables/projects.json",
+            json!([
+                project(&mine, "MINE", Some(&ws)),
+                project(&theirs, "THEIRS", Some(&other)),
+                project(&nobodys, "NONE", None)
+            ]),
+        ),
+        (
+            // Of a table whose rows do not name their workspace: one says another's, one has no parent.
+            "tables/issueDescriptions.json",
+            json!([
+                { "_id": new_id(Table::IssueDescriptions), "_creationTime": 1.0, "workspaceId": other, "body": "x" },
+                { "_id": new_id(Table::IssueDescriptions), "_creationTime": 1.0, "body": "y" },
+            ]),
+        ),
+        (
+            // A child of the foreign project, so it goes with it.
+            "tables/folders.json",
+            json!([{ "_id": new_id(Table::Folders), "_creationTime": 1.0, "workspaceId": ws, "projectId": theirs, "name": "F" }]),
+        ),
+    ];
+    let projects_before = count_all(&w, Table::Projects);
+    let texts: Vec<(&str, String)> = tables.iter().map(|(n, v)| (*n, v.to_string())).collect();
+    let bytes = zip_of(&texts.iter().map(|(n, t)| (*n, t.as_str())).collect::<Vec<_>>());
+    let report = import_into(&w, &w.owner, bytes).unwrap();
+    let new_ws = report["workspaceId"].as_str().unwrap();
+    let projects = rows_of(&w, new_ws, Table::Projects);
+    assert_eq!(projects.len(), 1, "{projects:?}");
+    assert_eq!(str_of(&projects[0], "name"), "MINE");
+    assert_eq!(report["imported"]["projects"], 1);
+    let left = left_out_of(&report);
+    assert_eq!(left["projects"]["rows"], 2);
+    assert_eq!(left["projects"]["why"], NOT_OF_WORKSPACE);
+    assert_eq!(left["issueDescriptions"]["rows"], 2);
+    assert_eq!(left["folders"]["why"], "Its parent is not in the export.");
+    // Nothing came in that no workspace owns.
+    assert_eq!(count_all(&w, Table::Projects), projects_before + 1);
+    assert_eq!(count_all(&w, Table::IssueDescriptions), 0);
+    assert_eq!(count_all(&w, Table::Folders), 0);
+}
+
+#[test]
+fn the_tables_are_counted_as_read_against_the_limit() {
+    // Two tables, each under the limit, more than it together.
+    let ws = new_id(Table::Workspaces);
+    let rows = |n: usize| serde_json::to_string(&vec![json!({ "x": "y".repeat(100) }); n]).unwrap();
+    let workspaces = json!([{ "_id": ws, "name": "Big" }]).to_string();
+    let (a, b) = (rows(30), rows(30));
+    let bytes =
+        zip_of(&[("tables/workspaces.json", workspaces.as_str()), ("tables/a.json", &a), ("tables/b.json", &b)]);
+    let limit = (workspaces.len() + a.len() + b.len()) as u64;
+    assert!(read_export(bytes.clone(), limit).is_ok());
+    let error = read_export(bytes, limit - 1).err().unwrap().to_string();
+    assert!(error.contains("too much to import here"), "{error}");
+
+    // A ZIP that says each table is one byte but unpacks to more is refused, however high the limit: the
+    // reader stops at what an entry declares, and the import counts what it read besides.
+    let bytes = zip_of_deflated(&[("tables/workspaces.json", workspaces.as_str()), ("tables/a.json", &a)]);
+    assert!(read_export(bytes.clone(), limit).is_ok());
+    let error = read_export(declare_sizes(bytes, 1), limit).err().unwrap().to_string();
+    assert!(error.contains("could not be read"), "{error}");
+}
+
+fn zip_of_deflated(files: &[(&str, &str)]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, text) in files {
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+/// The ZIP with every entry's uncompressed size, in its local header and in the central directory, set to `size`.
+fn declare_sizes(mut bytes: Vec<u8>, size: u32) -> Vec<u8> {
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let at = match &bytes[i..i + 4] {
+            [0x50, 0x4b, 0x03, 0x04] => Some(i + 22),
+            [0x50, 0x4b, 0x01, 0x02] => Some(i + 24),
+            _ => None,
+        };
+        if let Some(at) = at {
+            bytes[at..at + 4].copy_from_slice(&size.to_le_bytes());
+        }
+        i += 1;
+    }
+    bytes
+}
+
+#[test]
+fn links_in_text_to_things_that_did_not_come_in_are_counted() {
+    let w = World::new("import-unlinked");
+    let ws = new_id(Table::Workspaces);
+    let project = new_id(Table::Projects);
+    let gone = new_id(Table::Docs);
+    let tables = [
+        ("tables/workspaces.json", json!([{ "_id": ws, "_creationTime": 1.0, "name": "Links", "color": "blue" }])),
+        (
+            "tables/projects.json",
+            json!([{ "_id": project, "_creationTime": 1.0, "workspaceId": ws, "name": "P", "key": "P", "color": "red",
+                     "status": "active", "nextIssueNumber": 1, "order": 0,
+                     "description": format!("See atlas://doc/{gone} and atlas://project/{project}.") }]),
+        ),
+    ];
+    let texts: Vec<(&str, String)> = tables.iter().map(|(n, v)| (*n, v.to_string())).collect();
+    let bytes = zip_of(&texts.iter().map(|(n, t)| (*n, t.as_str())).collect::<Vec<_>>());
+    let report = import_into(&w, &w.owner, bytes).unwrap();
+    assert_eq!(report["unlinked"], 1, "{report}");
+    let new_ws = report["workspaceId"].as_str().unwrap();
+    let p = &rows_of(&w, new_ws, Table::Projects)[0];
+    let description = str_of(p, "description");
+    assert!(description.contains(&format!("atlas://project/{}", str_of(p, "_id"))), "{description}");
+    assert!(description.contains(&gone), "{description}");
 }
