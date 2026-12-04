@@ -31,16 +31,19 @@ export function MergeBanner({
   const data = useQuery(api.github.forProject, { projectId });
   const found = useQuery(api.github.proposals, { projectId });
   const [managing, setManaging] = useState(false);
+  const [dismissedNow, setDismissedNow] = useState<string[]>([]);
   // Without the App installed nothing here can have come from GitHub, so a workspace that doesn't use it is never asked.
   if (!data) return null;
   const moves = data.repos.some((r) => r.automation);
-  const warn = data.installed && !moves && !data.noRepository;
+  // The desktop app hears nothing from GitHub between imports, so its repositories never move issues and its
+  // GitHub settings have no switch to offer. Say so instead of sending the person to look for one, and let them
+  // put the notice away: nothing they can do changes it until the desktop gets live updates.
+  const quiet = !!nativeGitHubToken() && data.repos.length > 0;
+  const dismissed = quiet && (dismissedNow.includes(projectId) || quietDismissed(projectId));
+  const warn = data.installed && !moves && !data.noRepository && !dismissed;
   const strays = issueId ? [] : data.strays;
   const proposals = (found?.rows ?? []).filter((p) => !issueId || p.issueId === issueId);
   if (!warn && !strays.length && !proposals.length) return null;
-  // The desktop app hears nothing from GitHub between imports, so its repositories never move issues and its
-  // GitHub settings have no switch to offer. Say so instead of sending the person to look for one.
-  const quiet = !!nativeGitHubToken() && data.repos.length > 0;
   const these = issueId ? 'this issue' : 'these issues';
   return (
     // Not just "GitHub": an issue's side panel has a GitHub section too, and two landmarks need two names.
@@ -58,6 +61,18 @@ export function MergeBanner({
                 ? `Merges won't move ${these}: moving issues is off for every repository connected to ${projectName}.`
                 : `Merges won't move ${these}. ${data.canManage ? 'Connect a repository.' : 'An owner or admin can connect a repository.'}`}
           </p>
+          {quiet && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                dismissQuiet(projectId);
+                setDismissedNow((ids) => [...ids, projectId]);
+              }}
+            >
+              Dismiss
+            </Button>
+          )}
           {data.canManage && !quiet && (
             <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="outline" aria-haspopup="dialog" onClick={() => setManaging(true)}>
@@ -79,6 +94,25 @@ export function MergeBanner({
       <GitHubDialog projectId={projectId} projectName={projectName} open={managing} onOpenChange={setManaging} />
     </section>
   );
+}
+
+/** Per viewer and per project: whether the desktop's "merges won't move these issues yet" notice was put away. */
+const quietKey = (projectId: string) => `atlas.github.quietNoticeDismissed.${projectId}`;
+
+function quietDismissed(projectId: string): boolean {
+  try {
+    return localStorage.getItem(quietKey(projectId)) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function dismissQuiet(projectId: string) {
+  try {
+    localStorage.setItem(quietKey(projectId), '1');
+  } catch {
+    // Without storage the notice stays away until the page reloads.
+  }
 }
 
 function NotCode({ projectId }: { projectId: Id<'projects'> }) {

@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{fail, import_open_issues, recent_merges, Available};
+use super::{fail, import_open_issues, other_credential, recent_merges, Available};
 use crate::access::unique;
 use crate::functions::github::{
     import_batch, managed_repo, save_installation, save_proposals, save_repo, Installed, RepoToSave,
@@ -41,13 +41,6 @@ fn no_repositories() -> AppError {
     fail(
         "github_no_repositories",
         "This token can see no repositories. On GitHub, give it access to the repositories this project uses.",
-    )
-}
-
-fn other_credential() -> AppError {
-    fail(
-        "github_other_credential",
-        "This repository was connected with the other kind of GitHub sign-in. Disconnect it here and connect it again.",
     )
 }
 
@@ -286,7 +279,9 @@ fn choices<T>(
         let (project_row, _) = managed(ctx, r, project, None)?;
         owner.check(ctx, r)?;
         let workspace = str_of(&project_row, "workspaceId");
-        let known = !installations(r, workspace)?.is_empty();
+        // Rows a personal access token connected (negative ids) are not App installations.
+        let known =
+            installations(r, workspace)?.iter().any(|i| i["installationId"].as_f64().is_some_and(|id| id > 0.0));
         let linked: HashSet<u64> = project_repos(r, project)?
             .iter()
             .filter_map(|r| r["repoId"].as_f64().and_then(|id| github_id(id).ok()))

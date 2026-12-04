@@ -314,10 +314,15 @@ impl AppSignIn {
         if client_id.is_empty() || !client_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
             return None;
         }
-        let slug = slug.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_APP_SLUG);
-        if !slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-            return None;
-        }
+        let slug = match slug.map(str::trim).filter(|s| !s.is_empty()) {
+            None => DEFAULT_APP_SLUG,
+            Some(s) if s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') => s,
+            // The Client ID still signs in. Only the install link needs the slug, so fall back to KRNL OS's own.
+            Some(_) => {
+                tracing::warn!("KRNL_GITHUB_APP_SLUG is not a GitHub App slug; using {DEFAULT_APP_SLUG}");
+                DEFAULT_APP_SLUG
+            }
+        };
         let install_url = format!("https://github.com/apps/{slug}/installations/new");
         Some(Self { client_id: client_id.to_owned(), install_url })
     }

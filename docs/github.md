@@ -47,7 +47,19 @@ under **Settings → Developer settings → Personal access tokens**.
 
 The desktop does not hear from GitHub between imports yet: there are no webhooks on a laptop and no
 poller, so pull request links, checks, issue moves and the changelog stay empty there, and a
-connected repository says merges will not move its issues. Multi-device GitHub writes are pending.
+connected repository says merges will not move its issues (each person can dismiss that notice per
+project). Multi-device GitHub writes are pending.
+
+**Known gap: the browser after installing the App.** The App asks for user authorisation during
+installation, so GitHub always sends the browser on to the App's callback URL,
+`https://os.krnl.studio/api/github/setup`. A desktop install carries no hosted setup cookie, so that
+page sends the browser to the KRNL OS website. GitHub has no per-request redirect, and changing what
+the hosted page answers would mean changing the frozen legacy backend that serves os.krnl.studio
+until the Fly.io cutover. For now the dialog tells the person to close that tab, and the repository
+list refreshes when the window comes back to the front. The fix, after the cutover: let the core's
+`/api/github/setup` answer a request with no setup cookie with a short page that says the
+installation is done and to go back to KRNL OS. A token sign-in never installs the App, so it never
+meets this.
 
 ### Build settings
 
@@ -94,7 +106,9 @@ GitHub's documentation on that date:
   issues and releases ([endpoints for fine-grained tokens](https://docs.github.com/en/rest/authentication/endpoints-available-for-fine-grained-personal-access-tokens)).
   It does not list App installations, so a repository reached by token is stored under its owner's
   account: `installationId` is the owner's GitHub account id, negated. A negative id is never an App
-  installation, and one owner still belongs to one workspace. The Checks API is not open to
+  installation, and one owner still belongs to one workspace. A hosted or Cloud core that serves an
+  exported desktop workspace skips those rows when it lists repositories, and asks for that
+  repository to be connected again before importing from it. The Checks API is not open to
   fine-grained tokens; a poller should read commit statuses there, or use the App's token.
 - **The manifest flow is rejected for the desktop.** It hands back a private key and a webhook secret
   the laptop would have to guard, needs a redirect to finish, and still gives no webhooks without a

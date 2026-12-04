@@ -251,9 +251,7 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
           </p>
         ))}
       {state?.state === 'disabled' && (
-        <p className="text-sm text-muted-foreground">
-          This copy of KRNL OS was built before GitHub sign-in came to the desktop. Update KRNL OS to connect GitHub.
-        </p>
+        <p className="text-sm text-muted-foreground">GitHub sign-in is not available in this copy of KRNL OS.</p>
       )}
       {waiting && error && flowId && (
         <Button size="sm" variant="outline" disabled={busy} onClick={() => void run({ operation: 'poll', id: flowId })}>

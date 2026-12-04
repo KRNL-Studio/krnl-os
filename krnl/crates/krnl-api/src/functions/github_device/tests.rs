@@ -791,6 +791,18 @@ fn a_build_without_the_client_id_says_why_and_still_takes_a_token() {
 }
 
 #[test]
+fn a_malformed_app_slug_keeps_one_click_sign_in_with_the_default_install_link() {
+    let default = format!("https://github.com/apps/{DEFAULT_APP_SLUG}/installations/new");
+    for slug in [None, Some(""), Some("Not A Slug"), Some("../evil")] {
+        let app = AppSignIn::new(Some("Iv23liClientId"), slug).expect("the Client ID still signs in");
+        assert_eq!(app.install_url, default, "{slug:?}");
+    }
+    let own = AppSignIn::new(Some("Iv23liClientId"), Some("my-krnl")).unwrap();
+    assert_eq!(own.install_url, "https://github.com/apps/my-krnl/installations/new");
+    assert!(AppSignIn::new(None, Some("my-krnl")).is_none());
+}
+
+#[test]
 fn a_token_is_checked_before_saving_and_never_leaves_the_core() {
     let f = Fixture::new();
     let routes = f.app().outbound.route(Routes::new());
@@ -885,6 +897,9 @@ fn a_repository_connected_one_way_is_not_reached_the_other() {
     );
     assert_eq!(error_code(f.link_owned(-47, 601).unwrap_err()), "github_other_credential");
     assert!(routes.keys().is_empty());
+    // The token's row is not an App installation: with none on GitHub, the App path says so.
+    f.app().outbound.route(Routes::new().json(INSTALLATIONS, json!({ "total_count": 0, "installations": [] })));
+    assert_eq!(error_code(f.available(&f.project).unwrap_err()), "github_app_not_installed");
 }
 
 #[test]
