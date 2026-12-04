@@ -1,0 +1,472 @@
+//! "Run agents on this computer": the app pairs krnld, the runner, with its own core and keeps it
+//! running (Agents and Settings > Devices, hub/src/agents/LocalRunner.tsx).
+//!
+//! - krnld ships inside the app, beside its executable (a Tauri sidecar: `tauri.krnld.conf.json`,
+//!   which the release build adds). A build without it says so, and the UI offers the device kit.
+//! - Starting asks the core for a pairing code (the UI does, through `keys:startPairing`) and runs
+//!   `krnld pair <this core> <code>`, so the key comes the way every device's key comes, through
+//!   `/api/pair`, and is kept by krnld in a file only this account can read. Its folder is
+//!   `krnld/` beside the database, so a launch on another database (a smoke test's) has its own.
+//! - Then either the app runs `krnld serve --runner --home <this core>` as its own child, restarts
+//!   it if it stops (not more than three times in a row within a minute each), and stops it when
+//!   the app quits; or, when the person chooses to keep agents running, krnld becomes a login
+//!   service (`krnld service install --runner`, launchd on macOS, systemd on Linux) run from a copy
+//!   of the binary in that folder, so updating the app never replaces a running service's file.
+//! - What the runner is doing comes from krnld itself (`krnld homes --json`, which reads the status
+//!   each runner writes), so the Agents page says starting, idle, running or the error honestly.
+//!
+//! Every command is granted only to the main windows on the core's loopback origin, as the app's
+//! other commands are.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tauri::ipc::CapabilityBuilder;
+use tauri::{AppHandle, Manager, State};
+
+pub const COMMANDS: &[&str] = &["local_runner_status", "local_runner_start", "local_runner_stop"];
+
+/// The service's name, beside the person's own `krnld` service if they have one.
+const SERVICE: &str = "krnld-desktop";
+/// A child that stops this soon after starting counts as failing to start.
+const SHORT_LIFE: Duration = Duration::from_secs(60);
+/// After this many short lives in a row the app stops restarting it and shows the error.
+const TRIES: u32 = 3;
+
+/// What the person chose, kept beside krnld's own state.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Choice {
+    pub enabled: bool,
+    pub keep_running: bool,
+}
+
+/// What the Agents page shows.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    /// unavailable, not_installed, stopped, starting, idle, running or error.
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    pub keep_running: bool,
+}
+
+impl Status {
+    fn new(state: &str) -> Status {
+        Status { state: state.into(), ..Status::default() }
+    }
+}
+
+/// The child the app runs, while it runs one.
+#[derive(Default)]
+struct Supervised {
+    /// The child's pid while it runs.
+    pid: Option<u32>,
+    /// Set to stop: the supervisor then neither restarts it nor counts its exit as a failure.
+    stopping: bool,
+    /// Why it stopped for good, when it did.
+    failed: Option<String>,
+    /// A supervisor thread is looking after a child.
+    running: bool,
+}
+
+pub struct LocalRunner {
+    origin: String,
+    /// krnld's folder: its state, and its socket when the path is short enough.
+    dir: PathBuf,
+    krnld: Option<PathBuf>,
+    child: Arc<(Mutex<Supervised>, Condvar)>,
+}
+
+/// The krnld this app runs: beside the app's own executable, where the bundle puts its sidecar
+/// (and where `cargo build` puts it in development). A debug build may name another with
+/// KRNL_KRNLD, for tests.
+fn find_krnld() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(given) = std::env::var_os("KRNL_KRNLD").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(given));
+    }
+    if !cfg!(unix) {
+        return None;
+    }
+    let beside = std::env::current_exe().ok()?.parent()?.join("krnld");
+    beside.is_file().then_some(beside)
+}
+
+/// The arguments that name krnld's folders: `--dir`, and `--socket` in a short folder of this
+/// account's own when the socket's path would not fit in the 104 bytes a Unix socket has.
+pub fn dir_args(dir: &Path) -> Vec<String> {
+    let mut args = vec!["--dir".to_string(), dir.to_string_lossy().into_owned()];
+    if dir.join("krnld.sock").as_os_str().len() > 100 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        dir.hash(&mut h);
+        let uid = uid();
+        let socket = std::env::temp_dir().join(format!("krnl-{uid}")).join(format!("{:016x}.sock", h.finish()));
+        let socket = if socket.as_os_str().len() > 100 {
+            PathBuf::from(format!("/tmp/krnl-{uid}/{:016x}.sock", h.finish()))
+        } else {
+            socket
+        };
+        args.push("--socket".into());
+        args.push(socket.to_string_lossy().into_owned());
+    }
+    args
+}
+
+#[cfg(unix)]
+fn uid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: getuid(2) cannot fail and touches no memory.
+    unsafe { getuid() }
+}
+
+#[cfg(not(unix))]
+fn uid() -> u32 {
+    0
+}
+
+impl LocalRunner {
+    pub fn new(origin: &str, db: &Path) -> LocalRunner {
+        LocalRunner::with_krnld(origin, db, find_krnld())
+    }
+
+    fn with_krnld(origin: &str, db: &Path, krnld: Option<PathBuf>) -> LocalRunner {
+        let dir = db.parent().unwrap_or(Path::new(".")).join("krnld");
+        LocalRunner {
+            origin: origin.to_owned(),
+            dir,
+            krnld,
+            child: Arc::new((Mutex::new(Supervised::default()), Condvar::new())),
+        }
+    }
+
+    fn choice_file(&self) -> PathBuf {
+        self.dir.join("desktop.json")
+    }
+
+    fn choice(&self) -> Choice {
+        std::fs::read(self.choice_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn save_choice(&self, c: Choice) -> Result<(), String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| format!("Could not make {}: {e}", self.dir.display()))?;
+        let text = serde_json::to_vec(&c).unwrap_or_default();
+        std::fs::write(self.choice_file(), text).map_err(|e| format!("Could not save the choice: {e}"))
+    }
+
+    /// `krnld <args> --dir <dir>`, its output, or what it said when it failed.
+    fn krnld(&self, args: &[&str]) -> Result<String, String> {
+        let krnld = self.krnld.as_ref().ok_or(NO_KRNLD)?;
+        let out = Command::new(krnld)
+            .args(args)
+            .args(dir_args(&self.dir))
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Could not run krnld: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            let said = String::from_utf8_lossy(&out.stderr);
+            let said = said.trim().trim_start_matches("krnld: ");
+            Err(if said.is_empty() { format!("krnld stopped ({})", out.status) } else { said.to_owned() })
+        }
+    }
+
+    /// This core's home as krnld lists it, if krnld is paired with it.
+    fn home(&self) -> Option<Value> {
+        let listed: Value = serde_json::from_str(&self.krnld(&["homes", "--json"]).ok()?).ok()?;
+        listed.as_array()?.iter().find(|h| h["url"] == self.origin.trim_end_matches('/')).cloned()
+    }
+
+    fn service_running(&self) -> bool {
+        self.krnld(&["service", "status", "--name", SERVICE]).is_ok_and(|said| said.starts_with("running"))
+    }
+
+    pub fn status(&self) -> Status {
+        if self.krnld.is_none() {
+            return Status::new("unavailable");
+        }
+        let choice = self.choice();
+        let Some(home) = self.home() else {
+            return Status { keep_running: choice.keep_running, ..Status::new("not_installed") };
+        };
+        let device = home["device"].as_str().map(String::from);
+        let (pid, failed) = {
+            let s = self.child.0.lock().unwrap_or_else(|e| e.into_inner());
+            (s.pid, s.failed.clone())
+        };
+        let alive = pid.is_some() || (choice.keep_running && self.service_running());
+        let health = &home["health"];
+        let mut status = Status { device, keep_running: choice.keep_running, ..Status::default() };
+        status.state = if !alive {
+            match failed {
+                Some(error) if choice.enabled => {
+                    status.error = Some(error);
+                    "error".into()
+                }
+                _ => "stopped".into(),
+            }
+        } else {
+            // What the runner said, if the krnld that said it is the one running now.
+            let current = pid.is_none() || health["pid"].as_u64() == pid.map(u64::from);
+            match health["state"].as_str() {
+                Some(s @ ("idle" | "starting")) if current => s.into(),
+                Some("running") if current => {
+                    status.runs = health["runs"].as_u64();
+                    "running".into()
+                }
+                Some("error") if current => {
+                    status.error = health["error"].as_str().map(String::from);
+                    "error".into()
+                }
+                _ => "starting".into(),
+            }
+        };
+        status
+    }
+
+    /// Pairs with this core if need be (with `code`, made by the UI), then runs krnld: as the app's
+    /// own child, or as a login service when `keep_running`.
+    pub fn start(&self, code: Option<&str>, keep_running: bool) -> Result<Status, String> {
+        let krnld = self.krnld.clone().ok_or(NO_KRNLD)?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| format!("Could not make {}: {e}", self.dir.display()))?;
+        if self.home().is_none() {
+            let code = code.filter(|c| !c.trim().is_empty()).ok_or("Pairing needs a code from this KRNL OS.")?;
+            self.krnld(&["pair", &self.origin, code])?;
+        }
+        self.stop_child();
+        if keep_running {
+            // The service runs a copy of its own, which its self-updates may replace, never the
+            // file inside the app.
+            let copy = self.dir.join("bin/krnld");
+            std::fs::create_dir_all(self.dir.join("bin")).map_err(|e| e.to_string())?;
+            std::fs::copy(&krnld, &copy).map_err(|e| format!("Could not copy krnld to {}: {e}", copy.display()))?;
+            let out = Command::new(&copy)
+                .args(["service", "install", "--name", SERVICE, "--runner", "--force"])
+                .args(dir_args(&self.dir))
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("Could not run krnld: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("krnld: ").to_owned());
+            }
+        } else {
+            self.uninstall_service();
+            self.spawn(krnld);
+        }
+        self.save_choice(Choice { enabled: true, keep_running })?;
+        Ok(self.status())
+    }
+
+    /// Stops krnld, the app's child and the service alike. The pairing stays, so starting again
+    /// needs no new code.
+    pub fn stop(&self) -> Result<Status, String> {
+        self.stop_child();
+        self.uninstall_service();
+        self.save_choice(Choice { enabled: false, keep_running: false })?;
+        Ok(self.status())
+    }
+
+    fn uninstall_service(&self) {
+        if self.krnld(&["service", "status", "--name", SERVICE]).is_ok_and(|s| !s.starts_with("not installed")) {
+            if let Err(e) = self.krnld(&["service", "uninstall", "--name", SERVICE, "--force"]) {
+                tracing::warn!("could not remove the {SERVICE} service: {e}");
+            }
+        }
+    }
+
+    /// When the app starts: runs krnld again if the person had it running with the app.
+    pub fn resume(&self) {
+        let c = self.choice();
+        if c.enabled && !c.keep_running {
+            if let Some(krnld) = self.krnld.clone() {
+                self.spawn(krnld);
+            }
+        }
+    }
+
+    /// Runs `krnld serve --runner --home <core>` and looks after it on a thread of its own.
+    fn spawn(&self, krnld: PathBuf) {
+        {
+            let mut s = self.child.0.lock().unwrap_or_else(|e| e.into_inner());
+            if s.running {
+                return;
+            }
+            *s = Supervised { running: true, ..Supervised::default() };
+        }
+        let child = self.child.clone();
+        let mut args = vec!["serve".to_string(), "--runner".into(), "--home".into(), self.origin.clone()];
+        args.extend(dir_args(&self.dir));
+        // It stops if the app is killed rather than quit, so none is left polling a core that is gone.
+        args.push("--with-parent".into());
+        let log = self.dir.join("krnld.log");
+        std::thread::spawn(move || supervise(&krnld, &args, &log, &child));
+    }
+
+    /// Stops the app's child, if it runs one, and waits a moment for it: TERM lets krnld stop its
+    /// runs and send their last reports.
+    pub fn stop_child(&self) {
+        let (lock, wake) = &*self.child;
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.stopping = true;
+        if let Some(pid) = s.pid {
+            terminate(pid);
+        }
+        wake.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.running && Instant::now() < deadline {
+            s = wake.wait_timeout(s, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+const NO_KRNLD: &str =
+    "This build of KRNL OS does not include krnld, so it cannot run agents here. Use Connect a device instead.";
+
+#[cfg(unix)]
+fn terminate(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    // SAFETY: kill(2) on the child this app started and has not reaped (its supervisor reaps it).
+    unsafe { kill(pid as i32, SIGTERM) };
+}
+
+#[cfg(not(unix))]
+fn terminate(_pid: u32) {}
+
+/// The last line krnld wrote to its log, which says why it stopped.
+fn last_words(log: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(log).ok()?;
+    text.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(|l| {
+        let l = l.trim_start_matches("krnld: ");
+        // A tracing line ends with its message.
+        l.rsplit_once(": ").filter(|_| l.contains(" ERROR ") || l.contains(" WARN ")).map_or(l, |(_, m)| m).to_owned()
+    })
+}
+
+/// Runs krnld until it is asked to stop, starting it again when it stops by itself, unless it keeps
+/// stopping soon after it starts: then it says why and leaves it.
+fn supervise(krnld: &Path, args: &[String], log: &Path, child: &Arc<(Mutex<Supervised>, Condvar)>) {
+    let (lock, wake) = &**child;
+    let mut short = 0;
+    loop {
+        let out = std::fs::OpenOptions::new().create(true).append(true).open(log);
+        let mut cmd = Command::new(krnld);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null());
+        match out {
+            Ok(f) => cmd.stderr(f),
+            Err(_) => cmd.stderr(Stdio::null()),
+        };
+        let started = Instant::now();
+        let spawned = {
+            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if s.stopping {
+                break;
+            }
+            match cmd.spawn() {
+                Ok(c) => {
+                    s.pid = Some(c.id());
+                    Ok(c)
+                }
+                Err(e) => Err(format!("Could not start krnld: {e}")),
+            }
+        };
+        let why = match spawned {
+            Ok(mut c) => {
+                let status = c.wait();
+                let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                s.pid = None;
+                if s.stopping {
+                    break;
+                }
+                let said = last_words(log).unwrap_or_default();
+                match status {
+                    Ok(st) if said.is_empty() => format!("krnld stopped ({st})"),
+                    Ok(_) => said,
+                    Err(e) => format!("krnld stopped: {e}"),
+                }
+            }
+            Err(e) => e,
+        };
+        tracing::warn!("krnld stopped: {why}");
+        short = if started.elapsed() < SHORT_LIFE { short + 1 } else { 1 };
+        let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if short >= TRIES {
+            s.failed = Some(why);
+            break;
+        }
+        // A moment before the next start, which a stop cuts short.
+        s = wake.wait_timeout(s, Duration::from_secs(u64::from(short))).unwrap_or_else(|e| e.into_inner()).0;
+        if s.stopping {
+            break;
+        }
+    }
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    s.running = false;
+    s.pid = None;
+    wake.notify_all();
+}
+
+#[tauri::command]
+pub async fn local_runner_status(runner: State<'_, Arc<LocalRunner>>) -> Result<Status, String> {
+    let runner = runner.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || runner.status()).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn local_runner_start(
+    runner: State<'_, Arc<LocalRunner>>,
+    code: Option<String>,
+    keep_running: bool,
+) -> Result<Status, String> {
+    let runner = runner.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || runner.start(code.as_deref(), keep_running))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn local_runner_stop(runner: State<'_, Arc<LocalRunner>>) -> Result<Status, String> {
+    let runner = runner.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || runner.stop()).await.map_err(|e| e.to_string())?
+}
+
+fn capability(origin: &str) -> CapabilityBuilder {
+    COMMANDS.iter().fold(
+        CapabilityBuilder::new("local-runner").local(false).remote(format!("{origin}/*")).window("main-*"),
+        |cap, command| cap.permission(format!("allow-{}", command.replace('_', "-"))),
+    )
+}
+
+/// Keeps the runner's state, grants its commands to the main windows on this launch's loopback
+/// origin, and runs krnld again if it ran with the app last time.
+pub fn install(app: &AppHandle, origin: &str, db: &Path) -> tauri::Result<()> {
+    let runner = Arc::new(LocalRunner::new(origin, db));
+    runner.resume();
+    app.manage(runner);
+    app.add_capability(capability(origin))
+}
+
+/// The app is quitting: its krnld stops with it. A service keeps running.
+pub fn on_exit(app: &AppHandle) {
+    if let Some(runner) = app.try_state::<Arc<LocalRunner>>() {
+        runner.stop_child();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;
