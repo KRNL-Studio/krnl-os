@@ -30,6 +30,7 @@ import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportCard } from '@/export/ExportCard';
 import { SettingsArchive } from '@/pages/SettingsArchive';
 import { SettingsServerDevices } from '@/pages/SettingsServerDevices';
+import { SettingsMoveWorkspace } from '@/pages/SettingsMoveWorkspace';
 import { WorkspaceRules } from '@/rules/WorkingRules';
 import { DeleteAccount, DeleteWorkspace } from '@/pages/SettingsDeletion';
 import { errorText } from '@/lib/errors';
@@ -141,6 +142,8 @@ function General() {
         </Section>
       )}
       {isAdmin(w) && <AgentTriage />}
+      {/* Moving this computer's home to a server and back: the desktop app's window only. */}
+      {isAdmin(w) && <SettingsMoveWorkspace />}
       <LeaveWorkspace />
       <DeleteWorkspace />
       <DeleteAccount />

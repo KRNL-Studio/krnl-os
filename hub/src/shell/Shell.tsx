@@ -4,6 +4,7 @@ import { NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-rout
 import { useAuth } from '@/auth';
 import { useTheme } from '@/lib/theme';
 import {
+  ArrowRightLeft,
   Bot,
   ChevronDown,
   CircleDot,
@@ -80,6 +81,7 @@ import { cn } from '@/lib/utils';
 import { modalOpen, modifierShortcut } from '@/lib/keys';
 import { listenForDesktopMenu, rememberDesktopPlace, useSidebarBranch } from '@/lib/desktopNavigation';
 import { HomeSwitcher } from '@/homes/HomeSwitcher';
+import { canMove } from '@/homes/move';
 import { useDockSwitcher, useHomesContext } from '@/homes/context';
 
 const KnowledgeWebMcp = lazy(() => import('@/knowledge/KnowledgeWebMcp').then((m) => ({ default: m.KnowledgeWebMcp })));
@@ -413,6 +415,11 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
         <DropdownMenuItem onClick={() => navigate('/welcome')}>
           <Plus aria-hidden /> Create a workspace
         </DropdownMenuItem>
+        {isAdmin(data) && canMove() && (
+          <DropdownMenuItem onClick={() => navigate(`/w/${data.workspace._id}/settings#move`)}>
+            <ArrowRightLeft aria-hidden /> Move this workspace to…
+          </DropdownMenuItem>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );
