@@ -74,13 +74,15 @@ export function FormulaEditor({
           className={`db-formula-input block w-full min-h-28 rounded-lg border bg-background p-2.5 font-mono text-sm leading-5 outline-none focus-visible:ring-2 focus-visible:ring-ring ${error ? 'border-destructive' : 'border-input'}`}
           aria-label="Formula expression"
           aria-invalid={!!error}
-          aria-describedby={error ? errorId : undefined}
+          aria-describedby={error ? errorId : formula.expression.trim() ? undefined : `${errorId}-hint`}
           maxLength={formulaLimits.length}
           value={formula.expression}
           onChange={(e) => change({ ...formula, expression: e.target.value })}
         />
         {!formula.expression.trim() && (
-          <p className="text-xs text-muted-foreground">Write an expression to save this property.</p>
+          <p id={`${errorId}-hint`} className="text-xs text-muted-foreground">
+            Write an expression to save this property.
+          </p>
         )}
         {error && (
           <p id={errorId} role="alert" className="flex items-start gap-1.5 text-sm text-destructive">
