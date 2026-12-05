@@ -245,8 +245,8 @@ function SiteBlock({
         </ul>
         <CopyBlock text={snippet} label="the snippet" />
         <p className="flex flex-wrap items-center gap-1.5 text-xs text-subtle-foreground">
-          Add it to the app's pages. On the app, press <Kbd>{shortcut}</Kbd> or add #krnl to the address to open dev
-          mode.
+          Add it to the app's pages. It does nothing until someone opens dev mode: press <Kbd>{shortcut}</Kbd> on the
+          app or add #krnl to the address.
         </p>
       </div>
     </section>
