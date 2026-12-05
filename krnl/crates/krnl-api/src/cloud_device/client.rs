@@ -94,7 +94,8 @@ pub trait Net: Send + Sync {
     fn route(&self, url: &Url) -> (Url, Option<String>);
 }
 
-struct Direct;
+/// The network as it is.
+pub struct Direct;
 
 impl Net for Direct {
     fn route(&self, url: &Url) -> (Url, Option<String>) {

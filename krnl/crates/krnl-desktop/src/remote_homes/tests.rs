@@ -650,7 +650,7 @@ fn the_commands_are_only_for_the_main_windows_on_the_launched_origin() {
     let granted: Vec<String> = cap.permissions.iter().map(|p| p.identifier().get().to_owned()).collect();
     assert_eq!(granted.len(), COMMANDS.len());
     assert!(granted.contains(&"allow-remote-home-fetch".to_owned()));
-    assert!(granted.iter().all(|p| p.starts_with("allow-remote-home-")));
+    assert!(granted.iter().all(|p| p.starts_with("allow-remote-home-") || p.starts_with("allow-cloud-")));
 }
 
 #[test]
@@ -797,7 +797,7 @@ async fn the_page_going_while_the_keychain_is_read_cancels_an_open() {
     let (origin, _) = serve_socket(vec![], None).await;
     let gated =
         Arc::new(Gated { inner: Fake::default(), reading: AtomicBool::new(false), open: AtomicBool::new(false) });
-    let record = serde_json::to_string(&Record { endpoint: origin.clone(), token: TOKEN.into() }).unwrap();
+    let record = serde_json::to_string(&Record { endpoint: origin.clone(), token: TOKEN.into(), cloud: None }).unwrap();
     gated.inner.save(REF, &record).unwrap();
     let homes = Arc::new(RemoteHomes::with_keychain(gated.clone()));
     let opening = {
@@ -1077,4 +1077,176 @@ async fn a_server_without_invites_says_to_use_a_token() {
     assert!(seen.starts_with("post /api/invites/redeem http/1.1"), "{seen}");
     assert!(!seen.contains("authorization:"), "{seen}");
     assert!(fake.0.lock().unwrap().is_empty());
+}
+
+// KRNL Cloud homes.
+
+const WORKSPACE: &str = "0b9d6a52-6c1e-4d0f-9a43-7f1d2c3b4a59";
+
+/// Signs the fake keychain in to a KRNL Cloud dashboard at `dashboard`, as `Cloud::sign_in` leaves it.
+fn signed_in(fake: &Fake, dashboard: &str) {
+    let key = krnl_api::cloud_device::client::DeviceKey::generate().unwrap();
+    let record = serde_json::json!({
+        "dashboard": dashboard,
+        "grant": format!("krnlcd1.{}", "g".repeat(43)),
+        "key": base64::engine::general_purpose::STANDARD.encode(key.pkcs8()),
+        "grantId": "grant-1",
+        "email": "alice@example.com",
+    });
+    fake.save(cloud::ACCOUNT_REF, &record.to_string()).unwrap();
+}
+
+fn minted(token: &str, origin: &str) -> String {
+    let body = serde_json::json!({ "token": token, "expires_at": cloud_now() + 600, "origin": origin }).to_string();
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn cloud_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+fn gateway_token(fill: char) -> String {
+    format!("krnlgw1.{}", fill.to_string().repeat(48))
+}
+
+#[tokio::test]
+async fn the_cloud_account_is_no_homes_sign_in_name() {
+    let (fake, homes) = homes();
+    assert!(check_auth_ref(cloud::ACCOUNT_REF).is_err());
+    assert!(homes.save(cloud::ACCOUNT_REF, "https://krnl.example.com", TOKEN).await.is_err());
+    assert!(homes.save_cloud(cloud::ACCOUNT_REF, "https://a.krnlcloud.example", WORKSPACE).await.is_err());
+    assert!(homes.forget(cloud::ACCOUNT_REF, "https://krnl.example.com").await.is_err());
+    assert!(fake.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_cloud_home_keeps_its_workspace_and_no_token() {
+    let (fake, homes) = homes();
+    homes.save_cloud(REF, "https://acme.krnlcloud.example/", WORKSPACE).await.unwrap();
+    let raw: serde_json::Value = serde_json::from_str(&fake.load(REF).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        raw,
+        serde_json::json!({ "endpoint": "https://acme.krnlcloud.example", "token": "", "cloud": WORKSPACE })
+    );
+    assert!(homes.status(REF, "https://acme.krnlcloud.example").await.unwrap().saved);
+
+    // Not a workspace id, or an address no home can have.
+    assert!(homes.save_cloud("ref_other_home_1", "https://acme.krnlcloud.example", "acme").await.is_err());
+    assert!(homes.save_cloud("ref_other_home_1", "http://acme.krnlcloud.example", WORKSPACE).await.is_err());
+    // A home's name keeps its address.
+    assert!(homes.save_cloud(REF, "https://other.krnlcloud.example", WORKSPACE).await.is_err());
+
+    // A token home's record from before Cloud homes still reads as one.
+    fake.save(
+        "ref_token_home_1",
+        r#"{"endpoint":"https://krnl.example.com","token":"vps-admin-token-0123456789abcdefghij"}"#,
+    )
+    .unwrap();
+    let (_, token) = homes.record("ref_token_home_1", "https://krnl.example.com").await.unwrap();
+    assert_eq!(token, TOKEN);
+    // A record with both is damaged, not read as either.
+    fake.save(
+        "ref_both_home_1",
+        &serde_json::json!({ "endpoint": "https://krnl.example.com", "token": TOKEN, "cloud": WORKSPACE }).to_string(),
+    )
+    .unwrap();
+    assert!(homes.record("ref_both_home_1", "https://krnl.example.com").await.unwrap_err().contains("damaged"));
+}
+
+#[tokio::test]
+async fn a_cloud_home_needs_the_device_signed_in() {
+    let (_, homes) = homes();
+    homes.save_cloud(REF, "https://acme.krnlcloud.example", WORKSPACE).await.unwrap();
+    let error = homes.record(REF, "https://acme.krnlcloud.example").await.unwrap_err();
+    assert!(error.contains("Sign in to KRNL Cloud"), "{error}");
+}
+
+#[tokio::test]
+async fn a_cloud_home_sends_a_workspace_token_and_fetches_a_new_one_once_when_refused() {
+    let (fake, mut homes) = homes();
+    let dashboard = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dashboard_origin = format!("http://127.0.0.1:{}", dashboard.local_addr().unwrap().port());
+    homes.cloud = cloud::Cloud::new(Arc::new(krnl_api::cloud_device::client::Direct), dashboard_origin.clone());
+    signed_in(&fake, &dashboard_origin);
+    let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let core_origin = format!("http://127.0.0.1:{}", core.local_addr().unwrap().port());
+    homes.save_cloud(REF, &core_origin, WORKSPACE).await.unwrap();
+
+    let (first, second) = (gateway_token('a'), gateway_token('b'));
+    let minting = {
+        let (first, second, core_origin) = (first.clone(), second.clone(), core_origin.clone());
+        tokio::spawn(async move {
+            let one = answer_one(&dashboard, &minted(&first, &core_origin)).await;
+            let two = answer_one(&dashboard, &minted(&second, &core_origin)).await;
+            (one, two)
+        })
+    };
+    let answering = tokio::spawn(async move {
+        let refused = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let one = answer_one(&core, refused).await;
+        let two = answer_one(
+            &core,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+        )
+        .await;
+        (one, two)
+    });
+    let answer = homes.fetch(REF, &core_origin, "GET", "/healthz", &[], None).await.unwrap();
+    assert_eq!(answer.status, 200);
+    let (one, two) = answering.await.unwrap();
+    assert!(one.contains(&format!("authorization: Bearer {first}")), "{one}");
+    assert!(two.contains(&format!("authorization: Bearer {second}")), "{two}");
+    let (asked, asked_again) = minting.await.unwrap();
+    for asked in [asked, asked_again] {
+        assert!(asked.starts_with(&format!("POST /api/device/workspaces/{WORKSPACE}/token ")), "{asked}");
+        assert!(asked.contains("x-krnl-device-proof: "), "{asked}");
+        // The grant goes to the dashboard only.
+        assert!(asked.contains("authorization: Bearer krnlcd1."), "{asked}");
+    }
+}
+
+#[tokio::test]
+async fn a_workspace_token_goes_only_to_the_address_the_dashboard_names() {
+    let (fake, mut homes) = homes();
+    let (dashboard_origin, minting) =
+        serve_raw(minted(&gateway_token('a'), "https://elsewhere.krnlcloud.example")).await;
+    homes.cloud = cloud::Cloud::new(Arc::new(krnl_api::cloud_device::client::Direct), dashboard_origin.clone());
+    signed_in(&fake, &dashboard_origin);
+    homes.save_cloud(REF, "https://acme.krnlcloud.example", WORKSPACE).await.unwrap();
+    let error = homes.record(REF, "https://acme.krnlcloud.example").await.unwrap_err();
+    assert!(error.contains("another address"), "{error}");
+    minting.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_device_the_dashboard_signed_out_forgets_its_grant() {
+    let (fake, mut homes) = homes();
+    let (dashboard_origin, minting) = serve_once("401 Unauthorized", "{}").await;
+    homes.cloud = cloud::Cloud::new(Arc::new(krnl_api::cloud_device::client::Direct), dashboard_origin.clone());
+    signed_in(&fake, &dashboard_origin);
+    homes.save_cloud(REF, "https://acme.krnlcloud.example", WORKSPACE).await.unwrap();
+    let error = homes.record(REF, "https://acme.krnlcloud.example").await.unwrap_err();
+    assert!(error.contains("Sign in again"), "{error}");
+    minting.await.unwrap();
+    assert!(fake.load(cloud::ACCOUNT_REF).unwrap().is_none());
+    // The home itself stays, to open again once signed in.
+    assert!(fake.load(REF).unwrap().is_some());
+    assert_eq!(homes.cloud.status(&(fake.clone() as Arc<dyn Keychain>)).await.unwrap(), None);
+}
+
+#[test]
+fn settings_open_only_the_dashboards_own_pages() {
+    let base = "https://app.krnlcloud.example";
+    assert_eq!(cloud::dashboard_page(base, "dashboard", None).unwrap().as_str(), "https://app.krnlcloud.example/");
+    assert_eq!(
+        cloud::dashboard_page(base, "billing", Some(WORKSPACE)).unwrap().as_str(),
+        format!("https://app.krnlcloud.example/workspaces/{WORKSPACE}/billing-portal")
+    );
+    assert!(cloud::dashboard_page(base, "billing", None).is_err());
+    assert!(cloud::dashboard_page(base, "billing", Some("../logout")).is_err());
+    assert!(cloud::dashboard_page(base, "logout", Some(WORKSPACE)).is_err());
+    assert!(cloud::dashboard_page("http://app.krnlcloud.example", "dashboard", None).is_err());
 }
