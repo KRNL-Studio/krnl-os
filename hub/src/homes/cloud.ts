@@ -1,0 +1,140 @@
+/* KRNL Cloud from the desktop app: sign this device in once, in the system browser, and keep the account's
+   workspaces as Cloud homes. The native side (krnl-desktop src/remote_homes/cloud.rs) holds the sign-in in the
+   system keychain and never hands it to the page: the page sees the account's email and workspaces only. A
+   Cloud home's requests go through the same native transport as any remote home's.
+
+   An app built before these commands existed refuses them; every call here then says KRNL Cloud sign-in is
+   not available, and the page offers it nowhere. */
+import { nativeError, type NativeBridge } from './native';
+import { deviceName } from './invite';
+import type { HomeRegistry } from './registry';
+import type { WorkspaceHome } from './types';
+import type { HomeVault } from './vault';
+
+/** One workspace the account owns, as the dashboard lists it (krnl-api cloud_device `CloudWorkspace`). */
+export type CloudWorkspace = {
+  id: string;
+  display_name: string;
+  slug?: string | null;
+  plan: string;
+  status: string;
+  /** Where it is reached, once it can be opened. */
+  origin?: string | null;
+};
+
+export type CloudAccount = {
+  email: string;
+  dashboard: string;
+  workspaces: CloudWorkspace[];
+  /** Signed in, but the workspaces could not be listed just now. */
+  error?: string | null;
+};
+
+/** The page `cloud_open` takes: the dashboard, or a workspace's billing. */
+export type CloudPage = 'dashboard' | 'billing';
+
+export const PLAN_LABEL: Record<string, string> = { personal: 'Personal', team: 'Team' };
+export const planLabel = (plan: string) => PLAN_LABEL[plan] ?? plan;
+
+/** Whether the native side refused because it has no such command: an app built before KRNL Cloud sign-in. */
+function missing(error: unknown): boolean {
+  return /command .*not (found|allowed)|not allowed|unknown command/i.test(nativeError(error));
+}
+
+export interface CloudAccess {
+  /** The signed-in account, null when signed out, or 'unavailable' when this app has no KRNL Cloud sign-in. */
+  account: () => Promise<CloudAccount | null | 'unavailable'>;
+  /** Sign in through the system browser; resolves once the browser comes back. */
+  signIn: () => Promise<CloudAccount>;
+  cancel: () => Promise<void>;
+  signOut: () => Promise<void>;
+  open: (page: CloudPage, workspace?: string) => Promise<void>;
+}
+
+export function cloudAccess(bridge: NativeBridge | null): CloudAccess {
+  const call = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+    if (!bridge) throw new Error('KRNL Cloud sign-in needs the KRNL OS desktop app.');
+    try {
+      return await bridge.invoke<T>(command, args);
+    } catch (e) {
+      throw new Error(
+        missing(e) ? 'This version of the app cannot sign in to KRNL Cloud. Update KRNL OS.' : nativeError(e),
+      );
+    }
+  };
+  return {
+    account: async () => {
+      if (!bridge) return 'unavailable';
+      try {
+        return (await bridge.invoke<CloudAccount | null>('cloud_account')) ?? null;
+      } catch (e) {
+        if (missing(e)) return 'unavailable';
+        throw new Error(nativeError(e));
+      }
+    },
+    signIn: () => call<CloudAccount>('cloud_sign_in', { device: deviceName() }),
+    cancel: () => call<void>('cloud_sign_in_cancel'),
+    signOut: () => call<void>('cloud_sign_out'),
+    open: (page, workspace) => call<void>('cloud_open', { page, workspace: workspace ?? null }),
+  };
+}
+
+/** The Cloud home for `workspace`, if this page has one. */
+export function cloudHomeOf(registry: HomeRegistry, workspace: string): WorkspaceHome | undefined {
+  return registry.list().find((h) => h.authMode === 'cloud' && h.cloudWorkspace === workspace);
+}
+
+/** A workspace that can be opened as a home: the dashboard gives an address only for one that is running. */
+export const openable = (w: CloudWorkspace): w is CloudWorkspace & { origin: string } =>
+  typeof w.origin === 'string' && w.origin.length > 0;
+
+export const STATUS_LABEL: Record<string, string> = {
+  ready: 'Running',
+  provisioning: 'Starting',
+  pending_checkout: 'Waiting for payment',
+  suspended: 'Suspended',
+  needs_attention: 'Needs attention',
+  deleting: 'Being deleted',
+};
+export const statusLabel = (status: string) => STATUS_LABEL[status] ?? status.replace(/_/g, ' ');
+
+/**
+ * Keep each of the account's workspaces that can be opened as a Cloud home, and keep the sign-in record of
+ * any Cloud home already listed (a home added before a sign-out needs its record again). Answers the homes
+ * added, and the first refusal, if any, as a message.
+ */
+export async function addCloudHomes(
+  account: CloudAccount,
+  registry: HomeRegistry,
+  vault: HomeVault,
+): Promise<{ added: WorkspaceHome[]; error: string | null }> {
+  const added: WorkspaceHome[] = [];
+  let error: string | null = null;
+  for (const w of account.workspaces.filter(openable)) {
+    try {
+      const listed = cloudHomeOf(registry, w.id);
+      if (listed) {
+        if (listed.endpointUrl === w.origin) await vault.saveCloud(listed);
+        continue;
+      }
+      if (registry.list().some((h) => h.endpointUrl === w.origin)) continue;
+      const home = registry.draft({
+        name: w.display_name.slice(0, 60) || 'KRNL Cloud',
+        hostType: 'cloud',
+        endpointUrl: w.origin,
+        authMode: 'cloud',
+        cloudWorkspace: w.id,
+      });
+      await vault.saveCloud(home);
+      try {
+        added.push(registry.insert(home));
+      } catch (e) {
+        await vault.forget(home).catch(() => {});
+        throw e;
+      }
+    } catch (e) {
+      error ??= e instanceof Error ? e.message : 'A workspace could not be added.';
+    }
+  }
+  return { added, error };
+}

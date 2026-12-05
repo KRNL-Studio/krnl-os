@@ -8,6 +8,10 @@ import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
 import { takePendingCode } from '@/lib/pending';
 import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
+import { CloudSignIn } from '@/homes/CloudSignIn';
+import { cloudHomeOf, openable } from '@/homes/cloud';
+import { homesEnabled } from '@/homes/connection';
+import { switchHome, useHomesContext } from '@/homes/context';
 
 export function Welcome() {
   const me = useQuery(api.users.me);
@@ -65,6 +69,7 @@ export function Welcome() {
         <Button variant="outline" className="h-9 w-full" render={<Link to="/join" />}>
           I have a room code
         </Button>
+        <WelcomeCloud />
         {/* In a paragraph, so the phone's tap-target rule for links (mobile.css) keeps it centred. */}
         <p className="mt-6 text-center">
           <Link to="/connections" className="text-base text-muted-foreground underline underline-offset-4">
@@ -73,5 +78,29 @@ export function Welcome() {
         </p>
       </div>
     </AuthFrame>
+  );
+}
+
+/** On this computer's first run in the desktop app: a workspace already on KRNL Cloud can be opened instead. */
+function WelcomeCloud() {
+  const ctx = useHomesContext();
+  if (!ctx || !homesEnabled() || ctx.home.hostType !== 'local') return null;
+  const { registry, env } = ctx;
+  return (
+    <CloudSignIn
+      registry={registry}
+      env={env}
+      label="Sign in to KRNL Cloud"
+      className="mt-2.5 grid gap-1 text-left [&_button]:h-9"
+      onSignedIn={(account, added) => {
+        const first =
+          added[0] ??
+          account.workspaces
+            .filter(openable)
+            .map((w) => cloudHomeOf(registry, w.id))
+            .find((h) => !!h);
+        if (first) switchHome(registry, first.id);
+      }}
+    />
   );
 }

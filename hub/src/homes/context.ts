@@ -34,13 +34,15 @@ export { HISTORY_HOME };
 /** Open another home. Routes name one home's workspaces, so the app starts again at that home's own last place
  *  (or its root), never at a path from the home it leaves. It is a new history entry, so Back returns to the
  *  home left, where it was (`bindHistory`). */
-export function switchHome(registry: HomeRegistry, id: string) {
+export function switchHome(registry: HomeRegistry, id: string, workspace?: string) {
   const from = registry.active().id;
   if (from === id) return;
+  // Opening one workspace of the other home (the sidebar's list of every home's workspaces): its inbox.
+  const path = workspace && /^[A-Za-z0-9_-]{1,64}$/.test(workspace) ? `/w/${workspace}/inbox` : '/';
   try {
     // The new entry is the new home's: the place the home left keeps its own key (rememberDesktopPlace).
-    window.history.pushState({ [HISTORY_HOME]: id }, '', '/');
-    restoreDesktopPlace(id);
+    window.history.pushState({ [HISTORY_HOME]: id }, '', path);
+    if (path === '/') restoreDesktopPlace(id);
   } catch {
     /* a page with no history (tests) */
   }

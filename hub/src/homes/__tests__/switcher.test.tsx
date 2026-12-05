@@ -108,6 +108,7 @@ beforeEach(() => {
   const vault = env.vault;
   const watched: HomeVault = {
     save: (home, token) => vault.save(home, token),
+    saveCloud: (home) => vault.saveCloud(home),
     redeem: (home, code, device) => vault.redeem(home, code, device),
     has: (home) => vault.has(home),
     forget: async (home) => {

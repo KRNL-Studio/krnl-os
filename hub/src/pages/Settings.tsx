@@ -31,6 +31,7 @@ import { ExportCard } from '@/export/ExportCard';
 import { SettingsArchive } from '@/pages/SettingsArchive';
 import { SettingsServerDevices } from '@/pages/SettingsServerDevices';
 import { SettingsMoveWorkspace } from '@/pages/SettingsMoveWorkspace';
+import { SettingsCloud } from '@/pages/SettingsCloud';
 import { WorkspaceRules } from '@/rules/WorkingRules';
 import { DeleteAccount, DeleteWorkspace } from '@/pages/SettingsDeletion';
 import { errorText } from '@/lib/errors';
@@ -144,6 +145,8 @@ function General() {
       {isAdmin(w) && <AgentTriage />}
       {/* Moving this computer's home to a server and back: the desktop app's window only. */}
       {isAdmin(w) && <SettingsMoveWorkspace />}
+      {/* KRNL Cloud: this Cloud home's plan and billing, or how to have a workspace there. */}
+      {isAdmin(w) && <SettingsCloud workspaceId={w.workspace._id} />}
       <LeaveWorkspace />
       <DeleteWorkspace />
       <DeleteAccount />

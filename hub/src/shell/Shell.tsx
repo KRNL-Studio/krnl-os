@@ -81,6 +81,7 @@ import { cn } from '@/lib/utils';
 import { modalOpen, modifierShortcut } from '@/lib/keys';
 import { listenForDesktopMenu, rememberDesktopPlace, useSidebarBranch } from '@/lib/desktopNavigation';
 import { HomeSwitcher } from '@/homes/HomeSwitcher';
+import { CurrentHomeBadge, OtherHomesWorkspaces } from '@/homes/OtherHomesWorkspaces';
 import { canMove } from '@/homes/move';
 import { useDockSwitcher, useHomesContext } from '@/homes/context';
 
@@ -374,8 +375,9 @@ function ProjectItem({
 function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
   const mine = useQuery(api.workspaces.mine) ?? [];
   const navigate = useNavigate();
+  const [open, setOpen] = useState(false);
   return (
-    <DropdownMenu>
+    <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger
         render={
           <button
@@ -405,9 +407,11 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
               <span className="size-4 rounded" style={{ background: w.color }} aria-hidden />
               <span className="flex-1 truncate">{w.name}</span>
               {w._id === data.workspace._id && <span className="text-xs text-muted-foreground">current</span>}
+              <CurrentHomeBadge />
             </DropdownMenuItem>
           ))}
         </DropdownMenuGroup>
+        <OtherHomesWorkspaces open={open} />
         <DropdownMenuSeparator />
         <DropdownMenuItem onClick={() => navigate('/join')}>
           <KeyRound aria-hidden /> Enter a room code
