@@ -120,7 +120,8 @@
     max-width: none !important;
     /* Below any toast showing (--toast-room, src/shell/AppToaster.tsx), so none covers a button in it. */
     max-height: calc(var(--visual-h, 100dvh) - max(env(safe-area-inset-top), var(--toast-room, 0px)) - 8px);
-    transform: none !important;
+    /* Only translate (Tailwind's centring): with transform: none beside it, the minifier merges both into one
+       transform and drops translate, and the built sheet sat half off screen (tests/mobile-css-minify.test.ts). */
     translate: none !important;
     border-radius: var(--radius-2xl) var(--radius-2xl) 0 0 !important;
     padding: 24px 20px calc(20px + env(safe-area-inset-bottom));
