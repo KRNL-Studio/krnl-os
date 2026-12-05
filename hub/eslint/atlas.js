@@ -432,6 +432,8 @@ const CLASS_RULES = [
   { re: /(?<![\w-])(?:[\w-]+:)*rounded-sm(?![\w-])/g, why: 'is an alias only; use rounded-xs (4) or rounded-md (6)' },
   { re: /(?<![\w-])(?:[\w-]+:)*(?:tracking|rounded(?:-[trblse]{1,2})?)-\[[^\]]*\]/g, why: 'writes a value the tokens already set; use the type step or a radius token' },
   { re: /(?<![\w-])(?:[\w-]+:)*(?:h|w|size)-\[[^\]]*\d(?:\.\d+)?px[^\]]*\]/g, why: 'is off the height grid; use the h-* steps (spec 2.7)' },
+  { re: /(?<![\w-])(?:[\w-]+:)*hover:bg-muted\/\d+(?![\w-])/g, why: 'is a one-off hover; use hover:bg-fill-hover (spec 2.3)' },
+  { re: /(?<![\w-])(?:[\w-]+:)*dark:bg-white(?:\/\d+)?(?![\w-])/g, why: 'is a dark-only patch; the fill tokens have a dark value already (spec 2.3)' },
 ];
 
 const classDiscipline = {

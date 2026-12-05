@@ -268,6 +268,9 @@ tester.run('atlas/class-discipline', atlas.rules['class-discipline'], {
     // The sidebar's project mark and the header crumbs before the overhaul.
     { code: `<span className="rounded-[3px] tracking-[-0.02em]" />`, ...jsx, errors: [{ messageId: 'found' }, { messageId: 'found' }] },
     { code: 'const c = `h-[30px] md:w-[18px] size-[18px]`;', errors: [{ messageId: 'found' }, { messageId: 'found' }, { messageId: 'found' }] },
+    // The agent table's group row and the old dark-only button patches (spec 9, item 6).
+    { code: `<TableRow className="bg-muted/40 hover:bg-muted/40" />`, ...jsx, errors: [{ messageId: 'found' }] },
+    { code: `<div className="bg-black/5 dark:bg-white/10" />`, ...jsx, errors: [{ messageId: 'found' }] },
   ],
 });
 
