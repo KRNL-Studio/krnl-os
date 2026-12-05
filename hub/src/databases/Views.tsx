@@ -358,7 +358,7 @@ function BoardColumn({
       <Button
         variant="ghost"
         size="sm"
-        className="w-full justify-start px-1.5"
+        className="w-full justify-start px-1.5 aria-expanded:bg-transparent"
         aria-expanded={!collapsed}
         onClick={() => setCollapsed(!collapsed)}
       >

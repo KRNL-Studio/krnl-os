@@ -99,7 +99,10 @@
 }
 @media (max-width: 767px) {
   .db-page-body { padding: 16px 16px 48px; }
-  .db-viewbar { height: auto; min-height: var(--h-44); }
+  /* The tools take the first line and the tabs the second, on the hairline, so neither is cut short. */
+  .db-viewbar { flex-wrap: wrap; height: auto; gap: 0; }
+  .db-tools { order: -1; width: 100%; justify-content: flex-end; }
+  .db-viewbar-lead { flex-basis: 100%; }
   .db-search-field { width: 9rem; }
   .db-search-field input { height: var(--h-44); }
 }
@@ -311,6 +314,8 @@
 .db-card-row { display: flex; align-items: center; gap: 8px; }
 .db-card {
   display: grid;
+  justify-content: stretch;
+  align-content: start;
   flex: 1;
   gap: 8px;
   min-width: 0;
@@ -372,6 +377,8 @@
 @media (max-width: 767px) {
   .db-card-scroll { max-height: calc(100dvh - 300px); }
   .db-field-label { line-height: 32px; }
+  /* Card fields keep 32 px targets: still easy to tap, and a board card stays shorter than the screen. */
+  .db-fields button { min-width: var(--h-32); min-height: var(--h-32); }
   .db-fields .db-cell-edit { width: var(--h-32); height: var(--h-32); }
   .db-list-row { height: 104px !important; flex-wrap: wrap; align-content: center; gap: 0 8px; padding-block: 8px; }
   .db-list-row > .db-list-name { flex: 1 1 100%; }
@@ -511,6 +518,8 @@
   background: var(--fill-hover);
 }
 .db-timeline-lane > button { position: sticky; left: 8px; }
+.db-timeline-lane > button[aria-expanded]:not(:hover),
+.db-group-chip[aria-expanded]:not(:hover) { background: transparent; }
 /* A bar is a quiet neutral with body text on it; its buttons are bare parts of the bar. */
 .db-timeline-bar {
   position: absolute;
@@ -569,7 +578,7 @@
   top: var(--h-40);
   bottom: 0;
   z-index: 3;
-  border-left: 2px solid var(--foreground);
+  border-left: 1px solid var(--faint-foreground);
   pointer-events: none;
 }
 .db-timeline-undated { display: flex; align-items: center; gap: 12px; padding: 0 8px; font-size: var(--text-sm); }
