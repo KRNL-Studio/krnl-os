@@ -34,6 +34,7 @@ import { confirmAction } from '@/lib/confirm';
 import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/shell/access';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportRow } from '@/export/ExportCard';
+import { ImportRow } from '@/export/ImportCard';
 import { SettingsArchive } from '@/pages/SettingsArchive';
 import { WorkspaceRules } from '@/rules/WorkingRules';
 import { DeleteAccount, DeleteWorkspace } from '@/pages/SettingsDeletion';
@@ -637,19 +638,24 @@ function Exports() {
   const w = useWorkspace();
   const userId = w.me.userId;
   return (
-    <SettingsGroup>
-      {isAdmin(w) && (
-        <ExportRow
-          target={{ scope: 'workspace', workspaceId: w.workspace._id }}
-          title="Export workspace"
-          description="A ZIP of every table, page, issue, channel and file. No keys"
-          action="Export workspace"
-        />
-      )}
-      {userId && (
-        <ExportRow target={{ scope: 'personal', userId }} title="Export my data" description="Your profile, History, messages and comments" action="Export my data" />
-      )}
-    </SettingsGroup>
+    <>
+      <SettingsGroup>
+        {isAdmin(w) && (
+          <ExportRow
+            target={{ scope: 'workspace', workspaceId: w.workspace._id }}
+            title="Export workspace"
+            description="A ZIP of every table, page, issue, channel and file. No keys"
+            action="Export workspace"
+          />
+        )}
+        {userId && (
+          <ExportRow target={{ scope: 'personal', userId }} title="Export my data" description="Your profile, History, messages and comments" action="Export my data" />
+        )}
+      </SettingsGroup>
+      <SettingsGroup title="Import">
+        <ImportRow />
+      </SettingsGroup>
+    </>
   );
 }
 

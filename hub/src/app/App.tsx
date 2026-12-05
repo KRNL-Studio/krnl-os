@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from 'react';
 import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
 import { profileHint } from '@/homes/localOnly';
 import { LocalHomeOnly } from '@/homes/LocalHomeOnly';
@@ -7,6 +7,7 @@ import { useAuth } from '@/auth';
 import { api } from '../../convex/_generated/api';
 import { AlreadySignedIn, SignIn } from '@/pages/SignIn';
 import { Loading } from '@/shell/Loading';
+import { welcomeHold } from '@/export/importer';
 import { prefetchData, prefetchRoute } from '@/lib/prefetch';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { RouteNotFound } from '@/shell/NotFound';
@@ -211,12 +212,14 @@ function Home() {
   const [pendingMcp] = useState(takePendingMcpRequest);
   const [pendingDevmode] = useState(() => (pendingMcp ? null : takePendingDevmode()));
   const [pending] = useState(() => (pendingMcp || pendingDevmode ? null : takePendingCode()));
+  // An import from the welcome screen makes the first workspace; the screen stays until its report is read.
+  const importing = useSyncExternalStore(welcomeHold.subscribe, welcomeHold.get);
   if (pendingMcp) return <Navigate to={pendingMcp} replace />;
   if (pendingDevmode) return <Navigate to={pendingDevmode} replace />;
   if (pending) return <Navigate to={`/join/${pending}`} replace />;
   if (me === undefined || mine === undefined) return <Loading />;
   // Stay subscribed while the welcome screen is open. Another window may create the first workspace.
-  if (!mine.length) return <Welcome />;
+  if (!mine.length || importing) return <Welcome />;
   const last = mine.find((w) => w._id === me?.lastWorkspaceId) ?? mine[0];
   return <Navigate to={`/w/${last._id}/inbox`} replace />;
 }

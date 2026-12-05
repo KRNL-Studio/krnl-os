@@ -1186,6 +1186,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/storage/upload", post(storage::handle_upload).get(storage::serve_file))
         .route("/api/storage/{*path}", get(storage::serve_file))
         .route("/api/attachments/{*path}", any(attachments::handle))
+        .route(functions::workspace_import::PATH, post(functions::workspace_import::handle))
         .route("/api/health", axum::routing::any(health))
         .route("/healthz", get(health))
         .route("/realtime/v1/websocket", any(websocket))

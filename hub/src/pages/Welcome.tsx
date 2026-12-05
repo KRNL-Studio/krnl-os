@@ -8,11 +8,13 @@ import { errorText } from '@/lib/errors';
 import { takePendingCode } from '@/lib/pending';
 import { AuthFrame, AuthHeading, authLinkClass } from '@/shell/AuthFrame';
 import { useLocality } from '@/shell/locality';
+import { WelcomeImport } from '@/export/ImportCard';
 
 /**
  * First run: the window's one question, the workspace's name (docs/design/kernel-ui-spec.md 7, Welcome and first run).
  * A hosted home also takes an invite code, as a quiet link under the form. A local workspace has one person, so it
- * never offers one.
+ * never offers one. "Import an export" turns the screen into the other way in: a workspace made from an export ZIP,
+ * with the report shown here until the person opens it.
  */
 export function Welcome() {
   const create = useMutation(api.workspaces.create);
@@ -21,6 +23,7 @@ export function Welcome() {
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
 
   useEffect(() => {
     const pending = takePendingCode();
@@ -40,6 +43,19 @@ export function Welcome() {
       setBusy(false);
     }
   };
+
+  if (importing)
+    return (
+      <AuthFrame className="text-center">
+        <AuthHeading title="Import a workspace">Choose the ZIP that Export workspace made</AuthHeading>
+        <WelcomeImport className="mt-8" />
+        <p className="auth-links mt-8 flex items-center justify-center gap-4">
+          <Button variant="link" size="sm" className={authLinkClass} onClick={() => setImporting(false)}>
+            Name a new workspace instead
+          </Button>
+        </p>
+      </AuthFrame>
+    );
 
   return (
     <AuthFrame className="text-center">
@@ -77,6 +93,9 @@ export function Welcome() {
             Have an invite code?
           </Link>
         )}
+        <Button variant="link" size="sm" className={authLinkClass} onClick={() => setImporting(true)}>
+          Import an export
+        </Button>
         <Link to="/connections" className={authLinkClass}>
           MCP connections
         </Link>
