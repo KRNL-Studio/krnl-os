@@ -148,7 +148,7 @@ body.dragging .card { transition: none; }
 .card.connect-from { outline: 2px dashed var(--ring); outline-offset: 4px; z-index: 5; }
 .card.connect-to { outline: 3px solid var(--ring); outline-offset: 4px; z-index: 6; }
 #marquee {
-  position: fixed; z-index: 40; pointer-events: none; border-radius: 2px;
+  position: fixed; z-index: 40; pointer-events: none; border-radius: var(--radius-xs);
   border: 1px solid var(--ring); background: color-mix(in oklch, var(--ring) 10%, transparent);
 }
 /* A fixed height clips the card's contents, not the card: the add-a-part row, the
@@ -157,7 +157,7 @@ body.dragging .card { transition: none; }
 .card.hfixed > .cbody { height: 100%; overflow-x: visible; overflow-y: clip; }
 .card.hfixed.clipped::after {
   content: ""; position: absolute; left: 1px; right: 1px; bottom: 1px; height: 40px;
-  border-radius: 0 0 9px 9px;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
   background: linear-gradient(transparent, var(--fill, var(--background)));
   pointer-events: none;
 }
@@ -201,7 +201,7 @@ body.dragging .card { transition: none; }
 .cmp.quote.sz-l { font-size: 21px; }
 .cmp.code {
   font: 13px/1.55 var(--font-mono); white-space: pre-wrap; font-variant-ligatures: none; tab-size: 2;
-  background: color-mix(in oklch, var(--foreground) 6%, transparent); border-radius: 8px; padding: 10px 12px;
+  background: color-mix(in oklch, var(--foreground) 6%, transparent); border-radius: var(--radius-lg); padding: 10px 12px;
 }
 .cmp.code.sz-s { font-size: 12px; }
 .cmp.code.sz-l { font-size: 15px; }
@@ -231,7 +231,7 @@ body.dragging .card { transition: none; }
   flex: none; width: 16px; height: 16px; margin-top: calc(.75em - 8px);
   display: grid; place-items: center; cursor: pointer;
   font-size: 11px; line-height: 1; font-weight: 600; color: transparent;
-  border: 1px solid var(--input); border-radius: 4px; background: var(--card);
+  border: 1px solid var(--input); border-radius: var(--radius-xs); background: var(--card);
   transition: background var(--t-fast) linear, border-color var(--t-fast) linear;
 }
 .cmp.checklist .tick:hover { border-color: var(--ring); }
@@ -242,13 +242,13 @@ body.dragging .card { transition: none; }
 
 .cmp.divider { height: 1px; min-height: 0; background: var(--input); margin: 4px 0; }
 
-.cmp.image img { display: block; width: 100%; border-radius: 8px; }
+.cmp.image img { display: block; width: 100%; border-radius: var(--radius-lg); }
 /* Until it loads, hold a typical screenshot's shape so the first layout is close. */
 .cmp.image img:not([width]) { aspect-ratio: auto 16 / 10; }
 /* An empty image is the way in. */
 .cmp.image .ph, .cmp.widget .ph {
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
-  width: 100%; aspect-ratio: 16/10; border-radius: 8px; padding: 12px; text-align: center;
+  width: 100%; aspect-ratio: 16/10; border-radius: var(--radius-lg); padding: 12px; text-align: center;
   border: 1px dashed var(--input); background: color-mix(in oklch, var(--foreground) 3%, transparent);
   color: var(--muted-foreground); cursor: default;
   transition: border-color var(--t-fast) linear, background var(--t-fast) linear;
@@ -256,26 +256,26 @@ body.dragging .card { transition: none; }
 .cmp.image .ph span, .cmp.widget .ph span { font-size: 13px; font-weight: 500; color: var(--foreground); }
 .cmp.image .ph em, .cmp.widget .ph em { font-style: normal; font-size: 12px; }
 .cmp.image .ph:hover, .cmp.widget .ph:hover { border-color: var(--ring); background: color-mix(in oklch, var(--ring) 8%, transparent); }
-.cmp.widget iframe.widget { width: 100%; border: 0; border-radius: 8px; display: block; }
+.cmp.widget iframe.widget { width: 100%; border: 0; border-radius: var(--radius-lg); display: block; }
 .cmp.widget .widgetph { aspect-ratio: auto; height: 130px; }
 
 .cmp.link, .cmp.board .boardchip {
-  display: flex; gap: 10px; align-items: center; padding: 10px; border-radius: 8px;
+  display: flex; gap: 10px; align-items: center; padding: 10px; border-radius: var(--radius-lg);
   border: 1px solid var(--border); background: color-mix(in oklch, var(--card) 70%, transparent);
 }
 .cmp.link { cursor: default; }
 .cmp.link:has(.linkimage) { flex-wrap: wrap; }
-.cmp.link .linkimage { display: block; width: 100%; height: 150px; border-radius: 6px; object-fit: cover; }
-.cmp.link .fav { width: 28px; height: 28px; border-radius: 6px; background: var(--accent); flex: none; }
+.cmp.link .linkimage { display: block; width: 100%; height: 150px; border-radius: var(--radius-md); object-fit: cover; }
+.cmp.link .fav { width: 28px; height: 28px; border-radius: var(--radius-md); background: var(--accent); flex: none; }
 .cmp.link .linkbody { min-width: 0; flex: 1; }
 .cmp.link .urlin {
-  flex: 1; min-width: 0; height: 32px; padding: 0 10px; border-radius: 8px;
+  flex: 1; min-width: 0; height: 32px; padding: 0 10px; border-radius: var(--radius-lg);
   border: 1px solid var(--input); background: var(--card); font-size: 13px;
   -webkit-user-select: text; user-select: text;
 }
 .cmp.link .urlin:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 2px color-mix(in oklch, var(--ring) 30%, transparent); }
 .cmp.link .openlink {
-  flex: none; width: 28px; height: 28px; border-radius: 6px; align-self: center;
+  flex: none; width: 28px; height: 28px; border-radius: var(--radius-md); align-self: center;
   display: inline-flex; align-items: center; justify-content: center;
   color: var(--muted-foreground); text-decoration: none; font-size: 14px;
 }
@@ -284,13 +284,13 @@ body.dragging .card { transition: none; }
 .cmp.link .linkbody em { display: block; font-style: normal; font-size: 12px; color: var(--muted-foreground); margin-top: 2px; }
 .cmp.link span, .cmp.board span span { font-size: 12px; color: var(--muted-foreground); }
 .cmp.board .bicon {
-  width: 28px; height: 28px; border-radius: 6px; flex: none; display: grid; place-items: center;
+  width: 28px; height: 28px; border-radius: var(--radius-md); flex: none; display: grid; place-items: center;
   background: var(--accent); color: var(--primary); font-size: 14px;
 }
 
 .cmp.toggle .thead, .cmp.accordion .head { display: flex; align-items: baseline; gap: 6px; font-weight: 500; }
 .cmp.toggle .tchev, .cmp.accordion .chev {
-  flex: none; width: 18px; height: 18px; border-radius: 4px; align-self: flex-start; margin-top: calc(.75em - 9px);
+  flex: none; width: 18px; height: 18px; border-radius: var(--radius-xs); align-self: flex-start; margin-top: calc(.75em - 9px);
   display: grid; place-items: center; font-size: 9px; line-height: 1; color: var(--muted-foreground);
   transition: transform var(--t-base) var(--ease), background var(--t-fast) linear;
 }
@@ -312,7 +312,7 @@ body.dragging .card { transition: none; }
 
 /* The part of a selected card being edited. */
 .cmp.selcmp::before {
-  content: ""; position: absolute; inset: -4px -6px; border-radius: 6px; pointer-events: none;
+  content: ""; position: absolute; inset: -4px -6px; border-radius: var(--radius-md); pointer-events: none;
   background: color-mix(in oklch, var(--ring) 8%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--ring) 55%, transparent);
 }
@@ -334,13 +334,13 @@ body.dragging .frame, body.exporting .frame { transition: none; }
   font: 600 13px/22px var(--font-sans); color: var(--muted-foreground); pointer-events: auto;
 }
 .framename {
-  padding: 0 6px; border: 0; border-radius: 6px; background: none; cursor: pointer;
+  padding: 0 6px; border: 0; border-radius: var(--radius-md); background: none; cursor: pointer;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left;
 }
 .framename:hover { background: var(--border); color: var(--foreground); }
 .framename:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 .frameinput {
-  width: 260px; padding: 0 6px; border: 1px solid var(--ring); border-radius: 6px;
+  width: 260px; padding: 0 6px; border: 1px solid var(--ring); border-radius: var(--radius-md);
   background: var(--card); color: var(--foreground); outline: none;
 }
 body.readonly .framename { cursor: default; }
@@ -360,7 +360,7 @@ body.exporting .frame.out { display: none; }
 .talk {
   position: absolute; min-width: 26px; height: 26px; padding: 0 7px;
   transform: translate(-60%, -40%) scale(var(--unzoom, 1)); transform-origin: 60% 40%;
-  border: 2px solid var(--background); border-radius: 13px 13px 13px 4px;
+  border: 2px solid var(--background); border-radius: 13px 13px 13px var(--radius-xs);
   background: var(--foreground); color: var(--background);
   font: 600 12px/22px var(--font-sans); text-align: center; cursor: pointer; pointer-events: auto;
   transition: top var(--t-base) var(--ease), left var(--t-base) var(--ease);
@@ -382,12 +382,12 @@ body.exporting #talk, body.presenting #talk { display: none; }
 }
 .person svg { width: 16px; height: 16px; fill: var(--who); stroke: #fff; stroke-width: 1.2; stroke-linejoin: round; flex: none; }
 .person span, .personring span {
-  padding: 1px 6px; border-radius: 6px; background: var(--who); color: #fff;
+  padding: 1px 6px; border-radius: var(--radius-md); background: var(--who); color: #fff;
   font: 600 11px/16px var(--font-sans); white-space: nowrap;
 }
 .person span { margin-top: 12px; }
 .personring {
-  position: absolute; border: 2px solid var(--who); border-radius: 10px; margin: -5px 0 0 -5px; box-sizing: content-box;
+  position: absolute; border: 2px solid var(--who); border-radius: var(--radius-2xl); margin: -5px 0 0 -5px; box-sizing: content-box;
   padding: 3px;
   transition: left var(--t-base) var(--ease), top var(--t-base) var(--ease), width var(--t-base) var(--ease), height var(--t-base) var(--ease);
 }
@@ -397,7 +397,7 @@ body.dragging .personring { transition: none; }
 body.exporting #people, body.presenting #people { display: none; }
 
 @media (pointer: coarse) {
-  .talk { min-width: 32px; height: 32px; border-radius: 16px 16px 16px 4px; line-height: 28px; font-size: 13px; }
+  .talk { min-width: 32px; height: 32px; border-radius: 16px 16px 16px var(--radius-xs); line-height: 28px; font-size: 13px; }
 }
 
 /* ---------------------------------------------------------------- arrows */
@@ -428,7 +428,7 @@ body.exporting #people, body.presenting #people { display: none; }
 .rz.s { left: 14px; right: 14px; bottom: -6px; height: 12px; cursor: ns-resize; }
 .rz.se {
   right: -6px; bottom: -6px; width: 12px; height: 12px; cursor: nwse-resize;
-  background: var(--background); border: 2px solid var(--ring); border-radius: 3px;
+  background: var(--background); border: 2px solid var(--ring); border-radius: var(--radius-xs);
 }
 /* Connector dots, only on the selected card. */
 .dot {
@@ -447,7 +447,7 @@ body.exporting #people, body.presenting #people { display: none; }
 /* Dragging a part of a card: where it will land. */
 .grip .draghandle { cursor: grab; }
 .grip .draghandle:active { cursor: grabbing; }
-#insertline { position: fixed; height: 2px; background: var(--ring); z-index: 50; pointer-events: none; border-radius: 1px; }
+#insertline { position: fixed; height: 2px; background: var(--ring); z-index: 50; pointer-events: none; border-radius: 9999px; }
 #insertline::before {
   content: ""; position: absolute; left: -4px; top: -3px;
   width: 8px; height: 8px; border-radius: 50%; background: var(--ring);
