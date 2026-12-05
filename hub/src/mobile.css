@@ -414,15 +414,17 @@
 /* History's sessions, hits and messages are ListRows and plain blocks: their phone heights come from the 2b section. */
 
 /* == owner: S10 signed out and first run == */
+/* The frame around the app on a phone: the chrome to the edges, the column clear of the notch and the home bar. A code
+   fills the column, each slot sharing it, so eight slots fit at 360 px. Links under a form (.auth-links) keep a 44 px
+   target; a link inside a sentence is exempt, as WCAG allows. */
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   .cn-input-otp { width: 100%; gap: 8px; justify-content: center; }
   [data-slot='input-otp-group'] { min-width: 0; flex: 1; }
-  [data-slot='input-otp-slot'] { width: 25%; min-width: 0; height: 48px; }
+  [data-slot='input-otp-slot'] { flex: 1 1 0; width: auto; min-width: 0; height: 48px; }
   [data-slot='input-otp-separator'] { width: 8px; }
-  .auth-frame { padding: calc(72px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
-  .auth-home { min-height: 44px; top: env(safe-area-inset-top); left: max(20px, env(safe-area-inset-left)); }
-  .auth-frame a { display: inline-flex; min-width: 44px; min-height: 44px; align-items: center; justify-content: center; }
-  .auth-frame p:has(> a) { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 4px; }
+  .auth-frame > main { padding: calc(64px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+  .auth-links { flex-wrap: wrap; column-gap: 8px; }
+  .auth-links > a, .auth-links > button { display: inline-flex; min-width: 44px; min-height: 44px; align-items: center; justify-content: center; }
 }
 
 /* == owner: landing (out of the overhaul's scope) == */
