@@ -331,6 +331,7 @@ export function IssuesPage() {
               columns={mobile ? ['56px'] : LEAD}
               trailingColumns={mobile ? ['20px'] : TRAIL}
               rows={12}
+              menu
             />
           ))
         ) : data === null ? (

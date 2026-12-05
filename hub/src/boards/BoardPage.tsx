@@ -699,11 +699,13 @@ function BoardPage() {
           actions={
             <div className="flex shrink-0 items-center gap-1">
               {hosted && <BoardPeople people={present} max={mobile ? 2 : 3} />}
-              {/* Labelled on a computer, an icon on a phone (which shows no hints). */}
-              <Button variant="ghost" size="sm" aria-label="Present" onClick={() => command('present')} disabled={!ready}>
-                <Play aria-hidden />
-                <span className="max-md:hidden">Present</span>
-              </Button>
+              {/* Labelled on a computer, an icon on a phone (which shows no hints). The key works in the canvas. */}
+              <Hint label="Present" shortcut="board.present">
+                <Button variant="ghost" size="sm" aria-label="Present" onClick={() => command('present')} disabled={!ready}>
+                  <Play aria-hidden />
+                  <span className="max-md:hidden">Present</span>
+                </Button>
+              </Hint>
               <DropdownMenu
                 onOpenChange={(open) => {
                   if (open)

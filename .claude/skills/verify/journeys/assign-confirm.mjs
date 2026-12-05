@@ -48,12 +48,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       await page.getByRole('menuitem', { name: new RegExp(`^${name}`) }).click();
     };
     const pickScout = (where) => pick(where, host);
-    /** The issue page's properties: beside the issue on a desktop, in a sheet on a phone. */
-    const properties = async () => {
-      if (!isPhone) return page;
-      await page.getByRole('button', { name: 'Issue properties', exact: true }).click();
-      return page.getByRole('dialog', { name: 'Issue properties', exact: true });
-    };
+    /** The issue page's properties: beside the issue on a desktop, under its title on a phone (no sheet). */
+    const properties = async () => page;
 
     await page.goto(url(state.routes.issues));
     await settle();
@@ -95,17 +91,15 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     // Picking the agent it already has starts nothing, so it does not ask.
     await pickScout(where);
     assert.equal(await ask.count(), 0, 'asked about the assignee it already has');
-    if (isPhone) await page.keyboard.press('Escape');
     await page.reload();
     await settle();
     where = await properties();
     await where.getByRole('button', { name: `Assigned to ${host}. Change assignee`, exact: true }).waitFor();
-    if (isPhone) await page.keyboard.press('Escape');
 
     // New issue asks when it is created, not when the agent is picked; Back keeps what was written.
     await page.goto(url(state.routes.issues));
     await settle();
-    await page.getByRole('button', { name: /New issue/ }).click();
+    await page.getByRole('main').getByRole('button', { name: /New issue/ }).click();
     const create = page.getByRole('dialog', { name: 'New issue' });
     const bTitle = `Assign confirm B ${stamp}`;
     await create.getByPlaceholder('Issue title').fill(bTitle);
@@ -137,7 +131,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       }
       await page.goto(url(state.routes.issues));
       await settle();
-      return page.getByRole('group', { name: `${issue.key}: ${title}`, exact: true });
+      return page.getByRole('row').filter({ hasText: `${issue.key}` }).filter({ hasText: title });
     };
     where = await placeOf(c, `Assign confirm C ${stamp}`);
     await pickScout(where);
@@ -146,7 +140,6 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await ask.waitFor({ state: 'hidden' });
     await where.getByRole('button', { name: new RegExp(`^Assigned to ${host}\\. Change assignee`) }).waitFor();
     assert.deepEqual(await skipped(), [scout.member._id]);
-    if (isPhone) await page.keyboard.press('Escape');
     where = await placeOf(d, `Assign confirm D ${stamp}`);
     await pickScout(where);
     await where.getByRole('button', { name: new RegExp(`^Assigned to ${host}\\. Change assignee`) }).waitFor();
@@ -154,7 +147,6 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await settle();
     assert.equal(await assignee(d.id), scout.member._id);
     assert.equal((await runsOn(d.id)).length, 1);
-    if (isPhone) await page.keyboard.press('Escape');
 
     // The Agents page lists it, and Ask again turns the question back on.
     await page.goto(url(state.routes.agents));
@@ -195,7 +187,6 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await still('assign-confirm-named-agent');
     await ask.getByRole('button', { name: 'Cancel', exact: true }).click();
     await ask.waitFor({ state: 'hidden' });
-    if (isPhone) await page.keyboard.press('Escape');
 
     // An agent with no runner only finds the issue in its inbox, as a person would, so it is given it at once.
     // A key made by hand speaks as its first name only (KOB-13), so this agent has a key of its own.
@@ -213,7 +204,6 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await settle();
     assert.equal(await assignee(g.id), inboxId);
     assert.equal((await runsOn(g.id)).length, 0);
-    if (isPhone) await page.keyboard.press('Escape');
 
     // Choosing who a dev mode site's pins go to starts nothing, so it does not ask, and says what each pin will do.
     await page.goto(url(`${state.routes.project}/devmode`));

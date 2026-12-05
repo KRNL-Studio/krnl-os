@@ -76,6 +76,13 @@ describe('shortcuts', () => {
     expect(SHORTCUTS.find((s) => s.id === 'go.inbox')?.keys).toEqual([['G'], ['I']]);
   });
 
+  test('the Present key shown on a board is the one the canvas binds', async () => {
+    const { readFileSync } = await import('node:fs');
+    const canvas = readFileSync(`${__dirname}/../public/canvas/app.js`, 'utf8');
+    expect(canvas).toContain("{ cmd: 'present', key: 'p', mod: true, shift: true }");
+    expect(SHORTCUTS.find((s) => s.id === 'board.present')?.keys).toEqual([['Mod', 'Shift', 'P']]);
+  });
+
   test('keys read as a Mac shows them, and in words elsewhere', () => {
     expect(keyLabel('Mod', true)).toBe('⌘');
     expect(keyLabel('Mod', false)).toBe('Ctrl');

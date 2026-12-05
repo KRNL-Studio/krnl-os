@@ -19,11 +19,11 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
 
   await page.goto(url(state.routes.issues));
   await settle();
-  await page.getByRole('button', { name: /New issue/ }).click();
+  await page.getByRole('main').getByRole('button', { name: /New issue/ }).click();
   const dialog = page.getByRole('dialog', { name: 'New issue' });
   await dialog.getByPlaceholder('Issue title').fill(title);
-  await dialog.getByPlaceholder('Add a description… (Markdown works)').fill('Synthetic local verification. No customer data.');
-  await dialog.getByRole('button', { name: 'Cancel', exact: true }).focus();
+  await dialog.getByPlaceholder('Add description…').fill('Synthetic local verification. No customer data.');
+  await dialog.getByRole('button', { name: 'Close', exact: true }).focus();
   const sidebar = page.locator('[data-slot="sidebar"][data-state]');
   const sidebarState = isPhone ? null : await sidebar.getAttribute('data-state');
   await page.keyboard.press(`${modifier}+b`);
@@ -32,7 +32,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   assert.equal(await page.getByRole('dialog').count(), 1, 'the palette stacked on a dialog');
   await checkFit();
   await shot('dogfood-shortcut-dialog');
-  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
   await dialog.waitFor({ state: 'hidden' });
 
   // IME and consumed events cannot be produced by keyboard.press. Dispatch the native event shapes.
@@ -50,7 +50,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await page.keyboard.press(`${modifier}+k`);
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
 
-  await page.getByRole('button', { name: /New issue/ }).click();
+  await page.getByRole('main').getByRole('button', { name: /New issue/ }).click();
   await dialog.getByPlaceholder('Issue title').fill(title);
   await dialog.getByRole('button', { name: /Create issue/ }).click();
   await dialog.waitFor({ state: 'hidden' });
@@ -58,22 +58,23 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const created = list.rows.find((row) => row.issue.title === title);
   assert.ok(created, 'created issue is missing from persistence');
   if (isPhone) {
-    const row = page.getByRole('link').filter({ hasText: title });
-    await row.click();
+    const row = page.getByRole('row').filter({ hasText: created.key }).filter({ hasText: title });
+    await row.getByRole('link').first().click();
     await settle();
-    await page.getByRole('button', { name: 'Issue properties', exact: true }).click();
-    const properties = page.getByRole('dialog', { name: 'Issue properties', exact: true });
-    await properties.getByRole('button', { name: 'Status: Todo. Change status' }).click();
+    // On a phone the issue's properties sit under its title, as on a computer they sit beside it.
+    await page.getByRole('button', { name: 'Status: Todo. Change status' }).click();
     await page.getByRole('menuitem', { name: /^In progress/ }).click();
-    await properties.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
+    await page.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
     await settle();
     assert.equal((await rpc('query', 'issues:get', { issueId: created.issue._id })).issue.status, 'in_progress');
     await page.goto(url(state.routes.issues));
     await page.reload();
     await settle();
-    await row.getByRole('img', { name: 'In progress', exact: true }).waitFor();
+    // The list groups by status, so the issue now sits under In progress.
+    await page.getByRole('button', { name: /^In progress/ }).first().waitFor();
+    await row.waitFor();
   } else {
-    const row = page.getByRole('group', { name: `${created.key}: ${title}`, exact: true });
+    const row = page.getByRole('row').filter({ hasText: created.key }).filter({ hasText: title });
     await row.waitFor();
     await row.getByRole('button', { name: 'Status: Todo. Change status' }).click();
     await page.getByRole('menuitem', { name: /^In progress/ }).click();
@@ -117,7 +118,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await poll();
     await page.goto(url(`${state.routes.issues}/${created.issue._id}`));
     await settle();
-    await page.getByRole('button', { name: 'Hand to an agent', exact: true }).click();
+    await page.getByRole('button', { name: 'Assign agent', exact: true }).click();
     const runDialog = page.getByRole('dialog', { name: 'Start a run', exact: true });
     await runDialog.getByRole('combobox', { name: 'Agent', exact: true }).click();
     await page.getByRole('option', { name: new RegExp(`^${name}( \\(|$)`) }).click();

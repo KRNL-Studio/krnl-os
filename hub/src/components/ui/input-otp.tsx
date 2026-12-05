@@ -52,7 +52,8 @@ function InputOTPSlot({
       data-slot="input-otp-slot"
       data-active={isActive}
       className={cn(
-        "relative flex size-8 items-center justify-center border-y border-r border-input bg-card text-base transition-colors outline-none first:rounded-l-md first:border-l last:rounded-r-md aria-invalid:border-destructive data-[active=true]:z-10 data-[active=true]:border-ring data-[active=true]:ring-3 data-[active=true]:ring-ring data-[active=true]:aria-invalid:border-destructive data-[active=true]:aria-invalid:ring-destructive dark:bg-input/30",
+        // The active slot shows the one focus ring (spec 2.10): a 2 px outline, no second border colour, no dark tint.
+        "relative flex size-8 items-center justify-center border-y border-r border-input bg-card text-base transition-colors outline-none first:rounded-l-md first:border-l last:rounded-r-md aria-invalid:border-destructive data-[active=true]:z-10 data-[active=true]:outline-2 data-[active=true]:outline-offset-2 data-[active=true]:outline-ring data-[active=true]:aria-invalid:outline-destructive",
         className
       )}
       {...props}

@@ -49,6 +49,17 @@ export const projectNav = (root: string, perms: Perms) => projectPages(root, per
 /** The set-up tools a person may open in a project. Shown only where the spec allows (settings, "⋯", command menu). */
 export const projectTools = (root: string, perms: Perms) => projectPages(root, perms).filter((p) => p.place === 'tool' && p.show);
 
+/**
+ * Whether a sidebar link is the page on screen. Knowledge also owns its folders and databases (`f/…`,
+ * `databases/…`), whose trail reads Knowledge, so its link stays lit there. `to` ends in `/docs` for Knowledge.
+ */
+export function navActive(pathname: string, to: string): boolean {
+  if (pathname === to || pathname.startsWith(to + '/')) return true;
+  if (!to.endsWith('/docs')) return false;
+  const root = to.slice(0, -'/docs'.length);
+  return pathname.startsWith(`${root}/f/`) || pathname.startsWith(`${root}/databases/`);
+}
+
 /** The projects the navigation lists: an archived one is reached from Settings, Archive. */
 export const listedProjects = (w: WorkspaceData) => w.projects.filter((p) => p.project.status !== 'archived');
 

@@ -155,7 +155,7 @@ export function ReleasesPage() {
       )}
 
       {loading ? (
-        <PageBody width="list">{late && <ListSkeleton density="two-line" rows={6} columns={['20px']} trailingColumns={['72px', '64px']} group />}</PageBody>
+        <PageBody width="list">{late && <ListSkeleton density="two-line" rows={6} columns={['20px']} trailingColumns={['72px', '64px']} group menu />}</PageBody>
       ) : !status.linked ? (
         <Empty
           line="Releases are not set up"
@@ -235,7 +235,15 @@ function LogTab({ wc, projectId, filters, choose }: { wc: WhatChanged; projectId
       ) : !visible.length ? (
         <Empty line="No changes match" texture={false} />
       ) : (
-        <List aria-label="Log" density="two-line" columns={['20px']} trailingColumns={['72px', '64px']} className="mt-2">
+        <List
+          aria-label="Log"
+          density="two-line"
+          columns={['20px']}
+          trailingColumns={['72px', '64px']}
+          // A released entry cannot be picked, so the list keeps the checkbox's room on it and the rows line up.
+          reserve={{ check: canEdit }}
+          className="mt-2"
+        >
           {groups.map((g) => [
             <ListGroup key={`g-${g.label}`} label={g.label} count={g.items.length} />,
             ...g.items.map((e) => (
@@ -293,8 +301,6 @@ export function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle }: { ent
   const second = [mobile ? state : undefined, a.name, e.body.split('\n')[0]].filter(Boolean).join(' · ');
   return (
     <ListRow
-      // A released entry cannot be picked, so it keeps the checkbox's room and lines up with the rows that can.
-      className={canEdit && !selectable ? 'pl-7' : undefined}
       title={e.title}
       titleWeight={fresh ? 500 : 400}
       secondary={second}

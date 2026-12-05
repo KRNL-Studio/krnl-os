@@ -73,7 +73,7 @@ import { prefetchFor, prefetchRoute } from '@/lib/prefetch';
 import { PanelBoundary } from './PanelBoundary';
 import { SkipLink } from './SkipLink';
 import { MAIN_ID } from './skipTarget';
-import { listedProjects, offersAgents, offersKnowledge, projectNav } from './projectPages';
+import { listedProjects, navActive, offersAgents, offersKnowledge, projectNav } from './projectPages';
 import { ProjectsEmpty } from './ProjectsEmpty';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
@@ -351,7 +351,7 @@ function TitleRow({ data }: { data: WorkspaceData }) {
 
 function NavItem({ to, icon: Icon, label, badge }: { to: string; icon: typeof InboxIcon; label: string; badge?: number }) {
   const { pathname } = useLocation();
-  const active = pathname === to || pathname.startsWith(to + '/');
+  const active = navActive(pathname, to);
   return (
     <SidebarMenuItem>
       <SidebarMenuButton
@@ -418,7 +418,7 @@ function ProjectItem({
           {links.map((t) => (
             <SidebarMenuSubItem key={t.key}>
               <SidebarMenuSubButton
-                isActive={pathname === t.to || pathname.startsWith(t.to + '/')}
+                isActive={navActive(pathname, t.to)}
                 render={
                   <NavLink
                     to={t.to}
@@ -551,7 +551,7 @@ function UserRow({ data }: { data: WorkspaceData }) {
           <DropdownMenuItem onClick={() => navigate(`${base}/settings`)}>
             <SettingsIcon aria-hidden /> Settings
           </DropdownMenuItem>
-          <DropdownMenuItem onClick={() => navigate('/connections')}>
+          <DropdownMenuItem onClick={() => navigate(`${base}/connections`)}>
             <Link2 aria-hidden /> Connections
           </DropdownMenuItem>
           <DropdownMenuItem onClick={openShortcuts}>

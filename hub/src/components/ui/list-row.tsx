@@ -67,6 +67,11 @@ export type ListProps = {
   /** A virtualiser owns the arrow keys, since not every row is mounted. */
   'virtual'?: boolean;
   'layout'?: ListLayout;
+  /**
+   * Keep the tick box slot or the "⋯" slot on every row, so a list where only some rows can be selected or have a
+   * menu still lines up (a released log entry beside ones that can go into a release).
+   */
+  'reserve'?: { check?: boolean; menu?: boolean };
   'className'?: string;
   'style'?: CSSProperties;
   'ref'?: Ref<HTMLDivElement>;
@@ -91,6 +96,8 @@ export type ListRowProps = {
   selected?: boolean;
   /** `range` is true for Shift-click or Shift+Space: select from the last picked row to this one. */
   onSelectedChange?: (value: boolean, range: boolean) => void;
+  /** The tick box's name; defaults to "Select <title>". Give one where titles repeat, such as grouped mentions. */
+  checkLabel?: string;
   /** Waits on the viewer: the orange dot in the gutter. */
   waiting?: boolean;
   /** Shown only while the row is hovered or current. */
@@ -140,6 +147,8 @@ type ListShape = {
   trailingColumns: string[];
   mode: 'grid' | 'tree';
   layout: ListLayout;
+  reserveCheck: boolean;
+  reserveMenu: boolean;
   menus: Map<string, MenuItemSpec[]>;
   handle: MenuPrimitive.Handle<MenuItemSpec[]>;
   openSheet: (items: MenuItemSpec[]) => void;
@@ -186,6 +195,7 @@ export function List({
   mode = 'grid',
   virtual,
   layout = 'column',
+  reserve,
   className,
   style,
   ref,
@@ -283,12 +293,14 @@ export function List({
       trailingColumns: trailKey ? trailKey.split('|') : [],
       mode,
       layout,
+      reserveCheck: !!reserve?.check,
+      reserveMenu: !!reserve?.menu,
       menus,
       handle,
       openSheet,
       mobile,
     }),
-    [density, leadKey, trailKey, mode, layout, menus, handle, openSheet, mobile],
+    [density, leadKey, trailKey, mode, layout, reserve?.check, reserve?.menu, menus, handle, openSheet, mobile],
   );
 
   return (
@@ -441,6 +453,7 @@ export function ListRow({
   current,
   selected,
   onSelectedChange,
+  checkLabel,
   waiting,
   attention,
   persistentActions,
@@ -457,7 +470,8 @@ export function ListRow({
   className,
   ref,
 }: ListRowProps) {
-  const { density, columns, trailingColumns, mode, layout, menus, handle, openSheet, mobile } = useList();
+  const { density, columns, trailingColumns, mode, layout, reserveCheck, reserveMenu, menus, handle, openSheet, mobile } =
+    useList();
   const key = useId();
   const own = useRef<HTMLDivElement | null>(null);
   const link = useRef<HTMLAnchorElement>(null);
@@ -609,7 +623,7 @@ export function ListRow({
           <span role={tree ? undefined : 'gridcell'} className="relative z-1 flex shrink-0">
             <Checkbox
               data-slot="row-check"
-              aria-label={typeof title === 'string' ? `Select ${title}` : 'Select row'}
+              aria-label={checkLabel ?? (typeof title === 'string' ? `Select ${title}` : 'Select row')}
               checked={!!selected}
               disabled={disabled}
               tabIndex={-1}
@@ -618,6 +632,12 @@ export function ListRow({
                 onSelectedChange(!!v, !!ev?.shiftKey);
               }}
             />
+          </span>
+        )}
+        {!onSelectedChange && reserveCheck && (
+          // The same box, unseen, so this row's title starts where a selectable row's does.
+          <span data-slot="row-check-space" aria-hidden className="invisible flex shrink-0">
+            <Checkbox tabIndex={-1} disabled />
           </span>
         )}
         {tree && (
@@ -760,6 +780,15 @@ export function ListRow({
                 </MenuPrimitive.Trigger>
               </Hint>
             )}
+          </span>
+        )}
+        {!hasMenu && reserveMenu && (
+          // The "⋯" slot, unseen, so trailing cells line up with the rows that have a menu. It keeps the slot's name so
+          // the phone rules size it as they size a real one.
+          <span data-slot="row-menu" data-placeholder="" aria-hidden className="invisible relative -mr-1 flex shrink-0 items-center">
+            <Button variant="ghost" size="icon-xs" tabIndex={-1} disabled>
+              <MoreHorizontal aria-hidden />
+            </Button>
           </span>
         )}
       </div>

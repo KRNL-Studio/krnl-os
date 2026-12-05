@@ -424,7 +424,7 @@ function Library({ workspaceId, projectId, base, tree, everyFolder, databases, a
 
   const loading = page === undefined || databases === undefined || (root && tree.folders.length > 0 && contents === undefined);
   const late = useSkeletonDelay(loading);
-  if (loading) return late ? <ListSkeleton rows={8} columns={LEAD} trailingColumns={TRAIL} /> : null;
+  if (loading) return late ? <ListSkeleton rows={8} columns={LEAD} trailingColumns={TRAIL} menu /> : null;
 
   const docs = page.page.filter(keep);
   const ids = new Set(docs.map((d) => d._id));
@@ -552,7 +552,6 @@ function Library({ workspaceId, projectId, base, tree, everyFolder, databases, a
           if (item && dropItem(item, folder.projectId, folder._id)) toggleFolder(folder._id, true);
         }}
         draggable={canEdit}
-        selectable={canEdit}
       />,
       ...(open
         ? [
@@ -613,7 +612,16 @@ function Library({ workspaceId, projectId, base, tree, everyFolder, databases, a
 
   return (
     <>
-      <List aria-label={projectId ? 'Folders, pages and databases' : 'Pages and databases'} mode={root ? 'tree' : 'grid'} columns={LEAD} trailingColumns={TRAIL} className={KEEP_STATUS}>
+      <List
+        aria-label={projectId ? 'Folders, pages and databases' : 'Pages and databases'}
+        mode={root ? 'tree' : 'grid'}
+        columns={LEAD}
+        trailingColumns={TRAIL}
+        // A folder is not ticked with pages (the bar files and archives pages), but it keeps the checkbox's room, so
+        // its icon lines up with the pages' icons at the same depth.
+        reserve={{ check: canEdit }}
+        className={KEEP_STATUS}
+      >
         {rows}
       </List>
       <Pager page={page} previous={pager.previous} label="Library pagination" onPrevious={pager.back} onNext={() => pager.next(page.continueCursor)} />
@@ -637,7 +645,7 @@ function Library({ workspaceId, projectId, base, tree, everyFolder, databases, a
 }
 
 /** A folder in the tree: opens in place, links to its page, takes dropped pages, and carries the folder's menu. */
-function FolderRow({ folder, depth, href, open, count, onOpenChange, onDrop, draggable, selectable }: { folder: Folder; depth: number; href: string; open: boolean; count: number; onOpenChange: (v: boolean) => void; onDrop: (raw: string) => void; draggable: boolean; selectable: boolean }) {
+function FolderRow({ folder, depth, href, open, count, onOpenChange, onDrop, draggable }: { folder: Folder; depth: number; href: string; open: boolean; count: number; onOpenChange: (v: boolean) => void; onDrop: (raw: string) => void; draggable: boolean }) {
   const { items, dialogs } = useFolderActions(folder);
   return (
     <>
@@ -652,9 +660,6 @@ function FolderRow({ folder, depth, href, open, count, onOpenChange, onDrop, dra
         trailing={[count ? <span key="n">{count}</span> : null]}
         menu={items}
         menuLabel={`${folder.name}: folder actions`}
-        // A folder is not ticked with pages (the bar files and archives pages), but it keeps the checkbox's room, so
-        // its icon lines up with the pages' icons at the same depth.
-        {...(selectable ? { onSelectedChange: () => {}, className: '[&_[data-slot=row-check]]:invisible' } : {})}
         onDropRef={onDrop}
         dragData={draggable ? dragRef({ kind: 'folder', id: folder._id, projectId: folder.projectId }) : undefined}
       />

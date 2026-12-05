@@ -121,7 +121,7 @@ class HomeErrorBoundary extends Component<
             <h1 className="text-xl font-semibold">{home.name} stopped working</h1>
             <p className="mt-2 text-base text-muted-foreground">{this.state.error}</p>
             <div className="mt-6 flex justify-center gap-2">
-              <Button type="button" variant="outline" onClick={() => this.setState({ error: null })}>
+              <Button type="button" variant="secondary" onClick={() => this.setState({ error: null })}>
                 Try again
               </Button>
               {home.id !== LOCAL_HOME_ID && (
@@ -244,7 +244,7 @@ export function HomeGate({
               <p className="text-base text-muted-foreground" role="status">
                 {state.message}
               </p>
-              <Button type="button" variant="outline" onClick={() => void retry()} disabled={busy}>
+              <Button type="button" variant="secondary" onClick={() => void retry()} disabled={busy}>
                 {busy ? 'Connecting…' : 'Try again'}
               </Button>
             </div>

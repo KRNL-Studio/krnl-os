@@ -26,10 +26,10 @@
   font-family: var(--doc-font, var(--font-sans));
 }
 
-/* BlockNote leaves 54px for its drag handle; on a phone there is none, so the text gets the room. mobile.css sets the same 12 px. */
+/* BlockNote leaves 54px for its drag handle; on a phone there is none, so the text sits on the 16 px gutter (mobile.css too). */
 @media (max-width: 639px) {
   .bn-container .bn-editor {
-    padding-inline: 12px;
+    padding-inline: 16px;
   }
 }
 

@@ -79,9 +79,5 @@ export function AuthFrame({ children, className }: { children: ReactNode; classN
 export const authLinkClass =
   'text-base text-subtle-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline hover:duration-0';
 
-/**
- * One slot of a code (sign-in, invite): 44 px, mono, on the card ground. The active slot shows the one focus ring,
- * not a second border colour (spec 2.10), and nothing tints it in dark.
- */
-export const authCodeSlotClass =
-  'size-11 bg-card font-mono text-lg dark:bg-card data-[active=true]:border-input data-[active=true]:ring-0 data-[active=true]:outline-2 data-[active=true]:outline-offset-2 data-[active=true]:outline-ring';
+/** One slot of a code (sign-in, invite): 44 px and mono. The slot itself draws the one focus ring (spec 2.10). */
+export const authCodeSlotClass = 'size-11 font-mono text-lg';

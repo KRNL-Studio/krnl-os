@@ -59,8 +59,8 @@
   summary { display: flex; align-items: center; }
   img, video { max-width: 100%; }
   [data-mobile-hide] { display: none; }
-  /* Titles in every phone list: two lines, then cut. */
-  .phone-list-title, .my-issue-row .issue-title, .inbox-title, .doc-library-title, .board-library-title, .agent-list-title, .history-list-title, .member-list-title, .search-result-title {
+  /* Search result titles on a phone: two lines, then cut. ListRow has its own rule. */
+  .search-result-title {
     min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; white-space: normal; font-size: var(--text-base); font-weight: 500; line-height: 18px;
   }
 }
@@ -164,18 +164,6 @@
   [data-slot='sheet-content'] > [data-slot='sheet-close'] { right: calc(12px + env(safe-area-inset-right)); top: calc(12px + env(safe-area-inset-top)); }
   [data-slot='sheet-content'].thread-sheet { width: 100% !important; max-width: none; border: 0; padding-bottom: 0; }
   [data-slot='sheet-content'].map-sheet { top: auto !important; bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh))) !important; height: calc(var(--visual-h, 100dvh) * 0.65) !important; }
-  [data-slot='sheet-content'].properties-sheet {
-    top: auto !important;
-    bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh))) !important;
-    height: auto !important;
-    max-height: calc(var(--visual-h, 100dvh) - 56px);
-    width: 100% !important;
-    overflow-y: auto;
-    border: 0;
-    border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
-    padding: 20px max(20px, env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
-  }
-  [data-slot='sheet-content'].properties-sheet > [data-slot='sheet-close'] { top: 12px; right: 12px; }
 }
 
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
@@ -261,6 +249,10 @@
   [data-slot='skeleton-group'] { height: 44px; }
   /* Trailing keeps its first column only, as the real rows do. */
   [data-slot='skeleton-trailing'] > [data-slot='skeleton-cell']:not(:first-child) { display: none; }
+  /* The "⋯" slot is 44 px at the row's end, as ListRow's is. */
+  [data-slot='skeleton-row']:has(> div > [data-slot='skeleton-menu']) { padding-right: 0; }
+  [data-slot='skeleton-row'][data-layout='full']:has(> div > [data-slot='skeleton-menu']) { padding-right: 4px; }
+  [data-slot='skeleton-menu'] { width: 44px; margin-right: 0; }
 }
 
 /* == owner: 2e controls (segmented, filter chip, toolbar, OptionSelect, DateField) == */
@@ -283,9 +275,8 @@
 /* == owner: S2 issues == */
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   /* The issue rows, groups, filters and pickers are the shared primitives now, with their own phone rules. */
-  .project-row .project-issue-title { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
   [data-header-actions] > .folder-filter { max-width: 132px; }
-  .phone-add-issue, .phone-agent-run, .phone-fit-map { width: auto; gap: 4px; padding-inline: 8px; }
+  .phone-add-issue { width: auto; gap: 4px; padding-inline: 8px; }
   /* The selection dock spans the panel on a phone, 8 px in from each side, above the safe area. */
   .issues-dock { padding-inline: 8px; }
   .issues-dock > .selection-bar { max-width: none; }
@@ -297,15 +288,7 @@
 }
 
 /* == owner: S9 settings and project (overview) == */
-@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
-  .project-rooms a { min-height: 44px; }
-  .project-status { padding-inline: 8px; }
-  .project-status > :first-child { min-height: 32px; gap: 4px; }
-  .project-status .truncate { white-space: normal; overflow: visible; }
-  .member-list-row { min-height: 64px; gap: 8px; padding-block: 8px; }
-  .member-list-role { display: none; }
-  .member-role-inline { display: inline; }
-}
+/* Settings and the overview are the shared primitives now, with their own phone rules. */
 
 /* == owner: S4 chat == */
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
@@ -351,18 +334,8 @@
 
 /* == owner: S3 knowledge (library rows and the editor) == */
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
-  .doc-library-row { min-height: 64px; align-items: center; gap: 8px; padding: 8px 12px; }
-  .doc-library-excerpt { display: none; }
-  .doc-library-row .mt-1 { margin-top: 2px; }
-  /* A row with a tick box keeps room for it on the left (KOB-146), with the row's 8px gap between it and what follows.
-     A page's box and icon share one line, a one-line row's middle (32px), so both stay by the title on a taller row
-     and on a page with child pages under it. */
-  .doc-select { left: 12px; translate: 0 -50%; top: 32px; }
-  .doc-library-row > :first-child { align-self: flex-start; height: 48px; margin-top: 0; align-items: center; }
-  li:has(> .doc-select) > .doc-library-row { padding-left: 44px; }
-
   .bn-container, .bn-block-group, .bn-block-outer, .bn-block, .bn-block-content { min-width: 0; max-width: 100%; }
-  .bn-container .bn-editor { padding-inline: 12px; }
+  .bn-container .bn-editor { padding-inline: 16px; }
   .bn-container [data-content-type='heading'] [contenteditable='true'] { font-size: inherit !important; }
   .bn-container .tableWrapper { max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border: 1px solid var(--border); border-radius: var(--radius-lg); }
   .bn-container .tableWrapper::before { content: 'Swipe to view table →'; display: block; position: sticky; left: 0; padding: 8px; font-size: var(--text-xs); color: var(--muted-foreground); }
@@ -451,7 +424,6 @@
   .db-linked-view .db-timeline-scroll { height: 300px; }
   .db-linked-view .db-grid { min-height: 220px; }
   .db-linked-picker input, .db-linked-picker select { min-height: 44px; }
-  .db-view-tabs button { min-height: 44px; }
   .db-controls fieldset > div > div { flex-wrap: wrap; }
   .db-controls input { min-width: 0; }
 }

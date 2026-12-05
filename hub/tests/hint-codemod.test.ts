@@ -94,6 +94,19 @@ describe('what it does to one element', () => {
     expect(code).toContain(`<Hint label="Close"><button aria-label="Close panel" onClick={x} /></Hint>`);
   });
 
+  test('a button kept in a constant that a trigger renders is left alone, so the menu still opens', () => {
+    const source = [
+      `const more = <Button size="icon-sm" aria-label="More" />;`,
+      `const menu = <DropdownMenuTrigger render={more} />;`,
+    ].join('\n');
+    const { code, skipped } = run(source, 'a.tsx', { iconButtons: true });
+    expect(code).toBe(source);
+    expect(skipped[0].why).toMatch(/trigger takes as its render/);
+    // The same constant used only as a child is still wrapped.
+    const plain = run(`const more = <Button size="icon-sm" aria-label="More" />;`, 'a.tsx', { iconButtons: true });
+    expect(plain.code).toContain(`<Hint label="More"><Button size="icon-sm" aria-label="More" /></Hint>`);
+  });
+
   test('a key moves to the Hint', () => {
     const { code } = run(`const a = xs.map((x) => <a key={x.id} title={x.name} href={x.href}>{x.name}</a>);`);
     expect(code).toContain(`<Hint key={x.id} label={x.name}><a href={x.href}>{x.name}</a></Hint>`);

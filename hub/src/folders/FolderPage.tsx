@@ -158,7 +158,7 @@ export function FolderPage() {
       />
       <PageBody width="list" className="folder-page">
         {contents === undefined ? (
-          late ? <ListSkeleton rows={6} columns={LEAD} trailingColumns={TRAIL} /> : null
+          late ? <ListSkeleton rows={6} columns={LEAD} trailingColumns={TRAIL} menu /> : null
         ) : empty ? (
           <Empty line="No pages in this folder" action={can.docs ? { label: 'New page', icon: Plus, onClick: () => void newThing('doc') } : undefined} />
         ) : (

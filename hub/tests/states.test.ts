@@ -149,6 +149,24 @@ describe('ListSkeleton', () => {
     expect(cells[3].className).toContain('justify-end');
   });
 
+  test('with `menu`, a row keeps the "⋯" slot last, as wide as the real one, so the trailing cells do not move', () => {
+    const menu = [{ id: 'open', label: 'Open', onSelect: () => {} }];
+    render(h(List, { 'aria-label': 'Rows' }, h(ListRow, { title: 'Real', trailing: ['1m'], menu })));
+    const real = host.querySelector('[data-slot=row-menu]')!;
+    const realClasses = [...real.classList].filter((c) => /^-?m[rl]-/.test(c));
+    render(h(ListSkeleton, { rows: 1, trailingColumns: ['64px'], menu: true }));
+    const slot = host.querySelector('[data-slot=skeleton-row] > div')!.lastElementChild!;
+    expect(slot.getAttribute('data-slot')).toBe('skeleton-menu');
+    // The real slot holds a 24 px icon-xs button (w-6) and pulls in by the same margin.
+    expect(slot.className).toContain('w-6');
+    expect([...slot.classList].filter((c) => /^-?m[rl]-/.test(c))).toEqual(realClasses);
+    render(h(ListSkeleton, { rows: 1, trailingColumns: ['64px'] }));
+    expect(host.querySelector('[data-slot=skeleton-menu]')).toBeNull();
+    // The phone rule gives it the real "⋯"'s 44 px.
+    const css = readFileSync(join(__dirname, '../src/mobile.css'), 'utf8');
+    expect(css).toContain("[data-slot='skeleton-menu'] { width: 44px; margin-right: 0; }");
+  });
+
   test('two-line rows draw a second, shorter bar and lead with an avatar', () => {
     render(h(ListSkeleton, { density: 'two-line', rows: 1 }));
     const row = host.querySelector('[data-slot=skeleton-row]')!;

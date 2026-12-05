@@ -42,7 +42,7 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-const draw = (row: ReactElement) => {
+const draw = (row: ReactElement, list: Record<string, unknown> = {}) => {
   const host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
   act(() =>
@@ -50,7 +50,7 @@ const draw = (row: ReactElement) => {
       createElement(
         MemoryRouter,
         null,
-        createElement(List, { 'aria-label': 'Rows', 'density': 'two-line', 'columns': ['64px'], 'trailingColumns': ['96px', '64px'] }, [row]),
+        createElement(List, { 'aria-label': 'Rows', 'density': 'two-line', 'columns': ['64px'], 'trailingColumns': ['96px', '64px'], ...list }, [row]),
       ),
     ),
   );
@@ -99,14 +99,17 @@ test('a log entry names its author and type, can be picked until released, and s
 
 test('every log row keeps the checkbox room and the menu slot, so the columns line up', () => {
   const e = { id: 'e', title: 'Faster search', body: '', kind: 'fix', state: 'released', releaseId: 'r1', sources: [], createdAt: NOW, occurredAt: NOW } as Entry;
-  let host = draw(createElement(EntryRow, { key: 'e', entry: e, wc: wc('editor'), fresh: false, chosen: false, canEdit: true, toggle: vi.fn() }));
-  const row = host.querySelector<HTMLElement>('[data-slot=list-row]')!;
-  expect(row.className).toContain('pl-7');
+  // The log list reserves the checkbox room for an editor, so a released row that cannot be picked keeps its place.
+  const inLog = (canEdit: boolean, entry: Entry) =>
+    draw(createElement(EntryRow, { key: 'e', entry, wc: wc(canEdit ? 'editor' : 'viewer'), fresh: false, chosen: false, canEdit, toggle: vi.fn() }), { reserve: { check: canEdit } });
+  let host = inLog(true, e);
+  expect(host.querySelector('[data-slot=row-check]')).toBeNull();
+  expect(host.querySelector('[data-slot=row-check-space]')).not.toBeNull();
   expect(host.querySelector('[data-slot=row-menu]')).not.toBeNull();
   act(() => root?.unmount());
   // A viewer picks nothing, so no row needs the room.
-  host = draw(createElement(EntryRow, { key: 'e', entry: { ...e, releaseId: undefined }, wc: wc('viewer'), fresh: false, chosen: false, canEdit: false, toggle: vi.fn() }));
-  expect(host.querySelector<HTMLElement>('[data-slot=list-row]')!.className).not.toContain('pl-7');
+  host = inLog(false, { ...e, releaseId: undefined });
+  expect(host.querySelector('[data-slot=row-check-space]')).toBeNull();
   expect(host.querySelector('[data-slot=row-menu]')).not.toBeNull();
 });
 

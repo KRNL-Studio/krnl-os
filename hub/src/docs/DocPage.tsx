@@ -527,12 +527,12 @@ function DocumentPage() {
                   document.querySelector<HTMLElement>('.bn-editor')?.focus();
                 }
               }}
-              className="type-display w-full bg-transparent px-3 leading-tight max-sm:text-2xl! font-(family-name:--doc-heading-font) placeholder:text-faint-foreground focus-visible:outline-none sm:px-[54px]"
+              className="type-display w-full bg-transparent px-4 leading-tight max-sm:text-2xl! font-(family-name:--doc-heading-font) placeholder:text-faint-foreground focus-visible:outline-none sm:px-[54px]"
             />
             {remoteTitle !== null && (
               <div
                 role="status"
-                className="mx-3 mt-2 flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-sm sm:mx-[54px]"
+                className="mx-4 mt-2 flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-sm sm:mx-[54px]"
               >
                 <span className="min-w-0 flex-1 break-words">
                   Someone else renamed it “{remoteTitle}”
@@ -552,7 +552,7 @@ function DocumentPage() {
                 </Button>
               </div>
             )}
-            <div className="mt-3 px-3 sm:px-[54px]">
+            <div className="mt-3 px-4 sm:px-[54px]">
               <DocProperties doc={doc} canEdit={canEdit} owner={owner} onSettings={() => setSettingsOpen(true)} />
             </div>
             <div className="mt-6" onFocusCapture={warnBeforeEdit}>
@@ -644,7 +644,7 @@ function BodySkeleton() {
   const late = useSkeletonDelay(true);
   if (!late) return null;
   return (
-    <div role="status" aria-label="Loading the page" className="grid gap-3 px-3 sm:px-[54px]">
+    <div role="status" aria-label="Loading the page" className="grid gap-3 px-4 sm:px-[54px]">
       <Skeleton className="h-4 w-full" />
       <Skeleton className="h-4 w-11/12" />
       <Skeleton className="h-4 w-2/3" />

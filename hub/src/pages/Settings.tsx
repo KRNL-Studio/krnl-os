@@ -153,6 +153,8 @@ function General({ local }: { local: boolean }) {
   const { theme, setTheme } = useTheme();
   const [texture, setTexture] = useTexture();
   const admin = isAdmin(w);
+  // On a phone the segments fill the row's width (spec 3.7).
+  const phone = useIsMobile();
   return (
     <>
       <SettingsGroup>
@@ -173,10 +175,10 @@ function General({ local }: { local: boolean }) {
       </SettingsGroup>
       <SettingsGroup title="Appearance">
         <SettingsRow title="Theme" description="Follow the system, or stay light or dark" wide>
-          <SegmentedControl aria-label="Theme" value={theme ?? 'system'} onValueChange={(v) => setTheme(v)} items={THEMES} />
+          <SegmentedControl aria-label="Theme" value={theme ?? 'system'} onValueChange={(v) => setTheme(v)} items={THEMES} block={phone} />
         </SettingsRow>
         <SettingsRow title="Texture" description="The faint print on home and empty pages" wide>
-          <SegmentedControl aria-label="Texture" value={texture} onValueChange={setTexture} items={TEXTURES} />
+          <SegmentedControl aria-label="Texture" value={texture} onValueChange={setTexture} items={TEXTURES} block={phone} />
         </SettingsRow>
       </SettingsGroup>
       {admin && (
@@ -762,7 +764,8 @@ function DeviceKeys({ keys, ticks, onConnect }: { keys: FunctionReturnType<typeo
     >
       {(all) => (
         <SettingsList>
-          <List aria-label="Devices" density="compact" columns={[]} trailingColumns={['120px']}>
+          {/* A revoked key can be neither ticked nor revoked again: the list keeps both slots so the rows line up. */}
+          <List aria-label="Devices" density="compact" columns={[]} trailingColumns={['120px']} reserve={{ check: true, menu: true }}>
             {all.map((k) => {
               const online = !k.revoked && !!k.lastUsedAt && now - k.lastUsedAt < ONLINE_MS;
               const used = k.revoked
@@ -822,7 +825,7 @@ function WorkspaceKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.ke
         empty={<p className="text-sm text-muted-foreground">No keys for bots or scripts yet</p>}
       >
         {(all) => (
-          <List aria-label="Workspace API keys" density="compact" columns={[]} trailingColumns={['120px']}>
+          <List aria-label="Workspace API keys" density="compact" columns={[]} trailingColumns={['120px']} reserve={{ check: true, menu: true }}>
             {all.map((k) => {
               const expired = k.expiresAt <= now;
               const reach = `${k.level === 'read' ? 'Read only' : 'Read and write'} in ${k.projects.map((p) => p.name).join(', ') || 'no project left'}`;

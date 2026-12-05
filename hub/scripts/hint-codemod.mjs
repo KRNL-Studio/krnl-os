@@ -64,6 +64,7 @@ const TRIGGER = /(?:Trigger|Close)$/;
 const TOOLTIP_PARENTS = new Set(['Hint', 'Tooltip', 'TooltipTrigger']);
 const SKIP_FILES = [`components${sep}Hint.tsx`, `components${sep}ui${sep}tooltip.tsx`];
 const HINT_MODULE = '@/components/Hint';
+const RENDER_CONSTANT = "kept in a constant that a trigger takes as its render: wrap the trigger in a Hint by hand";
 
 /** The name a tag is checked by: `Button`, `a`, or the last part of `Foo.Button`. */
 function tagName(tag) {
@@ -309,6 +310,7 @@ export function transform(text, file = 'file.tsx', options = {}) {
       const aria = attr(opening, 'aria-label');
       if (!size?.startsWith('icon') || !aria?.initializer) return;
       if (TOOLTIP_PARENTS.has(jsxParent(node) ?? '')) return;
+      if (usedAsRender(node)) return skip(node, RENDER_CONSTANT);
       const host = renderHost(node);
       if (host === false) return skip(node, 'inside a prop: give the outer element a Hint by hand');
       if (host && TOOLTIP_PARENTS.has(jsxParent(host) ?? '')) return;
@@ -323,6 +325,7 @@ export function transform(text, file = 'file.tsx', options = {}) {
     if (literal(title) === '') return skip(node, 'empty title');
     if (TOOLTIP_PARENTS.has(jsxParent(node) ?? ''))
       return skip(node, 'already inside a tooltip: drop the title by hand');
+    if (usedAsRender(node)) return skip(node, RENDER_CONSTANT);
     const host = renderHost(node);
     if (host === false) return skip(node, 'inside a prop: give the outer element a Hint by hand');
     if (host && (tagName(openingOf(host).tagName) === 'TooltipTrigger' || TOOLTIP_PARENTS.has(jsxParent(host) ?? '')))
@@ -335,6 +338,19 @@ export function transform(text, file = 'file.tsx', options = {}) {
     const target = host ?? node;
     wrap(target, node, valueText(title, sf), { titleAttr: title, keyFrom: target });
   });
+
+  /**
+   * An element kept in a constant that a trigger also takes as its `render` (`const more = <Button …/>` then
+   * `<DropdownMenuTrigger render={more} />`). A Hint round the constant would become the trigger's element, and the
+   * menu would never open.
+   */
+  function usedAsRender(node) {
+    let p = node.parent;
+    while (p && ts.isParenthesizedExpression(p)) p = p.parent;
+    if (!p || !ts.isVariableDeclaration(p) || !ts.isIdentifier(p.name)) return false;
+    const name = p.name.text.replace(/[$]/g, '\\$&');
+    return new RegExp(`\\brender=\\{\\s*${name}\\s*\\}`).test(text);
+  }
 
   /**
    * Where an element sits in a prop: `null` when it is not in one, the trigger whose `render` it is, or `false`

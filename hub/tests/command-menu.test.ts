@@ -134,6 +134,17 @@ test('typing offers records, settings and channels as well, and the empty menu s
   expect(document.querySelector('[cmdk-empty]')?.textContent).toBe('No results for “z”');
 });
 
+test('typing finds a project settings page and the Members page by their own names', async () => {
+  await mount();
+  await type('members');
+  expect(labels('Settings')).toEqual(['Members']);
+  await type('launch settings');
+  expect(labels('Projects')).toContain('Project settings');
+  const item = [...document.querySelectorAll('[cmdk-item]')].find((i) => i.textContent?.startsWith('Project settingsLaunch'))!;
+  await act(async () => (item as HTMLElement).click());
+  expect(where()).toBe('/w/w1/p/p1/settings');
+});
+
 test('in a project the menu suggests its other pages and searches there until the chip is removed', async () => {
   await mount('/w/w1/p/p1/issues');
   expect(headings()[0]).toBe('Suggestions');
@@ -235,7 +246,7 @@ test('the shortcut sheet lists every shortcut, once, under its group', async () 
   const rows = [...document.querySelectorAll('[data-shortcut]')].map((r) => r.getAttribute('data-shortcut'));
   expect(rows.sort()).toEqual(SHORTCUTS.map((s) => s.id).sort());
   const groups = [...document.querySelectorAll('[data-shortcut-sheet] h3')].map((h) => h.textContent);
-  expect(groups).toEqual(['General', 'Navigation', 'Lists', 'Issue', 'Editor']);
+  expect(groups).toEqual(['General', 'Navigation', 'Lists', 'Issue', 'Editor', 'Board']);
   const inbox = document.querySelector('[data-shortcut="go.inbox"]');
   expect(inbox?.textContent).toContain('Go to Inbox');
   expect(inbox?.querySelector('.sr-only')?.textContent).toBe('G then I');

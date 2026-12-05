@@ -9,7 +9,7 @@
  */
 import { isMac } from './keys';
 
-export type ShortcutGroup = 'General' | 'Navigation' | 'Lists' | 'Issue' | 'Editor';
+export type ShortcutGroup = 'General' | 'Navigation' | 'Lists' | 'Issue' | 'Editor' | 'Board';
 
 export type ShortcutId =
   | 'palette.open'
@@ -36,7 +36,8 @@ export type ShortcutId =
   | 'issue.priority'
   | 'editor.bold'
   | 'editor.italic'
-  | 'editor.link';
+  | 'editor.link'
+  | 'board.present';
 
 export type Shortcut = { id: ShortcutId; label: string; group: ShortcutGroup; keys: string[][] };
 
@@ -66,9 +67,11 @@ export const SHORTCUTS: readonly Shortcut[] = [
   { id: 'editor.bold', label: 'Bold', group: 'Editor', keys: [['Mod', 'B']] },
   { id: 'editor.italic', label: 'Italic', group: 'Editor', keys: [['Mod', 'I']] },
   { id: 'editor.link', label: 'Add a link', group: 'Editor', keys: [['Mod', 'K']] },
+  // The canvas binds it (public/canvas/app.js, the `present` command).
+  { id: 'board.present', label: 'Present', group: 'Board', keys: [['Mod', 'Shift', 'P']] },
 ];
 
-export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = ['General', 'Navigation', 'Lists', 'Issue', 'Editor'];
+export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = ['General', 'Navigation', 'Lists', 'Issue', 'Editor', 'Board'];
 
 const byId = new Map(SHORTCUTS.map((s) => [s.id, s]));
 

@@ -3,10 +3,13 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { ShortcutKeys } from '@/components/Hint';
 import { keysText, shortcutsIn, type ShortcutGroup } from '@/lib/shortcuts';
 
-/** The sheet's two columns, balanced by rows: what you press anywhere, then what a list, an issue and the editor take. */
+/**
+ * The sheet's two columns, balanced by rows: what you press anywhere, then what a list, an issue, the editor and a
+ * board take.
+ */
 const COLUMNS: readonly (readonly ShortcutGroup[])[] = [
   ['General', 'Navigation'],
-  ['Lists', 'Issue', 'Editor'],
+  ['Lists', 'Issue', 'Editor', 'Board'],
 ];
 
 /**

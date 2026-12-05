@@ -19,6 +19,9 @@ import { errorText } from '@/lib/errors';
 
 export type DeleteTarget = FunctionArgs<typeof api.deleteForever.remove>['target'];
 
+/** Kinds with no archive to offer instead: an issue is closed, or deleted for good. */
+const NO_ARCHIVE: ReadonlySet<DeleteTarget['kind']> = new Set(['issue']);
+
 /**
  * Deletes something for good (KOB-35): says what goes with it and what stays, and asks for its name.
  * The server decides who may; when it refuses, the dialog says why and offers nothing to press.
@@ -148,7 +151,9 @@ function Confirm({
                   ? 'Deleting it for good started and stopped part way. What went is gone for good; finishing deletes the rest.'
                   : refused
                     ? 'You cannot delete this for good.'
-                    : 'This cannot be undone. Archiving can, if you are not sure.'}
+                    : NO_ARCHIVE.has(target.kind)
+                      ? 'This cannot be undone.'
+                      : 'This cannot be undone. Archiving can, if you are not sure.'}
         </AlertDialogDescription>
       </AlertDialogHeader>
       {preview && before}

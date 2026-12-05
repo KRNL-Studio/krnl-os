@@ -83,6 +83,8 @@ export type ListSkeletonProps = {
   trailingColumns?: string[]
   /** One group header above the rows, as in a grouped list. */
   group?: boolean
+  /** Keep the row menu's "⋯" slot at the end, as rows with a `menu` do, so the trailing cells do not shift. */
+  menu?: boolean
   /** Rows offset into the width cycle, so two skeletons on a page do not look the same. */
   offset?: number
   className?: string
@@ -97,6 +99,7 @@ function ListSkeleton({
   columns,
   trailingColumns = [],
   group,
+  menu,
   offset = 0,
   className,
   style,
@@ -131,6 +134,7 @@ function ListSkeleton({
             aria-hidden
             data-slot="skeleton-row"
             data-density={density}
+            data-layout={layout}
             className={cn("flex shrink-0 items-center", ROW_HEIGHT[density], ROW_PAD[layout])}
           >
             {/* The gutter, empty: a skeleton never waits on anyone. */}
@@ -153,6 +157,8 @@ function ListSkeleton({
                   ))}
                 </span>
               )}
+              {/* ListRow's "⋯": a 24 px ghost with -4 px at the end (44 px on a phone, mobile.css). */}
+              {menu && <span data-slot="skeleton-menu" className="-mr-1 w-6 shrink-0" />}
             </div>
           </div>
         )

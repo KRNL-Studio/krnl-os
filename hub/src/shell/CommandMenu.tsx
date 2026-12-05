@@ -126,7 +126,7 @@ function settingsPages(w: WorkspaceData, local: boolean) {
   const admin = isAdmin(w);
   return [
     { key: 'general', label: 'General', show: true },
-    { key: 'members', label: 'Members and access', show: !local },
+    { key: 'members', label: 'Members', show: !local },
     { key: 'rules', label: 'Working rules', show: true },
     { key: 'codes', label: 'Invite codes', show: admin && !local },
     { key: 'agents', label: 'Devices', show: admin },
@@ -575,6 +575,22 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
                           <CommandMeta>{project.name}</CommandMeta>
                         </CommandItem>
                       ))
+                      // Project settings, for those who can change them (a guest who reads issues has nothing to set).
+                      .concat(
+                        isAdmin(w) || perms.issues === 'edit'
+                          ? [
+                              <CommandItem
+                                key={`${project._id}:settings`}
+                                value={`${project.name} Project settings`}
+                                onSelect={go(`${root}/settings`)}
+                              >
+                                <Settings />
+                                <CommandLabel>Project settings</CommandLabel>
+                                <CommandMeta>{project.name}</CommandMeta>
+                              </CommandItem>,
+                            ]
+                          : [],
+                      )
                   : []),
               ];
             })}

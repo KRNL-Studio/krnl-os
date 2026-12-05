@@ -409,6 +409,41 @@ describe('The row menu', () => {
     expect([...popup!.querySelectorAll('[role=menuitem]')].map((i) => i.textContent)).toEqual(['Rename', 'Delete']);
   });
 
+  test('a list can reserve the tick box and "⋯" slots, so rows without them line up, unseen and unreachable', () => {
+    render(
+      h(List, { 'aria-label': 'Log', 'reserve': { check: true, menu: true } }, [
+        h(ListRow, { key: 1, title: 'Open', onSelectedChange: () => {}, menu: menu(() => {}) }),
+        h(ListRow, { key: 2, title: 'Released' }),
+      ]),
+    );
+    const [open, released] = rows();
+    expect(open.querySelector('[data-slot=row-check-space]')).toBeNull();
+    expect(open.querySelector('[data-slot=row-menu][data-placeholder]')).toBeNull();
+    const space = released.querySelector<HTMLElement>('[data-slot=row-check-space]')!;
+    const slot = released.querySelector<HTMLElement>('[data-slot=row-menu][data-placeholder]')!;
+    for (const el of [space, slot]) {
+      expect(el.className).toContain('invisible');
+      expect(el.getAttribute('aria-hidden')).toBe('true');
+      expect(el.querySelector('[tabindex="0"]')).toBeNull();
+    }
+    // The placeholder sits where the real slot does: last in the row, after the title.
+    expect(released.querySelector('[data-slot=row-title]')!.compareDocumentPosition(slot) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // Without `reserve`, a row has only the slots it uses.
+    render(h(List, { 'aria-label': 'Plain' }, h(ListRow, { title: 'Alone' })));
+    expect(rows()[0].querySelector('[data-slot=row-check-space], [data-slot=row-menu]')).toBeNull();
+  });
+
+  test('the tick box takes its own name where titles repeat', () => {
+    render(
+      h(List, { 'aria-label': 'Mentions' }, [
+        h(ListRow, { key: 1, title: 'Launch plan', onSelectedChange: () => {}, checkLabel: 'Select mention by Bea' }),
+        h(ListRow, { key: 2, title: 'Launch plan', onSelectedChange: () => {} }),
+      ]),
+    );
+    const names = rows().map((r) => r.querySelector('[data-slot=row-check]')!.getAttribute('aria-label'));
+    expect(names).toEqual(['Select mention by Bea', 'Select Launch plan']);
+  });
+
   test('a submenu opens at the sm width, not squeezed to its longest label', async () => {
     const items: MenuItemSpec[] = [
       { id: 'status', label: 'Status', items: [{ id: 'todo', label: 'Todo', checked: true }] },
