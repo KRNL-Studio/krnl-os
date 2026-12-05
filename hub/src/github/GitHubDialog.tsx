@@ -6,9 +6,10 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Skeleton } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
+import { Hint } from '@/components/Hint';
 import { errorText } from '@/lib/errors';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { githubDevice, nativeGitHubToken, type GitHubDeviceCommand, type GitHubDeviceState } from './nativeGitHub';
@@ -39,7 +40,7 @@ export function GitHubDialog({
   const nativeToken = nativeGitHubToken();
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>GitHub</DialogTitle>
           <DialogDescription>
@@ -69,7 +70,14 @@ function Manage({ projectId, nativeToken }: { projectId: Id<'projects'>; nativeT
   // It outlives the row, so after a disconnect focus goes to the list rather than to a button that is gone.
   const [disconnect, setDisconnect] = useState<{ repo: Repo; from: HTMLElement; open: boolean } | null>(null);
   const list = useRef<HTMLElement>(null);
-  if (data === undefined) return <p className="py-6 text-sm text-muted-foreground">Loading…</p>;
+  if (data === undefined)
+    return (
+      <div className="mt-2 space-y-2" aria-hidden>
+        <Skeleton className="h-2.5 w-24" />
+        <Skeleton className="h-8 w-full" />
+        <Skeleton className="h-8 w-full" />
+      </div>
+    );
   if (data === null) return <p className="py-6 text-sm text-muted-foreground">This project is not available.</p>;
   if (!nativeToken && !data.configured)
     return (
@@ -90,13 +98,13 @@ function Manage({ projectId, nativeToken }: { projectId: Id<'projects'>; nativeT
   };
 
   return (
-    <div className="mt-2 space-y-5">
-      <section ref={list} tabIndex={-1} aria-label="Connected repositories" className="space-y-2 outline-none">
-        <h3 className="text-sm font-medium">Repositories</h3>
+    <div className="space-y-6">
+      <section ref={list} tabIndex={-1} aria-label="Connected repositories" className="outline-none">
+        <h3 className="type-label mb-1 flex h-7 items-center">Repositories</h3>
         {data.repos.length === 0 ? (
-          <p className="text-sm text-muted-foreground">None connected yet.</p>
+          <p className="text-sm text-muted-foreground">None connected yet</p>
         ) : (
-          <Card render={<ul />} variant="list">
+          <ul className="-mx-2">
             {data.repos.map((r) => (
               <ConnectedRepo
                 key={r._id}
@@ -107,7 +115,7 @@ function Manage({ projectId, nativeToken }: { projectId: Id<'projects'>; nativeT
                 onDisconnect={(from) => setDisconnect({ repo: r, from, open: true })}
               />
             ))}
-          </Card>
+          </ul>
         )}
       </section>
       {data.canManage && nativeToken && <DeviceSignIn key={accountChanged} token={nativeToken} projectId={projectId} />}
@@ -115,13 +123,13 @@ function Manage({ projectId, nativeToken }: { projectId: Id<'projects'>; nativeT
         <>
           {data.installations.length > 0 && <AddRepo projectId={projectId} />}
           <section aria-label="GitHub accounts" className="space-y-2">
-            <h3 className="text-sm font-medium">GitHub accounts</h3>
+            <h3 className="type-label flex h-7 items-center">GitHub accounts</h3>
             {data.installations.length > 0 && (
-              <ul className="space-y-1 text-sm">
+              <ul className="text-sm">
                 {data.installations.map((i) => (
-                  <li key={i.installationId} className="flex items-center gap-2">
+                  <li key={i.installationId} className="flex h-8 items-center gap-2">
                     <span className="font-medium">{i.account}</span>
-                    {i.suspended && <span className="text-xs text-destructive">suspended on GitHub</span>}
+                    {i.suspended && <span className="text-xs text-danger-fg">suspended on GitHub</span>}
                     <a
                       className="ml-auto inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
                       href={
@@ -138,15 +146,14 @@ function Manage({ projectId, nativeToken }: { projectId: Id<'projects'>; nativeT
                 ))}
               </ul>
             )}
-            <p className="text-xs text-muted-foreground">
-              GitHub asks to let KRNL OS read your code (Contents). It needs that to hear about pushes and releases, for
-              commit links and the changelog. Choose <span className="font-medium">Only select repositories</span> and
-              pick the ones this project uses.
+            <p className="text-xs text-subtle-foreground">
+              GitHub asks to let KRNL OS read your code (Contents), to hear about pushes and releases. Choose{' '}
+              <span className="font-medium">Only select repositories</span> and pick the ones this project uses.
             </p>
-            <Button variant="outline" size="sm" onClick={() => void connect()} disabled={connecting}>
-              <Plus />{' '}
+            <Button variant="secondary" size="sm" onClick={() => void connect()} disabled={connecting}>
+              <Plus aria-hidden />
               {connecting
-                ? 'Opening GitHub…'
+                ? 'Going to GitHub'
                 : data.installations.length
                   ? 'Connect another account'
                   : 'Connect GitHub'}
@@ -216,16 +223,16 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
   }
 
   return (
-    <Card render={<section />} variant="padded" aria-label="GitHub sign-in" className="space-y-2">
-      <h3 className="text-sm font-medium">GitHub sign-in</h3>
+    <section aria-label="GitHub sign-in" className="space-y-2">
+      <h3 className="type-label flex h-7 items-center">GitHub sign-in</h3>
       {error && (
-        <p role="alert" className="text-sm text-destructive">
+        <p role="alert" className="text-sm text-danger-fg">
           {error}
         </p>
       )}
       {!state &&
         (error ? (
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void run({ operation: 'status' })}>
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void run({ operation: 'status' })}>
             Try again
           </Button>
         ) : (
@@ -237,7 +244,7 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
         <p className="text-sm text-muted-foreground">This build does not have GitHub sign-in configured.</p>
       )}
       {waiting && error && flowId && (
-        <Button size="sm" variant="outline" disabled={busy} onClick={() => void run({ operation: 'poll', id: flowId })}>
+        <Button size="sm" variant="secondary" disabled={busy} onClick={() => void run({ operation: 'poll', id: flowId })}>
           Check sign-in
         </Button>
       )}
@@ -251,12 +258,12 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
           <p className="break-words text-sm">
             Enter this code at {state.verificationUri} to approve the KRNL OS GitHub App.
           </p>
-          <p className="select-all font-mono text-lg" aria-label={`GitHub sign-in code ${state.userCode}`}>
+          <p className="font-mono text-xl font-medium select-all" aria-label={`GitHub sign-in code ${state.userCode}`}>
             {state.userCode}
           </p>
           <Button
             size="sm"
-            variant="outline"
+            variant="secondary"
             disabled={busy}
             onClick={() => void run({ operation: 'open', id: state.flowId })}
           >
@@ -267,9 +274,9 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
       {state?.state === 'confirm' && (
         <>
           <p role="status" className="text-sm">
-            GitHub approved <strong>@{state.login}</strong>. Use this account on this device?
+            GitHub approved <span className="font-medium">@{state.login}</span>. Use this account on this device?
           </p>
-          <Button size="sm" disabled={busy} onClick={() => void run({ operation: 'confirm', id: state.flowId })}>
+          <Button size="sm" variant="primary" disabled={busy} onClick={() => void run({ operation: 'confirm', id: state.flowId })}>
             Use this account
           </Button>
         </>
@@ -280,16 +287,16 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
         </Button>
       )}
       {state?.state === 'failed' && (
-        <p role="alert" className="text-sm text-destructive">
+        <p role="alert" className="text-sm text-danger-fg">
           {state.message}
         </p>
       )}
       {state?.state === 'connected' && (
         <>
           <p role="status" className="text-sm">
-            Signed in as <strong>@{state.login}</strong> on this device.
+            Signed in as <span className="font-medium">@{state.login}</span> on this device.
           </p>
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => void run({ operation: 'install' })}>
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void run({ operation: 'install' })}>
             <ExternalLink /> Install or manage the app on GitHub
           </Button>
           <AddRepo projectId={projectId} native onReconnect={() => void run({ operation: 'status' })} />
@@ -301,12 +308,12 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
         </p>
       )}
       {state && ['disconnected', 'cancelled', 'failed', 'reconnect'].includes(state.state) && (
-        <Button size="sm" disabled={busy} onClick={() => void run({ operation: 'start' })}>
+        <Button size="sm" variant="primary" disabled={busy} onClick={() => void run({ operation: 'start' })}>
           {state.state === 'reconnect' ? 'Reconnect GitHub' : 'Sign in to GitHub'}
         </Button>
       )}
       {(state?.state === 'connected' || state?.state === 'reconnect') && (
-        <Button size="sm" variant="outline" disabled={busy} onClick={() => setDisconnect(true)}>
+        <Button size="sm" variant="secondary" disabled={busy} onClick={() => setDisconnect(true)}>
           Disconnect account
         </Button>
       )}
@@ -323,7 +330,7 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
           }}
         />
       )}
-    </Card>
+    </section>
   );
 }
 
@@ -346,9 +353,9 @@ function ConnectedRepo({
   const run = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
   const switchId = `automation-${repo._id}`;
   return (
-    <li className="space-y-2 px-3 py-2.5">
-      <div className="flex min-w-0 items-center gap-2">
-        {repo.private && <Lock className="size-3.5 shrink-0 text-muted-foreground" aria-label="Private" />}
+    <li className="rounded-md px-2 py-1 hover:bg-fill-hover">
+      <div className="flex h-8 min-w-0 items-center gap-2">
+        {repo.private && <Lock className="size-3.5 shrink-0 text-faint-foreground" aria-label="Private" />}
         <a
           href={`https://github.com/${repo.fullName}`}
           target="_blank"
@@ -357,22 +364,23 @@ function ConnectedRepo({
         >
           {repo.fullName}
         </a>
-        <span className="font-mono text-xs text-muted-foreground">{repo.defaultBranch}</span>
+        <span className="font-mono text-xs text-subtle-foreground">{repo.defaultBranch}</span>
         {canManage && (
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            className="ml-auto"
-            aria-label={`Disconnect ${repo.fullName}`}
-            title="Disconnect"
-            onClick={(e) => onDisconnect(e.currentTarget)}
-          >
-            <Trash2 />
-          </Button>
+          <Hint label="Disconnect">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              className="ml-auto"
+              aria-label={`Disconnect ${repo.fullName}`}
+              onClick={(e) => onDisconnect(e.currentTarget)}
+            >
+              <Trash2 />
+            </Button>
+          </Hint>
         )}
       </div>
       {canManage && (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pb-1">
           {!native && (
             <label htmlFor={switchId} className="flex items-center gap-2 text-xs text-muted-foreground">
               <Switch
@@ -456,11 +464,11 @@ function AddRepo({
   return (
     <section aria-label="Add a repository" className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">Add a repository</h3>
+        <h3 className="type-label flex h-7 items-center">Add a repository</h3>
         {native && (
           <Button
             size="xs"
-            variant="outline"
+            variant="secondary"
             disabled={adding !== null || (!error && repos === null)}
             onClick={refresh}
           >
@@ -469,23 +477,26 @@ function AddRepo({
         )}
       </div>
       {error ? (
-        <p role="alert" className="text-sm text-destructive">
+        <p role="alert" className="text-sm text-danger-fg">
           {error}
         </p>
       ) : repos === null ? (
-        <p className="text-sm text-muted-foreground">Asking GitHub…</p>
+        <div className="space-y-2" aria-hidden>
+          <Skeleton className="h-8 w-full" />
+          <Skeleton className="h-8 w-full" />
+        </div>
       ) : choices.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           Every repository KRNL OS can see is connected. Give it more on GitHub.
         </p>
       ) : (
-        <Card render={<ul />} variant="list" className="max-h-56 overflow-y-auto">
+        <ul className="-mx-2 max-h-56 overflow-y-auto">
           {choices.map((r) => (
-            <li key={`${r.installationId}-${r.repoId}`} className="flex items-center gap-2 px-3 py-1.5 text-sm">
-              {r.private && <Lock className="size-3.5 shrink-0 text-muted-foreground" aria-label="Private" />}
+            <li key={`${r.installationId}-${r.repoId}`} className="flex h-8 items-center gap-2 rounded-md px-2 text-sm hover:bg-fill-hover">
+              {r.private && <Lock className="size-3.5 shrink-0 text-faint-foreground" aria-label="Private" />}
               <span className="truncate">{r.fullName}</span>
               <Button
-                variant="outline"
+                variant="ghost"
                 size="xs"
                 className="ml-auto"
                 disabled={adding !== null}
@@ -506,7 +517,7 @@ function AddRepo({
               </Button>
             </li>
           ))}
-        </Card>
+        </ul>
       )}
     </section>
   );
