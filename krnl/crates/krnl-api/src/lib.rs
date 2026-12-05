@@ -12,6 +12,7 @@ pub mod access;
 mod agent_keys_tests;
 mod attachments;
 pub mod backup;
+pub mod cloud_device;
 pub mod functions;
 mod history_http;
 pub mod hosted;
