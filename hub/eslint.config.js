@@ -11,7 +11,7 @@ import atlas from './eslint/atlas.js';
  * Folders under src/ that a wave 3 screen has moved to the new primitives. Each wave 3 change adds its own here, and
  * from then on the overhaul's rules hold there. Wave 5 turns them on everywhere and empties this list.
  */
-const MIGRATED = ['inbox', 'issues', 'docs', 'knowledge', 'folders', 'chat', 'components/intelligent-ui', 'rules', 'export'];
+const MIGRATED = ['inbox', 'issues', 'docs', 'knowledge', 'folders', 'chat', 'components/intelligent-ui', 'rules', 'export', 'agents', 'devmode'];
 /** Single files a wave 3 change has moved, where the rest of their folder belongs to someone else. */
 const MIGRATED_FILES = [
   'src/pages/Settings*.tsx',
@@ -24,8 +24,9 @@ const MIGRATED_FILES = [
   'src/shell/PermsEditor.tsx',
   'src/shell/ColourPicker.tsx',
 ];
-/** Files in a migrated folder that another wave 3 change owns and moves later. */
-const NOT_YET = ['src/docs/databaseBlock.tsx', 'src/folders/SidebarFolders.tsx'];
+/** Files in a migrated folder that another wave 3 change owns and moves later, or that are not React at all (dev
+ *  mode's embed runs in plain DOM inside someone else's site). */
+const NOT_YET = ['src/docs/databaseBlock.tsx', 'src/folders/SidebarFolders.tsx', 'src/devmode/embed/**'];
 
 const OVERHAUL_RULES = {
   'atlas/class-discipline': 'error',
@@ -154,7 +155,7 @@ export default defineConfig([
   // The overhaul's rules, on for every folder a wave 3 screen has migrated (docs/design/kernel-ui-spec.md 8).
   ...(MIGRATED.length ? [{ files: [...MIGRATED.map((f) => `src/${f}/**/*.{ts,tsx}`), ...MIGRATED_FILES], ignores: NOT_YET, plugins: { atlas }, rules: OVERHAUL_RULES }] : []),
   // Screens where something waits on the viewer may show the one orange answer button (spec 2.4).
-  { files: ['src/inbox/Rows.tsx'], rules: { 'atlas/attention-variant': 'off' } },
+  { files: ['src/inbox/Rows.tsx', 'src/agents/AgentsPage.tsx'], rules: { 'atlas/attention-variant': 'off' } },
   // The primitives gallery is written to them from the start, raw controls aside (it shows the primitives' own parts).
   { files: ['preview/gallery/**/*.{ts,tsx}'], plugins: { atlas }, rules: { ...OVERHAUL_RULES, 'atlas/no-raw-controls': 'off', 'atlas/attention-variant': 'off', 'atlas/no-old-names': 'off' } },
 ]);

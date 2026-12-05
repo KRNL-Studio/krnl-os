@@ -416,10 +416,7 @@
 }
 
 /* == owner: S6 agents == */
-@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
-  .agent-list-row { min-height: 64px; gap: 8px; padding-block: 8px; }
-  .agent-run-row > div:first-child { min-height: 64px; }
-}
+/* Agents, Connections and Dev mode are ListRows and dialogs: their phone heights come from the 2b section. */
 
 /* == owner: S7 history == */
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {

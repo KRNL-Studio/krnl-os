@@ -1,0 +1,9 @@
+/* Agents (docs/design/kernel-ui-spec.md 7). Rows, headers and sections come from the primitives; this holds only
+   what is the page's own. */
+
+/* Presence is a ring, not a dot (spec 2.5): the panel's ground, then the success hue, round an online agent. */
+.agent-online {
+  box-shadow:
+    0 0 0 1px var(--background),
+    0 0 0 2.5px var(--success-fg);
+}

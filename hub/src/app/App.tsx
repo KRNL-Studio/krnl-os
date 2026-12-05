@@ -189,6 +189,7 @@ function SignedIn() {
             <Route path="boards" element={<BoardsPage />} />
             <Route path="boards/:boardId" element={<BoardRoute />} />
             <Route path="agents" element={<AgentsPage />} />
+            <Route path="connections" element={<McpConnectionsPage />} />
             <Route path="history/map" element={<HistoryMap />} />
             <Route path="history/:sessionId?" element={<HistoryPage />} />
             <Route path="p/:projectId/*" element={<ProjectPage />} />
