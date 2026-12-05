@@ -1,6 +1,10 @@
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Archive, ArchiveRestore, Play, RotateCcw } from 'lucide-react';
+import { Archive, ArchiveRestore, Play, RotateCcw, type LucideIcon } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { ListRow } from '@/components/ui/list-row';
+import { Hint } from '@/components/Hint';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { rowAction } from '@/lib/labels';
 import type { MenuItemSpec } from '@/components/ui/context-menu';
 import { Avatar } from '@/shell/Avatar';
 import { useWorkspace } from '@/shell/workspace';
@@ -66,7 +70,7 @@ export function SessionRow({ x, agent, now }: { x: Session; agent: string; now: 
       title={
         <>
           {agent}
-          <span className="font-mono text-subtle-foreground">#{x.handle}</span>
+          <span className="ml-1.5 font-mono text-subtle-foreground">#{x.handle}</span>
         </>
       }
       meta={[x.issue?.key, x.cwd].filter(Boolean).join(' · ') || undefined}
@@ -92,21 +96,42 @@ export function ArchivedRow({ a, restore }: { a: Archived; restore: () => void }
         .filter(Boolean)
         .join(' · ')}
       lead={[<AgentMark key="a" name={a.name} />]}
-      menu={[{ id: 'restore', label: 'Restore', icon: ArchiveRestore, onSelect: restore }]}
-      menuLabel={`Actions for ${a.name}`}
+      persistentActions={<RowAction label="Restore" subject={a.name} icon={ArchiveRestore} onClick={restore} />}
     />
   );
 }
 
-/** An agent this browser starts runs of without asking first (KOB-66); Ask again is in its menu. */
+/** An agent this browser starts runs of without asking first (KOB-66), with Ask again on its row. */
 export function NotAskedRow({ m, askAgain }: { m: Member; askAgain: () => void }) {
   return (
     <ListRow
       title={m.member.name}
       secondary="Starts without asking in this browser"
       lead={[<AgentMark key="a" name={m.member.name} />]}
-      menu={[{ id: 'ask', label: 'Ask again', icon: RotateCcw, onSelect: askAgain }]}
-      menuLabel={`Actions for ${m.member.name}`}
+      persistentActions={<RowAction label="Ask again" subject={m.member.name} icon={RotateCcw} onClick={askAgain} />}
     />
+  );
+}
+
+/** The one thing a folded-away row is there for, as a ghost xs button that says which row it is on. */
+function RowAction({
+  label,
+  subject,
+  icon: Icon,
+  onClick,
+}: {
+  label: string;
+  subject: string;
+  icon: LucideIcon;
+  onClick: () => void;
+}) {
+  const mobile = useIsMobile();
+  return (
+    <Hint label={mobile ? label : undefined}>
+      <Button variant="ghost" size={mobile ? 'icon-sm' : 'xs'} aria-label={rowAction(label, subject)} onClick={onClick}>
+        <Icon />
+        {!mobile && label}
+      </Button>
+    </Hint>
   );
 }

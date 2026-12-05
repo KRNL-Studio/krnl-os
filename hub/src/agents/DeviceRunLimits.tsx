@@ -270,7 +270,7 @@ function OwnerLimits({ device, people, onDone }: { device: DevicePolicy; people:
       }}
     >
       <p className="text-xs text-subtle-foreground">You · {usageText(device.access)} · always unlimited</p>
-      <div className="grid grid-cols-2 gap-3">
+      <div className="grid grid-cols-2 items-start gap-3">
         <div className="grid gap-1.5">
           <Label htmlFor={`daily-${device.keyId}`} className="flex items-center gap-1">
             People's daily limit
