@@ -184,7 +184,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
 
   await page.goto(url(`${state.routes.project}/changelog`));
   await settle();
-  await page.getByText('No repository connected', { exact: true }).waitFor();
+  await page.getByText('Changelog is not set up', { exact: true }).waitFor();
   const github = await rpc('query', 'github:forProject', { projectId });
   assert.deepEqual(github.repos, []);
   assert.equal(github.configured, false, 'verify unexpectedly has live GitHub configuration');
