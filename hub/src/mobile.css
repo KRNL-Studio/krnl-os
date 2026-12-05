@@ -316,8 +316,8 @@
   .message-editor textarea { max-height: max(48px, min(240px, calc(var(--visual-h, 100dvh) - 260px))); }
   .message-editor button[aria-label='Save changes'] { margin-left: auto; }
   :root[data-keyboard] .chat-composer { padding-bottom: 8px; }
-  .chat-message { margin-top: 10px; padding: 4px; gap: 10px; }
-  .chat-message.is-grouped { margin-top: 6px; padding-block: 1px; }
+  .chat-message { margin-top: 12px; padding: 4px; gap: 12px; }
+  .chat-message.is-grouped { margin-top: 4px; padding-block: 2px; }
   .message-hover-actions { display: none !important; }
   .message-tags { flex-wrap: wrap; }
   .message-heading { min-height: 24px; }

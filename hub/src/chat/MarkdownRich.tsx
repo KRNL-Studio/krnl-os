@@ -21,10 +21,10 @@ export function MarkdownRich({ body, names = {}, className }: { body: string; na
           },
           a({ href, children }) {
             if (href?.startsWith('mention:')) {
-              return <span className="rounded bg-primary/10 px-1 font-medium text-primary">{children}</span>;
+              return <span className="rounded-xs bg-fill-selected px-1 font-medium text-foreground">{children}</span>;
             }
             return (
-              <a href={href} target="_blank" rel="noreferrer noopener" className="text-primary underline underline-offset-2">
+              <a href={href} target="_blank" rel="noreferrer noopener" className="text-foreground underline decoration-border-strong underline-offset-2 hover:decoration-foreground">
                 {children}
               </a>
             );
