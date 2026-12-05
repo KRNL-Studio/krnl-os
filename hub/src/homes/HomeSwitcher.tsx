@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import { Check, ChevronsUpDown, Cloud, Laptop, Monitor, Plus, Server, Settings2, type LucideIcon } from 'lucide-react';
 import {
   DropdownMenu,
@@ -74,7 +74,13 @@ function useChoices(ctx: Ctx | null) {
           env={env}
           onAdded={(h) => switchHome(ctx.registry, h.id)}
         />
-        <ManageHomesDialog open={managing} onOpenChange={setManaging} registry={ctx.registry} env={env} statuses={statuses} />
+        <ManageHomesDialog
+          open={managing}
+          onOpenChange={setManaging}
+          registry={ctx.registry}
+          env={env}
+          statuses={statuses}
+        />
       </>
     ),
   };
@@ -90,7 +96,10 @@ const EMPTY_REGISTRY = {
 /** A workspace's initial in a menu row: the sidebar's tile at 16 px (spec 2.5). The colour stays out of the chrome. */
 function WorkspaceInitial({ name }: { name: string }) {
   return (
-    <span aria-hidden className="flex size-4 shrink-0 items-center justify-center rounded-xs bg-fill-selected text-3xs font-semibold text-foreground">
+    <span
+      aria-hidden
+      className="flex size-4 shrink-0 items-center justify-center rounded-xs bg-fill-selected text-3xs font-semibold text-foreground"
+    >
       {name.slice(0, 1).toUpperCase()}
     </span>
   );
@@ -100,7 +109,13 @@ function WorkspaceInitial({ name }: { name: string }) {
  * The other homes, as items in the workspace menu (spec 4.2): each remote home with its host icon and whether it
  * answers, and the way to add or manage them. The open home's workspaces are listed by the caller above.
  */
-export function OtherHomeItems({ choices, open }: { choices: NonNullable<ReturnType<typeof useHomeChoices>>; open: boolean }) {
+export function OtherHomeItems({
+  choices,
+  open,
+}: {
+  choices: NonNullable<ReturnType<typeof useHomeChoices>>;
+  open: boolean;
+}) {
   const ctx = useHomesContext()!;
   const others = choices.homes.filter((h) => h.id !== choices.current.id);
   // Each other home is asked for its workspaces when the menu opens. One that answers is a group of its workspaces,
@@ -115,18 +130,22 @@ export function OtherHomeItems({ choices, open }: { choices: NonNullable<ReturnT
         .map((h) => {
           const Icon = HOST_ICON[h.hostType];
           return (
-            <DropdownMenuGroup key={h.id} data-home-workspaces={h.id}>
-              <DropdownMenuLabel className="flex items-center gap-2">
-                <Icon data-host={h.hostType} className="size-3.5 shrink-0" aria-hidden />
-                <span className="min-w-0 truncate">{homeLabel(h)}</span>
-              </DropdownMenuLabel>
-              {listed.get(h.id)!.map((w) => (
-                <DropdownMenuItem key={w._id} onClick={() => switchHome(ctx.registry, h.id, w._id)}>
-                  <WorkspaceInitial name={w.name} />
-                  <span className="min-w-0 flex-1 truncate">{w.name}</span>
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuGroup>
+            // A hairline after each home's group, so every home reads as its own block (spec 3.10).
+            <Fragment key={h.id}>
+              <DropdownMenuGroup data-home-workspaces={h.id}>
+                <DropdownMenuLabel className="flex items-center gap-2">
+                  <Icon data-host={h.hostType} className="size-3.5 shrink-0" aria-hidden />
+                  <span className="min-w-0 truncate">{homeLabel(h)}</span>
+                </DropdownMenuLabel>
+                {listed.get(h.id)!.map((w) => (
+                  <DropdownMenuItem key={w._id} onClick={() => switchHome(ctx.registry, h.id, w._id)}>
+                    <WorkspaceInitial name={w.name} />
+                    <span className="min-w-0 flex-1 truncate">{w.name}</span>
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuGroup>
+              <DropdownMenuSeparator />
+            </Fragment>
           );
         })}
       {quiet.length > 0 && (
@@ -144,6 +163,7 @@ export function OtherHomeItems({ choices, open }: { choices: NonNullable<ReturnT
           })}
         </DropdownMenuGroup>
       )}
+      {quiet.length > 0 && <DropdownMenuSeparator />}
       <DropdownMenuItem onClick={choices.add}>
         <Plus aria-hidden /> Add a remote home
       </DropdownMenuItem>
@@ -184,7 +204,10 @@ function Switcher({ className, ctx }: { className?: string; ctx: Ctx }) {
               variant="ghost"
               data-testid="home-switcher"
               aria-label={`Home: ${current.name}. Switch home`}
-              className={cn('h-7 w-full min-w-0 justify-start gap-2 border-0 px-2 text-left font-normal max-md:h-11', className)}
+              className={cn(
+                'h-7 w-full min-w-0 justify-start gap-2 border-0 px-2 text-left font-normal max-md:h-11',
+                className,
+              )}
             />
           }
         >
