@@ -13,7 +13,7 @@ import { errorText } from '@/lib/errors';
 import { copyText } from '@/lib/clipboard';
 import { RUNNER_UPDATE_REQUIRED } from '../../shared/agents';
 import { RunLimitsDialog, type DevicePolicy } from './DeviceRunLimits';
-import { kitState, ONLINE_MS, type Device, type Member } from './model';
+import { kitState, LEAD, ONLINE_MS, type Device, type Member } from './model';
 
 const UPDATE_SH = 'curl -fsSL https://os.krnl.studio/agent/update.sh | sh';
 const UPDATE_PS1 = '& ([scriptblock]::Create((irm https://os.krnl.studio/agent/setup.ps1))) -Update';
@@ -159,7 +159,7 @@ export function DevicesSection({
   if (!devices.length && !others.length) return null;
   return (
     <PageSection title="Devices" count={devices.length + others.length}>
-      <List aria-label="Devices" density="two-line" columns={['16px']} trailingColumns={['96px']}>
+      <List aria-label="Devices" density="two-line" columns={LEAD} trailingColumns={['96px']}>
         {devices.map((d) => {
           const policy = policies?.find((p) => p.keyId === d.keyId);
           return (

@@ -19,7 +19,7 @@ import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { rowAction } from '@/lib/labels';
 import { confirmAction } from '@/lib/confirm';
-import type { Member } from './model';
+import { LEAD, type Member } from './model';
 
 export type DevicePolicy = FunctionReturnType<typeof api.runLimits.devices>[number];
 
@@ -158,7 +158,7 @@ export function HeldRuns({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
         )
       }
     >
-      <List aria-label="Held runs" density="two-line" columns={['16px']}>
+      <List aria-label="Held runs" density="two-line" columns={LEAD}>
         {[...devices].map(([key, runs]) => [
           <ListGroup
             key={`g-${key}`}

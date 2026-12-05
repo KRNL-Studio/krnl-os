@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useParams } from 'react-router';
-import { Check, Copy, ExternalLink, Globe, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Check, CircleHelp, Copy, ExternalLink, Globe, Pencil, Plus, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Empty } from '@/components/ui/empty';
 import { Input } from '@/components/ui/input';
-import { Kbd } from '@/components/ui/kbd';
+import { KbdKeys } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { List, ListRow } from '@/components/ui/list-row';
 import { ListSkeleton } from '@/components/ui/skeleton';
@@ -143,16 +143,16 @@ function PolicySection() {
       <div className="mb-3 flex h-7 items-center">
         <h2 className="type-section">Content-Security-Policy</h2>
       </div>
-      <p className="mb-3 text-xs text-subtle-foreground">
-        If the app sets one, add these. The snippet is a file from {new URL(os).host}, so every page needs script-src;
-        the rest are used only while dev mode is open.
-      </p>
       <CopyBlock text={policyText(os)} label="the directives" />
-      <List aria-label="Why each directive" density="compact" className="mt-2">
-        {policy(os).map((p) => (
-          <ListRow key={p.directive} title={<span className="font-mono text-xs">{p.directive}</span>} meta={p.why} />
-        ))}
-      </List>
+      {/* One muted line (spec 6.1); why each directive is there lives in the Hint. */}
+      <p className="mt-2 flex items-center gap-1 text-xs text-subtle-foreground">
+        Only if the app sets one: every page needs script-src, the rest apply while dev mode is open.
+        <Hint label={policy(os).map((p) => `${p.directive}: ${p.why}`).join('. ')}>
+          <Button variant="ghost" size="icon-xs" aria-label="Why each directive" className="text-faint-foreground max-md:hidden">
+            <CircleHelp aria-hidden />
+          </Button>
+        </Hint>
+      </p>
     </section>
   );
 }
@@ -173,7 +173,8 @@ function SiteBlock({
   const people = useMentionables();
   const assignee = people.find((p) => p.id === site.assigneeId);
   const snippet = `<script src="${window.location.origin}/devmode.js" data-site="${site._id}" async></script>`;
-  const shortcut = devmodeShortcut(isMac).join('+');
+  // The same key as the overlay listens for, as caps: ⌥ ⇧ K on a Mac, Alt Shift K elsewhere.
+  const shortcut = [devmodeShortcut(isMac).map((k) => (k === 'Option' ? 'Alt' : k))];
   const remove = async () => {
     const yes = await confirmAction({
       title: `Remove ${site.name}?`,
@@ -244,9 +245,10 @@ function SiteBlock({
           ))}
         </ul>
         <CopyBlock text={snippet} label="the snippet" />
-        <p className="flex flex-wrap items-center gap-1.5 text-xs text-subtle-foreground">
-          Add it to the app's pages. It does nothing until someone opens dev mode: press <Kbd>{shortcut}</Kbd> on the
-          app or add #krnl to the address.
+        {/* Plain inline text, so the line wraps as a sentence and the key cap stays in it. */}
+        <p className="text-xs leading-5 text-subtle-foreground">
+          Add it to the app's pages. It does nothing until someone opens dev mode: press{' '}
+          <KbdKeys keys={shortcut} mac={isMac} className="align-middle" /> on the app or add #krnl to the address.
         </p>
       </div>
     </section>

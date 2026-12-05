@@ -1,5 +1,5 @@
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Archive, ArchiveRestore, Play, RotateCcw, type LucideIcon } from 'lucide-react';
+import { Archive, ArchiveRestore, Play, RotateCcw, SquareTerminal, type LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ListRow } from '@/components/ui/list-row';
 import { Hint } from '@/components/Hint';
@@ -74,6 +74,7 @@ export function SessionRow({ x, agent, now }: { x: Session; agent: string; now: 
         </>
       }
       meta={[x.issue?.key, x.cwd].filter(Boolean).join(' · ') || undefined}
+      lead={[<SquareTerminal key="i" className="size-4 text-faint-foreground" aria-hidden />]}
       trailing={[
         <span key="t" className="whitespace-nowrap">
           {now - x.lastSeenAt < ONLINE_MS ? 'Active' : formatDistanceToNowStrict(x.lastSeenAt, { addSuffix: true })}

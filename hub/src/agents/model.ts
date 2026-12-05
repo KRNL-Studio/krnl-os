@@ -10,6 +10,10 @@ export type Archived = FunctionReturnType<typeof api.agents.archived>[number];
 export type Session = FunctionReturnType<typeof api.liveSessions.mine>[number];
 export type Availability = FunctionReturnType<typeof api.runLimits.availability>;
 
+/** Every list on the Agents page leads with one 24 px cell (an avatar, a glyph or an icon), so all titles share one
+ *  edge. */
+export const LEAD = ['24px'];
+
 /** An agent counts as online while it checked in within the last three minutes. */
 export const ONLINE_MS = 3 * 60_000;
 

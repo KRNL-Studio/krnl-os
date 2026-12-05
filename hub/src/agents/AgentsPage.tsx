@@ -30,7 +30,7 @@ import { DevicesSection } from './Devices';
 import { AgentRow, ArchivedRow, NotAskedRow, SessionRow } from './AgentRows';
 import { RunDetails, RunRow, RunsBar } from './RunRows';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
-import { devicesOf, isLive, runSections, whyNoRun, type Member } from './model';
+import { devicesOf, isLive, LEAD, runSections, whyNoRun, type Member } from './model';
 
 /** How many finished runs show before "Show all". */
 const RECENT_SHOWN = 10;
@@ -182,32 +182,33 @@ export function AgentsPage() {
 
   return (
     <>
-      <PageHeader trail={[{ label: 'Agents' }]} actions={actions} />
+      {/* With nothing at all the Empty's one action is the page: the header keeps no duplicate of it. */}
+      <PageHeader trail={[{ label: 'Agents' }]} actions={nothing ? undefined : actions} />
       {nothing ? (
         <Empty
           line="No devices connected"
           action={admin ? { label: 'Connect a device', icon: Laptop, onClick: () => setConnect(true) } : undefined}
         />
       ) : (
-        <PageBody width="list">
+        <PageBody width="list" className="agents-page">
           {loading ? (
-            late && <ListSkeleton density="two-line" rows={6} columns={['24px']} trailingColumns={['56px']} />
+            late && <ListSkeleton density="two-line" rows={6} columns={LEAD} trailingColumns={['64px']} />
           ) : (
             <>
               <PageSection title="Waiting on you" count={waiting.length} empty={!waiting.length}>
-                <List aria-label="Waiting on you" density="two-line" columns={['24px']} trailingColumns={['40px']}>
+                <List aria-label="Waiting on you" density="two-line" columns={LEAD} trailingColumns={['64px']}>
                   {waiting.map((i) => (
                     <WaitingRow key={i.n._id} item={i} onAnswer={() => openItem(i)} />
                   ))}
                 </List>
               </PageSection>
               <PageSection title="Running" count={sections.running.length} empty={!sections.running.length}>
-                <List aria-label="Running" density="two-line" columns={['16px']} trailingColumns={['64px']}>
+                <List aria-label="Running" density="two-line" columns={LEAD} trailingColumns={['64px']}>
                   {sections.running.map(runRow)}
                 </List>
               </PageSection>
               <PageSection title="Queue" count={sections.queue.length} empty={!sections.queue.length}>
-                <List aria-label="Queue" density="two-line" columns={['16px']} trailingColumns={['64px']}>
+                <List aria-label="Queue" density="two-line" columns={LEAD} trailingColumns={['64px']}>
                   {sections.queue.map(runRow)}
                 </List>
               </PageSection>
@@ -223,12 +224,12 @@ export function AgentsPage() {
                   )
                 }
               >
-                <List aria-label="Recent runs" density="two-line" columns={['16px']} trailingColumns={['64px']}>
+                <List aria-label="Recent runs" density="two-line" columns={LEAD} trailingColumns={['64px']}>
                   {recent.map(runRow)}
                 </List>
               </PageSection>
               <PageSection title="Agents" count={agents.length} empty={!agents.length && !archived?.length}>
-                <List aria-label="Agents" density="two-line" columns={['24px']}>
+                <List aria-label="Agents" density="two-line" columns={LEAD}>
                   {active.map(agentRow)}
                   {idle.length > 0 && (
                     <ListGroup
@@ -274,7 +275,7 @@ export function AgentsPage() {
                 </List>
               </PageSection>
               <PageSection title="Your sessions" count={sessions?.length} empty={!sessions?.length}>
-                <List aria-label="Your sessions" density="default" trailingColumns={['112px']}>
+                <List aria-label="Your sessions" density="default" columns={LEAD} trailingColumns={['112px']}>
                   {sessions?.map((x) => (
                     <SessionRow
                       key={x._id}
