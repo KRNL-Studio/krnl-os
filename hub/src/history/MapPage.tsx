@@ -45,9 +45,14 @@ export function MapPage() {
   const none = sessions !== undefined && !sessions.length;
 
   // A new search shows its hits at once: the text arrives from the Filter, not from a box with its own Enter.
+  // Only a new text moves the view, so a live update to the map never pulls it away from where you panned.
+  const shownFor = useRef<string | null>(null);
   useEffect(() => {
-    if (found?.hit.size) handle.current?.show([...found.hit]);
-  }, [found]);
+    if (!q) shownFor.current = null;
+    if (!q || shownFor.current === q || !found?.hit.size) return;
+    shownFor.current = q;
+    handle.current?.show([...found.hit]);
+  }, [found, q]);
 
   const selectedId = params.get('s');
   const select = useCallback((id: string | null) => setParams((p) => { const n = new URLSearchParams(p); if (id) n.set('s', id); else n.delete('s'); return n; }, { replace: true }), [setParams]);
