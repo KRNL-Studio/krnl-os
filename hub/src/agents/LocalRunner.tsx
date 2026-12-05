@@ -155,7 +155,7 @@ function LocalRunnerView({ bridge: given, layout }: { bridge?: LocalRunnerBridge
 
   return (
     <SettingsGroup title={`On ${here}`}>
-      <SettingsRow title={title} description={detail}>
+      <SettingsRow title={title} description={detail} wide>
         {word}
         {buttons}
       </SettingsRow>

@@ -125,6 +125,7 @@ export function ImportRow() {
   return (
     <SettingsRow
       title="Import a workspace export"
+      wide
       help="Make a new workspace from a ZIP that Export workspace made, here or on another computer. You become its owner. Everyone else comes in as a former member, and keys, codes, connections and other secrets stay out."
       description={
         busy ? (

@@ -25,6 +25,8 @@ import { foldIdle } from '../../shared/agents';
 import { SummonDialog } from './SummonDialog';
 import { ConnectDevice } from './ConnectDevice';
 import { LocalRunner } from './LocalRunner';
+import { localRunnerBridge } from './localRunnerBridge';
+import { useLocality } from '@/shell/locality';
 import { NewAgent } from './NewAgent';
 import { HeldRuns } from './DeviceRunLimits';
 import { DevicesSection } from './Devices';
@@ -43,6 +45,8 @@ const RECENT_SHOWN = 10;
  */
 export function AgentsPage() {
   const w = useWorkspace();
+  const locality = useLocality();
+  const [hasLocalRunner] = useState(() => localRunnerBridge() !== null);
   const mobile = useIsMobile();
   const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
   const runs = useQuery(api.runs.list, { workspaceId: w.workspace._id });
@@ -134,6 +138,8 @@ export function AgentsPage() {
   );
   const recent = allRecent ? sections.recent : sections.recent.slice(0, RECENT_SHOWN);
   const nothing = !loading && !agents.length && !runs.length && !waiting.length;
+  // Where the app can run agents here, its row sits above the empty state, so the field stays off it (spec 5.2).
+  const runnerHere = locality === 'local' && hasLocalRunner;
 
   const actions = (
     <>
@@ -194,6 +200,7 @@ export function AgentsPage() {
           <Empty
             line="No devices connected"
             action={admin ? { label: 'Connect a device', icon: Laptop, onClick: () => setConnect(true) } : undefined}
+            texture={!runnerHere}
           />
         </>
       ) : (

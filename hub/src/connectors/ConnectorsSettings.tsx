@@ -88,6 +88,7 @@ function RuntimeRow({ status, onCheck }: { status: ConnectorsStatus; onCheck: ()
           Connectors need Node.js {minimumNode} or newer. Install it from nodejs.org, or with <code className="font-mono">brew install node</code>
         </>
       }
+      wide
     >
       <Button variant="secondary" size="sm" onClick={onCheck}>
         Check again
@@ -373,18 +374,20 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
         />
         {status.workspace && (
           <SettingsRow
-            title="Writes to"
+            title="Project"
             description={
               elsewhere
                 ? 'Connectors on this computer write to another workspace. Setting one up here moves them to this one.'
                 : `Connectors write to the ${status.workspace.projectName} project.`
             }
-          />
+          >
+            {!elsewhere && <span className="text-sm text-muted-foreground">{status.workspace.projectName}</span>}
+          </SettingsRow>
         )}
         {keyEnding && <SettingsRow title={<span className="text-danger-fg">Access key not renewed</span>} description={<span role="status">{keyEnding}</span>} />}
         {!owner && <SettingsRow title="Set-up" description="Only an owner of this workspace can set up connectors." />}
       </SettingsGroup>
-      <SettingsGroup title="On this computer">
+      <SettingsGroup title={`On ${HERE}`}>
         {here.map((c) => {
           const name = NAMES[c.id]?.name ?? c.id;
           const problem = c.loadError ?? c.lastError;
@@ -393,6 +396,7 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
             <SettingsRow
               key={c.id}
               attrs={{ 'data-connector': c.id }}
+              wide
               title={name}
               description={synced ? `${NAMES[c.id]?.what}. ${lastSync(c)}` : NAMES[c.id]?.what}
               below={
