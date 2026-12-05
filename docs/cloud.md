@@ -116,6 +116,46 @@ The core sets the workspace's host-only session cookie. WorkOS bearer tokens ent
 handoff. The tenant's own session token authorises its browser API calls. When the core asks the
 browser to sign in again, the gateway sends it back to the dashboard.
 
+### Desktop app sign-in
+
+The KRNL OS desktop app signs in to KRNL Cloud through the system browser, as RFC 8252 asks of a
+native app. It uses an authorization code with PKCE (S256) and a loopback redirect,
+`http://127.0.0.1:{port}/callback`, on a port the app opens for that one sign-in. The dashboard is
+the authorization server. The person signs in to WorkOS on the dashboard, and the WorkOS refresh
+token stays sealed in the control database. The protocol is in krnl-api `cloud_device.rs`; the
+dashboard side is krnl-cloud `device.rs`; the app side is krnl-desktop `remote_homes/cloud.rs`.
+
+Why this flow, and not the others:
+
+- A device code (RFC 8628) asks the person to type a code from the app into a browser. That is the
+  pattern phishing copies, and the app has a browser and a loopback port, so it gains nothing.
+- A custom URL scheme needs the scheme registered with each operating system, and any app can claim
+  it. A loopback IP address cannot be claimed by another app while ours listens on it.
+- Handing the app WorkOS tokens directly would put a long-lived WorkOS refresh token on the device.
+
+What the app holds is a device grant (`krnlcd1.`), kept in the system keychain with an ECDSA P-256 key
+the app made at sign-in. Every request with the grant carries a signature over the method, path,
+time and the grant's hash (`x-krnl-device-proof`, within two minutes of the dashboard's clock), so a
+copied grant is no use without the key. Each grant has its own WorkOS session. A grant ends when
+WorkOS refuses its refresh, after 30 days unused or 90 days in all, when the app signs out, or when
+the owner revokes it under "Signed-in apps" on the dashboard.
+
+With the grant the app asks for a workspace token (`krnlgw1.`) for one workspace the person owns.
+It lasts ten minutes at most, never longer than the WorkOS access token sealed inside it, and only
+the gateway can open it. The gateway checks the token's host, workspace, route generation and grant
+(still live, still the owner's) on every request, then passes the WorkOS token to the private core as
+its browser handoff does. Hosted cores need no change, and a raw WorkOS bearer is still refused at the
+gateway. The app sends a workspace token only to the address the dashboard names for that workspace.
+
+The app signs in to `https://app.krnlcloud.app` unless `KRNL_CLOUD_URL` names another dashboard
+(https, or http on a loopback address for a KRNL Cloud run locally). The WorkOS redirect URI stays the
+dashboard's own `/callback`: the browser comes back to the dashboard first, and the dashboard sends it
+on to the app's loopback port with a one-use code that lasts two minutes.
+
+Moving a workspace from this computer into KRNL Cloud is not open yet. A hosted core does not mount
+the move routes, and the gateway keeps `/api/admin` off tenant ingress. The desktop app says so in
+Settings and leaves KRNL Cloud homes out of the move dialog.
+
 ## Billing in test mode
 
 Set `KRNL_CLOUD_DODO_MODE=test` and supply `BASE_URL`, `API_KEY`, `WEBHOOK_SECRET`,
