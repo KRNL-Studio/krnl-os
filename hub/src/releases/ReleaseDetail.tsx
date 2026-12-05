@@ -381,7 +381,7 @@ function Editor({ wc, release, trail }: { wc: WhatChanged; release: Release | nu
                 <p className="text-xs text-subtle-foreground">No destinations yet</p>
               )}
               <div className="mt-2 space-y-1">
-                <DateField withTime value={when} onChange={setWhen} placeholder="Send now" aria-label="Schedule" />
+                <DateField withTime value={when} onChange={setWhen} placeholder="Pick a time to schedule" aria-label="Schedule" />
                 {when && <p className="text-xs text-subtle-foreground">In {zone()}.{product ? ` ${product.name} publishes in ${product.timezone}.` : ''}</p>}
               </div>
               <div className="mt-3 flex flex-wrap items-center gap-2">
