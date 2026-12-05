@@ -102,15 +102,20 @@ jobs:
         run: |
           node --test tools/smoke.test.mjs
           node tools/smoke.mjs --bin target/debug/krnl-desktop
-      # The UI is built into the binary. Without its debug info it is small enough to hand on.
-      - name: Keep the app for the keychain job
+      # An unbundled app reads its UI from a `ui` folder beside it when it sits in a cargo output
+      # folder (target/debug), and otherwise from this checkout's path, which the keychain job's
+      # machine does not have. So the UI goes with it, laid out as target/debug. Without its debug
+      # info the app is small enough to hand on.
+      - name: Keep the app and its UI for the keychain job
         run: |
-          mkdir -p "$RUNNER_TEMP/smoke-app"
-          objcopy --strip-debug target/debug/krnl-desktop "$RUNNER_TEMP/smoke-app/krnl-desktop"
+          app="$RUNNER_TEMP/smoke-app/target/debug"
+          mkdir -p "$app"
+          objcopy --strip-debug target/debug/krnl-desktop "$app/krnl-desktop"
+          cp -R ../hub/dist-desktop "$app/ui"
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-smoke-linux
-          path: ${{ runner.temp }}/smoke-app/krnl-desktop
+          path: ${{ runner.temp }}/smoke-app
           if-no-files-found: error
           retention-days: 1
 
@@ -150,10 +155,14 @@ jobs:
           path: ${{ runner.temp }}/smoke-app
       - name: The keychain fallback, for real
         run: cargo test -p krnl-keys --locked -- --ignored
+      # Tauri takes a folder for cargo's output only if cargo's lock file is in it. Artifacts drop
+      # hidden files and the executable bit, so both are put back here.
       - name: Smoke test with no Secret Service
         run: |
-          chmod +x "$RUNNER_TEMP/smoke-app/krnl-desktop"
-          node tools/smoke.mjs --bin "$RUNNER_TEMP/smoke-app/krnl-desktop" --no-keyring
+          app="$RUNNER_TEMP/smoke-app/target/debug"
+          touch "$app/.cargo-lock"
+          chmod +x "$app/krnl-desktop"
+          node tools/smoke.mjs --bin "$app/krnl-desktop" --no-keyring
 
   # The desktop window and keychain require a Mac, so run only with explicit opt-in.
   mac:
