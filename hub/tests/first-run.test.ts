@@ -79,6 +79,15 @@ describe('the frame', () => {
     expect(host.querySelector('[data-tauri-drag-region]')).toBeNull();
   });
 
+  test('the mark sits on no tile and takes the ink of the theme', async () => {
+    await render(h(Welcome));
+    const mark = host.querySelector('svg[data-slot="auth-mark"]')!;
+    expect(mark).not.toBeNull();
+    expect(mark.hasAttribute('data-krnl-mark')).toBe(true);
+    expect(mark.querySelector('rect')).toBeNull();
+    expect(mark.getAttribute('class')).toContain('text-foreground');
+  });
+
   test('drags the window by its top strip in the desktop window', async () => {
     await render(h(AuthFrame, null, 'Hello'), 'local');
     expect(host.querySelector('[data-tauri-drag-region]')).not.toBeNull();

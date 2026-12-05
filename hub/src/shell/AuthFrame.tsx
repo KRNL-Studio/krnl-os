@@ -2,10 +2,37 @@ import type { ReactNode } from 'react';
 import { TextureField } from '@/components/texture/TextureField';
 import { cn } from '@/lib/utils';
 import { inDesktopWindow } from './locality';
-import { Logo } from './Logo';
+import { MARK } from './mark';
 
 /** The title on every screen around the app: 28/600, its lines balanced so no word is left alone. */
 export const authTitleClass = 'type-display text-balance text-foreground';
+
+/**
+ * The mark with no tile (spec 7, Terms gate): the ridges in text-1, so it reads on the light and the dark chrome alike,
+ * and the one orange ridge the brand mark keeps (spec 2.4.4). Same art as the Logo (./mark.ts).
+ */
+export function AuthMark({ className }: { className?: string }) {
+  return (
+    // data-krnl-mark: scripts/hue-budget.mjs leaves the mark's orange out of its count.
+    <svg
+      data-krnl-mark
+      data-slot="auth-mark"
+      viewBox="12 12 76 76"
+      className={cn('shrink-0 text-foreground', className)}
+      aria-hidden
+    >
+      <g transform={MARK.place} fill="none" strokeWidth={MARK.stroke} strokeLinecap="round" strokeLinejoin="round">
+        <g stroke="currentColor">
+          {MARK.ridges.map((d) => (
+            <path key={d} d={d} />
+          ))}
+        </g>
+        <path d={MARK.accentRidge} stroke={MARK.accent} />
+        <circle {...MARK.dot} fill={MARK.accent} stroke="none" />
+      </g>
+    </svg>
+  );
+}
 
 /**
  * How a screen around the app opens: the 32 px mark, the title, and at most one muted line under it
@@ -23,7 +50,7 @@ export function AuthHeading({
 }) {
   return (
     <>
-      {mark && <Logo className="mx-auto mb-6 size-8" />}
+      {mark && <AuthMark className="mx-auto mb-6 size-8" />}
       <h1 className={authTitleClass}>{title}</h1>
       {children && <p className="mt-2 text-base text-balance text-muted-foreground">{children}</p>}
     </>
