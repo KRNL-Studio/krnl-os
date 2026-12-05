@@ -11,7 +11,19 @@ import atlas from './eslint/atlas.js';
  * Folders under src/ that a wave 3 screen has moved to the new primitives. Each wave 3 change adds its own here, and
  * from then on the overhaul's rules hold there. Wave 5 turns them on everywhere and empties this list.
  */
-const MIGRATED = ['inbox', 'issues', 'docs', 'knowledge', 'folders', 'chat', 'components/intelligent-ui'];
+const MIGRATED = ['inbox', 'issues', 'docs', 'knowledge', 'folders', 'chat', 'components/intelligent-ui', 'rules', 'export'];
+/** Single files a wave 3 change has moved, where the rest of their folder belongs to someone else. */
+const MIGRATED_FILES = [
+  'src/pages/Settings*.tsx',
+  'src/pages/Project.tsx',
+  'src/pages/ProjectArchive.tsx',
+  'src/pages/ProjectSettings.tsx',
+  'src/pages/projectTools.ts',
+  'src/shell/InviteDialog.tsx',
+  'src/shell/NewProjectDialog.tsx',
+  'src/shell/PermsEditor.tsx',
+  'src/shell/ColourPicker.tsx',
+];
 /** Files in a migrated folder that another wave 3 change owns and moves later. */
 const NOT_YET = ['src/docs/databaseBlock.tsx', 'src/folders/SidebarFolders.tsx'];
 
@@ -140,7 +152,7 @@ export default defineConfig([
   // Tests may read a fixed window and pick from it: they are not listings anyone sees.
   { files: ['convex/**/*.test.ts'], rules: { 'atlas/filter-after-limit': 'off' } },
   // The overhaul's rules, on for every folder a wave 3 screen has migrated (docs/design/kernel-ui-spec.md 8).
-  ...(MIGRATED.length ? [{ files: MIGRATED.map((f) => `src/${f}/**/*.{ts,tsx}`), ignores: NOT_YET, plugins: { atlas }, rules: OVERHAUL_RULES }] : []),
+  ...(MIGRATED.length ? [{ files: [...MIGRATED.map((f) => `src/${f}/**/*.{ts,tsx}`), ...MIGRATED_FILES], ignores: NOT_YET, plugins: { atlas }, rules: OVERHAUL_RULES }] : []),
   // Screens where something waits on the viewer may show the one orange answer button (spec 2.4).
   { files: ['src/inbox/Rows.tsx'], rules: { 'atlas/attention-variant': 'off' } },
   // The primitives gallery is written to them from the start, raw controls aside (it shows the primitives' own parts).
