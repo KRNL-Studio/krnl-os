@@ -99,10 +99,9 @@
 }
 @media (max-width: 767px) {
   .db-page-body { padding: 16px 16px 48px; }
-  /* The tools take the first line and the tabs the second, on the hairline, so neither is cut short. */
-  .db-viewbar { flex-wrap: wrap; height: auto; gap: 0; }
-  .db-tools { order: -1; width: 100%; justify-content: flex-end; }
-  .db-viewbar-lead { flex-basis: 100%; }
+  /* One 44 px row that never wraps: the tabs scroll in what the tools leave. */
+  .db-viewbar { height: var(--h-44); gap: 4px; }
+  .db-tools { gap: 0; }
   .db-search-field { width: 9rem; }
   .db-search-field input { height: var(--h-44); }
 }
@@ -230,7 +229,11 @@
   padding: 0 8px;
   background: var(--background);
 }
-.db-selected { background: var(--fill-selected); box-shadow: inset 0 0 0 1px var(--ring); }
+.db-selected {
+  /* The fill is translucent, so it is laid on the panel colour: the canvas's own text must not show through. */
+  background: linear-gradient(var(--fill-selected), var(--fill-selected)), var(--background);
+  box-shadow: inset 0 0 0 1px var(--ring);
+}
 .db-cell-edit { margin-left: auto; opacity: 0; }
 .db-grid-cell:hover .db-cell-edit,
 .db-grid-cell:focus-within .db-cell-edit,
@@ -360,8 +363,20 @@
   color: var(--foreground);
 }
 .db-card-name:hover { background: transparent; text-decoration: underline; text-underline-offset: 3px; }
+.db-view-rows { padding-top: 12px; }
 .db-list-row { border-radius: var(--radius-md); }
 .db-list-row:hover { background: var(--fill-hover); }
+/* A list row is one line: its pills do not wrap, and the row menu shows on hover or focus. */
+.db-list-properties [data-pills] { flex-wrap: nowrap; overflow: hidden; }
+@media (min-width: 640px) {
+  .db-list-properties .db-fields { display: flex; align-items: center; min-height: var(--h-24); }
+}
+@media (hover: hover) {
+  .db-list-row > [data-row-actions] { opacity: 0; }
+  .db-list-row:hover > [data-row-actions],
+  .db-list-row > [data-row-actions]:focus-visible,
+  .db-list-row > [data-row-actions][data-popup-open] { opacity: 1; }
+}
 .db-list-name { flex: 1; min-width: 5rem; justify-content: flex-start; color: var(--foreground); }
 .db-list-name:hover { background: transparent; }
 .db-fields { font-size: var(--text-xs); }

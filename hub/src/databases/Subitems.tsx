@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronRight, MoreHorizontal } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Hint } from '@/components/Hint';
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -75,14 +76,11 @@ export function RowMenu({ databaseId, row }: { databaseId: Id<'databases'>; row:
         if (!next) setChoice(false);
       }}
     >
-      <DropdownMenuTrigger
-        data-row-actions
-        render={<Button size="icon-sm" variant="ghost" />}
-        aria-label="Row actions"
-        title="Row actions"
-      >
-        <MoreHorizontal />
-      </DropdownMenuTrigger>
+      <Hint label="Row actions">
+        <DropdownMenuTrigger data-row-actions render={<Button size="icon-sm" variant="ghost" />} aria-label="Row actions">
+          <MoreHorizontal />
+        </DropdownMenuTrigger>
+      </Hint>
       <DropdownMenuContent align="end" className="min-w-48">
         <DropdownMenuItem
           disabled={(row.ancestors?.length ?? 0) >= 4}

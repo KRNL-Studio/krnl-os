@@ -10,6 +10,7 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
+import { PageSkeleton, Skeleton } from '@/components/ui/skeleton';
 import { SheetClose } from '@/components/ui/sheet';
 import { PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
@@ -73,9 +74,17 @@ export type RowData = {
   canComment: boolean;
 };
 export function RowPage() {
-  const { databaseId, rowId } = useParams();
+  const { databaseId, rowId, projectId } = useParams();
   const data = useQuery(api.databases.get, { databaseId: databaseId as Id<'databases'> }) as RowData | undefined;
-  if (!data) return <PageHeader title="Opening row…" />;
+  const w = useWorkspace();
+  // The real header at once, with the trail the route already knows, and the record's body as a skeleton.
+  if (!data)
+    return (
+      <>
+        <PageHeader trail={projectId ? [homeCrumb(w, projectId)] : []} />
+        <PageSkeleton kind="record" />
+      </>
+    );
   return <RowContent key={rowId} data={data} rowId={rowId as Id<'databaseRows'>} />;
 }
 
@@ -210,7 +219,7 @@ export function RowContent({
     queue.current = settled;
     return settled;
   };
-  if (row === undefined) return <p className="p-5 text-base text-muted-foreground">Opening row…</p>;
+  if (row === undefined) return <PageSkeleton kind="record" />;
   if (!row)
     return (
       <div className="p-5 space-y-3">
@@ -323,7 +332,14 @@ export function RowContent({
     </div>
   );
   const body = pageId ? (
-    <Suspense fallback={<p className="text-sm text-muted-foreground">Opening page…</p>}>
+    <Suspense
+      fallback={
+        <div className="grid gap-2 py-2" aria-hidden>
+          <Skeleton className="h-2.5 w-4/5" />
+          <Skeleton className="h-2.5 w-3/5" />
+        </div>
+      }
+    >
       <section aria-label="Page body" className="record-body">
         <Editor
           key={`${pageId}:${generation}`}

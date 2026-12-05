@@ -181,7 +181,7 @@ function VirtualCards(props: ViewProps) {
   const virtual = useVirtualizer({
     count: Math.ceil(rows.length / columns),
     getScrollElement: () => scroll.current,
-    estimateSize: () => (gallery ? 130 + props.properties.length * 28 : width < 640 ? 104 : 44),
+    estimateSize: () => (gallery ? 130 + props.properties.length * 28 : width < 640 ? 104 : 36),
     overscan: 5,
   });
   // Cards remain bounded by the live page cache; list rows are virtualized individually.
@@ -218,7 +218,7 @@ function VirtualCards(props: ViewProps) {
                   key={row._id}
                   ref={virtual.measureElement}
                   data-index={v.index}
-                  className="db-list-row absolute right-0 left-0 flex items-center gap-4 px-3"
+                  className="db-list-row absolute right-0 left-0 flex items-center gap-3 px-1"
                   style={{ top: v.start, height: v.size, opacity: row.contextOnly ? 0.5 : 1 }}
                 >
                   <SubitemToggle
@@ -233,7 +233,6 @@ function VirtualCards(props: ViewProps) {
                       })
                     }
                   />
-                  {props.editable && <RowMenu databaseId={props.databaseId} row={row} />}
                   <Button variant="ghost" size="sm" className="db-list-name" onClick={() => props.open(row)}>
                     <span className="truncate">{title(row, props)}</span>
                   </Button>
@@ -257,6 +256,7 @@ function VirtualCards(props: ViewProps) {
                         </div>
                       ))}
                   </div>
+                  {props.editable && <RowMenu databaseId={props.databaseId} row={row} />}
                 </div>
               );
             })}
@@ -837,13 +837,16 @@ export function OtherViews(props: ViewProps) {
       ) : (
         <VirtualCards {...props} />
       )}
-      <p className="mt-3 text-xs text-subtle-foreground tabular-nums">
-        {plural(props.metadata.total, 'row')}
-        {Object.entries(props.metadata.aggregates).map(
-          ([id, value]) =>
-            ` · ${props.allProperties.find((p) => p.id === id)?.name}: ${value?.toLocaleString('en-IN') ?? '—'}`,
-        )}
-      </p>
+      {/* The count alone says nothing the rows do not (spec 6.1); it shows with the totals a view asks for. */}
+      {Object.keys(props.metadata.aggregates).length > 0 && (
+        <p className="mt-3 text-xs text-subtle-foreground tabular-nums">
+          {plural(props.metadata.total, 'row')}
+          {Object.entries(props.metadata.aggregates).map(
+            ([id, value]) =>
+              ` · ${props.allProperties.find((p) => p.id === id)?.name}: ${value?.toLocaleString('en-IN') ?? '—'}`,
+          )}
+        </p>
+      )}
     </div>
   );
 }

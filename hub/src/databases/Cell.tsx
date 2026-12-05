@@ -237,6 +237,7 @@ function OptionCell({
   });
   const display = (
     <span
+      data-pills
       className={cn('flex min-w-0 flex-wrap items-center', property.type === 'person' ? 'gap-x-3 gap-y-1' : 'gap-1')}
     >
       {pills.length ? pills : <span className="text-muted-foreground">Empty</span>}
