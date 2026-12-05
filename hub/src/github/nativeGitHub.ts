@@ -1,6 +1,15 @@
 import { ConvexError } from 'convex/values';
+import { formatDistanceStrict } from 'date-fns';
 import type { Id } from '../../convex/_generated/dataModel';
 import { activeHomeIsRemote } from '@/homes/active';
+
+/** When the poller last read a repository, as its row says it: "just now" inside the first minute rather than
+ *  "0 seconds ago", then "2 minutes ago". */
+export function checkedLine(checkedAt: number | null, now = Date.now()) {
+  if (!checkedAt) return 'Not checked yet.';
+  if (now - checkedAt < 60_000) return 'Checked GitHub just now.';
+  return `Checked GitHub ${formatDistanceStrict(checkedAt, now, { addSuffix: true })}.`;
+}
 
 export type GitHubDeviceCommand =
   | { operation: 'status' | 'start' | 'disconnect' | 'install' }

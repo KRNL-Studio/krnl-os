@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
-import { format, formatDistanceToNowStrict } from 'date-fns';
+import { format } from 'date-fns';
 import { Download, ExternalLink, Lock, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -16,6 +16,7 @@ import { Hint } from '@/components/Hint';
 import { errorText } from '@/lib/errors';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import {
+  checkedLine,
   githubDevice,
   nativeGitHubToken,
   NEW_TOKEN_URL,
@@ -536,10 +537,7 @@ function ConnectedRepo({
           role={polled.error ? 'alert' : undefined}
           className={`pb-1 text-xs ${polled.error ? 'text-danger-fg' : 'text-subtle-foreground'}`}
         >
-          {polled.error ??
-            (polled.checkedAt
-              ? `Checked GitHub ${formatDistanceToNowStrict(polled.checkedAt, { addSuffix: true })}.`
-              : 'Not checked yet.')}
+          {polled.error ?? checkedLine(polled.checkedAt)}
         </p>
       )}
       {canManage && (

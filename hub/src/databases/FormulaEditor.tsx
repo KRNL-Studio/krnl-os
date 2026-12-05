@@ -81,7 +81,7 @@ export function FormulaEditor({
           onChange={(e) => change({ ...formula, expression: e.target.value })}
         />
         {!formula.expression.trim() && (
-          <p id={`${errorId}-hint`} className="text-xs text-muted-foreground">
+          <p id={`${errorId}-hint`} className="text-xs text-subtle-foreground">
             Write an expression to save this property.
           </p>
         )}

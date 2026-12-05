@@ -3,7 +3,7 @@ import { act, createElement, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, test, vi } from 'vitest';
 import type { Id } from '../convex/_generated/dataModel';
-import { githubDevice, nativeGitHubToken } from '../src/github/nativeGitHub';
+import { checkedLine, githubDevice, nativeGitHubToken } from '../src/github/nativeGitHub';
 import { GitHubDialog } from '../src/github/GitHubDialog';
 
 const projectId = 'project-local' as Id<'projects'>;
@@ -17,6 +17,14 @@ test('only a native window supplies the launch token', () => {
   expect(nativeGitHubToken()).toBeUndefined();
   Object.defineProperty(window, '__KRNL_LOCAL__', { value: { token: 'local-launch' }, configurable: true });
   expect(nativeGitHubToken()).toBe('local-launch');
+});
+
+test('a repository checked within the minute says just now, not 0 seconds ago', () => {
+  const now = Date.UTC(2026, 11, 5, 12, 0, 0);
+  expect(checkedLine(now - 400, now)).toBe('Checked GitHub just now.');
+  expect(checkedLine(now - 59_000, now)).toBe('Checked GitHub just now.');
+  expect(checkedLine(now - 120_000, now)).toBe('Checked GitHub 2 minutes ago.');
+  expect(checkedLine(null, now)).toBe('Not checked yet.');
 });
 
 test('device requests stay on the local origin and send only the project and operation', async () => {
