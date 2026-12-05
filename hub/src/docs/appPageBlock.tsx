@@ -86,7 +86,8 @@ function Frame({
           <span className="db-linked-title">{name}</span>
         )}
       </div>
-      <div className="min-w-0 p-3">{children}</div>
+      {/* The frame already insets 12 px, like a linked database: a second inset would cost a phone 24 px. */}
+      <div className="min-w-0 py-1">{children}</div>
     </div>
   );
 }
