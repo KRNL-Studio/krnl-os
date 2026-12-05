@@ -77,6 +77,10 @@ describe('the burn tracker page, both tiers', () => {
     expect(headers).toEqual(['Name', 'Provider', 'Category', 'Date', 'Amount']);
     expect(host.querySelectorAll('[data-block-id="table_expenses"] tbody tr[data-row-id]')).toHaveLength(8);
     expect(text('[data-block-id="table_expenses"] [data-totals]')).toContain('₹2,60,000');
+    // The table runs to the card's edges, but its title row keeps the card's inset.
+    const ledger = q('[data-block-id="table_expenses"]')!;
+    expect(ledger.className).toContain('px-0');
+    expect(ledger.querySelector('h3')?.parentElement?.className).toContain('px-4');
     expect([...host.querySelectorAll('[role="tab"]')].map((t) => t.textContent)).toEqual(['Expenses', 'By category', 'Subscriptions', 'Metered infra']);
 
     // Tier 2: the runway gauge, sandboxed.
