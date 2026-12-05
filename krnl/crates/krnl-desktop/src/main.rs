@@ -317,6 +317,28 @@ impl Maker {
     }
 }
 
+/// How long a core being made again waits for the old one to let go of the database's lock.
+const REOPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Open the database again once the old core has let go of it: asked again while its lock is still held
+/// (a request or task finishing with the old core), up to `REOPEN_WAIT`.
+async fn reopen_when_free(maker: &Maker) -> Result<Store> {
+    let deadline = tokio::time::Instant::now() + REOPEN_WAIT;
+    loop {
+        let made = maker.clone();
+        let error = match tokio::task::spawn_blocking(move || made.reopen()).await {
+            Ok(Ok(store)) => return Ok(store),
+            Ok(Err(error)) => error,
+            Err(error) => anyhow::anyhow!("the worker stopped: {error}"),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        tracing::info!("[move] the database is not free yet ({error:#}); asking again");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 /// Serve `app` until a move asks for the core again. Then stop it, let go of the database, put the moved
 /// copy in place and serve a new core on the same port with the same launch token, so the windows and the
 /// mover reach it as before, and reload the windows. Runs on the core's own runtime for as long as the
@@ -356,20 +378,16 @@ async fn serve_moving(maker: Maker, mut app: Arc<App>, listener: tokio::net::Tcp
             worker.checkpoint()
         })
         .await;
-        // The database and its lock go with the last hold on the core.
-        while Arc::strong_count(&app) > 1 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        // The database and its lock go with the last hold on the core. A request or task still holding it
+        // is waited for, and so is the lock, rather than failing the app while it lets go.
         let token = app.token.clone();
         drop(app);
-        let made = maker.clone();
-        let store = match tokio::task::spawn_blocking(move || made.reopen()).await {
-            Ok(Ok(store)) => store,
-            Ok(Err(error)) => {
+        let store = match reopen_when_free(&maker).await {
+            Ok(store) => store,
+            Err(error) => {
                 startup::fail(&maker.handle, Failure::from(error.context("opening the workspace after a move")));
                 return;
             }
-            Err(_) => return,
         };
         app = Arc::new(maker.app(store, Some(&token)));
         listener = match krnl_api::bind(port).await {
@@ -488,7 +506,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         started,
     };
     let app = Arc::new(maker.app(store, None));
-    if let Err(error) = remote_homes::install(&handle, &profile, &origin, &app.token) {
+    if let Err(error) = remote_homes::install(&handle, &profile, &origin, &app.token, &db) {
         tracing::warn!(%error, "could not enable remote homes");
     }
     // The server runs until the core stops (`Core`), made again in place when a move asks.
@@ -541,6 +559,8 @@ fn main() -> Result<()> {
             remote_homes::remote_home_move_status,
             remote_homes::remote_home_move_cancel,
             remote_homes::remote_home_move_finish,
+            remote_homes::remote_home_move_interrupted,
+            remote_homes::remote_home_move_resume,
             save_file::save_core_file,
         ])
         .on_window_event(|window, event| {

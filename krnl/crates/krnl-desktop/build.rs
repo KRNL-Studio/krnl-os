@@ -25,6 +25,8 @@ fn main() {
         "remote_home_move_status",
         "remote_home_move_cancel",
         "remote_home_move_finish",
+        "remote_home_move_interrupted",
+        "remote_home_move_resume",
         "save_core_file",
     ];
     tauri_build::try_build(

@@ -20,9 +20,13 @@
 //!    down. This is the point of no return.
 //! 6. The target's fence comes down, and the workspace is open there.
 //!
-//! Any failure before step 5 puts the source back as it was (its fence down), and a target that took
-//! the copy is marked as moved back to the source, so it stays read-only. A failure after step 5 leaves
-//! both fenced, so nothing can be written in two places, until the move is finished (step 6 again).
+//! Any failure or cancel before step 5 first settles the target: the mover waits until nothing more can
+//! land there (no copy being checked, `busy`, and none waiting, `pending`), drops a waiting copy, and
+//! marks a copy that landed as moved back to the source, so it stays read-only. That holds whether or not
+//! the mover heard the target take the copy. Only then does the source's fence come down. A target that
+//! cannot be checked leaves the source paused, and the move is resumed later (`client::recover`). A
+//! failure after step 5 leaves both fenced, so nothing can be written in two places, until the move is
+//! finished (step 6 again).
 //!
 //! The routes are an admin's only (`hosted::is_admin`): the launch token on this machine's own core, an
 //! admin's device token or the admin token on a server. A provisioned KRNL Cloud core has none of them.
@@ -70,8 +74,9 @@ const HEADROOM: u64 = 64 * 1024 * 1024;
 pub(crate) struct Moves {
     reload: tokio::sync::Notify,
     reload_asked: AtomicBool,
-    /// One export or import at a time.
-    busy: tokio::sync::Mutex<()>,
+    /// One export or import at a time. An import holds it until its copy is staged, even when the
+    /// request that sent it has gone, so `busy` in the state says whether a copy may still land.
+    busy: Arc<tokio::sync::Mutex<()>>,
     max_bytes: AtomicU64,
 }
 
@@ -237,6 +242,7 @@ pub(crate) async fn state(State(app): State<Arc<App>>, req: Request) -> Response
             "readOnly": app.read_only(),
             "movedTo": app.moved_to(),
             "pending": pending(app.store.path()),
+            "busy": app.moves.busy.try_lock().is_err(),
             "workspaces": held,
             "canReceive": refusal.is_none(),
             "refusal": refusal,
@@ -524,6 +530,10 @@ pub(crate) async fn import(State(app): State<Arc<App>>, req: Request) -> Respons
             "Pause changes here (the fence) before sending a workspace.",
         );
     }
+    // Taken before anything is checked, so two imports never both pass the checks below.
+    let Ok(busy) = app.moves.busy.clone().try_lock_owned() else {
+        return refuse(StatusCode::CONFLICT, "busy", "Another move is under way here.");
+    };
     let reader = app.clone();
     let held = match tokio::task::spawn_blocking(move || reader.store.read(|r| workspaces(r.conn()))).await {
         Ok(Ok(held)) => held,
@@ -547,9 +557,6 @@ pub(crate) async fn import(State(app): State<Arc<App>>, req: Request) -> Respons
             );
         }
     }
-    let Ok(_busy) = app.moves.busy.try_lock() else {
-        return refuse(StatusCode::CONFLICT, "busy", "Another move is under way here.");
-    };
     // The bytes, to a private file beside the database.
     let upload = match snapshot::private_file(&db, "move-upload") {
         Ok(path) => path,
@@ -572,6 +579,8 @@ pub(crate) async fn import(State(app): State<Arc<App>>, req: Request) -> Respons
     let staged = tokio::task::spawn_blocking(move || {
         let made = stage(&worker, &db, &upload, &key, &snapshot_key, rebind, max);
         snapshot::remove_if_there(&upload).ok();
+        // Let go only once the copy is waiting or gone, whether or not anyone still waits for the answer.
+        drop(busy);
         made
     })
     .await;

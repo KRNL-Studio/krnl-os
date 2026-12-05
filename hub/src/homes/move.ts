@@ -17,6 +17,8 @@ export type MoveProgress = {
   sent: number;
   total: number;
   cancellable: boolean;
+  /** After a move that stopped: whether the source takes changes again. */
+  sourceResumed?: boolean;
   message: string;
   error: string | null;
   source: string;
@@ -110,4 +112,22 @@ export function cancelMove(bridge = nativeBridge()) {
 
 export function finishMove(direction: MoveDirection, remote: WorkspaceHome, bridge = nativeBridge()) {
   return call<void>(bridge, 'remote_home_move_finish', { direction, ...remoteArgs(remote) });
+}
+
+/** A move that did not end: the app quit in the middle, or putting things back could not reach a home. */
+export type InterruptedMove = { direction: MoveDirection; source: string; target: string; endpoint: string };
+
+/** The move that did not end, if any. An app without the command has none to tell of. */
+export async function interruptedMove(bridge = nativeBridge()): Promise<InterruptedMove | null> {
+  try {
+    return await call<InterruptedMove | null>(bridge, 'remote_home_move_interrupted');
+  } catch {
+    return null;
+  }
+}
+
+/** Finish the move that did not end, or put both homes back. `anyway` only lets the source take changes
+ *  again, without checking the other home: for one that is gone for good. */
+export function resumeMove(anyway: boolean, bridge = nativeBridge()) {
+  return call<'finished' | 'putBack'>(bridge, 'remote_home_move_resume', { anyway });
 }

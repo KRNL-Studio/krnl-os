@@ -20,9 +20,12 @@ import {
   cancelMove,
   finishMove,
   homeAt,
+  interruptedMove,
   moveStatus,
+  resumeMove,
   startMove,
   stepState,
+  type InterruptedMove,
   type MoveDirection,
   type MoveProgress,
   type MoveState,
@@ -91,7 +94,25 @@ function MoveCard() {
       .then((p) => p?.standing === 'running' && setOpen(true))
       .catch(() => {});
   }, []);
+  // A move that did not end (the app quit in the middle, or putting things back could not reach a home).
+  const [interrupted, setInterrupted] = useState<InterruptedMove | null>(null);
+  useEffect(() => {
+    let gone = false;
+    void interruptedMove().then((m) => !gone && setInterrupted(m));
+    return () => {
+      gone = true;
+    };
+  }, [loads, open]);
 
+  if (interrupted)
+    return (
+      <SettingsSection
+        title="A move did not finish"
+        desc="Changes stay paused until it is sorted out, so the workspace is never written in two places."
+      >
+        <InterruptedNotice move={interrupted} onSorted={() => setLoads((n) => n + 1)} />
+      </SettingsSection>
+    );
   if (!state) return null;
   // Asked for from the workspace menu.
   const showing = open || location.hash === '#move';
@@ -150,6 +171,67 @@ function MoveCard() {
         />
       )}
     </SettingsSection>
+  );
+}
+
+/** A move that did not end: resume checks both homes, then finishes the move or puts both back. If the
+ *  other home cannot be reached, the person may resume here alone, told what that risks. */
+export function InterruptedNotice({ move, onSorted }: { move: InterruptedMove; onSorted: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const other = move.direction === 'away' ? move.target : move.source;
+  const resume = async (anyway: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const how = await resumeMove(anyway);
+      setDone(
+        how === 'finished'
+          ? `The move is finished. The workspace now lives in ${move.target}.`
+          : `Nothing moved. ${move.source} takes changes again.`,
+      );
+      onSorted();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Card variant="padded" className="grid gap-3" data-testid="move-interrupted">
+      <p className="text-base">
+        A move from {move.source} to {move.target} stopped before it ended, and changes are paused. Resume checks both
+        homes. If the copy in {move.target} is complete and marked, the move finishes. If not, {move.source} takes
+        changes again.
+      </p>
+      {done && (
+        <p className="text-base" role="status">
+          {done}
+        </p>
+      )}
+      {error && (
+        <>
+          <p className="text-base text-destructive" role="alert">
+            {error}
+          </p>
+          <p className="text-base text-muted-foreground">
+            If {other} is gone for good, you can let {move.source} take changes without checking it. Only do this if you
+            will never open {other} again: a copy there could otherwise be written as well.
+          </p>
+        </>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" onClick={() => void resume(false)} disabled={busy}>
+          Resume
+        </Button>
+        {error && (
+          <Button variant="outline" size="sm" onClick={() => void resume(true)} disabled={busy}>
+            Resume {move.source} anyway
+          </Button>
+        )}
+      </div>
+    </Card>
   );
 }
 
@@ -292,6 +374,7 @@ export function MoveDialog({
           <p className="text-base" role="alert">
             {progress.error}
             {(progress.standing === 'failed' || progress.standing === 'cancelled') &&
+              progress.sourceResumed &&
               ` Nothing was lost: ${progress.source} takes changes again.`}
           </p>
         )}

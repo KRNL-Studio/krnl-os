@@ -76,6 +76,9 @@ pub struct Progress {
     pub sent: u64,
     pub total: u64,
     pub cancellable: bool,
+    /// After a move that stopped: whether the source takes changes again. When it does not, something
+    /// could not be put back, and the move can be resumed (`recover`).
+    pub source_resumed: bool,
     /// What is happening, in a sentence.
     pub message: String,
     pub error: Option<String>,
@@ -94,13 +97,26 @@ pub struct Options {
     /// Wait at the start of this step until the move is cancelled. Tests only.
     #[doc(hidden)]
     pub pause_at: Option<Step>,
+    /// Cancel the move once every byte of the copy is sent, while the target is still checking it.
+    /// Tests only.
+    #[doc(hidden)]
+    pub cancel_when_sent: bool,
+    /// Lose the target's answer to the copy after it took it, as a dropped connection would. Tests only.
+    #[doc(hidden)]
+    pub lose_answer: bool,
     /// The longest the target may take to put the copy in place and come back.
     pub install_wait: Duration,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { fail_at: None, pause_at: None, install_wait: Duration::from_secs(300) }
+        Options {
+            fail_at: None,
+            pause_at: None,
+            cancel_when_sent: false,
+            lose_answer: false,
+            install_wait: Duration::from_secs(300),
+        }
     }
 }
 
@@ -168,6 +184,7 @@ impl Mover {
                 sent: 0,
                 total: 0,
                 cancellable: true,
+                source_resumed: false,
                 message: String::new(),
                 error: None,
                 source: String::new(),
@@ -259,21 +276,17 @@ impl Mover {
             }
             Err(stop) => {
                 tracing::warn!("[move] stopped: {}; putting the source back", stop.said);
-                let undone = self.undo(source, target, &done, &options).await;
+                let undone = put_back(source, target, &done, options.install_wait).await;
                 self.update(|p| {
                     p.standing = if stop.cancelled { Standing::Cancelled } else { Standing::Failed };
                     p.cancellable = false;
-                    p.error = Some(match &undone {
-                        Ok(()) => stop.said.clone(),
-                        Err(e) => format!("{} Then putting things back failed too: {e:#}", stop.said),
+                    p.source_resumed = undone.source == SourceAfter::Resumed;
+                    p.error = Some(if undone.problems.is_empty() {
+                        stop.said.clone()
+                    } else {
+                        format!("{} Then putting things back failed too: {}", stop.said, undone.problems.join(" "))
                     });
-                    p.message = match undone {
-                        Ok(()) => format!("Nothing moved. {} takes changes again, as before.", p.source),
-                        Err(_) => format!(
-                            "Nothing moved, but {} is still paused. Try the move again, or resume it from Settings.",
-                            p.source
-                        ),
-                    };
+                    p.message = undone.message(&p.source, &p.target);
                 });
             }
         }
@@ -317,10 +330,18 @@ impl Mover {
             )));
         }
         done.target_was_fenced = to["readOnly"].as_bool() == Some(true);
+        // A source paused before the move (by its admin, or by a move that was interrupted) stays paused
+        // if this one stops.
+        done.source_was_fenced = from["readOnly"].as_bool() == Some(true);
+        let max = to["maxImportBytes"].as_u64();
 
         self.enter(Step::FenceSource, options).await?;
-        done.source_fenced = true;
-        fence(source, true).await.map_err(|e| Stop::new(format!("{} could not pause changes: {e:#}", source.name)))?;
+        if !done.source_was_fenced {
+            done.source_fenced = true;
+            fence(source, true)
+                .await
+                .map_err(|e| Stop::new(format!("{} could not pause changes: {e:#}", source.name)))?;
+        }
 
         self.enter(Step::FenceTarget, options).await?;
         if !done.target_was_fenced {
@@ -330,8 +351,7 @@ impl Mover {
 
         self.enter(Step::Transfer, options).await?;
         done.sent = true;
-        self.transfer(source, target, options).await?;
-        done.accepted = true;
+        self.transfer(source, target, max, options).await?;
 
         self.enter(Step::Install, options).await?;
         self.wait_installed(target, options).await?;
@@ -363,7 +383,13 @@ impl Mover {
     }
 
     /// Stream a fresh snapshot from `source` into `target`.
-    async fn transfer(&self, source: &Endpoint, target: &Endpoint, options: &Options) -> Result<(), Stop> {
+    async fn transfer(
+        &self,
+        source: &Endpoint,
+        target: &Endpoint,
+        max: Option<u64>,
+        options: &Options,
+    ) -> Result<(), Stop> {
         let mut key = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
         let key = hex::encode(key);
@@ -390,13 +416,29 @@ impl Mover {
             .ok_or_else(|| Stop::new(format!("{} did not say how large the copy is.", source.name)))?;
         let sha =
             header(SHA_HEADER).ok_or_else(|| Stop::new(format!("{} did not name the copy's hash.", source.name)))?;
+        // Said before a byte goes: a target that refuses a copy too large for it may close the connection
+        // before its answer can be read.
+        if let Some(max) = max.filter(|max| total > *max) {
+            return Err(Stop::new(format!(
+                "This workspace's copy is {}, and {} takes at most {} in a move.",
+                in_words(total),
+                target.name,
+                in_words(max)
+            )));
+        }
         self.update(|p| {
             p.total = total;
             p.sent = 0;
         });
         let fail_half = (options.fail_at == Some(Step::Transfer)).then_some(total / 2);
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
-        let pump = self.pump(answer.into_body(), tx, fail_half);
+        let pump = async {
+            let pumped = self.pump(answer.into_body(), tx, fail_half).await;
+            if options.cancel_when_sent && pumped.is_ok() {
+                self.cancel();
+            }
+            pumped
+        };
         let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
         let headers = vec![
             ("content-type".into(), "application/octet-stream".into()),
@@ -408,15 +450,21 @@ impl Mover {
             let answer = send(target, "PUT", IMPORT, headers, StreamBody::new(stream)).await?;
             read_json(answer, STAGE_WAIT).await
         };
-        let (pumped, uploaded) = tokio::join!(pump, upload);
+        let (pumped, mut uploaded) = tokio::join!(pump, upload);
+        if options.lose_answer && matches!(uploaded, Ok((200, _))) {
+            uploaded = Err(anyhow!("the connection dropped (injected)"));
+        }
+        // A copy the target took is taken, cancelled or not. The next step stops a cancelled move, and
+        // putting things back then knows a copy may be in place there.
+        if matches!(uploaded, Ok((200, _))) {
+            return Ok(());
+        }
         if self.cancelled() {
             return Err(Stop { said: "The move was cancelled.".into(), cancelled: true });
         }
         // The target's own refusal says more than the broken stream it leaves behind.
         if let Ok((status, said)) = &uploaded {
-            if *status != 200 {
-                return Err(Stop::new(format!("{} refused the copy ({status}): {}", target.name, words(said))));
-            }
+            return Err(Stop::new(format!("{} refused the copy ({status}): {}", target.name, words(said))));
         }
         pumped?;
         uploaded?;
@@ -493,65 +541,204 @@ impl Mover {
             }
         }
     }
-
-    /// Put things back after a move that stopped before the point of no return.
-    async fn undo(&self, source: &Endpoint, target: &Endpoint, done: &Done, options: &Options) -> Result<()> {
-        let mut failed = Vec::new();
-        if done.sent {
-            // A copy that may be waiting there is dropped; one that may be in place is marked as the
-            // source's, so it stays read-only and is never taken for the live one. A target putting a copy
-            // in place is waited for first.
-            let _ = call(target, "DELETE", IMPORT, None).await;
-            if done.accepted {
-                // Marked only once nothing is waiting there: putting a waiting copy in place clears a mark.
-                let deadline = tokio::time::Instant::now() + options.install_wait;
-                let mut last = anyhow!("{} did not answer", target.name);
-                loop {
-                    match admin_state(target, &target.name).await {
-                        Ok(state) if state["pending"].as_bool() == Some(false) => match mark(target, source).await {
-                            Ok(()) => break,
-                            Err(e) => last = e,
-                        },
-                        Ok(_) => {
-                            let _ = call(target, "DELETE", IMPORT, None).await;
-                        }
-                        Err(e) => last = e,
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        failed.push(format!("{} could not be marked as not in use: {last:#}", target.name));
-                        break;
-                    }
-                    tokio::time::sleep(POLL).await;
-                }
-            }
-        }
-        if done.target_fenced && !done.accepted {
-            if let Err(e) = fence(target, false).await {
-                failed.push(format!("{} is still paused: {e:#}", target.name));
-            }
-        }
-        if done.source_fenced {
-            if let Err(e) = fence(source, false).await {
-                failed.push(format!("{} is still paused: {e:#}", source.name));
-            }
-        }
-        if failed.is_empty() {
-            Ok(())
-        } else {
-            Err(anyhow!(failed.join(" ")))
-        }
-    }
 }
 
 /// What a move has done so far, to undo it.
 #[derive(Default)]
 struct Done {
+    source_was_fenced: bool,
     source_fenced: bool,
     target_was_fenced: bool,
     target_fenced: bool,
+    /// The copy started on its way: from here on one may land in the target, whatever the mover heard.
     sent: bool,
-    accepted: bool,
     marked: bool,
+}
+
+/// How the source stands after a move was put back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceAfter {
+    /// It takes changes again.
+    Resumed,
+    /// It was paused before the move began, and stays so.
+    AsBefore,
+    /// It is still paused: the target could not be checked, or the fence would not come down.
+    Paused,
+}
+
+/// What putting things back did.
+struct Undone {
+    source: SourceAfter,
+    problems: Vec<String>,
+}
+
+impl Undone {
+    fn message(&self, source: &str, target: &str) -> String {
+        match self.source {
+            SourceAfter::Resumed if self.problems.is_empty() => {
+                format!("Nothing moved. {source} takes changes again, as before.")
+            }
+            SourceAfter::Resumed => {
+                format!("Nothing moved. {source} takes changes again, but {target} is still paused.")
+            }
+            SourceAfter::AsBefore => format!("Nothing moved. {source} stays paused, as it was before the move."),
+            SourceAfter::Paused => format!(
+                "Nothing moved, but {source} is still paused until {target} is checked. Resume from Settings to finish putting things back."
+            ),
+        }
+    }
+}
+
+/// What a move's target holds once nothing more can land in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// No workspace.
+    Nothing,
+    /// A copy marked as moved away: read-only for good, never taken for the live one.
+    Marked,
+    /// Workspaces of its own that take changes: nothing a move left there.
+    Own,
+}
+
+/// Wait until nothing more can land in a move's `target` (no copy being checked, none waiting), then mark
+/// a copy that landed as the source's, so it stays read-only. A copy only ever lands fenced
+/// (`install_pending`), and a move only sends to a home with no workspace or a marked one, so a fenced
+/// home holding unmarked workspaces holds the copy.
+async fn settle_target(source: &Endpoint, target: &Endpoint, wait: Duration) -> Result<Held> {
+    let started = tokio::time::Instant::now();
+    let hard = started + wait.max(STAGE_WAIT);
+    let mut deadline = started + wait;
+    let mut last = anyhow!("{} did not answer", target.name);
+    loop {
+        match admin_state(target, &target.name).await {
+            // Still checking a copy that may yet land: waited for, as long as it is checking.
+            Ok(state) if state["busy"].as_bool() == Some(true) => {
+                deadline = (tokio::time::Instant::now() + wait).min(hard);
+                last = anyhow!("{} was still checking a copy", target.name);
+            }
+            Ok(state) if state["pending"].as_bool() == Some(true) => {
+                // A copy waiting to be put in place is dropped, unless the target is putting it in place now.
+                let _ = call(target, "DELETE", IMPORT, None).await;
+                last = anyhow!("{} still had a copy waiting", target.name);
+            }
+            Ok(state) => {
+                let holds = state["workspaces"].as_array().is_some_and(|w| !w.is_empty());
+                if !holds {
+                    return Ok(Held::Nothing);
+                }
+                if state["movedTo"].is_object() {
+                    return Ok(Held::Marked);
+                }
+                if state["readOnly"].as_bool() != Some(true) {
+                    return Ok(Held::Own);
+                }
+                match mark(target, source).await {
+                    Ok(()) => return Ok(Held::Marked),
+                    Err(e) => last = e,
+                }
+            }
+            Err(e) => last = e,
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(last);
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Put things back after a move that stopped before the point of no return. The source takes changes
+/// again only once the target is known to hold no copy that could: never two writers.
+async fn put_back(source: &Endpoint, target: &Endpoint, done: &Done, wait: Duration) -> Undone {
+    let mut problems = Vec::new();
+    let held = if done.sent {
+        match settle_target(source, target, wait).await {
+            Ok(held) => Some(held),
+            Err(e) => {
+                problems.push(format!("{} could not be checked: {e:#}", target.name));
+                None
+            }
+        }
+    } else {
+        Some(Held::Nothing)
+    };
+    if done.target_fenced && held == Some(Held::Nothing) {
+        if let Err(e) = fence(target, false).await {
+            problems.push(format!("{} is still paused: {e:#}", target.name));
+        }
+    }
+    let source_after = if !done.source_fenced {
+        if done.source_was_fenced {
+            SourceAfter::AsBefore
+        } else {
+            SourceAfter::Resumed
+        }
+    } else if held.is_none() {
+        SourceAfter::Paused
+    } else {
+        match fence(source, false).await {
+            Ok(()) => SourceAfter::Resumed,
+            Err(e) => {
+                problems.push(format!("{} is still paused: {e:#}", source.name));
+                SourceAfter::Paused
+            }
+        }
+    };
+    Undone { source: source_after, problems }
+}
+
+/// How a move that was interrupted (the app quit, or putting things back could not finish) was sorted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Recovered {
+    /// The source was marked as moved: the target is opened, and the move is done.
+    Finished,
+    /// The source takes changes again, and the target holds nothing that could.
+    PutBack,
+}
+
+/// Sort out a move from `source` to `target` that stopped without finishing or being put back: finish it
+/// if the source is marked as moved, else settle the target and let the source take changes again.
+/// Nothing is unpaused while either home cannot be checked.
+pub async fn recover(source: &Endpoint, target: &Endpoint, wait: Duration) -> Result<Recovered> {
+    let from = admin_state(source, &source.name).await?;
+    if from["movedTo"].is_object() {
+        finish(target).await?;
+        return Ok(Recovered::Finished);
+    }
+    if from["pending"].as_bool() == Some(true) {
+        bail!("{} is still putting another copy in place. Try again in a moment.", source.name);
+    }
+    let held = settle_target(source, target, wait)
+        .await
+        .map_err(|e| anyhow!("{} could not be checked, so {} stays paused: {e:#}", target.name, source.name))?;
+    if held == Held::Nothing {
+        let to = admin_state(target, &target.name).await?;
+        if to["readOnly"].as_bool() == Some(true) {
+            fence(target, false).await?;
+        }
+    }
+    if from["readOnly"].as_bool() == Some(true) {
+        fence(source, false).await?;
+    }
+    Ok(Recovered::PutBack)
+}
+
+/// Let `source` take changes again without checking the move's target: for a target that is gone for
+/// good. The person is told what that risks before they ask for it.
+pub async fn resume_anyway(source: &Endpoint) -> Result<()> {
+    fence(source, false).await
+}
+
+fn in_words(bytes: u64) -> String {
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * MB;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024).max(1))
+    }
 }
 
 /// Open the target of a move whose source is marked as moved: the last step, again.

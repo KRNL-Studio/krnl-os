@@ -49,7 +49,7 @@ use tokio_tungstenite::tungstenite::Message;
 use url::{Host, Url};
 
 /// The commands the page may call, as build.rs's app manifest names them (a test keeps the two the same).
-pub const COMMANDS: [&str; 16] = [
+pub const COMMANDS: [&str; 18] = [
     "remote_home_save",
     "remote_home_redeem",
     "remote_home_forget",
@@ -66,6 +66,8 @@ pub const COMMANDS: [&str; 16] = [
     "remote_home_move_status",
     "remote_home_move_cancel",
     "remote_home_move_finish",
+    "remote_home_move_interrupted",
+    "remote_home_move_resume",
 ];
 
 /// The whole connection test, every request in it included.
@@ -1427,32 +1429,33 @@ pub async fn remote_home_socket_close(
 #[tauri::command]
 pub async fn remote_home_move(
     homes: State<'_, RemoteHomes>,
-    moving: State<'_, moving::Moving>,
+    moving: State<'_, Arc<moving::Moving>>,
     direction: moving::Direction,
     auth_ref: String,
     endpoint: String,
     name: String,
 ) -> Result<krnl_api::moves::client::Progress, String> {
     let remote = moving::remote(&homes, &auth_ref, &endpoint, &name).await?;
-    moving.start(direction, remote)
+    let journal = moving::Journal { direction, auth_ref, endpoint, name: remote.name.clone() };
+    moving.start(journal, remote)
 }
 
 #[tauri::command]
 pub async fn remote_home_move_status(
-    moving: State<'_, moving::Moving>,
+    moving: State<'_, Arc<moving::Moving>>,
 ) -> Result<Option<krnl_api::moves::client::Progress>, String> {
     Ok(moving.status())
 }
 
 #[tauri::command]
-pub async fn remote_home_move_cancel(moving: State<'_, moving::Moving>) -> Result<bool, String> {
+pub async fn remote_home_move_cancel(moving: State<'_, Arc<moving::Moving>>) -> Result<bool, String> {
     Ok(moving.cancel())
 }
 
 #[tauri::command]
 pub async fn remote_home_move_finish(
     homes: State<'_, RemoteHomes>,
-    moving: State<'_, moving::Moving>,
+    moving: State<'_, Arc<moving::Moving>>,
     direction: moving::Direction,
     auth_ref: String,
     endpoint: String,
@@ -1460,6 +1463,25 @@ pub async fn remote_home_move_finish(
 ) -> Result<(), String> {
     let remote = moving::remote(&homes, &auth_ref, &endpoint, &name).await?;
     moving.finish(direction, remote).await
+}
+
+/// A move that did not end (the app quit in the middle, or putting things back could not reach a home).
+#[tauri::command]
+pub async fn remote_home_move_interrupted(
+    moving: State<'_, Arc<moving::Moving>>,
+) -> Result<Option<moving::Interrupted>, String> {
+    Ok(moving.interrupted())
+}
+
+/// Sort out the move that did not end: finish it, or put both homes back. `anyway` lets the source take
+/// changes again without checking the other home, for one that is gone for good.
+#[tauri::command]
+pub async fn remote_home_move_resume(
+    homes: State<'_, RemoteHomes>,
+    moving: State<'_, Arc<moving::Moving>>,
+    anyway: bool,
+) -> Result<krnl_api::moves::client::Recovered, String> {
+    moving.resume(&homes, anyway).await
 }
 
 fn capability(origin: &str) -> CapabilityBuilder {
@@ -1470,12 +1492,12 @@ fn capability(origin: &str) -> CapabilityBuilder {
 }
 
 /// Keep the remote homes' state, and grant their commands to the main windows on this launch's loopback origin.
-/// `token` is the core's launch token, for moving this computer's home.
-pub fn install(app: &AppHandle, profile: &str, origin: &str, token: &str) -> tauri::Result<()> {
+/// `token` is the core's launch token and `db` its database, for moving this computer's home.
+pub fn install(app: &AppHandle, profile: &str, origin: &str, token: &str, db: &std::path::Path) -> tauri::Result<()> {
     app.manage(RemoteHomes::new(profile));
-    match moving::Moving::new(origin, token) {
+    match moving::Moving::new(origin, token, db) {
         Ok(moving) => {
-            app.manage(moving);
+            app.manage(Arc::new(moving));
         }
         Err(error) => tracing::warn!(%error, "moving a home is not available"),
     }

@@ -183,7 +183,7 @@ describe('moving a home', () => {
       root.render(<MoveDialog direction="away" servers={[vps]} onClose={() => {}} onOpen={opened} />),
     );
     await settle();
-    status = progress({ standing: 'failed', step: 'verify', error: 'The two copies differ.' });
+    status = progress({ standing: 'failed', step: 'verify', error: 'The two copies differ.', sourceResumed: true });
     await until(
       () =>
         document.body.textContent?.includes('The two copies differ. Nothing was lost: this Mac takes changes again.') ??
@@ -206,5 +206,54 @@ describe('moving a home', () => {
     await until(() => button('Open it there') !== undefined);
     await click(button('Open it there'));
     expect(opened).toHaveBeenCalledWith(vps);
+  });
+
+  test('a move that could not put things back never says this Mac takes changes again', async () => {
+    desktop();
+    status = progress({ standing: 'running', step: 'install' });
+    await act(async () =>
+      root.render(<MoveDialog direction="away" servers={[vps]} onClose={() => {}} onOpen={() => {}} />),
+    );
+    await settle();
+    status = progress({
+      standing: 'cancelled',
+      step: 'install',
+      error: 'The move was cancelled. Then putting things back failed too: Studio VPS could not be checked.',
+      message: 'Nothing moved, but this Mac is still paused until Studio VPS is checked.',
+      sourceResumed: false,
+    });
+    await until(() => document.body.textContent?.includes('could not be checked') ?? false);
+    expect(document.body.textContent).toContain('this Mac is still paused');
+    expect(document.body.textContent).not.toContain('takes changes again');
+  });
+
+  test('a move that did not end offers Resume, and Resume anyway only once the other home cannot be checked', async () => {
+    const { InterruptedNotice } = await import('@/pages/SettingsMoveWorkspace');
+    const resumes: unknown[] = [];
+    let refuse = true;
+    Object.assign(window, {
+      __KRNL_LOCAL__: { token: 't', windowLabel: 'main-0' },
+      __TAURI_INTERNALS__: {
+        invoke: (command: string, args?: Record<string, unknown>) => {
+          if (command !== 'remote_home_move_resume') return Promise.reject(new Error(`unexpected ${command}`));
+          resumes.push(args);
+          return refuse ? Promise.reject(new Error('Studio VPS could not be checked.')) : Promise.resolve('putBack');
+        },
+      },
+    });
+    const sorted = vi.fn();
+    const move = { direction: 'away' as const, source: 'this Mac', target: 'Studio VPS', endpoint: vps.endpointUrl };
+    await act(async () => root.render(<InterruptedNotice move={move} onSorted={sorted} />));
+    expect(document.body.textContent).toContain('changes are paused');
+    expect(button(/anyway/)).toBeUndefined();
+    await click(button('Resume'));
+    expect(resumes).toEqual([{ anyway: false }]);
+    expect(document.body.textContent).toContain('Studio VPS could not be checked.');
+    expect(sorted).not.toHaveBeenCalled();
+    refuse = false;
+    await click(button('Resume this Mac anyway'));
+    expect(resumes).toEqual([{ anyway: false }, { anyway: true }]);
+    expect(document.body.textContent).toContain('this Mac takes changes again');
+    expect(sorted).toHaveBeenCalled();
   });
 });

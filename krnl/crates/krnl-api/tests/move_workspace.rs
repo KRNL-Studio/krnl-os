@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use krnl_api::moves::client::{finish, Endpoint, Mover, Options, Standing, Step};
+use krnl_api::moves::client::{finish, recover, resume_anyway, Endpoint, Mover, Options, Recovered, Standing, Step};
 use krnl_store::test_support::{test_dir, TempDir};
 use serde_json::{json, Value};
 
@@ -115,9 +115,24 @@ impl Core {
 
 /// One plain HTTP request; the status and the JSON answer.
 async fn http(url: &url::Url, method: &str, path: &str, bearer: Option<&str>, body: Option<Value>) -> (u16, Value) {
+    let body = body.map(|b| bytes::Bytes::from(b.to_string()));
+    let headers: Vec<(&str, String)> =
+        if body.is_some() { vec![("content-type", "application/json".into())] } else { Vec::new() };
+    try_http(url, method, path, bearer, &headers, body.unwrap_or_default()).await.expect("the core answers")
+}
+
+/// One request with these headers and body, or why it got no answer (a core that is starting again).
+async fn try_http(
+    url: &url::Url,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    headers: &[(&str, String)],
+    body: bytes::Bytes,
+) -> Result<(u16, Value), Box<dyn std::error::Error + Send + Sync>> {
     use http_body_util::BodyExt as _;
-    let stream = tokio::net::TcpStream::connect((url.host_str().unwrap(), url.port().unwrap())).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await.unwrap();
+    let stream = tokio::net::TcpStream::connect((url.host_str().unwrap(), url.port().unwrap())).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
     tokio::spawn(conn);
     let mut req = hyper::Request::builder()
         .method(method)
@@ -126,17 +141,13 @@ async fn http(url: &url::Url, method: &str, path: &str, bearer: Option<&str>, bo
     if let Some(bearer) = bearer {
         req = req.header("authorization", format!("Bearer {bearer}"));
     }
-    let body = match body {
-        Some(b) => {
-            req = req.header("content-type", "application/json");
-            bytes::Bytes::from(b.to_string())
-        }
-        None => bytes::Bytes::new(),
-    };
-    let res = sender.send_request(req.body(http_body_util::Full::new(body)).unwrap()).await.unwrap();
+    for (name, value) in headers {
+        req = req.header(*name, value);
+    }
+    let res = sender.send_request(req.body(http_body_util::Full::new(body))?).await?;
     let status = res.status().as_u16();
-    let bytes = res.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    let bytes = res.into_body().collect().await?.to_bytes();
+    Ok((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
 }
 
 async fn rpc(url: &url::Url, bearer: &str, kind: &str, path: &str, args: Value) -> (u16, Value) {
@@ -361,12 +372,50 @@ async fn fails_safely(p: &Pair, step: Step, n: usize) {
     if step <= Step::Transfer && target_before["readOnly"] == false {
         assert_eq!(server["readOnly"], false, "{step:?}: the server is as it was");
         assert_eq!(server["workspaces"].as_array().map(Vec::len), Some(0), "{step:?}");
-    } else {
+    } else if step >= Step::Verify {
+        // The copy was in place: it is kept, read-only and marked as the laptop's.
         assert_eq!(server["readOnly"], true, "{step:?}: {server}");
         assert_eq!(server["movedTo"]["name"], "this Mac", "{step:?}: {server}");
-        assert!(!writes(&p.server.url, &p.device, &p.ws, "On a copy given up on").await, "{step:?}");
     }
-    assert_eq!(server["pending"], false, "{step:?}");
+    one_writer(p).await;
+}
+
+/// Never two writers: the laptop takes writes, and the server either holds nothing and is as it was, or
+/// holds a copy that is read-only and marked as the laptop's. Either way, a later move may go there.
+async fn one_writer(p: &Pair) {
+    let server = settled(&p.server.url, &p.device).await;
+    assert!(writes(&p.laptop.url, LAPTOP_TOKEN, &p.ws, "The one writer").await, "{server}");
+    let holds = server["workspaces"].as_array().is_some_and(|w| !w.is_empty());
+    if holds {
+        assert_eq!(
+            (server["readOnly"].as_bool(), server["movedTo"]["name"].as_str()),
+            (Some(true), Some("this Mac")),
+            "{server}"
+        );
+        assert!(!writes(&p.server.url, &p.device, &p.ws, "On a copy given up on").await, "{server}");
+        // Its fence cannot be lifted, so no admin makes a second writer of it.
+        let (status, said) =
+            http(&p.server.url, "POST", "/api/admin/fence", Some(&p.device), Some(json!({ "readOnly": false }))).await;
+        assert_eq!((status, said["error"].as_str()), (409, Some("moved")), "{said}");
+    }
+    assert_eq!(server["canReceive"], true, "a later move may go there: {server}");
+}
+
+/// The server's move state once nothing more can land in it: no copy being checked and none waiting.
+async fn settled(url: &url::Url, bearer: &str) -> Value {
+    let settled = async {
+        loop {
+            if let Ok((200, said)) =
+                try_http(url, "GET", "/api/admin/move", Some(bearer), &[], Default::default()).await
+            {
+                if said["busy"] == false && said["pending"] == false {
+                    return said;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), settled).await.expect("the server settles")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -447,13 +496,12 @@ async fn a_cancelled_move_puts_the_laptop_back() {
     let server = state(&p.server.url, &p.device).await;
     assert_eq!((server["readOnly"].as_bool(), server["workspaces"].as_array().map(Vec::len)), (Some(false), Some(0)));
 
-    // Cancelled while the server puts the copy in place: that copy stays read-only, marked as the laptop's.
+    // Cancelled while the server puts the copy in place: that copy is dropped before it lands, or stays
+    // read-only, marked as the laptop's.
     let ended = cancel_at(&p, Step::Install).await;
     assert_eq!(ended.standing, Standing::Cancelled, "{ended:?}");
-    assert!(writes(&p.laptop.url, LAPTOP_TOKEN, &p.ws, "after another cancel").await);
-    let server = state(&p.server.url, &p.device).await;
-    assert_eq!((server["readOnly"].as_bool(), server["movedTo"]["name"].as_str()), (Some(true), Some("this Mac")));
-    assert!(!writes(&p.server.url, &p.device, &p.ws, "on the copy given up on").await);
+    assert!(ended.source_resumed, "{ended:?}");
+    one_writer(&p).await;
 
     // A finished move cannot be cancelled after the fact.
     let mover = Mover::new();
@@ -462,14 +510,142 @@ async fn a_cancelled_move_puts_the_laptop_back() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_the_server_took_is_settled_even_when_the_mover_did_not_hear_it() {
+    let p = pair("late", &[]).await;
+    // Cancelled once every byte is sent, while the server still checks the copy: the copy it takes is
+    // marked as the laptop's, or dropped before it lands.
+    let ended = p.move_away(Options { cancel_when_sent: true, ..quick() }).await;
+    assert_eq!(ended.standing, Standing::Cancelled, "{ended:?}");
+    assert!(ended.source_resumed, "{ended:?}");
+    assert!(ended.message.contains("takes changes again"), "{ended:?}");
+    one_writer(&p).await;
+
+    // The server's answer is lost after it took the copy: the same.
+    let ended = p.move_away(Options { lose_answer: true, ..quick() }).await;
+    assert_eq!(ended.standing, Standing::Failed, "{ended:?}");
+    assert!(ended.source_resumed, "{ended:?}");
+    one_writer(&p).await;
+
+    // And a move still goes through afterwards.
+    let done = p.move_away(quick()).await;
+    assert_eq!(done.standing, Standing::Done, "{done:?}");
+}
+
+/// Start a move, and stop the mover dead once it reaches `step`, as quitting the app would.
+async fn interrupt_at(p: &Pair, step: Step) {
+    let mover = Arc::new(Mover::new());
+    let (laptop, server) = (p.laptop_end(), p.server_end());
+    let running = {
+        let mover = mover.clone();
+        tokio::spawn(async move { mover.run(&laptop, &server, Options { pause_at: Some(step), ..quick() }).await })
+    };
+    let reached = async {
+        while mover.progress().step != step {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), reached).await.expect("the move reaches the step");
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_the_app_quit_in_the_middle_of_is_sorted_out_after() {
+    let p = pair("recover", &[]).await;
+    let wait = Duration::from_secs(60);
+
+    // Stopped with both paused, before the copy went: both take writes again.
+    interrupt_at(&p, Step::Transfer).await;
+    assert!(!writes(&p.laptop.url, LAPTOP_TOKEN, &p.ws, "while paused").await);
+    assert_eq!(recover(&p.laptop_end(), &p.server_end(), wait).await.unwrap(), Recovered::PutBack);
+    let server = state(&p.server.url, &p.device).await;
+    assert_eq!((server["readOnly"].as_bool(), server["workspaces"].as_array().map(Vec::len)), (Some(false), Some(0)));
+    one_writer(&p).await;
+
+    // Stopped while the server puts the copy in place: that copy is marked as the laptop's first.
+    interrupt_at(&p, Step::Install).await;
+    assert!(!writes(&p.laptop.url, LAPTOP_TOKEN, &p.ws, "while paused").await);
+    assert_eq!(recover(&p.laptop_end(), &p.server_end(), wait).await.unwrap(), Recovered::PutBack);
+    one_writer(&p).await;
+
+    // Stopped past the point of no return: the move is finished.
+    let stopped = p.move_away(Options { fail_at: Some(Step::Open), ..quick() }).await;
+    assert_eq!(stopped.standing, Standing::Unfinished, "{stopped:?}");
+    assert_eq!(recover(&p.laptop_end(), &p.server_end(), wait).await.unwrap(), Recovered::Finished);
+    assert!(writes(&p.server.url, &p.device, &p.ws, "server").await);
+    assert!(!writes(&p.laptop.url, LAPTOP_TOKEN, &p.ws, "laptop").await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_cannot_be_checked_keeps_the_laptop_paused() {
+    let mut p = pair("unreachable", &[]).await;
+    // The server goes away once the copy is on its way: nobody can say whether it holds a copy, so the
+    // laptop stays paused rather than risk two writers.
+    let mover = Arc::new(Mover::new());
+    let (laptop, server) = (p.laptop_end(), p.server_end());
+    let running = {
+        let mover = mover.clone();
+        let options = Options { pause_at: Some(Step::Install), install_wait: Duration::from_secs(2), ..quick() };
+        tokio::spawn(async move { mover.run(&laptop, &server, options).await })
+    };
+    let reached = async {
+        while mover.progress().step != Step::Install {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), reached).await.expect("the move reaches the step");
+    p.server.child.kill().unwrap();
+    p.server.child.wait().unwrap();
+    assert!(mover.cancel());
+    let ended = running.await.unwrap();
+    assert_eq!(ended.standing, Standing::Cancelled, "{ended:?}");
+    assert!(!ended.source_resumed, "{ended:?}");
+    assert!(ended.message.contains("still paused until the VPS is checked"), "{ended:?}");
+    assert!(!writes(&p.laptop.url, LAPTOP_TOKEN, &p.ws, "while the server is away").await);
+    // Resuming while it is still away changes nothing.
+    assert!(recover(&p.laptop_end(), &p.server_end(), Duration::from_secs(1)).await.is_err());
+    assert!(!writes(&p.laptop.url, LAPTOP_TOKEN, &p.ws, "while the server is away").await);
+    // Once it is back, resuming sorts it out.
+    p.server.restart();
+    assert_eq!(recover(&p.laptop_end(), &p.server_end(), Duration::from_secs(60)).await.unwrap(), Recovered::PutBack);
+    one_writer(&p).await;
+    // And a person who knows the server is gone for good can resume the laptop alone.
+    let (status, said) =
+        http(&p.laptop.url, "POST", "/api/admin/fence", Some(LAPTOP_TOKEN), Some(json!({ "readOnly": true }))).await;
+    assert_eq!(status, 200, "{said}");
+    assert!(!writes(&p.laptop.url, LAPTOP_TOKEN, &p.ws, "paused").await);
+    resume_anyway(&p.laptop_end()).await.unwrap();
+    assert!(writes(&p.laptop.url, LAPTOP_TOKEN, &p.ws, "resumed alone").await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_takes_only_what_its_limit_and_its_admins_allow() {
-    // Too large for the server: refused as it arrives, and the laptop takes writes again.
+    // Too large for the server: the mover says so before a byte goes, and the laptop takes writes again.
     let p = pair("limit", &[("KRNL_MAX_IMPORT_BYTES", "4096")]).await;
+    assert_eq!(state(&p.server.url, &p.device).await["maxImportBytes"], 4096);
     let stopped = p.move_away(quick()).await;
     assert_eq!(stopped.standing, Standing::Failed);
-    assert!(stopped.error.as_deref().unwrap().contains("413"), "{stopped:?}");
+    assert!(stopped.error.as_deref().unwrap().contains("the VPS takes at most 4 KB in a move"), "{stopped:?}");
+    assert!(stopped.source_resumed, "{stopped:?}");
     assert!(writes(&p.laptop.url, LAPTOP_TOKEN, &p.ws, "kept").await);
     assert_eq!(state(&p.server.url, &p.device).await["readOnly"], false);
+    // A sender that does not ask first is refused by the server itself, before it reads the copy.
+    let headers = [
+        ("content-type", "application/octet-stream".to_owned()),
+        ("x-krnl-snapshot-key", random_hex()),
+        ("x-krnl-snapshot-sha256", random_hex()),
+    ];
+    let (status, said) = try_http(
+        &p.server.url,
+        "PUT",
+        "/api/admin/move/import",
+        Some(&p.device),
+        &headers,
+        bytes::Bytes::from(vec![0u8; 5000]),
+    )
+    .await
+    .unwrap();
+    assert_eq!((status, said["error"].as_str()), (413, Some("too_large")), "{said}");
 
     // Someone invited without admin rights cannot move a workspace in.
     let member = invite(&p.server, false).await;
