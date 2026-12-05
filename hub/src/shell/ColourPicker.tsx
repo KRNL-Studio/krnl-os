@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type KeyboardEvent } from 'react';
 import { Check } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -32,35 +32,48 @@ export function ColourPicker({ value, onChange, disabled }: { value: string; onC
     setGiven(value);
     setChosen(value);
   }
+  const pick = (c: string) => {
+    if (c === chosen.toLowerCase()) return;
+    setChosen(c);
+    const saving = onChange(c);
+    if (saving instanceof Promise)
+      saving.then(
+        () => flash(),
+        (e: unknown) => {
+          setChosen(value);
+          toast.error(errorText(e));
+        },
+      );
+  };
+  const at = (PROJECT_COLOURS as readonly string[]).indexOf(chosen.toLowerCase());
+  // A radio group is one Tab stop: the chosen swatch (or the first) takes focus, and the arrows move and pick (spec 3.7).
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (!step || disabled) return;
+    e.preventDefault();
+    const next = (Math.max(at, 0) + step + PROJECT_COLOURS.length) % PROJECT_COLOURS.length;
+    pick(PROJECT_COLOURS[next]);
+    e.currentTarget.querySelectorAll<HTMLElement>('[role=radio]')[next]?.focus();
+  };
   return (
     <div className="flex items-center gap-2">
       <Saved shown={saved} />
-      <div role="radiogroup" aria-label="Colour" className="flex flex-wrap gap-0.5 max-md:grid max-md:grid-cols-4">
+      <div role="radiogroup" aria-label="Colour" onKeyDown={onKeyDown} className="flex flex-wrap gap-0.5 max-md:grid max-md:grid-cols-4">
         {PROJECT_COLOURS.map((c, i) => {
-          const on = chosen.toLowerCase() === c;
+          const on = i === at;
           return (
             <Hint key={c} label={COLOUR_NAMES[i]}>
               <Button
+                type="button"
                 variant="ghost"
                 size="icon-sm"
                 role="radio"
                 aria-checked={on}
                 aria-label={COLOUR_NAMES[i]}
+                tabIndex={on || (at < 0 && i === 0) ? 0 : -1}
                 disabled={disabled}
                 className={cn('relative', on && 'bg-fill-selected')}
-                onClick={() => {
-                  if (on) return;
-                  setChosen(c);
-                  const saving = onChange(c);
-                  if (saving instanceof Promise)
-                    saving.then(
-                      () => flash(),
-                      (e: unknown) => {
-                        setChosen(value);
-                        toast.error(errorText(e));
-                      },
-                    );
-                }}
+                onClick={() => pick(c)}
               >
                 <CrumbMark colour={c} className="size-4" />
                 {on && <Check className="absolute size-2.5 text-foreground" strokeWidth={3} aria-hidden />}

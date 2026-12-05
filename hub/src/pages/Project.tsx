@@ -176,7 +176,8 @@ function Overview() {
                 count={issues.length}
                 empty={!issues.length}
                 action={
-                  <Button variant="ghost" size="sm" render={<Link to={`${base}/issues`} />}>
+                  // Its label ends where the rows' and the activity's text ends, not 8 px short of it.
+                  <Button variant="ghost" size="sm" className="-mr-2" render={<Link to={`${base}/issues`} />}>
                     All issues <ArrowRight aria-hidden />
                   </Button>
                 }

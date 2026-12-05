@@ -819,7 +819,7 @@ function WorkspaceKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.ke
       <QueryState
         data={keys}
         skeleton={<ListSkeleton density="compact" rows={2} trailingColumns={['120px']} />}
-        empty={<p className="text-sm text-muted-foreground">For a bot or a script that runs off any device.</p>}
+        empty={<p className="text-sm text-muted-foreground">No keys for bots or scripts yet</p>}
       >
         {(all) => (
           <List aria-label="Workspace API keys" density="compact" columns={[]} trailingColumns={['120px']}>

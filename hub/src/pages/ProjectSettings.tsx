@@ -10,6 +10,7 @@ import type { FunctionReturnType } from 'convex/server';
 import { Button } from '@/components/ui/button';
 import { List, ListRow } from '@/components/ui/list-row';
 import { ListSkeleton } from '@/components/ui/skeleton';
+import { Empty } from '@/components/ui/empty';
 import { Toolbar } from '@/components/ui/toolbar';
 import { PageHeader } from '@/shell/PageHeader';
 import { QueryState } from '@/shell/QueryState';
@@ -165,7 +166,7 @@ function Tools({ projectId, root }: { projectId: Id<'projects'>; root: string })
   const w = useWorkspace();
   const { perms } = useProject(projectId)!;
   const tools = useProjectTools(projectId, root, perms, isAdmin(w));
-  if (!tools.length) return <p className="text-sm text-muted-foreground">No tools here for you.</p>;
+  if (!tools.length) return <Empty line="No tools to set up here" texture={false} />;
   return (
     <SettingsGroup>
       {tools.map((t) => (
@@ -177,17 +178,12 @@ function Tools({ projectId, root }: { projectId: Id<'projects'>; root: string })
 
 /** One tool: its state in one line, and Set up, Manage or Open (copy rule 4). */
 function ToolRow({ tool: t }: { tool: ToolState }) {
-  const Icon = t.icon;
   const state = t.on === undefined ? ' ' : t.on ? (t.detail ? `On: ${t.detail}` : 'On') : 'Not set up';
   const action = t.on === undefined ? null : t.on ? (t.canManage ? 'Manage' : 'Open') : t.canManage ? 'Set up' : null;
   return (
     <SettingsRow
-      title={
-        <span className="flex items-center gap-2">
-          <Icon className="size-4 text-faint-foreground" aria-hidden />
-          {t.label}
-        </span>
-      }
+      title={t.label}
+      icon={t.icon}
       description={<span className="block truncate">{state}</span>}
     >
       {action && (

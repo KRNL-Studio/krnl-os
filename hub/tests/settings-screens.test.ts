@@ -23,7 +23,8 @@ vi.mock('sonner', () => ({ toast }));
 
 const { settingsTabs } = await import('../src/pages/Settings');
 const { projectSettingsTabs } = await import('../src/pages/ProjectSettings');
-const { AutosaveInput, SAVED_MS } = await import('../src/pages/SettingsSection');
+const { AutosaveInput, SAVED_MS, SettingsFrame, SettingsGroup, SettingsRow } = await import('../src/pages/SettingsSection');
+const { MemoryRouter } = await import('react-router');
 const { ColourPicker, cleanKey, COLOUR_NAMES } = await import('../src/shell/ColourPicker');
 const { colourFor } = await import('../src/shell/NewProjectDialog');
 const { PROJECT_COLOURS } = await import('../src/shell/projectColour');
@@ -179,4 +180,32 @@ test('the colour swatches are a radio group that picks one colour', async () => 
   expect(radios[0].getAttribute('aria-checked')).toBe('false');
   // No promise came back, so this is a form picking, not a setting saving.
   expect(host.textContent).not.toContain('Saved');
+  // In a form a swatch only picks: it never submits.
+  expect(radios.every((r) => r.type === 'button')).toBe(true);
+});
+
+test('the colour swatches are one Tab stop, and the arrows move and pick', async () => {
+  const onChange = vi.fn();
+  await act(() => root.render(createElement(ColourPicker, { value: PROJECT_COLOURS[7], onChange })));
+  const radios = () => [...host.querySelectorAll('[role="radio"]')] as HTMLButtonElement[];
+  expect(radios().map((r) => r.tabIndex)).toEqual([-1, -1, -1, -1, -1, -1, -1, 0]);
+  const group = host.querySelector('[role="radiogroup"]')!;
+  await act(() => group.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
+  // From the last it wraps to the first, picks it and moves focus there.
+  expect(onChange).toHaveBeenLastCalledWith(PROJECT_COLOURS[0]);
+  expect(radios()[0].getAttribute('aria-checked')).toBe('true');
+  expect(radios()[0].tabIndex).toBe(0);
+  expect(document.activeElement).toBe(radios()[0]);
+  await act(() => group.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })));
+  expect(onChange).toHaveBeenLastCalledWith(PROJECT_COLOURS[7]);
+});
+
+test('a settings page starts its first group at the top of the content, with no margin above it', async () => {
+  const row = createElement(SettingsRow, { title: 'Name' });
+  const frame = createElement(SettingsFrame, { title: 'General', nav: null }, createElement(SettingsGroup, null, row));
+  await act(() => root.render(createElement(MemoryRouter, null, frame)));
+  const group = host.querySelector('[data-slot="settings-group"]')!;
+  // `first:mt-0` only holds when the group is its box's first child; the title sits outside that box.
+  expect(group.parentElement!.firstElementChild).toBe(group);
+  expect(group.parentElement!.querySelector('h1')).toBeNull();
 });

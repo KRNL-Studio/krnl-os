@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import { ChevronRight, CircleHelp } from 'lucide-react';
+import { ChevronRight, CircleHelp, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -69,7 +69,8 @@ export function SettingsFrame({ nav, title, children }: { nav: ReactNode; title:
         {nav}
         <div data-slot="settings-content" className="min-w-0 max-w-160 flex-1">
           <h1 className="type-title mb-6 max-md:hidden">{title}</h1>
-          {children}
+          {/* Its own box, so the first group is `first:` and starts at the top on a phone, where the title is hidden. */}
+          <div>{children}</div>
         </div>
       </div>
     </PageBody>
@@ -126,6 +127,7 @@ export function SettingsList({ title, count, action, empty, children }: { title?
  */
 export function SettingsRow({
   title,
+  icon: Icon,
   description,
   help,
   htmlFor,
@@ -135,6 +137,8 @@ export function SettingsRow({
   className,
 }: {
   title: ReactNode;
+  /** A 16 px text-4 icon before the name and the description, which both line up after it. */
+  icon?: LucideIcon;
   description?: ReactNode;
   help?: string;
   htmlFor?: string;
@@ -147,6 +151,7 @@ export function SettingsRow({
   return (
     <div data-slot="settings-row" className={cn('border-border py-2.5 not-first:border-t', className)}>
       <div className={cn('flex min-h-9 items-center gap-4', wide && 'max-md:flex-col max-md:items-stretch max-md:gap-2')}>
+        {Icon && <Icon className="size-4 shrink-0 self-start mt-px -mr-1 text-faint-foreground" aria-hidden />}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1">
             <Name htmlFor={htmlFor} className="text-sm text-foreground">
