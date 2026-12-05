@@ -13,6 +13,7 @@ import { LinkedViewBoundary } from './LinkedViewBoundary';
 import { mention } from './mention';
 import { ViewSkeleton } from '@/databases/ViewSkeleton';
 import { DatabaseView, type DatabaseData } from '@/databases/DatabasePage';
+import { useSelectedTabInView } from '@/databases/tabsInView';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -123,6 +124,7 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
     config: string;
     data: DatabaseData & { status: string };
   }>();
+  const tabStrip = useSelectedTabInView<HTMLDivElement>(block.props.viewId);
   // Preserve the controls while a block-local configuration query refreshes.
   // A denied/deleted result replaces the snapshot immediately; a new source never reuses it.
   if (
@@ -226,7 +228,10 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
                       })
                     }
                   >
-                    {view.name} · {view.type}
+                    {view.name}
+                    {view.name.toLowerCase() !== view.type && (
+                      <span className="font-normal text-subtle-foreground">{view.type}</span>
+                    )}
                   </Button>
                 ))}
               </div>
@@ -286,6 +291,7 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
           className="min-w-0"
         >
           <TabsList
+            ref={tabStrip}
             variant="line"
             aria-label="Database views"
             className="max-w-full justify-start overflow-x-auto [scrollbar-width:none] group-data-horizontal/tabs:h-9"

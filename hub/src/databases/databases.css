@@ -101,6 +101,7 @@
   .db-page-body { padding: 16px 16px 48px; }
   /* One 44 px row that never wraps: the tabs scroll in what the tools leave. */
   .db-viewbar { height: var(--h-44); gap: 4px; }
+  .db-viewbar-lead [role='tablist'] { mask-image: linear-gradient(to right, var(--foreground) calc(100% - 16px), transparent); }
   .db-tools { gap: 0; }
   .db-search-field { width: 9rem; }
   .db-search-field input { height: var(--h-44); }
@@ -653,9 +654,11 @@
 .db-linked-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .db-linked-title {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 45%;
   font-size: var(--text-base);
   font-weight: 600;
   color: var(--foreground);
@@ -675,6 +678,7 @@
 .db-linked-picker-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .db-linked-choice {
   display: grid;
+  justify-content: stretch;
   justify-items: start;
   gap: 2px;
   height: auto;

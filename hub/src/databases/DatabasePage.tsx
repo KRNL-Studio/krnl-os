@@ -75,6 +75,7 @@ import {
   DATABASE_NAME_MAX,
 } from '../../shared/databases';
 import './databases.css';
+import { useSelectedTabInView } from './tabsInView';
 import { composing } from '@/lib/keys';
 import { cn } from '@/lib/utils';
 
@@ -191,6 +192,7 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
   const [newType, setNewType] = useState<ViewType | 'form'>('table');
   const saveView = useMutation(api.databases.saveView);
   const w = useWorkspace();
+  const tabStrip = useSelectedTabInView<HTMLDivElement>(viewId ?? data?.views[0]?._id);
   if (!data) return <DatabaseLoading />;
   const { database, views, canEdit } = data;
   const view = views.find((v) => v._id === viewId) ?? views[0];
@@ -215,6 +217,7 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
     <>
       <Tabs value={view?._id ?? ''} onValueChange={(next) => setViewId(String(next))} className="min-w-0">
         <TabsList
+          ref={tabStrip}
           variant="line"
           aria-label="Database views"
           className="max-w-full justify-start overflow-x-auto [scrollbar-width:none] group-data-horizontal/tabs:h-9"
