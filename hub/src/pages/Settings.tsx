@@ -35,6 +35,7 @@ import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/s
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportRow } from '@/export/ExportCard';
 import { ImportRow } from '@/export/ImportCard';
+import { LocalRunner } from '@/agents/LocalRunner';
 import { SettingsArchive } from '@/pages/SettingsArchive';
 import { WorkspaceRules } from '@/rules/WorkingRules';
 import { DeleteAccount, DeleteWorkspace } from '@/pages/SettingsDeletion';
@@ -690,6 +691,7 @@ function Keys({ onConnect }: { onConnect: () => void }) {
   const named = [...(devices ?? []).map((k) => ({ id: k._id, name: k.label, live: !k.revoked })), ...(scoped ?? []).map((k) => ({ id: k._id, name: k.name, live: !k.revoked }))];
   return (
     <>
+      <LocalRunner />
       <DeviceKeys keys={devices} ticks={ticks((devices ?? []).filter((k) => !k.revoked).map((k) => k._id))} onConnect={onConnect} />
       {owner && <WorkspaceKeys keys={scoped} ticks={ticks((scoped ?? []).filter((k) => !k.revoked).map((k) => k._id))} />}
       <KeysBar chosen={named.filter((k) => k.live && checked.has(k.id))} onClear={clear} />

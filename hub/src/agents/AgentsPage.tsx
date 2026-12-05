@@ -24,6 +24,7 @@ import { askAgainFor, useSkippedAgents } from '@/chat/confirmAgents';
 import { foldIdle } from '../../shared/agents';
 import { SummonDialog } from './SummonDialog';
 import { ConnectDevice } from './ConnectDevice';
+import { LocalRunner } from './LocalRunner';
 import { NewAgent } from './NewAgent';
 import { HeldRuns } from './DeviceRunLimits';
 import { DevicesSection } from './Devices';
@@ -185,10 +186,16 @@ export function AgentsPage() {
       {/* With nothing at all the Empty's one action is the page: the header keeps no duplicate of it. */}
       <PageHeader trail={[{ label: 'Agents' }]} actions={nothing ? undefined : actions} />
       {nothing ? (
-        <Empty
-          line="No devices connected"
-          action={admin ? { label: 'Connect a device', icon: Laptop, onClick: () => setConnect(true) } : undefined}
-        />
+        <>
+          {/* On the desktop app's own core, krnld can run agents here with one click: that comes first. */}
+          <PageBody width="list" className="pb-0 empty:hidden">
+            <LocalRunner layout="page" />
+          </PageBody>
+          <Empty
+            line="No devices connected"
+            action={admin ? { label: 'Connect a device', icon: Laptop, onClick: () => setConnect(true) } : undefined}
+          />
+        </>
       ) : (
         <PageBody width="list" className="agents-page">
           {loading ? (
@@ -286,6 +293,7 @@ export function AgentsPage() {
                   ))}
                 </List>
               </PageSection>
+              <LocalRunner layout="page" />
               <DevicesSection devices={devices} policies={policies} members={members ?? []} now={now} />
               <HeldRuns key={w.workspace._id} workspaceId={w.workspace._id} />
             </>
