@@ -12,12 +12,13 @@ import { ConvexProviderWithAuthKit } from '../ConvexProviderWithAuthKit';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Logo } from '@/shell/Logo';
+import { AuthFrame, AuthHeading, authLinkClass } from '@/shell/AuthFrame';
 import { clearActiveHomeClient, setActiveHomeClient } from './active';
 import { clientFor, homesEnabled, pageHomes, remoteAuth, type HomeEnv, type RemoteAuth } from './connection';
 import { bindHistory, HomesContext, switchHome, useActiveHome, useSwitcherDocked } from './context';
 import { HostBadge } from './HomeBadge';
 import { HomeSwitcher } from './HomeSwitcher';
+import { CloudSignIn } from './CloudSignIn';
 import { LOCAL_HOME, type HomeRegistry } from './registry';
 import { LOCAL_HOME_ID, isRemote, type WorkspaceHome } from './types';
 
@@ -222,66 +223,79 @@ export function HomeGate({
 
   const asksToken = state.status === 'needs-token' || state.status === 'auth-invalid';
 
+  // The screens around the app share one frame (spec 7, Welcome and first run): the chrome ground with the texture,
+  // the mark, a 28/600 title, one muted line, and what the screen asks in the 400 px column.
   return (
-    <div className="flex min-h-dvh flex-col bg-sidebar md:p-2">
-      <main
-        className="relative flex flex-1 flex-col items-center justify-center bg-background px-4 py-16 md:rounded-xl md:shadow-panel"
-        data-home-gate={state.status}
-      >
-        <div className="w-full max-w-sm text-center">
-          <Logo className="mx-auto mb-6 size-11" />
-          <h1 className="flex items-center justify-center gap-2 text-2xl leading-tight font-semibold">
-            {home.name} <HostBadge hostType={home.hostType} />
-          </h1>
-          <p className="mt-1 font-mono text-xs text-muted-foreground">{home.endpointUrl}</p>
-          {state.status === 'checking' && (
-            <p className="mt-6 text-base text-muted-foreground" role="status">
-              Connecting…
+    <AuthFrame className="text-center">
+      <div data-home-gate={state.status}>
+        <AuthHeading
+          title={
+            <span className="inline-flex items-center gap-2">
+              {home.name} <HostBadge hostType={home.hostType} />
+            </span>
+          }
+        >
+          <span className="font-mono text-xs text-subtle-foreground">{home.endpointUrl}</span>
+        </AuthHeading>
+        {state.status === 'checking' && (
+          <p className="mt-8 text-base text-muted-foreground" role="status">
+            Connecting to {home.name}
+          </p>
+        )}
+        {state.status === 'offline' && (
+          <div className="mt-8 grid gap-3">
+            <p className="text-base text-muted-foreground" role="status">
+              {state.message}
             </p>
-          )}
-          {state.status === 'offline' && (
-            <div className="mt-6 grid gap-3">
-              <p className="text-base text-muted-foreground" role="status">
-                {state.message}
+            <Button type="button" variant="secondary" size="lg" className="w-full" onClick={() => void retry()} disabled={busy}>
+              Try again
+            </Button>
+          </div>
+        )}
+        {asksToken && (
+          <form className="mt-8 grid gap-2 text-left" onSubmit={saveToken}>
+            <Label htmlFor="gate-token">{state.status === 'auth-invalid' ? 'New bearer token' : 'Bearer token'}</Label>
+            <Input
+              id="gate-token"
+              type="password"
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+              className="h-9 font-mono"
+            />
+            <p className="text-xs text-muted-foreground">
+              {state.status === 'auth-invalid'
+                ? 'The server no longer accepts the token saved for it. The new one replaces it in your keychain.'
+                : 'This home has no token saved on this device.'}
+            </p>
+            {error && (
+              <p role="alert" className="text-sm text-danger-fg">
+                {error}
               </p>
-              <Button type="button" variant="secondary" onClick={() => void retry()} disabled={busy}>
-                {busy ? 'Connecting…' : 'Try again'}
-              </Button>
-            </div>
-          )}
-          {asksToken && (
-            <form className="mt-7 grid gap-2 text-left" onSubmit={saveToken}>
-              <Label htmlFor="gate-token">{state.status === 'auth-invalid' ? 'New bearer token' : 'Bearer token'}</Label>
-              <Input
-                id="gate-token"
-                type="password"
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-                autoComplete="off"
-                spellCheck={false}
-                className="font-mono"
-              />
-              <p className="text-sm text-muted-foreground">
-                {state.status === 'auth-invalid'
-                  ? 'The server no longer accepts the token saved for it. Paste the new one; it replaces the old one in your keychain.'
-                  : 'This home has no token saved on this device.'}
-              </p>
-              {error && (
-                <p role="alert" className="text-sm text-destructive">
-                  {error}
-                </p>
-              )}
-              <Button type="submit" disabled={busy || !token.trim()}>
-                {busy ? 'Connecting…' : 'Connect'}
-              </Button>
-            </form>
-          )}
-          {state.status === 'unsupported' && <p className="mt-6 text-base text-muted-foreground">{state.message}</p>}
-          <Button type="button" variant="ghost" className="mt-6" onClick={() => switchHome(registry, LOCAL_HOME_ID)}>
+            )}
+            <Button type="submit" variant="primary" size="lg" className="mt-2 w-full" disabled={busy || !token.trim()}>
+              Connect
+            </Button>
+          </form>
+        )}
+        {state.status === 'needs-cloud' && (
+          <div className="mt-8 grid gap-3">
+            <p className="text-base text-muted-foreground" role="status">
+              {state.message}
+            </p>
+            {/* The screen's one action, so it is the primary here (spec 2.4). */}
+            <CloudSignIn registry={registry} env={env} variant="primary" size="lg" onSignedIn={() => void retry()} />
+          </div>
+        )}
+        {state.status === 'unsupported' && <p className="mt-8 text-base text-muted-foreground">{state.message}</p>}
+        {/* .auth-links: on a phone each link keeps a 44 px target (mobile.css). */}
+        <p className="auth-links mt-8 flex items-center justify-center">
+          <Button type="button" variant="link" size="sm" className={authLinkClass} onClick={() => switchHome(registry, LOCAL_HOME_ID)}>
             Back to Local
           </Button>
-        </div>
-      </main>
-    </div>
+        </p>
+      </div>
+    </AuthFrame>
   );
 }

@@ -81,9 +81,26 @@ export function SettingsFrame({ nav, title, children }: { nav: ReactNode; title:
  * A group of settings: an optional 15/500 heading with one action at its right, then a hairline card of rows. A group
  * whose rows all render nothing is not shown.
  */
-export function SettingsGroup({ title, action, children, className }: { title?: string; action?: ReactNode; children: ReactNode; className?: string }) {
+export function SettingsGroup({
+  title,
+  action,
+  children,
+  className,
+  id,
+  'data-testid': testId,
+}: {
+  title?: string;
+  action?: ReactNode;
+  children: ReactNode;
+  className?: string;
+  /** An anchor a link can scroll to, such as `#move`. */
+  id?: string;
+  'data-testid'?: string;
+}) {
   return (
     <section
+      id={id}
+      data-testid={testId}
       data-slot="settings-group"
       aria-label={title}
       className={cn('mt-8 first:mt-0 [&:not(:has([data-slot=settings-row]))]:hidden', className)}

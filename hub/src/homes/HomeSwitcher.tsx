@@ -18,6 +18,7 @@ import { switchHome, useDockSwitcher, useHomeList, useHomesContext } from './con
 import { HostBadge, StatusDot } from './HomeBadge';
 import { ManageHomesDialog } from './ManageHomesDialog';
 import { useHomeStatuses, type HomeStatus } from './status';
+import { useOtherHomesWorkspaces } from './everywhere';
 import { isRemote, type HostType, type WorkspaceHome } from './types';
 
 /** The name a home goes by in the menus: this machine's own core is "This Mac" or "This computer" (spec 4.2, 6.6). */
@@ -86,18 +87,52 @@ const EMPTY_REGISTRY = {
   subscribe: () => () => {},
 } as unknown as Parameters<typeof useHomeList>[0];
 
+/** A workspace's initial in a menu row: the sidebar's tile at 16 px (spec 2.5). The colour stays out of the chrome. */
+function WorkspaceInitial({ name }: { name: string }) {
+  return (
+    <span aria-hidden className="flex size-4 shrink-0 items-center justify-center rounded-xs bg-fill-selected text-3xs font-semibold text-foreground">
+      {name.slice(0, 1).toUpperCase()}
+    </span>
+  );
+}
+
 /**
  * The other homes, as items in the workspace menu (spec 4.2): each remote home with its host icon and whether it
  * answers, and the way to add or manage them. The open home's workspaces are listed by the caller above.
  */
-export function OtherHomeItems({ choices }: { choices: NonNullable<ReturnType<typeof useHomeChoices>> }) {
+export function OtherHomeItems({ choices, open }: { choices: NonNullable<ReturnType<typeof useHomeChoices>>; open: boolean }) {
+  const ctx = useHomesContext()!;
   const others = choices.homes.filter((h) => h.id !== choices.current.id);
+  // Each other home is asked for its workspaces when the menu opens. One that answers is a group of its workspaces,
+  // each opening that home at that workspace; one that does not (offline, signed out, slow) is a single row.
+  const answered = useOtherHomesWorkspaces(choices.homes, choices.current, ctx.env, open);
+  const listed = new Map(answered.map((a) => [a.home.id, a.workspaces]));
+  const quiet = others.filter((h) => !listed.has(h.id));
   return (
     <>
-      {others.length > 0 && (
+      {others
+        .filter((h) => listed.has(h.id))
+        .map((h) => {
+          const Icon = HOST_ICON[h.hostType];
+          return (
+            <DropdownMenuGroup key={h.id} data-home-workspaces={h.id}>
+              <DropdownMenuLabel className="flex items-center gap-2">
+                <Icon data-host={h.hostType} className="size-3.5 shrink-0" aria-hidden />
+                <span className="min-w-0 truncate">{homeLabel(h)}</span>
+              </DropdownMenuLabel>
+              {listed.get(h.id)!.map((w) => (
+                <DropdownMenuItem key={w._id} onClick={() => switchHome(ctx.registry, h.id, w._id)}>
+                  <WorkspaceInitial name={w.name} />
+                  <span className="min-w-0 flex-1 truncate">{w.name}</span>
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuGroup>
+          );
+        })}
+      {quiet.length > 0 && (
         <DropdownMenuGroup>
           <DropdownMenuLabel>Other homes</DropdownMenuLabel>
-          {others.map((h) => {
+          {quiet.map((h) => {
             const Icon = HOST_ICON[h.hostType];
             return (
               <DropdownMenuItem key={h.id} data-home={h.id} onClick={() => choices.open(h.id)}>

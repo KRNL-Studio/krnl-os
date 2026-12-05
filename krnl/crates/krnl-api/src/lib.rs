@@ -12,12 +12,14 @@ pub mod access;
 mod agent_keys_tests;
 mod attachments;
 pub mod backup;
+pub mod cloud_device;
 pub mod functions;
 mod history_http;
 pub mod hosted;
 pub mod inbox_history;
 pub mod live;
 mod mcp_handoff;
+pub mod moves;
 pub mod native_auth;
 pub mod outbound;
 mod pair;
@@ -193,6 +195,8 @@ pub struct App {
     pub shutdown: shutdown::Shutdown,
     /// Realtime sockets open, by caller address, for the upgrade limits (`websocket`).
     pub(crate) sockets: SocketLimits,
+    /// A workspace moving in or out (moves.rs).
+    pub(crate) moves: moves::Moves,
 }
 
 /// The most realtime sockets a core holds open, and (on a hosted core) the most from one address.
@@ -304,6 +308,7 @@ impl App {
             trust_proxy: Default::default(),
             shutdown: Default::default(),
             sockets: Default::default(),
+            moves: Default::default(),
         };
         // A fence kept from before a restart is in force before anything else runs (hosted.rs).
         app.restore_fence();
@@ -371,6 +376,12 @@ impl App {
         if self.remote_auth.is_remote() {
             if let Err(e) = self.remote_auth.sessions.attach(&self.store, !self.read_only()) {
                 tracing::error!("[auth] browser sessions could not be read back, so none is kept: {e:#}");
+            }
+        }
+        // A token core's device tokens (remote_auth/invites.rs): read back, or none signs in.
+        if self.remote_auth.mode() == remote_auth::AuthMode::Token {
+            if let Err(e) = self.remote_auth.invites.attach(&self.store, !self.read_only()) {
+                tracing::error!("[auth] device tokens could not be read back, so none signs in: {e:#}");
             }
         }
     }
@@ -517,6 +528,7 @@ async fn health(State(app): State<Arc<App>>, req: Request) -> Response {
         "commit": commit,
         "mode": app.mode(),
         "readOnly": app.read_only(),
+        "moved": app.moved_to().is_some(),
         "version": env!("CARGO_PKG_VERSION"),
         "blobs": if app.blobs.get().is_some() { "s3" } else { "sqlite" },
     });
@@ -1197,7 +1209,13 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(functions::github_http::router())
         .fallback(static_ui);
     if app.provisioned_workspace.is_none() {
-        routes = routes.route(hosted::ADMIN_FENCE, any(hosted::admin_fence));
+        routes = routes
+            .route(hosted::ADMIN_FENCE, any(hosted::admin_fence))
+            .route(moves::STATE, any(moves::state))
+            .route(moves::EXPORT, any(moves::export))
+            .route(moves::IMPORT, any(moves::import))
+            .route(moves::SUMMARY, any(moves::summary_route))
+            .route(moves::MARK, any(moves::mark));
     }
     if app.github_desktop {
         routes = routes.route(functions::github_device::PATH, post(functions::github_device::handle));
@@ -1213,6 +1231,16 @@ pub fn router(app: Arc<App>) -> Router {
             .route(session::SESSION, any(session::session))
             .route(session::TOKEN, post(session::token))
             .route(session::SIGN_OUT, post(session::sign_out));
+        if app.remote_auth.mode() == remote_auth::AuthMode::Token {
+            use remote_auth::invites;
+            routes = routes
+                .route(invites::PAGE, get(invites::page))
+                .route(invites::REDEEM, any(invites::redeem))
+                .route(invites::ADMIN_INVITES, any(invites::admin_invites))
+                .route(&format!("{}/{{id}}", invites::ADMIN_INVITES), any(invites::admin_invite))
+                .route(invites::ADMIN_DEVICES, any(invites::admin_devices))
+                .route(&format!("{}/{{id}}", invites::ADMIN_DEVICES), any(invites::admin_device));
+        }
     }
     // Outermost last: request ids, CORS (so a preflight is answered as it is), the host check, the hosted
     // sign-in, the writer fence, then the path normalization the routes see.

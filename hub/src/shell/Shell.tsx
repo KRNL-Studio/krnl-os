@@ -4,6 +4,7 @@ import { NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-rout
 import { useAuth } from '@/auth';
 import { useTheme } from '@/lib/theme';
 import {
+  ArrowRightLeft,
   Bot,
   Check,
   ChevronDown,
@@ -82,6 +83,7 @@ import { looksLikeId } from '@/lib/ids';
 import { useTexture, type Texture } from '@/lib/texture';
 import { ShortcutSheet } from './ShortcutSheet';
 import { listenForDesktopMenu, rememberDesktopPlace, useSidebarBranch } from '@/lib/desktopNavigation';
+import { canMove } from '@/homes/move';
 import { useDockSwitcher, useHomesContext } from '@/homes/context';
 import { homeLabel, OtherHomeItems, useHomeChoices } from '@/homes/HomeSwitcher';
 import { useLocality } from './locality';
@@ -462,9 +464,11 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
   const local = useLocality() === 'local';
   const homes = useHomeChoices();
   const { invite } = useShellActions();
+  // The other homes' workspaces are asked for each time the menu opens.
+  const [open, setOpen] = useState(false);
   return (
     <>
-      <DropdownMenu>
+      <DropdownMenu open={open} onOpenChange={setOpen}>
         <DropdownMenuTrigger
           render={
             <Button
@@ -496,8 +500,13 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
           {homes && (
             <>
               <DropdownMenuSeparator />
-              <OtherHomeItems choices={homes} />
+              <OtherHomeItems choices={homes} open={open} />
             </>
+          )}
+          {isAdmin(data) && canMove() && (
+            <DropdownMenuItem onClick={() => navigate(`/w/${data.workspace._id}/settings#move`)}>
+              <ArrowRightLeft aria-hidden /> Move this workspace
+            </DropdownMenuItem>
           )}
           {!local && (
             <>

@@ -35,6 +35,9 @@ import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/s
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportRow } from '@/export/ExportCard';
 import { SettingsArchive } from '@/pages/SettingsArchive';
+import { SettingsServerDevices } from '@/pages/SettingsServerDevices';
+import { SettingsMoveWorkspace } from '@/pages/SettingsMoveWorkspace';
+import { SettingsCloud } from '@/pages/SettingsCloud';
 import { WorkspaceRules } from '@/rules/WorkingRules';
 import { DeleteAccount, DeleteWorkspace } from '@/pages/SettingsDeletion';
 import { ConnectDevice } from '@/agents/ConnectDevice';
@@ -192,6 +195,10 @@ function General({ local }: { local: boolean }) {
           </SettingsRow>
         </SettingsGroup>
       )}
+      {/* Moving this computer's home to a server and back: the desktop app's window only. */}
+      {admin && <SettingsMoveWorkspace />}
+      {/* KRNL Cloud: this Cloud home's plan and billing, or how to have a workspace there. */}
+      {admin && <SettingsCloud workspaceId={w.workspace._id} />}
       <SettingsGroup title="Danger">
         {!local && <LeaveWorkspace />}
         <DeleteWorkspace />
@@ -681,6 +688,8 @@ function Keys({ onConnect }: { onConnect: () => void }) {
       <DeviceKeys keys={devices} ticks={ticks((devices ?? []).filter((k) => !k.revoked).map((k) => k._id))} onConnect={onConnect} />
       {owner && <WorkspaceKeys keys={scoped} ticks={ticks((scoped ?? []).filter((k) => !k.revoked).map((k) => k._id))} />}
       <KeysBar chosen={named.filter((k) => k.live && checked.has(k.id))} onClear={clear} />
+      {/* A self-hosted server's own devices and invites, for its admin: shown only where the server answers. */}
+      <SettingsServerDevices />
     </>
   );
 }

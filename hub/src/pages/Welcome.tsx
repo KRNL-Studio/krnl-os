@@ -8,6 +8,10 @@ import { errorText } from '@/lib/errors';
 import { takePendingCode } from '@/lib/pending';
 import { AuthFrame, AuthHeading, authLinkClass } from '@/shell/AuthFrame';
 import { useLocality } from '@/shell/locality';
+import { CloudSignIn } from '@/homes/CloudSignIn';
+import { cloudHomeOf, openable } from '@/homes/cloud';
+import { homesEnabled } from '@/homes/connection';
+import { switchHome, useHomesContext } from '@/homes/context';
 
 /**
  * First run: the window's one question, the workspace's name (docs/design/kernel-ui-spec.md 7, Welcome and first run).
@@ -70,6 +74,7 @@ export function Welcome() {
           </p>
         )}
       </form>
+      <WelcomeCloud />
       {/* .auth-links: on a phone each link keeps a 44 px target (mobile.css). */}
       <p className="auth-links mt-8 flex items-center justify-center gap-4">
         {!local && (
@@ -82,5 +87,32 @@ export function Welcome() {
         </Link>
       </p>
     </AuthFrame>
+  );
+}
+
+/**
+ * On this computer's first run in the desktop app: a workspace already on KRNL Cloud can be opened instead. A
+ * secondary button under the form, as a sign-in provider is (spec 7, Sign-in and join).
+ */
+function WelcomeCloud() {
+  const ctx = useHomesContext();
+  if (!ctx || !homesEnabled() || ctx.home.hostType !== 'local') return null;
+  const { registry, env } = ctx;
+  return (
+    <CloudSignIn
+      registry={registry}
+      env={env}
+      size="lg"
+      className="mt-3 grid gap-2"
+      onSignedIn={(account, added) => {
+        const first =
+          added[0] ??
+          account.workspaces
+            .filter(openable)
+            .map((w) => cloudHomeOf(registry, w.id))
+            .find((h) => !!h);
+        if (first) switchHome(registry, first.id);
+      }}
+    />
   );
 }

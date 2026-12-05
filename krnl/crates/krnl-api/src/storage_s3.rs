@@ -999,7 +999,7 @@ pub(crate) async fn exchange(
     exchange_body(url, method, headers, Full::new(body)).await
 }
 
-async fn exchange_body<B>(
+pub(crate) async fn exchange_body<B>(
     url: &Url,
     method: &str,
     headers: &[(String, String)],

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cloud-home-save"
+description = "Enables the cloud_home_save command without any pre-configured scope."
+commands.allow = ["cloud_home_save"]
+
+[[permission]]
+identifier = "deny-cloud-home-save"
+description = "Denies the cloud_home_save command without any pre-configured scope."
+commands.deny = ["cloud_home_save"]

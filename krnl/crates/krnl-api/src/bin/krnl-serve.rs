@@ -24,6 +24,12 @@
 //!   krnl-serve auth rebind-owner --db PATH (--keychain PROFILE | --key-hex HEX) --from FROM|auto --to TO
 //!   krnl-serve auth rebind --db PATH (--keychain PROFILE | --key-hex HEX) --email EMAIL --to TO [--also]
 //!   krnl-serve inbox import --db PATH (--keychain PROFILE | --key-hex HEX) --in FILE
+//!   krnl-serve invite create [--server URL] [--host HOST] (--email E | --id ID) [--name N] [--admin]
+//!              [--expires-in-secs N] [--note TEXT]
+//!   krnl-serve invite list [--server URL] [--host HOST]
+//!   krnl-serve invite withdraw ID [--server URL] [--host HOST]
+//!   krnl-serve devices list [--server URL] [--host HOST]
+//!   krnl-serve devices revoke ID [--server URL] [--host HOST]
 //!
 //! (`snapshot-export` and `snapshot-import` are the same as `snapshot export` and `snapshot import`.)
 //!
@@ -74,11 +80,26 @@
 //! (`POST /auth/session`) across origins; it must be on the same site as this core for the cookie to
 //! stick.
 //!
+//! `invite` and `devices` talk to a token core that is running (`--auth-mode token`), with KRNL_ADMIN_TOKEN
+//! from the environment (never a flag: a flag shows in the process list). `invite create` makes a one-use
+//! invite for a person and prints its code and, when the server knows its public origin, its link, for
+//! the desktop's Add home dialog. The code is shown once. `devices revoke` signs one device out
+//! (remote_auth/invites.rs). The server is `--server` (KRNL_SERVER_URL), else this machine at
+//! `--listen`'s port (KRNL_LISTEN). The request names `--host`, else the public origin's host
+//! (KRNL_PUBLIC_ORIGIN), else the first allowed host (KRNL_ALLOWED_HOSTS), so a server that keeps to its
+//! own name answers. A server with KRNL_ADMIN_TOKEN may start with no static tokens at all, and invite
+//! everyone.
+//!
 //! `backup restore` restores `--backup-key` (one `backup list` names), or else the newest verified backup
 //! that passes every check, passing over a damaged one for the next older.
 //!
 //! An import that was cut short (`{db}.importing` is there) stops the core from starting: it says where
 //! the database it replaced is kept, and how to keep the import or go back.
+//!
+//! A workspace moved here from another core while this one ran (krnl-api moves.rs) is put in place by
+//! stopping the core and starting it again on the same address with the same token: the database it
+//! replaces is kept beside it, and the copy comes up fenced until the move ends. KRNL_MAX_IMPORT_BYTES
+//! (`--max-import-bytes`) also bounds what a move brings in (8 GiB by default).
 //!
 //! A workspace fenced before it stopped (`POST /api/admin/fence`) comes back fenced: read-only, its
 //! scheduler and offloader held, until an admin takes the fence down. Backups go on: they only read.
@@ -175,8 +196,116 @@ fn main() -> Result<()> {
         (Some("auth"), other) => bail!("auth takes rebind-owner, rebind or sign-ins, not {other:?}"),
         (Some("inbox"), Some("import")) => import_inbox(&args),
         (Some("inbox"), _) => bail!("inbox takes import"),
+        (Some("invite" | "devices"), _) => {
+            serve_runtime(|name| std::env::var(name).ok())?.block_on(admin_command(&args))
+        }
         _ => serve_runtime(|name| std::env::var(name).ok())?.block_on(serve(&args)),
     }
+}
+
+/// Where `invite` and `devices` reach the running server, and the host they name (see the module's
+/// documentation).
+fn admin_target(args: &[String]) -> Result<(url::Url, Option<String>)> {
+    let (server, named) = match arg(args, "--server", Some("KRNL_SERVER_URL")) {
+        Some(server) => (server, true),
+        None => {
+            let listen = arg(args, "--listen", Some("KRNL_LISTEN"))
+                .context("name the running server with --server URL (KRNL_SERVER_URL), or set KRNL_LISTEN")?;
+            let addr: SocketAddr =
+                listen.parse().with_context(|| format!("KRNL_LISTEN {listen:?} is not HOST:PORT"))?;
+            let ip = match addr.ip() {
+                ip if !ip.is_unspecified() => ip,
+                std::net::IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                std::net::IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            };
+            (format!("http://{}", SocketAddr::new(ip, addr.port())), false)
+        }
+    };
+    let server = url::Url::parse(server.trim()).with_context(|| format!("--server {server:?} is not a URL"))?;
+    ensure!(matches!(server.scheme(), "http" | "https"), "--server must be an http:// or https:// address");
+    // The admin token goes with every call: in the clear only to this machine.
+    let loopback = match server.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    ensure!(
+        server.scheme() == "https" || !named || loopback,
+        "--server may be http:// only on this machine (localhost, 127.0.0.1, [::1]): use https:// for another, \
+         so the admin token is not sent in the clear"
+    );
+    let host = arg(args, "--host", None)
+        .or_else(|| {
+            let origin = arg(args, "--public-origin", Some("KRNL_PUBLIC_ORIGIN"))?;
+            let url = url::Url::parse(origin.trim()).ok()?;
+            Some(match url.port() {
+                Some(port) => format!("{}:{port}", url.host_str()?),
+                None => url.host_str()?.to_owned(),
+            })
+        })
+        .or_else(|| args_all(args, "--allowed-host", "KRNL_ALLOWED_HOSTS").into_iter().next());
+    Ok((server, host))
+}
+
+/// `krnl-serve invite ...` and `krnl-serve devices ...`: one admin call to the running server.
+async fn admin_command(args: &[String]) -> Result<()> {
+    let (method, path, body) = admin_request(args)?;
+    let token = std::env::var("KRNL_ADMIN_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .context("set KRNL_ADMIN_TOKEN, the server's admin token, in the environment")?;
+    let (server, host) = admin_target(args)?;
+    let (status, answer) =
+        krnl_api::remote_auth::invites::admin_call(&server, host.as_deref(), &token, method, &path, body)
+            .await
+            .with_context(|| format!("could not reach the server at {server}"))?;
+    if status == 404 && answer.get("errorMessage").is_none() {
+        bail!("the server at {server} has no invites: is it a token core (--auth-mode token) of this version?");
+    }
+    ensure!(
+        status == 200,
+        "the server answered {status}: {}",
+        answer["errorMessage"].as_str().or(answer["error"].as_str()).unwrap_or("no reason given")
+    );
+    println!("{}", serde_json::to_string_pretty(&answer)?);
+    Ok(())
+}
+
+/// What `invite` or `devices` asks the server: the method, the path and the body.
+fn admin_request(args: &[String]) -> Result<(&'static str, String, Option<serde_json::Value>)> {
+    use krnl_api::remote_auth::invites::{ADMIN_DEVICES, ADMIN_INVITES};
+    let id = || -> Result<String> {
+        let id = args.get(3).filter(|a| !a.starts_with("--")).context("name the one to remove: its id, from list")?;
+        ensure!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'), "{id:?} is not an id from list");
+        Ok(id.clone())
+    };
+    Ok(match (args.get(1).map(String::as_str), args.get(2).map(String::as_str)) {
+        (Some("invite"), Some("create")) => {
+            let mut body = serde_json::json!({ "admin": flag(args, "--admin") });
+            for (name, key) in [("--id", "id"), ("--email", "email"), ("--name", "name"), ("--note", "note")] {
+                if let Some(value) = arg(args, name, None) {
+                    body[key] = value.into();
+                }
+            }
+            ensure!(
+                body.get("id").is_some() || body.get("email").is_some(),
+                "name the person the invite is for: --email E or --id ID"
+            );
+            if let Some(secs) = number(args, "--expires-in-secs", "KRNL_INVITE_EXPIRES_IN_SECS")? {
+                body["expiresInSecs"] = secs.into();
+            }
+            ("POST", ADMIN_INVITES.to_owned(), Some(body))
+        }
+        (Some("invite"), Some("list")) => ("GET", ADMIN_INVITES.to_owned(), None),
+        (Some("invite"), Some("withdraw")) => ("DELETE", format!("{ADMIN_INVITES}/{}", id()?), None),
+        (Some("invite"), other) => bail!("invite takes create, list or withdraw, not {other:?}"),
+        (Some("devices"), Some("list")) => ("GET", ADMIN_DEVICES.to_owned(), None),
+        (Some("devices"), Some("revoke")) => ("DELETE", format!("{ADMIN_DEVICES}/{}", id()?), None),
+        (Some("devices"), other) => bail!("devices takes list or revoke, not {other:?}"),
+        _ => bail!("not an invite or devices command"),
+    })
 }
 
 fn import_inbox(args: &[String]) -> Result<()> {
@@ -412,8 +541,14 @@ fn remote_auth(args: &[String], mode: AuthMode) -> Result<RemoteAuth> {
         AuthMode::Token => {
             let json = match arg(args, "--tokens-file", Some("KRNL_TOKENS_FILE")) {
                 Some(file) => std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?,
-                None => std::env::var("KRNL_AUTH_TOKENS")
-                    .context("--auth-mode token needs KRNL_AUTH_TOKENS or --tokens-file")?,
+                // With an admin token, a server may start with no static token: it invites devices instead.
+                None => match std::env::var("KRNL_AUTH_TOKENS") {
+                    Ok(json) => json,
+                    Err(_) if admin.as_deref().is_some_and(|a| !a.trim().is_empty()) => "[]".to_owned(),
+                    Err(_) => bail!(
+                        "--auth-mode token needs KRNL_AUTH_TOKENS or --tokens-file, or KRNL_ADMIN_TOKEN to invite devices with"
+                    ),
+                },
             };
             RemoteAuth::tokens(&json, admin.as_deref())
         }
@@ -494,6 +629,25 @@ fn open_workspace(
     let (init, restore) = (init(args), flag(args, "--restore") || env_on("KRNL_RESTORE"));
     ensure!(!(init && restore), "--init makes a new workspace and --restore brings one back: pass one of them");
     let (db, lock) = krnl_api::snapshot::lock_destination(db)?;
+    // A workspace moved here while the core ran waits beside the database: it goes in place first.
+    let lock = if krnl_api::moves::pending(&db) {
+        let key = database_key(args, false)?;
+        let (lock, done) = krnl_api::moves::install_pending(lock, &key, hosted);
+        match done {
+            Ok(true) => tracing::info!(
+                "put the moved workspace in place in {}; it is read-only until the move ends",
+                db.display()
+            ),
+            Ok(false) => {}
+            Err(e) => tracing::error!(
+                "the moved workspace was not put in place, so {} is served as it was: {e:#}",
+                db.display()
+            ),
+        }
+        lock
+    } else {
+        lock
+    };
     let new = krnl_api::hosted::check_new_workspace(&db, hosted, init || restore)?;
     if restore {
         let config = blobs.context("--restore needs KRNL_BLOB_BACKEND=s3 and KRNL_S3_*")?;
@@ -521,9 +675,27 @@ fn open_workspace(
     Ok((store, key, cloud_id))
 }
 
+/// What stays the same when the core starts again to put a moved workspace in place: its address and
+/// its launch token, so the window and the mover reach it as before.
+struct Kept {
+    listen: SocketAddr,
+    token: Option<String>,
+    /// The first start printed its line: a start again prints none, as whoever read it may be gone.
+    announced: bool,
+}
+
 async fn serve(args: &[String]) -> Result<()> {
+    let mut kept = Kept { listen: listen_addr(args)?, token: arg(args, "--token", None), announced: false };
+    while serve_once(args, &mut kept).await? {
+        tracing::info!("starting again to put the moved workspace in place");
+    }
+    Ok(())
+}
+
+/// Serve until stopped (false) or until a move asks for a reload (true, moves.rs).
+async fn serve_once(args: &[String], kept: &mut Kept) -> Result<bool> {
     let db = db_path(args)?;
-    let listen = listen_addr(args)?;
+    let listen = kept.listen;
     let mode: AuthMode = arg(args, "--auth-mode", Some("KRNL_AUTH_MODE")).as_deref().unwrap_or("local").parse()?;
     check_listen(mode, listen)?;
     let auth = remote_auth(args, mode)?;
@@ -553,8 +725,12 @@ async fn serve(args: &[String]) -> Result<()> {
     // A fence kept from before a restart is back in force here, before anything is served or runs.
     let mut app = App::new(store, identity, arg(args, "--ui", Some("KRNL_UI_DIR")).map(PathBuf::from));
     app.set_provisioned_workspace(workspace_id);
-    if let Some(t) = arg(args, "--token", None) {
-        app.token = t;
+    match &kept.token {
+        Some(t) => app.token = t.clone(),
+        None => kept.token = Some(app.token.clone()),
+    }
+    if let Some(max) = number(args, "--max-import-bytes", "KRNL_MAX_IMPORT_BYTES")? {
+        app.set_max_move_bytes(max);
     }
     app.install_remote_auth(auth);
     app.set_cors(cors);
@@ -588,6 +764,7 @@ async fn serve(args: &[String]) -> Result<()> {
     let app = Arc::new(app);
     let listener = krnl_api::bind_addr(listen).await?;
     let bound = listener.local_addr()?;
+    kept.listen = bound;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (port, mut task) = krnl_api::serve_on_until(app.clone(), listener, async {
         stopped.await.ok();
@@ -605,26 +782,56 @@ async fn serve(args: &[String]) -> Result<()> {
         }
     };
     let token = (!app.remote_auth.is_remote()).then(|| app.token.clone());
-    println!(
-        "{}",
-        serde_json::json!({ "url": url, "token": token, "mode": app.mode(), "listen": bound.to_string(), "readOnly": app.read_only() })
-    );
+    if !kept.announced {
+        kept.announced = true;
+        println!(
+            "{}",
+            serde_json::json!({ "url": url, "token": token, "mode": app.mode(), "listen": bound.to_string(), "readOnly": app.read_only() })
+        );
+    } else {
+        tracing::info!("serving again at {url}");
+    }
     let grace = std::env::var("KRNL_SHUTDOWN_GRACE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(10u64);
-    tokio::select! {
-        _ = &mut task => {}
-        _ = shutdown_signal() => {
-            tracing::info!("stopping: answering the requests in flight and stopping the background work (up to {grace}s)");
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(grace);
-            app.begin_shutdown();
-            stop.send(()).ok();
-            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
-                tracing::warn!("requests still open after {grace}s were cut off");
-                task.abort();
+    let reload = tokio::select! {
+        _ = &mut task => None,
+        _ = shutdown_signal() => Some(false),
+        () = app.reload_requested() => Some(true),
+    };
+    if let Some(reload) = reload {
+        tracing::info!("stopping: answering the requests in flight and stopping the background work (up to {grace}s)");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(grace);
+        app.begin_shutdown();
+        stop.send(()).ok();
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            tracing::warn!("requests still open after {grace}s were cut off");
+            task.abort();
+        }
+        let left = app.finish_shutdown(deadline).await;
+        if !left.is_empty() {
+            tracing::warn!("stopped with work unfinished at the deadline: {left:?}");
+        }
+        if reload {
+            let worker = app.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                worker.close_writes();
+                worker.checkpoint()
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+            final_checkpoint(&db, &done)?;
+            // The database, its lock and the address go with the last hold on the core.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(grace.max(1));
+            while Arc::strong_count(&app) > 1 {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "the core did not let go of {} to put the moved workspace in place",
+                    db.display()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            let left = app.finish_shutdown(deadline).await;
-            if !left.is_empty() {
-                tracing::warn!("stopped with work unfinished at the deadline: {left:?}");
-            }
+            drop(app);
+            return Ok(true);
         }
     }
     // Every writer has stopped: no write on any path may start from here (one still running at the
@@ -637,7 +844,8 @@ async fn serve(args: &[String]) -> Result<()> {
     .await
     .map_err(anyhow::Error::from)
     .and_then(|r| r);
-    final_checkpoint(&db, &done)
+    final_checkpoint(&db, &done)?;
+    Ok(false)
 }
 
 /// The final checkpoint as the process's outcome: a blocked or partial one, or one that failed, makes
@@ -723,6 +931,67 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn invite_and_devices_commands_ask_the_running_server_what_they_name() {
+        let made = admin_request(&args(&[
+            "krnl-serve",
+            "invite",
+            "create",
+            "--email",
+            "ana@example.com",
+            "--name",
+            "Ana",
+            "--admin",
+            "--expires-in-secs",
+            "3600",
+        ]))
+        .unwrap();
+        assert_eq!((made.0, made.1.as_str()), ("POST", "/api/admin/invites"));
+        assert_eq!(
+            made.2.unwrap(),
+            serde_json::json!({ "email": "ana@example.com", "name": "Ana", "admin": true, "expiresInSecs": 3600 })
+        );
+        let revoke = admin_request(&args(&["krnl-serve", "devices", "revoke", "dev_0123456789abcdef"])).unwrap();
+        assert_eq!((revoke.0, revoke.1.as_str()), ("DELETE", "/api/admin/devices/dev_0123456789abcdef"));
+        assert_eq!(admin_request(&args(&["krnl-serve", "invite", "list"])).unwrap().0, "GET");
+        for bad in [
+            &["krnl-serve", "invite", "create", "--name", "No one"][..],
+            &["krnl-serve", "devices", "revoke"],
+            &["krnl-serve", "devices", "revoke", "../fence"],
+            &["krnl-serve", "invite", "make"],
+        ] {
+            assert!(admin_request(&args(bad)).is_err(), "{bad:?}");
+        }
+        let (server, host) = admin_target(&args(&[
+            "krnl-serve",
+            "invite",
+            "list",
+            "--server",
+            "http://127.0.0.1:8080",
+            "--host",
+            "krnl.example.com",
+        ]))
+        .unwrap();
+        assert_eq!((server.as_str(), host.as_deref()), ("http://127.0.0.1:8080/", Some("krnl.example.com")));
+        // The admin token is sent in the clear only to this machine.
+        for (server, ok) in [
+            ("http://localhost:8080", true),
+            ("http://[::1]:8080", true),
+            ("https://krnl.example.com", true),
+            ("http://krnl.example.com", false),
+            ("http://10.0.0.5:8080", false),
+        ] {
+            let target = admin_target(&args(&["krnl-serve", "invite", "list", "--server", server]));
+            assert_eq!(target.is_ok(), ok, "{server}");
+        }
+        let (server, _) =
+            admin_target(&args(&["krnl-serve", "invite", "list", "--listen", "0.0.0.0:8080", "--host", "h"])).unwrap();
+        // A server listening on every address is reached on this machine. Unless KRNL_SERVER_URL names another.
+        if std::env::var("KRNL_SERVER_URL").is_err() {
+            assert_eq!(server.as_str(), "http://127.0.0.1:8080/");
+        }
     }
 
     #[test]

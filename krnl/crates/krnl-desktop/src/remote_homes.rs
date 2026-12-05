@@ -13,15 +13,28 @@
 //! `Cookie` header the page sends is dropped.
 //!
 //! Memory is bounded everywhere a remote server or the page decides a size: bodies are checked before they
-//! are decoded or read, the health answer is read up to 64 KiB, Realtime messages are at most 2 MiB, each
+//! are decoded or read, the health answer and the token check are read up to 64 KiB each, Realtime messages are at most 2 MiB, each
 //! socket's queues are bounded by bytes, and only a few requests run at once.
 //!
 //! A socket belongs to the page that opened it: the window's label and a random id the page makes when it
 //! loads (hub/src/homes/native.ts `PAGE_ID`). Another page cannot read from, send on or close it, and a
 //! window's sockets are closed when it navigates, reloads or closes (main.rs `open_window`).
 //!
+//! A home can also be added with an invite instead of a token (`redeem`): the invite's code goes to the
+//! server's `/api/invites/redeem` once, and the device token it answers is kept in the keychain as a pasted
+//! token is. The page never sees it.
+//!
 //! The commands are granted only to the main windows on the core's loopback origin (`allow`), like the
 //! appearance command (window_theme.rs), and every other app command stays refused (build.rs's app manifest).
+//!
+//! This computer's home can be moved to a remote home and back (`remote_home_move`, remote_homes/moving.rs).
+//!
+//! A KRNL Cloud home signs in differently (remote_homes/cloud.rs): the app signs in to KRNL Cloud once, in
+//! the system browser, and a Cloud home's record names its workspace instead of holding a token. Its
+//! requests carry a short-lived workspace token fetched for that workspace's address alone.
+
+pub(crate) mod cloud;
+mod moving;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -41,8 +54,9 @@ use tokio_tungstenite::tungstenite::Message;
 use url::{Host, Url};
 
 /// The commands the page may call, as build.rs's app manifest names them (a test keeps the two the same).
-pub const COMMANDS: [&str; 11] = [
+pub const COMMANDS: [&str; 24] = [
     "remote_home_save",
+    "remote_home_redeem",
     "remote_home_forget",
     "remote_home_status",
     "remote_home_probe",
@@ -53,6 +67,18 @@ pub const COMMANDS: [&str; 11] = [
     "remote_home_socket_next",
     "remote_home_socket_send",
     "remote_home_socket_close",
+    "remote_home_move",
+    "remote_home_move_status",
+    "remote_home_move_cancel",
+    "remote_home_move_finish",
+    "remote_home_move_interrupted",
+    "remote_home_move_resume",
+    "cloud_sign_in",
+    "cloud_sign_in_cancel",
+    "cloud_account",
+    "cloud_sign_out",
+    "cloud_home_save",
+    "cloud_open",
 ];
 
 /// The whole connection test, every request in it included.
@@ -77,6 +103,12 @@ const MAX_FLIGHTS: usize = 1024;
 const CANCELLED: &str = "This request was cancelled.";
 /// The health answer is a small JSON object.
 pub(crate) const MAX_HEALTH: usize = 64 * 1024;
+/// The connection test's token check: one read of the caller's own account (see `probe_now`).
+const TOKEN_CHECK: &str = r#"{"calls":[{"kind":"query","path":"users:me","args":{}}]}"#;
+/// An invite's code, as a token core makes it (krnl-api remote_auth/invites.rs `INVITE_PREFIX`).
+const INVITE_PREFIX: &str = "krnli1.";
+/// What redeeming an invite answers: a small JSON object.
+const MAX_REDEEM: usize = 64 * 1024;
 /// One Realtime message or frame, either way.
 pub(crate) const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 /// What one socket may hold waiting, each way, before it is cut off (incoming) or a send is refused (outgoing).
@@ -156,7 +188,8 @@ fn plain_id(text: &str) -> bool {
 }
 
 fn check_auth_ref(auth_ref: &str) -> Result<(), String> {
-    if plain_id(auth_ref) {
+    // The KRNL Cloud account's own record is no home's.
+    if plain_id(auth_ref) && auth_ref != cloud::ACCOUNT_REF {
         Ok(())
     } else {
         Err("This home's sign-in name is not valid.".into())
@@ -191,6 +224,20 @@ pub(crate) enum Route {
     StorageFile,
     Attachments,
     Health,
+    /// A token core's invites and device tokens, for an admin (krnl-api remote_auth/invites.rs).
+    AdminInvites,
+    AdminInvite,
+    AdminDevices,
+    AdminDevice,
+}
+
+/// `/api/admin/{kind}/{id}` with an id as the server makes them (`inv_` or `dev_` and 16 hex digits).
+fn admin_item(path: &str, kind: &str, prefix: &str) -> bool {
+    path.strip_prefix("/api/admin/")
+        .and_then(|rest| rest.strip_prefix(kind))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(|id| id.strip_prefix(prefix))
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 impl Route {
@@ -200,6 +247,10 @@ impl Route {
             "/api/realtime-token" => Some(Route::RealtimeToken),
             "/api/storage/upload" => Some(Route::StorageUpload),
             "/healthz" => Some(Route::Health),
+            "/api/admin/invites" => Some(Route::AdminInvites),
+            "/api/admin/devices" => Some(Route::AdminDevices),
+            p if admin_item(p, "invites", "inv_") => Some(Route::AdminInvite),
+            p if admin_item(p, "devices", "dev_") => Some(Route::AdminDevice),
             p if p.len() > "/api/storage/".len() && p.starts_with("/api/storage/") => Some(Route::StorageFile),
             p if p.len() > "/api/attachments/".len() && p.starts_with("/api/attachments/") => Some(Route::Attachments),
             _ => None,
@@ -211,6 +262,9 @@ impl Route {
             Route::Rpc | Route::RealtimeToken | Route::StorageUpload => &["POST"],
             Route::StorageFile | Route::Health => &["GET", "HEAD"],
             Route::Attachments => &["POST", "PUT"],
+            Route::AdminInvites => &["GET", "POST"],
+            Route::AdminDevices => &["GET"],
+            Route::AdminInvite | Route::AdminDevice => &["DELETE"],
         }
     }
 }
@@ -266,11 +320,23 @@ fn socket_url(origin: &Url, path: &str) -> Result<Url, String> {
 
 // ----- the keychain -----
 
-/// One home's sign-in, as kept in the keychain: the token and the address it is for.
+/// One home's sign-in, as kept in the keychain: the token and the address it is for. A KRNL Cloud home keeps
+/// no token: it names its workspace (`cloud`), and the account's grant fetches tokens for it.
 #[derive(Serialize, Deserialize)]
 struct Record {
     endpoint: String,
+    #[serde(default)]
     token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud: Option<String>,
+}
+
+/// How a saved home signs in.
+#[derive(Clone)]
+enum Cred {
+    Token(String),
+    /// A KRNL Cloud workspace, by id.
+    Cloud(String),
 }
 
 /// Where records are kept: the OS keychain, or a stand-in in tests.
@@ -327,6 +393,14 @@ impl Probe {
     fn fail(kind: &'static str, message: impl Into<String>) -> Self {
         Probe { ok: false, kind: Some(kind), message: message.into() }
     }
+}
+
+/// Who an invite signed this device in as, for the page. Never the token.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct Redeemed {
+    name: String,
+    email: String,
+    admin: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -508,6 +582,7 @@ pub struct RemoteHomes {
     probes: Arc<Semaphore>,
     large_answers: Arc<Semaphore>,
     flights: Mutex<HashMap<FlightKey, Arc<Flight>>>,
+    pub(crate) cloud: cloud::Cloud,
 }
 
 /// The TLS a remote home is reached with: rustls on ring, trusting the system's roots, as krnld does.
@@ -545,6 +620,7 @@ impl RemoteHomes {
             probes: Arc::new(Semaphore::new(MAX_PROBES)),
             large_answers: Arc::new(Semaphore::new(1)),
             flights: Mutex::new(HashMap::new()),
+            cloud: cloud::Cloud::default(),
         }
     }
 
@@ -572,25 +648,81 @@ impl RemoteHomes {
 
     /// The saved record for `auth_ref`, its address and token checked again: a damaged or altered keychain
     /// entry is refused, never sent.
-    async fn saved(&self, auth_ref: &str) -> Result<Option<(Url, String)>, String> {
+    async fn saved(&self, auth_ref: &str) -> Result<Option<(Url, Cred)>, String> {
         check_auth_ref(auth_ref)?;
         let key = auth_ref.to_owned();
         let Some(raw) = self.blocking(move |k| k.load(&key)).await?? else { return Ok(None) };
         let damaged = || "This home's saved sign-in is damaged. Add the token again.".to_owned();
         let record: Record = serde_json::from_str(&raw).map_err(|_| damaged())?;
         let origin = endpoint(&record.endpoint).map_err(|_| damaged())?;
-        let token = check_token(&record.token).map_err(|_| damaged())?.to_owned();
-        Ok(Some((origin, token)))
+        let cred = match record.cloud {
+            Some(workspace) if record.token.is_empty() => {
+                Cred::Cloud(cloud::uuid_text(&workspace).ok_or_else(damaged)?)
+            }
+            Some(_) => return Err(damaged()),
+            None => Cred::Token(check_token(&record.token).map_err(|_| damaged())?.to_owned()),
+        };
+        Ok(Some((origin, cred)))
     }
 
     /// The saved record for `auth_ref`, which must be for `expected`, the address the page holds for it.
-    async fn record(&self, auth_ref: &str, expected: &str) -> Result<(Url, String), String> {
+    async fn saved_for(&self, auth_ref: &str, expected: &str) -> Result<(Url, Cred), String> {
         let expected = endpoint(expected)?;
-        let (origin, token) = self.saved(auth_ref).await?.ok_or("This home has no token saved on this device.")?;
+        let (origin, cred) = self.saved(auth_ref).await?.ok_or("This home has no token saved on this device.")?;
         if origin_of(&origin) != origin_of(&expected) {
             return Err("This home's saved token is for another address.".into());
         }
-        Ok((origin, token))
+        Ok((origin, cred))
+    }
+
+    /// The bearer token for a saved home: its own, or a KRNL Cloud workspace token for its address.
+    async fn bearer(&self, origin: &Url, cred: &Cred) -> Result<String, cloud::TokenError> {
+        match cred {
+            Cred::Token(token) => Ok(token.clone()),
+            Cred::Cloud(workspace) => self.cloud.token(&self.keychain, workspace, origin).await,
+        }
+    }
+
+    /// The saved record for `auth_ref` at `expected`, and the bearer token to send there.
+    pub(crate) async fn record(&self, auth_ref: &str, expected: &str) -> Result<(Url, String), String> {
+        let (origin, cred) = self.saved_for(auth_ref, expected).await?;
+        let bearer = self.bearer(&origin, &cred).await?;
+        Ok((origin, bearer))
+    }
+
+    /// Ask the core at `origin` whether it takes `token`, with the call the app makes first.
+    async fn token_check(&self, origin: &Url, token: &str) -> Result<reqwest::Response, Probe> {
+        let check = origin.join("/api/rpc").expect("a fixed path joins");
+        self.http
+            .post(check)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(TOKEN_CHECK)
+            .send()
+            .await
+            .map_err(|error| failure(&error))
+    }
+
+    /// Keep a KRNL Cloud home: `workspace` at `address`, signed in with this device's KRNL Cloud account.
+    pub async fn save_cloud(&self, auth_ref: &str, address: &str, workspace: &str) -> Result<(), String> {
+        check_auth_ref(auth_ref)?;
+        let origin = endpoint(address)?;
+        let workspace = cloud::uuid_text(workspace).ok_or("This is not a KRNL Cloud workspace.")?;
+        let lock = self.record_lock(auth_ref);
+        let _held = lock.lock().await;
+        if let Ok(Some((saved, _))) = self.saved(auth_ref).await {
+            if origin_of(&saved) != origin_of(&origin) {
+                return Err("This sign-in name is already used for another address.".into());
+            }
+        }
+        let record = serde_json::to_string(&Record {
+            endpoint: origin_of(&origin),
+            token: String::new(),
+            cloud: Some(workspace),
+        })
+        .map_err(|e| e.to_string())?;
+        let key = auth_ref.to_owned();
+        self.blocking(move |k| k.save(&key, &record)).await?
     }
 
     pub async fn save(&self, auth_ref: &str, address: &str, token: &str) -> Result<(), String> {
@@ -605,10 +737,76 @@ impl RemoteHomes {
                 return Err("This sign-in name is already used for another address.".into());
             }
         }
-        let record =
-            serde_json::to_string(&Record { endpoint: origin_of(&origin), token }).map_err(|e| e.to_string())?;
+        let record = serde_json::to_string(&Record { endpoint: origin_of(&origin), token, cloud: None })
+            .map_err(|e| e.to_string())?;
         let key = auth_ref.to_owned();
         self.blocking(move |k| k.save(&key, &record)).await?
+    }
+
+    /// Use the invite `code` at `address` for a token of this device's own, and keep that token as `auth_ref`'s,
+    /// as `save` keeps a pasted one. The invite is used up whatever happens next, so a token that cannot be kept
+    /// needs a new invite. The page is told who the server signed in, never the token.
+    pub async fn redeem(&self, auth_ref: &str, address: &str, code: &str, device: &str) -> Result<Redeemed, String> {
+        check_auth_ref(auth_ref)?;
+        let origin = endpoint(address)?;
+        let code = code.trim();
+        if !code.starts_with(INVITE_PREFIX) || !bearer_chars(code, 512) {
+            return Err("This is not an invite code KRNL OS can use.".into());
+        }
+        let device: String = device.trim().chars().filter(|c| !c.is_control()).take(80).collect();
+        let lock = self.record_lock(auth_ref);
+        let _held = lock.lock().await;
+        // A sign-in name is one home's, as in `save`: checked before the invite is spent.
+        if let Ok(Some((saved, _))) = self.saved(auth_ref).await {
+            if origin_of(&saved) != origin_of(&origin) {
+                return Err("This sign-in name is already used for another address.".into());
+            }
+        }
+        let url = origin.join("/api/invites/redeem").expect("a fixed path joins");
+        let body = serde_json::json!({ "code": code, "device": device }).to_string();
+        let send = self.http.post(url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).send();
+        let answer = tokio::time::timeout(CONNECT_TIMEOUT, send)
+            .await
+            .map_err(|_| "The server did not answer in time.".to_owned())?
+            .map_err(|e| failure(&e).message)?;
+        let status = answer.status();
+        let parsed = match read_capped(answer, MAX_REDEEM).await {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+            Err(Capped::TooLarge) => None,
+            Err(Capped::Failed(error)) => return Err(failure(&error).message),
+        };
+        let said = |fallback: &str| {
+            parsed
+                .as_ref()
+                .and_then(|a| a["errorMessage"].as_str())
+                .map(|m| m.chars().take(300).collect::<String>())
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        match status.as_u16() {
+            200 => {}
+            401 | 410 | 409 | 429 => return Err(said("The server refused this invite.")),
+            404 | 405 => return Err("This server does not take invites. Use a token from its admin instead.".into()),
+            other => return Err(said(&format!("The server answered {other} when the invite was used."))),
+        }
+        let parsed = parsed.ok_or("The server did not answer as a KRNL OS server.")?;
+        let token = parsed["token"]
+            .as_str()
+            .and_then(|t| check_token(t).ok())
+            .ok_or("The server did not answer as a KRNL OS server.")?
+            .to_owned();
+        let user = &parsed["user"];
+        let redeemed = Redeemed {
+            name: user["name"].as_str().unwrap_or_default().chars().take(200).collect(),
+            email: user["email"].as_str().unwrap_or_default().chars().take(254).collect(),
+            admin: user["admin"].as_bool().unwrap_or(false),
+        };
+        let record = serde_json::to_string(&Record { endpoint: origin_of(&origin), token, cloud: None })
+            .map_err(|e| e.to_string())?;
+        let key = auth_ref.to_owned();
+        self.blocking(move |k| k.save(&key, &record))
+            .await?
+            .map_err(|e| format!("{e} The invite is used up: ask the server's admin for a new one."))?;
+        Ok(redeemed)
     }
 
     /// Forget the token saved as `auth_ref` for `expected`, the address the page holds for it. A record for
@@ -636,7 +834,7 @@ impl RemoteHomes {
 
     /// Whether a token is saved for `auth_ref` and `expected` both.
     pub async fn status(&self, auth_ref: &str, expected: &str) -> Result<Status, String> {
-        match self.record(auth_ref, expected).await {
+        match self.saved_for(auth_ref, expected).await {
             Ok((origin, _)) => Ok(Status { saved: true, endpoint: Some(origin_of(&origin)) }),
             Err(_) => Ok(Status { saved: false, endpoint: None }),
         }
@@ -662,15 +860,31 @@ impl RemoteHomes {
             Ok(origin) => origin,
             Err(message) => return Probe::fail("invalid", message),
         };
+        // A saved KRNL Cloud home's workspace token, when that is what is checked: it is fetched again once
+        // when the core refuses it (its route moved on, after a restart or a resume).
+        let mut cloud_cred: Option<Cred> = None;
         let token = match (token.map(str::trim).filter(|t| !t.is_empty()), auth_ref) {
             (Some(token), _) => match check_token(token) {
                 Ok(token) => Some(token.to_owned()),
                 Err(message) => return Probe::fail("auth", message),
             },
-            (None, Some(auth_ref)) => match self.record(auth_ref, address).await {
-                Ok((_, token)) => Some(token),
-                Err(message) => return Probe::fail("auth", message),
-            },
+            (None, Some(auth_ref)) => {
+                let (saved, cred) = match self.saved_for(auth_ref, address).await {
+                    Ok(found) => found,
+                    Err(message) => return Probe::fail("auth", message),
+                };
+                // Only a refused sign-in is "auth": KRNL Cloud being out of reach, or the workspace not
+                // running, is not a reason to sign in again.
+                match self.bearer(&saved, &cred).await {
+                    Ok(token) => {
+                        if matches!(cred, Cred::Cloud(_)) {
+                            cloud_cred = Some(cred);
+                        }
+                        Some(token)
+                    }
+                    Err(error) => return Probe::fail(error.kind(), error.message()),
+                }
+            }
             (None, None) => None,
         };
         let health = origin.join("/healthz").expect("a fixed path joins");
@@ -699,19 +913,47 @@ impl RemoteHomes {
             return Probe::fail("server", format!("The server answered {}.", status.as_u16()));
         }
         let Some(token) = token else { return Probe::ok("Connected. The server is up.") };
-        let check = origin.join("/api/realtime-token").expect("a fixed path joins");
-        match self.http.post(check).bearer_auth(token).send().await {
-            Ok(r)
-                if r.status() == reqwest::StatusCode::UNAUTHORIZED || r.status() == reqwest::StatusCode::FORBIDDEN =>
-            {
-                Probe::fail("auth", "The server refused this token.")
-            }
-            Ok(r) if r.status().is_success() => Probe::ok("Connected. The server accepted this token."),
-            Ok(r) => Probe::fail(
+        // The token is checked with the call the app makes first, `users:me`, a read that answers null for a
+        // person the server has no account for yet. `/api/realtime-token` is no test: it answers 401 until
+        // the app's own `users:ensure` has made that account, so a fresh server's good token looked refused
+        // and the app never got as far as making it. `/api/rpc` refuses any bearer the server does not
+        // verify with 401, as before, and the call reads and writes nothing a signed-in caller could not.
+        let mut answer = match self.token_check(&origin, &token).await {
+            Ok(answer) => answer,
+            Err(probe) => return probe,
+        };
+        if let (Some(cred @ Cred::Cloud(workspace)), reqwest::StatusCode::UNAUTHORIZED) = (&cloud_cred, answer.status())
+        {
+            self.cloud.drop_token(workspace);
+            let token = match self.bearer(&origin, cred).await {
+                Ok(token) => token,
+                Err(error) => return Probe::fail(error.kind(), error.message()),
+            };
+            answer = match self.token_check(&origin, &token).await {
+                Ok(answer) => answer,
+                Err(probe) => return probe,
+            };
+        }
+        let status = answer.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Probe::fail("auth", "The server refused this token.");
+        }
+        if !status.is_success() {
+            return Probe::fail(
                 "server",
-                format!("The server answered {} when the token was checked.", r.status().as_u16()),
-            ),
-            Err(error) => failure(&error),
+                format!("The server answered {} when the token was checked.", status.as_u16()),
+            );
+        }
+        let answered = match read_capped(answer, MAX_HEALTH).await {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+            Err(Capped::TooLarge) => None,
+            Err(Capped::Failed(error)) => return failure(&error),
+        };
+        match answered.as_ref().map(|a| &a["results"][0]["status"]) {
+            Some(serde_json::Value::String(s)) if s == "success" => {
+                Probe::ok("Connected. The server accepted this token.")
+            }
+            _ => Probe::fail("server", "The server did not answer as a KRNL OS server when the token was checked."),
         }
     }
 
@@ -732,24 +974,36 @@ impl RemoteHomes {
         // A place among the requests before anything is decoded or read: no number of calls at once holds more
         // than `MAX_REQUESTS` bodies.
         let _permit = self.requests.clone().acquire_owned().await.map_err(|_| "The app is closing.".to_owned())?;
-        let (origin, token) = self.record(auth_ref, expected).await?;
+        let (origin, cred) = self.saved_for(auth_ref, expected).await?;
         let (url, route) = api_url(&origin, path)?;
         if !route.methods().contains(&method) {
             return Err(format!("The method {} is not sent to this path.", method.escape_debug()));
         }
         let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| "Not a method.".to_owned())?;
-        let mut request = self.http.request(method, url).bearer_auth(token);
-        for (name, value) in headers {
-            let name = name.to_ascii_lowercase();
-            if REQUEST_HEADERS.contains(&name.as_str()) {
-                request = request.header(name, value);
+        let bytes = match body {
+            Some(body) => Some(B64.decode(body).map_err(|_| "The request body was not readable.".to_owned())?),
+            None => None,
+        };
+        let send = |token: String| {
+            let mut request = self.http.request(method.clone(), url.clone()).bearer_auth(token);
+            for (name, value) in headers {
+                let name = name.to_ascii_lowercase();
+                if REQUEST_HEADERS.contains(&name.as_str()) {
+                    request = request.header(name, value);
+                }
             }
+            if let Some(bytes) = &bytes {
+                request = request.body(bytes.clone());
+            }
+            request.send()
+        };
+        let mut answer = send(self.bearer(&origin, &cred).await?).await.map_err(|e| failure(&e).message)?;
+        // A KRNL Cloud workspace token can end early (its route moved on, or the grant ended): fetch a new one
+        // once. A grant that has ended is refused there, and the page is told to sign in again.
+        if let (Cred::Cloud(workspace), reqwest::StatusCode::UNAUTHORIZED) = (&cred, answer.status()) {
+            self.cloud.drop_token(workspace);
+            answer = send(self.bearer(&origin, &cred).await?).await.map_err(|e| failure(&e).message)?;
         }
-        if let Some(body) = body {
-            let bytes = B64.decode(body).map_err(|_| "The request body was not readable.".to_owned())?;
-            request = request.body(bytes);
-        }
-        let answer = request.send().await.map_err(|e| failure(&e).message)?;
         let status = answer.status().as_u16();
         let headers = answer
             .headers()
@@ -875,7 +1129,7 @@ impl RemoteHomes {
         if body.len() > MAX_BROADCAST || serde_json::from_str::<serde_json::Value>(body).is_err() {
             return Err("The broadcast is not one the app sends.".into());
         }
-        let (origin, _) = self.record(auth_ref, expected).await?;
+        let (origin, _) = self.saved_for(auth_ref, expected).await?;
         let url = origin.join("/realtime/v1/api/broadcast").expect("a fixed path joins");
         let _permit = self.requests.clone().acquire_owned().await.map_err(|_| "The app is closing.".to_owned())?;
         let answer = self
@@ -896,7 +1150,7 @@ impl RemoteHomes {
         let ref_key = format!("ref:{auth_ref}");
         let win_key = format!("win:{}", owner.window);
         let started = (self.generation(&ref_key), self.generation(&win_key));
-        let (origin, _) = self.record(auth_ref, expected).await?;
+        let (origin, _) = self.saved_for(auth_ref, expected).await?;
         let url = socket_url(&origin, path)?;
         // An earlier page in this window is gone: its sockets go with it.
         self.close_where(|s| s.owner.window == owner.window && s.owner.page != owner.page);
@@ -1162,6 +1416,17 @@ pub async fn remote_home_save(
 }
 
 #[tauri::command]
+pub async fn remote_home_redeem(
+    homes: State<'_, RemoteHomes>,
+    auth_ref: String,
+    endpoint: String,
+    code: String,
+    device: String,
+) -> Result<Redeemed, String> {
+    homes.redeem(&auth_ref, &endpoint, &code, &device).await
+}
+
+#[tauri::command]
 pub async fn remote_home_forget(
     homes: State<'_, RemoteHomes>,
     auth_ref: String,
@@ -1274,6 +1539,117 @@ pub async fn remote_home_socket_close(
     Ok(())
 }
 
+#[tauri::command]
+pub async fn remote_home_move(
+    homes: State<'_, RemoteHomes>,
+    moving: State<'_, Arc<moving::Moving>>,
+    direction: moving::Direction,
+    auth_ref: String,
+    endpoint: String,
+    name: String,
+) -> Result<krnl_api::moves::client::Progress, String> {
+    let remote = moving::remote(&homes, &auth_ref, &endpoint, &name).await?;
+    let journal = moving::Journal { direction, auth_ref, endpoint, name: remote.name.clone() };
+    moving.start(journal, remote)
+}
+
+#[tauri::command]
+pub async fn remote_home_move_status(
+    moving: State<'_, Arc<moving::Moving>>,
+) -> Result<Option<krnl_api::moves::client::Progress>, String> {
+    Ok(moving.status())
+}
+
+#[tauri::command]
+pub async fn remote_home_move_cancel(moving: State<'_, Arc<moving::Moving>>) -> Result<bool, String> {
+    Ok(moving.cancel())
+}
+
+#[tauri::command]
+pub async fn remote_home_move_finish(
+    homes: State<'_, RemoteHomes>,
+    moving: State<'_, Arc<moving::Moving>>,
+    direction: moving::Direction,
+    auth_ref: String,
+    endpoint: String,
+    name: String,
+) -> Result<(), String> {
+    let remote = moving::remote(&homes, &auth_ref, &endpoint, &name).await?;
+    moving.finish(direction, remote).await
+}
+
+/// A move that did not end (the app quit in the middle, or putting things back could not reach a home).
+#[tauri::command]
+pub async fn remote_home_move_interrupted(
+    moving: State<'_, Arc<moving::Moving>>,
+) -> Result<Option<moving::Interrupted>, String> {
+    Ok(moving.interrupted())
+}
+
+/// Sort out the move that did not end: finish it, or put both homes back. `anyway` lets the source take
+/// changes again without checking the other home, for one that is gone for good.
+#[tauri::command]
+pub async fn remote_home_move_resume(
+    homes: State<'_, RemoteHomes>,
+    moving: State<'_, Arc<moving::Moving>>,
+    anyway: bool,
+) -> Result<krnl_api::moves::client::Recovered, String> {
+    moving.resume(&homes, anyway).await
+}
+
+/// Sign this device in to KRNL Cloud in the system browser. `device` names it on the dashboard.
+#[tauri::command]
+pub async fn cloud_sign_in(homes: State<'_, RemoteHomes>, device: String) -> Result<cloud::Account, String> {
+    homes.cloud.sign_in(&homes.keychain, &device, cloud::open_in_browser).await
+}
+
+/// Stop waiting for the browser sign-in.
+#[tauri::command]
+pub async fn cloud_sign_in_cancel(homes: State<'_, RemoteHomes>) -> Result<(), String> {
+    homes.cloud.cancel();
+    Ok(())
+}
+
+/// The signed-in KRNL Cloud account and its workspaces, or null. With `list` false, only what this device
+/// keeps (no workspaces), and KRNL Cloud is not asked: for deciding what the page offers.
+#[tauri::command]
+pub async fn cloud_account(
+    homes: State<'_, RemoteHomes>,
+    list: Option<bool>,
+) -> Result<Option<cloud::Account>, String> {
+    if list == Some(false) {
+        return homes.cloud.saved(&homes.keychain).await;
+    }
+    homes.cloud.status(&homes.keychain).await
+}
+
+#[tauri::command]
+pub async fn cloud_sign_out(homes: State<'_, RemoteHomes>) -> Result<(), String> {
+    homes.cloud.sign_out(&homes.keychain).await
+}
+
+/// Keep a KRNL Cloud workspace as a home.
+#[tauri::command]
+pub async fn cloud_home_save(
+    homes: State<'_, RemoteHomes>,
+    auth_ref: String,
+    endpoint: String,
+    workspace: String,
+) -> Result<(), String> {
+    homes.save_cloud(&auth_ref, &endpoint, &workspace).await
+}
+
+/// Open a KRNL Cloud dashboard page in the system browser: `dashboard`, or a workspace's `billing`.
+#[tauri::command]
+pub async fn cloud_open(page: String, workspace: Option<String>) -> Result<(), String> {
+    let url = cloud::dashboard_page(&cloud::dashboard(), &page, workspace.as_deref())?;
+    if cloud::open_in_browser(&url) {
+        Ok(())
+    } else {
+        Err("KRNL OS could not open your browser.".into())
+    }
+}
+
 fn capability(origin: &str) -> CapabilityBuilder {
     COMMANDS.iter().fold(
         CapabilityBuilder::new("remote-homes").local(false).remote(format!("{origin}/*")).window("main-*"),
@@ -1282,8 +1658,15 @@ fn capability(origin: &str) -> CapabilityBuilder {
 }
 
 /// Keep the remote homes' state, and grant their commands to the main windows on this launch's loopback origin.
-pub fn install(app: &AppHandle, profile: &str, origin: &str) -> tauri::Result<()> {
+/// `token` is the core's launch token and `db` its database, for moving this computer's home.
+pub fn install(app: &AppHandle, profile: &str, origin: &str, token: &str, db: &std::path::Path) -> tauri::Result<()> {
     app.manage(RemoteHomes::new(profile));
+    match moving::Moving::new(origin, token, db) {
+        Ok(moving) => {
+            app.manage(Arc::new(moving));
+        }
+        Err(error) => tracing::warn!(%error, "moving a home is not available"),
+    }
     app.add_capability(capability(origin))
 }
 

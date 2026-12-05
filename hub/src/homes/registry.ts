@@ -18,6 +18,8 @@ export const LAST_HOME_KEY = 'krnl.homes.last';
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/;
 export const AUTH_REF = /^[A-Za-z0-9_-]{8,64}$/;
+/** A KRNL Cloud workspace id, as the dashboard writes it. */
+export const CLOUD_WORKSPACE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const NAME_MAX = 60;
 
 export const LOCAL_HOME: WorkspaceHome = Object.freeze({
@@ -34,6 +36,8 @@ export type NewHome = {
   hostType: Exclude<HostType, 'local'>;
   endpointUrl: string;
   authMode: Exclude<HomeAuthMode, 'local'>;
+  /** With authMode `cloud`: the workspace on the KRNL Cloud dashboard. */
+  cloudWorkspace?: string;
 };
 
 export interface HomeRegistry {
@@ -67,7 +71,15 @@ function stored(raw: unknown): WorkspaceHome | null {
   const r = raw as Record<string, unknown>;
   if (typeof r.id !== 'string' || !ID.test(r.id) || r.id === LOCAL_HOME_ID) return null;
   if (r.hostType !== 'vps' && r.hostType !== 'cloud') return null;
-  if (r.authMode !== 'token' && r.authMode !== 'workos') return null;
+  if (r.authMode !== 'token' && r.authMode !== 'workos' && r.authMode !== 'cloud') return null;
+  // A Cloud account home is a KRNL Cloud workspace, named by its id; no other home names one.
+  const cloud = r.authMode === 'cloud';
+  if (cloud !== (r.cloudWorkspace !== undefined)) return null;
+  if (
+    cloud &&
+    (r.hostType !== 'cloud' || typeof r.cloudWorkspace !== 'string' || !CLOUD_WORKSPACE.test(r.cloudWorkspace))
+  )
+    return null;
   if (typeof r.name !== 'string') return null;
   if (typeof r.endpointUrl !== 'string') return null;
   const endpoint = normalizeEndpoint(r.endpointUrl);
@@ -86,6 +98,7 @@ function stored(raw: unknown): WorkspaceHome | null {
     endpointUrl: endpoint.url,
     authMode: r.authMode,
     ...(typeof r.authRef === 'string' ? { authRef: r.authRef } : {}),
+    ...(cloud ? { cloudWorkspace: r.cloudWorkspace as string } : {}),
     addedAt: typeof r.addedAt === 'number' && Number.isFinite(r.addedAt) ? r.addedAt : 0,
   };
 }
@@ -132,7 +145,13 @@ export function createHomeRegistry(
     newAuthRef = () => randomId('ref_'),
     session = safeSessionStorage(),
     windowLabel = desktopWindowLabel(),
-  }: { now?: () => number; newId?: () => string; newAuthRef?: () => string; session?: Storage | null; windowLabel?: string } = {},
+  }: {
+    now?: () => number;
+    newId?: () => string;
+    newAuthRef?: () => string;
+    session?: Storage | null;
+    windowLabel?: string;
+  } = {},
 ): HomeRegistry {
   const listeners = new Set<() => void>();
   let remotes: WorkspaceHome[] = [];
@@ -242,7 +261,10 @@ export function createHomeRegistry(
     const name = cleanName(input.name);
     if (input.hostType !== 'vps' && input.hostType !== 'cloud') throw new Error('Choose VPS or Cloud.');
     if (input.authMode === 'workos') throw new Error(WORKOS_UNAVAILABLE);
-    if (input.authMode !== 'token') throw new Error('Choose how this home signs in.');
+    if (input.authMode !== 'token' && input.authMode !== 'cloud') throw new Error('Choose how this home signs in.');
+    const cloud = input.authMode === 'cloud';
+    if (cloud && (input.hostType !== 'cloud' || !input.cloudWorkspace || !CLOUD_WORKSPACE.test(input.cloudWorkspace)))
+      throw new Error('This is not a KRNL Cloud workspace.');
     const endpoint = normalizeEndpoint(input.endpointUrl);
     if (!endpoint.ok) throw new Error(endpoint.error);
     const home: WorkspaceHome = {
@@ -252,6 +274,7 @@ export function createHomeRegistry(
       endpointUrl: endpoint.url,
       authMode: input.authMode,
       authRef: newAuthRef(),
+      ...(cloud ? { cloudWorkspace: input.cloudWorkspace } : {}),
       addedAt: now(),
     };
     taken(home);
@@ -261,7 +284,7 @@ export function createHomeRegistry(
   function insert(given: WorkspaceHome): WorkspaceHome {
     const home = stored(given);
     if (!home) throw new Error('This home is not one KRNL OS can keep.');
-    if (home.authMode !== 'token') throw new Error(WORKOS_UNAVAILABLE);
+    if (home.authMode !== 'token' && home.authMode !== 'cloud') throw new Error(WORKOS_UNAVAILABLE);
     taken(home);
     commit([...remotes, home]);
     return home;

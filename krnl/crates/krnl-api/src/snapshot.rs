@@ -35,7 +35,9 @@
 //! is copied from the file already opened, never more than the limit.
 //!
 //! Nor does it carry the browser sessions a hosted core keeps (`browserSessions`, remote_auth/session.rs):
-//! they hold WorkOS refresh tokens, and belong to the host whose cookies name them.
+//! they hold WorkOS refresh tokens, and belong to the host whose cookies name them. Nor a token core's
+//! invites and device tokens (`remoteInvites`, `deviceTokens`, remote_auth/invites.rs): they let devices
+//! in to that one server.
 //!
 //! The inventory of stored files is the workspace's own list of them (`_storage`), not only the bytes
 //! found: an export fails when a stored file with bytes has none here and none in the object store (or
@@ -203,7 +205,7 @@ fn remove_database_files(path: &Path) {
     }
 }
 
-fn dir_of(path: &Path) -> PathBuf {
+pub(crate) fn dir_of(path: &Path) -> PathBuf {
     path.parent().filter(|d| !d.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_owned)
 }
 
@@ -268,6 +270,8 @@ const DB_FILES: &[&str] = &[
     ".krnl-copy-lock",
     ".krnl-backfill-lock",
     ".krnl-compacting",
+    ".moved",
+    ".incoming",
 ];
 
 /// `path` with its directory resolved but its own name kept: where a file named after `path` itself
@@ -319,7 +323,7 @@ pub fn lock_destination(db: &Path) -> Result<(PathBuf, DbLock)> {
 
 /// Write `bytes` to `path` durably: a private file beside it, fsynced, renamed into place, the directory
 /// fsynced.
-fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = private_file(path, "write")?;
     let written = (|| {
         let mut f = fs::OpenOptions::new().write(true).open(&tmp)?;
@@ -357,7 +361,7 @@ pub(crate) fn available_bytes(dir: &Path) -> Option<u64> {
     }
 }
 
-fn file_sha256(path: &Path) -> Result<(u64, String)> {
+pub(crate) fn file_sha256(path: &Path) -> Result<(u64, String)> {
     let mut hash = Sha256::new();
     let mut file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let bytes = std::io::copy(&mut file, &mut hash)?;
@@ -365,7 +369,7 @@ fn file_sha256(path: &Path) -> Result<(u64, String)> {
 }
 
 /// Check that the database opens with its key, passes the full integrity check and is encrypted.
-fn check_database(path: &Path, key: &[u8; 32]) -> Result<(i64, i64)> {
+pub(crate) fn check_database(path: &Path, key: &[u8; 32]) -> Result<(i64, i64)> {
     let conn = open_keyed(path, key, read_write())?;
     conn.execute_batch(MAINTENANCE_PRAGMAS)?;
     let integrity: String = conn.query_row("pragma integrity_check", [], |r| r.get(0))?;
@@ -493,7 +497,7 @@ fn try_lock(file: fs::File, exclusive: bool, path: &Path) -> Result<Option<fs::F
     }
 }
 
-fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
     Ok(conn.query_row(
         "select exists(select 1 from sqlite_master where type = 'table' and name = ?1)",
         [name],
@@ -502,7 +506,7 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
 }
 
 /// Fold a WAL left on `path` into it and leave it in rollback-journal mode, one file and nothing beside.
-fn single_file(path: &Path, key: &[u8; 32]) -> Result<()> {
+pub(crate) fn single_file(path: &Path, key: &[u8; 32]) -> Result<()> {
     let conn = open_keyed(path, key, read_write())?;
     checkpoint_checked(&conn)?;
     let mode: String = conn.query_row("pragma journal_mode = delete", [], |r| r.get(0))?;
@@ -537,10 +541,10 @@ struct Carried {
 /// One stored file the workspace lists (`_storage`): the key its bytes are under, its size, the
 /// SHA-256 its row records (when it reads as one), and, for a legacy hosted row (`store: "r2"`), the
 /// bucket it names.
-struct StoredFile {
+pub(crate) struct StoredFile {
     id: String,
-    key: Option<String>,
-    size: u64,
+    pub(crate) key: Option<String>,
+    pub(crate) size: u64,
     sha256: Option<[u8; 32]>,
     legacy: bool,
     bucket: Option<String>,
@@ -559,7 +563,7 @@ fn recorded_sha256(text: Option<&str>) -> Option<[u8; 32]> {
 }
 
 /// Every stored file the database lists (the inventory an export carries and an import checks).
-fn stored_files(conn: &Connection) -> Result<Vec<StoredFile>> {
+pub(crate) fn stored_files(conn: &Connection) -> Result<Vec<StoredFile>> {
     if !table_exists(conn, Table::Storage.name())? {
         return Ok(Vec::new());
     }
@@ -584,7 +588,7 @@ fn stored_files(conn: &Connection) -> Result<Vec<StoredFile>> {
 }
 
 /// The size and SHA-256 of the bytes under each key of `fileChunks`, read in order.
-fn chunk_digests(conn: &Connection) -> Result<std::collections::HashMap<String, (u64, [u8; 32])>> {
+pub(crate) fn chunk_digests(conn: &Connection) -> Result<std::collections::HashMap<String, (u64, [u8; 32])>> {
     let mut out = std::collections::HashMap::new();
     if !table_exists(conn, "fileChunks")? {
         return Ok(out);
@@ -813,7 +817,8 @@ fn self_contained(
         "drop table if exists _snapshotBlobs;
          create table _snapshotBlobs (key text primary key, size integer not null, sha256 text not null);
          drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;
-         drop table if exists browserSessions; drop table if exists browserSessionKey;",
+         drop table if exists browserSessions; drop table if exists browserSessionKey;
+         drop table if exists remoteInvites; drop table if exists deviceTokens;",
     )?;
     if portable {
         strip_host_bindings(&tx)?;
@@ -1449,7 +1454,8 @@ fn prepare(
         if matches!(pointers, Pointers::None) {
             conn.execute_batch(
                 "drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;
-                 drop table if exists browserSessions; drop table if exists browserSessionKey;",
+                 drop table if exists browserSessions; drop table if exists browserSessionKey;
+                 drop table if exists remoteInvites; drop table if exists deviceTokens;",
             )?;
         }
         (count, bytes, checks)
@@ -1688,6 +1694,40 @@ fn sync_installed(dir: &Path) -> Result<()> {
     sync_dir(dir)
 }
 
+/// What `prepare_incoming` checked and made ready.
+pub(crate) struct Prepared {
+    pub(crate) format: u32,
+    pub(crate) attachments: u64,
+    pub(crate) attachment_bytes: u64,
+    pub(crate) rebound: Option<Rebound>,
+}
+
+/// Read the snapshot `input` into `staged`, an empty private file, and make it ready to install as a
+/// database encrypted with `key`: its hash, key, integrity and stored files checked, no foreign object
+/// pointers, opened as a workspace, the owner rebound if asked, and folded into one file. Nothing else is
+/// touched, so this can run beside a database that is being served (moves.rs).
+pub(crate) fn prepare_incoming(
+    input: &Path,
+    staged: &Path,
+    key: &[u8; 32],
+    options: &ImportOptions,
+) -> Result<Prepared> {
+    let from = options.snapshot_key.unwrap_or(key);
+    let decoded = crate::backup::open_portable_export(input, staged, from, options.max_bytes)?;
+    let portable = decoded.is_some();
+    let input = decoded.as_ref().map_or(input, |file| file.0.as_path());
+    let (format, _) = stage(input, staged, options.max_bytes)?;
+    drop(decoded);
+    check(staged, from).context("the snapshot does not open with the key given for it")?;
+    if from != key {
+        rekey(staged, from, key)?;
+        check(staged, key)?;
+    }
+    let (attachments, attachment_bytes, rebound) =
+        prepare(staged, key, format, &Pointers::None, options.rebind.as_ref().map(|r| (r, portable)), false)?;
+    Ok(Prepared { format, attachments, attachment_bytes, rebound })
+}
+
 /// Put the snapshot `input` in place as the database at `db`, encrypted with `key` (the module's
 /// documentation). No core may have `db` open. A database with data there already is only replaced with
 /// `force`, and kept beside it as a rollback copy.
@@ -1721,19 +1761,8 @@ pub fn import(input: &Path, destination: &Path, key: &[u8; 32], options: ImportO
         installed: Installed,
     }
     let placed = (|| -> Result<Placed> {
-        let from = options.snapshot_key.unwrap_or(key);
-        let decoded = crate::backup::open_portable_export(input, &staged, from, options.max_bytes)?;
-        let portable = decoded.is_some();
-        let input = decoded.as_ref().map_or(input, |file| file.0.as_path());
-        let (format, _) = stage(input, &staged, options.max_bytes)?;
-        drop(decoded);
-        check(&staged, from).context("the snapshot does not open with the key given for it")?;
-        if from != key {
-            rekey(&staged, from, key)?;
-            check(&staged, key)?;
-        }
-        let (attachments, attachment_bytes, rebound) =
-            prepare(&staged, key, format, &Pointers::None, options.rebind.as_ref().map(|r| (r, portable)), false)?;
+        let Prepared { format, attachments, attachment_bytes, rebound } =
+            prepare_incoming(input, &staged, key, &options)?;
         let installed = install(db, &staged, key, has_data)?;
         Ok(Placed { format, attachments, attachment_bytes, rebound, installed })
     })();

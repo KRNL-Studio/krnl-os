@@ -108,6 +108,8 @@ beforeEach(() => {
   const vault = env.vault;
   const watched: HomeVault = {
     save: (home, token) => vault.save(home, token),
+    saveCloud: (home) => vault.saveCloud(home),
+    redeem: (home, code, device) => vault.redeem(home, code, device),
     has: (home) => vault.has(home),
     forget: async (home) => {
       forgotten.push(home.authRef!);
@@ -264,6 +266,59 @@ describe('Add remote home', () => {
     for (let i = 0; i < localStorage.length; i++)
       expect(localStorage.getItem(localStorage.key(i)!)).not.toContain(TOKEN);
     expect(localStorage.getItem(HOMES_KEY)).toContain('https://vps.example.com');
+  });
+
+  test('an invite link fills the address, is not spent by the test, and is traded once for a token of its own', async () => {
+    const code = 'krnli1.' + 'Q'.repeat(43);
+    native.invites.add(code);
+    await openAdd();
+    await type(document.getElementById('home-name'), 'Team VPS');
+    // The whole link pasted into the address field: the address keeps the server, the invite field the link.
+    await type(document.getElementById('home-url'), `https://vps.example.com/auth/invite#${code}`);
+    expect((document.getElementById('home-url') as HTMLInputElement).value).toBe('https://vps.example.com');
+    expect((document.getElementById('home-token') as HTMLInputElement).value).toBe(
+      `https://vps.example.com/auth/invite#${code}`,
+    );
+    expect(document.querySelector('[data-testid="home-token-hint"]')?.textContent).toMatch(/works once/);
+    await click(byText('Test connection', 'button'));
+    await settle();
+    expect(document.querySelector('[data-probe]')?.textContent).toMatch(/invite is used when you add the home/);
+    // The test sent no token and spent nothing.
+    expect(probes().slice(-1)[0]).toEqual({ endpoint: 'https://vps.example.com', token: null, authRef: null });
+    expect(native.invites.has(code)).toBe(true);
+
+    await click(byText('Add home', 'button'));
+    await settle();
+    const added = registry.list()[1];
+    expect(document.querySelector('[role="alert"]')?.textContent ?? null).toBeNull();
+    expect(added).toMatchObject({ name: 'Team VPS', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    const redeem = native.calls.filter((c) => c.command === 'remote_home_redeem');
+    expect(redeem).toHaveLength(1);
+    expect(redeem[0].args).toMatchObject({ authRef: added.authRef, endpoint: 'https://vps.example.com', code });
+    expect(redeem[0].args.device).toMatch(/^KRNL OS desktop/);
+    expect(native.calls.some((c) => c.command === 'remote_home_save')).toBe(false);
+    expect(native.invites.has(code)).toBe(false);
+    expect(await env.vault.has(added)).toBe(true);
+    for (let i = 0; i < localStorage.length; i++)
+      expect(localStorage.getItem(localStorage.key(i)!)).not.toContain(code);
+  });
+
+  test('an invite for another server, or one already used, adds no home', async () => {
+    const code = 'krnli1.' + 'R'.repeat(43);
+    await openAdd();
+    await type(document.getElementById('home-name'), 'Team VPS');
+    await type(document.getElementById('home-url'), 'https://vps.example.com');
+    await type(document.getElementById('home-token'), `https://other.example.com/auth/invite#${code}`);
+    await click(byText('Add home', 'button'));
+    await settle();
+    expect(byText('This invite is for https://other.example.com, not this server.', '[role="alert"]')).toBeTruthy();
+    // The code alone, but the server no longer knows it.
+    await type(document.getElementById('home-token'), code);
+    await click(byText('Add home', 'button'));
+    await settle();
+    expect(byText(/not one this server knows/, '[role="alert"]')).toBeTruthy();
+    expect(registry.list().map((h) => h.id)).toEqual(['local']);
+    expect(native.records.size).toBe(0);
   });
 
   test('a token the keychain would not keep leaves no home behind (#14)', async () => {

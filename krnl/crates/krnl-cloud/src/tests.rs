@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 use super::*;
 
+#[path = "device/tests.rs"]
+mod device_tests;
 #[path = "gateway/tests.rs"]
 pub(crate) mod gateway_tests;
 
@@ -195,7 +197,7 @@ impl WorkosApi for FakeWorkos {
     }
 }
 
-struct Harness {
+pub(crate) struct Harness {
     _dir: TempDir,
     app: Router,
     state: Arc<Dashboard>,

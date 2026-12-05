@@ -95,6 +95,8 @@ struct Opened {
     /// The database's real path, every link resolved.
     db: PathBuf,
     store: Store,
+    /// Its key, for the fence and the copies a move takes (krnl-api moves.rs).
+    key: [u8; 32],
 }
 
 /// Opens the database at `given` under its lock, with its key from `keys`.
@@ -111,11 +113,27 @@ fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Ope
     krnl_keys::database_is_new(&db).at(Step::Files(db.clone()))?;
     let key = krnl_keys::database_key_for(keys, &db).at(Step::Key(db.clone()))?;
     tracing::info!(target: "krnl::timing", "key from the keychain at {} ms", started.elapsed().as_millis());
+    let lock = put_moved_copy_in_place(lock, &key);
     let store = Store::open_locked(lock, &db, &key)
         .with_context(|| format!("opening {}", db.display()))
         .at(Step::Open(db.clone()))?;
     tracing::info!(target: "krnl::timing", "database open at {} ms ({})", started.elapsed().as_millis(), db.display());
-    Ok(Opened { db, store })
+    Ok(Opened { db, store, key })
+}
+
+/// A workspace moved back here waits beside the database until the core starts again (krnl-api moves.rs),
+/// so it goes in place first. One that does not open is rolled back, and the database there is opened as
+/// it was, still read-only.
+fn put_moved_copy_in_place(lock: DbLock, key: &[u8; 32]) -> DbLock {
+    if !krnl_api::moves::pending(lock.path()) {
+        return lock;
+    }
+    let (lock, done) = krnl_api::moves::install_pending(lock, key, false);
+    match done {
+        Ok(_) => tracing::info!("[move] the moved workspace is in place in {}", lock.path().display()),
+        Err(e) => tracing::error!("[move] the moved workspace was not put in place: {e:#}"),
+    }
+    lock
 }
 
 /// The person's name, from the account they are signed in to the computer with.
@@ -261,7 +279,153 @@ impl Core {
     }
 
     fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
-        self.0.as_ref().expect("the runtime goes only when the core is dropped").block_on(future)
+        self.runtime().block_on(future)
+    }
+
+    fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.0.as_ref().expect("the runtime goes only when the core is dropped")
+    }
+}
+
+/// How the core is made, kept so it can be made again on the same address and token when a move puts
+/// another database in its place (krnl-api moves.rs).
+#[derive(Clone)]
+struct Maker {
+    handle: tauri::AppHandle,
+    profile: String,
+    db: PathBuf,
+    key: [u8; 32],
+    ui: PathBuf,
+    name: String,
+    origin: String,
+    started: Instant,
+}
+
+impl Maker {
+    fn app(&self, store: Store, token: Option<&str>) -> App {
+        let identity = Identity {
+            token_identifier: format!("local|{}", store.device()),
+            name: self.name.clone(),
+            email: String::new(),
+        };
+        let mut app = App::new(store, identity, Some(self.ui.clone()));
+        app.started = self.started;
+        if let Some(token) = token {
+            app.token = token.to_owned();
+        }
+        // MCP clients on this computer (Claude Code, Codex) reach the core here, and every connection they
+        // make is bound to this address (D7).
+        app.set_mcp_origin(&self.origin);
+        native_auth::install(&mut app);
+        app.install_github_device(
+            option_env!("KRNL_GITHUB_APP_CLIENT_ID"),
+            krnl_keys::GitHubEntry::new(&self.profile, &self.db),
+            open_github_browser,
+        );
+        let (opener_handle, opener_origin) = (self.handle.clone(), self.origin.clone());
+        app.install_window_opener(move |path| show_in_window(opener_handle.clone(), opener_origin.clone(), path));
+        // With the key the fence also holds the database's write lock, so nothing writes past it and a
+        // move's copy is the last state (krnl-api hosted.rs).
+        if let Err(error) = app.install_maintenance(self.key) {
+            tracing::warn!("could not give the core its database key: {error:#}");
+        }
+        app
+    }
+
+    /// Open the database again, a moved copy put in place first.
+    fn reopen(&self) -> Result<Store> {
+        let lock = DbLock::take(&self.db)?;
+        lock.check_interrupted()?;
+        let lock = put_moved_copy_in_place(lock, &self.key);
+        Store::open_locked(lock, &self.db, &self.key)
+    }
+}
+
+/// How long a core being made again waits for the old one to let go of the database's lock.
+const REOPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Open the database again once the old core has let go of it: asked again while its lock is still held
+/// (a request or task finishing with the old core), up to `REOPEN_WAIT`.
+async fn reopen_when_free(maker: &Maker) -> Result<Store> {
+    let deadline = tokio::time::Instant::now() + REOPEN_WAIT;
+    loop {
+        let made = maker.clone();
+        let error = match tokio::task::spawn_blocking(move || made.reopen()).await {
+            Ok(Ok(store)) => return Ok(store),
+            Ok(Err(error)) => error,
+            Err(error) => anyhow::anyhow!("the worker stopped: {error}"),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        tracing::info!("[move] the database is not free yet ({error:#}); asking again");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+/// Serve `app` until a move asks for the core again. Then stop it, let go of the database, put the moved
+/// copy in place and serve a new core on the same port with the same launch token, so the windows and the
+/// mover reach it as before, and reload the windows. Runs on the core's own runtime for as long as the
+/// app does.
+async fn serve_moving(maker: Maker, mut app: Arc<App>, listener: tokio::net::TcpListener) {
+    let port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(_) => return,
+    };
+    let mut listener = Some(listener);
+    while let Some(bound) = listener.take() {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let mut task = match krnl_api::serve_on_until(app.clone(), bound, async {
+            stopped.await.ok();
+        }) {
+            Ok((_, task)) => task,
+            Err(error) => {
+                tracing::error!("the core could not serve: {error:#}");
+                return;
+            }
+        };
+        tokio::select! {
+            _ = &mut task => return,
+            () = app.reload_requested() => {}
+        }
+        tracing::info!("[move] starting the core again to put the moved workspace in place");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        app.begin_shutdown();
+        stop.send(()).ok();
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            task.abort();
+        }
+        app.finish_shutdown(deadline).await;
+        let worker = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            worker.close_writes();
+            worker.checkpoint()
+        })
+        .await;
+        // The database and its lock go with the last hold on the core. A request or task still holding it
+        // is waited for, and so is the lock, rather than failing the app while it lets go.
+        let token = app.token.clone();
+        drop(app);
+        let store = match reopen_when_free(&maker).await {
+            Ok(store) => store,
+            Err(error) => {
+                startup::fail(&maker.handle, Failure::from(error.context("opening the workspace after a move")));
+                return;
+            }
+        };
+        app = Arc::new(maker.app(store, Some(&token)));
+        listener = match krnl_api::bind(port).await {
+            Ok(l) => Some(l),
+            Err(error) => {
+                startup::fail(&maker.handle, Failure::from(error.context(format!("listening on port {port} again"))));
+                None
+            }
+        };
+        for window in maker.handle.webview_windows().into_values() {
+            if window.label().starts_with("main-") {
+                let _ = window.eval("window.location.reload()");
+            }
+        }
     }
 }
 
@@ -331,7 +495,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         .with_context(|| format!("making {}", data.display()))
         .at(Step::Files(data.clone()))?;
     let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
-    let Opened { db, store } = open_database(&given, &KeySource::Keychain { profile: profile.clone() }, started)?;
+    let Opened { db, store, key } = open_database(&given, &KeySource::Keychain { profile: profile.clone() }, started)?;
     if let Some(file) = arg("--import") {
         let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
         let report = krnl_import::import(&store, Path::new(&file), &email).at(Step::Files(PathBuf::from(&file)))?;
@@ -345,9 +509,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         dev.join("index.html").is_file().then_some(dev)
     });
     let ui = ui.context("the UI is not built: run `npm run build:desktop` in hub/")?;
-    let identity =
-        Identity { token_identifier: format!("local|{}", store.device()), name: os_name(), email: String::new() };
-    let name = identity.name.clone();
+    let name = os_name();
     let core = Core::start()?;
     let (listener, port) = core.block_on(listen(&db))?;
     let origin = format!("http://127.0.0.1:{port}");
@@ -360,25 +522,22 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     if let Err(error) = save_file::install(&handle, &origin) {
         tracing::warn!(%error, "could not enable saving files");
     }
-    if let Err(error) = remote_homes::install(&handle, &profile, &origin) {
+    let maker = Maker {
+        handle: handle.clone(),
+        profile: profile.clone(),
+        db: db.clone(),
+        key,
+        ui,
+        name: name.clone(),
+        origin: origin.clone(),
+        started,
+    };
+    let app = Arc::new(maker.app(store, None));
+    if let Err(error) = remote_homes::install(&handle, &profile, &origin, &app.token, &db) {
         tracing::warn!(%error, "could not enable remote homes");
     }
-    let mut app = App::new(store, identity, Some(ui));
-    app.started = started;
-    // MCP clients on this computer (Claude Code, Codex) reach the core here, and every connection they
-    // make is bound to this address (D7).
-    app.set_mcp_origin(&origin);
-    native_auth::install(&mut app);
-    app.install_github_device(
-        option_env!("KRNL_GITHUB_APP_CLIENT_ID"),
-        krnl_keys::GitHubEntry::new(&profile, &db),
-        open_github_browser,
-    );
-    let (opener_handle, opener_origin) = (handle.clone(), origin.clone());
-    app.install_window_opener(move |path| show_in_window(opener_handle.clone(), opener_origin.clone(), path));
-    let app = Arc::new(app);
-    // The server task runs until the core stops (`Core`); its handle is not needed.
-    let (_, _task) = core.block_on(async { krnl_api::serve_on(app.clone(), listener) })?;
+    // The server runs until the core stops (`Core`), made again in place when a move asks.
+    core.runtime().spawn(serve_moving(maker, app.clone(), listener));
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);
@@ -387,8 +546,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         let script = token_script(&origin, &app.token, &name, &label);
         open_window(&handle, &label, &origin, &script, started)?;
     }
-    // Kept only now: a failure before this lets go of the core, the database and its locks.
-    tauri_app.manage(app);
+    // Kept only now: a failure before this lets go of the core, the database and its locks. The core's
+    // runtime holds the app (`serve_moving`), so a move can make it again.
+    drop(app);
     tauri_app.manage(core);
     update::check_in_background(handle);
     Ok(())
@@ -411,6 +571,7 @@ fn main() -> Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             remote_homes::remote_home_save,
+            remote_homes::remote_home_redeem,
             remote_homes::remote_home_forget,
             remote_homes::remote_home_status,
             remote_homes::remote_home_probe,
@@ -421,6 +582,18 @@ fn main() -> Result<()> {
             remote_homes::remote_home_socket_next,
             remote_homes::remote_home_socket_send,
             remote_homes::remote_home_socket_close,
+            remote_homes::remote_home_move,
+            remote_homes::remote_home_move_status,
+            remote_homes::remote_home_move_cancel,
+            remote_homes::remote_home_move_finish,
+            remote_homes::remote_home_move_interrupted,
+            remote_homes::remote_home_move_resume,
+            remote_homes::cloud_sign_in,
+            remote_homes::cloud_sign_in_cancel,
+            remote_homes::cloud_account,
+            remote_homes::cloud_sign_out,
+            remote_homes::cloud_home_save,
+            remote_homes::cloud_open,
             save_file::save_core_file,
         ])
         .on_window_event(|window, event| {

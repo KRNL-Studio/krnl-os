@@ -10,6 +10,7 @@ fn main() {
     // (remote_homes::install, save_file::install).
     const COMMANDS: &[&str] = &[
         "remote_home_save",
+        "remote_home_redeem",
         "remote_home_forget",
         "remote_home_status",
         "remote_home_probe",
@@ -20,6 +21,18 @@ fn main() {
         "remote_home_socket_next",
         "remote_home_socket_send",
         "remote_home_socket_close",
+        "remote_home_move",
+        "remote_home_move_status",
+        "remote_home_move_cancel",
+        "remote_home_move_finish",
+        "remote_home_move_interrupted",
+        "remote_home_move_resume",
+        "cloud_sign_in",
+        "cloud_sign_in_cancel",
+        "cloud_account",
+        "cloud_sign_out",
+        "cloud_home_save",
+        "cloud_open",
         "save_core_file",
     ];
     tauri_build::try_build(
