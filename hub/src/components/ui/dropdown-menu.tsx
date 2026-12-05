@@ -11,7 +11,7 @@ export const menuMotion =
   "transition-none duration-(--dur-base) ease-out data-open:animate-in data-open:fade-in-0 data-open:zoom-in-98 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-(--dur-fast) data-closed:ease-in"
 export const menuRow =
   "relative flex min-h-7 cursor-default items-center gap-2 rounded-md px-2 py-1 text-sm text-popover-foreground outline-hidden select-none focus:bg-fill-selected focus-visible:outline-solid data-highlighted:bg-fill-selected data-disabled:pointer-events-none data-disabled:opacity-45 data-inset:pl-8 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 [&_svg:not([class*='text-'])]:text-faint-foreground focus:[&_svg:not([class*='text-'])]:text-muted-foreground data-highlighted:[&_svg:not([class*='text-'])]:text-muted-foreground"
-/** Menu widths (spec 3.10): sm 192, md 240, lg 320, and no others. Older w-56, w-60, w-64 classes still apply. */
+/** Menu widths (spec 3.10): sm 192, md 240, lg 320, and no others (atlas/no-old-names refuses a w-* class). */
 export const menuWidth = { sm: "w-48", md: "w-60", lg: "w-80" } as const
 
 import { Menu as MenuPrimitive } from "@base-ui/react/menu"
@@ -144,13 +144,15 @@ function DropdownMenuSubContent({
   alignOffset = -3,
   side = "right",
   sideOffset = 0,
+  width,
   className,
   ...props
 }: React.ComponentProps<typeof DropdownMenuContent>) {
   return (
     <DropdownMenuContent
       data-slot="dropdown-menu-sub-content"
-      className={cn("w-auto min-w-24 rounded-lg bg-popover p-1 text-popover-foreground shadow-float", menuMotion, className)}
+      // The width goes in after w-auto, which would otherwise win over it.
+      className={cn("w-auto min-w-24 rounded-lg bg-popover p-1 text-popover-foreground shadow-float", menuMotion, width && menuWidth[width], className)}
       align={align}
       alignOffset={alignOffset}
       side={side}

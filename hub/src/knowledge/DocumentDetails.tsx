@@ -673,7 +673,7 @@ export function RevisionHistory({
           if (!open && !busy) setSelected(null);
         }}
       >
-        <DialogContent className="max-h-[85dvh] overflow-auto sm:max-w-xl">
+        <DialogContent size="lg" className="max-h-[85dvh] overflow-auto">
           <DialogHeader>
             <DialogTitle>
               {restoring ? 'Restore' : 'Preview'} revision {selected}

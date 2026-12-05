@@ -81,7 +81,7 @@ export function RowMenu({ databaseId, row }: { databaseId: Id<'databases'>; row:
           <MoreHorizontal />
         </DropdownMenuTrigger>
       </Hint>
-      <DropdownMenuContent align="end" className="min-w-48">
+      <DropdownMenuContent align="end" width="sm">
         <DropdownMenuItem
           disabled={(row.ancestors?.length ?? 0) >= 4}
           onClick={() => void run(() => add({ databaseId, rowId: row._id as Id<'databaseRows'> }))}

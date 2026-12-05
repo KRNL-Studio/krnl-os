@@ -752,7 +752,7 @@ export function ViewControls({
                 <Ellipsis />
               </DropdownMenuTrigger>
             </Hint>
-            <DropdownMenuContent align="end" className="w-60">
+            <DropdownMenuContent align="end" width="md">
               <DropdownMenuItem onClick={() => setSettings(true)}>Totals and frozen columns</DropdownMenuItem>
               {actions}
             </DropdownMenuContent>

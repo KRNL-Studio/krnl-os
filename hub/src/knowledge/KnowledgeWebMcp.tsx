@@ -16,7 +16,6 @@ import {
 import { errorText } from '@/lib/errors';
 import { useWorkspace } from '@/shell/workspace';
 import { registerKnowledgeWebMcp } from './webMcp';
-import { useIsMobile } from '@/hooks/use-mobile';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
 type Proposal = {
@@ -43,7 +42,6 @@ function WorkspaceTools({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [preview, setPreview] = useState('proposed');
-  const mobile = useIsMobile();
   const dismiss = () => {
     proposalRef.current = null;
     setProposal(null);
@@ -128,7 +126,7 @@ function WorkspaceTools({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
         if (!open && !busy) dismiss();
       }}
     >
-      <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col sm:max-w-5xl">
+      <DialogContent size="lg" className="flex max-h-[calc(100dvh-2rem)] flex-col">
         <DialogHeader>
           <DialogTitle>Review proposed edit: {proposal?.title}</DialogTitle>
           <DialogDescription>
@@ -136,44 +134,21 @@ function WorkspaceTools({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
             new proposal.
           </DialogDescription>
         </DialogHeader>
-        {proposal &&
-          (mobile ? (
-            <Tabs value={preview} onValueChange={setPreview} className="min-h-0 flex-1 overflow-auto">
-              <TabsList variant="line">
-                <TabsTrigger value="current">Current</TabsTrigger>
-                <TabsTrigger value="proposed">Proposed</TabsTrigger>
-              </TabsList>
-              <TabsContent value="current" className="min-h-0 overflow-auto">
-                <pre className="whitespace-pre-wrap break-words py-2 font-sans text-base leading-6">
-                  {proposal.before}
-                </pre>
-              </TabsContent>
-              <TabsContent value="proposed" className="min-h-0 overflow-auto">
-                <pre className="whitespace-pre-wrap break-words py-2 font-sans text-base leading-6">
-                  {proposal.markdown}
-                </pre>
-              </TabsContent>
-            </Tabs>
-          ) : (
-            <div className="grid min-h-0 flex-1 gap-4 overflow-auto sm:grid-cols-2">
-              <section aria-labelledby="proposal-current">
-                <h3 id="proposal-current" className="mb-2 text-base font-medium">
-                  Current text (revision {proposal.revision})
-                </h3>
-                <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words border-t pt-3 font-sans text-base leading-6">
-                  {proposal.before}
-                </pre>
-              </section>
-              <section aria-labelledby="proposal-replacement">
-                <h3 id="proposal-replacement" className="mb-2 text-base font-medium">
-                  Proposed replacement
-                </h3>
-                <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words border-t pt-3 font-sans text-base leading-6">
-                  {proposal.markdown}
-                </pre>
-              </section>
-            </div>
-          ))}
+        {/* One text at a time, the proposal first: two columns of Markdown do not fit a 640 px dialog. */}
+        {proposal && (
+          <Tabs value={preview} onValueChange={setPreview} className="min-h-0 flex-1 overflow-auto">
+            <TabsList variant="line">
+              <TabsTrigger value="current">Current (revision {proposal.revision})</TabsTrigger>
+              <TabsTrigger value="proposed">Proposed</TabsTrigger>
+            </TabsList>
+            <TabsContent value="current" className="min-h-0 overflow-auto">
+              <pre className="whitespace-pre-wrap break-words py-2 font-sans text-base leading-6">{proposal.before}</pre>
+            </TabsContent>
+            <TabsContent value="proposed" className="min-h-0 overflow-auto">
+              <pre className="whitespace-pre-wrap break-words py-2 font-sans text-base leading-6">{proposal.markdown}</pre>
+            </TabsContent>
+          </Tabs>
+        )}
         {error && (
           <p role="alert" className="text-base text-destructive">
             {error}

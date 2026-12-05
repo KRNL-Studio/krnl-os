@@ -866,7 +866,7 @@ export function DatabaseView({
           {!data.database.conversion && (
             <DropdownMenuSub>
               <DropdownMenuSubTrigger>New from template</DropdownMenuSubTrigger>
-              <DropdownMenuSubContent className="w-60">
+              <DropdownMenuSubContent width="md">
                 <TemplateChoices
                   database={data.database}
                   actions={{
