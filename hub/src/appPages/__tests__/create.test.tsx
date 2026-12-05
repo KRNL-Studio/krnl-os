@@ -40,6 +40,7 @@ vi.mock('convex/react', () => ({
 
 const { CommandMenu } = await import('@/shell/CommandMenu');
 const { ThemeProvider } = await import('@/lib/theme');
+const { SidebarProvider } = await import('@/components/ui/sidebar');
 const { NewAppPageDialog } = await import('../NewAppPageDialog');
 const { appPagePlaces } = await import('../places');
 const { searchHref } = await import('@/shell/searchHref');
@@ -123,7 +124,9 @@ describe('making an App Page from the UI', () => {
 
   test('the palette offers New app page to an editor on a backend with App Pages, and to no one else', async () => {
     const menu = (
-      <CommandMenu open onOpenChange={() => {}} onNewProject={() => {}} onInvite={() => {}} onNewAppPage={() => {}} />
+      <SidebarProvider>
+        <CommandMenu open onOpenChange={() => {}} onNewProject={() => {}} onInvite={() => {}} onNewAppPage={() => {}} />
+      </SidebarProvider>
     );
     await render(workspace(EDIT), menu);
     expect(items()).not.toContain('New app page');
@@ -160,7 +163,7 @@ describe('making an App Page from the UI', () => {
       <NewAppPageDialog open onOpenChange={onOpenChange} place={{ projectId: 'project1' }} />,
     );
     expect(document.body.textContent).toContain('Burn tracker');
-    expect(document.body.textContent).toContain('Makes 3 databases and 1 page.');
+    expect(document.body.textContent).toContain('3 databases · 1 page');
     await act(async () => button('Install Burn tracker')!.click());
     expect(mutations.get('templates:install')).toHaveBeenCalledWith({
       workspaceId: WS,

@@ -1,27 +1,30 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { useNavigate, useParams } from 'react-router';
-import { Ellipsis, AppWindow, Pin, PinOff, Trash2 } from 'lucide-react';
+import { AppWindow, Link2, Pen, Pin, PinOff, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { checkUiPageSpec } from '@/components/intelligent-ui';
 import { Button } from '@/components/ui/button';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
+import { Input } from '@/components/ui/input';
+import { Hint } from '@/components/Hint';
+import { Empty } from '@/components/ui/empty';
+import { Toolbar } from '@/components/ui/toolbar';
+import type { MenuItemSpec } from '@/components/ui/context-menu';
 import type { Crumb } from '@/components/ui/breadcrumb';
-import { Empty, PageHeader } from '@/shell/PageHeader';
+import { PageBody, PageHeader } from '@/shell/PageHeader';
+import { NotFound } from '@/shell/NotFound';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace, type WorkspaceData } from '@/shell/workspace';
+import { copyLink } from '@/knowledge/rows';
 import { confirmAction } from '@/lib/confirm';
 import { errorText } from '@/lib/errors';
 import { composing } from '@/lib/keys';
 import { AppPageBody } from './AppPageBody';
-import { getAppPage, removeAppPage, updateAppPage, type AppPage } from './core';
+import { AppPageSkeleton } from './AppPageSkeleton';
+import { appPageUrl, getAppPage, removeAppPage, updateAppPage, type AppPage } from './core';
 import { useOptionalQuery } from './useOptionalQuery';
+import '@/databases/databases.css';
 
 /** The longest title the core keeps (ui_pages.rs TITLE_MAX). */
 const TITLE_MAX = 200;
@@ -36,19 +39,14 @@ function knowledgeUrl(workspaceId: string, projectId?: string) {
   return `/w/${workspaceId}${projectId ? `/p/${projectId}` : ''}/docs`;
 }
 
-function trail(
-  w: WorkspaceData,
-  page: Pick<AppPage, 'projectId' | 'folderId' | 'title'> | null,
-  projectId?: string,
-): Crumb[] {
+/** Project, Knowledge, its folder, then the page: the trail a page in Knowledge has (spec 4.4). */
+function parents(w: WorkspaceData, page: Pick<AppPage, 'projectId' | 'folderId'> | null, projectId?: string): Crumb[] {
   const project = page?.projectId ?? projectId;
-  const knowledge = knowledgeUrl(w.workspace._id, project);
   const folder = page?.folderId ? w.folders.find((f) => f._id === page.folderId) : undefined;
   return [
-    homeCrumb(w, project),
-    { label: project ? 'Knowledge' : 'All knowledge', to: knowledge },
+    ...(project ? [homeCrumb(w, project)] : []),
+    { label: 'Knowledge', to: knowledgeUrl(w.workspace._id, project) },
     ...(folder && project ? [{ label: folder.name, to: `/w/${w.workspace._id}/p/${project}/f/${folder._id}` }] : []),
-    { label: page?.title ?? 'App page' },
   ];
 }
 
@@ -56,20 +54,38 @@ export function AppPageView({ pageId }: { pageId: string }) {
   const w = useWorkspace();
   const { projectId } = useParams();
   const result = useOptionalQuery(getAppPage, { pageId });
-  if (result.status === 'loading') return <PageHeader title="Opening app page…" />;
-  if (result.status !== 'ok' || !result.value)
+  const late = useSkeletonDelay(result.status === 'loading');
+  const trail = parents(w, null, projectId);
+  const back = { label: 'Go to Knowledge', href: knowledgeUrl(w.workspace._id, projectId) };
+  if (result.status === 'loading')
     return (
       <>
-        <PageHeader trail={trail(w, null, projectId)} />
-        <Empty title="This app page is not here">
-          {result.status === 'missing'
-            ? 'App pages need the KRNL OS core, and this copy does not have it.'
-            : result.status === 'error'
-              ? errorText(result.error)
-              : 'It may have been deleted, or it is in a folder you cannot see.'}
-        </Empty>
+        <PageHeader trail={[...trail, { label: 'App page' }]} />
+        <PageBody width="full">{late && <AppPageSkeleton title />}</PageBody>
       </>
     );
+  if (result.status === 'missing')
+    return (
+      <>
+        <PageHeader trail={[...trail, { label: 'App page' }]} />
+        <div className="relative flex-1">
+          <Empty
+            line="App pages need the KRNL OS core, and this copy does not have it"
+            action={{ label: back.label, href: back.href }}
+          />
+        </div>
+      </>
+    );
+  if (result.status === 'error')
+    return (
+      <>
+        <PageHeader trail={[...trail, { label: 'App page' }]} />
+        <div className="relative flex-1">
+          <Empty texture={false} line={errorText(result.error)} action={{ label: back.label, href: back.href }} />
+        </div>
+      </>
+    );
+  if (!result.value) return <NotFound kind="record" noun="app page" parent={trail} back={back} />;
   return <Loaded page={result.value} />;
 }
 
@@ -78,91 +94,105 @@ function Loaded({ page }: { page: AppPage }) {
   const navigate = useNavigate();
   const update = useMutation(updateAppPage);
   const remove = useMutation(removeAppPage);
+  const title = useRef<HTMLInputElement>(null);
   const checked = useMemo(() => checkUiPageSpec(page.spec), [page.spec]);
   const description = checked.ok ? checked.value.description : undefined;
   // The page is read live, so a save names the version it was made against, even after a change elsewhere.
   const version = page.version;
 
   const setPinned = (pinned: boolean) =>
-    update({ pageId: page._id, expectedVersion: version, pinned }).catch((e) => toast.error(errorText(e)));
+    update({ pageId: page._id, expectedVersion: version, pinned }).then(
+      () => toast(pinned ? 'Pinned to the top of Knowledge' : 'Unpinned'),
+      (e: unknown) => toast.error(errorText(e)),
+    );
 
   const leaveTo = knowledgeUrl(page.workspaceId, page.projectId);
   const onDelete = async () => {
+    // The core keeps no way back for a deleted page, so it asks first (spec 3.11, a record without a restore path).
     const yes = await confirmAction({
       title: `Delete “${page.title}”?`,
-      description:
-        'The page goes for everyone who can see it. The databases it shows, and their rows, stay as they are.',
+      description: 'The databases it shows, and their rows, stay as they are.',
       confirmLabel: 'Delete page',
       destructive: true,
     });
     if (!yes) return;
     try {
       await remove({ pageId: page._id, expectedVersion: version });
-      toast.success('App page deleted');
+      toast('App page deleted');
       navigate(leaveTo);
     } catch (e) {
       toast.error(errorText(e));
     }
   };
 
+  const more: MenuItemSpec[] = [
+    ...(page.canEdit ? [{ id: 'rename', label: 'Rename', icon: Pen, onSelect: () => title.current?.focus() }] : []),
+    { id: 'link', label: 'Copy link', icon: Link2, onSelect: () => copyLink(appPageUrl(page)) },
+    ...(page.canEdit
+      ? [
+          { separator: true } as const,
+          { id: 'delete', label: 'Delete', icon: Trash2, danger: true, onSelect: () => void onDelete() },
+        ]
+      : []),
+  ];
+  const pinLabel = page.pinned ? 'Unpin from the top of Knowledge' : 'Pin to the top of Knowledge';
+
   return (
     <>
-      <PageHeader trail={trail(w, page)}>
-        {page.canEdit && (
-          <>
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-pressed={!!page.pinned}
-              onClick={() => void setPinned(!page.pinned)}
-              title={page.pinned ? 'Unpin from the top of Knowledge' : 'Pin to the top of Knowledge'}
-            >
-              {page.pinned ? <PinOff /> : <Pin />}
-              {page.pinned ? 'Unpin' : 'Pin'}
-            </Button>
-            <DropdownMenu>
-              <DropdownMenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label="App page actions" />}>
-                <Ellipsis />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-48">
-                <DropdownMenuItem onClick={() => document.getElementById('app-page-title')?.focus()}>
-                  Rename
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem variant="destructive" onClick={() => void onDelete()}>
-                  <Trash2 />
-                  Delete
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </>
-        )}
-      </PageHeader>
-      <div className="mx-auto w-full max-w-6xl space-y-5 px-4 py-6 sm:px-6" data-app-page={page._id}>
-        <div className="flex items-start gap-3">
-          <span className="mt-1 flex w-7 shrink-0 justify-center text-xl leading-none" aria-hidden>
-            {page.icon ?? <AppWindow className="size-6 text-muted-foreground" />}
-          </span>
-          <div className="min-w-0 flex-1">
+      <PageHeader
+        trail={[...parents(w, page), { label: page.title }]}
+        actions={
+          <Toolbar
+            action={
+              page.canEdit ? (
+                <Hint label={pinLabel}>
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label={pinLabel}
+                    aria-pressed={!!page.pinned}
+                    data-slot="toolbar-action"
+                    onClick={() => void setPinned(!page.pinned)}
+                  >
+                    {page.pinned ? <PinOff aria-hidden /> : <Pin aria-hidden />}
+                  </Button>
+                </Hint>
+              ) : undefined
+            }
+            more={more}
+          />
+        }
+      />
+      <PageBody width="full">
+        <div data-app-page={page._id} className="min-w-0">
+          <div className="db-title-row">
+            <span className="db-title-icon" aria-hidden>
+              {page.icon ?? <AppWindow />}
+            </span>
             <PageTitle
+              ref={title}
               title={page.title}
               readOnly={!page.canEdit}
-              onRename={(title) => update({ pageId: page._id, expectedVersion: version, title })}
+              onRename={(next) => update({ pageId: page._id, expectedVersion: version, title: next })}
             />
-            {description && <p className="mt-1 text-sm text-muted-foreground">{description}</p>}
+          </div>
+          {description && <p className="db-description">{description}</p>}
+          <div className="mt-6">
+            <AppPageBody page={page} />
           </div>
         </div>
-        <AppPageBody page={page} />
-      </div>
+      </PageBody>
     </>
   );
 }
 
 function PageTitle({
+  ref,
   title,
   readOnly,
   onRename,
 }: {
+  ref: React.Ref<HTMLInputElement>;
   title: string;
   readOnly: boolean;
   onRename: (title: string) => Promise<unknown>;
@@ -173,10 +203,11 @@ function PageTitle({
     if (!editing.current) setDraft(title);
   }, [title]);
   return (
-    <input
+    <Input
+      ref={ref}
       id="app-page-title"
       aria-label="App page name"
-      className="w-full min-w-0 truncate bg-transparent text-xl font-semibold tracking-display text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring read-only:cursor-default"
+      className="db-title"
       value={draft}
       maxLength={TITLE_MAX}
       readOnly={readOnly}
@@ -195,7 +226,7 @@ function PageTitle({
         editing.current = false;
         const next = draft.trim();
         if (!next || next === title) return setDraft(title);
-        onRename(next).catch((e) => {
+        onRename(next).catch((e: unknown) => {
           setDraft(title);
           toast.error(errorText(e));
         });

@@ -14,6 +14,8 @@ import {
 import { errorText } from '@/lib/errors';
 import { databaseIdsOf, updateAppPage, type AppPage } from './core';
 import { LiveDatabases } from './liveData';
+import { AppPageSkeleton } from './AppPageSkeleton';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { useExecuteAction } from './useExecuteAction';
 
 /** The rows a page reads per database, as its note says. */
@@ -26,10 +28,13 @@ const READ_ROWS = '5,000';
 export function LiveSpec({
   workspaceId,
   spec,
+  compact = false,
   children,
 }: {
   workspaceId: Id<'workspaces'>;
   spec: unknown;
+  /** A smaller skeleton, for a block or widget in a doc. */
+  compact?: boolean;
   children: (source: UiDataSource) => ReactNode;
 }) {
   const databaseIds = useMemo(() => databaseIdsOf(spec), [spec]);
@@ -37,13 +42,11 @@ export function LiveSpec({
     <LiveDatabases workspaceId={workspaceId} databaseIds={databaseIds}>
       {(data) =>
         data.loading ? (
-          <p className="text-sm text-muted-foreground" aria-busy>
-            Loading data…
-          </p>
+          <LateSkeleton compact={compact} />
         ) : (
           <>
             {data.truncated.map((t) => (
-              <p key={t.name} className="text-sm text-muted-foreground">
+              <p key={t.name} className="mb-3 text-xs text-subtle-foreground">
                 {t.name} has {t.total.toLocaleString('en-IN')} rows. This page reads the first {READ_ROWS}, so its
                 totals count those only.
               </p>
@@ -52,7 +55,7 @@ export function LiveSpec({
                 was deleted and offer to rebind them, so the page waits for it instead. */}
             {data.failures.length
               ? data.failures.map((message, i) => (
-                  <p key={i} role="alert" className="text-sm text-destructive">
+                  <p key={i} role="alert" className="text-sm text-danger-fg">
                     This page's data could not be read: {message}
                   </p>
                 ))
@@ -62,6 +65,12 @@ export function LiveSpec({
       }
     </LiveDatabases>
   );
+}
+
+/** The skeleton in the page's own shape, after 150 ms (spec 3.13): nothing before, so a quick read never flickers. */
+function LateSkeleton({ compact }: { compact: boolean }) {
+  const late = useSkeletonDelay(true);
+  return late ? <AppPageSkeleton compact={compact} /> : null;
 }
 
 /**
@@ -96,7 +105,7 @@ export function AppPageBody({ page, blockId }: { page: AppPage; blockId?: string
     onRepairBinding: page.canEdit ? repair : undefined,
   };
   return (
-    <LiveSpec workspaceId={page.workspaceId} spec={page.spec}>
+    <LiveSpec workspaceId={page.workspaceId} spec={page.spec} compact={!!blockId}>
       {(data) =>
         blockId ? (
           <IntelligentUiBlock spec={page.spec} blockId={blockId} data={data} {...host} />

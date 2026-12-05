@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
-import { Card } from '@/components/ui/card';
+import { Skeleton } from '@/components/ui/skeleton';
+import { cn } from '@/lib/utils';
 import type { ActionSummary } from './actionText';
 import { ActionSummaryText } from './blocks/ActionSummaryText';
 import type { UiAction, UiWidgetDefinitionV1 } from './schema';
@@ -77,6 +78,8 @@ function WidgetMount({
   const [frameHeight, setFrameHeight] = useState(() => clampHeight(height ?? 240));
   const [asking, setAsking] = useState<Asking | null>(null);
   const [stopped, setStopped] = useState<null | 'navigated' | 'no_answer'>(null);
+  // Until the sandbox answers, the frame is an empty box: a skeleton holds its place (spec 3.13).
+  const [ready, setReady] = useState(false);
 
   // The latest props, read by the session without rebuilding it.
   const live = useRef({ reads, onExecuteAction, describeAction });
@@ -137,7 +140,10 @@ function WidgetMount({
         await run(action);
       },
       onResize: setFrameHeight,
-      onReady: () => clearTimeout(timer.current),
+      onReady: () => {
+        clearTimeout(timer.current);
+        setReady(true);
+      },
       onRefused: (reason) => toast.error(reason),
     });
     channel.port1.onmessage = (event: MessageEvent) => void host.handle(event.data);
@@ -164,18 +170,25 @@ function WidgetMount({
 
   if (stopped)
     return (
-      <Card data-widget-stopped={stopped} className="flex items-start gap-2 p-4">
-        <ShieldAlert className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden />
+      <div data-widget-stopped={stopped} role="status" className="flex items-start gap-2 py-2">
+        <ShieldAlert className="mt-0.5 size-4 shrink-0 text-faint-foreground" aria-hidden />
         <p className="text-sm text-muted-foreground">
           {stopped === 'navigated'
             ? `${manifest.name} tried to load another page, so KRNL stopped it. Reload the page to run it again.`
             : `${manifest.name} could not start here. Reload the page to try again.`}
         </p>
-      </Card>
+      </div>
     );
 
   return (
-    <>
+    <div className="relative min-w-0" data-widget-ready={ready ? '' : undefined}>
+      {!ready && (
+        <div aria-hidden data-widget-loading className="pointer-events-none absolute inset-0 flex flex-col gap-3 py-1">
+          <Skeleton className="h-2.5 w-2/5" />
+          <Skeleton className="h-5.5 w-1/4" />
+          <Skeleton className="h-1.5 w-full" />
+        </div>
+      )}
       <iframe
         ref={frame}
         data-widget-slug={manifest.slug}
@@ -186,7 +199,7 @@ function WidgetMount({
         srcDoc={srcDoc}
         referrerPolicy="no-referrer"
         allow=""
-        className="block w-full border-0 bg-transparent"
+        className={cn('block w-full border-0 bg-transparent', !ready && 'opacity-0')}
         style={{ height: frameHeight }}
         onLoad={() => {
           // The sandbox document loads once. A second load is the frame navigating somewhere else.
@@ -205,6 +218,6 @@ function WidgetMount({
         destructive={false}
         onConfirm={() => asking?.answer(true)}
       />
-    </>
+    </div>
   );
 }

@@ -2,7 +2,10 @@
 import { useContext, useMemo, useState, type ReactNode } from 'react';
 import { createReactBlockSpec, type ReactCustomBlockRenderProps } from '@blocknote/react';
 import { Link } from 'react-router';
-import { AppWindow, ExternalLink, Puzzle } from 'lucide-react';
+import { AppWindow, ExternalLink } from 'lucide-react';
+import { useQuery } from 'convex/react';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
 import { appPageBlockConfig } from '../../shared/databaseBlock';
 import { DatabaseBlockContext } from './blockContext';
 import type { DocumentEditor } from './databaseBlock';
@@ -25,8 +28,11 @@ import {
   type UiWidgetBinding,
 } from '@/components/intelligent-ui';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Skeleton } from '@/components/ui/skeleton';
+import { WidgetBindings, bindingsFor, type BindableDatabase, type SlotChoice } from '@/appPages/WidgetBindings';
 import { OptionSelect } from '@/components/OptionSelect';
-import { ViewSkeleton } from '@/databases/ViewSkeleton';
+import { AppPageSkeleton } from '@/appPages/AppPageSkeleton';
 import { errorText } from '@/lib/errors';
 import '@/databases/record.css';
 
@@ -91,7 +97,7 @@ function EmbeddedPage({ pageId, blockId }: { pageId: string; blockId: string }) 
   if (result.status === 'loading')
     return (
       <Placeholder>
-        <ViewSkeleton />
+        <AppPageSkeleton compact />
       </Placeholder>
     );
   if (result.status === 'missing') return <Placeholder>{NO_CORE}</Placeholder>;
@@ -149,7 +155,7 @@ function EmbeddedWidget({ widgetId, bindings, editable }: { widgetId: string; bi
   if (result.status === 'loading')
     return (
       <Placeholder>
-        <ViewSkeleton />
+        <AppPageSkeleton compact />
       </Placeholder>
     );
   if (result.status === 'missing') return <Placeholder>{NO_CORE}</Placeholder>;
@@ -174,29 +180,43 @@ function EmbeddedWidget({ widgetId, bindings, editable }: { widgetId: string; bi
   );
 }
 
-/** What an editor picks from: the App Pages Knowledge lists, and the stored widgets that need no data bound. */
+/**
+ * What an editor picks from: the App Pages Knowledge lists, and the stored widgets. A widget that reads data asks
+ * where each of its reads comes from, from the databases this editor can see; every reader then sees only what
+ * they themselves can read.
+ */
 function Picker({ workspaceId, onPick }: { workspaceId: string; onPick: (props: Partial<AppPageBlockProps>) => void }) {
   const pages = useAppPages(workspaceId);
   const widgets = useOptionalQuery(listStoredWidgets, { workspaceId });
   const [search, setSearch] = useState('');
   const [chosen, setChosen] = useState('');
+  const [choices, setChoices] = useState<Record<string, SlotChoice>>({});
+  const stored = widgets.status === 'ok' ? widgets.value : [];
+  const widget = chosen.startsWith('widget:') ? stored.find((w) => `widget:${w._id}` === chosen) : undefined;
+  const reads = widget?.manifest.reads ?? [];
+  const picker = useQuery(
+    api.databaseLinked.picker,
+    reads.length ? { workspaceId: workspaceId as Id<'workspaces'> } : 'skip',
+  ) as { database: BindableDatabase }[] | undefined;
+  const databases = useMemo(() => (picker ?? []).map((p) => p.database), [picker]);
   if (widgets.status === 'missing') return <Placeholder>{NO_CORE}</Placeholder>;
-  const loose = widgets.status === 'ok' ? widgets.value.filter((w) => w.manifest.reads.length === 0) : [];
   const match = (title: string) => title.toLowerCase().includes(search.trim().toLowerCase());
   const options = [
     ...pages.map((p) => ({ value: `page:${p._id}`, label: p.title })),
-    ...loose.map((w) => ({ value: `widget:${w._id}`, label: `${w.title} · widget` })),
+    ...stored.map((w) => ({ value: `widget:${w._id}`, label: `${w.title} · widget` })),
   ].filter((o) => o.value === chosen || match(o.label));
+  const bindings = widget ? bindingsFor(reads, choices, databases) : null;
+  const ready = chosen.startsWith('page:') || (!!widget && !!bindings);
   const add = () => {
     const [kind, id] = chosen.split(':');
     if (kind === 'page') onPick({ pageId: id });
-    else if (kind === 'widget') onPick({ widgetId: id, bindings: '{}' });
+    else if (kind === 'widget' && bindings) onPick({ widgetId: id, bindings: JSON.stringify(bindings) });
   };
   return (
     <div className="db-linked-picker" contentEditable={false} data-app-page-picker>
       <p className="text-sm font-medium">Add an app page</p>
-      <input
-        className="db-cell-input max-md:min-h-11"
+      <Input
+        className="max-md:min-h-11"
         aria-label="Find an app page"
         placeholder="Find an app page"
         autoFocus
@@ -207,23 +227,29 @@ function Picker({ workspaceId, onPick }: { workspaceId: string; onPick: (props: 
         className="w-full max-md:min-h-11"
         aria-label="Choose an app page"
         value={chosen}
-        onChange={setChosen}
+        onChange={(next) => {
+          setChosen(next);
+          setChoices({});
+        }}
         options={[{ value: '', label: 'Choose an app page' }, ...options]}
       />
+      {widget &&
+        reads.length > 0 &&
+        (picker === undefined ? (
+          <Skeleton className="h-8 w-full" />
+        ) : (
+          <WidgetBindings reads={reads} databases={databases} choices={choices} onChange={setChoices} />
+        ))}
       <div className="flex flex-wrap items-center gap-2">
-        <Button size="sm" disabled={!chosen} onClick={add}>
+        <Button size="sm" className="max-md:min-h-11" disabled={!ready} onClick={add}>
           Add
         </Button>
-        {!pages.length && !loose.length && (
+        {!pages.length && !stored.length && (
           <span className="text-sm text-muted-foreground">
             No app pages yet. Make one from Knowledge, or ask your agent.
           </span>
         )}
       </div>
-      <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
-        <Puzzle className="mt-0.5 size-3.5 shrink-0" aria-hidden />A widget that reads data is shown through the app
-        page that binds it.
-      </p>
     </div>
   );
 }

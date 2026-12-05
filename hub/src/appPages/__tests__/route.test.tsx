@@ -47,16 +47,18 @@ vi.mock('convex/react', () => ({
   },
 }));
 vi.mock('@/shell/PageHeader', () => ({
-  PageHeader: ({ children, title }: { children?: ReactNode; title?: ReactNode }) => (
+  PageHeader: ({ trail, actions }: { trail?: { label: ReactNode }[]; actions?: ReactNode }) => (
     <header>
-      {title}
-      {children}
+      {trail?.[trail.length - 1]?.label}
+      {actions}
     </header>
   ),
-  Empty: ({ title, children }: { title: string; children?: ReactNode }) => (
+  PageBody: ({ children }: { children?: ReactNode }) => <main>{children}</main>,
+}));
+vi.mock('@/components/ui/empty', () => ({
+  Empty: ({ line }: { line: string }) => (
     <div data-empty>
-      <p>{title}</p>
-      {children}
+      <p>{line}</p>
     </div>
   ),
 }));
@@ -249,7 +251,7 @@ describe('the App Page route', () => {
   test('a page that is gone, and a backend with no App Pages, say so', async () => {
     answer('uiPages:get', { pageId: 'gone' }, { value: null });
     await open(`/w/${WS}/apps/gone`);
-    expect(host.textContent).toContain('This app page is not here');
+    expect(host.textContent).toContain('This app page does not exist or was deleted');
     await act(async () => root.unmount());
     root = createRoot(host);
     await open(`/w/${WS}/apps/other`);
@@ -261,7 +263,9 @@ describe('the App Page route', () => {
     setDatabase(false);
     await open(`/w/${WS}/apps/page1`);
     expect((q('input[aria-label="App page name"]') as HTMLInputElement).readOnly).toBe(true);
-    expect(q('button[aria-label="App page actions"]')).toBeNull();
+    expect(q('button[aria-label="Pin to the top of Knowledge"]')).toBeNull();
+    // The "⋯" stays, to copy the link, but offers no rename or delete.
+    expect(q('button[aria-label="More actions"]')).not.toBeNull();
     expect([...host.querySelectorAll('button')].some((b) => b.textContent === 'Use this property')).toBe(false);
   });
 
@@ -269,7 +273,8 @@ describe('the App Page route', () => {
     answer('uiPages:get', { pageId: 'page1' }, { value: page() });
     setDatabase(true);
     await open(`/w/${WS}/apps/page1`);
-    const pin = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Pin')!;
+    const pin = q('button[aria-label="Pin to the top of Knowledge"]') as HTMLButtonElement;
+    expect(pin.getAttribute('aria-pressed')).toBe('false');
     await act(async () => pin.click());
     expect(mutations.get('uiPages:update')).toHaveBeenCalledWith({ pageId: 'page1', expectedVersion: 4, pinned: true });
   });

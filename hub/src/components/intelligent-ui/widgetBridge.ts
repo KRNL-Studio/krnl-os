@@ -84,6 +84,14 @@ export const THEME_TOKENS = [
   '--card-foreground',
   '--muted',
   '--muted-foreground',
+  '--subtle-foreground',
+  '--faint-foreground',
+  '--popover',
+  '--popover-foreground',
+  '--border-strong',
+  '--fill-hover',
+  '--fill-selected',
+  '--fill-pressed',
   '--border',
   '--input',
   '--ring',
@@ -136,8 +144,11 @@ export const STATIC_TOKENS: Record<string, string> = {
   '--text-lg': '1.0625rem',
   '--text-xl': '1.25rem',
   '--text-2xl': '1.75rem',
-  '--radius-md': '7px',
-  '--radius-xl': '10px',
+  '--radius-xs': '4px',
+  '--radius-md': '6px',
+  '--radius-lg': '8px',
+  '--radius-xl': '8px',
+  '--radius-2xl': '12px',
 };
 
 /** Reads the page's current theme. Works without the app's ThemeProvider (previews, embeds). */

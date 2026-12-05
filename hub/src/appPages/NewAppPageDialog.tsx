@@ -5,13 +5,15 @@ import { Bot, Check, Copy, Database, LayoutTemplate } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { SegmentedControl } from '@/components/ui/segmented';
+import { List, ListRow } from '@/components/ui/list-row';
+import { ListSkeleton, Skeleton } from '@/components/ui/skeleton';
 import { OptionSelect } from '@/components/OptionSelect';
 import { useCopy } from '@/lib/clipboard';
 import { errorText } from '@/lib/errors';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { useWorkspace } from '@/shell/workspace';
 import {
   agentPrompt,
@@ -26,13 +28,20 @@ import {
 import { appPagePlaces, type AppPagePlace } from './places';
 import { useOptionalQuery } from './useOptionalQuery';
 
-/**
- * Makes an App Page without an agent: install a built-in template, or show a database as a page with a row count
- * and a table. Anything more is the agent's to build, and the last tab gives the words to ask with. The new page
- * opens once it is made.
- */
 export type { AppPagePlace };
 
+type Way = 'template' | 'database' | 'agent';
+const WAYS = [
+  { value: 'template' as const, label: 'Template', icon: LayoutTemplate },
+  { value: 'database' as const, label: 'Database', icon: Database },
+  { value: 'agent' as const, label: 'Agent', icon: Bot },
+];
+
+/**
+ * New app page (spec 3.11, a 520 px dialog): install a built-in template, or show a database as a page with a row
+ * count and a table. Anything more is an agent's to build, and the third way gives the words to ask with. The new
+ * page opens once it is made.
+ */
 export function NewAppPageDialog({
   open,
   onOpenChange,
@@ -48,10 +57,9 @@ export function NewAppPageDialog({
   const start = places.some((p) => p.value === (place.projectId ?? '')) ? (place.projectId ?? '') : places[0]?.value;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>New app page</DialogTitle>
-          <DialogDescription>A live page of your databases, in Knowledge.</DialogDescription>
         </DialogHeader>
         {open && start !== undefined ? (
           <Making
@@ -62,7 +70,7 @@ export function NewAppPageDialog({
             onDone={() => onOpenChange(false)}
           />
         ) : (
-          <p className="text-sm text-muted-foreground">You cannot make pages here.</p>
+          <p className="text-sm text-muted-foreground">You cannot make pages here</p>
         )}
       </DialogContent>
     </Dialog>
@@ -84,13 +92,17 @@ function Making({
   const navigate = useNavigate();
   const installFn = useMutation(installTemplate);
   const createFn = useMutation(createAppPage);
+  const { copied, copy } = useCopy();
+  const [way, setWay] = useState<Way>('template');
   const [where, setWhere] = useState(start);
+  const [database, setDatabase] = useState<Doc<'databases'> | undefined>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const projectId = where || undefined;
   const filed = { workspaceId: w.workspace._id, ...(projectId ? { projectId } : {}) };
   const inFolder = projectId && where === start && folderId ? { folderId } : {};
   const placeName = places.find((p) => p.value === where)?.label ?? 'this workspace';
+  const prompt = agentPrompt(placeName);
 
   const opened = (id: string) => {
     onDone();
@@ -109,53 +121,6 @@ function Making({
     }
   };
 
-  return (
-    <div className="flex min-w-0 flex-col gap-4">
-      {places.length > 1 && (
-        <div className="flex flex-col gap-1.5">
-          <Label>Where</Label>
-          <OptionSelect
-            className="w-full max-md:min-h-11"
-            aria-label="Where the page goes"
-            value={where}
-            onChange={(next) => {
-              setWhere(next);
-              setError(null);
-            }}
-            options={places}
-          />
-        </div>
-      )}
-      <Tabs defaultValue="template">
-        <TabsList variant="line" className="max-w-full overflow-x-auto max-sm:[&_svg]:hidden">
-          <TabsTrigger value="template">
-            <LayoutTemplate /> From a template
-          </TabsTrigger>
-          <TabsTrigger value="database">
-            <Database /> From a database
-          </TabsTrigger>
-          <TabsTrigger value="agent">
-            <Bot /> Ask an agent
-          </TabsTrigger>
-        </TabsList>
-        <TabsContent value="template" className="pt-3">
-          <FromTemplate busy={busy} onInstall={(t) => run(() => install(t))} />
-        </TabsContent>
-        <TabsContent value="database" className="pt-3">
-          <FromDatabase key={where} projectId={projectId} busy={busy} onCreate={(db) => run(() => fromDatabase(db))} />
-        </TabsContent>
-        <TabsContent value="agent" className="pt-3">
-          <AskAgent placeName={placeName} />
-        </TabsContent>
-      </Tabs>
-      {error && (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
-      )}
-    </div>
-  );
-
   async function install(t: AppTemplate): Promise<string | undefined> {
     const call = (slug?: string) =>
       installFn({ ...filed, ...inFolder, template: t.template, ...(slug ? { slug } : {}) });
@@ -170,99 +135,148 @@ function Making({
     return made.pages[0]?.id;
   }
 
-  async function fromDatabase(database: Doc<'databases'>): Promise<string> {
-    const made = await createFn({ ...filed, ...inFolder, title: database.name, spec: databasePageSpec(database) });
+  async function fromDatabase(db: Doc<'databases'>): Promise<string> {
+    const made = await createFn({ ...filed, ...inFolder, title: db.name, spec: databasePageSpec(db) });
     return made.id;
   }
-}
 
-function FromTemplate({ busy, onInstall }: { busy: boolean; onInstall: (t: AppTemplate) => void }) {
-  const w = useWorkspace();
-  const templates = useOptionalQuery(listTemplates, { workspaceId: w.workspace._id });
-  if (templates.status === 'loading') return <p className="text-sm text-muted-foreground">Loading templates…</p>;
-  if (templates.status !== 'ok')
-    return <p className="text-sm text-muted-foreground">No templates can be installed here.</p>;
   return (
-    <ul className="flex flex-col gap-2">
-      {templates.value.map((t) => (
-        <li key={t.template}>
-          <Card className="flex flex-row items-start gap-3 p-3">
-            <div className="min-w-0 flex-1">
-              <p className="text-sm font-medium">{t.name}</p>
-              {t.description && <p className="text-sm text-muted-foreground">{t.description}</p>}
-              <p className="mt-1 text-xs text-muted-foreground">
-                Makes {t.databases} {t.databases === 1 ? 'database' : 'databases'} and {t.pages}{' '}
-                {t.pages === 1 ? 'page' : 'pages'}.
-              </p>
-            </div>
-            <Button size="sm" disabled={busy} onClick={() => onInstall(t)} aria-label={`Install ${t.name}`}>
-              Install
-            </Button>
-          </Card>
-        </li>
-      ))}
-    </ul>
+    <>
+      <div className="flex min-w-0 flex-col gap-4">
+        <SegmentedControl<Way>
+          block
+          aria-label="How to make it"
+          value={way}
+          onValueChange={(next) => {
+            setWay(next);
+            setError(null);
+          }}
+          items={WAYS}
+        />
+        {places.length > 1 && (
+          <div className="flex flex-col gap-2">
+            <Label>Where</Label>
+            <OptionSelect
+              className="w-full"
+              aria-label="Where the page goes"
+              value={where}
+              onChange={(next) => {
+                setWhere(next);
+                setDatabase(undefined);
+                setError(null);
+              }}
+              options={places}
+            />
+          </div>
+        )}
+        {way === 'template' && <FromTemplate busy={busy} onInstall={(t) => void run(() => install(t))} />}
+        {way === 'database' && (
+          <FromDatabase key={where} projectId={projectId} chosen={database} onChoose={setDatabase} />
+        )}
+        {way === 'agent' && (
+          <div className="flex flex-col gap-2">
+            <p className="text-sm text-muted-foreground">
+              Give this to an agent connected to KRNL OS, with what you want to see.
+            </p>
+            <pre className="rounded-lg border border-border bg-raised p-3 font-mono text-xs break-words whitespace-pre-wrap text-foreground">
+              {prompt}
+            </pre>
+          </div>
+        )}
+        {error && (
+          <p role="alert" className="text-sm text-danger-fg">
+            {error}
+          </p>
+        )}
+      </div>
+      <DialogFooter>
+        <Button variant="ghost" onClick={onDone}>
+          Cancel
+        </Button>
+        {way === 'database' && (
+          <Button disabled={!database || busy} onClick={() => database && void run(() => fromDatabase(database))}>
+            Create page
+          </Button>
+        )}
+        {way === 'agent' && (
+          <Button onClick={() => void copy(prompt)}>
+            {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
+            {copied ? 'Copied' : 'Copy prompt'}
+          </Button>
+        )}
+      </DialogFooter>
+    </>
   );
 }
 
+const count = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+
+/** The template picker: one two-line row per template, its size in text-3, and Install on the right. */
+function FromTemplate({ busy, onInstall }: { busy: boolean; onInstall: (t: AppTemplate) => void }) {
+  const w = useWorkspace();
+  const templates = useOptionalQuery(listTemplates, { workspaceId: w.workspace._id });
+  const late = useSkeletonDelay(templates.status === 'loading');
+  if (templates.status === 'loading') return late ? <ListSkeleton density="two-line" rows={2} layout="flush" /> : null;
+  if (templates.status !== 'ok' || !templates.value.length)
+    return <p className="text-sm text-muted-foreground">No templates can be installed here</p>;
+  return (
+    <List aria-label="Templates" density="two-line" layout="flush">
+      {templates.value.map((t) => (
+        <ListRow
+          key={t.template}
+          title={t.name}
+          titleWeight={500}
+          meta={`${count(t.databases, 'database')} · ${count(t.pages, 'page')}`}
+          secondary={t.description}
+          persistentActions={
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => onInstall(t)}
+              aria-label={`Install ${t.name}`}
+            >
+              Install
+            </Button>
+          }
+        />
+      ))}
+    </List>
+  );
+}
+
+/** A database here, shown as a page with how many rows it has and a table of them. */
 function FromDatabase({
   projectId,
-  busy,
-  onCreate,
+  chosen,
+  onChoose,
 }: {
   projectId?: string;
-  busy: boolean;
-  onCreate: (database: Doc<'databases'>) => void;
+  chosen?: Doc<'databases'>;
+  onChoose: (database: Doc<'databases'> | undefined) => void;
 }) {
   const w = useWorkspace();
   const databases = useQuery(api.databases.list, {
     workspaceId: w.workspace._id,
     ...(projectId ? { projectId: projectId as Id<'projects'> } : {}),
   });
-  const [chosen, setChosen] = useState('');
-  const database = databases?.find((d) => d._id === chosen);
-  if (!databases) return <p className="text-sm text-muted-foreground">Loading databases…</p>;
-  if (!databases.length) return <p className="text-sm text-muted-foreground">There are no databases here yet.</p>;
+  const late = useSkeletonDelay(databases === undefined);
+  if (!databases) return late ? <Skeleton className="h-8 w-full" /> : null;
+  if (!databases.length) return <p className="text-sm text-muted-foreground">No databases here yet</p>;
   return (
-    <div className="flex flex-col gap-3">
-      <p className="text-sm text-muted-foreground">A page with how many rows the database has, and a table of them.</p>
+    <div className="flex flex-col gap-2">
+      <Label>Database</Label>
       <OptionSelect
-        className="w-full max-md:min-h-11"
+        className="w-full"
         aria-label="Choose a database"
-        value={chosen}
-        onChange={setChosen}
+        value={chosen?._id ?? ''}
+        onChange={(id) => onChoose(databases.find((d) => d._id === id))}
         options={[
           { value: '', label: 'Choose a database' },
           ...databases.map((d) => ({ value: d._id, label: d.name })),
         ]}
       />
-      <div>
-        <Button size="sm" disabled={!database || busy} onClick={() => database && onCreate(database)}>
-          {busy ? 'Creating…' : 'Create page'}
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-function AskAgent({ placeName }: { placeName: string }) {
-  const { copied, copy } = useCopy();
-  const prompt = agentPrompt(placeName);
-  return (
-    <div className="flex flex-col gap-3">
-      <p className="text-sm text-muted-foreground">
-        An agent connected to KRNL OS can build any page you describe, and change it later. Give it this, with what you
-        want to see.
-      </p>
-      <pre className="whitespace-pre-wrap break-words rounded-md border bg-muted/50 p-3 font-mono text-xs">
-        {prompt}
-      </pre>
-      <div>
-        <Button size="sm" variant="outline" onClick={() => void copy(prompt)}>
-          {copied ? <Check /> : <Copy />}
-          {copied ? 'Copied' : 'Copy prompt'}
-        </Button>
-      </div>
+      <p className="text-xs text-subtle-foreground">A count of its rows over a table of them.</p>
     </div>
   );
 }

@@ -40,6 +40,7 @@ vi.mock('convex/react', () => ({
 const { AppPageBlockView, widgetSpec } = await import('@/docs/appPageBlock');
 const { DatabaseBlockContext } = await import('@/docs/blockContext');
 const { DocumentToolRow } = await import('@/docs/DocumentToolRow');
+const { Button } = await import('@/components/ui/button');
 
 const WS = 'workspace1';
 const DB = 'database1';
@@ -237,7 +238,7 @@ describe('an App Page in a doc', () => {
   test('focusing the doc never moves a block under the pointer: its tool row keeps its place while hidden', async () => {
     const row = (shown: boolean) => (
       <DocumentToolRow shown={shown}>
-        <button type="button">Page link</button>
+        <Button>Page link</Button>
       </DocumentToolRow>
     );
     await act(async () => root.render(row(false)));
