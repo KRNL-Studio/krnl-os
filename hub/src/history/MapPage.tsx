@@ -1,33 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
-import { ArrowLeft, Maximize2, Minus, Plus, Search, X } from 'lucide-react';
+import { useNavigate, useParams, useSearchParams } from 'react-router';
+import { Maximize2, Minus, Plus, Upload } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { Empty } from '@/components/ui/empty';
 import { Skeleton } from '@/components/ui/skeleton';
-import { OptionSelect } from '@/components/OptionSelect';
+import { Hint } from '@/components/Hint';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { Empty, PageHeader } from '@/shell/PageHeader';
-import { useWorkspace } from '@/shell/workspace';
 import { MapCanvas, type MapHandle } from './map/MapCanvas';
 import { SessionPanel, Panel } from './map/SessionPanel';
-import { buildTree, search, type Filters, type ItemRow, type SessionRow } from './map/layout';
-import { composing } from '@/lib/keys';
+import { buildTree, search, type ItemRow, type SessionRow } from './map/layout';
+import { HistoryHeader } from './HistoryHeader';
+import { useHistoryFields, useHistoryFilters } from './hooks';
+import { facetArgs, keeps, narrows, TEXT, type ImportSource } from './model';
 
-const uniq = (xs: (string | undefined)[] = []) => [...new Set(xs.filter((x): x is string => !!x))].sort();
-const sel = (label: string, xs: string[] = []) => [{ value: '', label }, ...xs.map((x) => ({ value: x, label: x }))];
+/** The map applies every filter itself (model.ts `keeps`), so its layout is asked for no facet of its own. */
+const ALL = { project: '', kind: '', outcome: '' };
 
 /** Everything you have said to an agent, as a map you can zoom: projects, their topics, sessions, and what they decided. */
 export function MapPage() {
   const { workspaceId } = useParams();
-  const w = useWorkspace();
   const base = `/w/${workspaceId}/history`;
   const navigate = useNavigate();
   const mobile = useIsMobile();
   const [params, setParams] = useSearchParams();
-  const [f, setF] = useState<Filters>({ project: '', kind: '', outcome: '' });
-  const [q, setQ] = useState('');
+  const [filters, setFilters] = useHistoryFilters();
+  const fields = useHistoryFields(facetArgs(filters).project);
+  const [importing, setImporting] = useState<ImportSource | null>(null);
+  const q = filters.find((f) => f.field === TEXT.id)?.values[0]?.trim() ?? '';
   const [focusId, setFocusId] = useState<string | null>(null);
   const handle = useRef<MapHandle>(null);
   const branchList = useRef<HTMLElement>(null);
@@ -35,10 +37,19 @@ export function MapPage() {
 
   const sessions = useQuery(api.history.map);
   const items = useQuery(api.historyWeb.mapItemsAll);
-  const selectedId = params.get('s');
-  const tree = useMemo(() => (sessions ? buildTree(sessions as SessionRow[], (items ?? []) as ItemRow[], f) : null), [sessions, items, f]);
-  const found = useMemo(() => (tree ? search(tree, q.trim()) : null), [tree, q]);
+  const late = useSkeletonDelay(sessions === undefined);
+  const facetKey = JSON.stringify(filters.filter((f) => f.field !== TEXT.id));
+  const kept = useMemo(() => (sessions ? (sessions as SessionRow[]).filter((s) => keeps(filters, s)) : null), [sessions, filters]);
+  const tree = useMemo(() => (kept ? buildTree(kept, (items ?? []) as ItemRow[], ALL) : null), [kept, items]);
+  const found = useMemo(() => (tree ? search(tree, q) : null), [tree, q]);
+  const none = sessions !== undefined && !sessions.length;
 
+  // A new search shows its hits at once: the text arrives from the Filter, not from a box with its own Enter.
+  useEffect(() => {
+    if (found?.hit.size) handle.current?.show([...found.hit]);
+  }, [found]);
+
+  const selectedId = params.get('s');
   const select = useCallback((id: string | null) => setParams((p) => { const n = new URLSearchParams(p); if (id) n.set('s', id); else n.delete('s'); return n; }, { replace: true }), [setParams]);
   const open = selectedId && tree?.byId.has(selectedId) ? selectedId : null;
   const inset = open ? (mobile ? { right: 0, bottom: Math.round(window.innerHeight * 0.5) } : { right: 380, bottom: 0 }) : { right: 0, bottom: 0 };
@@ -53,79 +64,95 @@ export function MapPage() {
     if (!branchList.current?.contains(document.activeElement)) branchList.current?.querySelector('button')?.focus();
   }, [here]);
   const trail = scope ? [...(function* () { for (let n: typeof scope | null = scope; n && n.kind !== 'root'; n = n.parent) yield n; })()].reverse() : [];
+  const status = found ? `${found.hit.size} ${found.hit.size === 1 ? 'match' : 'matches'}` : tree ? `${tree.sessions} sessions` : '';
 
   return (
     <>
-      <PageHeader
-        trail={[
-          { label: w.workspace.name, to: `/w/${w.workspace._id}/inbox` },
-          { label: 'History', to: base },
-          { label: 'History map' },
-        ]}
-      >
-        <Button variant="ghost" size="sm" className="max-md:hidden" aria-label="Back to history search" render={<Link to={base} />}><ArrowLeft /> Search</Button>
-      </PageHeader>
-      <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-base sm:px-4">
-          <div className="relative min-w-40 flex-1 sm:max-w-xs">
-            <Search className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted-foreground" aria-hidden />
-            <Input value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !composing(e) && found?.hit.size) handle.current?.show([...found.hit]); if (e.key === 'Escape') setQ(''); }} placeholder="Find on the map" aria-label="Find on the map" className="h-8 pl-7" />
-            {q && <button type="button" aria-label="Clear search" onClick={() => setQ('')} className="absolute top-1.5 right-1.5 rounded p-1 text-muted-foreground hover:text-foreground"><X className="size-3.5" /></button>}
+      <HistoryHeader
+        view="map"
+        base={base}
+        trail={[{ label: 'History', href: base }, { label: 'Map' }]}
+        filters={filters}
+        onFilters={(f) => { setFocusId(null); setFilters(f); }}
+        fields={fields}
+        importing={importing}
+        onImport={setImporting}
+        bare={none}
+      />
+      <div className="history-map relative min-h-0 flex-1 overflow-hidden">
+        {sessions === undefined && late && (
+          <div className="absolute inset-0 grid place-items-center" role="status">
+            <Skeleton className="size-56 rounded-full" />
+            <span className="sr-only">Drawing the map</span>
           </div>
-          <OptionSelect aria-label="Project" value={f.project} onChange={(v) => { setFocusId(null); setF({ ...f, project: v }); }} options={sel('All projects', uniq(sessions?.map((s) => s.project)))} />
-          <OptionSelect aria-label="Kind" value={f.kind} onChange={(v) => setF({ ...f, kind: v })} options={sel('Any kind', uniq(sessions?.map((s) => s.kind)))} />
-          <OptionSelect aria-label="Outcome" value={f.outcome} onChange={(v) => setF({ ...f, outcome: v })} options={sel('Any outcome', uniq(sessions?.map((s) => s.outcome)))} />
-          <span className="ml-auto text-xs text-muted-foreground" aria-live="polite">
-            {found ? `${found.hit.size} match${found.hit.size === 1 ? '' : 'es'}` : tree ? `${tree.sessions} sessions` : ''}
-          </span>
-        </div>
-        <div className="relative min-h-0 flex-1 overflow-hidden">
-          {sessions === undefined && (
-            <div className="absolute inset-0 grid place-items-center" role="status"><Skeleton className="size-56 rounded-full" /><span className="sr-only">Loading the map</span></div>
-          )}
-          {tree && !tree.sessions && <Empty title="Nothing to map">Import some history, then run the label command to sort it into topics.</Empty>}
-          {tree && !!tree.sessions && (
-            <>
-              <MapCanvas ref={handle} tree={tree} fitKey={`${f.project}|${f.kind}|${f.outcome}`} focusId={focusId} selectedId={open} found={found} inset={inset} onFocus={setFocusId} onSelect={select} />
-              <nav aria-label="Where you are" className="absolute top-3 left-3 z-10 flex max-w-[70%] items-center gap-1 overflow-x-auto [scrollbar-width:none] rounded-full bg-card/90 px-1.5 py-1 text-xs shadow-raised backdrop-blur">
-                <button type="button" onClick={() => { select(null); setFocusId(null); }} className="rounded-full px-2 py-0.5 font-medium hover:bg-muted">History</button>
-                {trail.map((n) => (
-                  <span key={n.id} className="flex items-center gap-1">
-                    <span className="text-muted-foreground" aria-hidden>/</span>
-                    <button type="button" onClick={() => (n.kind === 'session' ? select(n.id) : (select(null), setFocusId(n.id)))} className="max-w-40 truncate rounded-full px-2 py-0.5 hover:bg-muted">{n.label}</button>
-                  </span>
+        )}
+        {none && <Empty line="No history yet" action={{ label: 'Import history', icon: Upload, onClick: () => setImporting('claude.ai') }} />}
+        {tree && !none && !tree.sessions && (
+          <Empty line={narrows(filters) ? 'No sessions match' : 'No history yet'} texture={false} action={narrows(filters) ? { label: 'Clear filters', onClick: () => setFilters([]) } : undefined} />
+        )}
+        {tree && !!tree.sessions && (
+          <>
+            <MapCanvas ref={handle} tree={tree} fitKey={facetKey} focusId={focusId} selectedId={open} found={found} inset={inset} onFocus={setFocusId} onSelect={select} />
+            <nav aria-label="Where you are" className="no-scrollbar absolute top-3 left-3 z-10 flex max-w-[70%] items-center gap-0.5 overflow-x-auto rounded-lg bg-popover p-0.5 text-xs shadow-float">
+              <Button variant="ghost" size="xs" onClick={() => { select(null); setFocusId(null); }} className={trail.length ? 'shrink-0 text-muted-foreground' : 'shrink-0 text-foreground'}>
+                All
+              </Button>
+              {trail.map((n, i) => (
+                <span key={n.id} className="flex shrink-0 items-center gap-0.5">
+                  <span className="text-subtle-foreground" aria-hidden>/</span>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className={i === trail.length - 1 ? 'max-w-40 shrink-0 text-foreground' : 'max-w-40 shrink-0 text-muted-foreground'}
+                    onClick={() => (n.kind === 'session' ? select(n.id) : (select(null), setFocusId(n.id)))}
+                  >
+                    <span className="min-w-0 truncate">{n.label}</span>
+                  </Button>
+                </span>
+              ))}
+              <span className="shrink-0 px-2 text-subtle-foreground tabular-nums" aria-live="polite">{status}</span>
+            </nav>
+            {/* The canvas can't be tabbed through, so keyboard and screen reader users pick branches here.
+                It stays out of sight until it has focus. */}
+            <nav ref={branchList} aria-label="Branches on the map" className="sr-only focus-within:not-sr-only focus-within:absolute focus-within:top-14 focus-within:left-3 focus-within:z-20 focus-within:max-h-[60%] focus-within:w-60 focus-within:overflow-y-auto focus-within:rounded-lg focus-within:bg-popover focus-within:p-1 focus-within:shadow-float">
+              <p className="flex h-7 items-center px-2 type-label">{here?.kind === 'root' ? 'Projects' : `In ${here?.label}`}</p>
+              <ul>
+                {branches.map((n) => (
+                  <li key={n.id}>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-current={n.id === open ? 'true' : undefined}
+                      onClick={() => { keepFocus.current = true; if (n.kind === 'session') select(n.id); else { select(null); setFocusId(n.id); } }}
+                      className="w-full justify-between font-normal aria-[current=true]:bg-fill-selected"
+                    >
+                      <span className="truncate">{n.label}</span>
+                      {n.kind !== 'session' && <span className="shrink-0 text-xs text-subtle-foreground tabular-nums">{n.count}</span>}
+                    </Button>
+                  </li>
                 ))}
-              </nav>
-              {/* The canvas can't be tabbed through, so keyboard and screen reader users pick branches here.
-                  It stays out of sight until it has focus. */}
-              <nav ref={branchList} aria-label="Branches on the map" className="sr-only focus-within:not-sr-only focus-within:absolute focus-within:top-12 focus-within:left-3 focus-within:z-20 focus-within:max-h-[60%] focus-within:w-64 focus-within:overflow-y-auto focus-within:rounded-xl focus-within:bg-card focus-within:p-1 focus-within:shadow-raised">
-                <p className="px-2 py-1 text-xs text-muted-foreground">{here?.kind === 'root' ? 'Projects' : `In ${here?.label}`}</p>
-                <ul>
-                  {branches.map((n) => (
-                    <li key={n.id}>
-                      <button type="button" aria-current={n.id === open ? 'true' : undefined} onClick={() => { keepFocus.current = true; if (n.kind === 'session') select(n.id); else { select(null); setFocusId(n.id); } }} className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted focus-visible:bg-muted focus-visible:outline-none aria-[current=true]:font-medium">
-                        <span className="truncate">{n.label}</span>
-                        {n.kind !== 'session' && <span className="shrink-0 text-xs text-muted-foreground">{n.count}</span>}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </nav>
-              <div className="absolute bottom-3 z-10 flex flex-col overflow-hidden rounded-xl bg-card/90 shadow-raised backdrop-blur transition-[right] duration-300" style={{ right: 12 + (mobile ? 0 : inset.right), bottom: mobile ? 12 + inset.bottom : 12 }}>
-                <Button variant="ghost" size="icon" aria-label="Zoom in" onClick={() => handle.current?.zoom(1.5)}><Plus /></Button>
-                <Button variant="ghost" size="icon" aria-label="Zoom out" onClick={() => handle.current?.zoom(1 / 1.5)}><Minus /></Button>
-                <Button variant="ghost" size="icon" className="phone-fit-map" aria-label="Fit everything" onClick={() => { select(null); setFocusId(null); handle.current?.fit(); }}><Maximize2 /><span data-mobile-only className="hidden">Fit</span></Button>
-              </div>
-              <ul className="pointer-events-none absolute bottom-3.5 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-3 rounded-full bg-card/80 px-3 py-1 text-2xs text-muted-foreground shadow-raised backdrop-blur lg:flex" aria-label="Legend" style={{ marginLeft: -inset.right / 2 }}>
-                <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full bg-foreground/70" /> project, topic, session</li>
-                <li className="flex items-center gap-1.5"><i className="size-2 rotate-45 bg-room-boards" /> decision</li>
-                <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full border-2 border-info-fg" /> open work</li>
-                <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full border border-dashed border-room-boards" /> low confidence</li>
               </ul>
-              <Panel open={!!open} mobile={mobile} onClose={() => select(null)}>{open && <SessionPanel id={open} base={base} onClose={() => select(null)} onOpen={(p) => navigate(p)} />}</Panel>
-            </>
-          )}
-        </div>
+            </nav>
+            <div className="absolute bottom-3 z-10 flex flex-col rounded-lg bg-popover p-0.5 shadow-float transition-[right] duration-(--dur-slow) ease-(--ease-out)" style={{ right: 12 + (mobile ? 0 : inset.right), bottom: mobile ? 12 + inset.bottom : 12 }}>
+              <Hint label="Zoom in">
+                <Button variant="ghost" size="icon-sm" aria-label="Zoom in" onClick={() => handle.current?.zoom(1.5)}><Plus /></Button>
+              </Hint>
+              <Hint label="Zoom out">
+                <Button variant="ghost" size="icon-sm" aria-label="Zoom out" onClick={() => handle.current?.zoom(1 / 1.5)}><Minus /></Button>
+              </Hint>
+              <Hint label="Fit everything">
+                <Button variant="ghost" size="icon-sm" aria-label="Fit everything" onClick={() => { select(null); setFocusId(null); handle.current?.fit(); }}><Maximize2 /></Button>
+              </Hint>
+            </div>
+            <ul className="pointer-events-none absolute bottom-3 left-1/2 z-10 hidden h-7 -translate-x-1/2 items-center gap-3 rounded-lg bg-popover px-3 text-xs text-subtle-foreground shadow-float lg:flex" aria-label="Legend" style={{ marginLeft: -inset.right / 2 }}>
+              <li className="flex items-center gap-1.5"><i className="size-2 rounded-full bg-muted-foreground" /> project, topic, session</li>
+              <li className="flex items-center gap-1.5"><i className="size-2 rotate-45 bg-room-boards" /> decision</li>
+              <li className="flex items-center gap-1.5"><i className="size-2 rounded-full border-2 border-info-fg" /> open work</li>
+              <li className="flex items-center gap-1.5"><i className="size-2 rounded-full border border-dashed border-room-boards" /> low confidence</li>
+            </ul>
+            <Panel open={!!open} mobile={mobile} onClose={() => select(null)}>{open && <SessionPanel id={open} base={base} onClose={() => select(null)} onOpen={(p) => void navigate(p)} />}</Panel>
+          </>
+        )}
       </div>
     </>
   );

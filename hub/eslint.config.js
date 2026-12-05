@@ -11,7 +11,7 @@ import atlas from './eslint/atlas.js';
  * Folders under src/ that a wave 3 screen has moved to the new primitives. Each wave 3 change adds its own here, and
  * from then on the overhaul's rules hold there. Wave 5 turns them on everywhere and empties this list.
  */
-const MIGRATED = ['inbox', 'issues', 'docs', 'knowledge', 'folders', 'chat', 'components/intelligent-ui', 'rules', 'export', 'agents', 'devmode'];
+const MIGRATED = ['inbox', 'issues', 'docs', 'knowledge', 'folders', 'chat', 'components/intelligent-ui', 'rules', 'export', 'agents', 'devmode', 'history'];
 /** Single files a wave 3 change has moved, where the rest of their folder belongs to someone else. */
 const MIGRATED_FILES = [
   'src/pages/Settings*.tsx',

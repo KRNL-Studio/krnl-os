@@ -419,9 +419,7 @@
 /* Agents, Connections and Dev mode are ListRows and dialogs: their phone heights come from the 2b section. */
 
 /* == owner: S7 history == */
-@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
-  .history-list-row { min-height: 64px; display: flex; align-items: center; padding-block: 8px; }
-}
+/* History's sessions, hits and messages are ListRows and plain blocks: their phone heights come from the 2b section. */
 
 /* == owner: S10 signed out and first run == */
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
