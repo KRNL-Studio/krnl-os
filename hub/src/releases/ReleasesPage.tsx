@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useAction, useQuery } from 'convex/react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
-import { AlertTriangle, ArrowUpRight, FilePlus2, GitBranch, Inbox, Layers, Link2, Lock, Plus, RotateCcw, Send, Tag } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, Copy, FilePlus2, GitBranch, Inbox, Layers, Link2, Lock, Plus, RotateCcw, Send, Tag } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
@@ -16,6 +16,7 @@ import { Hint } from '@/components/Hint';
 import { OptionSelect } from '@/components/OptionSelect';
 import { SelectionDock } from '@/components/SelectionBar';
 import { PageBody, PageHeader, PageSection } from '@/shell/PageHeader';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
@@ -275,25 +276,33 @@ function openSource(s: Entry['sources'][number], navigate: (to: string) => void)
 
 export function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle }: { entry: Entry; wc: WhatChanged; fresh: boolean; chosen: boolean; canEdit: boolean; toggle: (on: boolean) => void }) {
   const navigate = useNavigate();
+  const mobile = useIsMobile();
   const a = authorOf(e);
   const release = e.releaseId ? wc.snapshot?.releases.find((r) => r.id === e.releaseId) : undefined;
   const sources = e.sources.filter((s) => webHref(s.url)).slice(0, 2);
   const selectable = canEdit && e.state !== 'released';
   const state = e.state === 'held' ? 'On hold' : e.state === 'ready' ? 'Ready' : release ? `In ${release.title || 'a release'}` : undefined;
+  // Every row has the same menu slot, so the trailing columns line up down the log.
   const menu: MenuItemSpec[] = [
+    ...(selectable ? [{ id: 'draft', label: 'Draft a release', icon: FilePlus2, onSelect: () => void navigate(wc.href('/new', { entries: e.id })) }] : []),
     ...(release ? [{ id: 'release', label: `Open ${release.title || 'release'}`, icon: Layers, onSelect: () => void navigate(wc.href(`/${release.id}`)) }] : []),
     ...sources.map((s) => ({ id: `s-${s.id}`, label: `Open ${s.label || s.type}`, icon: ArrowUpRight, onSelect: () => openSource(s, (to) => void navigate(to)) })),
+    { id: 'copy', label: 'Copy title', icon: Copy, onSelect: () => void navigator.clipboard?.writeText(e.title).then(() => toast.success('Copied')) },
   ];
+  // On a phone the inline meta has no room beside the title, so the state leads the second line instead.
+  const second = [mobile ? state : undefined, a.name, e.body.split('\n')[0]].filter(Boolean).join(' · ');
   return (
     <ListRow
+      // A released entry cannot be picked, so it keeps the checkbox's room and lines up with the rows that can.
+      className={canEdit && !selectable ? 'pl-7' : undefined}
       title={e.title}
       titleWeight={fresh ? 500 : 400}
-      secondary={[a.name, e.body.split('\n')[0]].filter(Boolean).join(' · ')}
+      secondary={second}
       meta={
-        e.kind === 'internal' || state ? (
+        e.kind === 'internal' || (state && !mobile) ? (
           <span className="inline-flex items-center gap-1">
             {e.kind === 'internal' && <Lock className="size-3" aria-label="Private" />}
-            {state}
+            {!mobile && state}
           </span>
         ) : undefined
       }
@@ -305,7 +314,7 @@ export function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle }: { ent
       selected={selectable ? chosen : undefined}
       onSelectedChange={selectable ? (v) => toggle(v) : undefined}
       onOpen={release ? () => void navigate(wc.href(`/${release.id}`)) : sources[0] ? () => openSource(sources[0], (to) => void navigate(to)) : undefined}
-      menu={menu.length ? menu : undefined}
+      menu={menu}
       menuLabel={`Actions for ${e.title}`}
     />
   );
@@ -444,17 +453,21 @@ export function DeliveryRow({ delivery: d, wc, attempt }: { delivery: Delivery; 
       titleWeight={500}
       secondary={[`${release ? release.title || 'Untitled release' : 'A removed release'}, revision ${d.revision}`, d.error].filter(Boolean).join(' · ')}
       lead={[<DestinationLogo key="l" kind={destination?.kind ?? 'webhook'} size="sm" />]}
-      trailing={[<span key="s">{DELIVERY_LABEL[d.state]}</span>, <span key="t" className="whitespace-nowrap">{ago(d.updatedAt)}</span>]}
+      // The action sits in its own trailing column, so rows with and without one line up.
+      trailing={[
+        <span key="s">{DELIVERY_LABEL[d.state]}</span>,
+        <span key="t" className="whitespace-nowrap">{ago(d.updatedAt)}</span>,
+        <span key="a" className="relative z-1 flex">
+          {d.state === 'failed' && canPublish ? (
+            <Button size="xs" variant="ghost" disabled={busy} onClick={retry}>Retry</Button>
+          ) : d.state === 'needs_check' && canPublish ? (
+            <Hint label="Check the provider first, so nothing goes out twice">
+              <Button size="xs" variant="ghost" disabled={busy} onClick={posted}>It was posted</Button>
+            </Hint>
+          ) : null}
+        </span>,
+      ]}
       waiting={needsLook(d) && canPublish}
-      persistentActions={
-        d.state === 'failed' && canPublish ? (
-          <Button size="xs" variant="ghost" disabled={busy} onClick={retry}>Retry</Button>
-        ) : d.state === 'needs_check' && canPublish ? (
-          <Hint label="Check the provider first, so nothing goes out twice">
-            <Button size="xs" variant="ghost" disabled={busy} onClick={posted}>It was posted</Button>
-          </Hint>
-        ) : undefined
-      }
       onOpen={post ? () => void window.open(post, '_blank', 'noopener,noreferrer') : release ? () => void navigate(wc.href(`/${release.id}`)) : undefined}
       menu={menu.length ? menu : undefined}
       menuLabel={`Actions for ${destination?.name ?? 'this delivery'}`}
@@ -473,7 +486,7 @@ function DeliveriesTab({ wc }: { wc: WhatChanged }) {
   };
   return (
     <PageBody width="list">
-      <List aria-label="Deliveries" density="two-line" columns={['20px']} trailingColumns={['104px', '64px']}>
+      <List aria-label="Deliveries" density="two-line" columns={['20px']} trailingColumns={['104px', '64px', '96px']}>
         {groups.map((g) => [
           <ListGroup key={`g-${g.label}`} label={g.label} count={g.items.length} />,
           ...g.items.map((d) => <DeliveryRow key={d.id} delivery={d} wc={wc} attempt={attempt} />),

@@ -45,12 +45,9 @@ export function GitHubDialog({
           <DialogTitle>GitHub</DialogTitle>
           <DialogDescription>
             {nativeToken ? (
-              `Connect repositories to ${projectName} and import their open issues. KRNL OS only reads from GitHub.`
+              `Connect repositories to ${projectName} and import their open issues`
             ) : (
-              <>
-                Pull requests and commits that name an issue key link to it in {projectName}. Releases fill the
-                changelog. KRNL OS only reads from GitHub.
-              </>
+              `Issue keys in pull requests link to ${projectName}, and releases fill the changelog`
             )}
           </DialogDescription>
         </DialogHeader>

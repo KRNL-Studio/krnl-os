@@ -301,7 +301,7 @@ function Editor({ wc, release, trail }: { wc: WhatChanged; release: Release | nu
                   value={body}
                   onChange={(e) => edit(setBody)(e.target.value)}
                   placeholder={'What changed for your users?\n\n## Headings, lists and **bold** work here'}
-                  className="type-doc mt-2 min-h-80 rounded-none border-0 bg-transparent px-0 shadow-none focus-visible:outline-none dark:bg-transparent"
+                  className="type-doc mt-2 min-h-80 resize-none rounded-none border-0 bg-transparent px-0 shadow-none focus-visible:outline-none dark:bg-transparent"
                 />
               </>
             )}

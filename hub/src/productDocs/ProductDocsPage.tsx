@@ -267,6 +267,8 @@ function Tiers({ tiers }: { tiers: Overview['tiers'] }) {
         {tiers.map((t) => (
           <ListRow
             key={t.tier}
+            // Tier rows have no menu; this keeps their numbers in line with the "⋯" rows below on a desktop.
+            className="md:pr-11"
             title={tierLabel(t.tier)}
             trailing={[
               <span key="p" className="tabular-nums">{t.published} published</span>,

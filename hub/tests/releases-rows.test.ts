@@ -97,6 +97,26 @@ test('a log entry names its author and type, can be picked until released, and s
   expect(host.textContent).toContain('In December update');
 });
 
+test('every log row keeps the checkbox room and the menu slot, so the columns line up', () => {
+  const e = { id: 'e', title: 'Faster search', body: '', kind: 'fix', state: 'released', releaseId: 'r1', sources: [], createdAt: NOW, occurredAt: NOW } as Entry;
+  let host = draw(createElement(EntryRow, { key: 'e', entry: e, wc: wc('editor'), fresh: false, chosen: false, canEdit: true, toggle: vi.fn() }));
+  const row = host.querySelector<HTMLElement>('[data-slot=list-row]')!;
+  expect(row.className).toContain('pl-7');
+  expect(host.querySelector('[data-slot=row-menu]')).not.toBeNull();
+  act(() => root?.unmount());
+  // A viewer picks nothing, so no row needs the room.
+  host = draw(createElement(EntryRow, { key: 'e', entry: { ...e, releaseId: undefined }, wc: wc('viewer'), fresh: false, chosen: false, canEdit: false, toggle: vi.fn() }));
+  expect(host.querySelector<HTMLElement>('[data-slot=list-row]')!.className).not.toContain('pl-7');
+  expect(host.querySelector('[data-slot=row-menu]')).not.toBeNull();
+});
+
+test('a delivery with nothing to do still has its action column', () => {
+  const d = { id: 'y', releaseId: 'r1', destinationId: 'd1', revision: 2, state: 'published', updatedAt: NOW, remoteUrl: null, error: null } as Delivery;
+  const host = draw(createElement(DeliveryRow, { key: 'd', delivery: d, wc: wc('publisher'), attempt: vi.fn() }));
+  expect(host.querySelectorAll('[data-slot=row-trailing-cell]')).toHaveLength(3);
+  expect(host.querySelector('[data-slot=row-persistent]')).toBeNull();
+});
+
 test('a stale doc shows its status, reasons and issue, and nothing waits', () => {
   const r = { id: 's', docTitle: 'Privacy policy', status: 'in_review', reasons: ['Retention changed'], tier: 'legal', openedAt: NOW - 3_600_000, url: 'https://docs.example.com/r/s', issue: { key: 'KOB-9', url: 'https://elsewhere.example.com/i/9' } } as unknown as StaleRecord;
   const host = draw(createElement(StaleRow, { key: 's', record: r }));
