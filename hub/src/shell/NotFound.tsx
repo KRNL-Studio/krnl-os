@@ -1,4 +1,4 @@
-import { useContext } from 'react';
+import { useContext, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { Empty } from '@/components/ui/empty';
 import { Button } from '@/components/ui/button';
@@ -18,18 +18,20 @@ export type NotFoundProps = {
   /** The crumbs before "Not found". */
   parent?: Crumb[];
   back: { label: string; href: string };
+  /** One muted line of help under the line, such as where a missing record may be. */
+  hint?: ReactNode;
 };
 
 export function notFoundLine(kind: 'route' | 'record', noun = 'page'): string {
   return kind === 'route' ? 'This page does not exist' : `This ${noun} does not exist or was deleted`;
 }
 
-export function NotFound({ kind = 'route', noun, parent = [], back }: NotFoundProps) {
+export function NotFound({ kind = 'route', noun, parent = [], back, hint }: NotFoundProps) {
   return (
     <>
       <PageHeader trail={[...parent, { label: 'Not found' }]} />
       <div data-slot="not-found" className="relative flex-1">
-        <Empty line={notFoundLine(kind, noun)} action={{ label: back.label, href: back.href }} />
+        <Empty line={notFoundLine(kind, noun)} hint={hint} action={{ label: back.label, href: back.href }} />
       </div>
     </>
   );

@@ -114,7 +114,9 @@ function IssueDetailView() {
   const { projectId, issueId } = useParams();
   const w = useWorkspace();
   const entry = useProject(projectId);
-  const valid = looksLikeId(issueId);
+  // A mistyped or cut-off link, or an id of another table, is not an issue id. Both backends refuse such an id
+  // with a plain error, so ask for nothing and show the issue as not found.
+  const valid = looksLikeId(issueId, 'issues');
   const data = useQuery(api.issues.get, valid ? { issueId: issueId as Id<'issues'> } : 'skip');
   const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
   const parent = [homeCrumb(w, projectId), { label: 'Issues', to: back }];
@@ -123,7 +125,13 @@ function IssueDetailView() {
   if (!valid || data === null || !entry)
     return (
       <div className="flex min-h-(--shell-h) flex-col">
-        <NotFound kind="record" noun="issue" parent={parent} back={{ label: 'Back to issues', href: back }} />
+        <NotFound
+          kind="record"
+          noun="issue"
+          parent={parent}
+          back={{ label: 'Back to issues', href: back }}
+          hint="Check the link, or ask whoever shared it. It may also be in a folder you cannot see."
+        />
       </div>
     );
   if (data === undefined)
