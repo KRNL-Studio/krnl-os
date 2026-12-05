@@ -1,34 +1,18 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
-import {
-  ArrowDownWideNarrow,
-  ArrowLeft,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  ChevronUp,
-  Columns3,
-  Eye,
-  EyeOff,
-  Group,
-  ListFilter,
-  MoreHorizontal,
-  Plus,
-  Search,
-  Settings2,
-  X,
-} from 'lucide-react';
+import { useRef, useState, type ReactNode } from 'react';
+import { Check, ChevronDown, ChevronUp, Ellipsis, Eye, EyeOff, ListFilter, Plus, Search, X } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuTrigger,
   DropdownMenuContent,
   DropdownMenuCheckboxItem,
   DropdownMenuItem,
-  DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu';
 import { Badge } from '@/components/ui/badge';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { DateField } from '@/components/DateField';
+import { Hint } from '@/components/Hint';
+import { FilterChip } from '@/components/ui/filter-chip';
+import { DisplayButton, DisplayRow, DisplaySection, DisplaySwitch } from '@/components/ui/toolbar';
 import {
   completeCondition,
   kindOf,
@@ -50,6 +34,8 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { OptionSelect, type SelectOption } from '@/components/OptionSelect';
 import { totalLabel } from './presentation';
 import { plural } from '@/lib/selection';
+import { chipParts, labelFor, type Member } from './filterWords';
+import { cn } from '@/lib/utils';
 import {
   resultType,
   type CellValue,
@@ -59,8 +45,6 @@ import {
   type ViewConfig,
   type ViewType,
 } from '../../shared/databases';
-
-type Member = { id: string; name: string };
 
 /** A small menu that looks like a select: the current value on the button, the options in a menu. */
 function ChoiceMenu({
@@ -84,16 +68,15 @@ function ChoiceMenu({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
-        render={<Button variant="outline" size="sm" className={`db-choice ${className}`} disabled={disabled} />}
+        render={<Button variant="secondary" size="sm" className={cn('db-choice', className)} disabled={disabled} />}
         aria-label={label}
-        title={label}
       >
-        <span className={`min-w-0 truncate ${current ? '' : 'text-muted-foreground'}`}>
+        <span className={cn('min-w-0 truncate font-normal', !current && 'text-faint-foreground')}>
           {current ? current.label : placeholder}
         </span>
-        <ChevronDown aria-hidden />
+        <ChevronDown aria-hidden className="ml-auto text-faint-foreground" />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="max-h-72 min-w-44 overflow-y-auto">
+      <DropdownMenuContent align="start" className="max-h-72 min-w-48 overflow-y-auto">
         {choices.map((c) => (
           <DropdownMenuItem key={c.value} onClick={() => onChange(c.value)}>
             <span className="min-w-0 flex-1 truncate">{c.label}</span>
@@ -103,47 +86,6 @@ function ChoiceMenu({
       </DropdownMenuContent>
     </DropdownMenu>
   );
-}
-
-/** Sentence wording for a condition: "Status is Sent", "Sent at is on or after". */
-function labelFor(op: Leaf['op'], kind: string): string {
-  const dates = kind === 'date' || kind === 'time';
-  switch (op) {
-    case 'equals':
-      return 'is';
-    case 'not_equals':
-      return 'is not';
-    case 'contains':
-      return 'contains';
-    case 'not_contains':
-      return 'does not contain';
-    case 'gt':
-      return dates ? 'is after' : kind === 'number' ? 'is greater than' : 'is after';
-    case 'gte':
-      return dates ? 'is on or after' : 'is at least';
-    case 'lt':
-      return dates ? 'is before' : 'is less than';
-    case 'lte':
-      return dates ? 'is on or before' : 'is at most';
-    case 'empty':
-      return 'is empty';
-    case 'not_empty':
-      return 'is not empty';
-    case 'any_of':
-      return 'is any of';
-    case 'none_of':
-      return 'is none of';
-    case 'within_past':
-      return 'is within past';
-    case 'within_next':
-      return 'is within next';
-    case 'before_today':
-      return 'is before today';
-    case 'after_today':
-      return 'is after today';
-    case 'is_today':
-      return 'is today';
-  }
 }
 
 function operatorChoices(property: Property): SelectOption[] {
@@ -186,27 +128,6 @@ function valueForOp(op: Leaf['op'], draft: Leaf, property: Property): CellValue 
   return needsValue(draft.op) ? current : undefined;
 }
 
-/** The condition's value as the filter bar reads it: "7 days" for a relative condition. */
-function valueFor(leaf: Leaf, property: Property, members: Member[]): string {
-  if (leaf.op === 'within_past' || leaf.op === 'within_next')
-    return typeof leaf.value === 'number' ? `${leaf.value} days` : '';
-  return valueText(leaf.value, property, members);
-}
-
-/** The value of a condition as the user reads it: option names, member names, dates, Yes or No. */
-function valueText(value: CellValue | undefined, property: Property, members: Member[]): string {
-  if (value === undefined || value === null || value === '') return '';
-  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
-  if (typeof value === 'object' && !Array.isArray(value)) return value.start.slice(0, 10);
-  const ids = Array.isArray(value) ? value : [String(value)];
-  return ids
-    .map(
-      (id) =>
-        members.find((m) => m.id === id)?.name ?? property.settings?.options?.find((o) => o.id === id)?.name ?? id,
-    )
-    .join(', ');
-}
-
 function choiceValue(value: CellValue | undefined): string {
   if (Array.isArray(value)) return typeof value[0] === 'string' ? value[0] : '';
   return typeof value === 'string' ? value : '';
@@ -228,19 +149,15 @@ function MultiChoiceMenu({
 }) {
   const named = (id: string) => choices.find((c) => c.value === id)?.label ?? id;
   return (
-    <div className="flex min-w-40 grow basis-0 flex-wrap items-center gap-1.5">
+    <div className="flex min-w-40 grow basis-0 flex-wrap items-center gap-1">
       <DropdownMenu>
-        <DropdownMenuTrigger
-          render={<Button variant="outline" size="sm" className="db-choice" />}
-          aria-label={label}
-          title={label}
-        >
-          <span className={`min-w-0 truncate ${value.length ? '' : 'text-muted-foreground'}`}>
+        <DropdownMenuTrigger render={<Button variant="secondary" size="sm" className="db-choice" />} aria-label={label}>
+          <span className={cn('min-w-0 truncate font-normal', !value.length && 'text-faint-foreground')}>
             {value.length ? 'Change values' : 'Choose values'}
           </span>
-          <ChevronDown aria-hidden />
+          <ChevronDown aria-hidden className="ml-auto text-faint-foreground" />
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="max-h-72 min-w-44 overflow-y-auto">
+        <DropdownMenuContent align="start" className="max-h-72 min-w-48 overflow-y-auto">
           {choices.map((c) => (
             <DropdownMenuCheckboxItem
               key={c.value}
@@ -258,16 +175,19 @@ function MultiChoiceMenu({
         <ul className="flex min-w-0 flex-wrap items-center gap-1" aria-label="Chosen values">
           {value.map((id) => (
             <li key={id}>
-              <Badge variant="outline" tone="neutral" className="gap-1 pr-1">
+              <Badge variant="outline" tone="neutral" className="gap-0.5 pr-0.5">
                 {named(id)}
-                <button
-                  type="button"
-                  aria-label={`Remove ${named(id)}`}
-                  className="grid size-4 place-items-center rounded-sm hover:bg-muted"
-                  onClick={() => onChange(value.filter((other) => other !== id))}
-                >
-                  <X className="size-3" aria-hidden />
-                </button>
+                <Hint label={`Remove ${named(id)}`}>
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    className="size-4 rounded-xs"
+                    aria-label={`Remove ${named(id)}`}
+                    onClick={() => onChange(value.filter((other) => other !== id))}
+                  >
+                    <X className="size-3" aria-hidden />
+                  </Button>
+                </Hint>
               </Badge>
             </li>
           ))}
@@ -355,7 +275,7 @@ function ConditionRow({
         ) : draft.op === 'within_past' || draft.op === 'within_next' ? (
           <div className="flex items-center gap-2 text-sm">
             <Input
-              className="db-rule-input w-24"
+              className="db-rule-input w-20"
               aria-label="Number of days"
               aria-invalid={invalid || undefined}
               type="number"
@@ -396,21 +316,30 @@ function ConditionRow({
             onChange={(v) => commit({ ...draft, value: v === 'yes' })}
           />
         ) : kind === 'date' || kind === 'time' ? (
-          <DateField className="db-rule-input" aria-label="Rule value" aria-invalid={invalid} placeholder="Pick a date" value={text} onChange={typed} />
+          <DateField
+            className="db-rule-input"
+            aria-label="Rule value"
+            aria-invalid={invalid}
+            placeholder="Pick a date"
+            value={text}
+            onChange={typed}
+          />
         ) : (
           <Input
             className="db-rule-input"
             aria-label="Rule value"
             aria-invalid={invalid || undefined}
             type={kind === 'number' ? 'number' : 'text'}
-            placeholder={kind === 'number' ? 'Number' : 'Type a value'}
+            placeholder={kind === 'number' ? 'Number' : 'Value'}
             value={text}
             onChange={(e) => typed(e.target.value)}
           />
         ))}
-      <Button variant="ghost" size="icon-sm" aria-label="Remove rule" onClick={remove}>
-        <X />
-      </Button>
+      <Hint label="Remove rule">
+        <Button variant="ghost" size="icon-sm" aria-label="Remove rule" className="ml-auto" onClick={remove}>
+          <X />
+        </Button>
+      </Hint>
     </div>
   );
 }
@@ -431,7 +360,7 @@ function FilterGroup({
   depth?: number;
 }) {
   return (
-    <div className={`db-filter-group ${depth ? 'db-filter-group-nested' : ''}`}>
+    <div className={cn('db-filter-group', depth > 0 && 'db-filter-group-nested')}>
       {depth > 0 && (
         <div className="flex items-center gap-2 text-sm">
           <ChoiceMenu
@@ -444,8 +373,7 @@ function FilterGroup({
             onChange={(v) => change({ ...filter, op: v as 'and' | 'or' })}
           />
           {remove && (
-            <Button variant="ghost" size="sm" className="ml-auto" aria-label="Remove group" onClick={remove}>
-              <X />
+            <Button variant="ghost" size="xs" className="ml-auto" aria-label="Remove group" onClick={remove}>
               Remove group
             </Button>
           )}
@@ -503,7 +431,7 @@ function FilterGroup({
   );
 }
 
-/** The filter panel: rules read as sentences, a live match count, and Clear all inside the panel. */
+/** The filter panel: rules read as sentences, a live match count, and Clear inside the panel. */
 function FilterPanel({
   properties,
   members,
@@ -527,37 +455,30 @@ function FilterPanel({
   return (
     <div className="db-panel-stack">
       <div className="db-panel-head">
-        <p className="font-medium">Filter</p>
         <span className="text-sm text-muted-foreground">Show rows where</span>
         <ChoiceMenu
           label="Combine rules"
           value={root.op}
           choices={[
-            { value: 'and', label: 'All of these rules' },
-            { value: 'or', label: 'Any of these rules' },
+            { value: 'and', label: 'all rules match' },
+            { value: 'or', label: 'any rule matches' },
           ]}
           onChange={(v) => change({ ...config, filters: { ...root, op: v as 'and' | 'or' } })}
           disabled={!editable}
         />
       </div>
       <fieldset disabled={!editable} className="db-panel-body">
-        {count === 0 && <p className="text-sm text-muted-foreground">No rules yet. Every row is shown.</p>}
         <FilterGroup filter={root} properties={properties} members={members} change={apply} />
       </fieldset>
       <div className="db-panel-foot">
         <span className="tabular-nums">
-          {matched !== undefined && totalRows !== undefined && count > 0 ? (
-            <>
-              <strong>{matched.toLocaleString('en-IN')}</strong> matching {matched === 1 ? 'row' : 'rows'} out of{' '}
-              {totalRows.toLocaleString('en-IN')}
-            </>
-          ) : (
-            plural(totalRows ?? 0, 'row')
-          )}
+          {matched !== undefined && totalRows !== undefined && count > 0
+            ? `${matched.toLocaleString('en-IN')} of ${plural(totalRows, 'row')}`
+            : plural(totalRows ?? 0, 'row')}
         </span>
         {count > 0 && editable && (
-          <Button variant="ghost" size="sm" onClick={() => change({ ...config, filters: undefined })}>
-            Clear all
+          <Button variant="ghost" size="xs" onClick={() => change({ ...config, filters: undefined })}>
+            Clear
           </Button>
         )}
       </div>
@@ -573,7 +494,8 @@ function sortLabels(property: Property | undefined): { asc: string; desc: string
   return { asc: 'Ascending', desc: 'Descending' };
 }
 
-function SortPanel({
+/** Sort levels, inside Display: a property and a direction each, up to ten. */
+function SortRows({
   properties,
   config,
   change,
@@ -587,48 +509,28 @@ function SortPanel({
   const sorts = config.sorts ?? [];
   const setSorts = (next: Sort[]) => change({ ...config, sorts: next });
   return (
-    <div className="db-panel-stack">
-      <div className="db-panel-head">
-        <p className="font-medium">Sort</p>
-        <span className="text-sm text-muted-foreground">Up to 10 levels</span>
-      </div>
-      <fieldset disabled={!editable} className="db-panel-body">
-        <p className="db-panel-label">Order by</p>
-        {sorts.length === 0 && <p className="text-sm text-muted-foreground">Rows keep their order.</p>}
-        {sorts.map((sort, i) => {
-          const labels = sortLabels(properties.find((p) => p.id === sort.propertyId));
-          const dates = labels.desc === 'Newest first';
-          const options: { value: 'asc' | 'desc'; label: string }[] = dates
-            ? [
-                { value: 'desc', label: labels.desc },
+    <fieldset disabled={!editable} className="flex min-w-0 flex-col gap-1">
+      {sorts.map((sort, i) => {
+        const labels = sortLabels(properties.find((p) => p.id === sort.propertyId));
+        const setSort = (patch: Partial<Sort>) => setSorts(sorts.map((s, j) => (j === i ? { ...s, ...patch } : s)));
+        return (
+          <div className="db-sort-row" key={i}>
+            <ChoiceMenu
+              label={`Sort ${i + 1} property`}
+              value={sort.propertyId}
+              choices={properties.map((p) => ({ value: p.id, label: p.name }))}
+              onChange={(id) => setSort({ propertyId: id })}
+            />
+            <ChoiceMenu
+              label={`Sort ${i + 1} direction`}
+              value={sort.direction}
+              choices={[
                 { value: 'asc', label: labels.asc },
-              ]
-            : [
-                { value: 'asc', label: labels.asc },
                 { value: 'desc', label: labels.desc },
-              ];
-          const setSort = (patch: Partial<Sort>) =>
-            setSorts(sorts.map((s, j) => (j === i ? { ...s, ...patch } : s)));
-          return (
-            <div className="db-sort-row" key={i}>
-              <ChoiceMenu
-                label={`Sort ${i + 1} property`}
-                value={sort.propertyId}
-                choices={properties.map((p) => ({ value: p.id, label: p.name }))}
-                onChange={(id) => setSort({ propertyId: id })}
-              />
-              <div role="group" aria-label={`Sort ${i + 1} direction`} className="db-segmented">
-                {options.map((option) => (
-                  <button
-                    key={option.value}
-                    type="button"
-                    aria-pressed={sort.direction === option.value}
-                    onClick={() => setSort({ direction: option.value })}
-                  >
-                    {option.label}
-                  </button>
-                ))}
-              </div>
+              ]}
+              onChange={(direction) => setSort({ direction: direction as Sort['direction'] })}
+            />
+            <Hint label="Remove sort">
               <Button
                 variant="ghost"
                 size="icon-sm"
@@ -637,67 +539,57 @@ function SortPanel({
               >
                 <X />
               </Button>
-            </div>
-          );
-        })}
-        {sorts.length < 10 && properties.length > 0 && (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setSorts([...sorts, { propertyId: properties[0].id, direction: 'asc' }])}
-          >
-            <Plus />
-            Add sort
-          </Button>
-        )}
-      </fieldset>
-    </div>
+            </Hint>
+          </div>
+        );
+      })}
+      {sorts.length < 10 && properties.length > 0 && (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="self-start"
+          onClick={() => setSorts([...sorts, { propertyId: properties[0].id, direction: 'asc' }])}
+        >
+          <Plus />
+          Add sort
+        </Button>
+      )}
+    </fieldset>
   );
 }
 
-/** A toolbar button that opens a panel: a popover on a laptop, a bottom sheet on a phone. */
-function PanelButton({
-  label,
-  icon,
-  summary,
-  count = 0,
-  wide = false,
-  variant = 'toolbar',
-  children: content,
+/** The Filter control: a 28 px ghost with its count, opening the rules in a popover (a bottom sheet on a phone). */
+function FilterTool({
+  count,
+  open,
+  setOpen,
+  children,
 }: {
-  label: string;
-  icon: ReactNode;
-  /** `dock` is the phone's bottom bar, where the button takes an equal share of the width. */
-  variant?: 'toolbar' | 'dock';
-  summary?: string;
-  count?: number;
-  wide?: boolean;
-  /** The panel, or a function given a way to close it, for a panel that hands off to a sheet. */
-  children: ReactNode | ((close: () => void) => ReactNode);
+  count: number;
+  open: boolean;
+  setOpen: (open: boolean) => void;
+  children: ReactNode;
 }) {
   const mobile = useIsMobile();
-  const [open, setOpen] = useState(false);
-  const children = typeof content === 'function' ? content(() => setOpen(false)) : content;
-  const contents = (
+  const face = (
     <>
-      {icon}
-      <span className="db-tool-label">{label}</span>
-      {summary && <span className="db-tool-summary">{summary}</span>}
-      {count > 0 && <span className="db-count-badge tabular-nums">{count}</span>}
+      <ListFilter aria-hidden />
+      <span className="max-lg:hidden">Filter</span>
+      {count > 0 && <span className="db-count tabular-nums">{count}</span>}
     </>
   );
-  const className = variant === 'dock' ? 'db-dock-tool' : `db-tool ${count ? 'db-tool-active' : ''}`;
+  const label = count ? `Filter, ${plural(count, 'rule')}` : 'Filter';
   if (mobile)
     return (
       <>
-        <Button variant="outline" size="sm" aria-label={label} className={className} onClick={() => setOpen(true)}>
-          {contents}
+        <Button variant="ghost" size="sm" aria-label={label} onClick={() => setOpen(true)}>
+          {face}
         </Button>
         <Sheet open={open} onOpenChange={setOpen}>
           <SheetContent side="bottom" className="db-sheet-panel p-0">
             <SheetHeader className="sr-only">
-              <SheetTitle>{label}</SheetTitle>
-              <SheetDescription>{label} for this view</SheetDescription>
+              <SheetTitle>Filter</SheetTitle>
+              <SheetDescription>Rules for the rows this view shows</SheetDescription>
             </SheetHeader>
             {children}
           </SheetContent>
@@ -706,32 +598,59 @@ function PanelButton({
     );
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger render={<Button variant="outline" size="sm" aria-label={label} className={className} />}>
-        {contents}
-      </PopoverTrigger>
-      <PopoverContent
-        align="start"
-        className={`db-panel p-0 ${wide ? 'w-[min(34rem,calc(100vw-2rem))]' : 'w-[min(26rem,calc(100vw-2rem))]'}`}
-      >
+      <Hint label="Filter">
+        <PopoverTrigger render={<Button variant="ghost" size="sm" aria-label={label} />}>{face}</PopoverTrigger>
+      </Hint>
+      <PopoverContent align="end" className="db-panel w-140 max-w-[calc(100vw-2rem)] gap-0 p-0">
         {children}
       </PopoverContent>
     </Popover>
   );
 }
 
-// The toolbar's end (New and the template chooser) gives its room to search below 640px (tableViews.css).
-const narrowToolbar = '(max-width: 639px)';
-function useNarrowToolbar() {
-  return useSyncExternalStore(
-    (change) => {
-      const query = window.matchMedia(narrowToolbar);
-      query.addEventListener('change', change);
-      return () => query.removeEventListener('change', change);
-    },
-    () => window.matchMedia(narrowToolbar).matches,
+/** Search: a 28 px icon that opens a field in its place, which stays while it holds text. */
+function SearchTool({ search, setSearch }: { search: string; setSearch: (search: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const field = useRef<HTMLInputElement>(null);
+  if (!open && !search)
+    return (
+      <Hint label="Search rows">
+        <Button variant="ghost" size="icon-sm" aria-label="Search rows" onClick={() => setOpen(true)}>
+          <Search />
+        </Button>
+      </Hint>
+    );
+  return (
+    <label className="db-search-field">
+      <Search aria-hidden />
+      <span className="sr-only">Search rows</span>
+      <Input
+        ref={field}
+        type="search"
+        placeholder="Search"
+        aria-label="Search rows"
+        autoFocus={open}
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        onBlur={() => {
+          if (!search) setOpen(false);
+        }}
+        onKeyDown={(e) => {
+          if (e.key !== 'Escape') return;
+          e.preventDefault();
+          setSearch('');
+          setOpen(false);
+        }}
+      />
+    </label>
   );
 }
 
+/**
+ * A view's bar (docs/design/kernel-ui-spec.md 7, database): the view tabs on the left, then Filter, Display (sort,
+ * group, properties and layout inside), a search icon, New and the database's "⋯". The rules that are set show as
+ * FilterChips on a row of their own under it.
+ */
 export function ViewControls({
   properties,
   members,
@@ -741,26 +660,23 @@ export function ViewControls({
   search,
   setSearch,
   type = 'table',
+  lead,
   actions,
-  templateChoices,
   trailing,
   matched,
   totalRows,
   description = 'Shared with everyone who can see this database.',
-  dock,
   onAddProperty,
 }: {
-  /** Adds a property to the database, from the Properties panel. Only for someone who may change its properties. */
+  /** Adds a property to the database, from the Display popover. Only for someone who may change its properties. */
   onAddProperty?: () => void;
   type?: ViewType;
-  actions?: (templates: ReactNode) => ReactNode;
-  templateChoices?: ReactNode;
+  /** What sits at the bar's start: the database's view tabs, or a linked view's name. */
+  lead?: ReactNode;
+  /** The "⋯" menu's items. */
+  actions?: ReactNode;
+  /** The creation action, New. */
   trailing?: ReactNode;
-  /**
-   * On a phone, the bottom bar: Filter and Sort move there, and this node (New row) sits beside them.
-   * Without it, the toolbar keeps every tool.
-   */
-  dock?: ReactNode;
   description?: string;
   properties: Property[];
   members: Member[];
@@ -773,254 +689,146 @@ export function ViewControls({
   matched?: number;
   totalRows?: number;
 }) {
-  const [panel, setPanel] = useState<string | null>(null);
-  const [actionsPage, setActionsPage] = useState<'templates' | 'actions' | null>(null);
-  const actionPageItem = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (actionsPage) actionPageItem.current?.focus();
-  }, [actionsPage]);
-  const narrowToolbar = useNarrowToolbar();
-  const mobile = useIsMobile();
+  const [settings, setSettings] = useState(false);
+  const [filtering, setFiltering] = useState(false);
   const visible = config.visibleProperties ?? properties.map((p) => p.id);
   const filterCount = countConditions(config.filters);
   const refs = leafRefs(config.filters);
-  const group = properties.find((p) => p.id === config.groupBy);
-  const firstSort = config.sorts?.[0];
-  const firstSortProperty = properties.find((p) => p.id === firstSort?.propertyId);
   const removeChip = (path: number[]) => {
     if (!path.length) return change({ ...config, filters: undefined });
     const next = removeAt(asSet(config.filters), path);
     change({ ...config, filters: next.filters.length ? next : undefined });
   };
-  const docked = mobile && dock !== undefined;
-  const variant = docked ? 'dock' : 'toolbar';
-  // Filter and Sort are one element each, rendered in the toolbar or, on a phone, in the bottom bar.
-  const filterTool = (
-    <PanelButton label="Filter" variant={variant} icon={<ListFilter />} count={filterCount} wide>
-      <FilterPanel
-        properties={properties}
-        members={members}
-        config={config}
-        change={change}
-        editable={editable}
-        matched={matched}
-        totalRows={totalRows}
-      />
-    </PanelButton>
-  );
-  const sortTool = (
-    <PanelButton
-      label="Sort"
-      variant={variant}
-      icon={<ArrowDownWideNarrow />}
-      count={config.sorts?.length ?? 0}
-      summary={
-        firstSortProperty
-          ? `${firstSortProperty.name}, ${sortLabels(firstSortProperty)[firstSort?.direction === 'desc' ? 'desc' : 'asc']}`
-          : undefined
-      }
-    >
-      <SortPanel properties={properties} config={config} change={change} editable={editable} />
-    </PanelButton>
-  );
   return (
     <>
-      <div className="db-toolbar-row">
-        <div className="db-toolbar-tools" role="toolbar" aria-label="View tools">
-          {!docked && filterTool}
-          {!docked && sortTool}
-          <PanelButton label="Group" icon={<Group />} count={group ? 1 : 0} summary={group?.name}>
-            <div className="db-panel-stack">
-              <div className="db-panel-head">
-                <p className="font-medium">Group by</p>
-              </div>
-              <fieldset disabled={!editable} className="db-panel-body">
-                <ChoiceMenu
-                  label="Group by"
+      <div className="db-viewbar">
+        {lead && <div className="db-viewbar-lead">{lead}</div>}
+        <div className="db-tools" role="toolbar" aria-label="View tools">
+          <FilterTool count={filterCount} open={filtering} setOpen={setFiltering}>
+            <FilterPanel
+              properties={properties}
+              members={members}
+              config={config}
+              change={change}
+              editable={editable}
+              matched={matched}
+              totalRows={totalRows}
+            />
+          </FilterTool>
+          <DisplayButton>
+            <LayoutSettings type={type} properties={properties} config={config} change={change} editable={editable} />
+            <DisplaySection label="Group">
+              <DisplayRow label="Group by">
+                <OptionSelect
+                  size="sm"
+                  aria-label="Group by"
+                  className="w-32"
+                  disabled={!editable}
                   value={config.groupBy ?? ''}
-                  placeholder="None"
-                  choices={[{ value: '', label: 'None' }, ...properties.map((p) => ({ value: p.id, label: p.name }))]}
                   onChange={(id) => change({ ...config, groupBy: id || undefined })}
+                  options={[{ value: '', label: 'None' }, ...properties.map((p) => ({ value: p.id, label: p.name }))]}
                 />
-                <p className="text-xs text-muted-foreground">Groups show as sections in the table.</p>
-              </fieldset>
-            </div>
-          </PanelButton>
-          <PanelButton label="Properties" icon={<Columns3 />}>
-            {(close) => (
-              <PropertiesPanel
+              </DisplayRow>
+            </DisplaySection>
+            <DisplaySection label="Sort">
+              <SortRows properties={properties} config={config} change={change} editable={editable} />
+            </DisplaySection>
+            <DisplaySection label="Properties">
+              <PropertiesList
                 properties={properties}
                 config={config}
                 change={change}
                 editable={editable}
                 visible={visible}
-                onAdd={
-                  onAddProperty &&
-                  (() => {
-                    close();
-                    onAddProperty();
-                  })
-                }
+                onAdd={onAddProperty}
               />
-            )}
-          </PanelButton>
-          <DropdownMenu
-            onOpenChange={(open) => {
-              if (!open) setActionsPage(null);
-            }}
-          >
-            <DropdownMenuTrigger
-              render={<Button variant="outline" size="icon-sm" />}
-              aria-label="Database actions"
-              title="Database actions"
-            >
-              <MoreHorizontal />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-56">
-              {actionsPage === 'templates' && narrowToolbar && templateChoices ? (
-                <>
-                  <DropdownMenuItem ref={actionPageItem} closeOnClick={false} onClick={() => setActionsPage('actions')}>
-                    <ArrowLeft />
-                    Back to database actions
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                  {templateChoices}
-                </>
-              ) : (
-                <>
-                  <DropdownMenuItem onClick={() => setPanel('View settings')}>
-                    <Settings2 />
-                    View settings
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                  {actions?.(narrowToolbar && templateChoices ? (
-                    <DropdownMenuItem ref={actionPageItem} closeOnClick={false} onClick={() => setActionsPage('templates')}>
-                      Templates
-                      <ChevronRight className="ml-auto" />
-                    </DropdownMenuItem>
-                  ) : null)}
-                </>
-              )}
+            </DisplaySection>
+          </DisplayButton>
+          <SearchTool search={search} setSearch={setSearch} />
+          {trailing}
+          <DropdownMenu>
+            <Hint label="Database actions">
+              <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="Database actions" />}>
+                <Ellipsis />
+              </DropdownMenuTrigger>
+            </Hint>
+            <DropdownMenuContent align="end" className="w-60">
+              <DropdownMenuItem onClick={() => setSettings(true)}>Totals and frozen columns</DropdownMenuItem>
+              {actions}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
-        <div className="db-toolbar-end">
-          <label className="db-search-field">
-            <Search aria-hidden />
-            <span className="sr-only">Search rows</span>
-            <Input
-              type="search"
-              placeholder="Search"
-              aria-label="Search rows"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-          </label>
-          {trailing}
-        </div>
       </div>
-      {docked &&
-        createPortal(
-          <nav className="db-phone-dock" aria-label="View actions">
-            {filterTool}
-            {sortTool}
-            {dock}
-          </nav>,
-          document.body,
-        )}
       {refs.length > 0 && (
-        <div className="db-filter-chips" aria-label="Active filters">
+        <div className="db-chips" aria-label="Active filters">
           {refs.map((ref, i) => {
             const property = properties.find((p) => p.id === ref.leaf.propertyId);
-            const text = property ? valueFor(ref.leaf, property, members) : '';
+            const { op, values } = chipParts(ref.leaf, property, members);
             return (
-              <span className="db-filter-chip" key={`${ref.path.join('.')}-${i}`}>
-                <span className="min-w-0 truncate">
-                  {property?.name ?? 'Removed property'} {property ? labelFor(ref.leaf.op, kindOf(property)) : ''}
-                  {needsValue(ref.leaf.op) && text ? ` ${text}` : ''}
-                </span>
-                {editable && (
-                  <button
-                    type="button"
-                    aria-label={`Remove filter ${property?.name ?? ''}`}
-                    onClick={() => removeChip(ref.path)}
-                  >
-                    <X aria-hidden />
-                  </button>
-                )}
-              </span>
+              <FilterChip
+                key={`${ref.path.join('.')}-${i}`}
+                field={property?.name ?? 'Removed property'}
+                op={op}
+                values={values}
+                onEdit={() => setFiltering(true)}
+                onRemove={() => (editable ? removeChip(ref.path) : setFiltering(true))}
+              />
             );
           })}
           {editable && (
-            <Button variant="ghost" size="sm" onClick={() => change({ ...config, filters: undefined })}>
-              Clear all
+            <Button variant="ghost" size="xs" onClick={() => change({ ...config, filters: undefined })}>
+              Clear
             </Button>
           )}
         </div>
       )}
-      <Sheet
-        open={!!panel}
-        onOpenChange={(open) => {
-          if (!open) setPanel(null);
-        }}
-      >
+      <Sheet open={settings} onOpenChange={setSettings}>
         <SheetContent className="w-full! max-w-xl! overflow-y-auto">
           <SheetHeader>
-            <SheetTitle>{panel}</SheetTitle>
+            <SheetTitle>Totals and frozen columns</SheetTitle>
             <SheetDescription>{description}</SheetDescription>
           </SheetHeader>
-          <div className="space-y-6 p-5 db-controls">
-            {panel === 'View settings' && (
-              <>
-                <LayoutSettings
-                  type={type}
-                  properties={properties}
-                  config={config}
-                  change={change}
-                  editable={editable}
-                />
-                <fieldset disabled={!editable} className="space-y-1">
-                  <legend className="mb-2 text-sm font-medium">Calculate</legend>
-                  {properties.map((p) => (
-                    <div key={p.id} className="flex min-h-9 items-center gap-3 text-sm">
-                      <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                      <OptionSelect
-                        size="sm"
-                        aria-label={`Total for ${p.name}`}
-                        className="w-36"
-                        value={config.totals?.[p.id] ?? ''}
-                        onChange={(value) => {
-                          const totals = { ...config.totals };
-                          if (value) totals[p.id] = value as 'sum';
-                          else delete totals[p.id];
-                          change({ ...config, totals });
-                        }}
-                        options={[
-                          { value: '', label: 'No total' },
-                          { value: 'count', label: 'Count' },
-                          ...(resultType(p) === 'number'
-                            ? ['sum', 'average', 'min', 'max'].map((v) => ({ value: v, label: totalLabel(v) }))
-                            : []),
-                        ]}
-                      />
-                    </div>
-                  ))}
-                </fieldset>
-                <label className="flex min-h-9 items-center gap-3 text-sm">
-                  <span className="flex-1">Freeze columns</span>
-                  <Input
-                    disabled={!editable}
-                    type="number"
-                    min={0}
-                    max={visible.length}
-                    className="h-7 w-20"
-                    aria-label="Frozen columns"
-                    value={config.frozen ?? 1}
-                    onChange={(e) => change({ ...config, frozen: Number(e.target.value) })}
+          <div className="db-controls space-y-6 p-5">
+            <fieldset disabled={!editable} className="space-y-1">
+              <legend className="mb-2 type-label">Totals</legend>
+              {properties.map((p) => (
+                <div key={p.id} className="flex min-h-8 items-center gap-3 text-sm">
+                  <span className="min-w-0 flex-1 truncate">{p.name}</span>
+                  <OptionSelect
+                    size="sm"
+                    aria-label={`Total for ${p.name}`}
+                    className="w-36"
+                    value={config.totals?.[p.id] ?? ''}
+                    onChange={(value) => {
+                      const totals = { ...config.totals };
+                      if (value) totals[p.id] = value as 'sum';
+                      else delete totals[p.id];
+                      change({ ...config, totals });
+                    }}
+                    options={[
+                      { value: '', label: 'No total' },
+                      { value: 'count', label: 'Count' },
+                      ...(resultType(p) === 'number'
+                        ? ['sum', 'average', 'min', 'max'].map((v) => ({ value: v, label: totalLabel(v) }))
+                        : []),
+                    ]}
                   />
-                </label>
-              </>
-            )}
+                </div>
+              ))}
+            </fieldset>
+            <label className="flex min-h-8 items-center gap-3 text-sm">
+              <span className="flex-1">Frozen columns</span>
+              <Input
+                disabled={!editable}
+                type="number"
+                min={0}
+                max={visible.length}
+                className="w-20"
+                aria-label="Frozen columns"
+                value={config.frozen ?? 1}
+                onChange={(e) => change({ ...config, frozen: Number(e.target.value) })}
+              />
+            </label>
           </div>
         </SheetContent>
       </Sheet>
@@ -1038,7 +846,7 @@ function countConditions(filter: Filter | undefined): number {
  * Show, hide and reorder properties. The last visible property cannot be hidden: a table with no
  * columns has no active cell. Order changes use buttons as well as drag, so they work on a phone.
  */
-function PropertiesPanel({
+function PropertiesList({
   properties,
   config,
   change,
@@ -1057,25 +865,25 @@ function PropertiesPanel({
   const hiddenProperties = properties.filter((p) => !visible.includes(p.id));
   const setVisible = (ids: string[]) => change({ ...config, visibleProperties: ids });
   return (
-    <div className="p-3">
-      <p className="mb-2 px-1 text-sm font-medium">Properties</p>
-      <fieldset disabled={!editable} className="space-y-0.5">
-        {shownProperties.map((p, index) => (
-          <div key={p.id} className="flex items-center gap-1 rounded-md px-1 py-1 hover:bg-muted">
+    <fieldset disabled={!editable} className="db-property-list">
+      {shownProperties.map((p, index) => (
+        <div key={p.id} className="db-property-item">
+          <Hint label={visible.length === 1 ? 'One property stays visible' : `Hide ${p.name}`}>
             <Button
               variant="ghost"
-              size="icon-sm"
+              size="icon-xs"
               aria-label={`Hide ${p.name}`}
               disabled={visible.length === 1}
-              title={visible.length === 1 ? 'At least one property stays visible' : undefined}
               onClick={() => setVisible(visible.filter((id) => id !== p.id))}
             >
               <Eye />
             </Button>
-            <span className="flex-1 truncate">{p.name}</span>
+          </Hint>
+          <span className="min-w-0 flex-1 truncate">{p.name}</span>
+          <Hint label={`Move ${p.name} up`}>
             <Button
               variant="ghost"
-              size="icon-sm"
+              size="icon-xs"
               aria-label={`Move ${p.name} up`}
               disabled={index === 0}
               onClick={() => {
@@ -1086,9 +894,11 @@ function PropertiesPanel({
             >
               <ChevronUp />
             </Button>
+          </Hint>
+          <Hint label={`Move ${p.name} down`}>
             <Button
               variant="ghost"
-              size="icon-sm"
+              size="icon-xs"
               aria-label={`Move ${p.name} down`}
               disabled={index === shownProperties.length - 1}
               onClick={() => {
@@ -1099,34 +909,35 @@ function PropertiesPanel({
             >
               <ChevronDown />
             </Button>
-          </div>
-        ))}
-        {hiddenProperties.length > 0 && <p className="px-1 pt-3 pb-1 text-xs text-muted-foreground">Hidden</p>}
-        {hiddenProperties.map((p) => (
-          <div key={p.id} className="flex items-center gap-1 rounded-md px-1 py-1 text-muted-foreground hover:bg-muted">
+          </Hint>
+        </div>
+      ))}
+      {hiddenProperties.map((p) => (
+        <div key={p.id} className="db-property-item text-subtle-foreground">
+          <Hint label={`Show ${p.name}`}>
             <Button
               variant="ghost"
-              size="icon-sm"
+              size="icon-xs"
               aria-label={`Show ${p.name}`}
               onClick={() => setVisible([...visible, p.id])}
             >
               <EyeOff />
             </Button>
-            <span className="flex-1 truncate">{p.name}</span>
-          </div>
-        ))}
-      </fieldset>
-      <p className="px-1 pt-2 text-xs text-muted-foreground">Hidden properties keep their values.</p>
+          </Hint>
+          <span className="min-w-0 flex-1 truncate">{p.name}</span>
+        </div>
+      ))}
       {onAdd && (
-        <Button variant="ghost" size="sm" className="mt-2" onClick={onAdd}>
+        <Button variant="ghost" size="sm" className="self-start" onClick={onAdd}>
           <Plus />
           Add property
         </Button>
       )}
-    </div>
+    </fieldset>
   );
 }
 
+/** A board's, gallery's, calendar's or timeline's own settings, at the top of Display. A table or list has none. */
 function LayoutSettings({
   type,
   properties,
@@ -1147,12 +958,12 @@ function LayoutSettings({
     choices: { id: string; name: string }[],
     fallback = '',
   ) => (
-    <div className="flex min-h-9 items-center gap-3 text-sm">
-      <span className="flex-1">{label}</span>
+    <DisplayRow label={label}>
       <OptionSelect
         size="sm"
         aria-label={label}
-        className="w-40"
+        className="w-32"
+        disabled={!editable}
         value={String(settings[key] ?? fallback)}
         onChange={(value) => change({ ...config, settings: { ...settings, [key]: value || undefined } })}
         options={[
@@ -1160,14 +971,14 @@ function LayoutSettings({
           ...choices.map((choice) => ({ value: choice.id, label: choice.name })),
         ]}
       />
-    </div>
+    </DisplayRow>
   );
+  const toggle = (label: string, checked: boolean, set: (checked: boolean) => void) =>
+    editable ? <DisplaySwitch label={label} checked={checked} onCheckedChange={set} /> : null;
   const dates = properties.filter((p) => p.type === 'date');
-  // A table or a list has no layout settings of its own.
   if (!['board', 'gallery', 'calendar', 'timeline'].includes(type)) return null;
   return (
-    <fieldset disabled={!editable} className="space-y-1">
-      <legend className="mb-2 text-sm font-medium">Layout · {type[0].toUpperCase() + type.slice(1)}</legend>
+    <DisplaySection label="Layout">
       {type === 'board' && (
         <>
           {select(
@@ -1175,18 +986,12 @@ function LayoutSettings({
             'Swimlanes',
             properties.filter((p) => ['select', 'status', 'person'].includes(p.type) && p.id !== config.groupBy),
           )}
-          <label className="flex min-h-9 items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              className="db-check"
-              checked={(settings as typeof settings & { showEmptyGroups?: boolean }).showEmptyGroups ?? false}
-              onChange={(e) => {
-                const next = { ...settings, showEmptyGroups: e.target.checked };
-                change({ ...config, settings: next });
-              }}
-            />
-            Show empty unassigned group
-          </label>
+          {toggle(
+            'Show empty unassigned group',
+            (settings as typeof settings & { showEmptyGroups?: boolean }).showEmptyGroups ?? false,
+            (checked) =>
+              change({ ...config, settings: { ...settings, showEmptyGroups: checked } as ViewConfig['settings'] }),
+          )}
         </>
       )}
       {type === 'gallery' && (
@@ -1219,7 +1024,7 @@ function LayoutSettings({
         <>
           {select(
             'timelineZoom',
-            'Timeline zoom',
+            'Zoom',
             ['day', 'week', 'month', 'quarter'].map((id) => ({ id, name: id[0].toUpperCase() + id.slice(1) })),
             'day',
           )}
@@ -1228,17 +1033,11 @@ function LayoutSettings({
             'End date',
             dates.filter((p) => p.id !== (settings.dateProperty ?? dates[0]?.id)),
           )}
-          <label className="flex min-h-9 items-center gap-2 text-sm">
-            <input
-              type="checkbox"
-              className="db-check"
-              checked={settings.timelineTable !== false}
-              onChange={(e) => change({ ...config, settings: { ...settings, timelineTable: e.target.checked } })}
-            />
-            Show properties
-          </label>
+          {toggle('Show properties', settings.timelineTable !== false, (checked) =>
+            change({ ...config, settings: { ...settings, timelineTable: checked } }),
+          )}
         </>
       )}
-    </fieldset>
+    </DisplaySection>
   );
 }

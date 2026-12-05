@@ -50,6 +50,7 @@ import {
 } from '../../shared/databases';
 import { composing } from '@/lib/keys';
 import { glideIntoView } from '@/lib/motion';
+import { Hint } from '@/components/Hint';
 
 /** Below the two-column layout, the property list sits above the page body and is cut short. */
 const narrowQuery = '(max-width: 1023px)';
@@ -260,30 +261,24 @@ export function RowContent({
   const stepLink = (id: string | undefined, label: string, icon: React.ReactNode) =>
     id ? (
       onOpenRow ? (
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          aria-label={label}
-          title={label}
-          onClick={() => onOpenRow(id as Id<'databaseRows'>)}
-        >
-          {icon}
-        </Button>
+        <Hint label={label}>
+          <Button size="icon-sm" variant="ghost" aria-label={label} onClick={() => onOpenRow(id as Id<'databaseRows'>)}>
+            {icon}
+          </Button>
+        </Hint>
       ) : (
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          aria-label={label}
-          title={label}
-          render={<Link to={`${base}/rows/${id}`} />}
-        >
-          {icon}
-        </Button>
+        <Hint label={label}>
+          <Button size="icon-sm" variant="ghost" aria-label={label} render={<Link to={`${base}/rows/${id}`} />}>
+            {icon}
+          </Button>
+        </Hint>
       )
     ) : (
-      <Button size="icon-sm" variant="ghost" aria-label={label} title={label} disabled>
-        {icon}
-      </Button>
+      <Hint label={label}>
+        <Button size="icon-sm" variant="ghost" aria-label={label} disabled>
+          {icon}
+        </Button>
+      </Hint>
     );
   const stepper = order && index >= 0 && (
     <div className="flex shrink-0 items-center gap-0.5" aria-label="Row navigation">
@@ -350,18 +345,21 @@ export function RowContent({
             <Breadcrumb items={[homeCrumb(w, database.projectId), { label: database.name, to: base }]} />
           </nav>
           {stepper}
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label="Open full page"
-            title="Open full page"
-            render={<Link to={`${base}/rows/${rowId}`} />}
-          >
-            <Maximize2 />
-          </Button>
-          <SheetClose render={<Button size="icon-sm" variant="ghost" aria-label="Close" title="Close" />}>
-            <X />
-          </SheetClose>
+          <Hint label="Open full page">
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label="Open full page"
+              render={<Link to={`${base}/rows/${rowId}`} />}
+            >
+              <Maximize2 />
+            </Button>
+          </Hint>
+          <Hint label="Close">
+            <SheetClose render={<Button size="icon-sm" variant="ghost" aria-label="Close" />}>
+              <X />
+            </SheetClose>
+          </Hint>
         </header>
         <div className="record-peek-content">
           <div className="space-y-3">
@@ -394,7 +392,7 @@ export function RowContent({
         {data.canEdit && <RowMenu databaseId={databaseId} row={row} />}
       </PageHeader>
       {notice && (
-        <p role="alert" className="mx-auto max-w-6xl px-5 pt-3 text-base text-destructive">
+        <p role="alert" className="mx-auto max-w-6xl px-5 pt-3 text-base text-danger-fg">
           {notice}
         </p>
       )}
@@ -519,16 +517,18 @@ function PropertyBlock({
         </dt>
         <dd className="record-prop-value">{cell(p)}</dd>
         {onPin && (
-          <button
-            type="button"
-            className="record-pin"
-            data-pinned={isPin || undefined}
-            aria-label={isPin ? `Unpin ${p.name}` : `Pin ${p.name} to the top`}
-            title={isPin ? 'Unpin' : 'Pin to the top'}
-            onClick={() => onPin(p.id, !isPin)}
-          >
-            {isPin ? <PinOff aria-hidden /> : <Pin aria-hidden />}
-          </button>
+          <Hint label={isPin ? 'Unpin' : 'Pin to the top'}>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="record-pin"
+              data-pinned={isPin || undefined}
+              aria-label={isPin ? `Unpin ${p.name}` : `Pin ${p.name} to the top`}
+              onClick={() => onPin(p.id, !isPin)}
+            >
+              {isPin ? <PinOff aria-hidden /> : <Pin aria-hidden />}
+            </Button>
+          </Hint>
         )}
       </div>
     );
@@ -552,34 +552,41 @@ function PropertyBlock({
       )}
       <div className="record-folds">
         {cut && (
-          <button type="button" className="record-fold" onClick={() => setShowAll(true)}>
+          <Button variant="ghost" size="sm" className="record-fold" onClick={() => setShowAll(true)}>
             <ChevronDown aria-hidden />
             Show {filled.length - shown.length} more
-          </button>
+          </Button>
         )}
         {limit !== undefined && showAll && filled.length > limit && (
-          <button type="button" className="record-fold" onClick={() => setShowAll(false)}>
+          <Button variant="ghost" size="sm" className="record-fold" onClick={() => setShowAll(false)}>
             <ChevronUp aria-hidden />
             Show fewer
-          </button>
+          </Button>
         )}
         {empty.length > 0 && (
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="sm"
             className="record-fold"
             aria-expanded={showEmpty}
             onClick={() => setShowEmpty(!showEmpty)}
           >
             <ChevronRight className={showEmpty ? 'rotate-90' : ''} aria-hidden />
             {showEmpty ? 'Hide empty' : `Show ${empty.length} empty`}
-          </button>
+          </Button>
         )}
         {automaticProps.length > 0 && (
-          <button type="button" className="record-fold" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="record-fold"
+            aria-expanded={advanced}
+            onClick={() => setAdvanced(!advanced)}
+          >
             <ChevronRight className={advanced ? 'rotate-90' : ''} aria-hidden />
             Advanced
             <span className="text-muted-foreground tabular-nums">{automaticProps.length}</span>
-          </button>
+          </Button>
         )}
       </div>
       {advanced && automaticProps.length > 0 && (
@@ -661,16 +668,17 @@ function Activity({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> })
                   {wording.note && ` · ${wording.note}`}
                 </p>
                 {data.canEdit && !c.undoneBy && (
-                  <button
-                    type="button"
-                    className="text-xs font-medium text-primary"
+                  <Button
+                    variant="link"
+                    size="xs"
+                    className="h-auto px-0"
                     onClick={() => {
                       if (wording.note) setConfirming(c);
                       else void revert(c).catch((e) => toast.error(errorText(e)));
                     }}
                   >
                     {wording.button}
-                  </button>
+                  </Button>
                 )}
               </div>
             </li>
@@ -811,7 +819,7 @@ function CommentBox({
           const who = members.find((m) => m.id === c.by);
           return (
             <article className="record-comment" key={c._id}>
-              <Avatar name={c.author} url={who?.url} agent={who?.agent} size={24} />
+              <Avatar name={c.author} url={who?.url} agent={who?.agent} size="md" />
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-medium">
                   {c.author}
@@ -821,10 +829,11 @@ function CommentBox({
                   <Markdown body={c.body} />
                 </div>
                 {c.canRemove && (
-                  <button
-                    type="button"
+                  <Button
+                    variant="ghost"
+                    size="xs"
                     aria-haspopup="dialog"
-                    className="mt-1 text-xs text-muted-foreground hover:text-destructive"
+                    className="mt-1 -ml-2 text-muted-foreground hover:text-danger-fg"
                     onClick={(e) => {
                       // Safari does not focus a tapped button, and the question returns the focus to it.
                       e.currentTarget.focus({ preventScroll: true });
@@ -832,7 +841,7 @@ function CommentBox({
                     }}
                   >
                     Remove comment
-                  </button>
+                  </Button>
                 )}
               </div>
             </article>
@@ -873,7 +882,11 @@ function CommentBox({
         title="Remove this comment?"
         description={
           <>
-            {removing?.line && <span className="mb-2 block rounded-md bg-muted px-2.5 py-1.5 break-words text-foreground">“{removing.line}”</span>}
+            {removing?.line && (
+              <span className="mb-2 block rounded-md bg-muted px-2.5 py-1.5 break-words text-foreground">
+                “{removing.line}”
+              </span>
+            )}
             It goes for everyone, and this can’t be undone.
           </>
         }

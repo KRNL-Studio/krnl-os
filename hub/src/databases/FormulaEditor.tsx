@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import { Button } from '@/components/ui/button';
 import { useQuery } from 'convex/react';
 import { AlertCircle, ChevronRight } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
@@ -80,7 +81,7 @@ export function FormulaEditor({
           onChange={(e) => change({ ...formula, expression: e.target.value })}
         />
         {error && (
-          <p id={errorId} role="alert" className="flex items-start gap-1.5 text-sm text-destructive">
+          <p id={errorId} role="alert" className="flex items-start gap-1.5 text-sm text-danger-fg">
             <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
             <span className="min-w-0 break-words">{error}</span>
           </p>
@@ -90,14 +91,9 @@ export function FormulaEditor({
         {properties
           .filter((p) => p.id !== property.id && p.name.toLowerCase().includes(partial.toLowerCase()))
           .map((p) => (
-            <button
-              type="button"
-              className="inline-flex min-h-7 items-center rounded-md border px-2 text-xs text-ink-700 hover:bg-muted max-md:min-h-11 max-md:px-3 max-md:text-sm"
-              key={p.id}
-              onClick={() => insert(p.name)}
-            >
+            <Button variant="secondary" size="xs" key={p.id} onClick={() => insert(p.name)}>
               {p.name}
-            </button>
+            </Button>
           ))}
       </div>
       <div aria-live="polite" className="space-y-1.5 rounded-lg bg-ink-50 p-3">
@@ -107,7 +103,7 @@ export function FormulaEditor({
           (row: { id: string; title: string; value: Parameters<typeof displayValue>[0]; error?: string }) => (
             <p key={row.id} className="flex min-w-0 items-baseline gap-2 text-sm">
               <span className="min-w-0 truncate text-ink-600">{row.title}</span>
-              <span className={`ml-auto shrink-0 font-mono text-sm ${row.error ? 'text-destructive' : ''}`}>
+              <span className={`ml-auto shrink-0 font-mono text-sm ${row.error ? 'text-danger-fg' : ''}`}>
                 {row.error ?? (displayValue(row.value) || 'Empty')}
               </span>
             </p>

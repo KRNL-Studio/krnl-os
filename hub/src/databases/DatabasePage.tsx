@@ -8,6 +8,11 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Hint } from '@/components/Hint';
+import { Empty } from '@/components/ui/empty';
+import { PageSkeleton, Skeleton } from '@/components/ui/skeleton';
+import { SegmentedControl } from '@/components/ui/segmented';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace, type WorkspaceData } from '@/shell/workspace';
@@ -17,6 +22,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import {
   CalendarDays,
+  Check,
   FormInput,
   GanttChart,
   Kanban,
@@ -26,8 +32,15 @@ import {
   Plus,
   Table2,
   Trash2,
+  type LucideIcon,
 } from 'lucide-react';
-import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
+import {
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+} from '@/components/ui/dropdown-menu';
 import { errorText } from '@/lib/errors';
 import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
 import { mayDeleteForever } from '@/lib/deleteForever';
@@ -62,9 +75,8 @@ import {
   DATABASE_NAME_MAX,
 } from '../../shared/databases';
 import './databases.css';
-import './tableViews.css';
 import { composing } from '@/lib/keys';
-import { plural } from '@/lib/selection';
+import { cn } from '@/lib/utils';
 
 const RowContent = lazy(() => import('./RowPage').then((m) => ({ default: m.RowContent })));
 
@@ -113,7 +125,7 @@ export function DatabasePage() {
   return (
     <>
       {deleting?.going ? (
-        <PageHeader title="Deleting…" />
+        <PageHeader trail={[{ label: 'Knowledge', to: deleting.leaveTo }]} />
       ) : (
         <Database key={databaseId} databaseId={id} onDelete={(leaveTo) => setDeleting({ leaveTo, going: false })} />
       )}
@@ -132,15 +144,38 @@ export function DatabasePage() {
   );
 }
 
-const viewTypes: { type: ViewType | 'form'; label: string; hint: string; icon: ReactNode }[] = [
-  { type: 'table', label: 'Table', hint: 'Rows and properties', icon: <Table2 /> },
-  { type: 'board', label: 'Board', hint: 'Cards in columns', icon: <Kanban /> },
-  { type: 'list', label: 'List', hint: 'Compact rows', icon: <LayoutList /> },
-  { type: 'gallery', label: 'Gallery', hint: 'Cards with covers', icon: <LayoutGrid /> },
-  { type: 'calendar', label: 'Calendar', hint: 'Items by date', icon: <CalendarDays /> },
-  { type: 'timeline', label: 'Timeline', hint: 'Date ranges', icon: <GanttChart /> },
-  { type: 'form', label: 'Form', hint: 'Public intake form', icon: <FormInput /> },
+const viewTypes: { type: ViewType | 'form'; label: string; hint: string; icon: LucideIcon }[] = [
+  { type: 'table', label: 'Table', hint: 'Rows and properties', icon: Table2 },
+  { type: 'board', label: 'Board', hint: 'Cards in columns', icon: Kanban },
+  { type: 'list', label: 'List', hint: 'Compact rows', icon: LayoutList },
+  { type: 'gallery', label: 'Gallery', hint: 'Cards with covers', icon: LayoutGrid },
+  { type: 'calendar', label: 'Calendar', hint: 'Items by date', icon: CalendarDays },
+  { type: 'timeline', label: 'Timeline', hint: 'Date ranges', icon: GanttChart },
+  { type: 'form', label: 'Form', hint: 'Public intake form', icon: FormInput },
 ];
+
+/** The page while the database loads: the real header, then the title, the tabs and the table in their places. */
+function DatabaseLoading() {
+  const { projectId } = useParams();
+  const w = useWorkspace();
+  return (
+    <div className="db-page">
+      <PageHeader trail={[...(projectId ? [homeCrumb(w, projectId)] : []), { label: 'Knowledge' }]} />
+      <div className="db-page-body">
+        <div className="db-title-row" aria-hidden>
+          <Skeleton className="size-5" />
+          <Skeleton className="h-4 w-48" />
+        </div>
+        <div className="db-viewbar" aria-hidden>
+          <div className="db-viewbar-lead">
+            <Skeleton className="h-2.5 w-12" />
+          </div>
+        </div>
+        <ViewSkeleton className="mt-2" />
+      </div>
+    </div>
+  );
+}
 
 function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDelete: (leaveTo: string) => void }) {
   const data = useQuery(api.databases.open, { databaseId }) as DatabaseData | undefined;
@@ -156,15 +191,7 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
   const [newType, setNewType] = useState<ViewType | 'form'>('table');
   const saveView = useMutation(api.databases.saveView);
   const w = useWorkspace();
-  if (!data)
-    return (
-      <>
-        <PageHeader title="Opening database…" />
-        <div className="p-5">
-          <ViewSkeleton />
-        </div>
-      </>
-    );
+  if (!data) return <DatabaseLoading />;
   const { database, views, canEdit } = data;
   const view = views.find((v) => v._id === viewId) ?? views[0];
   const createView = async (type: ViewType, name: string) => {
@@ -184,185 +211,139 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
     setViewName('');
     setAddingView(false);
   };
+  const tabs = (
+    <>
+      <Tabs value={view?._id ?? ''} onValueChange={(next) => setViewId(String(next))} className="min-w-0">
+        <TabsList
+          variant="line"
+          aria-label="Database views"
+          className="max-w-full justify-start overflow-x-auto [scrollbar-width:none] group-data-horizontal/tabs:h-9"
+        >
+          {views.map((v) => (
+            <TabsTrigger key={v._id} value={v._id} className="flex-none">
+              {v.visibility === 'personal' && <Lock aria-label="Personal view" />}
+              {v.name}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
+      <Popover
+        open={addingView}
+        onOpenChange={(open) => {
+          setAddingView(open);
+          if (open) {
+            setNewType('table');
+            setViewName('');
+            setVisibility(canEdit ? 'shared' : 'personal');
+          }
+        }}
+      >
+        <Hint label="Add view">
+          <PopoverTrigger render={<Button size="icon-sm" variant="ghost" aria-label="Add view" />}>
+            <Plus />
+          </PopoverTrigger>
+        </Hint>
+        <PopoverContent align="start" className="db-panel w-80 gap-0 p-0">
+          {/* The choices scroll and Create stays in sight, however short the window. */}
+          <div className="db-panel-body min-h-0 overflow-y-auto">
+            <div role="group" aria-label="Layout" className="flex flex-col">
+              {viewTypes.map((tile) => (
+                <Button
+                  key={tile.type}
+                  variant="ghost"
+                  aria-pressed={newType === tile.type}
+                  className="db-layout-choice"
+                  onClick={() => setNewType(tile.type)}
+                >
+                  <tile.icon aria-hidden />
+                  <span className="text-foreground">{tile.label}</span>
+                  <span className="text-xs font-normal text-subtle-foreground">{tile.hint}</span>
+                  {newType === tile.type && <Check aria-hidden className="ml-auto text-foreground" />}
+                </Button>
+              ))}
+            </div>
+            {newType !== 'form' && (
+              <>
+                <Input
+                  aria-label="View name"
+                  placeholder={viewTypes.find((t) => t.type === newType)?.label ?? 'View'}
+                  value={viewName}
+                  onChange={(e) => setViewName(e.target.value)}
+                />
+                {canEdit && (
+                  <SegmentedControl
+                    aria-label="Who sees it"
+                    block
+                    value={visibility}
+                    onValueChange={setVisibility}
+                    items={[
+                      { value: 'shared', label: 'Everyone' },
+                      { value: 'personal', label: 'Only me' },
+                    ]}
+                  />
+                )}
+              </>
+            )}
+          </div>
+          <div className="db-panel-foot justify-end">
+            <Button variant="ghost" size="sm" onClick={() => setAddingView(false)}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                if (newType === 'form') {
+                  setAddingView(false);
+                  setAction('forms');
+                  return;
+                }
+                void createView(newType, viewName).catch((e) => toast.error(errorText(e)));
+              }}
+            >
+              Create
+            </Button>
+          </div>
+        </PopoverContent>
+      </Popover>
+    </>
+  );
   return (
-    // The phone's bottom bar is fixed over the page, so leave room under the last row. A table, gallery or
-    // list fills the work panel instead of scrolling with it (databases.css).
-    <div
-      className="db-page flex min-w-0 flex-col max-md:pb-24"
-      data-fill={view && ['table', 'gallery', 'list'].includes(view.type) ? '' : undefined}
-    >
+    // A table, gallery or list fills the work panel instead of scrolling with it (databases.css).
+    <div className="db-page" data-fill={view && ['table', 'gallery', 'list'].includes(view.type) ? '' : undefined}>
       <PageHeader trail={databaseTrail(w, database)} />
-      <div className="db-page-body min-w-0 px-4 pt-6 sm:px-6">
+      <div ref={controls} className="db-page-body">
         <div className="db-title-row">
           <span className="db-title-icon" aria-hidden>
             {database.icon ?? <Table2 />}
           </span>
-          <div className="min-w-0 flex-1">
-            <DatabaseName databaseId={databaseId} name={database.name} readOnly={!canEdit} />
-            {database.description && <p className="db-description">{database.description}</p>}
-            <p className="db-stats tabular-nums">
-              {database.rowCount.toLocaleString('en-IN')} {database.rowCount === 1 ? 'row' : 'rows'}
-              {' · '}
-              {database.properties.length} {database.properties.length === 1 ? 'property' : 'properties'}
-            </p>
-          </div>
+          <DatabaseName databaseId={databaseId} name={database.name} readOnly={!canEdit} />
         </div>
-        <div ref={controls} className="db-database-toolbar">
-          <div className="db-view-tabs" role="tablist" aria-label="Database views">
-            {views.map((v, index) => (
-              <button
-                key={v._id}
-                role="tab"
-                aria-selected={view?._id === v._id}
-                tabIndex={view?._id === v._id ? 0 : -1}
-                className={`db-view-tab ${view?._id === v._id ? 'db-view-tab-active' : ''}`}
-                onClick={() => setViewId(v._id)}
-                onKeyDown={(event) => {
-                  const next =
-                    event.key === 'Home'
-                      ? 0
-                      : event.key === 'End'
-                        ? views.length - 1
-                        : event.key === 'ArrowRight'
-                          ? (index + 1) % views.length
-                          : event.key === 'ArrowLeft'
-                            ? (index + views.length - 1) % views.length
-                            : -1;
-                  if (next >= 0) {
-                    event.preventDefault();
-                    setViewId(views[next]._id);
-                    event.currentTarget.parentElement
-                      ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
-                      .item(next)
-                      ?.focus();
+        {database.description && <p className="db-description">{database.description}</p>}
+        {view && (
+          <DatabaseView
+            key={view._id}
+            data={data}
+            view={view}
+            tabs={tabs}
+            action={action}
+            setAction={setAction}
+            onDelete={() =>
+              onDelete(
+                `/w/${data.database.workspaceId}${data.database.projectId ? `/p/${data.database.projectId}` : ''}/docs`,
+              )
+            }
+            onViewActions={
+              canEdit || view.visibility === 'personal'
+                ? () => {
+                    setViewName(view.name);
+                    setVisibility(view.visibility ?? 'shared');
+                    setViewActions(true);
                   }
-                }}
-              >
-                {v.visibility === 'personal' && <Lock className="inline size-3 mr-1" aria-label="Personal view" />}
-                {v.name}
-              </button>
-            ))}
-            <Popover
-              open={addingView}
-              onOpenChange={(open) => {
-                setAddingView(open);
-                if (open) {
-                  setNewType('table');
-                  setViewName('');
-                  setVisibility(canEdit ? 'shared' : 'personal');
-                }
-              }}
-            >
-              <PopoverTrigger render={<Button size="icon-sm" variant="ghost" aria-label="Add view" title="Add view" />}>
-                <Plus />
-              </PopoverTrigger>
-              <PopoverContent align="start" className="db-panel w-[min(28rem,calc(100vw-2rem))] p-0">
-                <div className="db-panel-head">
-                  <p className="font-medium">New view</p>
-                </div>
-                {/* The choices scroll and Create stays in sight, however short the window. */}
-                <div className="db-panel-body min-h-0 overflow-y-auto">
-                  <label className="grid gap-1.5">
-                    <span className="db-panel-label">Name</span>
-                    <Input
-                      aria-label="View name"
-                      placeholder={viewTypes.find((t) => t.type === newType)?.label ?? 'View'}
-                      value={viewName}
-                      onChange={(e) => setViewName(e.target.value)}
-                    />
-                  </label>
-                  <div className="grid gap-1.5">
-                    <span className="db-panel-label">Who sees it</span>
-                    {canEdit ? (
-                      <div role="group" aria-label="Visibility" className="db-segmented">
-                        <button
-                          type="button"
-                          aria-pressed={visibility === 'shared'}
-                          onClick={() => setVisibility('shared')}
-                        >
-                          Shared
-                        </button>
-                        <button
-                          type="button"
-                          aria-pressed={visibility === 'personal'}
-                          onClick={() => setVisibility('personal')}
-                        >
-                          Personal
-                        </button>
-                      </div>
-                    ) : null}
-                    <p className="text-xs text-muted-foreground">
-                      {visibility === 'shared' && canEdit
-                        ? 'Everyone who can see this database sees this view.'
-                        : 'Only you see this view.'}
-                    </p>
-                  </div>
-                  <div className="grid gap-1.5">
-                    <span className="db-panel-label">Layout</span>
-                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                      {viewTypes.map((tile) => (
-                        <button
-                          key={tile.type}
-                          type="button"
-                          aria-pressed={newType === tile.type}
-                          className="db-view-tile"
-                          onClick={() => setNewType(tile.type)}
-                        >
-                          <span className="db-view-tile-icon" aria-hidden>
-                            {tile.icon}
-                          </span>
-                          <span className="text-sm font-medium">{tile.label}</span>
-                          <span className="text-xs text-muted-foreground">{tile.hint}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-                <div className="db-panel-foot">
-                  <Button variant="ghost" size="sm" onClick={() => setAddingView(false)}>
-                    Cancel
-                  </Button>
-                  <Button
-                    size="sm"
-                    onClick={() => {
-                      if (newType === 'form') {
-                        setAddingView(false);
-                        setAction('forms');
-                        return;
-                      }
-                      void createView(newType, viewName).catch((e) => toast.error(errorText(e)));
-                    }}
-                  >
-                    Create
-                  </Button>
-                </div>
-              </PopoverContent>
-            </Popover>
-          </div>
-          {view && (
-            <DatabaseView
-              key={view._id}
-              data={data}
-              view={view}
-              action={action}
-              setAction={setAction}
-              onDelete={() =>
-                onDelete(
-                  `/w/${data.database.workspaceId}${data.database.projectId ? `/p/${data.database.projectId}` : ''}/docs`,
-                )
-              }
-              onViewActions={
-                canEdit || view.visibility === 'personal'
-                  ? () => {
-                      setViewName(view.name);
-                      setVisibility(view.visibility ?? 'shared');
-                      setViewActions(true);
-                    }
-                  : undefined
-              }
-            />
-          )}
-        </div>
+                : undefined
+            }
+          />
+        )}
       </div>
       <Sheet open={viewActions} onOpenChange={setViewActions}>
         <SheetContent
@@ -374,16 +355,17 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
             <SheetTitle>Manage view</SheetTitle>
             <SheetDescription>
               {view?.visibility === 'personal'
-                ? 'Only you can see this view.'
-                : 'Shared with everyone who can see this database.'}
+                ? 'Only you see this view.'
+                : 'Everyone who can see this database sees it.'}
             </SheetDescription>
           </SheetHeader>
           <div className="space-y-6 p-5">
             <div className="space-y-2">
-              <p className="text-sm font-medium">Name</p>
+              <p className="type-label">Name</p>
               <div className="flex gap-2">
                 <Input aria-label="Rename view" value={viewName} onChange={(e) => setViewName(e.target.value)} />
                 <Button
+                  variant="primary"
                   onClick={async () => {
                     try {
                       await saveView({
@@ -399,27 +381,26 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
                     }
                   }}
                 >
-                  Save name
+                  Rename
                 </Button>
               </div>
             </div>
             {(canEdit || view.visibility === 'personal') && (
               <div className="space-y-2">
-                <p className="text-sm font-medium">Duplicate as</p>
+                <p className="type-label">Duplicate as</p>
                 <div className="flex flex-wrap items-center gap-2">
                   <OptionSelect
-                    size="sm"
                     aria-label="Duplicate view visibility"
                     className="w-36"
                     value={visibility}
                     onChange={(value) => setVisibility(value as typeof visibility)}
                     options={[
-                      ...(canEdit ? [{ value: 'shared', label: 'Shared' }] : []),
-                      { value: 'personal', label: 'Personal' },
+                      ...(canEdit ? [{ value: 'shared', label: 'Everyone' }] : []),
+                      { value: 'personal', label: 'Only me' },
                     ]}
                   />
                   <Button
-                    variant="outline"
+                    variant="secondary"
                     onClick={async () => {
                       try {
                         const id = await saveView({
@@ -441,10 +422,10 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
                 </div>
               </div>
             )}
-            <div className="border-t pt-4">
+            <div className="border-t border-border pt-4">
               <Button
                 variant="ghost"
-                className="text-destructive"
+                className="text-danger-fg hover:text-danger-fg"
                 disabled={view.visibility !== 'personal' && views.filter((v) => v.visibility !== 'personal').length < 2}
                 onClick={() => setConfirmDelete(true)}
               >
@@ -476,19 +457,22 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
   );
 }
 
-/** Project › Knowledge › Folder › Database, as a document's trail reads. The database is the current page. */
+/**
+ * The trail to a database, as a document's reads: Project / Knowledge / Folder / Database in a project, and
+ * Knowledge / Folder / Database in the workspace (spec 4.4: a workspace trail starts with the page).
+ */
 function databaseTrail(w: WorkspaceData, database: Doc<'databases'>): Crumb[] {
   const knowledge = `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}/docs`;
   const folder = database.folderId ? w.folders.find((f) => f._id === database.folderId) : undefined;
   return [
-    homeCrumb(w, database.projectId),
-    { label: database.projectId ? 'Knowledge' : 'All knowledge', to: knowledge },
+    ...(database.projectId ? [homeCrumb(w, database.projectId)] : []),
+    { label: 'Knowledge', to: knowledge },
     ...(folder ? [{ label: folder.name, to: knowledge }] : []),
     { label: database.name },
   ];
 }
 
-/** The database name. A live update from another session does not replace a name the user is typing. */
+/** The database name, as the page's 20/600 title. A live update does not replace a name the user is typing. */
 function DatabaseName({
   databaseId,
   name,
@@ -505,7 +489,7 @@ function DatabaseName({
     if (!editing.current) setDraft(name);
   }, [name]);
   return (
-    <input
+    <Input
       aria-label="Database name"
       className="db-title"
       value={draft}
@@ -553,7 +537,10 @@ export function DatabaseView({
   onDelete,
   action: controlledAction,
   setAction: setControlledAction,
+  tabs,
 }: {
+  /** The start of the view bar: the page's view tabs, or a linked view's name and tabs. */
+  tabs?: ReactNode;
   onViewActions?: () => void;
   /** Offers Delete forever, on the database's own page. */
   onDelete?: () => void;
@@ -580,7 +567,7 @@ export function DatabaseView({
   const config: ViewConfig = (mode === 'shared' && draft) || view.config;
   const [search, setSearch] = useState('');
   const toolbar = useRef<HTMLDivElement>(null);
-  const propertyOpener = useRef<'Database actions' | 'Properties'>('Database actions');
+  const propertyOpener = useRef<'Database actions'>('Database actions');
   const returnFocus = () =>
     toolbar.current?.querySelector<HTMLButtonElement>('[aria-label="Database actions"]') ?? null;
   const [localAction, setLocalAction] = useState<FormAction>(null);
@@ -679,7 +666,9 @@ export function DatabaseView({
     };
     run.then(clear, clear);
     void run.then(
-      (r) => { if (r.changed) setLastBatch(r.batchId); },
+      (r) => {
+        if (r.changed) setLastBatch(r.batchId);
+      },
       (e) => toast.error(errorText(e)),
     );
   };
@@ -809,7 +798,9 @@ export function DatabaseView({
       if (changed) setLastBatch(batchId);
     }
     toast.success(done, {
-      ...(changed ? { action: { label: 'Undo', onClick: () => void undoBatch(batchId).catch((e) => toast.error(errorText(e))) } } : {}),
+      ...(changed
+        ? { action: { label: 'Undo', onClick: () => void undoBatch(batchId).catch((e) => toast.error(errorText(e))) } }
+        : {}),
     });
   };
   const rowCount = (n: number) => `${n.toLocaleString('en-IN')} ${n === 1 ? 'row' : 'rows'}`;
@@ -855,136 +846,88 @@ export function DatabaseView({
   });
   const templateActions = useRef<TemplateActions>(null);
   const draftRemoves = draft ? removedBySave(draft) : [];
-  return (
+  const canAdd = data.canEdit && !data.database.conversion;
+  const menu = (
     <>
-      {mode === 'shared' && draft && (
-        <div className="db-draft-banner" role="status">
-          <span className="min-w-0 flex-1">
-            {sessionOnly
-              ? 'Changes apply only to you on this page.'
-              : 'Changes apply only to you until you save them for everyone.'}
-          </span>
-          <Button size="sm" variant="ghost" onClick={() => setDraft(undefined)}>
-            Reset
-          </Button>
-          {sessionOnly ? (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={async () => {
-                try {
-                  await save({
-                    databaseId,
-                    name: `${view.name} (personal)`,
-                    type: view.type,
-                    config: draft,
-                    visibility: 'personal',
-                  });
-                  setDraft(undefined);
-                  toast.success('Personal view saved.');
-                } catch (e) {
-                  toast.error(errorText(e));
-                }
-              }}
-            >
-              Save as personal view
-            </Button>
-          ) : (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                if (draftRemoves.length) setConfirmSave(true);
-                else void saveForEveryone().catch((e) => toast.error(errorText(e)));
-              }}
-            >
-              Save for everyone
-            </Button>
-          )}
-        </div>
-      )}
-      <div ref={toolbar} className={`db-view-toolbar ${embedded ? 'db-embed-controls' : ''}`}>
-        <ViewControls
-          type={view.type}
-          // On a phone the bottom bar holds Filter, Sort and (for editors) New row.
-          dock={
-            embedded || !phone ? undefined : data.canEdit && !data.database.conversion ? (
-              <Button className="db-dock-new" onClick={() => void newRow.create()} disabled={newRow.pending}>
-                <Plus />
-                New row
-              </Button>
-            ) : null
-          }
-          templateChoices={data.canEdit && !embedded ? (
-            <TemplateChoices
-              database={data.database}
-              actions={{
-                create: (template) => templateActions.current?.create(template),
-                manage: () => templateActions.current?.manage(),
-              }}
-            />
-          ) : null}
-          actions={(templates) => (
-            <>
-              {data.canEdit && !embedded && (
-                <>
-                  <DropdownMenuItem
-                    onClick={() => {
-                      propertyOpener.current = 'Database actions';
-                      setAction('properties');
-                    }}
-                  >
-                    Properties
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => setAction('forms')}>Forms</DropdownMenuItem>
-                  {templates}
-                </>
-              )}
-              {/* Always there for an editor, so the menu does not move when there is something to undo. */}
-              {data.canEdit && (
-                <DropdownMenuItem
-                  disabled={!lastBatch}
-                  onClick={async () => {
-                    if (!lastBatch) return;
-                    try {
-                      await undoBatch(lastBatch);
-                    } catch (e) {
-                      toast.error(errorText(e));
-                    }
+      {data.canEdit && !embedded && (
+        <>
+          <DropdownMenuItem
+            onClick={() => {
+              propertyOpener.current = 'Database actions';
+              setAction('properties');
+            }}
+          >
+            Properties
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={() => setAction('forms')}>Forms</DropdownMenuItem>
+          {!data.database.conversion && (
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>New from template</DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="w-60">
+                <TemplateChoices
+                  database={data.database}
+                  actions={{
+                    create: (template) => templateActions.current?.create(template),
+                    manage: () => templateActions.current?.manage(),
                   }}
-                >
-                  Undo last change
-                </DropdownMenuItem>
-              )}
-              <WatchDatabase databaseId={databaseId} menu />
-              {!embedded && (
-                <>
-                  <DropdownMenuSeparator />
-                  {data.canEdit && !data.database.conversion && (
-                    <>
-                      <DropdownMenuItem onClick={() => setAction('import')}>Import CSV</DropdownMenuItem>
-                      <DropdownMenuItem onClick={() => setAction('sheet')}>Import from Google Sheets</DropdownMenuItem>
-                    </>
-                  )}
-                  <DropdownMenuItem onClick={() => setAction('export')}>Export</DropdownMenuItem>
-                </>
-              )}
-              {onViewActions && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onClick={onViewActions}>Manage view</DropdownMenuItem>
-                </>
-              )}
-              {onDelete && data.canEdit && mayDeleteForever(w, data.database.createdBy) && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem variant="destructive" onClick={onDelete}>
-                    Delete forever
-                  </DropdownMenuItem>
-                </>
-              )}
+                />
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+          )}
+        </>
+      )}
+      {/* Always there for an editor, so the menu does not move when there is something to undo. */}
+      {data.canEdit && (
+        <DropdownMenuItem
+          disabled={!lastBatch}
+          onClick={async () => {
+            if (!lastBatch) return;
+            try {
+              await undoBatch(lastBatch);
+            } catch (e) {
+              toast.error(errorText(e));
+            }
+          }}
+        >
+          Undo last change
+        </DropdownMenuItem>
+      )}
+      <WatchDatabase databaseId={databaseId} menu />
+      {!embedded && (
+        <>
+          <DropdownMenuSeparator />
+          {canAdd && (
+            <>
+              <DropdownMenuItem onClick={() => setAction('import')}>Import CSV</DropdownMenuItem>
+              <DropdownMenuItem onClick={() => setAction('sheet')}>Import from Google Sheets</DropdownMenuItem>
             </>
           )}
+          <DropdownMenuItem onClick={() => setAction('export')}>Export</DropdownMenuItem>
+        </>
+      )}
+      {onViewActions && (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onClick={onViewActions}>Manage view</DropdownMenuItem>
+        </>
+      )}
+      {onDelete && data.canEdit && mayDeleteForever(w, data.database.createdBy) && (
+        <>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem variant="destructive" onClick={onDelete}>
+            Delete forever
+          </DropdownMenuItem>
+        </>
+      )}
+    </>
+  );
+  return (
+    <>
+      <div ref={toolbar} className={cn('db-view-toolbar', embedded && 'db-embed-controls')}>
+        <ViewControls
+          type={view.type}
+          lead={tabs}
+          actions={menu}
           properties={data.database.properties}
           members={members}
           config={config}
@@ -996,8 +939,8 @@ export function DatabaseView({
               : mode === 'shared'
                 ? 'Changes apply only to you until you save them for everyone.'
                 : view.visibility === 'personal'
-                  ? 'Only you can see this view.'
-                  : 'Shared with everyone who can see this database.'
+                  ? 'Only you see this view.'
+                  : 'Everyone who can see this database sees this view.'
           }
           search={search}
           setSearch={setSearch}
@@ -1006,22 +949,80 @@ export function DatabaseView({
           onAddProperty={
             data.canEdit && !embedded && !data.database.conversion
               ? () => {
-                  propertyOpener.current = 'Properties';
+                  propertyOpener.current = 'Database actions';
                   setAction('new-property');
                 }
               : undefined
           }
           trailing={
-            data.canEdit && !embedded ? (
+            !canAdd ? undefined : embedded ? (
+              <Hint label="New row">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label={`New row in ${data.database.name}`}
+                  disabled={newRow.pending}
+                  onClick={() => void newRow.create()}
+                >
+                  <Plus />
+                  <span className="max-md:hidden">New</span>
+                </Button>
+              </Hint>
+            ) : (
               <TemplateMenu
                 ref={templateActions}
                 database={data.database}
                 create={(template) => void newRow.create(template)}
                 creating={newRow.pending}
               />
-            ) : undefined
+            )
           }
         />
+        {mode === 'shared' && draft && (
+          <div className="db-draft" role="status">
+            <span className="min-w-0 flex-1 truncate">
+              {sessionOnly ? 'These changes are only for you, on this page' : 'Only you see these changes'}
+            </span>
+            <Button size="xs" variant="ghost" onClick={() => setDraft(undefined)}>
+              Reset
+            </Button>
+            {sessionOnly ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={async () => {
+                  try {
+                    await save({
+                      databaseId,
+                      name: `${view.name} (personal)`,
+                      type: view.type,
+                      config: draft,
+                      visibility: 'personal',
+                    });
+                    setDraft(undefined);
+                    toast.success('Personal view saved');
+                  } catch (e) {
+                    toast.error(errorText(e));
+                  }
+                }}
+              >
+                Save as personal view
+              </Button>
+            ) : (
+              <Button
+                size="xs"
+                variant="ghost"
+                className="text-foreground"
+                onClick={() => {
+                  if (draftRemoves.length) setConfirmSave(true);
+                  else void saveForEveryone().catch((e) => toast.error(errorText(e)));
+                }}
+              >
+                Save for everyone
+              </Button>
+            )}
+          </div>
+        )}
         {data.canEdit && !embedded && (
           <>
             <PropertyEditor
@@ -1080,7 +1081,9 @@ export function DatabaseView({
       />
       {!computedReady ? (
         preparationError ? (
-          <p role="alert">{preparationError}</p>
+          <p role="alert" className="py-4 text-sm text-danger-fg">
+            {preparationError}
+          </p>
         ) : (
           <ViewSkeleton type={view.type} />
         )
@@ -1102,9 +1105,8 @@ export function DatabaseView({
               {rows.metadata && rows.metadata.total === 0 && !newRecord ? (
                 <EmptyView
                   noRows={data.database.rowCount === 0}
-                  canEdit={data.canEdit && !data.database.conversion}
+                  canEdit={canAdd}
                   onNew={() => void newRow.create()}
-                  onImport={() => setAction('import')}
                   onClear={() => {
                     change({ ...config, filters: undefined });
                     setSearch('');
@@ -1122,8 +1124,17 @@ export function DatabaseView({
                     metadata={rows.metadata}
                     newRow={newRecord}
                     onLeaveNewRow={() => setNewRowId(undefined)}
-                    editable={data.canEdit && !data.database.conversion}
+                    editable={canAdd}
                     members={members}
+                    onNew={canAdd ? () => void newRow.create() : undefined}
+                    onAddProperty={
+                      canAdd && !embedded
+                        ? () => {
+                            propertyOpener.current = 'Database actions';
+                            setAction('new-property');
+                          }
+                        : undefined
+                    }
                     loading={rows.loading}
                     hasMore={rows.hasMore}
                     loadMore={rows.loadMore}
@@ -1169,9 +1180,8 @@ export function DatabaseView({
                     />
                     {rows.hasMore && (
                       <div className="db-table-footer">
-                        <span className="tabular-nums">{plural(rows.metadata.total, 'item')}</span>
                         <Button size="sm" variant="ghost" disabled={rows.loading} onClick={rows.loadMore}>
-                          {rows.loading ? 'Loading…' : 'Load more'}
+                          Load more
                         </Button>
                       </div>
                     )}
@@ -1199,7 +1209,7 @@ export function DatabaseView({
             <SheetDescription>Properties, notes and comments.</SheetDescription>
           </SheetHeader>
           {peekId && (
-            <Suspense fallback={<p className="p-5 text-base text-muted-foreground">Opening row…</p>}>
+            <Suspense fallback={<PageSkeleton kind="record" />}>
               <RowContent
                 key={peekId}
                 data={data}
@@ -1220,7 +1230,11 @@ export function DatabaseView({
 /** A "New" action that cannot create two rows: a second press while one is pending does nothing. */
 function useNewRow(
   databaseId: Id<'databases'>,
-  add: (args: { databaseId: Id<'databases'>; rows: Values[]; template?: string }) => Promise<{ batchId: string; ids: Id<'databaseRows'>[] }>,
+  add: (args: {
+    databaseId: Id<'databases'>;
+    rows: Values[];
+    template?: string;
+  }) => Promise<{ batchId: string; ids: Id<'databaseRows'>[] }>,
   added: (result: { batchId: string; ids: Id<'databaseRows'>[] }) => void,
 ) {
   const [pending, setPending] = useState(false);
@@ -1243,49 +1257,29 @@ function useNewRow(
   };
 }
 
+/** No rows: one line and at most one action (spec 3.14). The view's bar, tabs and chips stay above it. */
 function EmptyView({
   noRows,
   canEdit,
   filtered,
   onNew,
-  onImport,
   onClear,
 }: {
   noRows: boolean;
   canEdit: boolean;
   filtered: boolean;
   onNew: () => void;
-  onImport: () => void;
   onClear: () => void;
 }) {
   if (!noRows && filtered)
-    return (
-      <div className="db-empty" role="status">
-        <p className="font-medium">No rows match these filters</p>
-        <p className="text-muted-foreground">Try another search, or clear the filters to see every row.</p>
-        <Button size="sm" variant="outline" onClick={onClear}>
-          Clear filters and search
-        </Button>
-      </div>
-    );
+    return <Empty texture={false} line="No rows match" action={{ label: 'Clear filters', onClick: onClear }} />;
   return (
-    <div className="db-empty" role="status">
-      <p className="font-medium">{noRows ? 'No rows yet' : 'No rows to show'}</p>
-      <p className="text-muted-foreground">
-        {noRows ? 'Add a row, or paste from a spreadsheet, or import a CSV.' : 'This view has no rows right now.'}
-      </p>
-      {canEdit && noRows && (
-        <div className="flex flex-wrap justify-center gap-2">
-          <Button size="sm" variant="outline" onClick={onNew}>
-            <Plus />
-            New row
-          </Button>
-          <Button size="sm" variant="outline" onClick={onImport}>
-            Import CSV
-          </Button>
-        </div>
-      )}
-    </div>
+    <Empty
+      texture={false}
+      line={noRows ? 'No rows yet' : 'No rows in this view'}
+      hint={noRows && canEdit ? 'Paste from a spreadsheet, or import a CSV' : undefined}
+      action={canEdit && noRows ? { label: 'New row', icon: Plus, onClick: onNew } : undefined}
+    />
   );
 }
 

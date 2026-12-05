@@ -30,8 +30,9 @@ export function SubitemToggle({
       style={{ paddingLeft: (row.ancestors?.length ?? 0) * 20 }}
     >
       {row.hasChildren ? (
-        <button
-          className="inline-flex h-7 w-6 items-center justify-center"
+        <Button
+          variant="ghost"
+          size="icon-xs"
           aria-label={`${collapsed ? 'Expand' : 'Collapse'} sub-items`}
           aria-expanded={!collapsed}
           onClick={(e) => {
@@ -44,7 +45,7 @@ export function SubitemToggle({
           ) : (
             <ChevronDown aria-hidden className="size-3.5 text-muted-foreground" />
           )}
-        </button>
+        </Button>
       ) : (
         <span className="w-6" />
       )}

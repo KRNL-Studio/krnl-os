@@ -11,7 +11,7 @@ import atlas from './eslint/atlas.js';
  * Folders under src/ that a wave 3 screen has moved to the new primitives. Each wave 3 change adds its own here, and
  * from then on the overhaul's rules hold there. Wave 5 turns them on everywhere and empties this list.
  */
-const MIGRATED = ['inbox', 'issues', 'docs', 'knowledge', 'folders', 'chat', 'components/intelligent-ui', 'rules', 'export', 'agents', 'devmode', 'history', 'boards', 'releases', 'productDocs', 'github'];
+const MIGRATED = ['inbox', 'issues', 'docs', 'knowledge', 'folders', 'chat', 'components/intelligent-ui', 'rules', 'export', 'agents', 'devmode', 'history', 'boards', 'releases', 'productDocs', 'github', 'databases'];
 /** Single files a wave 3 change has moved, where the rest of their folder belongs to someone else. */
 const MIGRATED_FILES = [
   'src/pages/Settings*.tsx',
@@ -31,7 +31,7 @@ const MIGRATED_FILES = [
 ];
 /** Files in a migrated folder that another wave 3 change owns and moves later, or that are not React at all (dev
  *  mode's embed runs in plain DOM inside someone else's site). */
-const NOT_YET = ['src/docs/databaseBlock.tsx', 'src/folders/SidebarFolders.tsx', 'src/devmode/embed/**'];
+const NOT_YET = ['src/folders/SidebarFolders.tsx', 'src/devmode/embed/**'];
 
 const OVERHAUL_RULES = {
   'atlas/class-discipline': 'error',
