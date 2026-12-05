@@ -159,7 +159,7 @@ export function SettingsRow({
             </Name>
             {help && (
               <Hint label={help}>
-                <Button variant="ghost" size="icon-xs" aria-label={`About ${typeof title === 'string' ? title.toLowerCase() : 'this setting'}`} className="text-faint-foreground">
+                <Button variant="ghost" size="icon-xs" aria-label={`About ${typeof title === 'string' ? title.toLowerCase() : 'this setting'}`} className="-my-1 text-faint-foreground">
                   <CircleHelp className="size-3.5" aria-hidden />
                 </Button>
               </Hint>

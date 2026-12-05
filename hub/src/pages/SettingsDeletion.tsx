@@ -129,7 +129,8 @@ export function DeleteAccount() {
           : 'Your account, History and sign-in go. What you wrote for others stays'
       }
     >
-      <Button variant="danger" size="sm" aria-haspopup="dialog" onClick={() => setAsking(true)}>
+      {/* One red button per screen: Delete workspace (spec 7). This one asks in a danger dialog before anything goes. */}
+      <Button variant="secondary" size="sm" aria-haspopup="dialog" onClick={() => setAsking(true)}>
         {native ? 'Delete local profile' : 'Delete account'}
       </Button>
       <TypedConfirm
