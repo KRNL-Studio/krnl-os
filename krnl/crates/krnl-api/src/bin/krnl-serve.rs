@@ -580,6 +580,13 @@ async fn serve(args: &[String]) -> Result<()> {
         tracing::info!("encrypted backups every {}s, the newest {} kept", backups.interval.as_secs(), backups.retain);
         app.install_backups(backups)?;
     }
+    #[cfg(feature = "github-stub")]
+    if let Some(base) = arg(args, "--github-stub", None) {
+        ensure!(mode == AuthMode::Local, "--github-stub is for a local core only");
+        let client_id = arg(args, "--github-stub-client-id", None);
+        app.install_github_stub(&base, client_id.as_deref())?;
+        tracing::warn!("GitHub's requests go to the stand-in at {base}");
+    }
     if app.read_only() {
         tracing::warn!(
             "serving read-only: this workspace is fenced (POST /api/admin/fence {{\"readOnly\": false}} lifts it)"

@@ -5,34 +5,165 @@ shows up where the work is tracked in KRNL OS: on the issue it is for, in the pr
 
 ## Sign in on the desktop
 
-A workspace owner or admin can open **GitHub** from a project's changelog or settings and choose
-**Sign in to GitHub**. Choose **Open GitHub** to open the default browser at
+A workspace owner or admin opens **GitHub** from a project's changelog or settings. There are two
+ways in, and both end in the same place: one credential in this computer's keychain that KRNL OS
+uses to list, connect and import repositories.
+
+**Sign in to GitHub** (release builds). Choose **Open GitHub** to open the default browser at
 `https://github.com/login/device`, enter the code shown in KRNL OS and approve the KRNL OS GitHub
 App. Back in KRNL OS, check the GitHub username and choose **Use this account** to finish.
 Choose **Cancel sign-in** to discard the pending approval. A code expires after up to 15 minutes.
+Then select **Install or manage the app on GitHub** if the App is missing or needs access to more
+repositories. Choose **Only select repositories**. When GitHub is done it may show the KRNL OS
+website: close that tab and come back. KRNL OS asks GitHub for the repositories again as soon as its
+window is in front, and **Refresh repositories** does the same at any time.
 
-The desktop saves one account's expiring access and refresh tokens together in the system keychain
-for this local profile. The entry is tied to the database's canonical path. A database opened at a
-new path needs a new sign-in. You may be prompted to unlock the keychain or allow access. On Linux
-this requires Secret Service. **Disconnect account** removes the local sign-in for every project in this
-profile. The connected repositories and previously imported issues stay. To change accounts,
-disconnect the current one first. You can also revoke the authorisation in GitHub under
-**Settings → Applications → Authorized GitHub Apps**.
+**Use a personal access token** (every build, no KRNL OS infrastructure). Choose **Create a
+fine-grained token on GitHub**: it opens GitHub's form already filled in with a name, a 90-day expiry
+and read-only access to contents, issues, pull requests and metadata. Pick the repository owner and
+**Only select repositories**, create the token, paste it into KRNL OS and choose **Save token**.
+KRNL OS asks GitHub whose token it is before keeping it, and refuses anything that does not look
+like a GitHub token without sending it anywhere. A classic token (`ghp_`) works too, but it reaches
+every repository the account can, so prefer a fine-grained one. When the token expires or is
+revoked, the dialog says so and asks for a new one. An organisation may need to approve a
+fine-grained token before it can read private repositories.
 
-After signing in, select **Install or manage the app on GitHub** if the App is missing or needs
-access to more repositories. Choose **Only select repositories**, then return to KRNL OS and select
-**Refresh repositories**. Only the repositories both GitHub and your account allow appear. Select
-**Connect** beside a repository to link it to the project. KRNL OS looks for merges from the last
-30 days that may finish an issue. **Import open issues** copies issues once and skips ones already
-imported. If GitHub revokes access before the app can save a link or an imported page, that write
-stops. An organisation owner may need to grant access to the installation or to a private repository.
+Either way, only the repositories both GitHub and the credential allow appear. Select **Connect**
+beside a repository to link it to the project. KRNL OS looks for merges from the last 30 days that
+may finish an issue. **Import open issues** copies issues once and skips ones already imported. If
+GitHub revokes access before the app can save a link or an imported page, that write stops. A
+repository connected with one kind of sign-in is read with the same kind: after switching, disconnect
+it and connect it again.
 
-The desktop build takes the App's public **Client ID** from `KRNL_GITHUB_APP_CLIENT_ID` at compile time.
-For release builds, set that name as a GitHub Actions repository variable. The App owner must enable
-**Device Flow** in **GitHub App settings → General**. The desktop uses device authorisation and
-requests expiring tokens. GitHub activity polling and multi-device GitHub writes are pending.
-[GitHub Device Flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#using-the-device-flow-to-generate-a-user-access-token)
-· [Refreshing user access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens)
+The desktop keeps one account's credential (an expiring App token pair, or the token you pasted) in
+the system keychain for this local profile, tied to the database's canonical path. A database opened
+at a new path needs a new sign-in. You may be prompted to unlock the keychain or allow access. On
+Linux this requires Secret Service. The credential never reaches the page's storage, the logs, MCP or
+an export: the window sends it to the core once, and from then on only the core speaks to GitHub.
+**Disconnect account** removes it for every project in this profile. The connected repositories and
+imported issues stay. To change accounts, disconnect the current one first. You can also revoke the
+App's authorisation under **Settings → Applications → Authorized GitHub Apps**, or delete the token
+under **Settings → Developer settings → Personal access tokens**.
+
+### Live updates on the desktop
+
+A laptop has no public address, so GitHub cannot send it webhooks. Instead, while KRNL OS is open,
+the core asks GitHub itself what changed in each connected repository, with the same sign-in
+(`krnl/crates/krnl-api/src/functions/github_poll.rs`). It reads pull requests, new commits on the
+default branch and on pull request branches, check status for the open pull requests that issues
+link to, and releases. It writes each change as the webhook delivery GitHub would have sent and
+hands it to the webhook's own code, so the desktop gets the same links, moves, changelog entries and
+strays as the hosted app, and the **Move issues when pull requests open and merge** switch works the
+same way. A repository connected on the desktop starts with it on, as on the hosted app; one
+connected before the poller existed keeps it off until someone turns it on.
+
+- **When.** About every two minutes for a repository with something going on, up to every 16
+  minutes for a quiet one. **Check GitHub now** in the GitHub dialog asks at once. Connecting a
+  repository or signing in does too.
+- **Politely.** Every list is asked for with the ETag GitHub last gave, and GitHub does not count an
+  unchanged answer against the rate limit. When GitHub says the limit is reached, or sends
+  `Retry-After`, the poller waits until then; with fewer than 100 requests left in the hour it leaves
+  the rest to you. When GitHub does not answer (offline, or a 5xx), it backs off from one minute to
+  30. Any other refusal (a 404, a 409, a 422) is an error on that repository alone, shown on it and
+  tried again in 15 minutes, while the others carry on. A new, empty repository is not an error.
+  After 10 minutes with no KRNL OS window in front it stops, and catches up when a window is back.
+  It asks GitHub without holding the device's GitHub sign-in, so the GitHub dialog never waits on it.
+- **Never twice.** Each change has a delivery id made from what changed, and the webhook code ignores
+  one it has seen, so a poll repeated after a crash or restart changes nothing. What the poller
+  remembers (ETags, the pull requests and releases it has seen, how far each pull request branch's
+  commits were delivered, so a failed read is read again) stays in the database's `meta` table
+  on this device and never syncs. A hosted core with the App's settings gets webhooks and has no
+  poller.
+- **What it reads first.** A repository's first poll reads what happened since it was connected, at
+  most a day back. Pull requests merged before then stay suggestions to accept or dismiss.
+- **Shown.** The GitHub dialog says when each repository was last checked, what went wrong, and why
+  checking is paused.
+- **Limits.** A fine-grained token cannot read the Checks API, so with a token the poller reads commit
+  statuses instead (GitHub Actions results appear only through the App's sign-in). It switches only
+  when GitHub says the Checks API is not accessible to the sign-in. Strays are read
+  for the repositories an already connected installation or token owner reaches, the first 100 of
+  them, ten per round. A push that leaves more than 100 new commits on the default branch between
+  two polls links only the newest 100. A poll reads at most 150 updated pull requests: after a long
+  time closed on a busy repository, older updates are skipped until that pull request changes again.
+  A desktop core built before the poller still says merges will
+  not move issues, and each person can dismiss that notice per project.
+
+Multi-device GitHub writes are pending: on a device that syncs through a workspace authority, the
+poller's writes are refused and the dialog says so.
+
+**Known gap: the browser after installing the App.** The App asks for user authorisation during
+installation, so GitHub always sends the browser on to the App's callback URL,
+`https://os.krnl.studio/api/github/setup`. A desktop install carries no hosted setup cookie, so that
+page sends the browser to the KRNL OS website. GitHub has no per-request redirect, and changing what
+the hosted page answers would mean changing the frozen legacy backend that serves os.krnl.studio
+until the Fly.io cutover. For now the dialog tells the person to close that tab, and the repository
+list refreshes when the window comes back to the front. The fix, after the cutover: let the core's
+`/api/github/setup` answer a request with no setup cookie with a short page that says the
+installation is done and to go back to KRNL OS. A token sign-in never installs the App, so it never
+meets this.
+
+### Build settings
+
+The desktop build takes the App's public **Client ID** from `KRNL_GITHUB_APP_CLIENT_ID`, and its slug
+from `KRNL_GITHUB_APP_SLUG` (default `atlas-krnl`), at compile time. Set both as GitHub Actions
+repository variables. A release tag (`app-v…`) fails at **Check the release versions** when the Client
+ID is empty. Pull requests, manual runs and a `cargo build` or `tauri dev` on your own computer build
+without it; their GitHub dialog says one-click sign-in is not in this build, names the variable, and
+offers the token. The App owner must enable **Device Flow** in **GitHub App settings → General**, and
+the App must be public (**Advanced → Make public**) for anyone outside its owner account to authorise
+or install it.
+
+To check the dialog against a stand-in for GitHub, build `krnl-serve` with
+`--features github-stub` and start it with `--github-stub http://127.0.0.1:PORT` (and
+`--github-stub-client-id ID` to offer the App's sign-in). It keeps the credential in memory and sends
+GitHub's requests to `PORT/web` and `PORT/api`. The desktop app refuses to compile with that feature.
+
+### Why these two ways (decided 2026-12-04)
+
+A local app has no public address, so GitHub cannot call it back. We compared four ways in, against
+GitHub's documentation on that date:
+
+| Way in | Setup for someone who builds their own copy | Repository scope | Expiry | KRNL OS infrastructure |
+|---|---|---|---|---|
+| Device Flow on KRNL OS's App | None, once the App is public and Device Flow is on | The App's installation, and only the repositories chosen there | Access 8 hours, refresh 6 months, renewed by the core | The App registration (no server) |
+| Fine-grained personal access token | Create one token on a pre-filled form | Exactly the repositories picked, read-only | Up to 366 days or none, as the person or their organisation chooses | None |
+| The person's own App (manifest flow) | Register an App, keep its private key, install it | As an App | As an App | None, but needs a callback the laptop does not have, and a private key on the laptop |
+| `gh` CLI's stored token | Install and sign in to `gh` | Everything `gh` was granted (`repo` reaches every private repository) | Until revoked | None |
+
+- **Device Flow on KRNL OS's App stays the one-click path.** It needs only the public Client ID, no
+  secret and no callback ([Device Flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#using-the-device-flow-to-generate-a-user-access-token),
+  [refreshing tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens)).
+  Its limits: it must be enabled on the App, and a private App can only be authorised by its owner
+  account's members and installed on that account
+  ([public or private](https://docs.github.com/en/apps/creating-github-apps/setting-up-a-github-app/making-a-github-app-public-or-private)).
+  `github.com/apps/atlas-krnl` answered 404 to an anonymous visitor on 2026-12-04, which is what a
+  private App does. A build without the Client ID cannot offer it at all.
+- **A fine-grained token is the path that always works.** It needs nothing from KRNL OS, so a copy
+  built on any computer can connect today. (A server core without the hosted App settings below still
+  cannot: only the desktop has a keychain for one person's token.) It is scoped to one owner and the
+  repositories picked, read-only, and GitHub can pre-fill its form
+  ([personal access tokens](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)).
+  Every call the desktop makes works with one: `/user`, `/user/repos`, and a repository's pulls,
+  issues and releases ([endpoints for fine-grained tokens](https://docs.github.com/en/rest/authentication/endpoints-available-for-fine-grained-personal-access-tokens)).
+  It does not list App installations, so a repository reached by token is stored under its owner's
+  account: `installationId` is the owner's GitHub account id, negated. A negative id is never an App
+  installation, and one owner still belongs to one workspace. A hosted or Cloud core that serves an
+  exported desktop workspace skips those rows when it lists repositories, and asks for that
+  repository to be connected again before importing from it. The Checks API is not open to
+  fine-grained tokens; a poller should read commit statuses there, or use the App's token.
+- **The manifest flow is rejected for the desktop.** It hands back a private key and a webhook secret
+  the laptop would have to guard, needs a redirect to finish, and still gives no webhooks without a
+  public address ([manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)).
+  It suits a self-run server with a public address, which already has the hosted setup below.
+- **The `gh` CLI's token is rejected.** It is another program's credential, it is usually scoped to
+  every private repository, and many people do not have `gh` installed.
+
+Neither way gives webhooks: a laptop has no public address. Live pull request status on the desktop
+comes from polling with the same credential (`Device::with_credential` in
+`krnl/crates/krnl-api/src/functions/github_device.rs` is the one way to it; see "Live updates on the
+desktop" above). Later, KRNL Cloud's
+managed OAuth broker can sign people in with the App's web flow and relay its webhooks to a desktop;
+both ways here stay, for people who do not use Cloud.
 
 ## What v1 does on the hosted service
 

@@ -89,6 +89,7 @@ mod github_issue_links;
 mod github_lib;
 mod github_management;
 mod github_move_in;
+pub(crate) mod github_poll;
 mod github_read;
 mod github_store;
 mod google_sheets;
