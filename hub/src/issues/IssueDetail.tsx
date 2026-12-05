@@ -41,6 +41,10 @@ import { atLeast, useProject, useWorkspace } from '@/shell/workspace';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { Markdown } from '@/chat/Markdown';
 import { Composer } from '@/chat/Composer';
+import { AttachedFiles } from '@/attachments/AttachUI';
+import { issueFiles, removeFromIssue, withFiles } from '@/attachments/files';
+import { useAttachLimits, useFileDrop, useMayRemoveIssueFile, useUploads } from '@/attachments/useUploads';
+import { IssueAttachments } from './IssueAttachments';
 import { errorText } from '@/lib/errors';
 import { branchName } from '../../shared/branchName';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
@@ -164,6 +168,13 @@ function Loaded({
   const runAvailability = useRunAvailability();
   const update = useUpdateIssue();
   const comment = useMutation(api.issues.comment);
+  const removeFile = useMutation(removeFromIssue);
+  const mayRemoveFile = useMayRemoveIssueFile();
+  // Files on the issue, where the backend takes them (the core's own; today's backend has none).
+  const limits = useAttachLimits();
+  const files = useQuery(issueFiles, limits ? { issueId: issue._id } : 'skip');
+  const descriptionUploads = useUploads(limits ? { issueId: issue._id } : null, limits);
+  const pasteFiles = useFileDrop(descriptionUploads);
   const moveIssue = useMutation(api.issueBulk.move);
   const navigate = useNavigate();
   const mobile = useIsMobile();
@@ -490,55 +501,58 @@ function Loaded({
             <IssueTriage issue={issue} issueKey={data.key} filedBy={data.creator?.name} canEdit={canEdit} />
 
             <div className="mt-3">
-              {editingDesc ? (
-                <div className="flex flex-col gap-2">
-                  <Textarea
-                    value={desc}
-                    onChange={(e) => setDesc(e.target.value)}
-                    rows={10}
-                    autoFocus
-                    aria-label="Description (Markdown)"
-                  />
-                  <div className="flex justify-end gap-2">
-                    <Button variant="ghost" size="sm" className="touch-face" onClick={() => setEditingDesc(false)}>
-                      Cancel
-                    </Button>
-                    <Button size="sm" className="touch-face" onClick={() => void saveDescription()}>
-                      Save
-                    </Button>
-                  </div>
-                </div>
-              ) : issue.description ? (
-                <div className="group/desc">
-                  <Markdown body={issue.description} className="text-sm leading-5 text-foreground" />
-                  <div className="mt-1 flex gap-1 opacity-0 transition-opacity duration-(--dur-fast) group-hover/desc:opacity-100 focus-within:opacity-100 max-md:opacity-100">
-                    {canEdit && (
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        className="-ml-2"
-                        onClick={() => editDescription(issue.description ?? '')}
-                      >
-                        <Pencil /> Edit
+              <IssueAttachments issueId={issue._id} files={files} uploads={descriptionUploads} canEdit={canEdit}>
+                {editingDesc ? (
+                  <div className="flex flex-col gap-2">
+                    <Textarea
+                      value={desc}
+                      onChange={(e) => setDesc(e.target.value)}
+                      onPaste={pasteFiles.onPaste}
+                      rows={10}
+                      autoFocus
+                      aria-label="Description (Markdown)"
+                    />
+                    <div className="flex justify-end gap-2">
+                      <Button variant="ghost" size="sm" className="touch-face" onClick={() => setEditingDesc(false)}>
+                        Cancel
                       </Button>
-                    )}
-                    {(issue.descriptionRevision ?? 0) > 0 && (
-                      <Button variant="ghost" size="xs" aria-haspopup="dialog" onClick={() => setHistory(true)}>
-                        <History /> Earlier versions
+                      <Button size="sm" className="touch-face" onClick={() => void saveDescription()}>
+                        Save
                       </Button>
-                    )}
+                    </div>
                   </div>
-                </div>
-              ) : canEdit ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="-ml-2 font-normal text-faint-foreground"
-                  onClick={() => editDescription('')}
-                >
-                  Add description…
-                </Button>
-              ) : null}
+                ) : issue.description ? (
+                  <div className="group/desc">
+                    <Markdown body={issue.description} className="text-sm leading-5 text-foreground" />
+                    <div className="mt-1 flex gap-1 opacity-0 transition-opacity duration-(--dur-fast) group-hover/desc:opacity-100 focus-within:opacity-100 max-md:opacity-100">
+                      {canEdit && (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          className="-ml-2"
+                          onClick={() => editDescription(issue.description ?? '')}
+                        >
+                          <Pencil /> Edit
+                        </Button>
+                      )}
+                      {(issue.descriptionRevision ?? 0) > 0 && (
+                        <Button variant="ghost" size="xs" aria-haspopup="dialog" onClick={() => setHistory(true)}>
+                          <History /> Earlier versions
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ) : canEdit ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="-ml-2 font-normal text-faint-foreground"
+                    onClick={() => editDescription('')}
+                  >
+                    Add description…
+                  </Button>
+                ) : null}
+              </IssueAttachments>
             </div>
 
             {mobile && <div className="mt-4 border-y border-border py-2">{properties}</div>}
@@ -636,7 +650,13 @@ function Loaded({
                             </time>
                           </Hint>
                         </div>
-                        <Markdown body={entry.body} names={names} className="text-sm" />
+                        {/* A comment of files alone has no words to show. */}
+                        {entry.body && <Markdown body={entry.body} names={names} className="text-sm" />}
+                        <AttachedFiles
+                          files={(files ?? []).filter((f) => f.activityId === entry._id)}
+                          onRemove={(f) => removeFile({ issueId: issue._id, storageId: f.storageId })}
+                          canRemove={(f) => canComment && mayRemoveFile(f)}
+                        />
                       </div>
                     </li>
                   ),
@@ -648,9 +668,10 @@ function Loaded({
                     allowQuestion={false}
                     projectId={issue.projectId}
                     placeholder="Leave a comment"
-                    onSend={async (body) => {
+                    attach={{ issueId: issue._id }}
+                    onSend={async (body, { files: attached }) => {
                       try {
-                        await comment({ issueId: issue._id, body });
+                        await comment(withFiles({ issueId: issue._id, body }, attached));
                       } catch (e) {
                         toast.error(errorText(e));
                         throw e;

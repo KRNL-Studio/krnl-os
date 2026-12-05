@@ -26,9 +26,15 @@ test('editing a chat message twice renders the final body and exactly one edited
     const results = [];
     for (const { path, kind, args } of calls) {
       const a = jsonToConvex(args) as Record<string, any>;
-      const value = kind === 'mutation' ? await owner.mutation(makeFunctionReference<'mutation'>(path), a)
-        : await owner.query(makeFunctionReference<'query'>(path), a);
-      results.push({ status: 'success', value: convexToJson(value), deps: notice, writes: notice });
+      // Each call answers on its own, as hub/server/handler.ts does: a function this backend lacks
+      // (attachments:limits) fails alone and leaves the rest of the batch alone.
+      try {
+        const value = kind === 'mutation' ? await owner.mutation(makeFunctionReference<'mutation'>(path), a)
+          : await owner.query(makeFunctionReference<'query'>(path), a);
+        results.push({ status: 'success', value: convexToJson(value), deps: notice, writes: notice });
+      } catch (e) {
+        results.push({ status: 'error', errorMessage: e instanceof Error ? e.message : String(e) });
+      }
     }
     return Response.json({ results });
   };

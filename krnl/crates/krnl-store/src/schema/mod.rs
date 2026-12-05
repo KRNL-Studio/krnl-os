@@ -112,6 +112,7 @@ mod issues;
 mod keys;
 mod live_sessions;
 mod mcp_oauth;
+mod message_media;
 pub(crate) mod normalize_text;
 mod people;
 mod projects;
@@ -201,6 +202,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &release_boundary::SCHEMA,
     &ui_pages::SCHEMA,
     &alert_keys::SCHEMA,
+    &message_media::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];

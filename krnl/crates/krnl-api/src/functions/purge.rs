@@ -394,6 +394,13 @@ pub(crate) static CASCADE: &[Entry] = &[
         ],
         ..ENTRY
     },
+    // The core's own: the files a message carries. They go with the message, and their bytes with them.
+    Entry {
+        table: Table::MessageMedia,
+        files: &["storageId"],
+        parents: &[under!(Messages, "by_messageId", "messageId")],
+        ..ENTRY
+    },
     // The core's own: the dedupe keys `post` has seen. Each goes with its workspace; one whose message went
     // first still answers `deduped`, with no id, so a connector's retry never posts twice.
     Entry {

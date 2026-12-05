@@ -1,0 +1,18 @@
+/* Files in chat and on issues (AttachUI.tsx). */
+
+/* Progress moves on the motion tokens (spec 2.12), never longer than 200 ms. */
+.upload-progress {
+  transition: width var(--dur-base) var(--ease-out);
+}
+
+/* A picture keeps its own shape up to a small column, and never overflows a phone. */
+.attached-picture img {
+  max-width: min(100%, 384px);
+}
+
+/* A drop target says so with the ink outline, not a coloured fill. */
+[data-file-drop='over'] {
+  outline: 1px dashed var(--border-strong);
+  outline-offset: 4px;
+  border-radius: var(--radius-md);
+}

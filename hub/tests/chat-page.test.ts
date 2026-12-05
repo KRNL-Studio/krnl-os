@@ -32,8 +32,14 @@ test('a channel says its name once, and a project chat is "Project / Chat"', asy
     const results = [];
     for (const { path, kind, args } of calls) {
       const a = jsonToConvex(args) as Record<string, any>;
-      const value = kind === 'mutation' ? await owner.mutation(makeFunctionReference<'mutation'>(path), a) : await owner.query(makeFunctionReference<'query'>(path), a);
-      results.push({ status: 'success', value: convexToJson(value), deps: notice, writes: notice });
+      // Each call answers on its own, as hub/server/handler.ts does: a function this backend lacks
+      // (attachments:limits) fails alone and leaves the rest of the batch alone.
+      try {
+        const value = kind === 'mutation' ? await owner.mutation(makeFunctionReference<'mutation'>(path), a) : await owner.query(makeFunctionReference<'query'>(path), a);
+        results.push({ status: 'success', value: convexToJson(value), deps: notice, writes: notice });
+      } catch (e) {
+        results.push({ status: 'error', errorMessage: e instanceof Error ? e.message : String(e) });
+      }
     }
     return Response.json({ results });
   };
@@ -89,6 +95,8 @@ test('a channel says its name once, and a project chat is "Project / Chat"', asy
     expect(host.textContent).not.toMatch(/Loading…|Enter to send/);
     expect(host.querySelector('[data-threads]')?.getAttribute('aria-label')).toBe('Threads, 1');
     expect(host.querySelector('textarea')?.getAttribute('aria-label')).toBe('Message #general');
+    // This backend has no attachments:limits, so the composer offers no paperclip.
+    expect(host.querySelector('[aria-label="Attach files"]')).toBeNull();
 
     await render(`/w/${workspaceId}/p/${projectId}/chat/${projectGeneral._id}`);
     await vi.waitFor(async () => {
