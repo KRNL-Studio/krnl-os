@@ -9,6 +9,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { Button } from '@/components/ui/button';
 import { isMac } from '@/lib/keys';
 import { cn } from '@/lib/utils';
 import { AddHomeDialog } from './AddHomeDialog';
@@ -144,14 +145,11 @@ function Switcher({ className, ctx }: { className?: string; ctx: Ctx }) {
       <DropdownMenu>
         <DropdownMenuTrigger
           render={
-            <button
-              type="button"
+            <Button
+              variant="ghost"
               data-testid="home-switcher"
               aria-label={`Home: ${current.name}. Switch home`}
-              className={cn(
-                'flex h-7 w-full min-w-0 items-center gap-2 rounded-md px-2 text-left text-sm text-muted-foreground transition-colors hover:bg-fill-hover hover:text-foreground hover:duration-0 max-md:h-11',
-                className,
-              )}
+              className={cn('h-7 w-full min-w-0 justify-start gap-2 border-0 px-2 text-left font-normal max-md:h-11', className)}
             />
           }
         >

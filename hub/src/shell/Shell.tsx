@@ -467,10 +467,10 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
       <DropdownMenu>
         <DropdownMenuTrigger
           render={
-            <button
-              type="button"
+            <Button
+              variant="ghost"
               data-slot="workspace-switcher"
-              className="flex h-7 w-full min-w-0 items-center gap-2 rounded-md px-1.5 text-left transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:duration-0 data-popup-open:bg-fill-selected max-md:h-11"
+              className="h-7 w-full min-w-0 justify-start gap-2 border-0 px-1.5 text-left font-normal data-popup-open:bg-fill-selected max-md:h-11"
               aria-label={`Workspace: ${data.workspace.name}. Switch workspace`}
             />
           }
@@ -537,10 +537,10 @@ function UserRow({ data }: { data: WorkspaceData }) {
       <DropdownMenu>
         <DropdownMenuTrigger
           render={
-            <button
-              type="button"
+            <Button
+              variant="ghost"
               aria-label="Your account and settings"
-              className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 text-left transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:duration-0 data-popup-open:bg-fill-selected max-md:h-11"
+              className="h-8 min-w-0 flex-1 justify-start gap-2 border-0 px-1.5 text-left font-normal data-popup-open:bg-fill-selected max-md:h-11"
             />
           }
         >
