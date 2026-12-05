@@ -18,7 +18,7 @@
 //!
 //! A socket belongs to the page that opened it: the window's label and a random id the page makes when it
 //! loads (hub/src/homes/native.ts `PAGE_ID`). Another page cannot read from, send on or close it, and a
-//! window's sockets are closed when it navigates, reloads or closes (main.rs `open_window`).
+//! window's sockets are closed when it navigates, reloads or closes (main.rs `Windows::open`).
 //!
 //! The commands are granted only to the main windows on the core's loopback origin (`allow`), like the
 //! appearance command (window_theme.rs), and every other app command stays refused (build.rs's app manifest).
