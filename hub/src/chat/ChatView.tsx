@@ -130,7 +130,16 @@ function WorkingLine({ agents }: { agents: string[] }) {
  * panel with a 720 px message column left-aligned at 24; the thread is a 400 px panel on the right, or a sheet on a
  * phone. Pass `trail` for the page header; without it (a test, an embed) only the feed renders.
  */
-export function ChatView({ channelId, trail }: { channelId: Id<'channels'>; trail?: Crumb[] }) {
+export function ChatView({
+  channelId,
+  trail,
+  name,
+}: {
+  channelId: Id<'channels'>;
+  trail?: Crumb[];
+  /** What the composer and the feed call the channel. A project's #general is its chat, so it goes by the project's name. */
+  name?: string;
+}) {
   const info = useQuery(api.messages.channel, { channelId });
   const { results, status, loadMore } = usePaginatedQuery(api.messages.list, { channelId }, { initialNumItems: 40 });
   const send = useSend();
@@ -177,6 +186,7 @@ export function ChatView({ channelId, trail }: { channelId: Id<'channels'>; trai
   const mineLast = results.find((r) => r.message.authorId === w.me._id);
   const canPost = info?.canPost ?? false;
   const channelName = info?.channel.name ?? '';
+  const called = name ?? (channelName ? `#${channelName}` : '');
   const togglePick = (id: Id<'messages'>) =>
     setPick((p) => {
       if (!p) return p;
@@ -203,7 +213,7 @@ export function ChatView({ channelId, trail }: { channelId: Id<'channels'>; trai
         onScroll={onFeedScroll}
         className="feed-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain px-4 pt-3 pb-2 max-md:px-2"
         role="log"
-        aria-label={`Messages in #${channelName}`}
+        aria-label={called ? `Messages in ${called}` : 'Messages'}
         aria-live="polite"
         aria-busy={status === 'LoadingFirstPage' || undefined}
       >
@@ -251,7 +261,7 @@ export function ChatView({ channelId, trail }: { channelId: Id<'channels'>; trai
           <Composer
             ref={composer}
             projectId={info?.channel.projectId}
-            placeholder={channelName ? `Message #${channelName}` : 'Message'}
+            placeholder={called ? `Message ${called}` : 'Message'}
             disabled={info !== undefined && !canPost}
             pending={info === undefined}
             onArrowUpEmpty={() => canPost && mineLast && setEditing(mineLast.message._id)}
@@ -317,7 +327,7 @@ export function ChatView({ channelId, trail }: { channelId: Id<'channels'>; trai
                     </Button>
                   </Hint>
                   <SheetTitle className="text-md font-semibold">Thread</SheetTitle>
-                  {channelName && <span className="truncate text-sm text-subtle-foreground">#{channelName}</span>}
+                  {called && <span className="truncate text-sm text-subtle-foreground">{called}</span>}
                 </div>
               </SheetHeader>
               {thread}
@@ -327,7 +337,7 @@ export function ChatView({ channelId, trail }: { channelId: Id<'channels'>; trai
           <aside data-thread-panel className="flex w-100 shrink-0 flex-col border-l" aria-label="Thread">
             <div className="flex h-11 shrink-0 items-center gap-2 pr-2 pl-4">
               <h2 className="text-sm font-medium text-foreground">Thread</h2>
-              {channelName && <span className="min-w-0 truncate text-sm text-subtle-foreground">#{channelName}</span>}
+              {called && <span className="min-w-0 truncate text-sm text-subtle-foreground">{called}</span>}
               <Hint label="Close thread">
                 <Button variant="ghost" size="icon-sm" className="ml-auto" aria-label="Close thread" onClick={() => openThread(null)}>
                   <X />
@@ -524,14 +534,16 @@ function MessageTags({ m, className }: { m: Item['message']; className?: string 
         </span>
       )}
       {m.needsReply && (
-        <span className="flex items-center gap-1" title={m.noOneAsked && !m.resolved ? 'It mentioned no one who could hear it. Edit it to mention someone with @.' : undefined}>
+        <Hint label={m.noOneAsked && !m.resolved ? 'It mentioned no one who could hear it. Edit it to mention someone with @.' : null}>
+          <span className="flex items-center gap-1">
           {m.resolved ? (
             <CheckCircle2 className="size-3.5 text-faint-foreground" aria-hidden />
           ) : (
             <CircleHelp className={cn('size-3.5', open ? 'text-warning-fg' : 'text-faint-foreground')} aria-hidden />
           )}
           {m.resolved ? 'Answered' : m.noOneAsked ? 'No one asked' : 'Needs a reply'}
-        </span>
+          </span>
+        </Hint>
       )}
     </span>
   );

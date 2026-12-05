@@ -96,6 +96,10 @@ test('a channel says its name once, and a project chat is "Project / Chat"', asy
       expect(host.textContent).toContain('No messages yet');
     });
     expect(trail()).toEqual(['Website relaunch', 'Chat']);
+    // Its #general is the project's chat: the composer and the feed go by the project's name, not a second #general.
+    expect(host.querySelector('textarea')?.getAttribute('aria-label')).toBe('Message Website relaunch');
+    expect(host.querySelector('[role="log"]')?.getAttribute('aria-label')).toBe('Messages in Website relaunch');
+    expect(host.innerHTML).not.toContain('#general');
     expect(host.querySelector('[data-threads]')).toBeNull();
   } finally {
     await act(() => rootEl.unmount());

@@ -185,17 +185,19 @@ export const Composer = forwardRef<
 
   const filled = !!text.trim();
   const sendButton = (
-    <Button
-      type="button"
-      variant={onCancel || filled ? 'primary' : 'ghost'}
-      size={onCancel ? 'sm' : 'icon-sm'}
-      className={cn('composer-send', !onCancel && 'touch-face', !onCancel && !filled && 'text-faint-foreground')}
-      aria-label={action ?? (onCancel ? 'Save changes' : 'Send')}
-      onClick={() => void send()}
-      disabled={disabled || !filled}
-    >
-      {onCancel ? <><Check /> {action ?? 'Save'}</> : <ArrowUp />}
-    </Button>
+    <Hint label={onCancel ? null : 'Send'}>
+      <Button
+        type="button"
+        variant={onCancel || filled ? 'primary' : 'ghost'}
+        size={onCancel ? 'sm' : 'icon-sm'}
+        className={cn('composer-send', !onCancel && 'touch-face', !onCancel && !filled && 'text-faint-foreground')}
+        aria-label={action ?? (onCancel ? 'Save changes' : 'Send')}
+        onClick={() => void send()}
+        disabled={disabled || !filled}
+      >
+        {onCancel ? <><Check /> {action ?? 'Save'}</> : <ArrowUp />}
+      </Button>
+    </Hint>
   );
 
   return (

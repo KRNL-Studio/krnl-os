@@ -77,7 +77,7 @@ export function ProjectChat() {
   const trail: Crumb[] = isGeneral
     ? [project, { label: switcher('Chat') }]
     : [project, { label: 'Chat', to: base }, { icon: Hash, label: switcher(channel.name) }];
-  return <ChatView key={channel._id} channelId={channel._id} trail={trail} />;
+  return <ChatView key={channel._id} channelId={channel._id} trail={trail} name={isGeneral ? entry.project.name : undefined} />;
 }
 
 /** A project with no channel at all (its #general was deleted by hand on an old server). */
@@ -94,7 +94,6 @@ function NoChannels({ project, projectId, base }: { project: Crumb; projectId: I
     </div>
   );
 }
-
 
 type ChannelRow = { _id: Id<'channels'>; name: string; topic?: string; folderId?: Id<'folders'> };
 

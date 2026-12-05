@@ -68,4 +68,3 @@ export function ActionButton({ block }: { block: ActionButtonBlock }) {
     </div>
   );
 }
-

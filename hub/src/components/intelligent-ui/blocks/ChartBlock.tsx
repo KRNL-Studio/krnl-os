@@ -66,7 +66,6 @@ function Line({ data }: { data: ChartData }) {
             key={p.key}
             data-chart-point
             onMouseEnter={() => setHover(i)}
-            onFocus={() => setHover(i)}
             className="absolute top-0 flex h-full -translate-x-1/2 justify-center"
             style={{ left: `${x(i)}%`, width: `${Math.max(8, 100 / Math.max(n, 1))}%` }}
           >
