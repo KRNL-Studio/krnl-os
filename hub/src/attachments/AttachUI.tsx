@@ -11,6 +11,7 @@ import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
 import { openFile, savedMessage } from '@/lib/openFile';
 import { cn } from '@/lib/utils';
+import { useLocality } from '@/shell/locality';
 import { formatSize, isImage, type AttachedFile } from './files';
 import type { Upload, Uploads } from './useUploads';
 import './attachments.css';
@@ -233,6 +234,8 @@ export function AttachedFiles<F extends AttachedFile>({
   className?: string;
 }) {
   const open = useOpen();
+  // A local workspace has one person in it, so there is no "everyone" to delete it for.
+  const local = useLocality() === 'local';
   const [removing, setRemoving] = useState<F | null>(null);
   if (!files.length) return null;
   const pictures = files.filter((f) => isImage(f.contentType));
@@ -305,7 +308,11 @@ export function AttachedFiles<F extends AttachedFile>({
         open={removing !== null}
         onOpenChange={(open) => !open && setRemoving(null)}
         title={`Remove ${removing?.name ?? 'this file'}?`}
-        description="The file is deleted for everyone. This cannot be undone."
+        description={
+          local
+            ? 'The file is deleted. This cannot be undone.'
+            : 'The file is deleted for everyone. This cannot be undone.'
+        }
         confirmLabel="Remove file"
         destructive
         onConfirm={async () => {

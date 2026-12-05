@@ -204,6 +204,8 @@ export const Composer = forwardRef<
   const listId = useId();
 
   const filled = !!text.trim() || uploads.ready.length > 0;
+  // Ink only when a press would send: not while files still go up or one failed.
+  const ready = filled && filesSettled && !sendingFiles;
   // Why the send waits, where files hold it; otherwise the button's own name.
   const waitsFor = uploads.busy
     ? 'Wait for the files to upload'
@@ -214,12 +216,12 @@ export const Composer = forwardRef<
     <Hint label={waitsFor ?? (onCancel ? null : 'Send')}>
       <Button
         type="button"
-        variant={onCancel || filled ? 'primary' : 'ghost'}
+        variant={onCancel || ready ? 'primary' : 'ghost'}
         size={onCancel ? 'sm' : 'icon-sm'}
-        className={cn('composer-send', !onCancel && 'touch-face', !onCancel && !filled && 'text-faint-foreground')}
+        className={cn('composer-send', !onCancel && 'touch-face', !onCancel && !ready && 'text-faint-foreground')}
         aria-label={action ?? (onCancel ? 'Save changes' : 'Send')}
         onClick={() => void send()}
-        disabled={disabled || !filled || !filesSettled || sendingFiles}
+        disabled={disabled || !ready}
       >
         {onCancel ? <><Check /> {action ?? 'Save'}</> : <ArrowUp />}
       </Button>
