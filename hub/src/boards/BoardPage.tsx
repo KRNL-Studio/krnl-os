@@ -1,28 +1,26 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
-import { Archive, FileDown, ImageDown, LayoutTemplate, MessageSquare, MoreHorizontal, Play } from 'lucide-react';
+import { useNavigate, useParams, useSearchParams } from 'react-router';
+import { Archive, Ellipsis, FileDown, ImageDown, LayoutTemplate, MessageSquare, Play } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
-import { Empty, PageHeader } from '@/shell/PageHeader';
+import { Input } from '@/components/ui/input';
+import { Empty } from '@/components/ui/empty';
+import { Hint } from '@/components/Hint';
+import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { MenuPopup, type MenuItemSpec } from '@/components/ui/context-menu';
+import { PageHeader } from '@/shell/PageHeader';
+import { NotFound } from '@/shell/NotFound';
+import { useLocality } from '@/shell/locality';
 import { Avatar } from '@/shell/Avatar';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { useMentionables } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
+import { looksLikeId } from '@/lib/ids';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { outboxFor, toQueued, type QueuedOp } from '@/boards/outbox';
@@ -35,6 +33,8 @@ import type { ExportCanvas, ExportFormat, ExportWhich } from '@/boards/boardExpo
 import { BOARD_TEMPLATES } from '@/boards/templates';
 import { BoardComments } from '@/boards/BoardComments';
 import { useBoardPresence, type BoardActivity, type BoardPerson } from '@/boards/useBoardPresence';
+import { emptyBoardLine } from '@/boards/listModel';
+import './boards.css';
 
 type Msg = {
   atlas: 1;
@@ -69,7 +69,23 @@ async function sha256Hex(bytes: Uint8Array) {
 /** Each board gets a fresh page: its bookkeeping must not leak into the next. */
 export function BoardRoute() {
   const { boardId } = useParams();
+  // A link whose id has no board's shape is Not found at once, with no call (spec 3.18).
+  if (!looksLikeId(boardId)) return <BoardNotFound />;
   return <BoardPage key={boardId} />;
+}
+
+function BoardNotFound() {
+  const { projectId } = useParams();
+  const w = useWorkspace();
+  const base = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/boards`;
+  return (
+    <NotFound
+      kind="record"
+      noun="board"
+      parent={[homeCrumb(w, projectId), { label: 'Boards', to: base }]}
+      back={{ label: 'Back to boards', href: base }}
+    />
+  );
 }
 
 /**
@@ -121,6 +137,9 @@ function BoardPage() {
   // How many cards are selected on the canvas when Board actions opens: they can be downloaded on their own.
   const [picked, setPicked] = useState(0);
   const [exporting, setExporting] = useState(false);
+  // How many cards the canvas holds (its `cards` tell): none shows how to add one over it.
+  const [count, setCount] = useState<number | null>(null);
+  const hosted = useLocality() === 'hosted';
 
   // Bookkeeping for the snapshot rule.
   // Ops already handed to the canvas, by id, with their creation time. Entries at or
@@ -329,6 +348,7 @@ function BoardPage() {
         if (m.name === 'toast') toast(String(m.value));
         else if (m.name === 'ready') setReady(true);
         else if (m.name === 'presenting') setPresenting(!!m.value);
+        else if (m.name === 'cards') setCount(typeof m.value === 'number' ? m.value : null);
         else if (m.name === 'pointer') {
           const at = m.value as { x?: unknown; y?: unknown } | null;
           sendPresence(
@@ -541,17 +561,7 @@ function BoardPage() {
     [box],
   );
 
-  if (load === null) {
-    return (
-      <>
-        <PageHeader title="Not found" />
-        <Empty
-          title="This board is gone, or you cannot see it"
-          action={{ label: 'Back to boards', render: <Link to={base} /> }}
-        />
-      </>
-    );
-  }
+  if (load === null) return <BoardNotFound />;
 
   const command = (cmd: string) => {
     push('command', cmd);
@@ -589,6 +599,77 @@ function BoardPage() {
     }
   };
 
+  const openComments = (comments?.threads ?? []).filter((t) => !t.resolved).length;
+  const canEdit = !!load?.canEdit;
+  const actions: MenuItemSpec[] = [
+    {
+      id: 'comments',
+      label: openComments ? `Comments (${openComments} open)` : 'Comments',
+      icon: MessageSquare,
+      disabled: !ready || !comments,
+      onSelect: () => setTalk(''),
+    },
+    { separator: true },
+    { id: 'png', label: 'Download as PNG', icon: ImageDown, disabled: !ready || exporting, onSelect: () => void download('png', 'board') },
+    { id: 'pdf', label: 'Download as PDF', icon: FileDown, disabled: !ready || exporting, onSelect: () => void download('pdf', 'board') },
+    ...(picked > 0
+      ? [
+          { separator: true } as const,
+          { id: 'png-sel', label: 'Download selection as PNG', icon: ImageDown, disabled: !ready || exporting, onSelect: () => void download('png', 'selection') },
+          { id: 'pdf-sel', label: 'Download selection as PDF', icon: FileDown, disabled: !ready || exporting, onSelect: () => void download('pdf', 'selection') },
+        ]
+      : []),
+    ...(canEdit
+      ? [
+          { separator: true } as const,
+          {
+            id: 'template',
+            label: 'Insert template',
+            icon: LayoutTemplate,
+            disabled: !ready,
+            // A fresh copy each time: the canvas places it beside what is there (KOB-106). The board gets the keys
+            // back once the menu has closed, so Undo takes it straight off again.
+            items: BOARD_TEMPLATES.map((t) => ({
+              id: t.id,
+              label: t.name,
+              onSelect: () => {
+                push('template', t.make(t.name));
+                setTimeout(() => frame.current?.focus(), 0);
+              },
+            })),
+          },
+          { separator: true } as const,
+          {
+            id: 'archive',
+            label: 'Archive board',
+            icon: Archive,
+            onSelect: () => void archive(),
+          },
+        ]
+      : []),
+  ];
+
+  // Archived at once, with Undo (spec 3.11): restoring is the same update.
+  async function archive() {
+    try {
+      await update({ boardId: id, archived: true });
+      toast('Board archived', {
+        duration: 8000,
+        action: {
+          label: 'Undo',
+          onClick: () => void update({ boardId: id, archived: false }).catch((e) => toast.error(errorText(e))),
+        },
+      });
+      navigate(base);
+    } catch (e) {
+      toast.error(errorText(e));
+    }
+  }
+
+  const rename = () => {
+    if (name.trim() && name !== load?.name) void update({ boardId: id, name }).catch((err) => toast.error(errorText(err)));
+  };
+
   return (
     <div
       data-presenting={presenting || undefined}
@@ -600,138 +681,88 @@ function BoardPage() {
             homeCrumb(w, projectId),
             { label: 'Boards', to: base },
             {
+              // The board's name is its title (a board has no body heading, spec 4.4): changed here, saved on blur and Enter.
               label: (
-                <input
+                <Input
                   aria-label="Board name"
                   value={name}
-                  readOnly={!load?.canEdit}
+                  readOnly={!canEdit}
                   onChange={(e) => setName(e.target.value)}
-                  onBlur={() =>
-                    name.trim() &&
-                    name !== load?.name &&
-                    void update({ boardId: id, name }).catch((err) => toast.error(errorText(err)))
-                  }
+                  onBlur={rename}
                   onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
-                  className="w-full min-w-0 rounded bg-transparent font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="board-name h-7 w-auto max-w-80 min-w-12 truncate border-transparent bg-transparent px-1.5 text-sm font-medium field-sizing-content hover:border-border-strong read-only:hover:border-transparent"
                 />
               ),
+              whole: true,
             },
           ]}
-        >
-          <BoardPeople people={present} max={mobile ? 2 : 4} />
-          <Button size="sm" onClick={() => command('present')} disabled={!ready}>
-            <Play /> Present
-          </Button>
-          <DropdownMenu
-            onOpenChange={(open) => {
-              if (open)
-                setPicked((frame.current?.contentWindow as CanvasWindow | null)?.Atlas?.exportPicked?.().length ?? 0);
-            }}
-          >
-            <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="Board actions" />}>
-              <MoreHorizontal />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="min-w-60">
-              <DropdownMenuItem disabled={!ready || !comments} onClick={() => setTalk('')}>
-                <MessageSquare /> Comments
-                {comments && comments.threads.some((t) => !t.resolved) && (
-                  <span className="ml-auto text-xs text-muted-foreground">
-                    {comments.threads.filter((t) => !t.resolved).length} open
-                  </span>
-                )}
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem disabled={!ready || exporting} onClick={() => void download('png', 'board')}>
-                <ImageDown /> Download as PNG
-              </DropdownMenuItem>
-              <DropdownMenuItem disabled={!ready || exporting} onClick={() => void download('pdf', 'board')}>
-                <FileDown /> Download as PDF
-              </DropdownMenuItem>
-              {picked > 0 && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem disabled={!ready || exporting} onClick={() => void download('png', 'selection')}>
-                    <ImageDown /> Download selection as PNG
-                  </DropdownMenuItem>
-                  <DropdownMenuItem disabled={!ready || exporting} onClick={() => void download('pdf', 'selection')}>
-                    <FileDown /> Download selection as PDF
-                  </DropdownMenuItem>
-                </>
-              )}
-              {load?.canEdit && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuSub>
-                    <DropdownMenuSubTrigger disabled={!ready}>
-                      <LayoutTemplate /> Insert template
-                    </DropdownMenuSubTrigger>
-                    <DropdownMenuSubContent className="min-w-44">
-                      {BOARD_TEMPLATES.map((t) => (
-                        // A fresh copy each time: the canvas places it beside what is there (KOB-106). The board
-                        // gets the keys back once the menu has closed, so Undo takes it straight off again.
-                        <DropdownMenuItem
-                          key={t.id}
-                          onClick={() => {
-                            push('template', t.make(t.name));
-                            setTimeout(() => frame.current?.focus(), 0);
-                          }}
-                        >
-                          {t.name}
-                        </DropdownMenuItem>
-                      ))}
-                    </DropdownMenuSubContent>
-                  </DropdownMenuSub>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    variant="destructive"
-                    onClick={async () => {
-                      await update({ boardId: id, archived: true });
-                      toast.success('Board archived');
-                      navigate(base);
-                    }}
-                  >
-                    <Archive /> Archive board
-                  </DropdownMenuItem>
-                </>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </PageHeader>
+          actions={
+            <div className="flex shrink-0 items-center gap-1">
+              {hosted && <BoardPeople people={present} max={mobile ? 2 : 3} />}
+              <Hint label="Present">
+                <Button variant="ghost" size="sm" aria-label="Present" onClick={() => command('present')} disabled={!ready}>
+                  <Play aria-hidden />
+                  <span className="max-md:hidden">Present</span>
+                </Button>
+              </Hint>
+              <DropdownMenu
+                onOpenChange={(open) => {
+                  if (open)
+                    setPicked((frame.current?.contentWindow as CanvasWindow | null)?.Atlas?.exportPicked?.().length ?? 0);
+                }}
+              >
+                <Hint label="Board actions">
+                  <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="Board actions" />}>
+                    <Ellipsis aria-hidden />
+                  </DropdownMenuTrigger>
+                </Hint>
+                <MenuPopup items={actions} width="md" />
+              </DropdownMenu>
+            </div>
+          }
+        />
       )}
       {stuck && unsaved > 0 && !presenting && (
-        <p role="status" className="flex shrink-0 items-center gap-3 border-b px-3 py-2 text-xs text-muted-foreground">
-          {unsaved} {unsaved === 1 ? 'change is' : 'changes are'} not saved yet. They will be sent as soon as the
-          connection allows.
-          <Button size="sm" variant="outline" onClick={() => box.retry()}>
+        <div
+          role="status"
+          className="flex h-8 shrink-0 items-center gap-3 bg-raised px-4 text-xs text-muted-foreground"
+        >
+          <span className="min-w-0 flex-1 truncate">
+            {unsaved} {unsaved === 1 ? 'change' : 'changes'} not saved yet. They will send when the connection allows
+          </span>
+          <Button size="xs" variant="ghost" onClick={() => box.retry()}>
             Retry now
           </Button>
-        </p>
-      )}
-      {mobile && !presenting && (
-        <p className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">
-          {load?.canEdit
-            ? 'Swipe to pan · pinch to zoom · tap a card, then its text, to write'
-            : 'Swipe to pan · pinch to zoom · tap Present to read each card'}
-        </p>
-      )}
-      {load === undefined ? (
-        <p className="p-6 text-base text-muted-foreground">Opening…</p>
-      ) : (
-        <div className="relative min-h-0 w-full flex-1">
-          <iframe
-            key={id}
-            ref={frame}
-            title={`Board: ${load.name}`}
-            src="/canvas/index.html"
-            className="absolute inset-0 size-full border-0 bg-background"
-            onLoad={() => {
-              frameWindow.current = frame.current?.contentWindow ?? null;
-              frame.current?.focus();
-            }}
-          />
-          {!ready && <BoardPreview boardId={id} board={load.board} readonly={!load.canEdit} />}
         </div>
       )}
+      <div className="relative min-h-0 w-full flex-1">
+        {load === undefined ? (
+          // The canvas's own ground while the board loads: its final layout, with nothing on it yet.
+          <div data-slot="board-loading" aria-busy className="board-thumb absolute inset-0 bg-background">
+            <span className="sr-only">Loading the board</span>
+          </div>
+        ) : (
+          <>
+            <iframe
+              key={id}
+              ref={frame}
+              title={`Board: ${load.name}`}
+              src="/canvas/index.html"
+              className="absolute inset-0 size-full border-0 bg-background"
+              onLoad={() => {
+                frameWindow.current = frame.current?.contentWindow ?? null;
+                frame.current?.focus();
+              }}
+            />
+            {!ready && <BoardPreview boardId={id} board={load.board} readonly={!load.canEdit} />}
+            {ready && count === 0 && (
+              <div className="board-empty-over absolute inset-x-0 top-0">
+                <Empty line={emptyBoardLine({ canEdit, touch: mobile })} texture={false} />
+              </div>
+            )}
+          </>
+        )}
+      </div>
       {talk !== null && !presenting && (
         <BoardComments
           boardId={id}
@@ -758,41 +789,34 @@ function BoardPage() {
 }
 
 /**
- * Who is on the board now, you first, each named for a screen reader and on hover. Shown once someone else is. Each
- * is their avatar, as on every other screen; the strong colours are for their pointer and its name on the canvas.
+ * Who is on the board now, you first, each named for a screen reader and in a Hint. Shown once someone else is, and
+ * only in a hosted workspace (a local one has one person). Each is their avatar, as on every other screen; the strong
+ * colours are for their pointer and its name on the canvas.
  */
 function BoardPeople({ people, max }: { people: BoardPerson[]; max: number }) {
   if (people.length < 2) return null;
   const shown = people.slice(0, max);
-  const more = people.length - shown.length;
+  const rest = people.slice(max).map((p) => p.name);
   return (
-    <ul aria-label="On this board" className="mr-1 flex items-center -space-x-1.5">
+    <ul aria-label="On this board" className="mr-1 flex items-center -space-x-1">
       {shown.map((p) => {
         const label = p.me ? `${p.name} (you)` : p.name;
         return (
-          <li key={p.memberId} title={label} className="flex rounded-full border-2 border-background">
-            <Avatar name={p.name} size={24} />
-            <span className="sr-only">{label}</span>
-          </li>
+          <Hint key={p.memberId} label={label}>
+            <li className="flex rounded-full ring-2 ring-background">
+              <Avatar name={p.name} size="md" />
+              <span className="sr-only">{label}</span>
+            </li>
+          </Hint>
         );
       })}
-      {more > 0 && (
-        <li
-          title={people
-            .slice(max)
-            .map((p) => p.name)
-            .join(', ')}
-          className="grid size-7 place-items-center rounded-full border-2 border-background bg-muted text-2xs font-semibold text-muted-foreground"
-        >
-          <span aria-hidden>+{more}</span>
-          <span className="sr-only">
-            and{' '}
-            {people
-              .slice(max)
-              .map((p) => p.name)
-              .join(', ')}
-          </span>
-        </li>
+      {rest.length > 0 && (
+        <Hint label={rest.join(', ')}>
+          <li className="grid size-6 place-items-center rounded-full bg-fill-selected text-2xs font-medium text-muted-foreground tabular-nums ring-2 ring-background">
+            <span aria-hidden>+{rest.length}</span>
+            <span className="sr-only">and {rest.join(', ')}</span>
+          </li>
+        </Hint>
       )}
     </ul>
   );
