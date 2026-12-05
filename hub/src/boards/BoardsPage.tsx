@@ -133,7 +133,6 @@ export function BoardsPage() {
     { id: 'open', label: 'Open', icon: SquareArrowOutUpRight, onSelect: () => void navigate(`${base}/${b._id}`) },
     ...(canEdit && projectId && tree.folders.length
       ? [
-          { separator: true } as const,
           {
             id: 'move',
             label: 'Move to',
@@ -253,10 +252,11 @@ function BoardTile({
           {...dragProps({ kind: 'board', id: board._id, projectId: drag ?? '' }, !!drag)}
         >
           <BoardThumbnail cards={board.preview} className="h-35 border-b border-border" />
-          <span className="block px-3 pt-2 pb-2.5">
+          <span className="board-facts block px-3 pt-2 pb-2.5">
             <span className="block truncate text-sm font-medium text-foreground">{board.name}</span>
             <span className="mt-0.5 block truncate text-xs text-subtle-foreground tabular-nums">
-              {[folder, boardFacts(board.cards, board.updatedAt)].filter(Boolean).join(' · ')}            </span>
+              {[folder, boardFacts(board.cards, board.updatedAt)].filter(Boolean).join(' · ')}
+            </span>
           </span>
         </Link>
       </ContextMenu>

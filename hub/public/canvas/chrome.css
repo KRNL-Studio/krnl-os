@@ -416,6 +416,8 @@ body.presenting #keys, body.presenting #hint, body.presenting #find, body.presen
   #status [data-act='zoomOut'], #status [data-act='zoomIn'] { display: none; }
   /* The view bar is 52px tall on touch, so the tool bar clears it with a gap of 8. */
   #tools, body.dock-raised #tools { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 60px); }
+  /* Centred under the tool bar, so the two bars read as one stack rather than two loose ends. */
+  #status, body:not(.sidehidden) #status { right: auto; left: 50%; transform: translateX(-50%); }
   #overview { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 120px); }
 }
 @media (prefers-reduced-motion: reduce) {

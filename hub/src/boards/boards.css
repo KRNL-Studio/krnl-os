@@ -45,6 +45,18 @@
   .board-tile .board-more { opacity: 1; }
 }
 
+/* A phone: one card across with a shorter thumbnail, and the "⋯" (always shown, spec 3.1) is a quiet 44 px
+   button beside the name instead of a tile over the picture. */
+@media (max-width: 767px) {
+  .board-grid { gap: 12px; }
+  .board-grid [data-slot='board-thumb'] { height: 96px; }
+  .board-tile .board-more { top: auto; right: 2px; bottom: 5px; opacity: 1; }
+  .board-tile .board-more button { background: transparent; box-shadow: none; }
+  .board-facts { padding-right: 48px; }
+  /* The board's name in the header reads as the phone title (15/600) and is edited in place. */
+  .board-name { font-weight: 600; max-width: 60vw; }
+}
+
 /* An empty board: the line over the canvas, which takes every press itself. */
 .board-empty-over {
   pointer-events: none;

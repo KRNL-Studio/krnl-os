@@ -333,13 +333,7 @@
     height: var(--visual-h, 100dvh);
     padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   }
-  /* Two cards across a phone, with shorter thumbnails, so a list of boards is not one long column. */
-  .board-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
-  .board-grid [data-slot='board-thumb'] { height: 96px; }
-  /* Touch has no hover: the "⋯" always shows, as a row's does (spec 3.1). */
-  .board-tile .board-more { opacity: 1; }
-  /* The board's name in the header reads as the phone title (15/600) and is edited in place. */
-  .board-name { font-weight: 600; max-width: 60vw; }
+  /* The boards list on a phone is in boards.css, after the grid it changes. */
 }
 
 /* == owner: S1 inbox == */

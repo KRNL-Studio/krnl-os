@@ -690,7 +690,7 @@ function BoardPage() {
                   onChange={(e) => setName(e.target.value)}
                   onBlur={rename}
                   onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
-                  className="board-name h-7 w-auto max-w-80 min-w-12 truncate border-transparent bg-transparent px-1.5 text-sm font-medium field-sizing-content hover:border-border-strong read-only:hover:border-transparent"
+                  className="board-name -ml-1.5 h-7 w-auto max-w-80 min-w-12 truncate border-transparent bg-transparent px-1.5 text-sm font-medium field-sizing-content hover:border-border-strong read-only:hover:border-transparent"
                 />
               ),
               whole: true,
@@ -699,12 +699,11 @@ function BoardPage() {
           actions={
             <div className="flex shrink-0 items-center gap-1">
               {hosted && <BoardPeople people={present} max={mobile ? 2 : 3} />}
-              <Hint label="Present">
-                <Button variant="ghost" size="sm" aria-label="Present" onClick={() => command('present')} disabled={!ready}>
-                  <Play aria-hidden />
-                  <span className="max-md:hidden">Present</span>
-                </Button>
-              </Hint>
+              {/* Labelled on a computer, an icon on a phone (which shows no hints). */}
+              <Button variant="ghost" size="sm" aria-label="Present" onClick={() => command('present')} disabled={!ready}>
+                <Play aria-hidden />
+                <span className="max-md:hidden">Present</span>
+              </Button>
               <DropdownMenu
                 onOpenChange={(open) => {
                   if (open)

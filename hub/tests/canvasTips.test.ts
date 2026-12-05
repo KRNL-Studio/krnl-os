@@ -40,6 +40,43 @@ describe('a hint over a board control', () => {
   });
 });
 
+type Place = (v: { width: number; side: number; tools: number; status: number }) => { left: number; raised: boolean };
+function loadDock(): { place: Place } {
+  const noop = () => {};
+  const context = {
+    window: {} as Record<string, unknown>,
+    document: { readyState: 'complete', body: {}, getElementById: () => null },
+    addEventListener: noop,
+    requestAnimationFrame: () => 1,
+    MutationObserver: class {
+      observe() {}
+    },
+  };
+  vm.runInNewContext(read('../public/canvas/dock.js'), context);
+  return context.window.Dock as { place: Place };
+}
+
+describe('where the tool bar docks', () => {
+  const { place } = loadDock();
+
+  it('sits centred under the canvas when the view bar leaves room', () => {
+    expect(place({ width: 1600, side: 0, tools: 400, status: 300 })).toEqual({ left: 600, raised: false });
+  });
+
+  it('slides left of the view bar, 8 px clear, when the middle would touch it', () => {
+    // The view bar starts at 1192 - 12 - 486 = 694, so the tool bar ends at 686.
+    expect(place({ width: 1192, side: 0, tools: 404, status: 486 })).toEqual({ left: 282, raised: false });
+  });
+
+  it('rises above the view bar, centred in what the inspector leaves, when both do not fit in a line', () => {
+    expect(place({ width: 1192, side: 320, tools: 404, status: 486 })).toEqual({ left: 234, raised: true });
+  });
+
+  it('keeps to the middle when the view bar is hidden', () => {
+    expect(place({ width: 1000, side: 0, tools: 400, status: 0 })).toEqual({ left: 300, raised: false });
+  });
+});
+
 describe("the board's controls", () => {
   it('carry data-tip, never a title', () => {
     for (const file of ['index.html', 'app.js', 'present.js', 'selbar.js']) {
