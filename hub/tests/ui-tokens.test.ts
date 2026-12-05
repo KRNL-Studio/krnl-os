@@ -140,10 +140,13 @@ describe('the shared primitives', () => {
     expect(primary).toContain('bg-foreground');
     expect(primary).not.toContain('primary-fill');
     expect(buttonVariants()).toBe(primary);
-    expect(buttonVariants({ variant: 'default' })).toBe(primary);
     expect(buttonVariants({ variant: 'attention' })).toContain('bg-primary-fill');
-    expect(buttonVariants({ variant: 'outline' })).toBe(buttonVariants({ variant: 'secondary' }));
-    expect(buttonVariants({ variant: 'destructive' })).toBe(buttonVariants({ variant: 'danger' }));
+    // The wave 2 shims are gone (spec 8, wave 5): the old names draw nothing of their own.
+    for (const old of ['default', 'outline', 'destructive']) {
+      expect(buttonVariants({ variant: old as 'primary' })).not.toContain('bg-foreground');
+      expect(buttonVariants({ variant: old as 'primary' })).not.toContain('bg-fill-hover');
+      expect(buttonVariants({ variant: old as 'primary' })).not.toContain('bg-danger-bg');
+    }
     expect(buttonVariants({ variant: 'ghost' })).toContain('hover:bg-fill-hover');
     expect(buttonVariants()).not.toMatch(/translate-y/);
   });
@@ -154,14 +157,13 @@ describe('the shared primitives', () => {
       expect(kbd).toContain(`group-data-filled/button:${cls}`);
     }
     const button = ui.find((f) => f.name === 'button.tsx')!.text;
-    expect(button).toMatch(/new Set<string>\(\["primary", "default", "attention"\]\)/);
+    expect(button).toMatch(/new Set<string>\(\["primary", "attention"\]\)/);
     expect(button).toContain('data-filled=');
     expect(buttonVariants()).toContain('group/button');
   });
 
   it('avatars land on 16, 20, 24 or 32', () => {
     expect([avatarPx('xs'), avatarPx('sm'), avatarPx('md'), avatarPx('lg')]).toEqual([16, 20, 24, 32]);
-    expect([16, 18, 20, 22, 24, 26, 28, 30, 32].map(avatarPx)).toEqual([16, 20, 20, 24, 24, 24, 32, 32, 32]);
   });
 });
 

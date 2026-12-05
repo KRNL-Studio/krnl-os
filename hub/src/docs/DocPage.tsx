@@ -245,24 +245,27 @@ function DocumentPage() {
     const deletable = canEdit && !doc.databaseRowId && !doc.databaseTemplateId && mayDeleteForever(w, doc.createdBy);
     return (
       <>
-        <PageHeader trail={[...knowledge, { label: normalizeTitle(doc.title) }]}>
-          {deletable && (
-            <DropdownMenu>
-              <Hint label="Page actions">
-                <DropdownMenuTrigger
-                  render={<Button variant="ghost" size="icon-sm" aria-label="Page actions" className="max-sm:size-11" />}
-                >
-                  <MoreHorizontal />
-                </DropdownMenuTrigger>
-              </Hint>
-              <DropdownMenuContent align="end" width="sm">
-                <DropdownMenuItem variant="destructive" onClick={() => setDeleteOpen(true)}>
-                  <Trash2 /> Delete forever
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
-        </PageHeader>
+        <PageHeader
+          trail={[...knowledge, { label: normalizeTitle(doc.title) }]}
+          actions={
+            deletable && (
+              <DropdownMenu>
+                <Hint label="Page actions">
+                  <DropdownMenuTrigger
+                    render={<Button variant="ghost" size="icon-sm" aria-label="Page actions" className="max-sm:size-11" />}
+                  >
+                    <MoreHorizontal />
+                  </DropdownMenuTrigger>
+                </Hint>
+                <DropdownMenuContent align="end" width="sm">
+                  <DropdownMenuItem variant="destructive" onClick={() => setDeleteOpen(true)}>
+                    <Trash2 /> Delete forever
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )
+          }
+        />
         <div className="relative flex-1">
           <Empty
             line="This page is archived"
@@ -407,99 +410,105 @@ function DocumentPage() {
 
   return (
     <div className="flex min-h-full flex-col">
-      <PageHeader headless trail={trail}>
-        {/* Last edited, short, in text-3; who and when exactly are in the Hint (spec 7, Doc page). */}
-        <Hint label={`${editorName ? `Edited by ${editorName}, ` : ''}${fullTime(doc.updatedAt)}`}>
-          <span className="hidden min-w-0 truncate text-xs text-subtle-foreground tabular-nums md:inline">
-            Edited {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
-          </span>
-        </Hint>
-        {requestable && (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="hidden sm:inline-flex"
-            disabled={busy}
-            onClick={() => void requestReview()}
-          >
-            <Send />
-            Request review
-          </Button>
-        )}
-        <Hint label={(mobile ? sheetOpen : panelOpen) ? 'Hide panel' : 'Show panel'}>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label="Panel"
-            aria-pressed={mobile ? sheetOpen : panelOpen}
-            onClick={togglePanel}
-            className="aria-pressed:bg-fill-selected aria-pressed:text-foreground max-sm:size-11"
-          >
-            <PanelRight />
-          </Button>
-        </Hint>
-        <DropdownMenu>
-          <Hint label="Page actions">
-            <DropdownMenuTrigger
-              render={<Button variant="ghost" size="icon-sm" aria-label="Page actions" className="max-sm:size-11" />}
-            >
-              <MoreHorizontal />
-            </DropdownMenuTrigger>
-          </Hint>
-          <DropdownMenuContent align="end" width="md">
-            <DropdownMenuGroup>
-              <DropdownMenuLabel>Font</DropdownMenuLabel>
-              <DropdownMenuRadioGroup
-                value={doc.font ?? 'default'}
-                onValueChange={(font) => {
-                  update({ docId: doc._id, font: font as 'default' | 'sans' | 'serif' }).catch((error) =>
-                    toast.error(errorText(error)),
-                  );
-                }}
-              >
-                {(
-                  [
-                    ['default', 'Default', 'var(--font-display)'],
-                    ['sans', 'Sans', 'var(--font-sans)'],
-                    ['serif', 'Serif', "'Source Serif 4 Variable', Georgia, serif"],
-                  ] as const
-                ).map(([value, label, family]) => (
-                  <DropdownMenuRadioItem key={value} value={value} disabled={!canEdit} style={{ fontFamily: family }}>
-                    {label}
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-            </DropdownMenuGroup>
-            <DropdownMenuSeparator />
+      <PageHeader
+        headless
+        trail={trail}
+        actions={
+          <>
+            {/* Last edited, short, in text-3; who and when exactly are in the Hint (spec 7, Doc page). */}
+            <Hint label={`${editorName ? `Edited by ${editorName}, ` : ''}${fullTime(doc.updatedAt)}`}>
+              <span className="hidden min-w-0 truncate text-xs text-subtle-foreground tabular-nums md:inline">
+                Edited {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
+              </span>
+            </Hint>
             {requestable && (
-              <DropdownMenuItem className="sm:hidden" disabled={busy} onClick={() => void requestReview()}>
-                <Send /> Request review
-              </DropdownMenuItem>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="hidden sm:inline-flex"
+                disabled={busy}
+                onClick={() => void requestReview()}
+              >
+                <Send />
+                Request review
+              </Button>
             )}
-            <DropdownMenuItem onClick={() => setSettingsOpen(true)}>
-              <Settings2 /> Page settings
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem disabled={busy} onClick={() => void exportMarkdown(true)}>
-              <Copy /> Copy as Markdown
-            </DropdownMenuItem>
-            <DropdownMenuItem disabled={busy} onClick={() => void exportMarkdown(false)}>
-              <Download /> Download Markdown
-            </DropdownMenuItem>
-            <DropdownMenuItem disabled={busy} onClick={() => void exportJson()}>
-              <Download /> Download JSON
-            </DropdownMenuItem>
-            {canEdit && (
-              <>
+            <Hint label={(mobile ? sheetOpen : panelOpen) ? 'Hide panel' : 'Show panel'}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Panel"
+                aria-pressed={mobile ? sheetOpen : panelOpen}
+                onClick={togglePanel}
+                className="aria-pressed:bg-fill-selected aria-pressed:text-foreground max-sm:size-11"
+              >
+                <PanelRight />
+              </Button>
+            </Hint>
+            <DropdownMenu>
+              <Hint label="Page actions">
+                <DropdownMenuTrigger
+                  render={<Button variant="ghost" size="icon-sm" aria-label="Page actions" className="max-sm:size-11" />}
+                >
+                  <MoreHorizontal />
+                </DropdownMenuTrigger>
+              </Hint>
+              <DropdownMenuContent align="end" width="md">
+                <DropdownMenuGroup>
+                  <DropdownMenuLabel>Font</DropdownMenuLabel>
+                  <DropdownMenuRadioGroup
+                    value={doc.font ?? 'default'}
+                    onValueChange={(font) => {
+                      update({ docId: doc._id, font: font as 'default' | 'sans' | 'serif' }).catch((error) =>
+                        toast.error(errorText(error)),
+                      );
+                    }}
+                  >
+                    {(
+                      [
+                        ['default', 'Default', 'var(--font-display)'],
+                        ['sans', 'Sans', 'var(--font-sans)'],
+                        ['serif', 'Serif', "'Source Serif 4 Variable', Georgia, serif"],
+                      ] as const
+                    ).map(([value, label, family]) => (
+                      <DropdownMenuRadioItem key={value} value={value} disabled={!canEdit} style={{ fontFamily: family }}>
+                        {label}
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuGroup>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem disabled={busy} onClick={() => void archive()}>
-                  <Archive /> Archive page
+                {requestable && (
+                  <DropdownMenuItem className="sm:hidden" disabled={busy} onClick={() => void requestReview()}>
+                    <Send /> Request review
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem onClick={() => setSettingsOpen(true)}>
+                  <Settings2 /> Page settings
                 </DropdownMenuItem>
-              </>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </PageHeader>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem disabled={busy} onClick={() => void exportMarkdown(true)}>
+                  <Copy /> Copy as Markdown
+                </DropdownMenuItem>
+                <DropdownMenuItem disabled={busy} onClick={() => void exportMarkdown(false)}>
+                  <Download /> Download Markdown
+                </DropdownMenuItem>
+                <DropdownMenuItem disabled={busy} onClick={() => void exportJson()}>
+                  <Download /> Download JSON
+                </DropdownMenuItem>
+                {canEdit && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem disabled={busy} onClick={() => void archive()}>
+                      <Archive /> Archive page
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </>
+        }
+      />
       <div className="flex min-w-0 flex-1 items-start">
         <div data-doc-font={doc.font ?? 'default'} className="min-w-0 flex-1 pt-6 pb-24 sm:pt-12 max-sm:pb-32">
           <article className="mx-auto w-full max-w-[828px] min-w-0">

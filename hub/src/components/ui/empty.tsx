@@ -14,8 +14,6 @@ import './states.css';
  * A full-panel empty (the default) carries the texture (5.2): the field covers the panel body from its top edge to
  * 160 px above the line, the full width of the panel, so it composes with its origin beyond the panel's top right
  * as every other field does. An empty inside a section passes `texture={false}`: it sits 96 px down, with no field.
- *
- * The old title-and-paragraph Empty is `LegacyEmpty` in shell/PageHeader.tsx until wave 5.
  */
 export type EmptyAction = {
   label: string;

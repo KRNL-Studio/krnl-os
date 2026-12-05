@@ -54,7 +54,7 @@ export function DeleteForeverDialog({
         if (!busy) onOpenChange(next);
       }}
     >
-      <AlertDialogContent className="sm:max-w-md" initialFocus={cancel}>
+      <AlertDialogContent initialFocus={cancel}>
         {open && (
           <Confirm
             target={target}
@@ -233,7 +233,7 @@ function Confirm({
           {preview === null || refused ? 'Close' : 'Cancel'}
         </AlertDialogCancel>
         {preview && !refused && (
-          <Button type="submit" variant="destructive" disabled={!matches || busy}>
+          <Button type="submit" variant="danger" disabled={!matches || busy}>
             {busy ? 'Deleting…' : resuming ? 'Finish deleting' : 'Delete forever'}
           </Button>
         )}

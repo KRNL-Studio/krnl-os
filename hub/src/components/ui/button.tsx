@@ -25,10 +25,6 @@ const buttonVariants = cva(
           "text-muted-foreground hover:bg-fill-hover hover:text-foreground active:bg-fill-pressed aria-expanded:bg-fill-selected aria-expanded:text-foreground data-disabled:hover:bg-transparent data-disabled:hover:text-muted-foreground data-disabled:active:bg-transparent",
         danger,
         link: "text-foreground underline-offset-4 hover:underline",
-        // Old names, kept until wave 5 moves every caller: default is primary, outline is secondary, destructive is danger.
-        default: primary,
-        outline: secondary,
-        destructive: danger,
       },
       size: {
         default:
@@ -49,7 +45,7 @@ const buttonVariants = cva(
   }
 )
 
-const FILLED = new Set<string>(["primary", "default", "attention"])
+const FILLED = new Set<string>(["primary", "attention"])
 
 function Button({
   className,

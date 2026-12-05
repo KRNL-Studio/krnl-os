@@ -6,16 +6,9 @@ import { hueOf } from '@/lib/identity';
 export const AVATAR_PX = { xs: 16, sm: 20, md: 24, lg: 32 } as const;
 export type AvatarSize = keyof typeof AVATAR_PX;
 
-/**
- * A size in pixels from older callers lands on the nearest of the four, so rows stop drifting between 18, 22, 26
- * and 30 px. Wave 5 moves every caller to the names and drops the numbers.
- */
-export function avatarPx(size: AvatarSize | number): number {
-  if (typeof size === 'string') return AVATAR_PX[size];
-  if (size <= 17) return 16;
-  if (size <= 21) return 20;
-  if (size <= 27) return 24;
-  return 32;
+/** An avatar's side in pixels. Sizes are names only, so rows never drift between 18, 22, 26 and 30 px again. */
+export function avatarPx(size: AvatarSize): number {
+  return AVATAR_PX[size];
 }
 
 /**
@@ -32,7 +25,7 @@ export function Avatar({
   name: string;
   url?: string;
   agent?: boolean;
-  size?: AvatarSize | number;
+  size?: AvatarSize;
   className?: string;
 }) {
   const px = avatarPx(size);

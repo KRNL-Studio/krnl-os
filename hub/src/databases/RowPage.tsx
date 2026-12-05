@@ -403,10 +403,13 @@ export function RowContent({
           { label: database.name, to: base },
           { label: titleText || 'Untitled', to: titleLink },
         ]}
-      >
-        {stepper}
-        {data.canEdit && <RowMenu databaseId={databaseId} row={row} />}
-      </PageHeader>
+        actions={
+          <>
+            {stepper}
+            {data.canEdit && <RowMenu databaseId={databaseId} row={row} />}
+          </>
+        }
+      />
       {notice && (
         <p role="alert" className="mx-auto max-w-6xl px-5 pt-3 text-base text-danger-fg">
           {notice}

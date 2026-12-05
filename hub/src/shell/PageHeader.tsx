@@ -15,8 +15,6 @@ export type PageHeaderProps = {
   actions?: React.ReactNode;
   /** The chips row under the header, shown only while a filter is set. */
   chips?: React.ReactNode;
-  /** Shim until wave 5: children are the actions. */
-  children?: React.ReactNode;
   /** Old: a page with no trail shows `title` alone. New pages pass a one-crumb trail. */
   title?: React.ReactNode;
   /** The heading is in the page body: the header shows the crumbs only. */
@@ -47,7 +45,7 @@ function useScrolled() {
  * offers the way back to the sidebar. On a phone it is 52 px under the safe area, with the trail as a back arrow
  * and the title (mobile.css).
  */
-export function PageHeader({ trail, title, headless, actions, chips, children }: PageHeaderProps) {
+export function PageHeader({ trail, title, headless, actions, chips }: PageHeaderProps) {
   const items: Crumb[] = trail?.length ? trail : [{ label: title }];
   const sidebar = useOptionalSidebar();
   const { platform, lights } = useTitleBar();
@@ -81,10 +79,9 @@ export function PageHeader({ trail, title, headless, actions, chips, children }:
           {phoneMenu && <SidebarTrigger className="hidden max-md:inline-flex" aria-label="Open navigation" />}
           <Breadcrumb items={items} headless={headless} />
           <div className="min-w-4 flex-1 self-stretch" />
-          {(actions || children) && (
+          {actions && (
             <div data-header-actions className="flex shrink-0 items-center gap-1">
               {actions}
-              {children}
             </div>
           )}
         </header>
@@ -152,36 +149,3 @@ export function PageSection({
     </section>
   );
 }
-
-/** A button under an empty state. It is an outline button unless `main` asks for the screen's one orange move. */
-export type EmptyAction = Omit<React.ComponentProps<typeof Button>, 'variant' | 'size' | 'children'> & {
-  label: React.ReactNode;
-  /** Only when nothing else on the screen is the main move: most screens already have it in the header. */
-  main?: boolean;
-};
-
-/**
- * The old empty state, a title and a paragraph. New screens use `Empty` from @/components/ui/empty (one line). Kept,
- * and also exported as `Empty`, until wave 5 moves every caller.
- */
-export function LegacyEmpty({ title, children, action }: { title: string; children?: React.ReactNode; action?: EmptyAction | (EmptyAction | false | null | undefined)[] | false | null }) {
-  const actions = (Array.isArray(action) ? action : [action]).filter((a): a is EmptyAction => !!a);
-  return (
-    <div className="animate-rise mx-auto flex max-w-sm flex-col items-center px-4 py-20 text-center">
-      <p className="text-md font-medium">{title}</p>
-      {children && <p className="mt-1.5 text-sm text-muted-foreground">{children}</p>}
-      {actions.length > 0 && (
-        <div className="mt-5 flex flex-wrap justify-center gap-2">
-          {actions.map(({ label, main, ...props }, i) => (
-            <Button key={i} variant={main ? 'default' : 'outline'} {...props}>
-              {label}
-            </Button>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** @deprecated The old name of LegacyEmpty, until wave 5. */
-export const Empty = LegacyEmpty;
