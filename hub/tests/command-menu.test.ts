@@ -9,7 +9,12 @@ import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 import type { Perms } from '../src/shell/access';
 
 vi.stubGlobal('navigator', { platform: 'Linux x86_64', userAgent: 'test', clipboard: undefined });
-vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation: () => async () => '', useConvex: () => ({}) }));
+// The client answers nothing yet: App Pages ask whether the core has them, and wait.
+vi.mock('../src/backend/react', () => ({
+  useQuery: () => undefined,
+  useMutation: () => async () => '',
+  useConvex: () => ({ subscribe: () => () => {}, current: () => ({ value: undefined, error: null, loaded: false }) }),
+}));
 
 const { CommandMenu } = await import('../src/shell/CommandMenu');
 const { ShortcutSheet } = await import('../src/shell/ShortcutSheet');
