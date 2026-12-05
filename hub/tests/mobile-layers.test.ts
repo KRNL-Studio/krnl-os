@@ -51,4 +51,14 @@ describe('phone rules for every control of a kind', () => {
     );
     expect(loose.map((r) => `${r.selector} {${r.body}}`)).toEqual([]);
   });
+
+  it('let a dialog that pads its own parts keep them flush with the sheet (gate 5)', () => {
+    // The sheet's 24 20 padding is unlayered, so it beat New issue's `p-0`: its footer sat 40 px in and 20 px up.
+    const all = rules(css);
+    const sheet = all.find((r) => r.selector === "[data-slot='dialog-content']" && /padding:/.test(r.body));
+    expect(sheet).toBeDefined();
+    const flush = all.find((r) => r.selector === "[data-slot='dialog-content'].p-0");
+    expect(flush?.body).toMatch(/padding:\s*0 0 env\(safe-area-inset-bottom\)/);
+    expect(all.indexOf(flush!)).toBeGreaterThan(all.indexOf(sheet!));
+  });
 });

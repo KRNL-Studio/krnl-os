@@ -128,6 +128,11 @@
     overscroll-behavior: contain;
     overflow-wrap: anywhere;
   }
+  /* A dialog that pads its own parts (p-0: New issue, triage, the shortcut sheet) keeps them flush with the sheet's
+     edges, so its separators span the sheet and its footer sits on the safe area, not 20 px above it. */
+  [data-slot='dialog-content'].p-0 { padding: 0 0 env(safe-area-inset-bottom); }
+  /* Its 44 px close centres on the title's line (16 px down), not 22 px under it. */
+  [data-slot='dialog-content'].p-0 > [data-slot='dialog-close'] { top: 2px; right: 4px; }
   /* Room for the close button in the corner. A question (AlertDialog) has none, so its text spans the sheet. */
   [data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 36px; }
   [data-slot='dialog-title'] { line-height: 1.4; }
