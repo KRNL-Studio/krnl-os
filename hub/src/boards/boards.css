@@ -1,0 +1,51 @@
+/* The boards list (docs/design/kernel-ui-spec.md 7, Boards): a grid of cards at least 240 px wide, each a
+   140 px thumbnail on --raised with the board's dot grid, then its name and one line of facts. */
+
+.board-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 16px;
+}
+
+.board-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--background);
+  transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard);
+}
+.board-card:hover,
+.board-tile[data-picked] .board-card {
+  border-color: var(--border-strong);
+  transition-duration: 0s;
+}
+.board-tile[data-picked] .board-card { background: var(--fill-selected); }
+.board-card:hover .board-thumb { background-color: var(--fill-hover); }
+
+/* The canvas small: the board's own dot grid on the raised ground. */
+.board-thumb {
+  background-color: var(--raised);
+  background-image: radial-gradient(color-mix(in oklch, var(--foreground) 12%, transparent) 1px, transparent 1.2px);
+  background-size: 12px 12px;
+  background-position: 6px 6px;
+}
+
+/* The tick box and the "⋯" sit over the thumbnail: shown on hover or focus, and every tick box while any is ticked. */
+.board-tile .board-over {
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+.board-tile:hover .board-over,
+.board-tile:focus-within .board-over,
+.board-grid[data-selecting] .board-select,
+.board-tile .board-over[data-open] {
+  opacity: 1;
+  transition-duration: 0s;
+}
+@media (hover: none) {
+  .board-tile .board-more { opacity: 1; }
+}
+
+/* An empty board: the line over the canvas, which takes every press itself. */
+.board-empty-over {
+  pointer-events: none;
+}
