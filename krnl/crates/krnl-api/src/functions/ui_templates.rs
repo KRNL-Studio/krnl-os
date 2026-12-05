@@ -49,7 +49,8 @@ use super::{fields, str_of, Functions, Run};
 use crate::access::{access, require_member, Level};
 use crate::rpc::Ctx;
 
-pub const FUNCTIONS: Functions = &[("templates:install", Run::Mutation(install_rpc))];
+pub const FUNCTIONS: Functions =
+    &[("templates:install", Run::Mutation(install_rpc)), ("templates:list", Run::Query(list_rpc))];
 
 // v1 is byte for byte as first shipped (its digest is every v1 install's), so its replays keep working.
 const BURN_TRACKER_V1: &str = include_str!("ui_templates/burn_tracker_v1.json");
@@ -2007,4 +2008,41 @@ fn install_rpc(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             slug: a.slug,
         },
     )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListArgs {
+    workspace_id: String,
+}
+
+/// The built-in templates a member can install, each at its latest version: what `templates:install` takes as
+/// `template`, with the name, description and what an install makes, for the UI's "New App Page" menu.
+pub(crate) fn latest_built_in() -> Vec<Value> {
+    let mut out: Vec<Value> = vec![];
+    for name in BUILT_IN {
+        let bundle = built_in(name).expect("a built-in template");
+        let key = bundle["key"].as_str().unwrap_or_default().to_owned();
+        let count = |k: &str| bundle.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+        let entry = json!({ "template": name, "key": key, "version": bundle["version"], "name": bundle["name"],
+                            "description": bundle["description"], "databases": count("databases"),
+                            "widgets": count("widgets"), "pages": count("pages") });
+        // BUILT_IN lists each key's versions oldest first, so a later one takes the earlier one's place.
+        match out.iter_mut().find(|t| t["key"] == json!(key)) {
+            Some(t) => *t = entry,
+            None => out.push(entry),
+        }
+    }
+    out
+}
+
+fn list_rpc(ctx: &Ctx, r: &Read, a: Value) -> crate::rpc::Reply {
+    let a: ListArgs = args(a)?;
+    id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
+    let listed = match crate::access::member_of(ctx, r, &a.workspace_id)? {
+        Some(_) => latest_built_in(),
+        None => vec![],
+    };
+    // The built-in templates are the same for every member: nothing here is any one row's to hide.
+    Ok(Visible::<Value>::empty().map(|_| Value::Array(listed)))
 }

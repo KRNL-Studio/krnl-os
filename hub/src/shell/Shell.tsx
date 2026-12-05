@@ -27,6 +27,7 @@ import {
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { PresenceProvider } from './presence';
+import { NewAppPageDialog, type AppPagePlace } from '@/appPages/NewAppPageDialog';
 import {
   Sidebar,
   SidebarContent,
@@ -150,6 +151,8 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+  // A new App Page goes to the project being looked at, as Knowledge's own "New" does.
+  const [appPage, setAppPage] = useState<AppPagePlace | null>(null);
   useEffect(() => listenForDesktopMenu(
     () => { void navigate(`/w/${workspaceId}/settings`); },
     () => { if (!modalOpen()) setPaletteOpen(true); },
@@ -173,6 +176,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
         if (!local) setInvite(true);
       },
       openShortcuts: () => setShortcuts(true),
+      newAppPage: (place: AppPagePlace = {}) => setAppPage(place),
     }),
     [local],
   );
@@ -206,11 +210,16 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
             onOpenChange={setPaletteOpen}
             onNewProject={() => setNewProject(true)}
             onInvite={actions.invite}
+            onNewAppPage={() => {
+              const here = /\/p\/([^/]+)/.exec(pathname)?.[1];
+              setAppPage(here ? { projectId: here } : {});
+            }}
           />
         </SidebarProvider>
         <NewProjectDialog open={newProject} onOpenChange={setNewProject} />
         {!local && <InviteDialog open={invite} onOpenChange={setInvite} />}
         <ShortcutSheet open={shortcuts} onOpenChange={setShortcuts} />
+        <NewAppPageDialog open={!!appPage} onOpenChange={(o) => !o && setAppPage(null)} place={appPage ?? {}} />
         <Suspense fallback={null}>
           <KnowledgeWebMcp key={data.workspace._id} />
         </Suspense>

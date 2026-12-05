@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useNavigate, useParams } from 'react-router';
-import { ChevronDown, CircleDot, Database, FileText, FolderInput, FolderPlus, Hash, Link2, Lock, Plus, Waypoints } from 'lucide-react';
+import { AppWindow, ChevronDown, CircleDot, Database, FileText, FolderInput, FolderPlus, Hash, Link2, Lock, Plus, Waypoints } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -18,7 +18,7 @@ import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { NotFound } from '@/shell/NotFound';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
-import { useCan, useProject, useWorkspace } from '@/shell/workspace';
+import { useCan, useProject, useShellActions, useWorkspace } from '@/shell/workspace';
 import { NewIssueDialog } from '@/issues/NewIssue';
 import { NewChannel } from '@/chat/ChatPage';
 import { DocStatusTag } from '@/knowledge/DocBadges';
@@ -27,6 +27,8 @@ import { errorText } from '@/lib/errors';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { ItemsBar, type Picked } from '@/components/ItemsBar';
 import { FolderNameDialog, folderMoveItems, useFolderActions } from './FolderUI';
+import { appPageUrl } from '@/appPages/core';
+import { useAppPages, useAppPagesAvailable } from '@/appPages/useAppPages';
 import { dragRef, parseRef, useCanOrganise, useDropItem, useFileItem, useFolders, type ItemKind } from './model';
 
 type Filed = { kind: ItemKind; id: string; folderId: Id<'folders'>; title: string; key?: string; status?: string; icon?: string; updatedAt?: number; rowCount?: number; docType?: string };
@@ -66,6 +68,10 @@ export function FolderPage() {
     docs: useCan('docs', 'edit', projectId),
     boards: useCan('boards', 'edit', projectId),
   };
+  // The folder's App Pages, pinned first. None on a backend without them, and "App page…" only where one can be made.
+  const appPages = useAppPages(w.workspace._id, projectId, { folderId: folderId ?? null });
+  const { newAppPage } = useShellActions();
+  const appPagesHere = useAppPagesAvailable(can.docs ? w.workspace._id : undefined);
   const late = useSkeletonDelay(contents === undefined);
   const knowledge = { label: 'Knowledge', to: `${base}/docs` };
   if (!folder) return <NotFound kind="record" noun="folder" parent={[homeCrumb(w, entry.project._id), knowledge]} back={{ label: 'Go to Knowledge', href: `${base}/docs` }} />;
@@ -94,6 +100,7 @@ export function FolderPage() {
       ? [
           { id: 'page', label: 'Page', icon: FileText, onSelect: () => void newThing('doc') },
           { id: 'database', label: 'Database', icon: Database, onSelect: () => void newThing('database') },
+          ...(appPagesHere ? [{ id: 'app', label: 'App page…', icon: AppWindow, onSelect: () => newAppPage({ projectId, folderId: folder._id }) }] : []),
         ]
       : []),
     ...(can.boards ? [{ id: 'board', label: 'Board', icon: Waypoints, onSelect: () => void newThing('board') }] : []),
@@ -138,7 +145,7 @@ export function FolderPage() {
     );
   };
 
-  const empty = contents !== undefined && !subfolders.length && !items.length;
+  const empty = contents !== undefined && !subfolders.length && !items.length && !appPages.length;
 
   return (
     <>
@@ -177,6 +184,21 @@ export function FolderPage() {
                 }}
               />
             ))}
+            {appPages.map((p) => {
+              const url = appPageUrl(p);
+              return (
+                <ListRow
+                  key={`app${p._id}`}
+                  href={url}
+                  lead={[<ItemIcon key="i" icon={p.icon ?? undefined} kind="app" />]}
+                  title={p.title || 'Untitled'}
+                  meta={p.pinned ? 'Pinned' : undefined}
+                  trailing={[<Updated key="t" at={p.updatedAt} />]}
+                  menu={[{ id: 'link', label: 'Copy link', icon: Link2, onSelect: () => copyLink(url) }]}
+                  {...(anyTickable ? { onSelectedChange: () => {}, className: '[&_[data-slot=row-check]]:invisible' } : {})}
+                />
+              );
+            })}
             {items.map(rowFor)}
           </List>
         )}

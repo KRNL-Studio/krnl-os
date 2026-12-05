@@ -3,6 +3,7 @@ import { useMutation, useQuery } from 'convex/react';
 import { matchPath, useLocation, useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import {
+  AppWindow,
   Bot,
   CircleDot,
   FileText,
@@ -60,6 +61,9 @@ import { listedProjects, offersAgents, offersKnowledge, projectPages } from './p
 import { markColour } from './projectColour';
 import { useLocality } from './locality';
 import { useRegisteredSuggestions, type CommandSuggestion } from './commandSuggestions';
+import { searchHref, type SearchHit } from './searchHref';
+import { appPagePlaces } from '@/appPages/places';
+import { useAppPagesAvailable } from '@/appPages/useAppPages';
 
 const NewIssueDialog = lazy(() => import('@/issues/NewIssue').then((m) => ({ default: m.NewIssueDialog })));
 
@@ -76,6 +80,7 @@ const KINDS = [
   { kind: 'issue', heading: 'Issues', icon: CircleDot },
   { kind: 'doc', heading: 'Knowledge', icon: FileText },
   { kind: 'row', heading: 'Databases', icon: Table2 },
+  { kind: 'app', heading: 'App pages', icon: AppWindow },
   { kind: 'board', heading: 'Boards', icon: Waypoints },
   { kind: 'folder', heading: 'Folders', icon: Folder },
   { kind: 'message', heading: 'Messages', icon: MessageSquare },
@@ -142,13 +147,14 @@ type MenuProps = {
   onOpenChange: (o: boolean) => void;
   onNewProject: () => void;
   onInvite: () => void;
+  onNewAppPage: () => void;
 };
 
 /**
  * The command menu (docs/design/kernel-ui-spec.md 4.5), and the keys that work from anywhere in a workspace: G then a
  * letter goes to a page, C makes an issue and N a doc when the page on screen has not taken the key.
  */
-export function CommandMenu({ open, onOpenChange, onNewProject, onInvite }: MenuProps) {
+export function CommandMenu({ open, onOpenChange, onNewProject, onInvite, onNewAppPage }: MenuProps) {
   const w = useWorkspace();
   const navigate = useNavigate();
   const { pathname } = useLocation();
@@ -170,6 +176,8 @@ export function CommandMenu({ open, onOpenChange, onNewProject, onInvite }: Menu
     return only.length ? { projectId: only[0].project._id } : null;
   };
   const docHome = homeFor('docs');
+  // Offered where Knowledge offers it: on a backend with App Pages, to whoever can make one somewhere.
+  const canAppPage = useAppPagesAvailable(open ? w.workspace._id : undefined) && appPagePlaces(w).length > 0;
   const boardHome = homeFor('boards');
   const issueHome =
     current && atLeast(current.perms.issues, 'edit')
@@ -260,6 +268,8 @@ export function CommandMenu({ open, onOpenChange, onNewProject, onInvite }: Menu
     close: () => onOpenChange(false),
     onNewProject,
     onInvite,
+    canAppPage,
+    onNewAppPage,
   };
 
   return (
@@ -303,6 +313,8 @@ type Menu = {
   close: () => void;
   onNewProject: () => void;
   onInvite: () => void;
+  canAppPage: boolean;
+  onNewAppPage: () => void;
 };
 
 function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
@@ -330,7 +342,7 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
   const typing = q.trim().length > 0;
   const searchable = page === 'root' && debounced.trim().length >= 2;
   const found = useQuery(api.search.all, searchable ? { workspaceId: w.workspace._id, q: debounced } : 'skip');
-  const hits = (found ?? []).filter((h) => !scope || h.projectId === scope.project._id);
+  const hits = ((found ?? []) as SearchHit[]).filter((h) => !scope || h.projectId === scope.project._id);
   const searching = page === 'root' && q.trim().length >= 2 && (debounced !== q || found === undefined);
   // Records arrive after cmdk has picked its first row from what was there. When they come, the first record is
   // the current row, so Enter opens what the search found rather than a page that also matched.
@@ -342,16 +354,7 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
     if (first) setSelected(`${first.kind}:${first.id}`);
   }
 
-  const hrefOf = (h: (typeof hits)[number]) => {
-    if (h.url) return h.url;
-    // A workspace-level doc, board or message has no project: its routes sit directly under the workspace.
-    const at = h.projectId ? `${base}/p/${h.projectId}` : base;
-    if (h.kind === 'issue') return `${at}/issues/${h.id}`;
-    if (h.kind === 'doc') return `${at}/docs/${h.id}`;
-    if (h.kind === 'board') return `${at}/boards/${h.id}`;
-    if (h.kind === 'folder') return `${at}/f/${h.id}`;
-    return `${at}/chat/${h.channelId}?m=${h.threadId}`;
-  };
+  const hrefOf = (h: SearchHit) => searchHref(base, h);
 
   const run = (fn: () => unknown) => () => {
     m.close();
@@ -505,6 +508,12 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
             <CommandItem value="New board" keywords={['create', 'canvas']} onSelect={run(() => void newBoard())}>
               <Waypoints />
               <CommandLabel>New board</CommandLabel>
+            </CommandItem>
+          )}
+          {m.canAppPage && (
+            <CommandItem value="New app page" keywords={['create', 'dashboard', 'template']} onSelect={run(m.onNewAppPage)}>
+              <AppWindow />
+              <CommandLabel>New app page</CommandLabel>
             </CommandItem>
           )}
           {w.me.role !== 'guest' && (

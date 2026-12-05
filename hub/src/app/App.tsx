@@ -40,6 +40,7 @@ const DocsPage = lazy(() => import('@/docs/DocsPage').then((m) => ({ default: m.
 const BoardsPage = lazy(() => import('@/boards/BoardsPage').then((m) => ({ default: m.BoardsPage })));
 const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ default: m.BoardRoute })));
 const DocPage = lazy(() => import('@/docs/DocPage').then((m) => ({ default: m.DocPage })));
+const AppPageRoute = lazy(() => import('@/appPages/AppPageRoute').then((m) => ({ default: m.AppPageRoute })));
 const ConnectMcp = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.ConnectMcp })));
 const McpConnectionsPage = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.McpConnectionsPage })));
 const McpSignIn = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.McpSignIn })));
@@ -186,6 +187,7 @@ function SignedIn() {
             <Route path="databases/:databaseId/rows/:rowId" element={<RowPage />} />
             <Route path="databases/:databaseId" element={<DatabasePage />} />
             <Route path="docs/:docId" element={<DocPage />} />
+            <Route path="apps/:pageId" element={<AppPageRoute />} />
             <Route path="boards" element={<BoardsPage />} />
             <Route path="boards/:boardId" element={<BoardRoute />} />
             <Route path="agents" element={<AgentsPage />} />

@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { CircleDot, Database, FileText, Folder as FolderIcon, FolderOpen, Hash, Workflow } from 'lucide-react';
+import { AppWindow, CircleDot, Database, FileText, Folder as FolderIcon, FolderOpen, Hash, Workflow } from 'lucide-react';
 import { toast } from 'sonner';
 import { Hint } from '@/components/Hint';
 import { errorText } from '@/lib/errors';
@@ -15,8 +15,8 @@ export const LEAD = ['16px'];
 export const TRAIL = ['64px'];
 
 /** A page's or database's own icon: its emoji if it has one, else a 16 px glyph at text-4. */
-export type ItemKind = 'doc' | 'database' | 'folder' | 'message' | 'issue' | 'board';
-const GLYPH = { doc: FileText, database: Database, message: Hash, issue: CircleDot, board: Workflow } as const;
+export type ItemKind = 'app' | 'doc' | 'database' | 'folder' | 'message' | 'issue' | 'board';
+const GLYPH = { app: AppWindow, doc: FileText, database: Database, message: Hash, issue: CircleDot, board: Workflow } as const;
 
 export function ItemIcon({ icon, kind, open }: { icon?: string; kind: ItemKind; open?: boolean }) {
   if (icon)

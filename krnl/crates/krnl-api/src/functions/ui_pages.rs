@@ -25,20 +25,22 @@ use std::collections::{BTreeMap, HashSet};
 use krnl_core::access::{check, Visible};
 use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
+use krnl_docs::document::blocks_node;
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, nullable, optional};
 use super::js::{js_len, js_trim, truthy};
+use super::prosemirror::{commit_prepared_document, live_document, replace_step, settle_edits};
 use super::ui_spec::{
     describe, find_widget, is_valid_slug, manifest_bindings, page_bindings, validate_html_bundle, validate_manifest,
     validate_page_spec, widget_refs, Binding, Issue,
 };
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    access, assert_can_at, in_workspace, live_project, member_of, require_member, viewer_for, visible_folder, Access,
-    Feature, Level, Place, UNRESOLVED,
+    access, ask_page, assert_can_at, in_workspace, live_project, member_of, require_member, viewer_for, visible_folder,
+    Access, Feature, Level, Place, UNRESOLVED,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -48,6 +50,7 @@ pub const FUNCTIONS: Functions = &[
     ("uiPages:get", Run::Query(get_rpc)),
     ("uiPages:list", Run::Query(list_rpc)),
     ("uiPages:remove", Run::Mutation(remove_rpc)),
+    ("uiPages:search", Run::Query(search_rpc)),
     ("uiWidgets:save", Run::Mutation(save_widget_rpc)),
     ("uiWidgets:get", Run::Query(get_widget_rpc)),
     ("uiWidgets:list", Run::Query(list_widgets_rpc)),
@@ -682,6 +685,57 @@ fn outside_refs(spec: &Value) -> Vec<(Option<String>, Option<String>)> {
 /// Checks a spec in full for this member: its size, its shape and caps before anything is read, then the
 /// stored widgets it embeds (by manifest, within the page's budget), then every binding.
 pub(crate) fn check_spec(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value) -> AppResult<()> {
+    check_spec_keeping(ctx, r, me, spec, &Broken::default())
+}
+
+/// What a stored page's bindings already lack, read for the member changing it.
+#[derive(Default)]
+struct Broken {
+    spec: Value,
+    issues: Vec<Issue>,
+}
+
+impl Broken {
+    fn of(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value) -> AppResult<Broken> {
+        let issues = check_bindings(ctx, r, me, &page_bindings(spec))?;
+        Ok(Broken { spec: spec.clone(), issues })
+    }
+
+    /// Whether a problem in the changed spec was already there: the same message at the same path. A missing
+    /// property is matched by its own path. A database or row that is missing, or that the member cannot
+    /// edit, is matched only while the block or action that names it is exactly as stored, so no new read or
+    /// write rides on it.
+    fn keeps(&self, issue: &Issue, now: &Value) -> bool {
+        if !self.issues.contains(issue) {
+            return false;
+        }
+        match issue.path.strip_suffix(".databaseId").or_else(|| issue.path.strip_suffix(".rowId")) {
+            Some(owner) => at(&self.spec, owner).is_some_and(|was| at(now, owner) == Some(was)),
+            None => true,
+        }
+    }
+}
+
+/// The value at an issue's path in a spec (`root.children[2].action`), if there is one.
+fn at<'v>(spec: &'v Value, path: &str) -> Option<&'v Value> {
+    let mut v = spec;
+    for part in path.split('.') {
+        let (key, rest) = part.split_once('[').unwrap_or((part, ""));
+        v = v.get(key)?;
+        if !rest.is_empty() {
+            for i in rest.trim_end_matches(']').split("][") {
+                v = v.get(i.parse::<usize>().ok()?)?;
+            }
+        }
+    }
+    Some(v)
+}
+
+/// `check_spec` for a change to a stored page: a binding that already failed in the stored spec, for the same
+/// reason and at the same place, may stay as it is. A property or database deleted under a page breaks
+/// several blocks at once, and the "Repair binding" card mends them one at a time, so each save must be let
+/// through with the others still broken. Anything a change newly breaks is refused as before.
+fn check_spec_keeping(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value, broken: &Broken) -> AppResult<()> {
     let bytes = serde_json::to_string(spec).map_or(usize::MAX, |s| s.len());
     if bytes > MAX_SPEC_BYTES {
         return Err(bad(format!(
@@ -712,7 +766,8 @@ pub(crate) fn check_spec(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value) -> AppResu
     if !stored.defs.is_empty() {
         validate_page_spec(spec, &stored.defs).map_err(|e| invalid("The page spec", e))?;
     }
-    let issues = check_bindings(ctx, r, me, &page_bindings(spec))?;
+    let mut issues = check_bindings(ctx, r, me, &page_bindings(spec))?;
+    issues.retain(|i| !broken.keeps(i, spec));
     if !issues.is_empty() {
         return Err(invalid("The page spec", issues));
     }
@@ -816,7 +871,9 @@ pub(crate) fn update_page(ctx: &Ctx, w: &Write, me: &Doc, id: &str, expected: f6
         patch["pinned"] = json!(p);
     }
     if let Some(spec) = c.spec {
-        check_spec(ctx, w, me, &spec)?;
+        // What the stored spec already lacks, so it may stay as it is while the rest is mended.
+        let broken = Broken::of(ctx, w, me, &page["spec"])?;
+        check_spec_keeping(ctx, w, me, &spec, &broken)?;
         patch["spec"] = spec;
     }
     if patch.as_object().is_some_and(serde_json::Map::is_empty) {
@@ -1026,6 +1083,97 @@ pub(crate) fn list_pages(ctx: &Ctx, r: &Read, me: &Doc, f: &PageFilter) -> AppRe
         Some(e) => Err(e),
         None => Ok(rows),
     }
+}
+
+/// The fields a search reads of a page: never its spec.
+const SEARCHED: &[&str] = &[
+    "workspaceId",
+    "projectId",
+    "folderId",
+    "embeddedInDocId",
+    "archived",
+    "title",
+    "icon",
+    "pinned",
+    "slug",
+    "version",
+    "createdAt",
+    "updatedAt",
+];
+/// The most pages a search walks, newest first, before it stops: as many as the boards it walks.
+pub(crate) const SEARCH_SCAN: usize = 2000;
+
+/// The pages Knowledge lists (`list_pages`, without those inside a doc, which are found with their doc) whose
+/// title holds `q`, ignoring case, newest first: at most `n`, read without their specs. Each is checked where it
+/// is now while the walk goes, so pages the member cannot see never use up `n`.
+pub(crate) fn search_pages(
+    ctx: &Ctx,
+    r: &Read,
+    me: &Doc,
+    q: &str,
+    project: Option<&str>,
+    n: usize,
+) -> AppResult<Vec<Visible<Doc>>> {
+    let workspace = str_of(me, "workspaceId");
+    let lower = js_trim(q).to_lowercase();
+    if lower.is_empty() {
+        return Ok(vec![]);
+    }
+    let ac = access(ctx, r, me);
+    let range = Index::get(Table::UiPages, "by_workspaceId")?.eq("workspaceId", workspace);
+    let mut walked = 0;
+    let rows = r.walk_projected(&range, Order::Desc, SEARCHED)?.take_while(|_| {
+        walked += 1;
+        walked <= SEARCH_SCAN
+    });
+    let (found, _) = ask_page(
+        rows,
+        &viewer_for(me),
+        |p| {
+            if truthy(p.get("archived"))
+                || p.get("embeddedInDocId").is_some_and(|d| !d.is_null())
+                || !str_of(p, "title").to_lowercase().contains(&lower)
+            {
+                return Ok(false);
+            }
+            let Some(place) = page_place(&ac, r, me, p)? else { return Ok(false) };
+            if project.is_some_and(|want| place.project_id.as_deref() != Some(want)) {
+                return Ok(false);
+            }
+            ac.can(&place, Feature::Docs, Level::View)
+        },
+        n,
+    )?;
+    Ok(found)
+}
+
+/// A page as a search gives it: what a listing gives, but never its spec or its template.
+pub(crate) fn search_hit(page: &Doc) -> Value {
+    let mut out = json!({ "_id": page["_id"] });
+    for k in SEARCHED.iter().filter(|k| **k != "embeddedInDocId" && **k != "archived") {
+        if let Some(v) = page.get(*k).filter(|v| !v.is_null()) {
+            out[*k] = v.clone();
+        }
+    }
+    out
+}
+
+/// Shows a page in its doc: an `appPage` block (hub/shared/databaseBlock.ts `appPageBlockConfig`) added at the
+/// end of the doc's live content, as an edit by `me`, who must be able to edit the doc. The agent tool calls it
+/// for a page made with `doc`, so the page is in the doc as soon as it is made; the editor inserts its own block.
+pub(crate) fn place_in_doc(ctx: &Ctx, w: &Write, me: &Doc, doc_id: &str, page_id: &str) -> AppResult<i64> {
+    settle_edits(ctx, w, doc_id)?;
+    let live = live_document(w, doc_id)?;
+    let block = blocks_node(&json!([{ "type": "appPage", "props": { "pageId": page_id } }]))?;
+    let (_, content) = replace_step(&live.doc, &block, true)?;
+    let done = commit_prepared_document(
+        ctx,
+        w,
+        me,
+        json!({ "docId": doc_id, "content": content.to_json_string(), "baseVersion": live.version,
+                "reason": "App page added" }),
+    )?;
+    Ok(done.revision)
 }
 
 /// Archives a page. It keeps its row (and its version moves on), so a window that has it open hears of it.
@@ -1241,6 +1389,33 @@ fn list_rpc(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         out.push(p.map(|_| summary));
     }
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SearchArgs {
+    workspace_id: String,
+    q: String,
+    #[serde(default, deserialize_with = "optional")]
+    project_id: Option<String>,
+}
+
+/// The most pages one search gives.
+const SEARCH_MAX: usize = 20;
+
+/// Knowledge search for App Pages: those Knowledge lists, by title.
+fn search_rpc(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let a: SearchArgs = args(a)?;
+    id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
+    if let Some(p) = &a.project_id {
+        id_arg(p, Table::Projects, "projectId")?;
+    }
+    let Some(me) = member_of(ctx, r, &a.workspace_id)? else { return Ok(Visible::empty().map(|_: ()| json!([]))) };
+    if js_len(&a.q) > 200 {
+        return Err(bad("A search is at most 200 characters"));
+    }
+    let rows = search_pages(ctx, r, &me, &a.q, a.project_id.as_deref(), SEARCH_MAX)?;
+    Ok(Visible::from_rows(rows.into_iter().map(|p| p.map(|p| search_hit(&p))).collect()).flatten().map(Value::Array))
 }
 
 #[derive(Deserialize)]

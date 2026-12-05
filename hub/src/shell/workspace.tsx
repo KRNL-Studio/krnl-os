@@ -35,11 +35,18 @@ export const isAdmin = (w: WorkspaceData) => w.me.role === 'owner' || w.me.role 
 /** Asks the command menu to start a new issue, as C does (the sidebar's title row sends it). */
 export const NEW_ISSUE_EVENT = 'krnl:new-issue';
 
-/** Things any page can ask the shell for: the palette and the two dialogs. */
-export const ShellActions = createContext<{ openPalette: () => void; newProject: () => void; invite: () => void; openShortcuts: () => void }>({
+/** Things any page can ask the shell for: the palette and its dialogs. A new App Page goes where it is asked to. */
+export const ShellActions = createContext<{
+  openPalette: () => void;
+  newProject: () => void;
+  invite: () => void;
+  openShortcuts: () => void;
+  newAppPage: (place?: { projectId?: string; folderId?: string }) => void;
+}>({
   openPalette: () => {},
   newProject: () => {},
   invite: () => {},
   openShortcuts: () => {},
+  newAppPage: () => {},
 });
 export const useShellActions = () => useContext(ShellActions);

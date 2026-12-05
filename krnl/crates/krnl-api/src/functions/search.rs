@@ -1,6 +1,6 @@
 //! hub/convex/search.ts: `search:all`, the command menu's search on the device. Everything matching that the member
-//! can see: issues, docs, database rows, boards, folders and chat, each checked where it is filed, so nothing in a folder that
-//! shuts them out comes back. The words are matched by the store's search indexes (krnl-store search.rs), ranked as
+//! can see: issues, docs, database rows, boards, App Pages (the core's own), folders and chat, each checked where it
+//! is filed, so nothing in a folder that shuts them out comes back. The words are matched by the store's search indexes (krnl-store search.rs), ranked as
 //! today's backend ranks them.
 //!
 //! Kept database rows appear after move-in puts them in the searched table. Template pages are placed by their database through
@@ -22,6 +22,7 @@ use super::agent_api::shapes::plain;
 use super::args::{args, id_arg};
 use super::js::{js_len, js_number_text, js_slice, js_space, js_trim, truthy};
 use super::knowledge::search::{search_for, SearchArgs};
+use super::ui_pages::search_pages;
 use super::{str_of, Functions, Run};
 use crate::access::{access, ask_page, folder_path, in_workspace, member_of, viewer_for, Level, Place};
 use crate::rpc::{Ctx, Reply};
@@ -220,6 +221,18 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         };
         let shown = hit("board", str_of(row, "_id"), str_of(row, "name"), &sub, &[("projectId", project_id)]);
         out.push(b.map(|_| shown));
+    }
+
+    // App Pages (the core's own, so today's backend has none): those Knowledge lists, by title.
+    for page in search_pages(ctx, r, &me, text, None, 5)? {
+        let row = page.get();
+        let project_id = opt(row, "projectId");
+        let sub = match project_id {
+            Some(p) => projects.name(r, p)?,
+            None => "App page".to_owned(),
+        };
+        let shown = hit("app", str_of(row, "_id"), str_of(row, "title"), &sub, &[("projectId", project_id)]);
+        out.push(page.map(|_| shown));
     }
 
     let folders = ac.folders()?;

@@ -8,7 +8,12 @@ import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 import type { Perms } from '../src/shell/access';
 
 // The palette's search is a live query; these tests are about what it offers before anyone types.
-vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation: () => async () => '', useConvex: () => ({}) }));
+// The client's own reads (App Pages ask whether the backend has them) never answer either.
+vi.mock('../src/backend/react', () => ({
+  useQuery: () => undefined,
+  useMutation: () => async () => '',
+  useConvex: () => ({ subscribe: () => () => {}, current: () => ({ value: undefined, error: null, loaded: false }) }),
+}));
 
 const { CommandMenu } = await import('../src/shell/CommandMenu');
 const { ThemeProvider } = await import('../src/lib/theme');
@@ -70,6 +75,7 @@ async function paletteFor(w: WorkspaceData, q = '') {
                 onOpenChange: () => {},
                 onNewProject: () => {},
                 onInvite: () => {},
+                onNewAppPage: () => {},
               }),
             ),
           ),

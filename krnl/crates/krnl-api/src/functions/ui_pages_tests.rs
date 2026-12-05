@@ -108,6 +108,57 @@ fn a_page_is_made_read_changed_against_its_version_and_archived() {
 }
 
 #[test]
+fn a_deleted_property_is_repaired_one_binding_at_a_time() {
+    let w = World::new("ui-pages-repair");
+    let s = w.studio("KRNL");
+    let db = ledger(&w, &s, None);
+    let id = create(&w, &s, json!({ "spec": spec(&db) }))["id"].as_str().unwrap().to_owned();
+    // The date goes: the card's filter and the table's sort and column all name it now.
+    w.ui(
+        "databases:properties",
+        json!({ "databaseId": db, "properties": [
+            { "id": "p_item", "name": "Item", "type": "title" },
+            { "id": "p_amount", "name": "Amount", "type": "number" },
+        ] }),
+    );
+    let got = w.ui("uiPages:get", json!({ "pageId": id }));
+    assert!(
+        got["bindings"].as_array().unwrap().iter().any(|b| b["status"] == "missing_property"),
+        "{}",
+        got["bindings"]
+    );
+
+    // The Repair binding card mends the table's sort alone: the others are still broken, as they were.
+    let mut mended = spec(&db);
+    mended["root"]["children"][1]["sort"][0]["propertyId"] = json!("p_item");
+    let changed = w.ui("uiPages:update", json!({ "pageId": id, "expectedVersion": 1, "spec": mended }));
+    assert_eq!(changed["version"], 2);
+    assert_eq!(w.ui("uiPages:get", json!({ "pageId": id }))["spec"], mended);
+
+    // A change that breaks something new is still refused, and says what.
+    let mut worse = mended.clone();
+    worse["root"]["children"][0]["propertyId"] = json!("p_gone");
+    let (code, message) = refused(&w, "uiPages:update", json!({ "pageId": id, "expectedVersion": 2, "spec": worse }));
+    assert_eq!(code, "bad_request");
+    assert!(message.contains("p_gone"), "{message}");
+    // So is a new block bound to the property already gone: the leave is for where it was, not for its name.
+    let mut more = mended.clone();
+    more["root"]["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "data_table", "id": "dates", "databaseId": db, "propertyIds": ["p_item", "p_date"] }));
+    let (code, message) = refused(&w, "uiPages:update", json!({ "pageId": id, "expectedVersion": 2, "spec": more }));
+    assert_eq!(code, "bad_request");
+    assert!(
+        message.contains("root.children[2].propertyIds[1]: The database Ledger has no property p_date"),
+        "{message}"
+    );
+    // And a new page gets no such leave: every binding must hold.
+    let (code, _) = refused(&w, "uiPages:create", json!({ "workspaceId": s.ws, "spec": mended }));
+    assert_eq!(code, "bad_request");
+}
+
+#[test]
 fn specs_are_checked_in_full_before_anything_is_stored() {
     let w = World::new("ui-pages-valid");
     let s = w.studio("KRNL");
@@ -993,6 +1044,44 @@ fn what_a_page_writes_needs_edit_access_and_a_real_row() {
         format!("The page spec is not valid: root.action.rowId: The database Ledger has no row {theirs}")
     );
     f.w.ui("uiPages:create", page(change(&mine), json!([])));
+}
+
+// A page editor who cannot edit a database may keep a write to it that is already on the page, untouched, and
+// add no other.
+#[test]
+fn a_write_already_on_a_page_is_kept_but_never_copied_or_changed() {
+    let f = Fixture::new("ui-pages-kept-write");
+    let q = f.w.project(&f.s, "Finance");
+    let db = ledger(&f.w, &f.s, Some(&q));
+    let perms =
+        |docs: &str| json!({ "chat": "view", "issues": "view", "docs": docs, "boards": "view", "agents": "none" });
+    f.w.set_access(&f.pm, Some(&f.p), perms("edit"));
+    f.w.set_access(&f.pm, Some(&q), perms("view"));
+    let button = |id: &str, item: &str| {
+        json!({ "type": "action_button", "id": id, "label": "Add", "action":
+                { "type": "db_row_create", "databaseId": db, "values": { "p_item": item } } })
+    };
+    let spec = |title: &str, children: Vec<Value>| json!({ "specVersion": 1, "id": "w", "title": title, "root": { "type": "stack", "id": "root", "children": children } });
+    let page = create(&f.w, &f.s, json!({ "projectId": f.p, "spec": spec("W", vec![button("b", "x")]) }));
+    let update = |version: i64, spec: Value| {
+        f.w.ui_as(&f.priya, "uiPages:update", json!({ "pageId": page["id"], "expectedVersion": version, "spec": spec }))
+    };
+
+    // A second write to the same database is refused, though the first one fails the same way.
+    let (code, message) = code_and_message(update(1, spec("W", vec![button("b", "x"), button("c", "x")])).unwrap_err());
+    assert_eq!(code, "bad_request");
+    assert_eq!(
+        message,
+        format!(
+            "The page spec is not valid: root.children[1].action.databaseId: No database {db} in this workspace that you can edit"
+        )
+    );
+    // So is a change to what the stored write writes.
+    let (code, _) = code_and_message(update(1, spec("W", vec![button("b", "y")])).unwrap_err());
+    assert_eq!(code, "bad_request");
+    // Left as it was, it does not stop a change to the rest of the page.
+    let changed = update(1, spec("Renamed", vec![button("b", "x")])).unwrap();
+    assert_eq!(changed["version"], 2);
 }
 
 // P2: rows a reader may not see never use up a listing's limit, so an older visible page or widget is still listed.
@@ -4383,4 +4472,162 @@ fn choice_labels_keep_their_inner_spacing() {
     let edit = json!({ "id": id, "values": { "s_cost": 2 }, "expect": { "s_stage": "Active" } });
     let e = f.w.call(&f.key, BOT, "db_rows_update", json!({ "database": db, "edits": [edit] }));
     assert_eq!(code_and_message(e.unwrap_err()).0, "bad_request");
+}
+
+/// A doc in the project with live content, made as the editor makes one.
+fn live_doc(f: &Fixture, title: &str) -> String {
+    let doc = f.w.ui("docs:create", json!({ "workspaceId": f.s.ws, "projectId": f.p, "title": title }));
+    for job in crate::scheduler::run_due(&f.w.app, super::now_ms() + 1.0).unwrap().actions {
+        job.join().unwrap();
+    }
+    doc.as_str().unwrap().to_owned()
+}
+
+/// The doc's live blocks.
+fn doc_blocks(f: &Fixture, doc: &str) -> Vec<Value> {
+    f.w.app
+        .store
+        .read(|r| {
+            let live = super::prosemirror::live_document(r, doc)?;
+            Ok(krnl_docs::document::document_blocks(&live.doc)?)
+        })
+        .unwrap()
+}
+
+// An agent that makes a page for a doc sees it in that doc at once: the page and its block land in one write,
+// the block names the page and nothing else about it, and the doc's Markdown carries it whole.
+#[test]
+fn an_agent_puts_a_page_in_a_doc_and_the_doc_shows_it() {
+    let f = Fixture::new("ui-pages-in-doc");
+    let db = ledger(&f.w, &f.s, Some(&f.p));
+    let doc = live_doc(&f, "Spend notes");
+    let before = doc_blocks(&f, &doc).len();
+    let made = f.agent("ui_page_create", json!({ "spec": spec(&db), "doc": doc, "title": "Spend in notes" }));
+    let page = made["id"].as_str().unwrap();
+    assert_eq!(made["doc"]["id"], json!(doc));
+    assert!(made["doc"]["revision"].as_i64().unwrap() >= 1, "{made}");
+
+    let blocks = doc_blocks(&f, &doc);
+    assert_eq!(blocks.len(), before + 1, "{blocks:?}");
+    let last = blocks.last().unwrap();
+    assert_eq!(last["type"], "appPage");
+    assert_eq!(
+        last["props"],
+        json!({ "pageId": page, "blockId": "", "widgetId": "", "bindings": "{}" }),
+        "the block names the page and nothing else about it"
+    );
+    let got = f.w.ui("uiPages:get", json!({ "pageId": page }));
+    assert_eq!(got["embeddedInDocId"], json!(doc));
+    // Priya reads the doc, so she reads the page in it.
+    assert_eq!(get_as(&f, &f.priya, &json!(page))["title"], "Spend in notes");
+
+    // Markdown keeps the block whole, so a doc written back from it keeps showing the page.
+    let markdown =
+        f.w.app
+            .store
+            .read(|r| {
+                let live = super::prosemirror::live_document(r, &doc)?;
+                Ok(krnl_docs::document::document_markdown(&live.doc)?)
+            })
+            .unwrap();
+    assert!(markdown.contains("```atlas-block") && markdown.contains(page), "{markdown}");
+    let back = krnl_docs::blocknote::markdown_to_blocks(&markdown).unwrap();
+    assert!(back.iter().any(|b| b["type"] == "appPage" && b["props"]["pageId"] == json!(page)), "{back:?}");
+
+    // A doc the agent cannot reach gets neither the page nor a block.
+    let elsewhere = f.w.studio("Elsewhere");
+    let theirs = f.w.put(Table::Docs, json!({ "workspaceId": elsewhere.ws, "title": "Theirs", "archived": false }));
+    let pages = pages_count(&f.w);
+    let Reply::Refused { code, .. } =
+        f.w.dispatch(&f.key, BOT, "ui_page_create", json!({ "spec": spec(&db), "doc": theirs }))
+    else {
+        panic!("a doc in another workspace was written")
+    };
+    assert_eq!(code, "not_found");
+    assert_eq!(pages_count(&f.w), pages, "nothing was made");
+}
+
+fn search(f: &Fixture, who: &Identity, a: Value) -> Vec<String> {
+    let mut a = a;
+    a["workspaceId"] = json!(f.s.ws);
+    let hits = f.w.ui_as(who, "uiPages:search", a).unwrap();
+    assert!(hits.as_array().unwrap().iter().all(|h| h.get("spec").is_none()), "a search never gives a spec");
+    hits.as_array().unwrap().iter().map(|h| h["title"].as_str().unwrap().to_owned()).collect()
+}
+
+// Search finds App Pages by title as Knowledge lists them: not one archived, not one inside a doc (it is found
+// with its doc), not one in a folder or project the reader cannot open. Pages they cannot see never use up the
+// limit, and the command menu's search gives them as their own kind.
+#[test]
+fn search_finds_pages_by_title_as_knowledge_lists_them() {
+    let f = Fixture::new("ui-pages-search");
+    let db = ledger(&f.w, &f.s, Some(&f.p));
+    let open = create(&f.w, &f.s, json!({ "spec": spec(&db), "projectId": f.p, "title": "Monthly Spend" }));
+    create(&f.w, &f.s, json!({ "spec": spec(&db), "projectId": f.p, "title": "Hiring plan" }));
+    let secret = owners_folder(&f, "Board only");
+    create(&f.w, &f.s, json!({ "spec": spec(&db), "projectId": f.p, "folderId": secret, "title": "Spend by person" }));
+    let gone = create(&f.w, &f.s, json!({ "spec": spec(&db), "projectId": f.p, "title": "Old spend" }));
+    f.w.ui("uiPages:remove", json!({ "pageId": gone["id"] }));
+    let doc = live_doc(&f, "Notes");
+    create(&f.w, &f.s, json!({ "spec": spec(&db), "embeddedInDocId": doc, "title": "Spend in notes" }));
+    let hidden = f.w.project(&f.s, "Hidden");
+    let ws = f.s.ws.clone();
+    f.w.app
+        .store
+        .write(|w| {
+            for i in 0..30 {
+                let row = json!({ "workspaceId": ws, "projectId": hidden, "title": format!("Spend hidden {i}"),
+                                  "spec": {}, "version": 1, "archived": false });
+                w.insert(Table::UiPages, super::fields(row))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(search(&f, &f.priya, json!({ "q": "SPEND" })), ["Monthly Spend"]);
+    assert_eq!(search(&f, &f.priya, json!({ "q": "spend", "projectId": f.p })), ["Monthly Spend"]);
+    assert_eq!(search(&f, &f.priya, json!({ "q": "spend", "projectId": hidden })), Vec::<String>::new());
+    assert_eq!(search(&f, &f.priya, json!({ "q": "  " })), Vec::<String>::new());
+    let mine = search(&f, &f.w.app.identity, json!({ "q": "spend", "projectId": f.p }));
+    assert_eq!(mine, ["Spend by person", "Monthly Spend"], "newest first, the folder's page for the owner");
+
+    let hits = f.w.ui_as(&f.priya, "search:all", json!({ "workspaceId": f.s.ws, "q": "spend" })).unwrap();
+    let apps: Vec<&Value> = hits.as_array().unwrap().iter().filter(|h| h["kind"] == "app").collect();
+    assert_eq!(apps.len(), 1, "{hits}");
+    assert_eq!(
+        (&apps[0]["id"], &apps[0]["title"], &apps[0]["projectId"], &apps[0]["sub"]),
+        (&open["id"], &json!("Monthly Spend"), &json!(f.p), &json!("KRNL OS Build"))
+    );
+    // Someone outside the workspace finds nothing.
+    let stranger = Identity { token_identifier: "test|stranger".into(), name: "Stranger".into(), email: String::new() };
+    f.w.ui_as(&stranger, "users:ensure", json!({})).unwrap();
+    assert_eq!(
+        f.w.ui_as(&stranger, "uiPages:search", json!({ "workspaceId": f.s.ws, "q": "spend" })).unwrap(),
+        json!([])
+    );
+}
+
+// The UI lists what it can install: each built-in template once, at its latest version, by the name the install
+// takes.
+#[test]
+fn templates_are_listed_at_their_latest_version_by_the_name_an_install_takes() {
+    let f = Fixture::new("ui-templates-list");
+    let listed = f.w.ui("templates:list", json!({ "workspaceId": f.s.ws }));
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let burn = &listed[0];
+    assert_eq!(
+        (&burn["template"], &burn["key"], &burn["version"], &burn["name"], &burn["pages"], &burn["databases"]),
+        (&json!("burn-tracker@v2"), &json!("burn-tracker"), &json!(2), &json!("Burn tracker"), &json!(1), &json!(3))
+    );
+    assert!(burn["description"].as_str().is_some_and(|d| !d.is_empty()));
+    // Priya can list them, though she cannot install one.
+    assert_eq!(
+        f.w.ui_as(&f.priya, "templates:list", json!({ "workspaceId": f.s.ws })).unwrap().as_array().unwrap().len(),
+        1
+    );
+    let installed =
+        f.w.ui("templates:install", json!({ "workspaceId": f.s.ws, "projectId": f.p, "template": burn["template"] }));
+    assert_eq!(installed["template"], "burn-tracker@v2");
+    assert!(installed["pages"][0]["id"].is_string(), "{installed}");
 }

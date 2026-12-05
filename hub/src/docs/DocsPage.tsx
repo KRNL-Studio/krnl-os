@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
 import { useNavigate, useParams } from 'react-router';
 import {
+  AppWindow,
   Archive,
   BookOpen,
   ChevronDown,
@@ -12,6 +13,8 @@ import {
   FolderInput,
   FolderPlus,
   Link2,
+  Pin,
+  PinOff,
   Plus,
   RotateCcw,
   Shapes,
@@ -32,7 +35,7 @@ import { FilterChips, Toolbar, type ActiveFilter, type FilterField } from '@/com
 import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
-import { useCan, useWorkspace, type WorkspaceData } from '@/shell/workspace';
+import { useCan, useShellActions, useWorkspace, type WorkspaceData } from '@/shell/workspace';
 import { CrumbMark } from '@/components/ui/breadcrumb';
 import { prefetchDocs } from '@/lib/prefetch';
 import { errorText } from '@/lib/errors';
@@ -49,6 +52,9 @@ import { ItemIcon, type ItemKind, KEEP_STATUS, LEAD, Meta, TRAIL, Updated, copyL
 import { FolderLock, FolderNameDialog, folderMoveItems, useFolderActions } from '@/folders/FolderUI';
 import { dragRef, folderTree, parseRef, useCanOrganise, useDropItem, useFileItem, useFolders, type Folder, type FolderTree } from '@/folders/model';
 import { KnowledgeCollections } from './KnowledgeCollections';
+import { appPageUrl, searchAppPages, updateAppPage, type AppPageSummary } from '@/appPages/core';
+import { useAppPages, useAppPagesAvailable } from '@/appPages/useAppPages';
+import { useOptionalQuery } from '@/appPages/useOptionalQuery';
 
 export type LibraryDocument = Doc<'docs'> & { effectiveFolderId?: Id<'folders'>; excerpt?: string };
 type DatabaseDoc = Doc<'databases'>;
@@ -80,6 +86,10 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
   const createDatabase = useMutation(api.databases.create);
   const importDocument = useAction(api.knowledge.importDocument);
   const navigate = useNavigate();
+  const { newAppPage } = useShellActions();
+  // "New app page" shows only on a backend with App Pages, and only for someone who can make one here.
+  const appPagesHere = useAppPagesAvailable(canEdit ? w.workspace._id : undefined);
+  const appPages = useAppPages(w.workspace._id, projectId);
   const tree = useFolders(projectId);
   // Rows across the workspace can sit in any project, so their folder paths come from every folder the viewer sees.
   const everyFolder = useMemo(() => folderTree(w.folders), [w.folders]);
@@ -174,6 +184,7 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
     { separator: true },
     { id: 'database', label: 'Database', icon: Database, onSelect: () => void newDatabase() },
     { id: 'sheet', label: 'Database from a Google Sheet', icon: SheetIcon, onSelect: () => void newDatabase(true) },
+    ...(appPagesHere ? [{ id: 'app', label: 'App page…', icon: AppWindow, onSelect: () => newAppPage(projectId ? { projectId } : {}) }] : []),
     ...(projectId && canOrganise ? [{ separator: true } as const, { id: 'folder', label: 'Folder', icon: FolderPlus, onSelect: () => setNewFolder(true) }] : []),
   ];
 
@@ -239,6 +250,7 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
             tree={tree}
             everyFolder={everyFolder}
             databases={databases}
+            appPages={appPages}
             args={args}
             keep={keep}
             filtered={filtered}
@@ -316,7 +328,7 @@ function usePager() {
   };
 }
 
-const HIT_LABEL: Record<string, string> = { doc: 'Page', row: 'Database row', issue: 'Issue', message: 'Message', board: 'Board' };
+const HIT_LABEL: Record<string, string> = { app: 'App page', doc: 'Page', row: 'Database row', issue: 'Issue', message: 'Message', board: 'Board' };
 const HIT_KIND: Record<string, ItemKind> = { doc: 'doc', row: 'database', issue: 'issue', message: 'message', board: 'board' };
 
 /** Typing text in Filter searches: titles and text, as two-line rows with the match under the title. */
@@ -328,13 +340,31 @@ function SearchResults({ workspaceId, projectId, q, projects, folders }: { works
     ...(projectId ? { projectId } : { workspace: true }),
     paginationOpts: { numItems: 40, cursor: pager.cursor },
   }) as KnowledgePage<KnowledgeHit> | undefined;
+  // App Pages are the core's own: found by title, shown above the first page of results, and nowhere on a backend
+  // without them.
+  const apps = useOptionalQuery(searchAppPages, pager.cursor === null ? { workspaceId, q, ...(projectId ? { projectId } : {}) } : 'skip');
+  const appHits = apps.status === 'ok' ? apps.value : [];
   const late = useSkeletonDelay(page === undefined);
   if (!page) return late ? <ListSkeleton density="two-line" rows={6} columns={LEAD} /> : null;
-  if (!page.page.length)
+  if (!page.page.length && !appHits.length)
     return <Empty texture={false} line={page.isDone && !pager.previous.length ? 'No results' : 'No results on this page'} />;
   return (
     <>
       <List aria-label="Search results" density="two-line" columns={LEAD}>
+        {appHits.map((hit) => {
+          const project = projects.find((p) => p.project._id === hit.projectId)?.project;
+          const place = placeOf(projectId ? undefined : project?.name, pathIn(folders, hit.folderId));
+          return (
+            <ListRow
+              key={`app:${hit._id}`}
+              href={appPageUrl(hit)}
+              lead={[<ItemIcon key="i" icon={hit.icon ?? undefined} kind="app" />]}
+              title={hit.title || 'Untitled'}
+              meta={[HIT_LABEL.app, place].filter(Boolean).join(' · ')}
+              secondary={hit.pinned ? 'Pinned to the top of Knowledge' : undefined}
+            />
+          );
+        })}
         {page.page.map((hit) => {
           const project = projects.find((p) => p.project._id === hit.projectId)?.project;
           const place = placeOf(projectId ? undefined : project?.name, pathIn(folders, hit.folderId));
@@ -388,6 +418,8 @@ type LibraryProps = {
   tree: FolderTree;
   everyFolder: FolderTree;
   databases?: DatabaseDoc[];
+  /** The App Pages here, pinned first; none on a backend without them. */
+  appPages: AppPageSummary[];
   args: KnowledgeArgs;
   keep: ReturnType<typeof keepRow>;
   filtered: boolean;
@@ -401,11 +433,12 @@ type LibraryProps = {
  * folders, pages and databases, then the pages and databases in no folder, with child pages under their parent.
  * Filtered, or across the workspace, it is one flat list, each row with its project and folder in text-3.
  */
-function Library({ workspaceId, projectId, base, tree, everyFolder, databases, args, keep, filtered, canEdit, projectNameOf, onNewDoc }: LibraryProps) {
+function Library({ workspaceId, projectId, base, tree, everyFolder, databases, appPages, args, keep, filtered, canEdit, projectNameOf, onNewDoc }: LibraryProps) {
   const root = !!projectId && !filtered;
   const pager = usePager();
   const fileItem = useFileItem();
   const update = useMutation(api.docs.update);
+  const updateApp = useMutation(updateAppPage);
   const dropItem = useDropItem();
   const contents = useQuery(api.folders.contents, root && projectId && tree.folders.length ? { projectId } : 'skip') as Filed[] | null | undefined;
   const page = useQuery(api.knowledge.page, {
@@ -430,13 +463,15 @@ function Library({ workspaceId, projectId, base, tree, everyFolder, databases, a
   const ids = new Set(docs.map((d) => d._id));
   // Databases have no type or status: a filter on those leaves them out. In the tree, filed ones sit in their folder.
   const typed = !!(args.docType || args.status || args.archived);
-  const inScope = (d: DatabaseDoc) =>
+  const inScope = (d: { projectId?: Id<'projects'>; folderId?: Id<'folders'> }) =>
     (!args.projectId || d.projectId === args.projectId) &&
     (args.folderIds === null ? !d.folderId : args.folderIds ? !!d.folderId && args.folderIds.includes(d.folderId) : true) &&
     keep({ kind: 'database', projectId: d.projectId, folderId: d.folderId });
   const shownDatabases = pager.previous.length || typed ? [] : (databases ?? []).filter((d) => (root ? !d.folderId : inScope(d)));
   const folders = root ? tree.children() : [];
   const filed = contents ?? [];
+  // App Pages sit beside pages and databases. Type and status are about documents, so those filters leave them out.
+  const shownAppPages = pager.previous.length || typed ? [] : appPages.filter((p) => (root ? !p.folderId : inScope(p)));
 
   // Rows in the order they show, so ticking with Shift picks a range and the bar can select all.
   const picks: Picked[] = [];
@@ -534,9 +569,37 @@ function Library({ workspaceId, projectId, base, tree, everyFolder, databases, a
     );
   };
 
+  const setPinned = (p: AppPageSummary, pinned: boolean) =>
+    void updateApp({ pageId: p._id, expectedVersion: p.version, pinned }).then(
+      () => toast(pinned ? 'Pinned to the top of Knowledge' : 'Unpinned'),
+      (e: unknown) => toast.error(errorText(e)),
+    );
+
+  const appRow = (p: AppPageSummary, depth: number, flat: boolean) => {
+    const url = appPageUrl(p);
+    return (
+      <ListRow
+        key={p._id}
+        href={url}
+        depth={root ? depth : undefined}
+        lead={[<ItemIcon key="i" icon={p.icon ?? undefined} kind="app" />]}
+        title={p.title || 'Untitled'}
+        meta={<Meta place={[flat ? placeOf(projectNameOf(p.projectId), pathIn(everyFolder, p.folderId)) : '', p.pinned ? 'Pinned' : ''].filter(Boolean).join(' · ')} />}
+        trailing={[<Updated key="t" at={p.updatedAt} />]}
+        menu={[
+          { id: 'link', label: 'Copy link', icon: Link2, onSelect: () => copyLink(url) },
+          ...(canEdit
+            ? [p.pinned ? { id: 'unpin', label: 'Unpin', icon: PinOff, onSelect: () => setPinned(p, false) } : { id: 'pin', label: 'Pin to top', icon: Pin, onSelect: () => setPinned(p, true) }]
+            : []),
+        ]}
+      />
+    );
+  };
+
   const folderRows = (folder: Folder, depth: number): ReactNode[] => {
     const open = openFolders.has(folder._id);
     const inside = filed.filter((i) => i.folderId === folder._id && (i.kind === 'doc' || i.kind === 'database'));
+    const appsInside = appPages.filter((p) => p.folderId === folder._id);
     const subfolders = tree.children(folder._id);
     return [
       <FolderRow
@@ -545,7 +608,7 @@ function Library({ workspaceId, projectId, base, tree, everyFolder, databases, a
         depth={depth}
         href={`${base}/f/${folder._id}`}
         open={open}
-        count={inside.length + subfolders.length}
+        count={inside.length + appsInside.length + subfolders.length}
         onOpenChange={(v) => toggleFolder(folder._id, v)}
         onDrop={(raw) => {
           const item = parseRef(raw);
@@ -556,6 +619,7 @@ function Library({ workspaceId, projectId, base, tree, everyFolder, databases, a
       ...(open
         ? [
             ...subfolders.flatMap((f) => folderRows(f, depth + 1)),
+            ...appsInside.map((p) => appRow(p, depth + 1, false)),
             ...inside
               .filter((i) => i.kind === 'doc')
               .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
@@ -589,6 +653,7 @@ function Library({ workspaceId, projectId, base, tree, everyFolder, databases, a
   const roots = root ? (children.get('') ?? []) : docs;
   const rows: ReactNode[] = [
     ...folders.flatMap((f) => folderRows(f, 0)),
+    ...shownAppPages.map((p) => appRow(p, 0, !root)),
     ...shownDatabases.map((d) => databaseRow({ id: d._id, title: d.name, icon: d.icon, folderId: d.folderId, projectId: d.projectId, rowCount: d.rowCount }, 0, !root)),
     ...roots.flatMap((doc) => docRow(doc, 0)),
   ];
