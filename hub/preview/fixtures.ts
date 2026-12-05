@@ -883,7 +883,18 @@ const answers: Record<string, (a: Any) => Any> = {
     isDone: true,
     continueCursor: '',
   }),
-  'history:search': () => ({ messages: [], sessions: [], items: [] }),
+  'history:search': ({ q }: Any) => {
+    const t = String(q).toLowerCase();
+    const sessions = historySessions.filter((x) => x.title.toLowerCase().includes(t)).slice(0, 4);
+    return {
+      sessions: sessions.map((x) => ({ sessionId: x.id, title: x.title, project: x.project, source: x.source, summary: `Talked through the ${t} and settled on the smaller change.`, kind: x.kind, outcome: x.outcome, topic: x.topic, endedAt: x.endedAt })),
+      items: historyItems.filter((i) => i.text.toLowerCase().includes(t)).slice(0, 4).map((i) => {
+        const x = historySessions.find((y) => y.id === i.session);
+        return { id: i.id, sessionId: i.session, seq: i.seq, type: i.type, text: i.text, state: i.state, flagged: i.flagged, project: x.project, topic: x.topic, at: x.endedAt, title: x.title };
+      }),
+      messages: sessions.slice(0, 3).map((x, k) => ({ sessionId: x.id, seq: k * 2, role: k % 2 ? 'assistant' : 'user', at: x.endedAt, text: `Can we look at the ${t} again? The last change broke the export on Safari.`, title: x.title, project: x.project, source: x.source })),
+    };
+  },
   'history:map': () => historySessions,
   'historyWeb:mapItemsAll': () => historyItems,
   'history:messages': ({ sessionId }: Any) => {
@@ -904,7 +915,14 @@ const answers: Record<string, (a: Any) => Any> = {
       parent: null,
       children: [],
       from: 0,
-      messages: [],
+      next: Math.min(s.messages, HISTORY_CHAT.length),
+      prev: 0,
+      messages: HISTORY_CHAT.slice(0, s.messages).map((text, seq) => ({
+        seq,
+        role: seq % 2 ? 'assistant' : 'user',
+        at: s.endedAt - (HISTORY_CHAT.length - seq) * 90000,
+        text,
+      })),
       items: historyItems
         .filter((i) => i.session === sessionId)
         .map((i) => ({ type: i.type, seq: i.seq, text: i.text, state: i.state, flagged: i.flagged })),
@@ -980,11 +998,19 @@ const THINGS = [
   'hero section',
 ];
 export const historySessions: Any[] = [];
+const HISTORY_CHAT = [
+  'The pricing table wraps badly at 1024. Can you look at why the third column drops?',
+  'The grid uses a fixed min width of 340 px per column, so at 1024 three columns plus the gutters overflow. I changed it to minmax(0, 1fr) and moved the badge under the price.',
+  'Good. Does the annual toggle still line up?',
+  'Yes. I also checked 390: the cards stack and the toggle stays sticky above them.',
+  'Ship it, and leave the comparison table for the next pass.',
+  'Done. Pushed to the branch and opened the pull request.',
+];
 export const historyItems: Any[] = [];
 HP.forEach(([project, n], pi) => {
   const topics = TOPICS.slice(pi % 5, (pi % 5) + Math.max(1, Math.min(6, Math.ceil(n / 5))));
   for (let i = 0; i < n; i++) {
-    const id = `ses_${pi}_${i}`;
+    const id = `h${pi}x${i}`.padEnd(32, "0"); // the shape of a real id (lib/ids.ts), so a session opens
     const topic = topics[Math.floor(hRand() * topics.length)];
     const thing = THINGS[Math.floor(hRand() * THINGS.length)];
     historySessions.push({
