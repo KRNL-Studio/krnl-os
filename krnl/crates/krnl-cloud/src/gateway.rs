@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{ensure, Result};
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode, Uri, Version};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use krnl_api::hosted::ProxyNet;
@@ -145,7 +145,11 @@ impl Gateway {
         db::normalise_slug(label)
     }
 
-    fn host(&self, slug: &str) -> String {
+    pub(crate) fn base_domain(&self) -> &str {
+        &self.config.base_domain
+    }
+
+    pub(crate) fn host(&self, slug: &str) -> String {
         format!("{slug}.{}", self.config.base_domain)
     }
 
@@ -168,21 +172,47 @@ pub(crate) async fn route_host(State(state): State<Arc<Dashboard>>, mut req: Req
         return not_found();
     }
     let Some(client) = state.gateway.client_ip(&req) else { return not_found() };
+    // A desktop app's workspace token (device.rs): opened here, and checked against the route and its grant
+    // under the same lock as the route.
+    let device = match krnl_api::cloud_device::bearer(req.headers()) {
+        Some(token) if token.starts_with(krnl_api::cloud_device::GATEWAY_PREFIX) => {
+            let Some(sealed) = crate::device::open(&state, &token) else {
+                return StatusCode::UNAUTHORIZED.into_response();
+            };
+            Some(sealed)
+        }
+        _ => None,
+    };
     let router = state.clone();
     // Register before releasing the same control database lock used to close the route.
     let lookup = state.db.run(move |conn| {
-        Ok(by_slug(conn, &slug)?.map(|target| {
-            let guard = router.gateway.track(&target.id, target.generation);
-            (target, guard)
-        }))
+        let Some(target) = by_slug(conn, &slug)? else { return Ok(None) };
+        let device = match device {
+            Some(sealed) if crate::device::grant_routes(conn, &sealed, &target)? => Some(Some(sealed)),
+            Some(_) => None,
+            None => Some(None),
+        };
+        let guard = router.gateway.track(&target.id, target.generation);
+        Ok(Some((target, guard, device)))
     });
-    let (target, guard) = match db_result(lookup.await) {
+    let (target, guard, device) = match db_result(lookup.await) {
         Ok(Some(route)) => route,
         Ok(None) => return not_found(),
         Err(status) => return status.into_response(),
     };
     if krnl_api::remote_auth::has_workos_bearer(req.headers()) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match device {
+        // A token that is not this route's, or whose grant has ended.
+        None => return StatusCode::UNAUTHORIZED.into_response(),
+        Some(Some(sealed)) => {
+            let Ok(bearer) = HeaderValue::from_str(&format!("Bearer {}", sealed.t)) else {
+                return StatusCode::UNAUTHORIZED.into_response();
+            };
+            req.headers_mut().insert(header::AUTHORIZATION, bearer);
+        }
+        Some(None) => {}
     }
     match req.uri().path() {
         "/signin" | "/auth/sign-in" if matches!(*req.method(), Method::GET | Method::HEAD) => {
@@ -270,12 +300,12 @@ fn not_found() -> Response {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Target {
-    id: String,
-    slug: String,
+pub(crate) struct Target {
+    pub(crate) id: String,
+    pub(crate) slug: String,
     upstream: SocketAddr,
-    generation: i64,
-    workos_org: Option<String>,
+    pub(crate) generation: i64,
+    pub(crate) workos_org: Option<String>,
 }
 
 const ROUTABLE: &str = "
@@ -323,7 +353,7 @@ pub(crate) fn test_route(conn: &Connection, slug: &str) -> Result<Option<String>
     Ok(by_slug(conn, slug)?.map(|target| target.upstream.to_string()))
 }
 
-fn owned_target(conn: &Connection, owner: &str, id: &str) -> Result<Option<Target>> {
+pub(crate) fn owned_target(conn: &Connection, owner: &str, id: &str) -> Result<Option<Target>> {
     Ok(conn
         .query_row(&format!("{ROUTABLE} AND w.id = ?1 AND w.owner_id = ?2"), params![id, owner], target_row)
         .optional()?

@@ -54,6 +54,11 @@ pub fn proof_message(method: &str, path: &str, at: i64, credential: &str) -> Str
     format!("krnl-device-proof/v1\n{method}\n{path}\n{at}\n{}", hex::encode(Sha256::digest(credential.as_bytes())))
 }
 
+/// A request's one bearer token, read as the core reads it.
+pub fn bearer(headers: &axum::http::HeaderMap) -> Option<String> {
+    crate::functions::bearer_token(headers)
+}
+
 /// PKCE's S256 challenge for `verifier`.
 pub fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
@@ -137,6 +142,9 @@ mod tests {
         assert!(plain_secret(&"a".repeat(43)));
         assert!(!plain_secret(&"a".repeat(42)));
         assert!(!plain_secret(&format!("{}=", "a".repeat(43))));
-        assert_eq!(pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
     }
 }

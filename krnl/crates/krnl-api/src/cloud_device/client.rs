@@ -19,8 +19,8 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::{
-    loopback_redirect, pkce_challenge, plain_secret, proof_message, AUTHORIZE, CALLBACK, GATEWAY_PREFIX,
-    GRANT_PREFIX, PROOF_HEADER, SIGN_OUT, TOKEN, WORKSPACES,
+    loopback_redirect, pkce_challenge, plain_secret, proof_message, AUTHORIZE, CALLBACK, GATEWAY_PREFIX, GRANT_PREFIX,
+    PROOF_HEADER, SIGN_OUT, TOKEN, WORKSPACES,
 };
 
 /// One request to the dashboard, start to end.
@@ -234,7 +234,8 @@ impl Client {
         let answer = self.call("POST", TOKEN, None, Some(proof), Some(body)).await?;
         let signed: Signed = serde_json::from_value(answer).context("KRNL Cloud did not answer as expected")?;
         ensure!(
-            signed.grant.starts_with(GRANT_PREFIX) && crate::remote_auth::check_token_syntax(&signed.grant, "the grant").is_ok(),
+            signed.grant.starts_with(GRANT_PREFIX)
+                && crate::remote_auth::check_token_syntax(&signed.grant, "the grant").is_ok(),
             "KRNL Cloud did not answer as expected"
         );
         Ok(signed)
@@ -424,7 +425,8 @@ mod tests {
         let addr = pending.listener.local_addr().unwrap();
         let state = pending.state.clone();
         let code = "c".repeat(43);
-        let waiting = tokio::spawn(async move { receive(&pending.listener, &pending.state).await.map(|c| c.to_string()) });
+        let waiting =
+            tokio::spawn(async move { receive(&pending.listener, &pending.state).await.map(|c| c.to_string()) });
         assert!(get(addr, "/other").await.starts_with("HTTP/1.1 404"));
         assert!(get(addr, &format!("/callback?code={code}&state=wrong")).await.starts_with("HTTP/1.1 400"));
         assert!(get(addr, &format!("/callback?code=short&state={state}")).await.starts_with("HTTP/1.1 400"));
@@ -448,7 +450,9 @@ mod tests {
     #[test]
     fn only_https_or_loopback_dashboards() {
         assert!(Client::new("http://app.krnlcloud.app").is_err());
-        assert!(Client::new("https://app.krnlcloud.app/path").unwrap().dashboard().as_str() == "https://app.krnlcloud.app/");
+        assert!(
+            Client::new("https://app.krnlcloud.app/path").unwrap().dashboard().as_str() == "https://app.krnlcloud.app/"
+        );
         assert!(Client::new("http://127.0.0.1:8080").is_ok());
     }
 

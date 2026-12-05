@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/011-lifecycle.sql"),
     include_str!("../migrations/012-removal-started.sql"),
     include_str!("../migrations/013-export-delete.sql"),
+    include_str!("../migrations/014-device-grants.sql"),
 ];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 pub(crate) const WORKSPACE_PAGE_SIZE: usize = 20;
@@ -214,6 +215,8 @@ impl ControlDb {
 pub(crate) struct AuthFlow {
     pub verifier: String,
     pub invite_digest: Option<[u8; 32]>,
+    /// A sign-in for the desktop app (device.rs): where the browser returns, as JSON.
+    pub device: Option<String>,
 }
 
 pub(crate) fn start_flow(
@@ -226,8 +229,9 @@ pub(crate) fn start_flow(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute("DELETE FROM auth_flows WHERE expires_at <= ?1", [now])?;
     tx.execute(
-        "INSERT INTO auth_flows (digest, state, pkce_verifier, expires_at, invite_digest) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![digest, state, flow.verifier, now + crate::FLOW_SECS as i64, flow.invite_digest],
+        "INSERT INTO auth_flows (digest, state, pkce_verifier, expires_at, invite_digest, device_request)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![digest, state, flow.verifier, now + crate::FLOW_SECS as i64, flow.invite_digest, flow.device],
     )?;
     tx.commit()?;
     Ok(())
@@ -238,9 +242,9 @@ pub(crate) fn consume_flow(conn: &mut Connection, digest: [u8; 32], state: &str)
     let flow = tx
         .query_row(
             "DELETE FROM auth_flows WHERE digest = ?1 AND state = ?2 AND expires_at > ?3
-             RETURNING pkce_verifier, invite_digest",
+             RETURNING pkce_verifier, invite_digest, device_request",
             params![digest, state, crate::now()],
-            |row| Ok(AuthFlow { verifier: row.get(0)?, invite_digest: row.get(1)? }),
+            |row| Ok(AuthFlow { verifier: row.get(0)?, invite_digest: row.get(1)?, device: row.get(2)? }),
         )
         .optional()?;
     tx.commit()?;
@@ -266,17 +270,7 @@ pub(crate) fn start_session(
     now: i64,
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let registered = tx.execute(
-        "INSERT INTO accounts (id, workos_subject, created_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(workos_subject) DO NOTHING",
-        params![Uuid::new_v4().to_string(), subject, now],
-    )?;
-    let account: String =
-        tx.query_row("SELECT id FROM accounts WHERE workos_subject = ?1", [subject], |row| row.get(0))?;
-    tx.execute("UPDATE accounts SET verified_email = ?2 WHERE id = ?1", params![account, new.verified_email])?;
-    if registered != 0 {
-        audit(&tx, &account, None, "account.registered", now)?;
-    }
+    let account = ensure_account(&tx, subject, new.verified_email.as_deref(), now)?;
     tx.execute("DELETE FROM dashboard_sessions WHERE expires_at <= ?1", [now])?;
     if let Some(prior) = prior {
         end_session(&tx, prior, now)?;
@@ -301,6 +295,27 @@ pub(crate) fn start_session(
     audit(&tx, &account, None, "session.started", now)?;
     tx.commit()?;
     Ok(())
+}
+
+/// The account for WorkOS user `subject`, made the first time, with the address WorkOS verified for it.
+pub(crate) fn ensure_account(
+    conn: &Connection,
+    subject: &str,
+    verified_email: Option<&str>,
+    now: i64,
+) -> Result<String> {
+    let registered = conn.execute(
+        "INSERT INTO accounts (id, workos_subject, created_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(workos_subject) DO NOTHING",
+        params![Uuid::new_v4().to_string(), subject, now],
+    )?;
+    let account: String =
+        conn.query_row("SELECT id FROM accounts WHERE workos_subject = ?1", [subject], |row| row.get(0))?;
+    conn.execute("UPDATE accounts SET verified_email = ?2 WHERE id = ?1", params![account, verified_email])?;
+    if registered != 0 {
+        audit(conn, &account, None, "account.registered", now)?;
+    }
+    Ok(account)
 }
 
 pub(crate) fn session_owner(conn: &Connection, digest: [u8; 32], now: i64) -> Result<Option<String>> {

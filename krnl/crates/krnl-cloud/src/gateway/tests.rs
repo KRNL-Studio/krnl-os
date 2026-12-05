@@ -15,9 +15,9 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 use super::*;
 
-const ALPHA: &str = "alpha.krnlcloud.test";
-const BRAVO: &str = "bravo.krnlcloud.test";
-const ALICE: &str = "user_alice";
+pub(crate) const ALPHA: &str = "alpha.krnlcloud.test";
+pub(crate) const BRAVO: &str = "bravo.krnlcloud.test";
+pub(crate) const ALICE: &str = "user_alice";
 const ADMIN: &str = "synthetic-core-admin-token-with-sufficient-length";
 
 pub(crate) struct Server {
@@ -42,7 +42,7 @@ impl Server {
         Self { address, requests, task }
     }
 
-    async fn send(&self, request: Request) -> axum::http::Response<Incoming> {
+    pub(crate) async fn send(&self, request: Request) -> axum::http::Response<Incoming> {
         let socket = TcpStream::connect(self.address).await.unwrap();
         let (mut sender, conn) = http1::handshake(TokioIo::new(socket)).await.unwrap();
         tokio::spawn(conn);
@@ -56,24 +56,24 @@ impl Drop for Server {
     }
 }
 
-struct Cloud {
-    h: Harness,
-    gateway: Server,
+pub(crate) struct Cloud {
+    pub(crate) h: Harness,
+    pub(crate) gateway: Server,
     alpha: Server,
     bravo: Server,
     _jwks: Server,
-    alice: String,
-    alpha_id: String,
-    bravo_id: String,
+    pub(crate) alice: String,
+    pub(crate) alpha_id: String,
+    pub(crate) bravo_id: String,
     first_upload_bytes: Arc<Notify>,
 }
 
 impl Cloud {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         Self::start_with_team(None).await
     }
 
-    async fn start_with_team(org: Option<&str>) -> Self {
+    pub(crate) async fn start_with_team(org: Option<&str>) -> Self {
         let h = Harness::new();
         let keyset = h.workos.jwks();
         let jwks = Server::start(Router::new().route("/jwks", get(move || async move { keyset }))).await;
@@ -241,7 +241,7 @@ fn get_from(host: &str, path: &str) -> Request {
     Request::builder().uri(path).header(header::HOST, host).body(Body::empty()).unwrap()
 }
 
-fn json_post(host: &str, path: &str, origin: &str, body: Value) -> Request {
+pub(crate) fn json_post(host: &str, path: &str, origin: &str, body: Value) -> Request {
     Request::builder()
         .method(Method::POST)
         .uri(path)
@@ -252,7 +252,7 @@ fn json_post(host: &str, path: &str, origin: &str, body: Value) -> Request {
         .unwrap()
 }
 
-async fn json_body(response: axum::http::Response<Incoming>) -> Value {
+pub(crate) async fn json_body(response: axum::http::Response<Incoming>) -> Value {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     serde_json::from_slice(&bytes).unwrap()
 }
