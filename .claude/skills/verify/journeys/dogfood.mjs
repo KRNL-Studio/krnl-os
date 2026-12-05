@@ -145,12 +145,14 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     assert.ok(completed.run.endedAt);
     await page.goto(url(state.routes.agents));
     await settle();
-    const runRegion = page.getByRole('region', { name: 'Runs', exact: true }).getByRole('listitem').filter({ hasText: prompt });
+    const runRegion = page.getByRole('region', { name: 'Recent', exact: true }).getByRole('row').filter({ hasText: prompt });
     await runRegion.getByText(prompt, { exact: false }).waitFor();
-    await runRegion.getByText(/\bdone\b/).waitFor();
+    await runRegion.getByRole('img', { name: 'Done', exact: true }).waitFor();
     if (!isPhone) {
-      await runRegion.getByRole('button', { name: /^Show output/ }).click();
-      await runRegion.getByText('Synthetic dogfood completed without launching a process.', { exact: true }).waitFor();
+      await runRegion.getByText(prompt, { exact: false }).click();
+      const details = page.getByRole('dialog', { name });
+      await details.getByText('Synthetic dogfood completed without launching a process.', { exact: true }).waitFor();
+      await page.keyboard.press('Escape');
     }
     await checkFit();
     await shot('dogfood-agent-run-saved');

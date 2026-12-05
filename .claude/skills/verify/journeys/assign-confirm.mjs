@@ -159,7 +159,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     // The Agents page lists it, and Ask again turns the question back on.
     await page.goto(url(state.routes.agents));
     await settle();
-    const list = page.getByRole('button', { name: 'Started without asking (1)', exact: true });
+    const list = page.getByRole('button', { name: /^Started without asking\s*1$/ });
     await list.click();
     const again = page.getByRole('button', { name: `Ask again: ${host}`, exact: true });
     await again.waitFor();
