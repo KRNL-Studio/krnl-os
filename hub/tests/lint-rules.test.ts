@@ -1,6 +1,7 @@
 // Atlas's own lint rules (eslint/atlas.js), checked on the shapes of the mistakes they exist for.
-import { RuleTester } from 'eslint';
-import { afterAll, describe, it } from 'vitest';
+import { fileURLToPath } from 'node:url';
+import { ESLint, RuleTester } from 'eslint';
+import { afterAll, describe, expect, it } from 'vitest';
 import tseslint from 'typescript-eslint';
 import atlas from '../eslint/atlas.js';
 
@@ -294,10 +295,20 @@ tester.run('atlas/no-interactive-title', atlas.rules['no-interactive-title'], {
 });
 
 tester.run('atlas/no-raw-controls', atlas.rules['no-raw-controls'], {
-  valid: [{ code: `<><Button variant="ghost">Go</Button><Input value={v} /></>`, ...jsx }],
+  valid: [
+    { code: `<><Button variant="ghost">Go</Button><Input value={v} /></>`, ...jsx },
+    // A bare element that only says what a primitive renders as: the sidebar's sub-link drawn as a button.
+    { code: `<SidebarMenuSubButton render={<button type="button" aria-label="New folder" onClick={add} />}>New folder</SidebarMenuSubButton>`, ...jsx },
+  ],
   invalid: [
     { code: `<button type="button" onClick={go}>Go</button>`, ...jsx, errors: [{ messageId: 'found', data: { name: 'button' } }] },
     { code: `<input value={v} />`, ...jsx, errors: [{ messageId: 'found', data: { name: 'input' } }] },
+    // The workspace switcher before wave 5: a trigger drawn by hand, with its own height, padding and hover.
+    {
+      code: `<DropdownMenuTrigger render={<button type="button" className="flex h-7 w-full items-center rounded-md px-1.5 hover:bg-fill-hover" />}>{name}</DropdownMenuTrigger>`,
+      ...jsx,
+      errors: [{ messageId: 'found', data: { name: 'button' } }],
+    },
   ],
 });
 
@@ -327,6 +338,12 @@ tester.run('atlas/no-old-names', atlas.rules['no-old-names'], {
     { code: `<><Button variant="primary" /><Button variant="danger" /><Avatar size="sm" name={n} /></>`, ...jsx },
     `import { PageHeader, PageBody } from '@/shell/PageHeader';`,
     `import { Empty } from '@/components/ui/empty';`,
+    // The named sizes, a floor under a menu that follows its field, and a dialog's own layout classes.
+    { code: `<><DialogContent size="lg" className="max-h-[85dvh] overflow-auto" /><DropdownMenuContent width="md" /></>`, ...jsx },
+    { code: `<DropdownMenuContent align="start" className="max-h-72 min-w-48 overflow-y-auto" />`, ...jsx },
+    { code: `<AlertDialogContent className="max-w-[calc(100%-2rem)]" />`, ...jsx },
+    // A popover is not a menu: a filter or a picker sets its own width.
+    { code: `<PopoverContent className="w-80 p-0" />`, ...jsx },
   ],
   invalid: [
     { code: `<Button variant="destructive" />`, ...jsx, errors: [{ messageId: 'button', data: { old: 'destructive', now: 'danger' } }] },
@@ -334,5 +351,49 @@ tester.run('atlas/no-old-names', atlas.rules['no-old-names'], {
     { code: `<Avatar name={n} size={28} />`, ...jsx, errors: [{ messageId: 'avatar' }] },
     { code: `import { PageHeader, Empty } from '@/shell/PageHeader';`, errors: [{ messageId: 'empty' }] },
     { code: `import { LegacyEmpty } from './PageHeader';`, errors: [{ messageId: 'empty' }] },
+    { code: `import { LegacyEmpty } from '@/shell/states';`, errors: [{ messageId: 'empty' }] },
+    // The delete dialogs and the revision preview before wave 5: 448 and 576 px, neither of the three widths.
+    { code: `<AlertDialogContent className="sm:max-w-md" initialFocus={cancel} />`, ...jsx, errors: [{ messageId: 'dialog', data: { name: 'sm:max-w-md' } }] },
+    { code: `<DialogContent className={cn('flex flex-col', 'sm:max-w-5xl')} />`, ...jsx, errors: [{ messageId: 'dialog', data: { name: 'sm:max-w-5xl' } }] },
+    // The database menus before wave 5: an old width class instead of width="md".
+    { code: `<DropdownMenuContent align="end" className="w-60" />`, ...jsx, errors: [{ messageId: 'menu', data: { name: 'w-60' } }] },
+    { code: `<DropdownMenuSubContent className="w-56" />`, ...jsx, errors: [{ messageId: 'menu', data: { name: 'w-56' } }] },
   ],
+});
+
+// Wave 5 (spec 8): the overhaul's rules hold in every folder of the app, with only the named exceptions.
+describe('the overhaul rules hold everywhere', () => {
+  const OVERHAUL = ['class-discipline', 'no-primary-fill', 'no-interactive-title', 'no-raw-controls', 'no-loading-text', 'attention-variant', 'no-old-names'];
+  const eslint = new ESLint({ cwd: fileURLToPath(new URL('..', import.meta.url)) });
+  /** The severity eslint.config.js gives each overhaul rule for a file: 2 is error, 0 off. */
+  const levels = async (file: string) => {
+    const config = (await eslint.calculateConfigForFile(file)) as { rules?: Record<string, unknown> };
+    const level = (v: unknown) => {
+      const s = Array.isArray(v) ? v[0] : v;
+      return s === 'error' || s === 2 ? 2 : s === 'warn' || s === 1 ? 1 : 0;
+    };
+    return Object.fromEntries(OVERHAUL.map((r) => [r, level(config.rules?.[`atlas/${r}`])]));
+  };
+  const all = Object.fromEntries(OVERHAUL.map((r) => [r, 2]));
+
+  it('in folders no wave 3 screen owned, and outside src', async () => {
+    const files = [
+      'src/shell/Shell.tsx',
+      'src/lib/utils.ts',
+      'src/homes/HomeSwitcher.tsx',
+      'src/app/App.tsx',
+      'src/folders/SidebarFolders.tsx',
+      'src/devmode/embed/panel.ts',
+      'desktop/authkit.tsx',
+      'preview/fixtures.ts',
+    ];
+    for (const file of files) expect(await levels(file), file).toEqual(all);
+  });
+
+  it('with the named exceptions only', async () => {
+    expect(await levels('src/components/ui/list-row.tsx')).toEqual({ ...all, 'no-raw-controls': 0 });
+    expect(await levels('src/components/ui/button.tsx')).toEqual({ ...all, 'no-raw-controls': 0, 'no-primary-fill': 0 });
+    expect(await levels('src/inbox/Rows.tsx')).toEqual({ ...all, 'attention-variant': 0 });
+    expect(await levels('src/pages/Landing.tsx')).toEqual(Object.fromEntries(OVERHAUL.map((r) => [r, 0])));
+  });
 });

@@ -421,9 +421,8 @@ const systemSelect = {
 };
 
 /*
- * The overhaul's rules (docs/design/kernel-ui-spec.md 8, wave 5). Wave 2.0 adds them and eslint.config.js turns them
- * on for the folders each wave 3 screen has migrated (MIGRATED there), so drift is caught from the first screen.
- * Wave 5 turns them on everywhere and removes the shims.
+ * The overhaul's rules (docs/design/kernel-ui-spec.md 8, wave 5). Wave 2.0 added them for the folders each screen had
+ * moved; since wave 5 eslint.config.js turns them on for the whole app, and the shims they replaced are gone.
  */
 
 /** `transition-all`, `font-bold`, `rounded-sm`, `tracking-[…]`, `rounded-[…]`, and `h-[…px]` or `w-[…px]`. */
@@ -494,7 +493,11 @@ const noInteractiveTitle = {
   },
 };
 
-/** Screens build from the primitives; components/ is exempt in config. */
+/**
+ * Screens build from the primitives; components/ is exempt in config. A bare `render={<button type="button" />}` with no
+ * class of its own only names the element a primitive renders (SidebarMenuSubButton is a link by default): the
+ * primitive gives it its look, so it is not a raw control.
+ */
 const noRawControls = {
   meta: {
     type: 'problem',
@@ -503,10 +506,24 @@ const noRawControls = {
     schema: [],
   },
   create(context) {
+    /** `<X render={<button … />}>` with no className or style: the element X renders as, styled by X. */
+    const namesElement = (node) => {
+      const element = node.parent;
+      const container = element?.parent;
+      const attr = container?.parent;
+      return (
+        container?.type === 'JSXExpressionContainer' &&
+        attr?.type === 'JSXAttribute' &&
+        attr.name.name === 'render' &&
+        !attrOf(node, 'className') &&
+        !attrOf(node, 'style')
+      );
+    };
     return {
       JSXOpeningElement(node) {
         const name = elementName(node);
-        if (node.name.type === 'JSXIdentifier' && (name === 'button' || name === 'input')) context.report({ node, messageId: 'found', data: { name } });
+        if (node.name.type === 'JSXIdentifier' && (name === 'button' || name === 'input') && !namesElement(node))
+          context.report({ node, messageId: 'found', data: { name } });
       },
     };
   },
@@ -569,15 +586,45 @@ const OLD_BUTTON = new Map([
   ['outline', 'secondary'],
 ]);
 
-/** The shims of spec 8: old Button variants, Avatar sizes given in pixels, and the old Empty. */
+/** Dialogs take `size` (sm 400, md 520, lg 640) and menus `width` (sm 192, md 240, lg 320), never a width class. */
+const DIALOGS = new Set(['DialogContent', 'AlertDialogContent']);
+const MENUS = new Set(['DropdownMenuContent', 'DropdownMenuSubContent', 'ContextMenuContent']);
+/** `sm:max-w-md`, `max-w-5xl`, `sm:max-w-130`: a dialog width written as a class. The base `max-w-[calc(…)]` is not one. */
+const DIALOG_WIDTH = /(?<![\w-])(?:[\w-]+:)*(?:max-)?w-(?:\d+|xs|sm|md|lg|\dxl|xl)(?![\w-])/g;
+/** `w-56`, `w-60`: a menu width written as a class. A floor (`min-w-48`) under a menu that follows its field is not one. */
+const MENU_WIDTH = /(?<![\w-])(?:[\w-]+:)*w-\d+(?![\w-])/g;
+
+/** The fixed class texts of a className attribute: a literal, a template, or the strings inside cn(…). */
+function classTexts(attr) {
+  if (!attr?.value) return [];
+  if (attr.value.type === 'Literal') return [String(attr.value.value)];
+  const out = [];
+  const walk = (n) => {
+    if (!n) return;
+    if (n.type === 'Literal' && typeof n.value === 'string') out.push(n.value);
+    else if (n.type === 'TemplateLiteral') out.push(n.quasis.map((q) => q.value.cooked ?? q.value.raw).join(' '));
+    else if (n.type === 'CallExpression') n.arguments.forEach(walk);
+    else if (n.type === 'ConditionalExpression') [n.consequent, n.alternate].forEach(walk);
+    else if (n.type === 'LogicalExpression') [n.left, n.right].forEach(walk);
+  };
+  walk(attr.value.type === 'JSXExpressionContainer' ? attr.value.expression : attr.value);
+  return out;
+}
+
+/**
+ * The shims of spec 8, gone in wave 5: old Button variants, Avatar sizes given in pixels, the old Empty, and dialog and
+ * menu widths written as classes instead of the three named sizes.
+ */
 const noOldNames = {
   meta: {
     type: 'problem',
-    docs: { description: 'Use the new names: Button primary, danger, secondary; Avatar xs to lg; Empty from @/components/ui/empty.' },
+    docs: { description: 'Use the new names: Button primary, danger, secondary; Avatar xs to lg; Empty from @/components/ui/empty; dialog size and menu width.' },
     messages: {
       button: 'variant="{{old}}" is an old name. Use variant="{{now}}".',
       avatar: 'An Avatar size in pixels is an old form. Use size="xs" (16), "sm" (20), "md" (24) or "lg" (32).',
       empty: 'The title-and-paragraph Empty is LegacyEmpty. Use Empty from @/components/ui/empty: one line and at most one action.',
+      dialog: '{{name}} sets a dialog width by hand. Dialogs are 400, 520 or 640 wide: use size="sm", "md" or "lg" (spec 3.11).',
+      menu: '{{name}} sets a menu width by hand. Menus are 192, 240 or 320 wide: use width="sm", "md" or "lg" (spec 3.10).',
     },
     schema: [],
   },
@@ -596,11 +643,20 @@ const noOldNames = {
           const value = size?.value?.type === 'JSXExpressionContainer' ? size.value.expression : size?.value;
           if (literalTexts(value).some(({ number }) => number)) context.report({ node: size, messageId: 'avatar' });
         }
+        const kind = DIALOGS.has(name) ? 'dialog' : MENUS.has(name) ? 'menu' : null;
+        if (kind) {
+          const className = attrOf(node, 'className');
+          for (const text of classTexts(className))
+            for (const m of text.matchAll(kind === 'dialog' ? DIALOG_WIDTH : MENU_WIDTH))
+              context.report({ node: className, messageId: kind, data: { name: m[0] } });
+        }
       },
       ImportDeclaration(node) {
-        if (!/(?:^|\/)shell\/PageHeader$|^\.\/PageHeader$/.test(String(node.source.value))) return;
-        for (const s of node.specifiers)
-          if (s.type === 'ImportSpecifier' && ['Empty', 'LegacyEmpty'].includes(s.imported.name)) context.report({ node: s, messageId: 'empty' });
+        for (const s of node.specifiers) {
+          if (s.type !== 'ImportSpecifier') continue;
+          if (s.imported.name === 'LegacyEmpty' || (s.imported.name === 'Empty' && /(?:^|\/)shell\/PageHeader$|^\.\/PageHeader$/.test(String(node.source.value))))
+            context.report({ node: s, messageId: 'empty' });
+        }
       },
     };
   },
