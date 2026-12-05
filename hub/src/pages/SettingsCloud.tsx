@@ -101,9 +101,11 @@ function CloudCard({
           <div className="flex flex-wrap gap-2 border-t border-border p-3">
             {account ? (
               <>
-                <Button variant="outline" size="sm" onClick={() => open('billing', home.cloudWorkspace)}>
-                  Manage billing
-                </Button>
+                {listed?.billing_portal && (
+                  <Button variant="outline" size="sm" onClick={() => open('billing', home.cloudWorkspace)}>
+                    Manage billing
+                  </Button>
+                )}
                 <Button variant="outline" size="sm" onClick={() => void navigate(`/w/${workspaceId}/settings/export`)}>
                   Export workspace
                 </Button>

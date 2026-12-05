@@ -26,6 +26,8 @@ import { deletionDay } from '../../shared/deletion';
 import { useAuth } from '@/auth';
 import localProfile from './localProfileConfirm.txt?raw';
 import { useDeletionGrace } from '../lib/useDeletionGrace';
+import { useHomesContext } from '@/homes/context';
+import { whereDeleted } from '@/homes/cloud';
 
 /** The nightly database backups are kept 30 days (docs/go-live.md, Backups). Files are not in them. */
 const BACKUPS = 'Nightly backups of our database keep its records for up to 30 days more; then they are gone for good.';
@@ -75,6 +77,7 @@ function useReopen(which: string) {
 
 export function DeleteWorkspace() {
   const native = !!useAuth().reauthenticate;
+  const hostType = useHomesContext()?.home.hostType;
   const w = useWorkspace();
   const schedule = useMutation(api.workspaceDeletion.schedule);
   const [asking, setAsking] = useReopen('delete-workspace');
@@ -93,7 +96,7 @@ export function DeleteWorkspace() {
   return (
     <Section
       title="Delete workspace"
-      desc={`Everything in ${name} goes, for everyone in it: messages, issues, pages, boards, files and runs. Export it first to keep a copy.${native ? ' This deletes it from this computer only. Your hosted account and workspaces are not touched.' : ''}`}
+      desc={`Everything in ${name} goes, for everyone in it: messages, issues, pages, boards, files and runs. Export it first to keep a copy.${native ? whereDeleted(hostType) : ''}`}
     >
       <Button variant="destructive" aria-haspopup="dialog" onClick={() => setAsking(true)}>
         Delete workspace

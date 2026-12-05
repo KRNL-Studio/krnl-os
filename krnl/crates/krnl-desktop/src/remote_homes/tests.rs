@@ -1250,3 +1250,185 @@ fn settings_open_only_the_dashboards_own_pages() {
     assert!(cloud::dashboard_page(base, "logout", Some(WORKSPACE)).is_err());
     assert!(cloud::dashboard_page("http://app.krnlcloud.example", "dashboard", None).is_err());
 }
+
+const HEALTHY_CORE: &str = r#"{"ok":true,"ready":true,"version":"0.1.0"}"#;
+
+fn answer(status: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A KRNL Cloud dashboard on loopback that answers `answers` in turn, one per request.
+async fn dashboard_answering(answers: Vec<String>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let task = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for answer in answers {
+            seen.push(answer_one(&listener, &answer).await);
+        }
+        seen
+    });
+    (origin, task)
+}
+
+#[tokio::test]
+async fn a_cloud_home_out_of_reach_or_not_running_is_not_a_sign_out() {
+    let home = "https://acme.krnlcloud.example";
+    let (fake, mut homes) = homes();
+    homes.save_cloud(REF, home, WORKSPACE).await.unwrap();
+
+    // KRNL Cloud does not answer (this computer is offline).
+    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone = format!("http://127.0.0.1:{}", free.local_addr().unwrap().port());
+    drop(free);
+    homes.cloud = cloud::Cloud::new(Arc::new(krnl_api::cloud_device::client::Direct), gone.clone());
+    signed_in(&fake, &gone);
+    let probe = homes.probe(home, None, Some(REF)).await;
+    assert_eq!(probe.kind, Some("unreachable"), "{probe:?}");
+    assert!(fake.load(cloud::ACCOUNT_REF).unwrap().is_some());
+
+    // The workspace is suspended or not running yet.
+    let (dashboard, served) = dashboard_answering(vec![answer("404 Not Found", "{}")]).await;
+    signed_in(&fake, &dashboard);
+    let probe = homes.probe(home, None, Some(REF)).await;
+    assert_eq!(probe.kind, Some("server"), "{probe:?}");
+    assert!(probe.message.contains("not open now"), "{probe:?}");
+    served.await.unwrap();
+    assert!(fake.load(cloud::ACCOUNT_REF).unwrap().is_some());
+
+    // KRNL Cloud is busy.
+    let (dashboard, served) = dashboard_answering(vec![answer("503 Service Unavailable", "{}")]).await;
+    signed_in(&fake, &dashboard);
+    assert_eq!(homes.probe(home, None, Some(REF)).await.kind, Some("unreachable"));
+    served.await.unwrap();
+    assert!(fake.load(cloud::ACCOUNT_REF).unwrap().is_some());
+
+    // This computer's clock is off, and stays off after the dashboard said its time: not a sign-out either.
+    let clock = format!(r#"{{"error":"proof_clock","now":{}}}"#, cloud_now() + 3600);
+    let (dashboard, served) =
+        dashboard_answering(vec![answer("401 Unauthorized", &clock), answer("401 Unauthorized", &clock)]).await;
+    signed_in(&fake, &dashboard);
+    let probe = homes.probe(home, None, Some(REF)).await;
+    assert_eq!(probe.kind, Some("unreachable"), "{probe:?}");
+    assert!(probe.message.contains("clock"), "{probe:?}");
+    served.await.unwrap();
+    assert!(fake.load(cloud::ACCOUNT_REF).unwrap().is_some());
+
+    // Only KRNL Cloud ending this device's sign-in asks for a sign-in.
+    let (dashboard, served) = dashboard_answering(vec![answer("401 Unauthorized", "{}")]).await;
+    signed_in(&fake, &dashboard);
+    assert_eq!(homes.probe(home, None, Some(REF)).await.kind, Some("auth"));
+    served.await.unwrap();
+    assert!(fake.load(cloud::ACCOUNT_REF).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn the_connection_test_fetches_a_refused_workspace_token_again_once() {
+    let (fake, mut homes) = homes();
+    let core = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let core_origin = format!("http://127.0.0.1:{}", core.local_addr().unwrap().port());
+    let (first, second) = (gateway_token('a'), gateway_token('b'));
+    let (dashboard, minting) =
+        dashboard_answering(vec![minted(&first, &core_origin), minted(&second, &core_origin)]).await;
+    homes.cloud = cloud::Cloud::new(Arc::new(krnl_api::cloud_device::client::Direct), dashboard.clone());
+    signed_in(&fake, &dashboard);
+    homes.save_cloud(REF, &core_origin, WORKSPACE).await.unwrap();
+    // The workspace restarted since the token was made: its route moved on, and the gateway refuses it.
+    let answering = tokio::spawn(async move {
+        let health = answer_one(&core, &answer("200 OK", HEALTHY_CORE)).await;
+        let stale = answer_one(&core, &answer("401 Unauthorized", "")).await;
+        let fresh = answer_one(&core, &answer("200 OK", r#"{"results":[{"status":"success","value":null}]}"#)).await;
+        (health, stale, fresh)
+    });
+    let probe = homes.probe(&core_origin, None, Some(REF)).await;
+    assert!(probe.ok, "{probe:?}");
+    let (_, stale, fresh) = answering.await.unwrap();
+    assert!(stale.contains(&format!("authorization: Bearer {first}")), "{stale}");
+    assert!(fresh.contains(&format!("authorization: Bearer {second}")), "{fresh}");
+    assert_eq!(minting.await.unwrap().len(), 2);
+    assert!(fake.load(cloud::ACCOUNT_REF).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_new_sign_in_ends_the_one_still_waiting() {
+    let (fake, _) = homes();
+    let keychain: Arc<dyn Keychain> = fake.clone();
+    // The dashboard answers the check made before each sign-in.
+    let (dashboard, _served) =
+        dashboard_answering(vec![answer("401 Unauthorized", "{}"), answer("401 Unauthorized", "{}")]).await;
+    let cloud = Arc::new(cloud::Cloud::new(Arc::new(krnl_api::cloud_device::client::Direct), dashboard));
+    let start = |cloud: Arc<cloud::Cloud>| {
+        let keychain = keychain.clone();
+        let (opened, waiting) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            cloud
+                .sign_in(&keychain, "Test Mac", move |_| {
+                    let _ = opened.send(());
+                    true
+                })
+                .await
+        });
+        (task, waiting)
+    };
+    // The page reloaded while the browser step was open: the earlier sign-in still waits.
+    let (first, waiting) = start(cloud.clone());
+    waiting.await.unwrap();
+    let (second, waiting) = start(cloud.clone());
+    waiting.await.unwrap();
+    assert_eq!(first.await.unwrap().unwrap_err(), "The sign-in was cancelled.");
+    // The later one holds the place, and Cancel ends it.
+    assert!(!second.is_finished());
+    cloud.cancel();
+    assert_eq!(second.await.unwrap().unwrap_err(), "The sign-in was cancelled.");
+    assert!(fake.load(cloud::ACCOUNT_REF).unwrap().is_none());
+}
+
+#[test]
+fn a_release_build_takes_another_dashboard_only_on_this_computer() {
+    assert_eq!(cloud::dashboard_from(None, false), cloud::DEFAULT_DASHBOARD);
+    assert_eq!(cloud::dashboard_from(Some("  "), true), cloud::DEFAULT_DASHBOARD);
+    assert_eq!(cloud::dashboard_from(Some("https://evil.example"), false), cloud::DEFAULT_DASHBOARD);
+    assert_eq!(cloud::dashboard_from(Some("http://localhost.evil.example"), false), cloud::DEFAULT_DASHBOARD);
+    assert_eq!(cloud::dashboard_from(Some("http://127.0.0.1:8080"), false), "http://127.0.0.1:8080");
+    assert_eq!(cloud::dashboard_from(Some("http://[::1]:8080"), false), "http://[::1]:8080");
+    assert_eq!(cloud::dashboard_from(Some("https://app.staging.example"), true), "https://app.staging.example");
+}
+
+#[tokio::test]
+async fn a_dashboard_that_does_not_answer_never_gets_the_browser() {
+    let (fake, _) = homes();
+    let keychain: Arc<dyn Keychain> = fake.clone();
+    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone = format!("http://127.0.0.1:{}", free.local_addr().unwrap().port());
+    drop(free);
+    let opened = std::sync::atomic::AtomicBool::new(false);
+    let cloud = cloud::Cloud::new(Arc::new(krnl_api::cloud_device::client::Direct), gone);
+    let error = cloud
+        .sign_in(&keychain, "Test Mac", |_| {
+            opened.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        })
+        .await
+        .unwrap_err();
+    assert!(error.contains("cannot be reached"), "{error}");
+    assert!(!opened.load(std::sync::atomic::Ordering::SeqCst));
+    // Something that answers, but not as a KRNL Cloud dashboard, is no better.
+    let (site, _served) = serve_once("200 OK", "<html>parked</html>").await;
+    let cloud = cloud::Cloud::new(Arc::new(krnl_api::cloud_device::client::Direct), site);
+    assert!(cloud.sign_in(&keychain, "Test Mac", |_| panic!("the browser was opened")).await.is_err());
+}
+
+#[tokio::test]
+async fn the_account_as_kept_on_this_device_asks_krnl_cloud_nothing() {
+    let (fake, homes) = homes();
+    let keychain: Arc<dyn Keychain> = fake.clone();
+    assert_eq!(homes.cloud.saved(&keychain).await.unwrap(), None);
+    // Nothing listens at this dashboard: a request to it would fail.
+    signed_in(&fake, "http://127.0.0.1:9");
+    let account = homes.cloud.saved(&keychain).await.unwrap().unwrap();
+    assert_eq!(account.email, "alice@example.com");
+    assert!(account.workspaces.is_empty() && account.error.is_none());
+}

@@ -41,6 +41,8 @@ export type FakeNative = NativeBridge & {
   cloudSignIn: any;
   /** False for an app built before KRNL Cloud sign-in: its cloud commands do not exist. */
   cloudCommands: boolean;
+  /** How many times KRNL Cloud was asked for the account's workspaces. */
+  cloudListings: number;
   /** Tokens the servers accept; any other gets `auth`. */
   accepted: Set<string>;
   /** Invite codes the servers will trade, once each, for a token they accept. */
@@ -81,6 +83,7 @@ export function fakeNative(): FakeNative {
     cloudAccount: null,
     cloudSignIn: null,
     cloudCommands: true,
+    cloudListings: 0,
     accepted: new Set(),
     invites: new Set(),
     health: new Map(),
@@ -190,6 +193,9 @@ export function fakeNative(): FakeNative {
           } as T;
         }
         case 'cloud_account':
+          // Asked without the listing, the native side answers from the keychain alone.
+          if (a.list === false) return (native.cloudAccount && { ...native.cloudAccount, workspaces: [] }) as T;
+          native.cloudListings += 1;
           return native.cloudAccount as T;
         case 'cloud_sign_in':
           if (!native.cloudSignIn) refuse('The sign-in was cancelled.');

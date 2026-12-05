@@ -2,6 +2,7 @@
 //! key, and the dashboard's routes for a signed-in device. The desktop app keeps the grant and the key in
 //! the system keychain; nothing here writes anything down.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,6 +44,49 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// The dashboard does not know the workspace, or it is not running now (suspended, starting, being
+/// deleted). The grant is fine.
+#[derive(Debug)]
+pub struct NotOpen(pub String);
+
+impl std::fmt::Display for NotOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotOpen {}
+
+/// The account is signed in, but its session cannot open this workspace (a Team workspace's organisation).
+#[derive(Debug)]
+pub struct Forbidden(pub String);
+
+impl std::fmt::Display for Forbidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Forbidden {}
+
+/// A 401 for a proof whose signature was good but whose time was too far from the dashboard's clock, with
+/// that clock. Never a sign-out.
+#[derive(Debug)]
+struct Skewed(i64);
+
+impl std::fmt::Display for Skewed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This computer's clock is too far from KRNL Cloud's. Set the clock and try again.")
+    }
+}
+
+impl std::error::Error for Skewed {}
+
+/// Whether `error` says this computer's clock is off, not that the device was signed out.
+pub fn is_clock(error: &anyhow::Error) -> bool {
+    error.is::<Skewed>()
+}
 
 /// The key a device's grant is bound to: ECDSA P-256, kept as PKCS#8 beside the grant.
 pub struct DeviceKey {
@@ -139,6 +183,9 @@ pub struct CloudWorkspace {
     /// Where it is reached, when it can be opened.
     #[serde(default)]
     pub origin: Option<String>,
+    /// Whether the dashboard has a billing portal for it.
+    #[serde(default)]
+    pub billing_portal: bool,
 }
 
 /// What the dashboard says about the signed-in person.
@@ -169,6 +216,8 @@ impl std::fmt::Debug for WorkspaceToken {
 pub struct Client {
     dashboard: Url,
     net: Arc<dyn Net>,
+    /// Seconds to add to this computer's clock to read the dashboard's, learnt from a `Skewed` answer.
+    clock: Arc<AtomicI64>,
 }
 
 fn random_secret() -> String {
@@ -190,7 +239,19 @@ impl Client {
             "the KRNL Cloud address has no host"
         );
         let dashboard = Url::parse(&url.origin().ascii_serialization())?;
-        Ok(Client { dashboard, net })
+        Ok(Client { dashboard, net, clock: Arc::new(AtomicI64::new(0)) })
+    }
+
+    /// Share the clock correction with others: a caller that makes a client per request keeps what one
+    /// learnt for the next.
+    pub fn with_clock(mut self, clock: Arc<AtomicI64>) -> Client {
+        self.clock = clock;
+        self
+    }
+
+    fn proof_now(&self, key: &DeviceKey, method: &str, path: &str, credential: &str) -> Result<String> {
+        let at = jiff::Timestamp::now().as_second() + self.clock.load(Ordering::Relaxed);
+        key.proof_at(method, path, credential, at)
     }
 
     pub fn dashboard(&self) -> &Url {
@@ -219,7 +280,8 @@ impl Client {
 
     /// Wait (at most `wait`) for the browser to come back with a code, then trade it, with the PKCE
     /// verifier and a proof of `key`, for a grant bound to `key`.
-    pub async fn finish(&self, pending: Pending, key: &DeviceKey, device_name: &str, wait: Duration) -> Result<Signed> {
+    /// The device keeps the name the person saw and approved in the browser (`begin`).
+    pub async fn finish(&self, pending: Pending, key: &DeviceKey, wait: Duration) -> Result<Signed> {
         let code = tokio::time::timeout(wait, receive(&pending.listener, &pending.state))
             .await
             .map_err(|_| anyhow!("The sign-in was not finished in the browser in time. Try again."))??;
@@ -229,10 +291,8 @@ impl Client {
             "code_verifier": pending.verifier.as_str(),
             "redirect_uri": pending.redirect.as_str(),
             "device_key": key.public(),
-            "device_name": super::clean_device_name(device_name),
         });
-        let proof = key.proof("POST", TOKEN, &code)?;
-        let answer = self.call("POST", TOKEN, None, Some(proof), Some(body)).await?;
+        let answer = self.call("POST", TOKEN, None, Some((key, code.as_str())), Some(body)).await?;
         let signed: Signed = serde_json::from_value(answer).context("KRNL Cloud did not answer as expected")?;
         ensure!(
             signed.grant.starts_with(GRANT_PREFIX)
@@ -242,10 +302,20 @@ impl Client {
         Ok(signed)
     }
 
+    /// Whether a KRNL Cloud dashboard answers here: its device routes refuse a request with no grant. Asked
+    /// before the browser is sent anywhere, so a dashboard that is down (or not there) is said in the app
+    /// instead of in a browser tab.
+    pub async fn reachable(&self) -> Result<()> {
+        match self.call_once("GET", WORKSPACES, None, None, None).await {
+            Err(e) if e.is::<Refused>() => Ok(()),
+            Ok(_) => bail!("KRNL Cloud did not answer as expected"),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The signed-in person's workspaces.
     pub async fn workspaces(&self, grant: &str, key: &DeviceKey) -> Result<Listing> {
-        let proof = key.proof("GET", WORKSPACES, grant)?;
-        let answer = self.call("GET", WORKSPACES, Some(grant), Some(proof), None).await?;
+        let answer = self.call("GET", WORKSPACES, Some(grant), Some((key, grant)), None).await?;
         serde_json::from_value(answer).context("KRNL Cloud did not answer as expected")
     }
 
@@ -253,8 +323,7 @@ impl Client {
     pub async fn workspace_token(&self, grant: &str, key: &DeviceKey, id: &str) -> Result<WorkspaceToken> {
         ensure!(uuid::Uuid::parse_str(id).is_ok(), "not a KRNL Cloud workspace");
         let path = super::workspace_token_path(id);
-        let proof = key.proof("POST", &path, grant)?;
-        let answer = self.call("POST", &path, Some(grant), Some(proof), Some(json!({}))).await?;
+        let answer = self.call("POST", &path, Some(grant), Some((key, grant)), Some(json!({}))).await?;
         let token: WorkspaceToken = serde_json::from_value(answer).context("KRNL Cloud did not answer as expected")?;
         ensure!(
             token.token.starts_with(GATEWAY_PREFIX)
@@ -266,18 +335,38 @@ impl Client {
 
     /// End this device's grant at the dashboard.
     pub async fn sign_out(&self, grant: &str, key: &DeviceKey) -> Result<()> {
-        let proof = key.proof("POST", SIGN_OUT, grant)?;
-        self.call("POST", SIGN_OUT, Some(grant), Some(proof), Some(json!({}))).await.map(|_| ())
+        self.call("POST", SIGN_OUT, Some(grant), Some((key, grant)), Some(json!({}))).await.map(|_| ())
     }
 
+    /// One request, signed with `proof`'s key over its credential. A proof the dashboard finds too far from
+    /// its clock is signed again once with the dashboard's time; it is never taken as a sign-out.
     async fn call(
         &self,
         method: &str,
         path: &str,
         grant: Option<&str>,
-        proof: Option<String>,
+        proof: Option<(&DeviceKey, &str)>,
         body: Option<Value>,
     ) -> Result<Value> {
+        match self.call_once(method, path, grant, proof, body.clone()).await {
+            Err(e) if proof.is_some() && e.is::<Skewed>() => {
+                let Some(Skewed(theirs)) = e.downcast_ref::<Skewed>() else { unreachable!() };
+                self.clock.store(theirs - jiff::Timestamp::now().as_second(), Ordering::Relaxed);
+                self.call_once(method, path, grant, proof, body).await
+            }
+            other => other,
+        }
+    }
+
+    async fn call_once(
+        &self,
+        method: &str,
+        path: &str,
+        grant: Option<&str>,
+        proof: Option<(&DeviceKey, &str)>,
+        body: Option<Value>,
+    ) -> Result<Value> {
+        let proof = proof.map(|(key, credential)| self.proof_now(key, method, path, credential)).transpose()?;
         let url = self.dashboard.join(path)?;
         let (to, host) = self.net.route(&url);
         let mut headers = vec![("accept".to_owned(), "application/json".to_owned())];
@@ -307,13 +396,22 @@ impl Client {
         match answer.status {
             200..=299 if answer.body.is_empty() => Ok(Value::Null),
             200..=299 => serde_json::from_slice(&answer.body).context("KRNL Cloud did not answer as expected"),
-            401 => Err(Refused("KRNL Cloud signed this device out. Sign in again.".into()).into()),
-            403 => bail!("KRNL Cloud refused this request."),
-            404 => bail!("KRNL Cloud does not know this workspace, or it is not open now."),
+            401 => match clock_of(&answer.body) {
+                Some(theirs) => Err(Skewed(theirs).into()),
+                None => Err(Refused("KRNL Cloud signed this device out. Sign in again.".into()).into()),
+            },
+            403 => Err(Forbidden("KRNL Cloud refused this request.".into()).into()),
+            404 => Err(NotOpen("KRNL Cloud does not know this workspace, or it is not open now.".into()).into()),
             503 => bail!("KRNL Cloud is busy. Try again in a moment."),
             other => bail!("KRNL Cloud answered {other}."),
         }
     }
+}
+
+/// The dashboard's clock, from a 401 that says only the proof's time was wrong.
+fn clock_of(body: &[u8]) -> Option<i64> {
+    let answer: Value = serde_json::from_slice(body).ok()?;
+    (answer["error"] == super::PROOF_CLOCK_ERROR).then(|| answer["now"].as_i64()).flatten()
 }
 
 const DONE_PAGE: &str = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>KRNL OS</title>\

@@ -3,6 +3,7 @@
 //! in WorkOS mode (gateway/tests.rs `Cloud`).
 
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicI64;
 use std::time::Duration;
 
 use krnl_api::cloud_device::client::{Client, DeviceKey, Net, Refused, Signed};
@@ -56,7 +57,16 @@ struct SignIn {
 /// The person chooses Sign in to KRNL Cloud in the app, continues in the browser and signs in to WorkOS as
 /// `user`.
 async fn sign_in(cloud: &Cloud, user: &str) -> SignIn {
-    let client = Client::with_net("https://app.krnlcloud.test", Arc::new(ToGateway(cloud.gateway.address))).unwrap();
+    sign_in_with_clock(cloud, user, Arc::new(AtomicI64::new(0))).await
+}
+
+/// `sign_in`, from a computer whose clock is `clock` seconds from the dashboard's.
+async fn sign_in_with_clock(cloud: &Cloud, user: &str, clock: Arc<AtomicI64>) -> SignIn {
+    let client = Client::with_net("https://app.krnlcloud.test", Arc::new(ToGateway(cloud.gateway.address)))
+        .unwrap()
+        .with_clock(clock);
+    // The app checks the dashboard is there before it sends the browser anywhere.
+    client.reachable().await.unwrap();
     let pending = client.begin("Test Mac").await.unwrap();
     let authorize = pending.authorize_url.clone();
     // The page names the device and asks before anything else happens.
@@ -88,7 +98,7 @@ async fn sign_in(cloud: &Cloud, user: &str) -> SignIn {
         let client = client.clone();
         tokio::spawn(async move {
             let key = DeviceKey::from_pkcs8(&pkcs8).unwrap();
-            client.finish(pending, &key, "Test Mac", Duration::from_secs(10)).await
+            client.finish(pending, &key, Duration::from_secs(10)).await
         })
     };
     assert!(browser_get(&to_app).await.contains("Signed in"));
@@ -185,9 +195,32 @@ async fn a_grant_works_only_with_its_key_and_a_fresh_proof() {
     assert_eq!(cloud.h.request(request(Some(wrong_path))).await.status(), StatusCode::UNAUTHORIZED);
     let good = key.proof("GET", path, &signed.grant).unwrap();
     assert_eq!(cloud.h.request(request(Some(good))).await.status(), StatusCode::OK);
-    // Signing out ends the grant.
+    // Signing out ends the grant, and the sealed WorkOS refresh token goes with it.
     client.sign_out(&signed.grant, &key).await.unwrap();
     assert!(client.workspaces(&signed.grant, &key).await.unwrap_err().is::<Refused>());
+    let kept: Vec<u8> = cloud
+        .h
+        .conn()
+        .query_row("SELECT refresh_ciphertext FROM device_grants WHERE id = ?1", [&signed.grant_id], |r| r.get(0))
+        .unwrap();
+    assert!(kept.is_empty());
+
+    // A grant that ended long ago goes at the next sign-in; a recent one stays for the owner to see.
+    let conn = cloud.h.conn();
+    conn.execute(
+        "UPDATE device_grants SET revoked_at = ?2 WHERE id = ?1",
+        params![signed.grant_id, now() - 100 * 86400],
+    )
+    .unwrap();
+    let again = sign_in(&cloud, ALICE).await;
+    let ids: Vec<String> = conn
+        .prepare("SELECT id FROM device_grants")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(ids, vec![again.signed.grant_id]);
 }
 
 #[tokio::test]
@@ -275,4 +308,73 @@ async fn a_refused_workos_refresh_ends_the_grant_and_a_team_token_needs_its_orga
     assert!(refused.is::<Refused>(), "{refused:#}");
     assert_eq!(cloud.gateway.send(rpc_with(ALPHA, &token.token)).await.status(), StatusCode::UNAUTHORIZED);
     assert!(client.workspaces(&signed.grant, &key).await.unwrap_err().is::<Refused>());
+}
+
+#[tokio::test]
+async fn a_clock_off_by_minutes_signs_in_and_keeps_its_grant() {
+    let cloud = Cloud::start().await;
+    // This computer's clock is ten minutes behind: every first proof is outside the window.
+    let clock = Arc::new(AtomicI64::new(-600));
+    let SignIn { client, key, signed } = sign_in_with_clock(&cloud, ALICE, clock.clone()).await;
+    // The code was not used up by the proof refused for its time, and the client learnt the dashboard's clock.
+    assert!(clock.load(Ordering::SeqCst).abs() <= 5, "{}", clock.load(Ordering::SeqCst));
+    clock.store(-600, Ordering::SeqCst);
+    let listing = client.workspaces(&signed.grant, &key).await.unwrap();
+    assert_eq!(listing.workspaces.len(), 2);
+    // The name kept is the one the person approved in the browser.
+    let name: String = cloud
+        .h
+        .conn()
+        .query_row("SELECT device_name FROM device_grants WHERE id = ?1", [&signed.grant_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(name, "Test Mac");
+
+    // A good signature at the wrong time is answered with the clock, and is not a sign-out.
+    let path = krnl_api::cloud_device::WORKSPACES;
+    let request = |proof: String| {
+        let mut req = get_request(path, None);
+        req.headers_mut().insert(header::AUTHORIZATION, format!("Bearer {}", signed.grant).parse().unwrap());
+        req.headers_mut().insert(PROOF_HEADER, proof.parse().unwrap());
+        req
+    };
+    let skewed = cloud.h.request(request(key.proof_at("GET", path, &signed.grant, now() - 600).unwrap())).await;
+    assert_eq!(skewed.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = serde_json::from_str(&read_body(skewed).await).unwrap();
+    assert_eq!(body["error"], krnl_api::cloud_device::PROOF_CLOCK_ERROR);
+    assert!((body["now"].as_i64().unwrap() - now()).abs() <= 5);
+    // Another key's proof says nothing about the clock.
+    let other = DeviceKey::generate().unwrap();
+    let forged = cloud.h.request(request(other.proof_at("GET", path, &signed.grant, now() - 600).unwrap())).await;
+    assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
+    assert!(!read_body(forged).await.contains("now"));
+    // The grant was never ended by any of it.
+    let revoked: Option<i64> = cloud
+        .h
+        .conn()
+        .query_row("SELECT revoked_at FROM device_grants WHERE id = ?1", [&signed.grant_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(revoked, None);
+}
+
+#[tokio::test]
+async fn the_app_is_given_every_workspace_and_whether_each_has_a_billing_portal() {
+    let cloud = Cloud::start().await;
+    let SignIn { client, key, signed } = sign_in(&cloud, ALICE).await;
+    let conn = cloud.h.conn();
+    for i in 0..(db::WORKSPACE_PAGE_SIZE + 3) {
+        conn.execute_batch("CREATE TEMP TABLE copy AS SELECT * FROM workspaces LIMIT 0").unwrap();
+        conn.execute("INSERT INTO copy SELECT * FROM workspaces WHERE id = ?1", [&cloud.bravo_id]).unwrap();
+        conn.execute(
+            "UPDATE copy SET id = ?1, slug = ?2, created_at = created_at - ?3",
+            params![Uuid::new_v4().to_string(), format!("extra-{i}"), i as i64 + 1],
+        )
+        .unwrap();
+        conn.execute_batch("INSERT INTO workspaces SELECT * FROM copy; DROP TABLE copy").unwrap();
+    }
+    let listing = client.workspaces(&signed.grant, &key).await.unwrap();
+    assert_eq!(listing.workspaces.len(), db::WORKSPACE_PAGE_SIZE + 5);
+    let ids: std::collections::HashSet<_> = listing.workspaces.iter().map(|w| w.id.clone()).collect();
+    assert_eq!(ids.len(), listing.workspaces.len());
+    // No billing is set up on this dashboard: no workspace offers a portal.
+    assert!(listing.workspaces.iter().all(|w| !w.billing_portal));
 }

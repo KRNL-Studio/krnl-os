@@ -676,7 +676,7 @@ impl RemoteHomes {
     }
 
     /// The bearer token for a saved home: its own, or a KRNL Cloud workspace token for its address.
-    async fn bearer(&self, origin: &Url, cred: &Cred) -> Result<String, String> {
+    async fn bearer(&self, origin: &Url, cred: &Cred) -> Result<String, cloud::TokenError> {
         match cred {
             Cred::Token(token) => Ok(token.clone()),
             Cred::Cloud(workspace) => self.cloud.token(&self.keychain, workspace, origin).await,
@@ -688,6 +688,19 @@ impl RemoteHomes {
         let (origin, cred) = self.saved_for(auth_ref, expected).await?;
         let bearer = self.bearer(&origin, &cred).await?;
         Ok((origin, bearer))
+    }
+
+    /// Ask the core at `origin` whether it takes `token`, with the call the app makes first.
+    async fn token_check(&self, origin: &Url, token: &str) -> Result<reqwest::Response, Probe> {
+        let check = origin.join("/api/rpc").expect("a fixed path joins");
+        self.http
+            .post(check)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(TOKEN_CHECK)
+            .send()
+            .await
+            .map_err(|error| failure(&error))
     }
 
     /// Keep a KRNL Cloud home: `workspace` at `address`, signed in with this device's KRNL Cloud account.
@@ -847,15 +860,31 @@ impl RemoteHomes {
             Ok(origin) => origin,
             Err(message) => return Probe::fail("invalid", message),
         };
+        // A saved KRNL Cloud home's workspace token, when that is what is checked: it is fetched again once
+        // when the core refuses it (its route moved on, after a restart or a resume).
+        let mut cloud_cred: Option<Cred> = None;
         let token = match (token.map(str::trim).filter(|t| !t.is_empty()), auth_ref) {
             (Some(token), _) => match check_token(token) {
                 Ok(token) => Some(token.to_owned()),
                 Err(message) => return Probe::fail("auth", message),
             },
-            (None, Some(auth_ref)) => match self.record(auth_ref, address).await {
-                Ok((_, token)) => Some(token),
-                Err(message) => return Probe::fail("auth", message),
-            },
+            (None, Some(auth_ref)) => {
+                let (saved, cred) = match self.saved_for(auth_ref, address).await {
+                    Ok(found) => found,
+                    Err(message) => return Probe::fail("auth", message),
+                };
+                // Only a refused sign-in is "auth": KRNL Cloud being out of reach, or the workspace not
+                // running, is not a reason to sign in again.
+                match self.bearer(&saved, &cred).await {
+                    Ok(token) => {
+                        if matches!(cred, Cred::Cloud(_)) {
+                            cloud_cred = Some(cred);
+                        }
+                        Some(token)
+                    }
+                    Err(error) => return Probe::fail(error.kind(), error.message()),
+                }
+            }
             (None, None) => None,
         };
         let health = origin.join("/healthz").expect("a fixed path joins");
@@ -889,19 +918,22 @@ impl RemoteHomes {
         // the app's own `users:ensure` has made that account, so a fresh server's good token looked refused
         // and the app never got as far as making it. `/api/rpc` refuses any bearer the server does not
         // verify with 401, as before, and the call reads and writes nothing a signed-in caller could not.
-        let check = origin.join("/api/rpc").expect("a fixed path joins");
-        let answer = match self
-            .http
-            .post(check)
-            .bearer_auth(token)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(TOKEN_CHECK)
-            .send()
-            .await
-        {
+        let mut answer = match self.token_check(&origin, &token).await {
             Ok(answer) => answer,
-            Err(error) => return failure(&error),
+            Err(probe) => return probe,
         };
+        if let (Some(cred @ Cred::Cloud(workspace)), reqwest::StatusCode::UNAUTHORIZED) = (&cloud_cred, answer.status())
+        {
+            self.cloud.drop_token(workspace);
+            let token = match self.bearer(&origin, cred).await {
+                Ok(token) => token,
+                Err(error) => return Probe::fail(error.kind(), error.message()),
+            };
+            answer = match self.token_check(&origin, &token).await {
+                Ok(answer) => answer,
+                Err(probe) => return probe,
+            };
+        }
         let status = answer.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Probe::fail("auth", "The server refused this token.");
@@ -1578,9 +1610,16 @@ pub async fn cloud_sign_in_cancel(homes: State<'_, RemoteHomes>) -> Result<(), S
     Ok(())
 }
 
-/// The signed-in KRNL Cloud account and its workspaces, or null.
+/// The signed-in KRNL Cloud account and its workspaces, or null. With `list` false, only what this device
+/// keeps (no workspaces), and KRNL Cloud is not asked: for deciding what the page offers.
 #[tauri::command]
-pub async fn cloud_account(homes: State<'_, RemoteHomes>) -> Result<Option<cloud::Account>, String> {
+pub async fn cloud_account(
+    homes: State<'_, RemoteHomes>,
+    list: Option<bool>,
+) -> Result<Option<cloud::Account>, String> {
+    if list == Some(false) {
+        return homes.cloud.saved(&homes.keychain).await;
+    }
     homes.cloud.status(&homes.keychain).await
 }
 

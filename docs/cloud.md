@@ -136,7 +136,10 @@ Why this flow, and not the others:
 What the app holds is a device grant (`krnlcd1.`), kept in the system keychain with an ECDSA P-256 key
 the app made at sign-in. Every request with the grant carries a signature over the method, path,
 time and the grant's hash (`x-krnl-device-proof`, within two minutes of the dashboard's clock), so a
-copied grant is no use without the key. Each grant has its own WorkOS session. A grant ends when
+copied grant is no use without the key. When a proof's signature is good but its time is outside the
+window, the dashboard answers 401 with `{"error":"proof_clock","now":…}`. The app signs once more with
+the dashboard's time and never takes that answer as a sign-out, so a computer whose clock is off still
+signs in and keeps its grant. Each grant has its own WorkOS session. A grant ends when
 WorkOS refuses its refresh, after 30 days unused or 90 days in all, when the app signs out, or when
 the owner revokes it under "Signed-in apps" on the dashboard.
 
@@ -147,10 +150,18 @@ the gateway can open it. The gateway checks the token's host, workspace, route g
 its browser handoff does. Hosted cores need no change, and a raw WorkOS bearer is still refused at the
 gateway. The app sends a workspace token only to the address the dashboard names for that workspace.
 
-The app signs in to `https://app.krnlcloud.app` unless `KRNL_CLOUD_URL` names another dashboard
-(https, or http on a loopback address for a KRNL Cloud run locally). The WorkOS redirect URI stays the
-dashboard's own `/callback`: the browser comes back to the dashboard first, and the dashboard sends it
-on to the app's loopback port with a one-use code that lasts two minutes.
+The app signs in to `https://app.krnlcloud.app`. A debug or smoke build takes another dashboard from
+`KRNL_CLOUD_URL` (https, or http on a loopback address for a KRNL Cloud run locally). A release build
+takes it only for a dashboard on this computer's loopback, so nothing outside the app can point it at
+another site. Before it opens the browser, the app checks that a dashboard answers there. The WorkOS
+redirect URI stays the dashboard's own `/auth/callback` (`KRNL_CLOUD_CALLBACK_URL`): the browser comes
+back to the dashboard first, and the dashboard sends it on to the app's loopback port with a one-use
+code that lasts two minutes. The device keeps the name the person approved on the dashboard's page.
+
+A Cloud home that cannot be opened is only sent back to the sign-in when KRNL Cloud refused the
+grant. KRNL Cloud out of reach, or a workspace that is suspended or not running yet, shows the home
+as offline and keeps the sign-in. A workspace token the gateway refuses (after a restart or a resume
+moved its route on) is fetched again once before anything is reported.
 
 Moving a workspace from this computer into KRNL Cloud is not open yet. A hosted core does not mount
 the move routes, and the gateway keeps `/api/admin` off tenant ingress. The desktop app says so in

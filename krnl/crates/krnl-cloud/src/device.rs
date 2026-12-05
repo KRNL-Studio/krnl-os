@@ -50,10 +50,14 @@ const CODE_SECS: i64 = 2 * 60;
 pub(crate) const GRANT_IDLE_SECS: i64 = 30 * 24 * 60 * 60;
 /// A grant ends this long after sign-in, used or not.
 pub(crate) const GRANT_MAX_SECS: i64 = 90 * 24 * 60 * 60;
+/// How long an ended grant's row is kept before a later sign-in removes it.
+const GRANT_KEPT_SECS: i64 = 90 * 24 * 60 * 60;
 /// The longest a workspace token lasts. It never outlasts the WorkOS access token inside it.
 pub(crate) const WORKSPACE_TOKEN_SECS: i64 = 10 * 60;
 /// How often a grant's last use is written down.
 const SEEN_EVERY: i64 = 60;
+/// The most pages of workspaces the app is given (`db::WORKSPACE_PAGE_SIZE` each).
+const DEVICE_LIST_PAGES: usize = 25;
 const GATEWAY_AAD: &[u8] = b"krnl-cloud gateway token/v1";
 
 /// What the app asked for, kept in the sign-in flow.
@@ -184,20 +188,62 @@ pub(crate) struct TokenRequest {
     code_verifier: String,
     redirect_uri: String,
     device_key: String,
-    #[serde(default)]
-    device_name: Option<String>,
+    /// Sent by apps built before the name was taken from the authorize step only. Ignored: the name kept is
+    /// the one the person saw and approved in the browser.
+    #[serde(default, rename = "device_name")]
+    _device_name: Option<String>,
 }
 
-/// Whether `proof` (`{at}.{signature}`) is `public_key`'s, for this request, at about now.
-fn proof_ok(public_key: &[u8], proof: Option<&str>, method: &str, path: &str, credential: &str) -> bool {
-    let Some((at, sig)) = proof.and_then(|p| p.split_once('.')) else { return false };
-    let (Ok(at), Ok(sig)) = (at.parse::<i64>(), URL_SAFE_NO_PAD.decode(sig)) else { return false };
-    if (now() - at).abs() > PROOF_SKEW_SECS {
-        return false;
+/// Why a request with a device credential is refused.
+enum Denied {
+    Status(StatusCode),
+    /// The proof was the key's, for this request, but its time was too far from this clock.
+    Clock,
+}
+
+impl From<StatusCode> for Denied {
+    fn from(status: StatusCode) -> Self {
+        Denied::Status(status)
     }
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, public_key)
+}
+
+impl IntoResponse for Denied {
+    fn into_response(self) -> Response {
+        match self {
+            Denied::Status(status) => status.into_response(),
+            // Still a 401, and nothing is done; the app signs again with this clock instead of thinking itself
+            // signed out.
+            Denied::Clock => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": krnl_api::cloud_device::PROOF_CLOCK_ERROR, "now": now() })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+/// Whether `proof` (`{at}.{signature}`) is `public_key`'s, for this request, at about now. A good signature
+/// at the wrong time is `Clock`.
+fn check_proof(
+    public_key: &[u8],
+    proof: Option<&str>,
+    method: &str,
+    path: &str,
+    credential: &str,
+) -> Result<(), Denied> {
+    let refused = Denied::Status(StatusCode::UNAUTHORIZED);
+    let Some((at, sig)) = proof.and_then(|p| p.split_once('.')) else { return Err(refused) };
+    let (Ok(at), Ok(sig)) = (at.parse::<i64>(), URL_SAFE_NO_PAD.decode(sig)) else { return Err(refused) };
+    let signed = ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, public_key)
         .verify(proof_message(method, path, at, credential).as_bytes(), &sig)
-        .is_ok()
+        .is_ok();
+    if !signed {
+        return Err(refused);
+    }
+    if (now() - at).abs() > PROOF_SKEW_SECS {
+        return Err(Denied::Clock);
+    }
+    Ok(())
 }
 
 fn proof_header(headers: &HeaderMap) -> Option<&str> {
@@ -224,8 +270,11 @@ pub(crate) async fn token(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if !proof_ok(&public_key, proof_header(&headers), "POST", krnl_api::cloud_device::TOKEN, &request.code) {
-        return Err(StatusCode::UNAUTHORIZED);
+    // Checked before the code is taken: a proof refused for its time leaves the code to be traded again.
+    if let Err(denied) =
+        check_proof(&public_key, proof_header(&headers), "POST", krnl_api::cloud_device::TOKEN, &request.code)
+    {
+        return Ok(denied.into_response());
     }
     let code_digest = keyed_hash(&state.device_key, request.code.as_bytes());
     // The code is used up here, whatever follows.
@@ -267,7 +316,6 @@ pub(crate) async fn token(
     let digest = grant_digest(&state, &grant);
     let ciphertext = state.seal_refresh(&digest, &refresh)?;
     let id = format!("dev_{}", Uuid::new_v4().simple());
-    let name = request.device_name.as_deref().map(clean_device_name).unwrap_or(name);
     let grant_id = id.clone();
     let email = db_result(
         state
@@ -275,6 +323,13 @@ pub(crate) async fn token(
             .run(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let now = now();
+                // Grants that ended long ago go; the audit table keeps their events.
+                tx.execute(
+                    "DELETE FROM device_grants
+                      WHERE account_id = ?1
+                        AND (revoked_at < ?2 - ?3 OR expires_at < ?2 - ?3 OR last_used_at < ?2 - ?3 - ?4)",
+                    params![account, now, GRANT_KEPT_SECS, GRANT_IDLE_SECS],
+                )?;
                 tx.execute(
                     "INSERT INTO device_grants (id, digest, account_id, device_name, public_key, workos_sid,
                          access_until, refresh_ciphertext, created_at, last_used_at, expires_at)
@@ -312,7 +367,7 @@ struct Grant {
 }
 
 /// The grant a request carries, with a fresh proof of its key for this method and path.
-async fn authenticate(state: &Dashboard, headers: &HeaderMap, method: &str, path: &str) -> HttpResult<Grant> {
+async fn authenticate(state: &Dashboard, headers: &HeaderMap, method: &str, path: &str) -> Result<Grant, Denied> {
     let token = krnl_api::cloud_device::bearer(headers)
         .filter(|t| t.starts_with(GRANT_PREFIX) && krnl_api::remote_auth::check_token_syntax(t, "grant").is_ok())
         .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -349,10 +404,8 @@ async fn authenticate(state: &Dashboard, headers: &HeaderMap, method: &str, path
             })
             .await,
     )?;
-    let Some((id, public_key, last_used, session)) = row else { return Err(StatusCode::UNAUTHORIZED) };
-    if !proof_ok(&public_key, proof_header(headers), method, path, &token) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    let Some((id, public_key, last_used, session)) = row else { return Err(StatusCode::UNAUTHORIZED.into()) };
+    check_proof(&public_key, proof_header(headers), method, path, &token)?;
     if now() - last_used >= SEEN_EVERY {
         let seen = id.clone();
         db_result(
@@ -368,10 +421,13 @@ async fn authenticate(state: &Dashboard, headers: &HeaderMap, method: &str, path
     Ok(Grant { id, digest, account: session.account.clone(), session })
 }
 
+/// End grant `id`. Its sealed WorkOS refresh token is dropped with it: an ended grant keeps nothing that
+/// could be refreshed.
 fn revoke(conn: &Connection, id: &str, account: &str, event: &str) -> anyhow::Result<bool> {
     let now = now();
     let changed = conn.execute(
-        "UPDATE device_grants SET revoked_at = ?3 WHERE id = ?1 AND account_id = ?2 AND revoked_at IS NULL",
+        "UPDATE device_grants SET revoked_at = ?3, refresh_ciphertext = X''
+          WHERE id = ?1 AND account_id = ?2 AND revoked_at IS NULL",
         params![id, account, now],
     )?;
     if changed > 0 {
@@ -382,22 +438,40 @@ fn revoke(conn: &Connection, id: &str, account: &str, event: &str) -> anyhow::Re
 
 /// `GET /api/device/workspaces`: the signed-in person and their workspaces.
 pub(crate) async fn workspaces(State(state): State<Arc<Dashboard>>, headers: HeaderMap) -> HttpResult<Response> {
-    let grant = authenticate(&state, &headers, "GET", krnl_api::cloud_device::WORKSPACES).await?;
+    let grant = match authenticate(&state, &headers, "GET", krnl_api::cloud_device::WORKSPACES).await {
+        Ok(grant) => grant,
+        Err(denied) => return Ok(denied.into_response()),
+    };
     let account = grant.account.clone();
     let (workspaces, email) = db_result(
         state
             .db
             .run(move |conn| {
-                let workspaces = db::workspaces(conn, &account, None, now())?;
+                // Every workspace, page by page: one left off here would never become a home in the app.
+                let now = now();
+                let mut workspaces: Vec<db::Workspace> = Vec::new();
+                for _ in 0..DEVICE_LIST_PAGES {
+                    let before = match workspaces.last() {
+                        None => None,
+                        Some(last) => Some(Uuid::parse_str(&last.id)?),
+                    };
+                    let mut page = db::workspaces(conn, &account, before, now)?;
+                    let more = page.len() > db::WORKSPACE_PAGE_SIZE;
+                    page.truncate(db::WORKSPACE_PAGE_SIZE);
+                    workspaces.extend(page);
+                    if !more {
+                        break;
+                    }
+                }
                 let email: Option<String> =
                     conn.query_row("SELECT verified_email FROM accounts WHERE id = ?1", [&account], |row| row.get(0))?;
                 Ok((workspaces, email))
             })
             .await,
     )?;
+    let billing = state.billing.is_some();
     let listed: Vec<_> = workspaces
         .into_iter()
-        .take(db::WORKSPACE_PAGE_SIZE)
         .map(|w| {
             let open = !crate::gateway::open_link(&w).is_empty();
             let origin = w
@@ -407,7 +481,7 @@ pub(crate) async fn workspaces(State(state): State<Arc<Dashboard>>, headers: Hea
                 .map(|slug| format!("https://{slug}.{}", state.gateway.base_domain()));
             json!({
                 "id": w.id, "display_name": w.display_name, "slug": w.slug, "plan": w.plan, "status": w.status,
-                "origin": origin,
+                "origin": origin, "billing_portal": billing && w.billing_portal_available,
             })
         })
         .collect();
@@ -491,7 +565,10 @@ pub(crate) async fn workspace_token(
         return Err(StatusCode::NOT_FOUND);
     }
     let path = krnl_api::cloud_device::workspace_token_path(&id);
-    let grant = authenticate(&state, &headers, "POST", &path).await?;
+    let grant = match authenticate(&state, &headers, "POST", &path).await {
+        Ok(grant) => grant,
+        Err(denied) => return Ok(denied.into_response()),
+    };
     let lock = state.refresh_lock(grant.digest)?;
     let _one = lock.lock().await;
     // Another request may have rotated the refresh token while this one waited.
@@ -572,10 +649,13 @@ pub(crate) async fn workspace_token(
 }
 
 /// `POST /api/device/signout`: the app ends its own grant.
-pub(crate) async fn sign_out(State(state): State<Arc<Dashboard>>, headers: HeaderMap) -> HttpResult<StatusCode> {
-    let grant = authenticate(&state, &headers, "POST", krnl_api::cloud_device::SIGN_OUT).await?;
+pub(crate) async fn sign_out(State(state): State<Arc<Dashboard>>, headers: HeaderMap) -> HttpResult<Response> {
+    let grant = match authenticate(&state, &headers, "POST", krnl_api::cloud_device::SIGN_OUT).await {
+        Ok(grant) => grant,
+        Err(denied) => return Ok(denied.into_response()),
+    };
     db_result(state.db.run(move |conn| revoke(conn, &grant.id, &grant.account, "device.signed_out")).await)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// The owner's signed-in apps, for the dashboard: id, name, when signed in and last used.

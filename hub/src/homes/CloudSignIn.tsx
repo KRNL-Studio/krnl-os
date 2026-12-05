@@ -5,14 +5,15 @@ import type { HomeEnv } from './connection';
 import type { HomeRegistry } from './registry';
 import type { WorkspaceHome } from './types';
 
-/** Whether this app can sign in to KRNL Cloud: null while it is asked. An app without the commands says no. */
+/** Whether this app can sign in to KRNL Cloud: null while it is asked. An app without the commands says no.
+ *  Only this device is asked, never KRNL Cloud: a button should not wait on the network to show. */
 function useCloudAvailable(env: HomeEnv): boolean | null {
   const [available, setAvailable] = useState<boolean | null>(env.bridge ? null : false);
   useEffect(() => {
     if (!env.bridge) return;
     let live = true;
     cloudAccess(env.bridge)
-      .account()
+      .account({ list: false })
       .then((a) => live && setAvailable(a !== 'unavailable'))
       .catch(() => live && setAvailable(true));
     return () => {

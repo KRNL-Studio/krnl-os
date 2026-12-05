@@ -34,6 +34,10 @@ pub const GATEWAY_PREFIX: &str = "krnlgw1.";
 pub const PROOF_HEADER: &str = "x-krnl-device-proof";
 /// How far a proof's time may be from the dashboard's clock.
 pub const PROOF_SKEW_SECS: i64 = 120;
+/// The `error` a 401 names when a proof's signature was good but its time was outside `PROOF_SKEW_SECS`.
+/// The answer also gives the dashboard's clock (`now`, unix seconds), so the app can sign again with it
+/// instead of taking the refusal as being signed out.
+pub const PROOF_CLOCK_ERROR: &str = "proof_clock";
 
 /// The dashboard's page the browser is sent to, and its routes for the app.
 pub const AUTHORIZE: &str = "/device/authorize";

@@ -12,7 +12,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/compon
 import { SettingsCloud } from '@/pages/SettingsCloud';
 import { Welcome } from '@/pages/Welcome';
 import { AddHomeDialog } from '../AddHomeDialog';
-import { addCloudHomes, cloudAccess, type CloudAccount } from '../cloud';
+import { addCloudHomes, cloudAccess, whereDeleted, type CloudAccount } from '../cloud';
 import { createHomeEnv, remoteAuth, type HomeEnv } from '../connection';
 import { HISTORY_HOME, HomesContext } from '../context';
 import { workspacesIn } from '../everywhere';
@@ -58,6 +58,7 @@ const ACCOUNT: CloudAccount = {
       plan: 'team',
       status: 'ready',
       origin: 'https://acme.krnlcloud.example',
+      billing_portal: true,
     },
     {
       id: BRAVO,
@@ -214,6 +215,30 @@ describe('signing in to KRNL Cloud', () => {
     expect((await remoteAuth(home, env).check()).status).toBe('needs-cloud');
   });
 
+  test('a Cloud home KRNL Cloud cannot reach, or that is not running, is offline and not signed out', async () => {
+    const [home] = (await addCloudHomes(ACCOUNT, registry, env.vault)).added;
+    native.cloudAccount = ACCOUNT;
+    for (const [kind, message] of [
+      ['unreachable', 'Could not reach KRNL Cloud.'],
+      ['server', 'KRNL Cloud does not know this workspace, or it is not open now.'],
+    ] as const) {
+      native.health.set(home.endpointUrl, { ok: false, kind, message });
+      expect(await remoteAuth(home, env).check()).toEqual({ status: 'offline', message });
+    }
+    // Only a refused sign-in asks for the sign-in again.
+    native.health.set(home.endpointUrl, { ok: false, kind: 'auth', message: 'KRNL Cloud signed this device out.' });
+    expect((await remoteAuth(home, env).check()).status).toBe('needs-cloud');
+  });
+
+  test('the sign-in button shows without asking KRNL Cloud anything', async () => {
+    native.cloudAccount = ACCOUNT;
+    render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} />);
+    await settle();
+    expect(byText('Sign in to KRNL Cloud', 'button')).toBeTruthy();
+    expect(native.calls.filter((c) => c.command === 'cloud_account').map((c) => c.args)).toEqual([{ list: false }]);
+    expect(native.cloudListings).toBe(0);
+  });
+
   test('the Add home dialog signs in in the browser and opens the first workspace', async () => {
     native.cloudSignIn = ACCOUNT;
     const added = vi.fn();
@@ -289,6 +314,23 @@ describe('Settings', () => {
       page: 'dashboard',
       workspace: null,
     });
+  });
+
+  test('deleting a workspace says where it is deleted', () => {
+    expect(whereDeleted('cloud')).toMatch(/deletes it on KRNL Cloud/);
+    expect(whereDeleted('cloud')).not.toMatch(/this computer/);
+    expect(whereDeleted('vps')).toMatch(/on the server this home runs on/);
+    expect(whereDeleted('local')).toMatch(/from this computer only/);
+  });
+
+  test('Manage billing shows only for a workspace with a billing portal', async () => {
+    const { added } = await addCloudHomes(ACCOUNT, registry, env.vault);
+    native.cloudAccount = ACCOUNT;
+    settings(added.find((h) => h.cloudWorkspace === BRAVO));
+    await settle();
+    expect(document.querySelector('[data-testid="cloud-plan"]')?.textContent).toBe('Personal · Running');
+    expect(byText('Manage billing', 'button')).toBeUndefined();
+    expect(byText('Open the dashboard', 'button')).toBeTruthy();
   });
 
   test("this computer's home says a move into KRNL Cloud is not open yet, and offers the sign-in", async () => {

@@ -8,7 +8,7 @@
 import { nativeError, type NativeBridge } from './native';
 import { deviceName } from './invite';
 import type { HomeRegistry } from './registry';
-import type { WorkspaceHome } from './types';
+import type { HostType, WorkspaceHome } from './types';
 import type { HomeVault } from './vault';
 
 /** One workspace the account owns, as the dashboard lists it (krnl-api cloud_device `CloudWorkspace`). */
@@ -20,6 +20,8 @@ export type CloudWorkspace = {
   status: string;
   /** Where it is reached, once it can be opened. */
   origin?: string | null;
+  /** Whether the dashboard has a billing portal for it. */
+  billing_portal?: boolean;
 };
 
 export type CloudAccount = {
@@ -42,8 +44,9 @@ function missing(error: unknown): boolean {
 }
 
 export interface CloudAccess {
-  /** The signed-in account, null when signed out, or 'unavailable' when this app has no KRNL Cloud sign-in. */
-  account: () => Promise<CloudAccount | null | 'unavailable'>;
+  /** The signed-in account, null when signed out, or 'unavailable' when this app has no KRNL Cloud sign-in.
+   *  With `list: false` it is the account as this device keeps it, with no workspaces: KRNL Cloud is not asked. */
+  account: (options?: { list?: boolean }) => Promise<CloudAccount | null | 'unavailable'>;
   /** Sign in through the system browser; resolves once the browser comes back. */
   signIn: () => Promise<CloudAccount>;
   cancel: () => Promise<void>;
@@ -63,10 +66,10 @@ export function cloudAccess(bridge: NativeBridge | null): CloudAccess {
     }
   };
   return {
-    account: async () => {
+    account: async (options) => {
       if (!bridge) return 'unavailable';
       try {
-        return (await bridge.invoke<CloudAccount | null>('cloud_account')) ?? null;
+        return (await bridge.invoke<CloudAccount | null>('cloud_account', { list: options?.list ?? true })) ?? null;
       } catch (e) {
         if (missing(e)) return 'unavailable';
         throw new Error(nativeError(e));
@@ -137,4 +140,12 @@ export async function addCloudHomes(
     }
   }
   return { added, error };
+}
+
+/** In the desktop app, where a workspace's deletion happens: on the home it is in, which may not be this computer. */
+export function whereDeleted(hostType: HostType | undefined): string {
+  if (hostType === 'cloud')
+    return ' This deletes it on KRNL Cloud, where this home runs. To end its plan and billing, use the KRNL Cloud dashboard.';
+  if (hostType && hostType !== 'local') return ' This deletes it on the server this home runs on.';
+  return ' This deletes it from this computer only. Your hosted account and workspaces are not touched.';
 }

@@ -8,16 +8,21 @@
 //! workspace token is fetched with the grant (at most ten minutes long, kept in memory only) and only sent
 //! to the address the dashboard names for that workspace, which must be the home's own.
 //!
-//! The dashboard is `https://app.krnlcloud.app`, or `KRNL_CLOUD_URL` (https, or http on a loopback address
-//! for a KRNL Cloud run locally). The page never chooses it.
+//! The dashboard is `https://app.krnlcloud.app`. A debug or smoke build may name another with
+//! `KRNL_CLOUD_URL` (https, or http on a loopback address for a KRNL Cloud run locally); a release build
+//! takes it only for a dashboard on this computer, so nothing outside the app can send it elsewhere. The
+//! page never chooses it.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use krnl_api::cloud_device::client::{Client, CloudWorkspace, DeviceKey, Direct, Net, Refused};
+use krnl_api::cloud_device::client::{
+    is_clock, Client, CloudWorkspace, DeviceKey, Direct, Forbidden, Net, NotOpen, Refused,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use url::Url;
@@ -29,16 +34,64 @@ pub const ACCOUNT_REF: &str = "krnl_cloud_account";
 pub const DEFAULT_DASHBOARD: &str = "https://app.krnlcloud.app";
 /// How long the browser sign-in may take.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(10 * 60);
+const SIGN_IN: &str = "Sign in to KRNL Cloud on this device to open this home.";
 /// A workspace token this close to its end is fetched again.
 const MARGIN_SECS: i64 = 60;
 
 /// The dashboard this app signs in to.
 pub fn dashboard() -> String {
-    std::env::var("KRNL_CLOUD_URL")
-        .ok()
-        .map(|v| v.trim().to_owned())
+    dashboard_from(std::env::var("KRNL_CLOUD_URL").ok().as_deref(), cfg!(any(debug_assertions, feature = "smoke")))
+}
+
+/// The dashboard `KRNL_CLOUD_URL` names, if this build may take it: any in a debug or smoke build, and only
+/// one on this computer's loopback in a release build. Otherwise the default.
+pub fn dashboard_from(named: Option<&str>, any: bool) -> String {
+    named
+        .map(str::trim)
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| DEFAULT_DASHBOARD.into())
+        .filter(|v| {
+            any || Url::parse(v).is_ok_and(|u| {
+                matches!(u.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+                    || matches!(u.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
+            })
+        })
+        .map_or_else(|| DEFAULT_DASHBOARD.into(), str::to_owned)
+}
+
+/// Why a workspace token could not be had. The kinds are the connection test's (remote_homes.rs `Probe`):
+/// only `SignedOut` asks the person to sign in again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenError {
+    /// Not signed in, or KRNL Cloud ended this device's sign-in: signing in again is the way on.
+    SignedOut(String),
+    /// The workspace is not running now (suspended, starting, being deleted), or the dashboard does not
+    /// know it. The sign-in is fine.
+    NotOpen(String),
+    /// KRNL Cloud could not be reached or did not answer as it should. The sign-in is kept.
+    Unavailable(String),
+}
+
+impl TokenError {
+    /// The connection test's kind for this.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            TokenError::SignedOut(_) => "auth",
+            TokenError::NotOpen(_) => "server",
+            TokenError::Unavailable(_) => "unreachable",
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            TokenError::SignedOut(m) | TokenError::NotOpen(m) | TokenError::Unavailable(m) => m,
+        }
+    }
+}
+
+impl From<TokenError> for String {
+    fn from(error: TokenError) -> String {
+        error.message().to_owned()
+    }
 }
 
 /// The account's record in the keychain.
@@ -77,6 +130,8 @@ pub struct Cloud {
     tokens: Mutex<HashMap<String, Cached>>,
     /// One workspace token fetched at a time: each one refreshes the WorkOS session at the dashboard.
     minting: AsyncMutex<()>,
+    /// How far this computer's clock is from the dashboard's, as the dashboard last said.
+    clock: Arc<AtomicI64>,
     /// The sign-in waiting on the browser, which `cancel` ends.
     signing_in: Mutex<Option<Arc<Notify>>>,
 }
@@ -98,12 +153,15 @@ impl Cloud {
             dashboard,
             tokens: Mutex::new(HashMap::new()),
             minting: AsyncMutex::new(()),
+            clock: Arc::new(AtomicI64::new(0)),
             signing_in: Mutex::new(None),
         }
     }
 
     fn client(&self, dashboard: &str) -> Result<Client, String> {
-        Client::with_net(dashboard, self.net.clone()).map_err(|e| format!("{e:#}"))
+        Client::with_net(dashboard, self.net.clone())
+            .map(|c| c.with_clock(self.clock.clone()))
+            .map_err(|e| format!("{e:#}"))
     }
 
     fn load(keychain: &Arc<dyn Keychain>) -> Result<Option<(AccountRecord, DeviceKey)>, String> {
@@ -130,7 +188,8 @@ impl Cloud {
     }
 
     /// Sign in through the system browser (`open` sends it to the dashboard) and keep the grant. One sign-in
-    /// at a time; `cancel` ends the one waiting.
+    /// at a time: a new one ends the one still waiting (a page that reloaded, or a browser step that never came
+    /// back), and `cancel` ends the one waiting.
     pub async fn sign_in(
         &self,
         keychain: &Arc<dyn Keychain>,
@@ -138,15 +197,15 @@ impl Cloud {
         open: impl FnOnce(&Url) -> bool,
     ) -> Result<Account, String> {
         let cancelled = Arc::new(Notify::new());
-        {
-            let mut current = self.signing_in.lock().unwrap();
-            if current.is_some() {
-                return Err("A KRNL Cloud sign-in is already waiting in your browser.".into());
-            }
-            *current = Some(cancelled.clone());
+        if let Some(earlier) = self.signing_in.lock().unwrap().replace(cancelled.clone()) {
+            earlier.notify_one();
         }
         let result = async {
             let client = self.client(&self.dashboard)?;
+            client
+                .reachable()
+                .await
+                .map_err(|_| "KRNL Cloud cannot be reached just now. Try again later.".to_owned())?;
             let pending = client.begin(device).await.map_err(|e| format!("{e:#}"))?;
             if !open(&pending.authorize_url) {
                 return Err("KRNL OS could not open your browser to sign in.".into());
@@ -154,7 +213,7 @@ impl Cloud {
             let key = DeviceKey::generate().map_err(|e| format!("{e:#}"))?;
             let signed = tokio::select! {
                 () = cancelled.notified() => return Err("The sign-in was cancelled.".into()),
-                signed = client.finish(pending, &key, device, SIGN_IN_WAIT) => signed.map_err(|e| format!("{e:#}"))?,
+                signed = client.finish(pending, &key, SIGN_IN_WAIT) => signed.map_err(|e| format!("{e:#}"))?,
             };
             let record = AccountRecord {
                 dashboard: origin_of(client.dashboard()),
@@ -174,7 +233,12 @@ impl Cloud {
                 .map_err(|()| "KRNL Cloud signed this device out straight away. Try again.".to_owned())
         }
         .await;
-        *self.signing_in.lock().unwrap() = None;
+        let mut current = self.signing_in.lock().unwrap();
+        // A later sign-in may have taken the slot: it stays.
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancelled)) {
+            *current = None;
+        }
+        drop(current);
         result
     }
 
@@ -202,6 +266,16 @@ impl Cloud {
             Err(e) if e.is::<Refused>() => Err(()),
             Err(e) => Ok(Account { error: Some(format!("{e:#}")), ..base }),
         }
+    }
+
+    /// The signed-in account as this device keeps it, with no workspaces: KRNL Cloud is not asked.
+    pub async fn saved(&self, keychain: &Arc<dyn Keychain>) -> Result<Option<Account>, String> {
+        Ok(self.account(keychain).await?.map(|(record, _)| Account {
+            email: record.email,
+            dashboard: record.dashboard,
+            workspaces: Vec::new(),
+            error: None,
+        }))
     }
 
     /// The signed-in account and its workspaces, or None when this device is not signed in (or the
@@ -240,7 +314,12 @@ impl Cloud {
 
     /// A workspace token for `workspace`, to be sent to `origin` only: the address the dashboard names for it
     /// must be `origin`.
-    pub async fn token(&self, keychain: &Arc<dyn Keychain>, workspace: &str, origin: &Url) -> Result<String, String> {
+    pub async fn token(
+        &self,
+        keychain: &Arc<dyn Keychain>,
+        workspace: &str,
+        origin: &Url,
+    ) -> Result<String, TokenError> {
         let want = origin_of(origin);
         let fresh = |tokens: &HashMap<String, Cached>| {
             tokens
@@ -255,21 +334,31 @@ impl Cloud {
         if let Some(token) = fresh(&self.tokens.lock().unwrap()) {
             return Ok(token);
         }
-        let (record, key) =
-            self.account(keychain).await?.ok_or("Sign in to KRNL Cloud on this device to open this home.")?;
-        let client = self.client(&record.dashboard)?;
+        let (record, key) = match self.account(keychain).await {
+            Ok(Some(account)) => account,
+            Ok(None) => return Err(TokenError::SignedOut(SIGN_IN.into())),
+            // A damaged record is no sign-in; a keychain that did not answer may answer next time.
+            Err(message) if message.contains("damaged") => return Err(TokenError::SignedOut(message)),
+            Err(message) => return Err(TokenError::Unavailable(message)),
+        };
+        let client = self.client(&record.dashboard).map_err(TokenError::SignedOut)?;
         let minted = match client.workspace_token(&record.grant, &key, workspace).await {
             Ok(minted) => minted,
             Err(e) if e.is::<Refused>() => {
                 self.signed_out(keychain).await;
-                return Err(e.to_string());
+                return Err(TokenError::SignedOut(e.to_string()));
             }
-            Err(e) => return Err(format!("{e:#}")),
+            Err(e) if e.is::<NotOpen>() => return Err(TokenError::NotOpen(e.to_string())),
+            Err(e) if is_clock(&e) => return Err(TokenError::Unavailable(e.to_string())),
+            // The account cannot open this workspace with the session it has (a Team workspace's
+            // organisation): signing in again, to that organisation, is the way on.
+            Err(e) if e.is::<Forbidden>() => return Err(TokenError::SignedOut(e.to_string())),
+            Err(e) => return Err(TokenError::Unavailable(format!("{e:#}"))),
         };
         if minted.origin != want {
-            return Err(
-                "KRNL Cloud names another address for this workspace. Remove this home and add it again.".into()
-            );
+            return Err(TokenError::SignedOut(
+                "KRNL Cloud names another address for this workspace. Remove this home and add it again.".into(),
+            ));
         }
         self.tokens.lock().unwrap().insert(
             workspace.to_owned(),
