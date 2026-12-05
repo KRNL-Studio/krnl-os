@@ -135,8 +135,11 @@ export function SettingsRow({
   below,
   children,
   className,
+  attrs,
 }: {
   title: ReactNode;
+  /** `data-*` attributes for the row's box, so a test or a journey can find one row. */
+  attrs?: Record<`data-${string}`, string>;
   /** A 16 px text-4 icon before the name and the description, which both line up after it. */
   icon?: LucideIcon;
   description?: ReactNode;
@@ -149,7 +152,7 @@ export function SettingsRow({
 }) {
   const Name = htmlFor ? 'label' : 'p';
   return (
-    <div data-slot="settings-row" className={cn('border-border py-2.5 not-first:border-t', className)}>
+    <div {...attrs} data-slot="settings-row" className={cn('border-border py-2.5 not-first:border-t', className)}>
       <div className={cn('flex min-h-9 items-center gap-4', wide && 'max-md:flex-col max-md:items-stretch max-md:gap-2')}>
         {Icon && <Icon className="size-4 shrink-0 self-start mt-px -mr-1 text-faint-foreground" aria-hidden />}
         <div className="min-w-0 flex-1">

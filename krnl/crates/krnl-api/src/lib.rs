@@ -19,6 +19,7 @@ pub mod inbox_history;
 pub mod live;
 mod mcp_handoff;
 pub mod native_auth;
+pub mod native_connectors;
 pub mod outbound;
 mod pair;
 pub mod presence;
@@ -150,6 +151,8 @@ pub struct App {
     native_auth: native_auth::NativeAuth,
     github_desktop: bool,
     github_device: Option<functions::github_device::Device>,
+    /// Settings, Connectors on the desktop (`native_connectors`): the shell's keychain and sidecar.
+    connectors: Option<native_connectors::Installed>,
     /// The network and the configuration other services need (`outbound`): a route table in tests.
     pub outbound: outbound::Outbound,
     /// Where MCP's address comes from (D7): the process environment, or the address the app was given
@@ -283,6 +286,7 @@ impl App {
             native_auth: Default::default(),
             github_desktop: false,
             github_device: None,
+            connectors: None,
             outbound: Default::default(),
             mcp: Default::default(),
             mcp_handoff: Default::default(),
@@ -1201,6 +1205,9 @@ pub fn router(app: Arc<App>) -> Router {
     }
     if app.github_desktop {
         routes = routes.route(functions::github_device::PATH, post(functions::github_device::handle));
+    }
+    if app.connectors.is_some() {
+        routes = routes.route(native_connectors::PATH, post(native_connectors::handle));
     }
     if app.remote_auth.is_remote() {
         use remote_auth::session;

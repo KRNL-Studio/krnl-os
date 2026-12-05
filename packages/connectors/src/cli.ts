@@ -11,6 +11,8 @@
 //        Signs in to Google (loopback PKCE) with your own OAuth client and stores the refresh token
 //        for each connector named. The client comes from the downloaded client JSON file, or from
 //        `<connector>/client_id` (and client_secret) already in the vault.
+//   host --data-dir <dir>           Run for a host app (the KRNL OS desktop app): everything comes
+//        from one JSON line on stdin (src/host.ts), and the process stops when stdin closes.
 //
 // Errors never repeat what was typed: a secret pasted in the wrong place is never printed back.
 //
@@ -30,6 +32,7 @@ import { agentEndpoint } from './runtime/krnl-client.js';
 import { Redactor } from './runtime/redact.js';
 import { Sidecar, type SidecarOptions } from './runtime/sidecar.js';
 import { Vault } from './runtime/vault.js';
+import { host, type HostOptions } from './host.js';
 
 export interface CliIO {
   stdin: NodeJS.ReadableStream & { isTTY?: boolean; setRawMode?(mode: boolean): unknown };
@@ -41,6 +44,8 @@ export interface CliIO {
   sidecar?: Partial<SidecarOptions>;
   /** Resolves when `run` should stop. Defaults to SIGINT/SIGTERM. */
   untilStopped?: () => Promise<void>;
+  /** Overrides for `host` (tests): the signals it stops on besides stdin closing. */
+  host?: HostOptions;
   /** Overrides for `oauth google` (tests): the flow itself, or its transport. */
   oauth?: { flow?: (opts: PkceFlowOptions) => Promise<PkceFlowResult>; fetchImpl?: typeof fetch; resolve?: Resolver; timeoutMs?: number };
 }
@@ -98,7 +103,7 @@ export function safeErrorMessage(e: unknown, argv: readonly string[]): string {
   return message;
 }
 
-const COMMAND_WORDS = new Set(['link', 'secret', 'set', 'run', 'sync', 'status', 'events', 'replay', 'oauth', 'google']);
+const COMMAND_WORDS = new Set(['link', 'secret', 'set', 'run', 'sync', 'status', 'events', 'replay', 'oauth', 'google', 'host']);
 
 const MAX_SECRET = 16 * 1024;
 const BOOLEAN_FLAGS = new Set(['once', 'help']);
@@ -206,6 +211,7 @@ const USAGE = `Usage: krnl-connectors <command> [--data-dir <dir>] [--workspace 
   status
   events replay [--endpoint <id>]
   oauth google [--scopes gmail,calendar] [--client-file <client_secret.json>]
+  host                                                                                (for the KRNL OS app: settings on stdin)
 `;
 
 export async function main(argv: string[], io: CliIO): Promise<number> {
@@ -231,6 +237,12 @@ export async function main(argv: string[], io: CliIO): Promise<number> {
         return await events(rest, flags, io);
       case 'oauth':
         return await oauth(rest, flags, io);
+      case 'host': {
+        if (rest.length) throw new UsageError('host takes no arguments: its settings are read from stdin');
+        const dataDir = flags.get('data-dir');
+        if (typeof dataDir !== 'string') throw new UsageError('host needs --data-dir <dir>');
+        return await host(dataDir, io);
+      }
       default:
         throw new UsageError('Unknown command');
     }
@@ -254,15 +266,21 @@ async function link(rest: string[], flags: Map<string, string | true>, io: CliIO
   const krnlUrl = url ?? extra.krnlUrl ?? existing.krnlUrl;
   if (!krnlUrl) throw new UsageError('link needs --url <krnl url>');
   agentEndpoint(krnlUrl);
-  const cfg = parseConfig({
-    connectors: { github: { enabled: false }, 'burn-alerts': {} },
-    ...existing,
-    ...extra,
-    workspaceId,
-    krnlUrl,
-    ...(flags.get('owner') ? { owner: flags.get('owner') } : {}),
-    ...(flags.get('project') ? { project: flags.get('project') } : {}),
-  });
+  const registry = io.registry ?? builtinConnectors;
+  const cfg = parseConfig(
+    {
+      connectors: { github: { enabled: false }, 'burn-alerts': {} },
+      ...existing,
+      ...extra,
+      workspaceId,
+      krnlUrl,
+      ...(flags.get('owner') ? { owner: flags.get('owner') } : {}),
+      ...(flags.get('project') ? { project: flags.get('project') } : {}),
+    },
+    registry.map((f) => f.id),
+  );
+  // A connector that would not load is refused now, with its reason, not skipped later in a log.
+  checkConnectors(cfg, registry);
   const vault = await Vault.open({ dataDir, workspaceId, keyProvider: keyOf(io), redactor: new Redactor() });
   try {
     const key = await readSecret(io, 'Workspace key: ');
@@ -273,6 +291,29 @@ async function link(rest: string[], flags: Map<string, string | true>, io: CliIO
   saveConfig(dataDir, cfg);
   io.stdout.write(`Linked workspace ${workspaceId} to ${new URL(krnlUrl).origin}\n`);
   return 0;
+}
+
+/**
+ * Builds every enabled connector from its config, as the sidecar will, and throws one error naming
+ * each that would not load and why. Connector errors are written by their parsers and never quote a
+ * value back.
+ */
+export function checkConnectors(cfg: SidecarConfig, registry: readonly ConnectorFactory[] = builtinConnectors): void {
+  const problems: string[] = [];
+  for (const [id, entry] of Object.entries(cfg.connectors)) {
+    if (entry.enabled === false) continue;
+    const factory = registry.find((f) => f.id === id);
+    if (!factory) {
+      problems.push(`there is no connector called "${/^[A-Za-z0-9_.-]{1,40}$/.test(id) ? id : '?'}" (built in: ${registry.map((f) => f.id).join(', ')})`);
+      continue;
+    }
+    try {
+      factory.create(entry.config).config(entry.config);
+    } catch (e) {
+      problems.push(e instanceof Error ? e.message : `${id}: its config is not valid`);
+    }
+  }
+  if (problems.length) throw new Error(`A connector would not load: ${problems.join('; ')}`);
 }
 
 /** A `--config` file, with fixed errors that never repeat its path or its contents. */
@@ -352,7 +393,9 @@ async function sync(rest: string[], flags: Map<string, string | true>, io: CliIO
   try {
     const results = await sidecar.syncOnce();
     io.stdout.write(JSON.stringify(results, null, 2) + '\n');
-    return results.every((r) => r.ok) ? 0 : 1;
+    // A configured connector that did not load ran nothing, which is a failure, not a quiet success.
+    for (const [id, error] of sidecar.loadErrors) io.stderr.write(`krnl-connectors: ${id} did not load: ${error}\n`);
+    return results.every((r) => r.ok) && sidecar.loadErrors.size === 0 ? 0 : 1;
   } finally {
     await sidecar.close();
   }

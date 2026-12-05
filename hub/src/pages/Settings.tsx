@@ -55,6 +55,8 @@ import {
   SettingsRow,
   type SettingsTab,
 } from '@/pages/SettingsSection';
+import { ConnectorsSettings } from '@/connectors/ConnectorsSettings';
+import { useConnectorsStatus } from '@/connectors/useConnectorsStatus';
 
 type Workspace = ReturnType<typeof useWorkspace>;
 
@@ -62,7 +64,7 @@ type Workspace = ReturnType<typeof useWorkspace>;
  * The workspace's settings tabs, in order. Their keys are the old addresses, so links keep working ('agents' is
  * Devices). A local workspace is one person: no Members and no invite codes (spec 4.2).
  */
-export function settingsTabs(w: Workspace, local: boolean): SettingsTab[] {
+export function settingsTabs(w: Workspace, local: boolean, connectors = false): SettingsTab[] {
   const admin = isAdmin(w);
   return [
     { key: 'general', label: 'General', show: true },
@@ -72,6 +74,7 @@ export function settingsTabs(w: Workspace, local: boolean): SettingsTab[] {
     { key: 'agents', label: 'Devices', show: admin },
     { key: 'archive', label: 'Archive', show: admin },
     { key: 'export', label: 'Export', show: true },
+    { key: 'connectors', label: 'Connectors', show: admin && connectors },
   ]
     .filter((t) => t.show)
     .map(({ key, label }) => ({ key, label }));
@@ -88,7 +91,9 @@ export function Settings() {
   const phone = useIsMobile();
   const [dialog, setDialog] = useState<'invite' | 'device' | null>(null);
   const base = `/w/${w.workspace._id}/settings`;
-  const tabs = settingsTabs(w, local);
+  // Only where this core runs connectors: the desktop app's own core, which says so by answering.
+  const connectorsState = useConnectorsStatus();
+  const tabs = settingsTabs(w, local, connectorsState.status !== null);
   const key = tab ?? 'general';
   const current = tabs.find((t) => t.key === key);
   const hrefOf = (k: string) => (k === 'general' && !phone ? base : `${base}/${k}`);
@@ -121,6 +126,7 @@ export function Settings() {
         {key === 'agents' && <Keys onConnect={() => setDialog('device')} />}
         {key === 'archive' && <SettingsArchive />}
         {key === 'export' && <Exports />}
+        {key === 'connectors' && <ConnectorsSettings state={connectorsState} />}
       </SettingsFrame>
       {!local && <InviteDialog open={dialog === 'invite'} onOpenChange={(o) => setDialog(o ? 'invite' : null)} />}
       {dialog === 'device' && <ConnectDevice onClose={() => setDialog(null)} />}

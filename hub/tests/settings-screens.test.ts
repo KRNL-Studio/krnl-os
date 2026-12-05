@@ -48,6 +48,12 @@ test('a member sees no admin tabs', () => {
   expect(keys(settingsTabs(as('member'), false))).toEqual(['general', 'members', 'rules', 'export']);
 });
 
+test('Connectors is a tab only where the core runs connectors, and only for an admin', () => {
+  expect(keys(settingsTabs(as('owner'), true, true))).toEqual(['general', 'rules', 'agents', 'archive', 'export', 'connectors']);
+  expect(keys(settingsTabs(as('owner'), true, false))).not.toContain('connectors');
+  expect(keys(settingsTabs(as('member'), true, true))).not.toContain('connectors');
+});
+
 test('project settings: Members only when hosted, Danger only for an admin', () => {
   expect(keys(projectSettingsTabs({ admin: true, local: false }))).toEqual(['general', 'tools', 'rules', 'members', 'archive', 'danger']);
   expect(keys(projectSettingsTabs({ admin: false, local: true }))).toEqual(['general', 'tools', 'rules', 'archive']);
