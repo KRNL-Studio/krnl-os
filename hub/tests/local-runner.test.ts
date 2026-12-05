@@ -218,3 +218,17 @@ test('Connect a device offers krnld first, on the machines krnld has builds for'
   );
   expect(krnldPairCommand({ api: 'https://os.krnl.studio', code: '7Q4X-M2KD', os: 'windows' })).toBeNull();
 });
+
+test('on the Agents page it is one row with the state and the same buttons, in its own section', async () => {
+  const fake = fakeBridge({ state: 'not_installed', keepRunning: false });
+  shown += 1;
+  act(() => root.render(createElement(LocalRunner, { bridge: fake.bridge, layout: 'page', key: shown })));
+  await settle();
+  expect(host.querySelector('section[aria-label^="On this"]')).not.toBeNull();
+  expect(host.querySelector('[role="row"]')).not.toBeNull();
+  expect(state()).toBe('Not installed');
+  await act(async () => button(/^Run agents on this/)!.click());
+  await settle();
+  expect(fake.asked).toEqual([{ start: { code: 'CODE-1234', keepRunning: false, workspaceId: 'ws1' } }]);
+  expect(state()).toBe('Starting');
+});
