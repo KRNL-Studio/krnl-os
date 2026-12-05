@@ -195,7 +195,7 @@ const tools = [
     slug: { type: 'string', maxLength: 64, description: 'A unique name in the workspace: lowercase letters, digits and dashes.' },
     title: { type: 'string', description: 'Defaults to the spec title.' },
     icon: { type: 'string', maxLength: 64, description: 'An emoji.' },
-    pinned: { type: 'boolean', description: 'Show it in the sidebar. Default false.' },
+    pinned: { type: 'boolean', description: 'Pin it to the top of Knowledge. Default false.' },
     project: { type: 'string' }, folder: { type: 'string' },
     doc: { type: 'string', description: 'A doc ID to put the page in, instead of a project or folder: it takes the doc\'s place, and an appPage block showing it is added at the end of the doc. Needs edit access to the doc.' },
   }, ['spec']),

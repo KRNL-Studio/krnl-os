@@ -545,7 +545,7 @@ Make a Knowledge App Page from a page spec (specVersion 1: a root stack/grid/sec
 | `slug` | string | no | A unique name in the workspace: lowercase letters, digits and dashes. |
 | `title` | string | no | Defaults to the spec title. |
 | `icon` | string | no | An emoji. |
-| `pinned` | boolean | no | Show it in the sidebar. Default false. |
+| `pinned` | boolean | no | Pin it to the top of Knowledge. Default false. |
 | `project` | string | no |  |
 | `folder` | string | no |  |
 | `doc` | string | no | A doc ID to put the page in, instead of a project or folder: it takes the doc's place, and an appPage block showing it is added at the end of the doc. Needs edit access to the doc. |

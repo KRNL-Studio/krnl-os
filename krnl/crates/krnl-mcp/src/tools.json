@@ -1762,7 +1762,7 @@
      },
      "pinned": {
       "type": "boolean",
-      "description": "Show it in the sidebar. Default false."
+      "description": "Pin it to the top of Knowledge. Default false."
      },
      "project": {
       "type": "string"
