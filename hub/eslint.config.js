@@ -23,6 +23,11 @@ const MIGRATED_FILES = [
   'src/shell/NewProjectDialog.tsx',
   'src/shell/PermsEditor.tsx',
   'src/shell/ColourPicker.tsx',
+  // S10 signed out and first run.
+  'src/pages/{Welcome,TermsGate,SignIn,Join,AccountClosing,Legal}.tsx',
+  'src/shell/{AuthFrame,LegalLinks}.tsx',
+  'src/homes/{AddHomeDialog,ManageHomesDialog}.tsx',
+  'desktop/authkit.tsx',
 ];
 /** Files in a migrated folder that another wave 3 change owns and moves later, or that are not React at all (dev
  *  mode's embed runs in plain DOM inside someone else's site). */
