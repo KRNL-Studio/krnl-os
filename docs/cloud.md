@@ -39,6 +39,11 @@ environment and keep the keys in VaultOS.
 | `KRNL_CLOUD_LISTEN` | Local HTTP listener. Defaults to `127.0.0.1:8080`. |
 | `KRNL_CLOUD_TRUSTED_FLY_PROXIES` | Optional comma-separated proxy addresses or CIDRs. List only ingress peers trusted to set `Fly-Client-IP`. With no list, the gateway uses the TCP peer address. |
 
+To deploy it on Fly.io, use `krnl/Dockerfile.cloud` and `fly.cloud.toml`, and follow
+[docs/cloud-deploy.md](cloud-deploy.md). [docs/cloud-rollback.md](cloud-rollback.md) undoes a
+deploy. `GET /healthz` on the dashboard host, or on the machine's own address, checks the control
+database and answers 200 or 503. A workspace host's `/healthz` is that workspace's core.
+
 Serve HTTPS at the edge and preserve the incoming host when forwarding to the listener. The
 dashboard pins the configured issuer and the dashboard client's JWKS. It checks the signed
 `client_id` and requires any `aud` claim to include that same ID. Register the exact callback and
