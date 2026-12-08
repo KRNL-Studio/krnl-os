@@ -28,7 +28,7 @@ import { greeting, groupBySource, useMarkDone, useMarkRead, useReopen, useSnooze
 import { QUICK_SNOOZE, rowsOf, stepCursor, useRowActions, type Entry, type Mode, type RowSpec, type Tick } from './model';
 import { InboxRow } from './Rows';
 import { SnoozeItems } from './SnoozeItems';
-import './inbox.css';
+import './inbox-page.css';
 
 type Tab = Mode;
 
@@ -194,7 +194,7 @@ export function Inbox() {
       </PageBody>
       {picked.length > 0 && (
         // Straight in the panel, after the body: the dock is sticky at the foot of a long list and, on a short one,
-        // drops to the panel's foot (inbox.css), so the bar floats 16 px above the panel edge (spec 3.2).
+        // drops to the panel's foot (inbox-page.css), so the bar floats 16 px above the panel edge (spec 3.2).
         <div className="selection-dock inbox-dock">
           <InboxBar mode={tab} picked={picked} shown={entries.length} onSelectAll={() => all(keys)} onClear={clear} />
         </div>
