@@ -162,9 +162,17 @@ export function PropertyEditor({
     setDragging(null);
   };
   const pick = (type: PropertyType) => {
-    const fresh = type === 'status' ? { options: defaultStatusOptions(newOptionId) } : undefined;
+    // A formula starts as Text, as its editor shows, so the draft holds the result type the server asks for.
+    const formula = { expression: '', resultType: 'text' as const };
+    const fresh =
+      type === 'status' ? { options: defaultStatusOptions(newOptionId) } : type === 'formula' ? { formula } : undefined;
     if (draft && isNew) setDraft({ ...draft, type, settings: fresh });
-    else if (draft) setDraft({ ...draft, type });
+    else if (draft)
+      setDraft({
+        ...draft,
+        type,
+        settings: type === 'formula' && !draft.settings?.formula ? { ...draft.settings, formula } : draft.settings,
+      });
     else
       setDraft({
         id: `p_${crypto.randomUUID().replace(/-/g, '')}`,
@@ -701,7 +709,13 @@ export function PropertyEditor({
                     <Button variant="ghost" className="max-md:min-h-11" onClick={back}>
                       Cancel
                     </Button>
-                    <Button className="max-md:min-h-11" onClick={() => void save()} disabled={!draft.name.trim()}>
+                    <Button
+                      className="max-md:min-h-11"
+                      onClick={() => void save()}
+                      disabled={
+                        !draft.name.trim() || (draft.type === 'formula' && !settings.formula?.expression.trim())
+                      }
+                    >
                       {isNew ? 'Add property' : 'Save property'}
                     </Button>
                   </div>

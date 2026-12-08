@@ -137,6 +137,10 @@ impl Gateway {
         });
     }
 
+    pub(crate) fn dashboard_host(&self) -> &str {
+        &self.config.dashboard_host
+    }
+
     fn slug(&self, host: &str) -> Option<String> {
         let label = host.strip_suffix(&self.config.base_domain)?.strip_suffix('.')?;
         if !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {

@@ -13,7 +13,7 @@
 //! `Cookie` header the page sends is dropped.
 //!
 //! Memory is bounded everywhere a remote server or the page decides a size: bodies are checked before they
-//! are decoded or read, the health answer is read up to 64 KiB, Realtime messages are at most 2 MiB, each
+//! are decoded or read, the health answer and the token check are read up to 64 KiB each, Realtime messages are at most 2 MiB, each
 //! socket's queues are bounded by bytes, and only a few requests run at once.
 //!
 //! A socket belongs to the page that opened it: the window's label and a random id the page makes when it
@@ -77,6 +77,8 @@ const MAX_FLIGHTS: usize = 1024;
 const CANCELLED: &str = "This request was cancelled.";
 /// The health answer is a small JSON object.
 pub(crate) const MAX_HEALTH: usize = 64 * 1024;
+/// The connection test's token check: one read of the caller's own account (see `probe_now`).
+const TOKEN_CHECK: &str = r#"{"calls":[{"kind":"query","path":"users:me","args":{}}]}"#;
 /// One Realtime message or frame, either way.
 pub(crate) const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 /// What one socket may hold waiting, each way, before it is cut off (incoming) or a send is refused (outgoing).
@@ -699,19 +701,44 @@ impl RemoteHomes {
             return Probe::fail("server", format!("The server answered {}.", status.as_u16()));
         }
         let Some(token) = token else { return Probe::ok("Connected. The server is up.") };
-        let check = origin.join("/api/realtime-token").expect("a fixed path joins");
-        match self.http.post(check).bearer_auth(token).send().await {
-            Ok(r)
-                if r.status() == reqwest::StatusCode::UNAUTHORIZED || r.status() == reqwest::StatusCode::FORBIDDEN =>
-            {
-                Probe::fail("auth", "The server refused this token.")
-            }
-            Ok(r) if r.status().is_success() => Probe::ok("Connected. The server accepted this token."),
-            Ok(r) => Probe::fail(
+        // The token is checked with the call the app makes first, `users:me`, a read that answers null for a
+        // person the server has no account for yet. `/api/realtime-token` is no test: it answers 401 until
+        // the app's own `users:ensure` has made that account, so a fresh server's good token looked refused
+        // and the app never got as far as making it. `/api/rpc` refuses any bearer the server does not
+        // verify with 401, as before, and the call reads and writes nothing a signed-in caller could not.
+        let check = origin.join("/api/rpc").expect("a fixed path joins");
+        let answer = match self
+            .http
+            .post(check)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(TOKEN_CHECK)
+            .send()
+            .await
+        {
+            Ok(answer) => answer,
+            Err(error) => return failure(&error),
+        };
+        let status = answer.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Probe::fail("auth", "The server refused this token.");
+        }
+        if !status.is_success() {
+            return Probe::fail(
                 "server",
-                format!("The server answered {} when the token was checked.", r.status().as_u16()),
-            ),
-            Err(error) => failure(&error),
+                format!("The server answered {} when the token was checked.", status.as_u16()),
+            );
+        }
+        let answered = match read_capped(answer, MAX_HEALTH).await {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+            Err(Capped::TooLarge) => None,
+            Err(Capped::Failed(error)) => return failure(&error),
+        };
+        match answered.as_ref().map(|a| &a["results"][0]["status"]) {
+            Some(serde_json::Value::String(s)) if s == "success" => {
+                Probe::ok("Connected. The server accepted this token.")
+            }
+            _ => Probe::fail("server", "The server did not answer as a KRNL OS server when the token was checked."),
         }
     }
 

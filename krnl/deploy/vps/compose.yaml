@@ -1,4 +1,4 @@
-# KRNL OS on your own server: the core, and Caddy in front of it for TLS (docs/vps.md).
+# KRNL OS on your own server: the core, and Caddy in front of it for TLS (docs/vps-setup.md).
 #
 # setup.sh copies this file into the server's directory (/srv/krnl by default) and writes beside it:
 #   .env       KRNL_IMAGE and KRNL_DOMAIN, which this file reads. Nothing secret

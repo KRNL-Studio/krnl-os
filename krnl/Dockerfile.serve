@@ -7,7 +7,7 @@
 #
 # It needs BuildKit (the RUN --mount lines): on Ubuntu's own docker.io, install docker-buildx first, or the
 # legacy builder stops at the first RUN --mount. The build peaks at about 2.6 GB of memory. On a VPS,
-# krnl/deploy/vps/setup.sh checks both, builds, and runs it behind Caddy with Compose (docs/vps.md).
+# krnl/deploy/vps/setup.sh checks both, builds, and runs it behind Caddy with Compose (docs/vps-setup.md).
 #
 # The core speaks plain HTTP and must never be reached without TLS: bearer tokens and session cookies
 # would cross the network in clear. Publish its port on the host's loopback only, and put a TLS proxy in
@@ -29,6 +29,7 @@
 #     reverse_proxy 127.0.0.1:8080
 #   }
 #
+# A step-by-step guide for a VPS (tokens file, Caddy, backups, moving a laptop's workspaces): docs/vps.md.
 # On Fly.io: fly.toml at the repository's root, and docs/fly.md.
 #
 # Inside the container it listens on 0.0.0.0:8080 (the container's own interface; `-p 127.0.0.1:...`
@@ -89,7 +90,7 @@
 #   curl -X POST -H "Authorization: Bearer $KRNL_ADMIN_TOKEN" -d '{"readOnly":true}' https://old/api/admin/fence
 #   docker exec <old> krnl-serve snapshot export --db /data/krnl.db --out /data/move.krnl
 #   docker run --rm -v krnl-data:/data -e KRNL_DB_KEY_HEX=... krnl-serve \
-#     krnl-serve snapshot import --in /data/move.krnl --db /data/krnl.db --rebind-owner auto:token|me
+#     krnl-serve snapshot import --in /data/move.krnl --db /data/krnl.db --rebind-owner 'auto:token|me'
 # A restore, with the core stopped: of the newest verified backup that passes every check (a newer one
 # damaged, or naming an object the bucket no longer holds, is passed over and said), or of the one
 # --backup-key (KRNL_BACKUP_KEY) names from `krnl-serve backup list`. --max-import-bytes bounds the

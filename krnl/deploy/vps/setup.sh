@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Set up KRNL OS on a fresh server, from a checkout of this repository (docs/vps.md):
+# Set up KRNL OS on a fresh server, from a checkout of this repository (docs/vps-setup.md):
 #
 #   sudo krnl/deploy/vps/setup.sh --domain krnl.example.com
 #
