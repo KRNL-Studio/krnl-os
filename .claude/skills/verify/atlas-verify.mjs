@@ -97,8 +97,17 @@ async function waitFor(check, ms, what) {
 }
 
 /** Sample content to drive: a workspace with a project, a channel and message, an issue, a page and a board. */
+/** The Terms version the app asks for (hub/shared/legal.ts), so a seeded person is past the Terms gate. */
+function termsVersion() {
+  const m = fs.readFileSync(path.join(hub, 'shared/legal.ts'), 'utf8').match(/TERMS_VERSION = (\d+)/);
+  if (!m) throw new Error('TERMS_VERSION not found in hub/shared/legal.ts');
+  return Number(m[1]);
+}
+
 async function seed(base) {
   await rpc(base, 'mutation', 'users:ensure', { name: 'Verify Owner' });
+  // A person who has used the app has agreed to the Terms; journeys that test the gate use a new person.
+  await rpc(base, 'mutation', 'users:acceptTerms', { version: termsVersion() });
   const workspaceId = await rpc(base, 'mutation', 'workspaces:create', { name: 'Verify' });
   const projectId = await rpc(base, 'mutation', 'projects:create', { workspaceId, name: 'Launch' });
   const channelId = await rpc(base, 'mutation', 'channels:create', { workspaceId, projectId, name: 'launch' });
@@ -304,6 +313,7 @@ async function run(script, { strict = false } = {}) {
       person: async (name) => {
         if (!/^[a-z]{1,20}$/.test(name)) throw new Error('person(name): lower case letters only');
         await rpc(s.url, 'mutation', 'users:ensure', {}, `dev:${name}`);
+        await rpc(s.url, 'mutation', 'users:acceptTerms', { version: termsVersion() }, `dev:${name}`);
         const other = await open(name);
         return {
           page: other,

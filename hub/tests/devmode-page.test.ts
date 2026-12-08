@@ -41,7 +41,7 @@ vi.mock('../src/shell/workspace', () => ({
   useProject: () => ({ project: { _id: 'p1', name: 'Stories' } }),
   useWorkspace: () => ({ workspace: { _id: 'ws1', name: 'KRNL' }, me: { kind: 'human', role: 'owner' } }),
 }));
-vi.mock('../src/shell/PageHeader', () => ({ PageHeader: () => null }));
+vi.mock('../src/shell/PageHeader', () => ({ PageHeader: () => null, PageBody: ({ children }: { children: unknown }) => children }));
 vi.mock('../src/shell/crumbs', () => ({ homeCrumb: () => ({ label: 'Home' }) }));
 vi.mock('../src/folders/model', () => ({ useFolders: () => ({ path: () => '' }) }));
 vi.mock('../src/chat/Composer', () => ({ useMentionables: () => [] }));
@@ -71,7 +71,7 @@ async function show(origin: string, signing: boolean | undefined) {
   return host.textContent ?? '';
 }
 
-const BANNER = 'Signing is not configured on this server';
+const BANNER = 'Signing is not configured, so the Test panel cannot sign anyone in';
 const LOCAL = 'The snippet and the Test panel work only for apps that run on this computer too';
 
 test('the local app says the snippet works only on this computer, and has no signing banner once it signs', async () => {

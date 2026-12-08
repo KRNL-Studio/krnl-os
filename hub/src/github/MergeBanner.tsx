@@ -7,7 +7,6 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
 import { errorText } from '@/lib/errors';
 import { STATUS } from '@/issues/meta';
 import { GitHubDialog } from './GitHubDialog';
@@ -41,11 +40,11 @@ export function MergeBanner({
     // Not just "GitHub": an issue's side panel has a GitHub section too, and two landmarks need two names.
     <section
       aria-label="GitHub notices"
-      className="space-y-2 border-b border-border/70 bg-muted/50 px-4 py-2.5 text-base"
+      className="space-y-2 bg-raised px-6 py-2 text-sm text-muted-foreground max-md:px-4"
     >
       {warn && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          <GitMerge className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+          <GitMerge className="size-4 shrink-0 text-faint-foreground" aria-hidden />
           <p className="min-w-0 flex-[1_1_16rem]">
             {data.repos.length
               ? `Merges won't move ${issueId ? 'this issue' : 'these issues'}: moving issues is off for every repository connected to ${projectName}.`
@@ -53,7 +52,7 @@ export function MergeBanner({
           </p>
           {data.canManage && (
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="outline" aria-haspopup="dialog" onClick={() => setManaging(true)}>
+              <Button size="xs" variant="secondary" aria-haspopup="dialog" onClick={() => setManaging(true)}>
                 {data.repos.length ? 'GitHub settings' : 'Connect'}
               </Button>
               {!data.repos.length && <NotCode projectId={projectId} />}
@@ -78,7 +77,7 @@ function NotCode({ projectId }: { projectId: Id<'projects'> }) {
   const set = useMutation(api.github.setNoRepository);
   return (
     <Button
-      size="sm"
+      size="xs"
       variant="ghost"
       onClick={() =>
         void set({ projectId, noRepository: true })
@@ -110,17 +109,17 @@ function Stray({ stray, projectId, projectName }: { stray: StrayRow; projectId: 
   };
   return (
     <li className="flex flex-wrap items-center gap-x-3 gap-y-2">
-      <GitMerge className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+      <GitMerge className="size-4 shrink-0 text-faint-foreground" aria-hidden />
       <p className="min-w-0 flex-[1_1_16rem]">
-        <a href={stray.url} target="_blank" rel="noreferrer" className="font-medium hover:underline">
+        <a href={stray.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:underline">
           PR #{stray.number}
         </a>{' '}
         in {stray.repo} mentions {stray.key}, but this repository isn't connected to {projectName}.
       </p>
       <div className="flex flex-wrap gap-2">
         <Button
-          size="sm"
-          variant="outline"
+          size="xs"
+          variant="secondary"
           disabled={busy}
           onClick={() =>
             void run(
@@ -132,7 +131,7 @@ function Stray({ stray, projectId, projectName }: { stray: StrayRow; projectId: 
           {busy ? 'Connecting…' : 'Connect'}
         </Button>
         <Button
-          size="sm"
+          size="xs"
           variant="ghost"
           disabled={busy}
           aria-label={`Dismiss ${stray.repo}`}
@@ -165,7 +164,7 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <GitMerge className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+        <GitMerge className="size-4 shrink-0 text-faint-foreground" aria-hidden />
         <p className="min-w-0 flex-[1_1_16rem]">
           {rows.length === 1 ? 'A pull request' : `${rows.length} pull requests`} merged before the repository was
           connected.{' '}
@@ -175,8 +174,8 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
         </p>
         {canAccept && all && rows.length > 1 && (
           <Button
-            size="sm"
-            variant="outline"
+            size="xs"
+            variant="secondary"
             disabled={busy}
             onClick={() => void run(accept({ ids: rows.map((r) => r._id) }), moved)}
           >
@@ -184,14 +183,14 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
           </Button>
         )}
       </div>
-      <Card render={<ul />} variant="list" aria-label="Merged before connecting">
+      <ul aria-label="Merged before connecting" className="-mx-2">
         {rows.map((r) => (
-          <li key={r._id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2">
+          <li key={r._id} className="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-1 rounded-md px-2 py-1 hover:bg-fill-hover">
             <div className="min-w-0 flex-[1_1_14rem]">
-              <p className="truncate">
-                <span className="font-mono text-xs text-muted-foreground">{r.key}</span> {r.issueTitle}
+              <p className="truncate text-foreground">
+                <span className="font-mono text-xs text-subtle-foreground">{r.key}</span> {r.issueTitle}
               </p>
-              <p className="truncate text-sm text-muted-foreground">
+              <p className="truncate text-xs text-subtle-foreground">
                 <a href={r.url} target="_blank" rel="noreferrer" className="hover:underline">
                   {r.repo}#{r.number}
                 </a>{' '}
@@ -201,8 +200,8 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
             {canAccept && (
               <div className="flex gap-2">
                 <Button
-                  size="sm"
-                  variant="outline"
+                  size="xs"
+                  variant="secondary"
                   disabled={busy}
                   aria-label={`Accept ${r.repo}#${r.number} for ${r.key}`}
                   onClick={() => void run(accept({ ids: [r._id] }), moved)}
@@ -210,7 +209,7 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
                   Accept
                 </Button>
                 <Button
-                  size="sm"
+                  size="xs"
                   variant="ghost"
                   disabled={busy}
                   aria-label={`Dismiss ${r.repo}#${r.number} for ${r.key}`}
@@ -222,7 +221,7 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
             )}
           </li>
         ))}
-      </Card>
+      </ul>
     </div>
   );
 }

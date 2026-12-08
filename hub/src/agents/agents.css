@@ -1,0 +1,53 @@
+/* Agents (docs/design/kernel-ui-spec.md 7). Rows, headers and sections come from the primitives; this holds only
+   what is the page's own. */
+
+/* Presence is a ring, not a dot (spec 2.5): the panel's ground, then the success hue, round an online agent. */
+.agent-online {
+  box-shadow:
+    0 0 0 1px var(--background),
+    0 0 0 2.5px var(--success-fg);
+}
+
+/* Every list here leads with one 24 px cell; a 16 px icon or the 14 px glyph sits in its middle, as an avatar does. */
+.agents-page [data-slot='row-lead'] {
+  justify-content: center;
+}
+
+/* Rows with no "⋯" keep its room (24 px less the 4 px it hangs out), so every trailing time ends on one edge down
+   the page. On a phone the "⋯" is 44 px and the row gives up its right padding for it (mobile.css, 2b). */
+.agents-page [data-slot='list-row'] > div:not(:has(> [data-slot='row-menu'], > [data-slot='row-persistent']))::after {
+  content: '';
+  flex: none;
+  width: 20px;
+}
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .agents-page [data-slot='list-row'] > div:not(:has(> [data-slot='row-menu'], > [data-slot='row-persistent']))::after {
+    width: 32px;
+  }
+}
+
+@media (hover: hover) {
+  /* A live run's checkbox takes the place of its glyph while it shows, so Running and Queue rows start on the same
+     edge as Recent, Waiting and the agents instead of one checkbox further in. */
+  .agents-page [data-slot='list-row'] > div:has(> span > [data-slot='row-check']) {
+    position: relative;
+  }
+  .agents-page [data-slot='list-row'] span:has(> [data-slot='row-check']) {
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    width: 24px;
+    align-items: center;
+    justify-content: center;
+  }
+  .agents-page
+    [data-slot='list-row']:is(:hover, :focus-visible, :focus-within, [aria-selected='true'])
+    span:has(> [data-slot='row-check'])
+    ~ [data-slot='row-lead'],
+  .agents-page
+    [data-slot='list']:has([data-slot='list-row'][aria-selected='true'])
+    span:has(> [data-slot='row-check'])
+    ~ [data-slot='row-lead'] {
+    opacity: 0;
+  }
+}

@@ -6,7 +6,7 @@ import { DatabaseView, type DatabaseData } from '../../src/databases/DatabasePag
 import { BlockNoteRender } from '../../src/docs/BlockNoteRender';
 import { atlasDocumentSchema, DatabaseBlockContext } from '../../src/docs/databaseBlock';
 import { ThemeProvider } from '../../src/lib/theme';
-import { DeviceRunLimits } from '../../src/agents/DeviceRunLimits';
+import { RunLimitsDialog } from '../../src/agents/DeviceRunLimits';
 import { filePaste } from '../../src/docs/filePaste';
 import { fileId } from '../../src/knowledge/attachments';
 import { api } from '../../convex/_generated/api';
@@ -62,15 +62,15 @@ const device = {
   access: { used: 0, limit: null },
   usage: [],
   settings: { allowed: [], push: [], dailyLimit: 10, overrides: [] },
-} as ComponentProps<typeof DeviceRunLimits>['device'];
-const members = [{ member: { _id: 'second', kind: 'human', name: 'Priya' } }] as ComponentProps<typeof DeviceRunLimits>['members'];
+} as ComponentProps<typeof RunLimitsDialog>['device'];
+const members = [{ member: { _id: 'second', kind: 'human', name: 'Priya' } }] as ComponentProps<typeof RunLimitsDialog>['members'];
 
 createRoot(document.getElementById('root')!).render(
   <ConvexProvider client={client}>
     <MemoryRouter>
       <WorkspaceContext value={workspace}>
         {agents ? (
-          <DeviceRunLimits device={device} members={members} />
+          <RunLimitsDialog device={device} members={members} onClose={() => {}} />
         ) : editor ? (
           <ThemeProvider>
             <DatabaseBlockContext.Provider value={{ docId: 'doc' as never, workspaceId: database.workspaceId, editable: true }}>

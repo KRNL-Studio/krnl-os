@@ -7,7 +7,6 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command';
 import {
   Dialog,
@@ -56,43 +55,44 @@ export function IssueTriage({
   };
 
   return (
-    <Card render={<section />} className="mt-6 px-4 py-3" aria-label="Triage">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <StatusIcon status="triage" />
-        <p className="min-w-0 flex-1 text-base">
-          <span className="font-medium">Waiting for triage.</span>{' '}
-          <span className="text-muted-foreground">
-            {filedBy ?? 'An agent'} filed it{' '}
-            {formatDistanceToNowStrict(issue.createdAt ?? issue._creationTime, { addSuffix: true })}.
-            {findings > 0 &&
-              ` Its ${findings === 1 ? 'finding is' : `${findings} findings are`} accepted or declined with it.`}
-          </span>
-        </p>
-      </div>
+    <section
+      aria-label="Triage"
+      className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 border-y border-border py-2"
+    >
+      <StatusIcon status="triage" />
+      <p className="min-w-0 flex-1 text-sm">
+        Waiting for triage
+        <span className="text-subtle-foreground">
+          {' · '}
+          {filedBy ?? 'An agent'},{' '}
+          {formatDistanceToNowStrict(issue.createdAt ?? issue._creationTime, { addSuffix: true })}
+          {findings > 0 && ` · ${findings} ${findings === 1 ? 'finding' : 'findings'} with it`}
+        </span>
+      </p>
       {canEdit && (
-        <div className="mt-3 flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-1">
           <Button
             size="sm"
+            variant="secondary"
             disabled={busy}
             onClick={() => void decide({ decision: 'accept', status: 'todo' }, `${issueKey} accepted into Todo`)}
           >
-            Accept into Todo
+            Accept
           </Button>
           <Button
             size="sm"
-            variant="outline"
+            variant="ghost"
             disabled={busy}
             onClick={() => void decide({ decision: 'accept', status: 'backlog' }, `${issueKey} accepted into Backlog`)}
           >
-            Backlog
+            To backlog
           </Button>
           <Button
             size="sm"
-            variant="outline"
+            variant="ghost"
             disabled={busy || findings > 0}
             aria-haspopup="dialog"
             onClick={() => setAsking('duplicate')}
-            title={findings > 0 ? 'Triage its findings first, or decline it' : undefined}
           >
             Duplicate…
           </Button>
@@ -119,7 +119,7 @@ export function IssueTriage({
         onCancel={() => setAsking(null)}
         onDecline={(reason) => void decide({ decision: 'decline', reason }, `${issueKey} declined`)}
       />
-    </Card>
+    </section>
   );
 }
 
@@ -146,21 +146,21 @@ function DuplicateDialog({
   const item = (c: Choice) => (
     <CommandItem key={c._id} value={`${c.key} ${c.title}`} disabled={busy} onSelect={() => onPick(c)}>
       <StatusIcon status={c.status} />
-      <span className="shrink-0 font-mono text-xs whitespace-nowrap text-muted-foreground">{c.key}</span>
+      <span className="shrink-0 font-mono text-xs whitespace-nowrap text-subtle-foreground">{c.key}</span>
       <span className="truncate">{c.title}</span>
     </CommandItem>
   );
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onCancel()}>
-      <DialogContent className="p-0 sm:max-w-lg">
-        <DialogHeader className="px-4 pt-4">
+      <DialogContent size="md" className="gap-0 p-0">
+        <DialogHeader className="px-5 pt-5 pb-3">
           <DialogTitle>{`Close ${issueKey} as a duplicate`}</DialogTitle>
           <DialogDescription>Pick the open issue it repeats. Both issues say so on their activity.</DialogDescription>
         </DialogHeader>
         <Command>
           <CommandInput placeholder="Find an issue…" aria-label="Find the issue it duplicates" />
           <CommandList>
-            <CommandEmpty>{choices ? 'No open issue matches' : 'Loading…'}</CommandEmpty>
+            <CommandEmpty>{choices ? 'No open issue matches' : 'Finding issues'}</CommandEmpty>
             {likely.length > 0 && <CommandGroup heading="Likely">{likely.map(item)}</CommandGroup>}
             {rest.length > 0 && (
               <CommandGroup heading={likely.length ? 'Other open issues' : 'Open issues'}>
@@ -192,7 +192,7 @@ function DeclineDialog({
   const [reason, setReason] = useState('');
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onCancel()}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent size="sm">
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -221,7 +221,7 @@ function DeclineDialog({
             <Button type="button" variant="ghost" onClick={onCancel}>
               Keep it
             </Button>
-            <Button type="submit" disabled={busy || !reason.trim()}>
+            <Button type="submit" variant="danger" disabled={busy || !reason.trim()}>
               Decline
             </Button>
           </DialogFooter>

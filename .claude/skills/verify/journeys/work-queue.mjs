@@ -43,7 +43,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   if (await page.getByRole("combobox", { name: "Issue view" }).isVisible())
     await choose("Issue view", "Work queue");
   else
-    await page.getByRole("button", { name: "Work queue", exact: true }).click();
+    await page.getByRole("radio", { name: "Work queue", exact: true }).click();
   await page
     .getByRole("heading", { name: "Work queue", exact: true })
     .waitFor();

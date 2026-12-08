@@ -10,7 +10,9 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Avatar } from '@/shell/Avatar';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight, Plus } from 'lucide-react';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Hint } from '@/components/Hint';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { bounds, copyRange, pasteRange, type Coordinate } from './clipboard';
 import { optionTone } from './optionTone';
@@ -66,6 +68,10 @@ type Props = {
   loading: boolean;
   hasMore: boolean;
   loadMore: () => void;
+  /** Adds a row: the "New row" line under the last row. Only for someone who may add rows. */
+  onNew?: () => void;
+  /** Adds a property: the "+" after the last column's header. Only for someone who may change properties. */
+  onAddProperty?: () => void;
   newRow?: DatabaseRow | null;
   onLeaveNewRow?: () => void;
   edit: (row: DatabaseRow, values: Values) => void;
@@ -102,6 +108,8 @@ export function TableGrid({
   loading,
   hasMore,
   loadMore,
+  onNew,
+  onAddProperty,
   newRow,
   onLeaveNewRow,
   edit,
@@ -237,11 +245,13 @@ export function TableGrid({
     });
     return () => cancelAnimationFrame(frame);
   }, [newRowId, newIndex, titleIndex, virtualRows, virtualColumns]);
-  const newCellMounted = engaged && end.id === newRowId && end.column === titleIndex &&
-    rowItems.some((item) => item.index === newIndex);
+  const newCellMounted =
+    engaged && end.id === newRowId && end.column === titleIndex && rowItems.some((item) => item.index === newIndex);
   useLayoutEffect(() => {
     if (!newRowId || !newCellMounted || editingNew.current === newRowId) return;
-    const button = scroll.current?.querySelector<HTMLButtonElement>(`[data-cell="${newIndex}:${titleIndex}"] .db-cell-edit`);
+    const button = scroll.current?.querySelector<HTMLButtonElement>(
+      `[data-cell="${newIndex}:${titleIndex}"] .db-cell-edit`,
+    );
     if (!button) return;
     editingNew.current = newRowId;
     button.click();
@@ -335,16 +345,7 @@ export function TableGrid({
       observer.disconnect();
     };
   }, [columns.length, mobile]);
-  const footer = (
-    <RowsFooter
-      first={offset + 1}
-      shown={inputRows.length}
-      total={metadata.total}
-      hasMore={hasMore}
-      loading={loading}
-      loadMore={loadMore}
-    />
-  );
+  const footer = <RowsFooter hasMore={hasMore} loading={loading} loadMore={loadMore} />;
   if (mobile) {
     return (
       <div data-selecting={checkedRows.length ? '' : undefined}>
@@ -353,14 +354,13 @@ export function TableGrid({
           rows={rows}
           properties={properties}
           members={members}
-          offset={offset}
           open={open}
           hasMore={hasMore}
           loadMore={loadMore}
           loading={loading}
-          count={metadata.total}
           // A phone ticks cards as a computer ticks rows (KOB-146), and the bar sits above the bottom bar.
           ticks={editable && bulk ? { checked, onCheck: toggleCheck } : undefined}
+          onNew={onNew}
         />
         {bulkBar && <div className="db-phone-select">{bulkBar}</div>}
       </div>
@@ -488,7 +488,7 @@ export function TableGrid({
               else
                 scroll.current
                   ?.querySelector<HTMLElement>(
-                    `[data-cell="${end.row}:${end.column}"] .db-cell-edit, [data-cell="${end.row}:${end.column}"] button[aria-label^="Edit "], [data-cell="${end.row}:${end.column}"] input[type="checkbox"]:not(.db-row-check > input)`,
+                    `[data-cell="${end.row}:${end.column}"] .db-cell-edit, [data-cell="${end.row}:${end.column}"] button[aria-label^="Edit "], [data-cell="${end.row}:${end.column}"] [role="checkbox"]:not(.db-row-check [role="checkbox"])`,
                   )
                   ?.click();
               return;
@@ -517,7 +517,11 @@ export function TableGrid({
             }
           }}
         >
-          <div className="db-grid-header" role="row" style={{ width: virtualColumns.getTotalSize() }}>
+          <div
+            className="db-grid-header"
+            role="row"
+            style={{ width: virtualColumns.getTotalSize() + (onAddProperty ? 40 : 0) }}
+          >
             {visibleColumns.map((i) => (
               <div
                 role="columnheader"
@@ -546,25 +550,22 @@ export function TableGrid({
                 }}
               >
                 {properties[i].type === 'title' && (
-                  <label className="db-row-check" title={allChecked ? 'Clear selection' : 'Select all loaded rows'}>
-                    <input
-                      type="checkbox"
-                      className="db-check"
+                  <span className="db-row-check">
+                    <Checkbox
                       aria-label={allChecked ? 'Clear selection' : 'Select all loaded rows'}
                       checked={allChecked}
-                      ref={(input) => {
-                        if (input) input.indeterminate = checkedRows.length > 0 && !allChecked;
-                      }}
-                      onChange={() => (allChecked ? clearChecked() : all(checkable.map((r) => r._id)))}
+                      indeterminate={checkedRows.length > 0 && !allChecked}
+                      onCheckedChange={() => (allChecked ? clearChecked() : all(checkable.map((r) => r._id)))}
                     />
-                  </label>
+                  </span>
                 )}
                 <PropertyIcon type={properties[i].type} className="db-header-icon" />
                 <span className="truncate">{properties[i].name}</span>
-                <button
+                <div
                   className="db-resize"
+                  role="separator"
+                  aria-orientation="vertical"
                   aria-label={`Resize ${properties[i].name}`}
-                  title="Drag to resize"
                   onPointerDown={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -590,6 +591,15 @@ export function TableGrid({
                 />
               </div>
             ))}
+            {onAddProperty && (
+              <span className="db-add-column" style={{ left: virtualColumns.getTotalSize() }}>
+                <Hint label="Add property">
+                  <Button variant="ghost" size="icon-sm" aria-label="Add property" onClick={onAddProperty}>
+                    <Plus />
+                  </Button>
+                </Hint>
+              </span>
+            )}
           </div>
           <CanvasRows
             databaseId={databaseId}
@@ -620,6 +630,14 @@ export function TableGrid({
             engaged={engaged}
             tree={tree}
           />
+          {onNew && (
+            <div className="db-new-row">
+              <Button variant="ghost" size="sm" onClick={onNew}>
+                <Plus />
+                New row
+              </Button>
+            </div>
+          )}
           {hasTotals && (
             <div className="db-grid-totals" role="row" style={{ width: virtualColumns.getTotalSize() }}>
               {visibleColumns.map((i) => (
@@ -660,9 +678,10 @@ export function GroupChips({
             ? optionTone(group.settings?.options?.find((o) => o.id === g.value)?.color)
             : 'neutral';
         return (
-          <button
+          <Button
             key={key}
-            type="button"
+            variant="ghost"
+            size="xs"
             className="db-group-chip"
             aria-expanded={!collapsed.has(key)}
             onClick={() =>
@@ -675,15 +694,15 @@ export function GroupChips({
             }
           >
             {collapsed.has(key) ? (
-              <ChevronRight aria-hidden className="size-3.5 text-muted-foreground" />
+              <ChevronRight aria-hidden className="text-faint-foreground" />
             ) : (
-              <ChevronDown aria-hidden className="size-3.5 text-muted-foreground" />
+              <ChevronDown aria-hidden className="text-faint-foreground" />
             )}
-            <Badge tone={tone} variant="outline" dot={false} className="max-w-48 truncate">
+            <Badge tone={tone} dot={false} className="max-w-48 truncate">
               {groupLabel(g.value, group) || 'Empty'}
             </Badge>
-            <span className="text-muted-foreground tabular-nums">{g.count}</span>
-          </button>
+            <span className="text-subtle-foreground tabular-nums">{g.count}</span>
+          </Button>
         );
       })}
       {metadata.groupsTruncated && (
@@ -695,35 +714,22 @@ export function GroupChips({
   );
 }
 
-/** The footer under every view's rows: what is showing, and Load more. */
+/** Under a view's rows while more are on the server: Load more. Every loaded row shows, so there is no count. */
 export function RowsFooter({
-  first,
-  shown,
-  total,
   hasMore,
   loading,
   loadMore,
 }: {
-  first: number;
-  shown: number;
-  total: number;
   hasMore: boolean;
   loading: boolean;
   loadMore: () => void;
 }) {
-  const n = (value: number) => value.toLocaleString('en-IN');
+  if (!hasMore) return null;
   return (
     <div className="db-table-footer">
-      <span className="tabular-nums">
-        {shown > 0
-          ? `Showing ${n(first)}–${n(first + shown - 1)} of ${n(total)}`
-          : `${n(total)} ${total === 1 ? 'row' : 'rows'}`}
-      </span>
-      {hasMore && (
-        <Button variant="ghost" size="sm" disabled={loading} onClick={loadMore}>
-          {loading ? 'Loading…' : 'Load more'}
-        </Button>
-      )}
+      <Button variant="ghost" size="sm" disabled={loading} onClick={loadMore}>
+        Load more
+      </Button>
     </div>
   );
 }
@@ -736,24 +742,22 @@ function CardList({
   rows,
   properties,
   members,
-  offset,
   open,
   hasMore,
   loadMore,
   loading,
-  count,
   ticks,
+  onNew,
 }: {
   rows: DatabaseRow[];
   properties: Property[];
   members: CellMember[];
-  offset: number;
   open: (row: DatabaseRow) => void;
   hasMore: boolean;
   loadMore: () => void;
   loading: boolean;
-  count: number;
   ticks?: { checked: ReadonlySet<string>; onCheck: (index: number, range: boolean) => void };
+  onNew?: () => void;
 }) {
   const title = properties.find((p) => p.type === 'title');
   const status = properties.find((p) => p.type === 'status') ?? properties.find((p) => p.type === 'select');
@@ -761,7 +765,7 @@ function CardList({
   const label = useMemo(() => gridLabels(members), [members]);
   return (
     <div className="db-card-list">
-      <ul className="space-y-2" aria-label="Database rows">
+      <ul aria-label="Database rows">
         {rows.map((row, index) => {
           const statusValue = status ? row.values[status.id] : undefined;
           return (
@@ -778,7 +782,7 @@ function CardList({
                   onCheck={(range) => ticks.onCheck(index, range)}
                 />
               )}
-              <button type="button" className="db-card" onClick={() => open(row)}>
+              <Button variant="ghost" className="db-card" onClick={() => open(row)}>
                 {status && typeof statusValue === 'string' && statusValue !== '' && (
                   <Badge tone={optionTone(status.settings?.options?.find((o) => o.id === statusValue)?.color)}>
                     {displayValue(statusValue, status)}
@@ -807,7 +811,7 @@ function CardList({
                                       name={member?.name ?? 'Member'}
                                       url={member?.url}
                                       agent={member?.agent}
-                                      size={18}
+                                      size="sm"
                                     />
                                     <span className="truncate">{member?.name ?? 'Member'}</span>
                                   </span>
@@ -817,7 +821,6 @@ function CardList({
                               (Array.isArray(value) ? value : [value]).map((id) => (
                                 <Badge
                                   key={id}
-                                  variant="outline"
                                   tone={optionTone(p.settings?.options?.find((o) => o.id === id)?.color)}
                                   className="mr-1"
                                 >
@@ -833,19 +836,18 @@ function CardList({
                     })}
                   </dl>
                 )}
-              </button>
+              </Button>
             </li>
           );
         })}
       </ul>
-      <RowsFooter
-        first={offset + 1}
-        shown={rows.length}
-        total={count}
-        hasMore={hasMore}
-        loading={loading}
-        loadMore={loadMore}
-      />
+      {onNew && (
+        <Button variant="ghost" size="sm" className="mt-1" onClick={onNew}>
+          <Plus />
+          New row
+        </Button>
+      )}
+      <RowsFooter hasMore={hasMore} loading={loading} loadMore={loadMore} />
     </div>
   );
 }

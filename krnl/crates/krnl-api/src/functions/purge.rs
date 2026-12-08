@@ -318,6 +318,8 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     Entry { table: Table::AgentStatus, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
+    // The core's own: a cloud agent's doorbell, which goes with its workspace.
+    Entry { table: Table::AgentWakes, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
     Entry {
         table: Table::AgentSessions,
         parents: &[under!(Members, "by_agentId_and_conversation_and_audience", "agentId")],

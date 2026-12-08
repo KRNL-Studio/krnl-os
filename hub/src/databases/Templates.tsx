@@ -6,7 +6,6 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { automatic, type Values } from '../../shared/databases';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
@@ -17,14 +16,10 @@ import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
-import { ChevronDown, Plus } from 'lucide-react';
-import {
-  DropdownMenu,
-  DropdownMenuTrigger,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-} from '@/components/ui/dropdown-menu';
+import { Check, Plus } from 'lucide-react';
+import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
+import { Hint } from '@/components/Hint';
+import { PageSkeleton } from '@/components/ui/skeleton';
 
 const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
 
@@ -39,8 +34,8 @@ export function TemplateChoices({ database, actions }: { database: Doc<'database
       <DropdownMenuItem onClick={() => actions.create('')}>Blank row</DropdownMenuItem>
       {templates?.map((t) => (
         <DropdownMenuItem key={t._id} onClick={() => actions.create(t.name)}>
-          {t.name}
-          {database.defaultTemplateId === t._id ? ' · Default' : ''}
+          <span className="min-w-0 flex-1 truncate">{t.name}</span>
+          {database.defaultTemplateId === t._id && <span className="text-xs text-subtle-foreground">Default</span>}
         </DropdownMenuItem>
       ))}
       <DropdownMenuSeparator />
@@ -79,27 +74,22 @@ export function TemplateMenu({
   useImperativeHandle(ref, () => ({ create, manage: () => setManaging(true) }));
   return (
     <>
-      <Button size="sm" disabled={creating} onClick={() => create()}>
-        New
-      </Button>
-      <DropdownMenu>
-        <DropdownMenuTrigger render={<Button size="icon-sm" variant="outline" />} aria-label="Choose a template">
-          <ChevronDown />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="min-w-56">
-          <TemplateChoices database={database} actions={{ create, manage: () => setManaging(true) }} />
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <Hint label="New row">
+        <Button variant="ghost" size="sm" aria-label="New" disabled={creating} onClick={() => create()}>
+          <Plus />
+          <span className="max-md:hidden">New</span>
+        </Button>
+      </Hint>
       <Sheet open={managing} onOpenChange={setManaging}>
         <SheetContent className="w-full! max-w-2xl! overflow-y-auto">
           <SheetHeader>
             <SheetTitle>Templates</SheetTitle>
             <SheetDescription>Preset properties and notes for new rows.</SheetDescription>
           </SheetHeader>
-          <div className="p-5 space-y-3">
+          <div className="space-y-3 p-5">
             <Button
               size="sm"
-              variant="outline"
+              variant="ghost"
               onClick={() =>
                 void run(async () => {
                   let name = 'New template';
@@ -111,25 +101,31 @@ export function TemplateMenu({
               <Plus />
               New template
             </Button>
-            {templates?.length === 0 && (
-              <p className="text-sm text-muted-foreground">No templates yet. New rows start blank.</p>
-            )}
+            {templates?.length === 0 && <p className="text-sm text-muted-foreground">No templates yet</p>}
             {!!templates?.length && (
-              <Card variant="list" render={<ul />} aria-label="Templates">
+              <ul aria-label="Templates" className="-mx-3 flex flex-col">
                 {templates.map((t, i) => (
                   <li
                     key={t._id}
-                    className={cn('flex flex-wrap items-center gap-1 py-1 pr-1 pl-3', selected === t._id && 'bg-muted')}
+                    className={cn(
+                      'group/template flex min-h-9 items-center gap-1 rounded-md pr-1 pl-3 hover:bg-fill-hover',
+                      selected === t._id && 'bg-fill-selected hover:bg-fill-selected',
+                    )}
                   >
-                    <button
-                      className="min-h-8 flex-1 text-left text-sm font-medium"
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="min-w-0 flex-1 justify-start px-0 text-foreground hover:bg-transparent"
                       aria-current={selected === t._id ? 'true' : undefined}
                       onClick={() => setSelected(t._id)}
                     >
-                      {t.name}
-                    </button>
+                      <span className="truncate">{t.name}</span>
+                      {database.defaultTemplateId === t._id && (
+                        <span className="text-xs font-normal text-subtle-foreground">Default</span>
+                      )}
+                    </Button>
                     <Button
-                      size="sm"
+                      size="xs"
                       variant="ghost"
                       onClick={() =>
                         void run(() =>
@@ -140,10 +136,17 @@ export function TemplateMenu({
                         )
                       }
                     >
-                      {database.defaultTemplateId === t._id ? 'Default ✓' : 'Set default'}
+                      {database.defaultTemplateId === t._id ? (
+                        <>
+                          <Check />
+                          Default
+                        </>
+                      ) : (
+                        'Set default'
+                      )}
                     </Button>
                     <Button
-                      size="sm"
+                      size="xs"
                       variant="ghost"
                       disabled={i === 0}
                       onClick={() =>
@@ -157,7 +160,7 @@ export function TemplateMenu({
                       Move up
                     </Button>
                     <Button
-                      size="sm"
+                      size="xs"
                       variant="ghost"
                       onClick={() =>
                         void run(async () =>
@@ -167,12 +170,12 @@ export function TemplateMenu({
                     >
                       Duplicate
                     </Button>
-                    <Button size="sm" variant="ghost" onClick={() => setDoomed(t)}>
+                    <Button size="xs" variant="ghost" onClick={() => setDoomed(t)}>
                       Delete
                     </Button>
                   </li>
                 ))}
-              </Card>
+              </ul>
             )}
           </div>
           {active && <TemplateContent key={active._id} database={database} template={active} />}
@@ -203,9 +206,6 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
           <Label htmlFor="template-name">Template name</Label>
           <Input id="template-name" value={name} onChange={(e) => setName(e.target.value)} />
         </div>
-        <p className="text-xs text-muted-foreground">
-          Text can include @today or @now. Date and person presets can follow the creator.
-        </p>
         {database.properties
           .filter((p) => !automatic(p.type))
           .map((p) => (
@@ -268,6 +268,7 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
           ))}
         <Button
           size="sm"
+          variant="primary"
           onClick={() =>
             void save({ databaseId: database._id, templateId: template._id, name, values }).then(
               () => toast.success('Template saved'),
@@ -279,7 +280,7 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
         </Button>
       </div>
       {template.pageId && (
-        <Suspense fallback={<p className="p-5 text-base">Opening notes…</p>}>
+        <Suspense fallback={<PageSkeleton kind="doc" />}>
           <Editor docId={template.pageId} workspaceId={database.workspaceId} editable />
         </Suspense>
       )}
