@@ -45,10 +45,51 @@ imported issues stay. To change accounts, disconnect the current one first. You 
 App's authorisation under **Settings → Applications → Authorized GitHub Apps**, or delete the token
 under **Settings → Developer settings → Personal access tokens**.
 
-The desktop does not hear from GitHub between imports yet: there are no webhooks on a laptop and no
-poller, so pull request links, checks, issue moves and the changelog stay empty there, and a
-connected repository says merges will not move its issues (each person can dismiss that notice per
-project). Multi-device GitHub writes are pending.
+### Live updates on the desktop
+
+A laptop has no public address, so GitHub cannot send it webhooks. Instead, while KRNL OS is open,
+the core asks GitHub itself what changed in each connected repository, with the same sign-in
+(`krnl/crates/krnl-api/src/functions/github_poll.rs`). It reads pull requests, new commits on the
+default branch and on pull request branches, check status for the open pull requests that issues
+link to, and releases. It writes each change as the webhook delivery GitHub would have sent and
+hands it to the webhook's own code, so the desktop gets the same links, moves, changelog entries and
+strays as the hosted app, and the **Move issues when pull requests open and merge** switch works the
+same way. A repository connected on the desktop starts with it on, as on the hosted app; one
+connected before the poller existed keeps it off until someone turns it on.
+
+- **When.** About every two minutes for a repository with something going on, up to every 16
+  minutes for a quiet one. **Check GitHub now** in the GitHub dialog asks at once. Connecting a
+  repository or signing in does too.
+- **Politely.** Every list is asked for with the ETag GitHub last gave, and GitHub does not count an
+  unchanged answer against the rate limit. When GitHub says the limit is reached, or sends
+  `Retry-After`, the poller waits until then; with fewer than 100 requests left in the hour it leaves
+  the rest to you. When GitHub does not answer (offline, or a 5xx), it backs off from one minute to
+  30. Any other refusal (a 404, a 409, a 422) is an error on that repository alone, shown on it and
+  tried again in 15 minutes, while the others carry on. A new, empty repository is not an error.
+  After 10 minutes with no KRNL OS window in front it stops, and catches up when a window is back.
+  It asks GitHub without holding the device's GitHub sign-in, so the GitHub dialog never waits on it.
+- **Never twice.** Each change has a delivery id made from what changed, and the webhook code ignores
+  one it has seen, so a poll repeated after a crash or restart changes nothing. What the poller
+  remembers (ETags, the pull requests and releases it has seen, how far each pull request branch's
+  commits were delivered, so a failed read is read again) stays in the database's `meta` table
+  on this device and never syncs. A hosted core with the App's settings gets webhooks and has no
+  poller.
+- **What it reads first.** A repository's first poll reads what happened since it was connected, at
+  most a day back. Pull requests merged before then stay suggestions to accept or dismiss.
+- **Shown.** The GitHub dialog says when each repository was last checked, what went wrong, and why
+  checking is paused.
+- **Limits.** A fine-grained token cannot read the Checks API, so with a token the poller reads commit
+  statuses instead (GitHub Actions results appear only through the App's sign-in). It switches only
+  when GitHub says the Checks API is not accessible to the sign-in. Strays are read
+  for the repositories an already connected installation or token owner reaches, the first 100 of
+  them, ten per round. A push that leaves more than 100 new commits on the default branch between
+  two polls links only the newest 100. A poll reads at most 150 updated pull requests: after a long
+  time closed on a busy repository, older updates are skipped until that pull request changes again.
+  A desktop core built before the poller still says merges will
+  not move issues, and each person can dismiss that notice per project.
+
+Multi-device GitHub writes are pending: on a device that syncs through a workspace authority, the
+poller's writes are refused and the dialog says so.
 
 **Known gap: the browser after installing the App.** The App asks for user authorisation during
 installation, so GitHub always sends the browser on to the App's callback URL,
@@ -119,7 +160,8 @@ GitHub's documentation on that date:
 
 Neither way gives webhooks: a laptop has no public address. Live pull request status on the desktop
 comes from polling with the same credential (`Device::with_credential` in
-`krnl/crates/krnl-api/src/functions/github_device.rs` is the one way to it). Later, KRNL Cloud's
+`krnl/crates/krnl-api/src/functions/github_device.rs` is the one way to it; see "Live updates on the
+desktop" above). Later, KRNL Cloud's
 managed OAuth broker can sign people in with the App's web flow and relay its webhooks to a desktop;
 both ways here stay, for people who do not use Cloud.
 

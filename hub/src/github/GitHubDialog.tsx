@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
+import { format, formatDistanceToNowStrict } from 'date-fns';
 import { Download, ExternalLink, Lock, Plus, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -19,7 +20,10 @@ import {
   NEW_TOKEN_URL,
   type GitHubDeviceCommand,
   type GitHubDeviceState,
+  type GitHubPollPause,
+  type GitHubPollStatus,
 } from './nativeGitHub';
+import { useGitHubPoll } from './useGitHubPoll';
 
 type Repo = { _id: Id<'githubRepos'>; fullName: string; defaultBranch: string; private: boolean; automation: boolean };
 
@@ -52,7 +56,7 @@ export function GitHubDialog({
           <DialogTitle>GitHub</DialogTitle>
           <DialogDescription>
             {nativeToken ? (
-              `Connect repositories to ${projectName} and import their open issues`
+              `Connect repositories to ${projectName} and import their open issues. While KRNL OS is open, it checks GitHub every few minutes for pull requests, checks and releases. It only reads from GitHub.`
             ) : (
               `Issue keys in pull requests link to ${projectName}, and releases fill the changelog`
             )}
@@ -66,6 +70,8 @@ export function GitHubDialog({
 
 function Manage({ projectId, nativeToken }: { projectId: Id<'projects'>; nativeToken?: string }) {
   const data = useQuery(api.github.forProject, { projectId });
+  // The desktop reads GitHub itself (a poller in the core); a core built before it says nothing, and gets null.
+  const poll = useGitHubPoll(projectId, !!nativeToken && !!data?.repos.length, true);
   const connectUrl = useMutation(api.github.connectUrl);
   const unlink = useMutation(api.github.unlinkRepo);
   const [connecting, setConnecting] = useState(false);
@@ -105,7 +111,19 @@ function Manage({ projectId, nativeToken }: { projectId: Id<'projects'>; nativeT
   return (
     <div className="space-y-6">
       <section ref={list} tabIndex={-1} aria-label="Connected repositories" className="outline-none">
-        <h3 className="type-label mb-1 flex h-7 items-center">Repositories</h3>
+        <div className="mb-1 flex h-7 items-center justify-between gap-2">
+          <h3 className="type-label">Repositories</h3>
+          {poll.status && data.repos.length > 0 && (
+            <Button size="xs" variant="secondary" disabled={poll.checking} onClick={() => void poll.checkNow()}>
+              {poll.checking ? 'Checking…' : 'Check GitHub now'}
+            </Button>
+          )}
+        </div>
+        {poll.status?.pause && data.repos.length > 0 && (
+          <p role="status" className="mb-1 text-xs text-muted-foreground">
+            {pauseText(poll.status.pause)}
+          </p>
+        )}
         {data.repos.length === 0 ? (
           <p className="text-sm text-muted-foreground">None connected yet</p>
         ) : (
@@ -116,6 +134,7 @@ function Manage({ projectId, nativeToken }: { projectId: Id<'projects'>; nativeT
                 repo={r}
                 canManage={data.canManage}
                 native={!!nativeToken}
+                poll={nativeToken ? poll.status : null}
                 onReconnect={() => setAccountChanged((n) => n + 1)}
                 onDisconnect={(from) => setDisconnect({ repo: r, from, open: true })}
               />
@@ -423,19 +442,38 @@ function TokenForm({ busy, onSave }: { busy: boolean; onSave: (token: string) =>
   );
 }
 
+/** What the desktop says when it is not reading GitHub just now. */
+function pauseText(pause: GitHubPollPause) {
+  const at = pause.until ? ` at ${format(pause.until, 'HH:mm')}` : ' soon';
+  switch (pause.reason) {
+    case 'background':
+      return 'Checking GitHub is paused while KRNL OS is in the background. It catches up when you come back.';
+    case 'rate_limited':
+      return `GitHub asked KRNL OS to slow down. It checks again${at}.`;
+    case 'offline':
+      return `GitHub is not answering. KRNL OS tries again${at}.`;
+    case 'signed_out':
+      return 'Sign in to GitHub again on this device to keep these repositories up to date.';
+  }
+}
+
 function ConnectedRepo({
   repo,
   canManage,
   native,
+  poll,
   onReconnect,
   onDisconnect,
 }: {
   repo: Repo;
   canManage: boolean;
   native: boolean;
+  /** The desktop's poller: undefined while asking, null where there is none (the browser, an older core). */
+  poll?: GitHubPollStatus | null;
   onReconnect: () => void;
   onDisconnect: (from: HTMLElement) => void;
 }) {
+  const polled = poll?.repos.find((r) => r.id === repo._id);
   const setAutomation = useMutation(api.github.setAutomation);
   const importIssues = useAction(api.github.importIssues);
   const [importing, setImporting] = useState(false);
@@ -468,12 +506,23 @@ function ConnectedRepo({
           </Hint>
         )}
       </div>
+      {native && polled && (
+        <p
+          role={polled.error ? 'alert' : undefined}
+          className={`text-xs ${polled.error ? 'text-destructive' : 'text-muted-foreground'}`}
+        >
+          {polled.error ??
+            (polled.checkedAt
+              ? `Checked GitHub ${formatDistanceToNowStrict(polled.checkedAt, { addSuffix: true })}.`
+              : 'Not checked yet.')}
+        </p>
+      )}
       {canManage && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pb-1">
-          {native ? (
+          {native && poll === undefined ? null : native && poll === null ? (
             <p className="text-xs text-muted-foreground">
-              Moving issues on merge needs live updates from GitHub, which the desktop app does not get yet. Set the
-              status after a merge.
+              Moving issues on merge needs live updates from GitHub, which this copy of the desktop app does not get.
+              Set the status after a merge.
             </p>
           ) : (
             <label htmlFor={switchId} className="flex items-center gap-2 text-xs text-muted-foreground">

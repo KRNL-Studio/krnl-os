@@ -19,7 +19,7 @@ use crate::functions::github_device::{api, Device, Kind, TIMEOUT};
 use crate::functions::github_management::managed;
 use crate::functions::github_store::{installations, project_repos};
 use crate::functions::js::{js_number, truthy};
-use crate::functions::{fields, now_ms, str_of};
+use crate::functions::{now_ms, str_of};
 use crate::rpc::ActionCtx;
 
 const PAGE_SIZE: usize = 100;
@@ -371,74 +371,74 @@ pub(super) fn link(
 ) -> AppResult<String> {
     let source = Source::from_stored(installation)?;
     let repo_id = github_id(repo)?;
-    device.with_credential(ctx, project_id, |credential, owner| {
-        source.reachable_with(credential.kind)?;
-        let github = GitHub { out: &ctx.app.outbound, token: credential.token };
-        let (workspace, already_linked) = ctx.query(|ctx, r| {
-            let (project, _) = managed(ctx, r, project_id, None)?;
-            owner.check(ctx, r)?;
-            let workspace = str_of(&project, "workspaceId");
-            check_claim(r, workspace, source)?;
-            let already_linked = project_repos(r, project_id)?.iter().any(|r| r["repoId"].as_f64() == Some(repo));
-            Ok((workspace.to_owned(), already_linked))
-        })?;
-        let fetched = github.prove(source, repo_id)?.repo;
-        let full_name = fetched.safe_name()?;
-        let pulls = if already_linked {
-            Vec::new()
-        } else {
-            match recent_merges(full_name, now_ms(), |path| github.get(path)) {
-                Ok(pulls) => pulls,
-                Err(e @ AppError::App { code: "github_reconnect", .. }) => return Err(e),
-                Err(_) => {
-                    tracing::warn!("GitHub could not read recent merges while linking a repository");
-                    Vec::new()
+    device
+        .with_credential(ctx, project_id, |credential, owner| {
+            source.reachable_with(credential.kind)?;
+            let github = GitHub { out: &ctx.app.outbound, token: credential.token };
+            let (workspace, already_linked) = ctx.query(|ctx, r| {
+                let (project, _) = managed(ctx, r, project_id, None)?;
+                owner.check(ctx, r)?;
+                let workspace = str_of(&project, "workspaceId");
+                check_claim(r, workspace, source)?;
+                let already_linked = project_repos(r, project_id)?.iter().any(|r| r["repoId"].as_f64() == Some(repo));
+                Ok((workspace.to_owned(), already_linked))
+            })?;
+            let fetched = github.prove(source, repo_id)?.repo;
+            let full_name = fetched.safe_name()?;
+            let pulls = if already_linked {
+                Vec::new()
+            } else {
+                match recent_merges(full_name, now_ms(), |path| github.get(path)) {
+                    Ok(pulls) => pulls,
+                    Err(e @ AppError::App { code: "github_reconnect", .. }) => return Err(e),
+                    Err(_) => {
+                        tracing::warn!("GitHub could not read recent merges while linking a repository");
+                        Vec::new()
+                    }
                 }
+            };
+            let latest = github.prove(source, repo_id)?;
+            if latest.repo.safe_name()? != full_name {
+                return Err(inaccessible());
             }
-        };
-        let latest = github.prove(source, repo_id)?;
-        if latest.repo.safe_name()? != full_name {
-            return Err(inaccessible());
-        }
-        // Recheck local authority and the installation claim inside the transaction that writes.
-        ctx.mutation(|ctx, w| {
-            let (project, me) = managed(ctx, w, project_id, None)?;
-            owner.check(ctx, w)?;
-            if str_of(&project, "workspaceId") != workspace {
-                return Err(AppError::forbidden());
-            }
-            check_claim(w, &workspace, source)?;
-            save_installation(
-                w,
-                &Installed {
-                    workspace_id: &workspace,
-                    member_id: str_of(&me, "_id"),
-                    installation_id: source.stored(),
-                    account: &latest.account,
-                    account_type: &latest.account_type,
-                },
-            )?;
-            let (id, fresh) = save_repo(
-                ctx,
-                w,
-                &RepoToSave {
-                    project_id,
-                    installation_id: source.stored(),
-                    repo_id: repo,
-                    full_name: &latest.repo.full_name,
-                    default_branch: &latest.repo.default_branch,
-                    private: latest.repo.private,
-                },
-                None,
-            )?;
-            if fresh {
-                // Until the desktop has a poller, merges do not move issues automatically.
-                w.patch(Table::GithubRepos, &id, fields(json!({ "automation": false })))?;
-                save_proposals(w, &id, &pulls)?;
-            }
-            Ok(id)
+            // Recheck local authority and the installation claim inside the transaction that writes.
+            ctx.mutation(|ctx, w| {
+                let (project, me) = managed(ctx, w, project_id, None)?;
+                owner.check(ctx, w)?;
+                if str_of(&project, "workspaceId") != workspace {
+                    return Err(AppError::forbidden());
+                }
+                check_claim(w, &workspace, source)?;
+                save_installation(
+                    w,
+                    &Installed {
+                        workspace_id: &workspace,
+                        member_id: str_of(&me, "_id"),
+                        installation_id: source.stored(),
+                        account: &latest.account,
+                        account_type: &latest.account_type,
+                    },
+                )?;
+                let (id, fresh) = save_repo(
+                    ctx,
+                    w,
+                    &RepoToSave {
+                        project_id,
+                        installation_id: source.stored(),
+                        repo_id: repo,
+                        full_name: &latest.repo.full_name,
+                        default_branch: &latest.repo.default_branch,
+                        private: latest.repo.private,
+                    },
+                    None,
+                )?;
+                if fresh {
+                    save_proposals(w, &id, &pulls)?;
+                }
+                Ok(id)
+            })
         })
-    })
+        .inspect(|_| device.poll.kick())
 }
 
 /// The local repository row and remote IDs are checked again after each page fetch.

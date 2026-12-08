@@ -11,6 +11,7 @@ import { errorText } from '@/lib/errors';
 import { STATUS } from '@/issues/meta';
 import { GitHubDialog } from './GitHubDialog';
 import { nativeGitHubToken } from './nativeGitHub';
+import { useGitHubPoll } from './useGitHubPoll';
 
 /**
  * KOB-128: where merging a pull request moves none of a project's issues, its issues list and issue pages say so. For
@@ -31,15 +32,19 @@ export function MergeBanner({
   const found = useQuery(api.github.proposals, { projectId });
   const [managing, setManaging] = useState(false);
   const [dismissedNow, setDismissedNow] = useState<string[]>([]);
+  const native = !!nativeGitHubToken() && !!data?.repos.length;
+  const poll = useGitHubPoll(projectId, native);
   // Without the App installed nothing here can have come from GitHub, so a workspace that doesn't use it is never asked.
   if (!data) return null;
   const moves = data.repos.some((r) => r.automation);
-  // The desktop app hears nothing from GitHub between imports, so its repositories never move issues and its
-  // GitHub settings have no switch to offer. Say so instead of sending the person to look for one, and let them
-  // put the notice away: nothing they can do changes it until the desktop gets live updates.
-  const quiet = !!nativeGitHubToken() && data.repos.length > 0;
+  // A desktop core reads GitHub itself (its poller), so its repositories move issues as the hosted app's do and its
+  // GitHub settings have the switch. A desktop core built before the poller hears nothing between imports: say so
+  // instead of sending the person to look for a switch, and let them put the notice away. Until the core answers,
+  // say nothing.
+  const quiet = native && poll.status === null;
+  const asking = native && poll.status === undefined;
   const dismissed = quiet && (dismissedNow.includes(projectId) || quietDismissed(projectId));
-  const warn = data.installed && !moves && !data.noRepository && !dismissed;
+  const warn = data.installed && !moves && !data.noRepository && !dismissed && !asking;
   const strays = issueId ? [] : data.strays;
   const proposals = (found?.rows ?? []).filter((p) => !issueId || p.issueId === issueId);
   if (!warn && !strays.length && !proposals.length) return null;
