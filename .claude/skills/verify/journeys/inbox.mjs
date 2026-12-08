@@ -10,9 +10,10 @@ import path from 'node:path';
    - a group's Mark done moves that group and nothing else, and Undo brings it back;
    - snoozing takes an item out of the list and the badge, and Bring back now returns it unread;
    - a question with no activity for a week sits under Older, out of the badge;
-   - Mark all as done says how many it moves, moves exactly those, and Undo brings them back;
+   - Mark all done says how many it moves, moves exactly those, and Undo brings them back;
    - the question that mentioned nobody says "No one asked" in chat, and reached no inbox.
-   Run it with and without --phone, where a row's actions are one menu. */
+   Run it with and without --phone. On a desktop a row's quick actions show when it is hovered; on a phone they are
+   in its one menu. */
 
 const skill = path.resolve(import.meta.dirname, '..');
 const hub = path.resolve(skill, '../../../hub');
@@ -116,34 +117,46 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await page.goto(url(`/w/${workspaceId}/inbox`));
   await settle();
   const main = page.getByRole('main');
-  const list = main.getByRole('list', { name: 'Open inbox items' });
+  const list = main.getByRole('grid', { name: 'Open inbox items' });
   await list.waitFor();
+  const rowOf = (locator) => locator.locator('xpath=ancestor::*[@data-slot="list-row"][1]');
   const badge = async () => {
     if (phone) return rpc('query', 'inbox:unreadCount', { workspaceId });
     const label = page.getByLabel(/^\d+ unread$/);
     return (await label.count()) ? Number((await label.first().getAttribute('aria-label')).split(' ')[0]) : 0;
   };
   assert.equal(await badge(), badgeRows, 'the sidebar badge disagrees with the rows');
-  await main.getByText(`${badgeRows} things are waiting for you.`).waitFor();
+  // The band greets the person; there is no count sentence (spec 7, Inbox).
+  await page.locator('[data-slot=inbox-greeting]').getByText(/^(Up late|Good (morning|afternoon|evening)), /).waitFor();
   const groupName = `#${general.name} (3 items)`;
   const formGroup = `${formName} (3 items)`;
-  // A row's actions: its own buttons on a desktop, one menu on a phone.
+  // A row's actions: its own buttons on a hovered row on a desktop, one menu on a phone.
+  const quick = async (name) => {
+    // Hidden until the row is hovered, so the row is found through the hidden button.
+    await rowOf(main.getByRole('button', { name, exact: true, includeHidden: true })).hover();
+    await main.getByRole('button', { name, exact: true }).click();
+  };
   const act = async (row, action) => {
-    if (!phone) return main.getByRole('button', { name: `${action}: ${row}`, exact: true }).click();
+    if (!phone) return quick(`${action}: ${row}`);
     await main.getByRole('button', { name: `Actions for ${row}`, exact: true }).click();
-    return page.getByRole('menuitem', { name: action === 'Snooze' ? /^In 1 hour/ : action, exact: action !== 'Snooze' }).click();
+    // An item's name ends with its shortcut key, if it has one.
+    return page.getByRole('menuitem', { name: new RegExp(`^${action}`) }).click();
   };
   const snoozeIn = async (row) => {
-    if (phone) return act(row, 'Snooze');
-    await main.getByRole('button', { name: `Snooze: ${row}`, exact: true }).click();
+    if (phone) {
+      await main.getByRole('button', { name: `Actions for ${row}`, exact: true }).click();
+      await page.getByRole('menuitem', { name: /^Snooze/ }).click();
+    } else await quick(`Snooze: ${row}`);
     await page.getByRole('menuitem', { name: /^In 1 hour/ }).click();
   };
-  await main.getByRole('button', { name: /\+2 more/ }).first().waitFor();
+  const generalToggle = main.getByRole('button', { name: `+2 more from #${general.name}` });
+  await generalToggle.waitFor();
   await shot(`inbox-grouped${tag}`);
 
-  // The group opens to show the rest.
-  await main.getByRole('button', { name: `+2 more from #${general.name}` }).click();
-  await main.getByRole('list', { name: `2 more from #${general.name}` }).waitFor();
+  // The group opens to show the rest, as rows under it.
+  await generalToggle.click();
+  await main.getByRole('button', { name: `Show less from #${general.name}` }).waitFor();
+  assert.equal(await main.locator('.inbox-nested').count(), 2, 'the open group does not show its other two items');
   await shot(`inbox-group-open${tag}`);
 
   /* ---- Mark done on a group moves that group only */
@@ -151,11 +164,11 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await act(groupName, 'Mark done');
   const undo = (text) => page.locator('[data-sonner-toast]', { hasText: text }).getByRole('button', { name: 'Undo' });
   await undo('Moved 3 items to Done').waitFor();
-  await page.waitForFunction(() => !document.body.textContent.includes('+2 more from #general'));
+  await main.getByRole('button', { name: `Show less from #${general.name}` }).waitFor({ state: 'detached' });
   assert.equal((await rpc('query', 'inbox:list', { workspaceId })).length, before - 3, 'Mark done on the group moved more or less than the group');
-  await main.getByRole('button', { name: `Mark done: ${formGroup}` }).or(main.getByRole('button', { name: `Actions for ${formGroup}` })).waitFor();
+  await main.getByRole('button', { name: `Actions for ${formGroup}` }).waitFor({ state: 'attached' });
   await undo('Moved 3 items to Done').click();
-  await main.getByRole('button', { name: `+2 more from #${general.name}` }).waitFor();
+  await main.getByRole('button', { name: new RegExp(`^(\\+2 more|Show less) from #${general.name}$`) }).waitFor();
   assert.equal((await rpc('query', 'inbox:list', { workspaceId })).length, before, 'Undo did not bring the group back');
 
   /* ---- snooze: out of the list and the badge, then back unread */
@@ -163,50 +176,57 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const badgeBefore = await rpc('query', 'inbox:unreadCount', { workspaceId });
   await snoozeIn(assigned);
   await page.getByText(/^Snoozed 1 item until/).waitFor();
-  await main.getByRole('tab', { name: 'Snoozed (1)' }).waitFor();
+  // The Snoozed segment shows only while something is snoozed.
+  const segment = (name) => page.getByRole('radio', { name, exact: true });
+  await segment('Snoozed').waitFor();
   assert.equal(await rpc('query', 'inbox:unreadCount', { workspaceId }), badgeBefore - 1, 'a snoozed item still counts in the badge');
-  await main.getByRole('tab', { name: 'Snoozed (1)' }).click();
-  const snoozedList = main.getByRole('list', { name: 'Snoozed inbox items' });
+  await segment('Snoozed').click();
+  const snoozedList = main.getByRole('grid', { name: 'Snoozed inbox items' });
   await snoozedList.getByText(assigned).waitFor();
-  await snoozedList.getByText(/· Back /).first().waitFor();
+  await snoozedList.getByText(/^Back /).first().waitFor();
   await shot(`inbox-snoozed${tag}`);
   if (phone) {
     await main.getByRole('button', { name: `Actions for ${assigned}`, exact: true }).click();
     await page.getByRole('menuitem', { name: 'Bring back now' }).click();
-  } else await main.getByRole('button', { name: `Bring back now: ${assigned}`, exact: true }).click();
+  } else await quick(`Bring back now: ${assigned}`);
   await main.getByText('Nothing snoozed').waitFor();
-  await main.getByRole('tab', { name: 'Open' }).click();
+  await segment('Open').click();
   await list.getByText(assigned).waitFor();
   const woken = (await rpc('query', 'inbox:list', { workspaceId })).find((i) => i.n.title === assigned);
   assert.ok(woken && !woken.n.readAt && !woken.n.snoozedUntil, 'the item did not come back unread');
 
   /* ---- Older: a week-old question, apart and out of the badge */
-  const older = main.getByRole('region', { name: 'Older questions' });
-  await older.getByRole('button', { name: /^Older/ }).click();
-  // The preview is hidden on a phone; the age is not.
-  const olderItems = older.getByRole('list', { name: 'Older inbox items' });
-  await olderItems.getByText(/8 days ago/).waitFor();
-  assert.equal(await olderItems.getByRole('listitem').count(), 1, 'Older holds more than the week-old question');
-  await older.scrollIntoViewIfNeeded();
+  // Older is a collapsed group at the foot of the list; opening it adds the one week-old question.
+  const rows = list.locator('[data-slot=list-row]');
+  const shownBefore = await rows.count();
+  const olderToggle = main.getByRole('button', { name: /^Older than a week/ });
+  await olderToggle.click();
+  await page.waitForFunction(
+    ([n]) => document.querySelectorAll('[data-slot=list-row]').length === n + 1,
+    [shownBefore],
+  );
+  const olderRow = rows.last();
+  await olderRow.getByText(stale.n.title, { exact: true }).first().waitFor();
+  await olderRow.scrollIntoViewIfNeeded();
   await shot(`inbox-older${tag}`);
 
-  /* ---- Mark all as done says how many, moves exactly those, and can be undone */
+  /* ---- Mark all done says how many, moves exactly those, and can be undone */
   const now = (await rpc('query', 'inbox:list', { workspaceId })).filter((i) => !i.older);
-  await main.getByRole('button', { name: 'Mark all as done' }).click();
-  const dialog = page.getByRole('alertdialog', { name: 'Mark all as done?' });
+  await page.getByRole('button', { name: 'Mark all done', exact: true }).click();
+  const dialog = page.getByRole('alertdialog', { name: 'Mark all done?' });
   await dialog.waitFor();
   await dialog.evaluate((el) => Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished)));
   await dialog.getByText(`This moves ${now.length} items to Done`).waitFor();
   await shot(`inbox-mark-all${tag}`);
-  await dialog.getByRole('button', { name: `Mark ${now.length} items as done` }).click();
-  await main.getByText('Nothing needs you').waitFor();
+  await dialog.getByRole('button', { name: `Mark ${now.length} items done` }).click();
+  await page.getByText('Nothing needs you').waitFor();
   const after = await rpc('query', 'inbox:list', { workspaceId });
   assert.deepEqual(after.map((i) => i.n._id), [stale.n._id], 'Mark all moved something other than what the page showed');
   assert.equal(await rpc('query', 'inbox:unreadCount', { workspaceId }), 0, 'the badge still counts after Mark all');
-  await main.getByText('You are all caught up.').waitFor();
   await shot(`inbox-caught-up${tag}`);
   await undo(`Moved ${now.length} items to Done`).click();
-  await list.waitFor();
+  // The week-old question keeps the list up, so wait for the band to stop saying nothing needs you.
+  await page.getByText('Nothing needs you').waitFor({ state: 'detached' });
   assert.equal((await rpc('query', 'inbox:list', { workspaceId })).length, now.length + 1, 'Undo did not bring everything back');
 
   /* ---- the question that asked nobody says so where it was asked */

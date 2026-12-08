@@ -14,6 +14,7 @@ import { PropertyIcon } from './PropertyIcon';
 import { bulkEditable } from './bulk';
 import './record.css';
 import { parseCell, type CellValue, type Property } from '../../shared/databases';
+import { Hint } from '@/components/Hint';
 
 type Member = CellMember;
 
@@ -72,7 +73,7 @@ export function BulkBar({
             <Button
               size="sm"
               variant="ghost"
-              className="text-destructive"
+              className="text-danger-fg"
               disabled={busy}
               aria-haspopup="dialog"
               onClick={() => setDeleting(true)}
@@ -132,9 +133,9 @@ function SetProperty({
           <div role="listbox" aria-label="Property to set" className="max-h-80 overflow-auto">
             {properties.map((p) => {
               return (
-                <button
+                <Button
+                  variant="ghost"
                   key={p.id}
-                  type="button"
                   role="option"
                   aria-selected={false}
                   className="db-option-row"
@@ -142,16 +143,23 @@ function SetProperty({
                 >
                   <PropertyIcon type={p.type} className="text-muted-foreground" />
                   <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                </button>
+                </Button>
               );
             })}
           </div>
         ) : (
           <div className="grid gap-1">
             <div className="flex items-center gap-1 px-1 pt-1">
-              <Button size="icon-sm" variant="ghost" aria-label="Back to properties" onClick={() => setProperty(null)}>
-                <ArrowLeft />
-              </Button>
+              <Hint label="Back to properties">
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label="Back to properties"
+                  onClick={() => setProperty(null)}
+                >
+                  <ArrowLeft />
+                </Button>
+              </Hint>
               <p className="min-w-0 truncate text-sm font-medium">Set {property.name}</p>
             </div>
             <BulkValue key={property.id} property={property} members={members} onDone={(value) => void done(value)} />
@@ -176,19 +184,19 @@ function BulkValue({
   const [text, setText] = useState('');
   const [problem, setProblem] = useState('');
   const clear = (
-    <button type="button" className="db-option-row text-muted-foreground" onClick={() => onDone(null)}>
+    <Button variant="ghost" className="db-option-row text-muted-foreground" onClick={() => onDone(null)}>
       Clear the value
-    </button>
+    </Button>
   );
   if (property.type === 'checkbox')
     return (
       <div className="grid">
-        <button type="button" className="db-option-row" onClick={() => onDone(true)}>
+        <Button variant="ghost" className="db-option-row" onClick={() => onDone(true)}>
           Checked
-        </button>
-        <button type="button" className="db-option-row" onClick={() => onDone(false)}>
+        </Button>
+        <Button variant="ghost" className="db-option-row" onClick={() => onDone(false)}>
           Not checked
-        </button>
+        </Button>
       </div>
     );
   if (['select', 'status', 'multi_select', 'person'].includes(property.type)) {
@@ -201,9 +209,9 @@ function BulkValue({
           {options.map((option) => {
             const on = picked.includes(option.id);
             return (
-              <button
+              <Button
+                variant="ghost"
                 key={option.id}
-                type="button"
                 role={multiple ? 'checkbox' : 'option'}
                 aria-checked={multiple ? on : undefined}
                 aria-selected={multiple ? undefined : false}
@@ -215,7 +223,7 @@ function BulkValue({
               >
                 {property.type === 'person' ? (
                   <span className="inline-flex max-w-[12rem] min-w-0 items-center gap-2">
-                    <Avatar name={option.name} url={option.url} agent={option.agent} size={20} />
+                    <Avatar name={option.name} url={option.url} agent={option.agent} size="sm" />
                     <span className="truncate">{option.name}</span>
                   </span>
                 ) : (
@@ -224,7 +232,7 @@ function BulkValue({
                   </Badge>
                 )}
                 {on && <Check aria-hidden className="ml-auto" />}
-              </button>
+              </Button>
             );
           })}
           {!options.length && <p className="px-2 py-3 text-sm text-muted-foreground">No options yet.</p>}
@@ -232,7 +240,7 @@ function BulkValue({
         {clear}
         {multiple && (
           <div className="flex justify-end border-t p-1.5">
-            <Button size="sm" onClick={() => onDone(picked)}>
+            <Button size="sm" variant="primary" onClick={() => onDone(picked)}>
               Apply
             </Button>
           </div>
@@ -282,7 +290,7 @@ function BulkValue({
         />
       )}
       {problem && (
-        <p role="alert" className="text-xs text-destructive">
+        <p role="alert" className="text-xs text-danger-fg">
           {problem}
         </p>
       )}
@@ -290,7 +298,7 @@ function BulkValue({
         <Button type="button" size="sm" variant="ghost" onClick={() => onDone(null)}>
           Clear the value
         </Button>
-        <Button type="submit" size="sm">
+        <Button type="submit" size="sm" variant="primary">
           Apply
         </Button>
       </div>

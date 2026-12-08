@@ -1,48 +1,75 @@
-/* Floats over the bottom of its list while rows are checked, so the rows never move (KOB-52). */
+/*
+ * The bulk selection bar (docs/design/kernel-ui-spec.md 3.2). It floats over the bottom of its list while rows are
+ * checked, so the rows never move (KOB-52): 40 px, the popover ground, radius 8, the float shadow, bottom centre 16 px
+ * above the panel edge, padding 0 4 0 12.
+ */
 .selection-bar {
   position: absolute;
-  bottom: 12px;
+  bottom: 16px;
   left: 50%;
-  z-index: 14;
+  z-index: var(--z-layer);
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   width: max-content;
-  max-width: calc(100% - 24px);
-  min-height: 40px;
-  padding: 3px 4px 3px 14px;
+  max-width: calc(100% - 32px);
+  height: var(--h-40);
+  padding: 0 4px 0 12px;
   transform: translateX(-50%);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: var(--popover);
   color: var(--popover-foreground);
-  /* It floats over the list like a menu: one ring and the soft float shadow, not a border as well. */
   box-shadow: var(--elev-float);
   font-size: var(--text-sm);
+  animation: selection-bar-in var(--dur-slow) var(--ease-out);
 }
-/* Narrower than its controls (a phone), it scrolls within itself, and Clear stays at its right end. */
-.selection-bar {
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  scrollbar-width: none;
-}
-.selection-bar > .ml-auto {
-  position: sticky;
-  /* Over the bar's own right padding too, so nothing scrolled past shows beside it. */
-  right: -4px;
-  flex-shrink: 0;
-  margin-left: 8px;
-  background: var(--popover);
+@keyframes selection-bar-in {
+  from {
+    opacity: 0;
+    translate: 0 4px;
+  }
 }
 .selection-bar > * {
   flex-shrink: 0;
 }
 .selection-count {
-  margin-right: 8px;
-  font-weight: 600;
+  margin-right: 4px;
+  color: var(--foreground);
+  font-weight: 500;
   white-space: nowrap;
 }
-/* A row's tick box shows when the row is hovered, when it has focus or is ticked, and on every row once any is
-   ticked, so a list at rest stays quiet (KOB-52). It is always there for the keyboard and screen readers. */
+/* Actions scroll within the bar if they ever outgrow it; the count and Clear stay put. */
+.selection-actions {
+  display: flex;
+  flex-shrink: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+.selection-actions > * {
+  flex-shrink: 0;
+}
+/* A hairline before Clear, so it reads apart from the actions. */
+.selection-clear {
+  position: relative;
+  margin-left: 4px;
+}
+.selection-actions:not(:empty) + .selection-clear::before,
+.selection-actions:not(:empty) + * > .selection-clear::before {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: -4px;
+  width: 1px;
+  background: var(--border);
+}
+
+/* A row's tick box outside ListRow shows when the row is hovered, when it has focus or is ticked, and on every row once
+   any is ticked, so a list at rest stays quiet (KOB-52). It is always there for the keyboard and screen readers. */
 .select-check {
   opacity: 0;
 }
@@ -57,58 +84,22 @@
     opacity: 1;
   }
 }
+
 /* Toasts sit above the bar while it shows, so its buttons stay in reach under an Undo toast. The bar says how tall
-   it is (--selection-bar-h, from SelectionBar), since on a phone it wraps onto more lines. */
+   it is (--selection-bar-h, from SelectionBar). */
 body:has(.selection-bar) [data-sonner-toaster][data-y-position='bottom'] {
-  bottom: calc(var(--offset-bottom) + var(--selection-bar-h, 40px) + 12px);
+  bottom: calc(var(--offset-bottom) + var(--selection-bar-h, 40px) + 16px);
 }
 @media (max-width: 600px) {
   body:has(.selection-bar) [data-sonner-toaster][data-y-position='bottom'] {
-    bottom: calc(var(--mobile-offset-bottom) + var(--selection-bar-h, 40px) + 12px);
+    bottom: calc(var(--mobile-offset-bottom) + var(--selection-bar-h, 40px) + 16px);
   }
 }
+
 /* A page that scrolls as a whole keeps its bar in a dock after the list (SelectionDock, KOB-147). */
 .selection-dock {
   position: sticky;
   bottom: 0;
-  z-index: 14;
-  height: 64px;
-}
-
-/* A phone: every action stays in sight. The bar spans the list and wraps, with the count and Clear on the first line
-   and the actions on the lines below, instead of scrolling sideways past some of them. */
-@media (max-width: 767px) {
-  .selection-bar {
-    flex-wrap: wrap;
-    width: calc(100% - 24px);
-    padding: 4px;
-    overflow-x: visible;
-  }
-  .selection-count {
-    order: -3;
-    padding-left: 10px;
-  }
-  .selection-bar > .ml-auto {
-    order: -2;
-    position: static;
-    margin-left: auto;
-  }
-  /* A line break after Clear, so the actions start a line of their own. */
-  .selection-bar:has(> .selection-count)::after {
-    content: '';
-    order: -1;
-    flex-basis: 100%;
-  }
-  /* In a dock the bar takes the room it needs, so the dock still keeps it clear of the last row. */
-  .selection-dock {
-    height: auto;
-    padding: 12px 0;
-  }
-  .selection-dock > .selection-bar {
-    position: relative;
-    bottom: auto;
-    left: auto;
-    margin-inline: auto;
-    transform: none;
-  }
+  z-index: var(--z-layer);
+  height: 72px;
 }
