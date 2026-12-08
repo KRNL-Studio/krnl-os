@@ -1,0 +1,5 @@
+# TLS in front of KRNL OS (compose.yaml). Caddy gets the certificate for the domain itself, so the domain's
+# DNS must point at this server and ports 80 and 443 must be open before the first start.
+{$KRNL_DOMAIN} {
+	reverse_proxy 127.0.0.1:8080
+}

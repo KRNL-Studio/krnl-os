@@ -318,6 +318,8 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     Entry { table: Table::AgentStatus, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
+    // The core's own: a cloud agent's doorbell, which goes with its workspace.
+    Entry { table: Table::AgentWakes, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
     Entry {
         table: Table::AgentSessions,
         parents: &[under!(Members, "by_agentId_and_conversation_and_audience", "agentId")],
@@ -392,6 +394,13 @@ pub(crate) static CASCADE: &[Entry] = &[
             ("issueId", "a chat line about an issue stays in its channel when the issue goes"),
             ("parentId", "a root with replies is refused, so no reply is left pointing at a root that went"),
         ],
+        ..ENTRY
+    },
+    // The core's own: the files a message carries. They go with the message, and their bytes with them.
+    Entry {
+        table: Table::MessageMedia,
+        files: &["storageId"],
+        parents: &[under!(Messages, "by_messageId", "messageId")],
         ..ENTRY
     },
     // The core's own: the dedupe keys `post` has seen. Each goes with its workspace; one whose message went

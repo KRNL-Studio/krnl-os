@@ -84,7 +84,7 @@ test('when copying the invite link is refused, the link is shown to select by ha
   );
   const button = (name: string) =>
     [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === name)!;
-  await act(async () => button('Make code').click());
+  await act(async () => button('Create invite code').click());
   expect(document.querySelector('input[aria-label="Invite link"]')).toBeNull();
 
   clipboard(() => Promise.reject(new DOMException('Document is not focused', 'NotAllowedError')));

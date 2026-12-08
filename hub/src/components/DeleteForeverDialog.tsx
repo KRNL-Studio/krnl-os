@@ -16,8 +16,11 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
+import { cannotUndo } from '@/lib/deleteForever';
 
 export type DeleteTarget = FunctionArgs<typeof api.deleteForever.remove>['target'];
+
+/** Kinds with no archive to offer instead: an issue is closed, or deleted for good. */
 
 /**
  * Deletes something for good (KOB-35): says what goes with it and what stays, and asks for its name.
@@ -51,7 +54,7 @@ export function DeleteForeverDialog({
         if (!busy) onOpenChange(next);
       }}
     >
-      <AlertDialogContent className="sm:max-w-md" initialFocus={cancel}>
+      <AlertDialogContent initialFocus={cancel}>
         {open && (
           <Confirm
             target={target}
@@ -148,7 +151,7 @@ function Confirm({
                   ? 'Deleting it for good started and stopped part way. What went is gone for good; finishing deletes the rest.'
                   : refused
                     ? 'You cannot delete this for good.'
-                    : 'This cannot be undone. Archiving can, if you are not sure.'}
+                    : cannotUndo(target.kind)}
         </AlertDialogDescription>
       </AlertDialogHeader>
       {preview && before}
@@ -228,7 +231,7 @@ function Confirm({
           {preview === null || refused ? 'Close' : 'Cancel'}
         </AlertDialogCancel>
         {preview && !refused && (
-          <Button type="submit" variant="destructive" disabled={!matches || busy}>
+          <Button type="submit" variant="danger" disabled={!matches || busy}>
             {busy ? 'Deleting…' : resuming ? 'Finish deleting' : 'Delete forever'}
           </Button>
         )}

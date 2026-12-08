@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use super::agent_api::shapes::plain;
 use super::agent_hooks::{on_agent_addressed, Addressed};
 use super::args::{args, id_arg, optional};
+use super::attached_files::{attach_to_message, check_files, drop_message_files, FileArg};
 use super::folders::folders_settled;
 use super::js::{js_len, js_number, js_trim, truthy};
 use super::notify::{notify, Notice};
@@ -206,6 +207,9 @@ struct SendArgs {
     kind: Option<Kind>,
     #[serde(default, deserialize_with = "optional")]
     needs_reply: Option<bool>,
+    /// Uploads the message carries (the core's own: today's backend takes no files in chat).
+    #[serde(default, deserialize_with = "optional")]
+    files: Option<Vec<FileArg>>,
 }
 
 /// What a post says (TS `PostArgs`). `send` and `deliver` give the first five; the agent API also names
@@ -221,6 +225,8 @@ pub(crate) struct PostArgs {
     pub(crate) run_id: Option<String>,
     /// The agent session posting it (KOB-13), so a reply in its thread reaches that session.
     pub(crate) session_id: Option<String>,
+    /// Uploads the message carries; with one, the words may be left out.
+    pub(crate) files: Vec<FileArg>,
 }
 
 /// What a post or an edit did not do (`Reach`): the mentioned members who cannot see the channel, each
@@ -554,9 +560,10 @@ pub(crate) fn may_post(ctx: &Ctx, w: &Write, me: &Doc, a: &PostArgs) -> AppResul
         }
     }
     let body = js_trim(&a.body);
-    if body.is_empty() {
+    if body.is_empty() && a.files.is_empty() {
         return Err(AppError::app("bad_request", "Say something first"));
     }
+    check_files(&a.files)?;
     if js_len(body) > MAX_BODY {
         return Err(AppError::app("bad_request", "That message is too long"));
     }
@@ -609,6 +616,10 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
         }
     }
     let id = w.insert(Table::Messages, doc)?;
+    if !a.files.is_empty() {
+        let inserted = w.get(Table::Messages, &id)?.expect("the inserted message exists");
+        attach_to_message(w, me, &inserted, &a.files)?;
+    }
     let last = channel.get("lastMessageAt").and_then(Value::as_f64);
     if !truthy(channel.get("lastMessageAt")) || last.is_some_and(|t| now as f64 - t > LAST_MESSAGE_PRECISION_MS as f64)
     {
@@ -688,12 +699,13 @@ fn send_as(ctx: &Ctx, w: &Write, a: SendArgs) -> AppResult<Posted> {
     let channel =
         w.get(Table::Channels, &a.channel_id)?.ok_or_else(|| AppError::app("not_found", "No such channel"))?;
     let me = require_member(ctx, w, str_of(&channel, "workspaceId"))?;
-    let SendArgs { channel_id, body, parent_id, kind, needs_reply } = a;
+    let SendArgs { channel_id, body, parent_id, kind, needs_reply, files } = a;
     let kind = match kind {
         Some(Kind::System) => Some(Kind::Note),
         k => k,
     };
-    post_message(ctx, w, &me, PostArgs { channel_id, body, parent_id, kind, needs_reply, ..PostArgs::default() })
+    let files = files.unwrap_or_default();
+    post_message(ctx, w, &me, PostArgs { channel_id, body, parent_id, kind, needs_reply, files, ..PostArgs::default() })
 }
 
 /// Send a message: its id. The app uses `deliver`; the seed script and tests use this.
@@ -1024,7 +1036,10 @@ pub(crate) fn remove_message(w: &Write, m: &Doc, by: &Doc) -> AppResult<()> {
         purge(w, &message, Options { by: Some(str_of(by, "_id").to_owned()), deletion_id: None })?;
         return Ok(());
     }
+    // Its files go now: nobody can read them on a deleted message.
+    drop_message_files(w, m)?;
     let deleted = json!({
+        "files": null,
         "body": DELETED_BODY,
         "mentions": [],
         "deletedAt": now_ms() as i64,

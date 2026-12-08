@@ -1,31 +1,40 @@
-import { useMemo, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
+import { useMemo, useState, type ReactNode } from 'react';
+import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
-import { ArrowLeft, Check, Clock, History, Lock, Send, ShieldCheck } from 'lucide-react';
+import { CircleHelp, Clock, Eye, History, PenLine, Send, ShieldCheck, Undo2 } from 'lucide-react';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Textarea } from '@/components/ui/textarea';
-import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
-import { Card } from '@/components/ui/card';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Empty } from '@/components/ui/empty';
+import { Input } from '@/components/ui/input';
+import { PageSkeleton } from '@/components/ui/skeleton';
+import { SegmentedControl } from '@/components/ui/segmented';
+import { Textarea } from '@/components/ui/textarea';
+import { Toolbar } from '@/components/ui/toolbar';
+import type { MenuItemSpec } from '@/components/ui/context-menu';
 import { DateField } from '@/components/DateField';
+import { Hint } from '@/components/Hint';
 import { OptionSelect } from '@/components/OptionSelect';
-import { Empty, PageHeader } from '@/shell/PageHeader';
+import { PageHeader } from '@/shell/PageHeader';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { Markdown } from '@/chat/Markdown';
-import { cn } from '@/lib/utils';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { composing } from '@/lib/keys';
+import { cn } from '@/lib/utils';
 import { AuthorMark, DestinationLogo } from './logos';
-import { KIND_LABEL, KINDS, ago, authorOf, draftFrom, productLabel, shortDate, useWhatChanged, webHref, type Delivery, type Kind, type Release, type WhatChanged } from './model';
+import { DELIVERY_LABEL, KIND_LABEL, KINDS, ago, authorOf, draftFrom, productLabel, releaseState, shortDate, useWhatChanged, webHref, type Kind, type Release, type WhatChanged } from './model';
 
 const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
-const RECEIPT: Record<Delivery['state'], { label: string; tone: 'done' | 'blocked' | 'progress' | 'neutral' }> = {
-  published: { label: 'Delivered', tone: 'done' }, failed: { label: 'Failed', tone: 'blocked' }, needs_check: { label: 'Needs checking', tone: 'progress' }, pending: { label: 'Waiting', tone: 'neutral' }, processing: { label: 'Sending', tone: 'neutral' },
-};
 
-/** One release: write it, approve the exact revision, then send it to the product's destinations. */
+/**
+ * One release (spec 7, Releases and changelog): write it, approve the exact revision, then send it. A record page:
+ * the trail ends in its title, which is also the editable 20/600 heading. The header holds its state, Save and
+ * Approve, and a "⋯" with History and Create a correction. Properties, what is behind it, where it goes and its
+ * receipts sit in the 280 px column, as on an issue.
+ */
 export function ReleaseDetail() {
   const { projectId, releaseId } = useParams();
   const w = useWorkspace();
@@ -35,29 +44,66 @@ export function ReleaseDetail() {
   // With several products the trail names the one this release belongs to.
   const releases = wc.linkedProducts.length > 1 && wc.current ? `${productLabel(wc.current)} releases` : 'Releases';
   const trail = [homeCrumb(w, projectId), { label: releases, to: board }, { label: release?.title || (releaseId === 'new' ? 'New release' : 'Release') }];
+  const loading = wc.status === undefined || (wc.status.linked && !wc.snapshot && !wc.loadError);
+  const late = useSkeletonDelay(loading);
+  if (loading)
+    return (
+      <>
+        <PageHeader headless trail={trail} />
+        {late && <PageSkeleton kind="record" />}
+      </>
+    );
+  if (!wc.status?.linked)
+    return (
+      <>
+        <PageHeader trail={trail} />
+        <Empty line="Releases are not set up" action={{ label: 'Back to releases', href: wc.href() }} />
+      </>
+    );
+  if (!wc.snapshot)
+    return (
+      <>
+        <PageHeader trail={trail} />
+        <Empty line="The changelog service did not answer" hint={wc.loadError} />
+      </>
+    );
+  if (releaseId !== 'new' && !release)
+    return (
+      <>
+        <PageHeader trail={[trail[0], trail[1], { label: 'Not found' }]} />
+        <Empty line="This release does not exist or was removed" action={{ label: 'Back to releases', href: board }} />
+      </>
+    );
+  return <Editor key={release?.id ?? 'new'} wc={wc} release={release ?? null} trail={trail} />;
+}
+
+/** One property row of the side column (spec 7, Issue detail): a 12 text-3 label in 88 px, the value on the right. */
+function Property({ label, children }: { label: ReactNode; children: ReactNode }) {
   return (
-    <div className="flex h-(--shell-h) flex-col">
-      <PageHeader trail={trail} />
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {wc.status === undefined || (wc.status.linked && !wc.snapshot && !wc.loadError) ? (
-          <p className="p-6 text-base text-muted-foreground" role="status">Loading…</p>
-        ) : !wc.status.linked ? (
-          <Empty title="No product linked" action={{ label: 'Back to releases', render: <Link to={wc.href()} /> }} />
-        ) : !wc.snapshot ? (
-          <Empty title="The linked product didn’t answer">{wc.loadError}</Empty>
-        ) : releaseId !== 'new' && !release ? (
-          <Empty title="That release isn’t here" action={{ label: 'Back to releases', render: <Link to={board} /> }}>It may have been removed, or it belongs to another product.</Empty>
-        ) : (
-          <Editor key={release?.id ?? 'new'} wc={wc} release={release ?? null} />
-        )}
-      </div>
+    <div className="flex min-h-8 items-center gap-2">
+      <dt className="flex w-22 shrink-0 items-center gap-1 text-xs text-subtle-foreground">{label}</dt>
+      <dd className="flex min-w-0 flex-1 items-center text-sm">{children}</dd>
     </div>
   );
 }
 
-function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
+/** A group of the side column: a type-label heading, an optional ghost action, then its rows. */
+function Side({ title, action, children, label }: { title: ReactNode; action?: ReactNode; children: ReactNode; label: string }) {
+  return (
+    <section aria-label={label} className="mt-6">
+      <div className="mb-1 flex h-7 items-center gap-2">
+        <h2 className="type-label flex items-center gap-1">{title}</h2>
+        {action && <div className="ml-auto">{action}</div>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function Editor({ wc, release, trail }: { wc: WhatChanged; release: Release | null; trail: { label: ReactNode; to?: string }[] }) {
   const { snapshot, status, run, busy, product } = wc;
   const navigate = useNavigate();
+  const mobile = useIsMobile();
   const [params] = useSearchParams();
   const canEdit = status?.role !== 'viewer';
   const canPublish = status?.role === 'publisher';
@@ -76,13 +122,13 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
   const [when, setWhen] = useState('');
   const [picking, setPicking] = useState(false);
   const [history, setHistory] = useState<{ id?: string; createdAt?: number; release?: Release }[] | null>(null);
-  const [stamp, setStamp] = useState(0);
   const [view, setView] = useState<'write' | 'preview'>('write');
-  const edit = <T,>(set: (v: T) => void) => (v: T) => { set(v); setDirty(true); };
+  const edit = <T,>(set: (v: T) => void) => (v: T) => {
+    set(v);
+    setDirty(true);
+  };
 
   const published = release?.state === 'published';
-  const sending = release?.state === 'publishing';
-  const scheduled = release?.state === 'scheduled';
   const approved = !!release && release.approvedRevision === release.revision && !dirty;
   const stale = !!release && release.approvedRevision !== null && (release.approvedRevision !== release.revision || dirty);
   const locked = !canEdit || published;
@@ -93,18 +139,16 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
   const receipts = release ? (snapshot?.deliveries ?? []).filter((d) => d.releaseId === release.id).sort((a, b) => b.updatedAt - a.updatedAt) : [];
   // Destinations this exact revision already went to (or is going to). Sending again skips them.
   const sentTo = new Map(receipts.filter((d) => d.revision === release?.revision).map((d) => [d.destinationId, d]));
-  const steps = [
-    { label: release ? (dirty ? 'Save your edits' : `Saved as revision ${release.revision}`) : 'Save the draft', done: !!release && !dirty },
-    { label: approved || published ? `Revision ${release?.approvedRevision} approved` : `Approve revision ${release?.revision ?? 1}`, done: approved || published },
-    { label: targets.length ? `${targets.length} ${targets.length === 1 ? 'destination' : 'destinations'} chosen` : sentTo.size ? `Going to ${sentTo.size} ${sentTo.size === 1 ? 'destination' : 'destinations'}` : 'Choose where it goes', done: targets.length > 0 || sentTo.size > 0 || published },
-    { label: published ? `Sent ${shortDate(release?.publishedAt ?? null)}` : sending ? 'On its way' : scheduled ? `Sends ${shortDate(release.scheduledAt)}` : 'Send it', done: published || scheduled || sending },
-  ];
-  const next = steps.findIndex((s) => !s.done);
-  // The next step is this person's move only when they may take it: saving needs edit access, the rest admin.
-  const mine = next === 0 ? canEdit : canPublish;
 
   const attempt = async <T,>(name: string, args: Record<string, unknown>, done: string) => {
-    try { const result = await run<T>(name, args); toast.success(done); return result; } catch (e) { toast.error((e as Error).message); return undefined; }
+    try {
+      const result = await run<T>(name, args);
+      toast.success(done);
+      return result;
+    } catch (e) {
+      toast.error((e as Error).message);
+      return undefined;
+    }
   };
   async function save() {
     const data = { title, summary, body, version, kind, audience, entryIds, heroUrl: release?.heroUrl ?? '', variants: release?.variants ?? {} };
@@ -112,171 +156,304 @@ function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
     if (!result) return;
     setDirty(false);
     const saved = 'release' in result ? result.release : result;
-    if (!release) navigate(wc.href(`/${saved.id}`), { replace: true });
+    if (!release) void navigate(wc.href(`/${saved.id}`), { replace: true });
   }
   async function approve() {
     if (!release) return;
-    if (await attempt('release.approve', { id: release.id, revision: release.revision }, `Revision ${release.revision} approved.`)) setStamp((n) => n + 1);
+    await attempt('release.approve', { id: release.id, revision: release.revision }, `Revision ${release.revision} approved.`);
   }
   async function send() {
     if (!release) return;
     if (when) await attempt('release.schedule', { id: release.id, revision: release.revision, destinationIds: targets, scheduledAt: new Date(when).getTime(), timezone: zone() }, 'Scheduled.');
-    else await attempt('release.publish', { id: release.id, revision: release.revision, destinationIds: targets }, 'Sending now. Receipts appear below.');
+    else await attempt('release.publish', { id: release.id, revision: release.revision, destinationIds: targets }, 'Sending now. Receipts appear in the side column.');
     setTargets([]);
   }
   async function loadHistory() {
     if (!release) return;
-    try { setHistory(await wc.call('release.revisions', { id: release.id })); } catch (e) { toast.error((e as Error).message); }
+    try {
+      setHistory(await wc.call('release.revisions', { id: release.id }));
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  }
+  async function correct() {
+    if (!release) return;
+    const result = await attempt<Release>('release.correct', { id: release.id, title, summary, body, version, kind, audience, entryIds }, 'Correction drafted. Approve it to send the fix.');
+    if (result) void navigate(wc.href(`/${result.id}`));
   }
 
-  return (
-    <div className="mx-auto w-full max-w-6xl px-4 pb-8 sm:px-6">
-      <div className="sticky top-0 z-10 -mx-4 mb-4 flex flex-wrap items-center gap-2 border-b border-transparent bg-background/90 px-4 py-3 backdrop-blur sm:-mx-6 sm:px-6">
-        <Button variant="ghost" size="sm" className="max-sm:hidden" render={<Link to={wc.href('', { tab: 'releases' })} />}><ArrowLeft /> Releases</Button>
-        {release ? <Badge tone={published ? 'done' : sending || scheduled ? 'info' : approved ? 'accent' : 'neutral'}>{published ? 'Sent' : sending ? 'Sending' : scheduled ? 'Scheduled' : approved ? 'Approved' : 'Draft'}</Badge> : <Badge>New draft</Badge>}
-        {release && <span className="text-xs text-muted-foreground">Revision {release.revision}</span>}
-        {dirty && <span className="inline-flex items-center gap-1.5 text-xs font-medium text-status-progress-fg"><span className="size-1.5 rounded-full bg-current" />Unsaved</span>}
-        <span className="ml-auto flex gap-2">
-          {!published && <Button size="sm" variant={dirty || !release ? 'default' : 'outline'} disabled={busy || !canEdit || !title.trim() || (!dirty && !!release)} onClick={() => void save()}>{release ? 'Save' : 'Save draft'}</Button>}
-          {release && !published && <Button size="sm" variant={canPublish && !dirty && !approved ? 'default' : 'outline'} disabled={busy || !canPublish || dirty || approved} title={dirty ? 'Save first, then approve that revision.' : !canPublish ? 'Approving needs admin access to this project.' : undefined} onClick={() => void approve()}><ShieldCheck /> {approved ? 'Approved' : `Approve revision ${release.revision}`}</Button>}
-        </span>
-      </div>
-      {!published && stale && <p className="mb-4 rounded-lg bg-status-progress-bg px-3 py-2 text-sm text-status-progress-fg">This changed after revision {release?.approvedRevision} was approved. {dirty ? 'Save, then approve the new revision.' : `Approve revision ${release?.revision} before sending.`}</p>}
+  const more: MenuItemSpec[] = [
+    ...(release ? [{ id: 'history', label: 'History', icon: History, onSelect: () => void loadHistory() }] : []),
+    ...(published && canEdit ? [{ id: 'correct', label: 'Create a correction', icon: Undo2, disabled: busy, onSelect: () => void correct() }] : []),
+  ];
+  const canSave = !published && canEdit && (dirty || !release);
+  const approveHint = dirty ? 'Save first, then approve that revision' : !canPublish ? 'Approving needs admin access to this project' : `Approve revision ${release?.revision ?? 1}`;
 
-      <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_320px]">
-        <Card className="relative min-w-0 p-6 sm:p-8">
-          {(approved || published) && (
-            <span key={stamp} aria-hidden className={cn('animate-rise pointer-events-none float-right mb-2 ml-3 grid rotate-[-9deg] sm:absolute sm:top-5 sm:right-5 sm:float-none sm:m-0 justify-items-center rounded-md border-2 px-3 py-1 text-lg font-extrabold tracking-[0.08em] uppercase', published ? 'border-status-done-fg text-status-done-fg' : canPublish ? 'border-accent-500 text-accent-500' : 'border-foreground/60 text-foreground')}>
-              {published ? 'Sent' : 'Approved'}<small className="text-2xs tracking-[0.14em]">Revision {release?.approvedRevision}</small>
-            </span>
-          )}
-          <label className="sr-only" htmlFor="release-title">Title</label>
-          <textarea id="release-title" rows={1} value={title} readOnly={locked} maxLength={200} onChange={(e) => edit(setTitle)(e.target.value.replace(/\n/g, ' '))} onKeyDown={(e) => { if (e.key === 'Enter' && !composing(e)) e.preventDefault(); }} placeholder="A title people want to open" className="field-sizing-content w-full resize-none bg-transparent font-display text-xl leading-tight font-bold tracking-[-0.03em] placeholder:text-muted-foreground sm:pr-32 sm:text-2xl" />
-          {reading ? (
-            <p className="mt-3 text-base text-muted-foreground sm:pr-24">{summary || <span className="italic">No summary yet.</span>}</p>
-          ) : (
-            <>
-              <label className="sr-only" htmlFor="release-summary">Summary</label>
-              <Textarea id="release-summary" value={summary} maxLength={1000} onChange={(e) => edit(setSummary)(e.target.value)} placeholder="One or two sentences for the feed and previews" className="mt-3 min-h-14 resize-none border-0 bg-transparent p-0 text-base text-muted-foreground shadow-none focus-visible:ring-0 dark:bg-transparent" />
-            </>
-          )}
-          <div className="mt-4 flex items-center justify-between border-t border-border pt-3">
-            <span className="text-xs font-medium text-muted-foreground">{locked ? 'What readers see' : 'Release notes, in Markdown'}</span>
-            {!locked && (
-              <span className="inline-flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
-                {(['write', 'preview'] as const).map((v) => (
-                  <button key={v} type="button" aria-pressed={view === v} onClick={() => setView(v)} className={cn('rounded-md px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors', view === v && 'bg-card text-foreground shadow-raised')}>{v === 'write' ? 'Write' : 'Preview'}</button>
-                ))}
-              </span>
+  const actions = (
+    <div className="flex items-center gap-1">
+      <span className="mr-2 flex items-center gap-1.5 text-xs whitespace-nowrap text-subtle-foreground max-sm:hidden">
+        {dirty && <span className="size-1.5 rounded-full bg-current" aria-hidden />}
+        {dirty ? 'Unsaved' : releaseState(release, approved)}
+        {release && <span className="tabular-nums">· revision {release.revision}</span>}
+      </span>
+      {canSave && (
+        <Button size="sm" variant="primary" disabled={busy || !title.trim()} onClick={() => void save()}>
+          {release ? 'Save' : 'Save draft'}
+        </Button>
+      )}
+      {release && !published && !approved && (
+        <Hint label={approveHint}>
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label={`Approve revision ${release.revision}`}
+            disabled={busy || !canPublish || dirty}
+            onClick={() => void approve()}
+          >
+            <ShieldCheck aria-hidden />
+            <span className="max-md:hidden">Approve</span>
+          </Button>
+        </Hint>
+      )}
+      {more.length > 0 && <Toolbar more={more} />}
+    </div>
+  );
+
+  const properties = (
+    <dl>
+      <Property label="Version">
+        <Input aria-label="Version" value={version} disabled={locked} onChange={(e) => edit(setVersion)(e.target.value)} placeholder="2.4" className="h-7 border-transparent bg-transparent px-2 font-mono hover:border-border-strong" />
+      </Property>
+      <Property label="Type">
+        <OptionSelect aria-label="Type" className="w-full" value={kind} disabled={locked} onChange={(v) => edit(setKind)(v as Kind)} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
+      </Property>
+      <Property label="Readers">
+        <OptionSelect aria-label="Who can read it" className="w-full" value={audience} disabled={locked} onChange={edit(setAudience)} options={[{ value: 'public', label: 'Everyone' }, { value: 'internal', label: 'Product members' }, ...(snapshot?.audiences ?? []).map((a) => ({ value: a.id, label: a.name }))]} />
+      </Property>
+    </dl>
+  );
+
+  return (
+    <div className="flex min-h-(--shell-h) flex-col">
+      <PageHeader headless trail={trail} actions={actions} />
+      <div className="flex flex-1 max-lg:flex-col">
+        <div className="min-w-0 flex-1 px-6 pt-6 pb-16 max-md:px-4 max-lg:pb-6">
+          <div className="mx-auto max-w-180">
+            {!published && stale && (
+              <p className="mb-4 rounded-md bg-warning-bg px-3 py-2 text-sm text-warning-fg">
+                Changed after revision {release?.approvedRevision} was approved. {dirty ? 'Save, then approve the new revision.' : `Approve revision ${release?.revision} before sending.`}
+              </p>
+            )}
+            <h1>
+              <label className="sr-only" htmlFor="release-title">Title</label>
+              <textarea
+                id="release-title"
+                rows={1}
+                value={title}
+                readOnly={locked}
+                maxLength={200}
+                onChange={(e) => edit(setTitle)(e.target.value.replace(/\n/g, ' '))}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !composing(e)) e.preventDefault();
+                }}
+                placeholder="Release title"
+                className="type-title field-sizing-content w-full resize-none bg-transparent outline-none placeholder:text-faint-foreground"
+              />
+            </h1>
+            {reading ? (
+              summary && <p className="mt-1 text-sm text-muted-foreground">{summary}</p>
+            ) : (
+              <>
+                <label className="sr-only" htmlFor="release-summary">Summary</label>
+                <Textarea
+                  id="release-summary"
+                  value={summary}
+                  maxLength={1000}
+                  onChange={(e) => edit(setSummary)(e.target.value)}
+                  placeholder="Add a summary for the feed and previews"
+                  className="mt-1 min-h-6 resize-none rounded-none border-0 bg-transparent p-0 text-sm text-muted-foreground shadow-none focus-visible:outline-none dark:bg-transparent"
+                />
+              </>
+            )}
+            {mobile && <div className="mt-6">{properties}</div>}
+            <div className="mt-6 flex h-7 items-center justify-between">
+              <span className="type-label">{locked ? 'What readers see' : 'Release notes'}</span>
+              {!locked && (
+                <SegmentedControl
+                  aria-label="Notes view"
+                  value={view}
+                  onValueChange={setView}
+                  iconOnly
+                  items={[
+                    { value: 'write', label: 'Write', icon: PenLine },
+                    { value: 'preview', label: 'Preview', icon: Eye },
+                  ]}
+                />
+              )}
+            </div>
+            {reading ? (
+              <div className="type-doc min-h-60 pt-3">{body.trim() ? <Markdown body={body} /> : <p className="text-muted-foreground">Nothing written yet</p>}</div>
+            ) : (
+              <>
+                <label className="sr-only" htmlFor="release-body">Release notes</label>
+                <Textarea
+                  id="release-body"
+                  value={body}
+                  onChange={(e) => edit(setBody)(e.target.value)}
+                  placeholder={'What changed for your users?\n\n## Headings, lists and **bold** work here'}
+                  className="type-doc mt-2 min-h-80 resize-none rounded-none border-0 bg-transparent px-0 shadow-none focus-visible:outline-none dark:bg-transparent"
+                />
+              </>
             )}
           </div>
-          {reading ? (
-            <div className="min-h-80 pt-4 text-md leading-7">{body.trim() ? <Markdown body={body} /> : <p className="text-muted-foreground italic">Nothing written yet.</p>}</div>
-          ) : (
-            <>
-              <label className="sr-only" htmlFor="release-body">Release notes</label>
-              <Textarea id="release-body" value={body} onChange={(e) => edit(setBody)(e.target.value)} placeholder={'What changed for your users?\n\n## Headings, lists and **bold** work here'} className="mt-2 min-h-80 border-0 bg-transparent px-0 text-md leading-7 shadow-none focus-visible:ring-0 dark:bg-transparent" />
-            </>
-          )}
-        </Card>
+        </div>
 
-        <aside className="space-y-3">
-          <Card render={<section />} variant="padded" aria-label="Steps">
-            <ol className="space-y-2">
-              {steps.map((s, i) => (
-                <li key={i} className={cn('flex items-center gap-2.5 text-sm', s.done ? 'text-foreground' : i === next ? 'font-medium text-foreground' : 'text-muted-foreground')}>
-                  <span className={cn('grid size-5 shrink-0 place-items-center rounded-full border text-2xs font-bold', s.done ? 'border-foreground bg-foreground text-background' : i === next ? (mine ? 'border-accent-500 text-accent-500' : 'border-foreground text-foreground') : 'border-border')}>{s.done ? <Check className="size-3" strokeWidth={3} /> : i + 1}</span>
-                  {s.label}
-                </li>
-              ))}
-            </ol>
-          </Card>
+        <aside className="w-70 shrink-0 border-l border-border px-4 pt-4 pb-16 max-lg:w-full max-lg:border-t max-lg:border-l-0 max-lg:pt-2" aria-label="Properties">
+          {!mobile && properties}
 
-          <Card render={<section />} variant="padded" className="space-y-3" aria-label="Details">
-            <div className="grid grid-cols-2 gap-2">
-              <div className="space-y-1 text-xs font-medium text-muted-foreground"><label htmlFor="release-version" className="block">Version</label><Input id="release-version" value={version} disabled={locked} onChange={(e) => edit(setVersion)(e.target.value)} placeholder="2.4" className="h-8" /></div>
-              <div className="space-y-1 text-xs font-medium text-muted-foreground"><label htmlFor="release-kind" className="block">Type</label><OptionSelect id="release-kind" className="w-full" value={kind} disabled={locked} onChange={(v) => edit(setKind)(v as Kind)} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} /></div>
-            </div>
-            <div className="space-y-1 text-xs font-medium text-muted-foreground"><label htmlFor="release-audience" className="block">Who can read it</label><OptionSelect id="release-audience" className="w-full" value={audience} disabled={locked} onChange={edit(setAudience)} options={[{ value: 'public', label: 'Everyone' }, { value: 'internal', label: 'Product members' }, ...(snapshot?.audiences ?? []).map((a) => ({ value: a.id, label: a.name }))]} /></div>
-          </Card>
-
-          <Card render={<section />} variant="padded" aria-label="Behind this release">
-            <div className="mb-2 flex items-center justify-between"><h2 className="text-sm font-semibold">Behind this release</h2>{!locked && <Button size="xs" variant="ghost" onClick={() => setPicking(!picking)}>{picking ? 'Done' : 'Change'}</Button>}</div>
+          <Side
+            label="Behind this release"
+            title={
+              <>
+                Behind this release
+                <Hint label="Readers never see this list">
+                  <Button variant="ghost" size="icon-xs" aria-label="Who sees this list" className="text-faint-foreground max-md:hidden">
+                    <CircleHelp aria-hidden />
+                  </Button>
+                </Hint>
+              </>
+            }
+            action={!locked && <Button size="xs" variant="ghost" onClick={() => setPicking(!picking)}>{picking ? 'Done' : 'Change'}</Button>}
+          >
             {picking ? (
-              <ul className="max-h-72 space-y-0.5 overflow-y-auto">
-                {entries.filter((e) => e.state !== 'released' || entryIds.includes(e.id)).map((e) => (
-                  <li key={e.id}><label className="flex cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-sm hover:bg-muted"><Checkbox checked={entryIds.includes(e.id)} onCheckedChange={(on) => { setEntryIds(on ? [...entryIds, e.id] : entryIds.filter((x) => x !== e.id)); setDirty(true); }} /><span className="min-w-0 flex-1 truncate">{e.title}</span></label></li>
-                ))}
+              <ul className="max-h-72 overflow-y-auto">
+                {entries
+                  .filter((e) => e.state !== 'released' || entryIds.includes(e.id))
+                  .map((e) => (
+                    <li key={e.id}>
+                      <label className="flex h-8 items-center gap-2 rounded-md px-1 text-sm hover:bg-fill-hover">
+                        <Checkbox
+                          checked={entryIds.includes(e.id)}
+                          onCheckedChange={(on) => {
+                            setEntryIds(on ? [...entryIds, e.id] : entryIds.filter((x) => x !== e.id));
+                            setDirty(true);
+                          }}
+                        />
+                        <span className="min-w-0 flex-1 truncate">{e.title}</span>
+                      </label>
+                    </li>
+                  ))}
               </ul>
             ) : behind.length ? (
-              <ul className="space-y-1 rounded-lg bg-muted/60 p-1.5">
-                {behind.map((e) => { const a = authorOf(e); return <li key={e.id} className="flex items-center gap-2 px-1 py-0.5 text-sm"><AuthorMark author={a} size={18} /><span className="min-w-0 flex-1 truncate">{e.title}</span></li>; })}
+              <ul>
+                {behind.map((e) => (
+                  <li key={e.id} className="flex h-8 items-center gap-2 text-sm">
+                    <AuthorMark author={authorOf(e)} size="xs" />
+                    <span className="min-w-0 flex-1 truncate">{e.title}</span>
+                  </li>
+                ))}
               </ul>
-            ) : <p className="text-sm text-muted-foreground">No changes linked yet.</p>}
-            <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground"><Lock className="size-3" aria-hidden /> Readers never see this list.</p>
-          </Card>
+            ) : (
+              <p className="text-xs text-subtle-foreground">No changes linked yet</p>
+            )}
+          </Side>
 
           {release && !published && (
-            <Card render={<section />} variant="padded" className="space-y-3" aria-label="Send it">
-              <h2 className="text-sm font-semibold">Send it</h2>
+            <Side label="Send it" title="Send it">
               {destinations.length ? (
-                <ul className="space-y-1">
+                <ul>
                   {destinations.map((d) => {
                     const ready = d.enabled && d.configured;
                     const sent = sentTo.get(d.id);
                     return (
                       <li key={d.id}>
-                        <label className={cn('flex items-center gap-2.5 rounded-lg border px-2.5 py-2 text-sm', targets.includes(d.id) ? 'border-foreground/40 bg-accent' : 'border-border', (!ready || !canPublish) && !sent && 'opacity-60')}>
+                        <label className={cn('flex min-h-8 items-center gap-2 rounded-md px-1 text-sm hover:bg-fill-hover', (!ready || !canPublish) && !sent && 'text-subtle-foreground')}>
                           <Checkbox checked={!!sent || targets.includes(d.id)} disabled={!!sent || !ready || !canPublish} onCheckedChange={(on) => setTargets(on ? [...targets, d.id] : targets.filter((x) => x !== d.id))} />
-                          <DestinationLogo kind={d.kind} size={24} />
-                          <span className="min-w-0 flex-1"><span className="block truncate font-medium">{d.name}</span>{sent ? <span className="text-xs text-muted-foreground">{RECEIPT[sent.state].label}, revision {sent.revision}</span> : !ready && <span className="text-xs text-muted-foreground">{d.configured ? 'Paused' : 'Needs setup in what changed?'}</span>}</span>
+                          <DestinationLogo kind={d.kind} size="xs" />
+                          <span className="min-w-0 flex-1 truncate">{d.name}</span>
+                          <span className="shrink-0 text-xs text-subtle-foreground">{sent ? DELIVERY_LABEL[sent.state] : !ready ? (d.configured ? 'Paused' : 'Not set up') : ''}</span>
                         </label>
                       </li>
                     );
                   })}
                 </ul>
-              ) : <p className="text-sm text-muted-foreground">Add a destination in what changed? first.</p>}
-              <div className="space-y-1 text-xs font-medium text-muted-foreground"><span className="block">Schedule, optional</span><DateField withTime value={when} onChange={setWhen} placeholder="Not scheduled" aria-label="Schedule" /><span className="block font-normal">In {zone()}.{product ? ` ${product.name} publishes in ${product.timezone}.` : ''}</span></div>
-              <div className="flex flex-wrap gap-2">
-                <Button size="sm" variant={approved && canPublish ? 'default' : 'outline'} disabled={!approved || !canPublish || busy || !targets.length} onClick={() => void send()}>{when ? <Clock /> : <Send />} {when ? 'Schedule' : 'Send now'}</Button>
-                {release.state === 'scheduled' && <Button size="sm" variant="ghost" disabled={!canPublish || busy} onClick={() => void attempt('release.unschedule', { id: release.id }, 'Back in drafts.')}>Cancel schedule</Button>}
+              ) : (
+                <p className="text-xs text-subtle-foreground">No destinations yet</p>
+              )}
+              <div className="mt-2 space-y-1">
+                <DateField withTime value={when} onChange={setWhen} placeholder="Pick a time to schedule" aria-label="Schedule" />
+                {when && <p className="text-xs text-subtle-foreground">In {zone()}.{product ? ` ${product.name} publishes in ${product.timezone}.` : ''}</p>}
               </div>
-              {!approved && <p className="text-xs text-muted-foreground">{canPublish ? 'Approve the current revision to send it.' : 'Sending needs admin access to this project.'}</p>}
-            </Card>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Button size="sm" variant={approved && canPublish && targets.length ? 'primary' : 'secondary'} disabled={!approved || !canPublish || busy || !targets.length} onClick={() => void send()}>
+                  {when ? <Clock aria-hidden /> : <Send aria-hidden />} {when ? 'Schedule' : 'Send now'}
+                </Button>
+                {release.state === 'scheduled' && (
+                  <Button size="sm" variant="ghost" disabled={!canPublish || busy} onClick={() => void attempt('release.unschedule', { id: release.id }, 'Back in drafts.')}>
+                    Cancel schedule
+                  </Button>
+                )}
+              </div>
+              {!approved && <p className="mt-2 text-xs text-subtle-foreground">{canPublish ? 'Approve the current revision to send it' : 'Sending needs admin access to this project'}</p>}
+            </Side>
           )}
 
           {receipts.length > 0 && (
-            <Card render={<section />} variant="padded" aria-label="Receipts">
-              <h2 className="mb-2 text-sm font-semibold">Receipts</h2>
-              <ul className="space-y-1.5">
-                {receipts.map((d) => (
-                  <li key={d.id} className="flex items-center gap-2.5 text-sm">
-                    <DestinationLogo kind={destinations.find((t) => t.id === d.destinationId)?.kind ?? 'webhook'} size={24} />
-                    <span className="min-w-0 flex-1"><span className="block truncate font-medium">{destinations.find((t) => t.id === d.destinationId)?.name ?? 'Destination'}</span><span className="block text-xs text-muted-foreground">Revision {d.revision} · {ago(d.updatedAt)}</span></span>
-                    {webHref(d.remoteUrl) ? <a href={webHref(d.remoteUrl)} target="_blank" rel="noreferrer"><Badge tone={RECEIPT[d.state].tone}>{RECEIPT[d.state].label}</Badge></a> : <Badge tone={RECEIPT[d.state].tone}>{RECEIPT[d.state].label}</Badge>}
-                  </li>
-                ))}
+            <Side label="Receipts" title="Receipts">
+              <ul>
+                {receipts.map((d) => {
+                  const dest = destinations.find((t) => t.id === d.destinationId);
+                  const href = webHref(d.remoteUrl);
+                  return (
+                    <li key={d.id} className="flex min-h-8 items-center gap-2 text-sm">
+                      <DestinationLogo kind={dest?.kind ?? 'webhook'} size="xs" />
+                      <span className="min-w-0 flex-1 truncate">{dest?.name ?? 'Destination'}</span>
+                      {href ? (
+                        <a href={href} target="_blank" rel="noreferrer" className="shrink-0 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
+                          {DELIVERY_LABEL[d.state]}
+                        </a>
+                      ) : (
+                        <span className="shrink-0 text-xs text-muted-foreground">{DELIVERY_LABEL[d.state]}</span>
+                      )}
+                      <span className="w-14 shrink-0 text-right text-xs text-subtle-foreground tabular-nums">r{d.revision} · {ago(d.updatedAt)}</span>
+                    </li>
+                  );
+                })}
               </ul>
-            </Card>
-          )}
-
-          {published && canEdit && (
-            <Card render={<section />} variant="padded" aria-label="Correct it">
-              <p className="text-sm text-muted-foreground">Sent. To fix something, create a correction. The original keeps its history and receipts.</p>
-              <Button className="mt-2" size="sm" variant="outline" disabled={busy} onClick={() => void (async () => { const result = await attempt<Release>('release.correct', { id: release.id, title, summary, body, version, kind, audience, entryIds }, 'Correction drafted. Approve it to send the fix.'); if (result) navigate(wc.href(`/${result.id}`)); })()}>Create a correction</Button>
-            </Card>
+            </Side>
           )}
 
           {release && (
-            <Card render={<section />} variant="padded" aria-label="History">
-              <div className="flex items-center justify-between"><h2 className="flex items-center gap-1.5 text-sm font-semibold"><History className="size-4" aria-hidden /> History</h2>{!history && <Button size="xs" variant="ghost" onClick={() => void loadHistory()}>Show</Button>}</div>
-              {history && (history.length ? (
-                <ul className="mt-2 space-y-1.5">{history.map((h, i) => <li key={h.id ?? i} className="rounded-md bg-muted/60 px-2 py-1.5 text-xs"><span className="font-medium">Revision {h.release?.revision ?? i + 1}</span> · {h.release?.title || 'Untitled'}<span className="block text-muted-foreground">{shortDate(h.createdAt ?? null)}{h.release?.approvedRevision === h.release?.revision ? ', approved' : ''}</span></li>)}</ul>
-              ) : <p className="mt-2 text-xs text-muted-foreground">This is the first revision.</p>)}
-            </Card>
+            <p className="mt-6 text-xs text-subtle-foreground">
+              {published ? `Sent ${shortDate(release.publishedAt)}` : `Updated ${ago(release.updatedAt)}`}
+            </p>
           )}
         </aside>
       </div>
+
+      <Dialog open={history !== null} onOpenChange={(o) => !o && setHistory(null)}>
+        <DialogContent size="md">
+          <DialogHeader>
+            <DialogTitle>History</DialogTitle>
+          </DialogHeader>
+          {history && history.length ? (
+            <ul className="-mx-1">
+              {history.map((h, i) => (
+                <li key={h.id ?? i} className="flex min-h-8 items-center gap-3 rounded-md px-1 text-sm">
+                  <span className="w-20 shrink-0 text-xs text-subtle-foreground tabular-nums">Revision {h.release?.revision ?? i + 1}</span>
+                  <span className="min-w-0 flex-1 truncate">{h.release?.title || 'Untitled'}</span>
+                  <span className="shrink-0 text-xs text-subtle-foreground">
+                    {shortDate(h.createdAt ?? null)}
+                    {h.release?.approvedRevision === h.release?.revision ? ', approved' : ''}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-sm text-muted-foreground">This is the first revision</p>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

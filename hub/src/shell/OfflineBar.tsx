@@ -1,0 +1,35 @@
+import { useSyncExternalStore } from 'react';
+import { WifiOff } from 'lucide-react';
+
+function subscribe(change: () => void) {
+  window.addEventListener('online', change);
+  window.addEventListener('offline', change);
+  return () => {
+    window.removeEventListener('online', change);
+    window.removeEventListener('offline', change);
+  };
+}
+
+/** Whether the browser says it has a network. */
+export function useOnline(): boolean {
+  return useSyncExternalStore(subscribe, () => navigator.onLine, () => true);
+}
+
+/**
+ * The offline bar (docs/design/kernel-ui-spec.md 3.18): 32 px across the top of the panel, text-2 on the raised
+ * ground. Nothing shows while online.
+ */
+export function OfflineBar() {
+  const online = useOnline();
+  if (online) return null;
+  return (
+    <div
+      role="status"
+      data-slot="offline-bar"
+      className="flex h-8 shrink-0 items-center justify-center gap-2 bg-raised px-4 text-xs text-muted-foreground select-none md:rounded-t-2xl"
+    >
+      <WifiOff className="size-3.5 text-faint-foreground" aria-hidden />
+      You are offline. Changes will sync when you reconnect.
+    </div>
+  );
+}

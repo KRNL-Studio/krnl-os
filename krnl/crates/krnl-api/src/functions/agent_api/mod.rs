@@ -39,6 +39,7 @@ mod reviews_tests;
 mod runner;
 pub(crate) mod shapes;
 mod ui;
+mod wakes;
 mod work;
 mod writes;
 
@@ -97,8 +98,8 @@ enum Action {
 /// names it until it is ported.
 macro_rules! actions {
     ($($a:literal),* $(,)?) => {
-        const ACTIONS: [&str; 129] = [$($a),*];
-        const UNPORTED: [&str; 129] = [$(concat!("agentApi:", $a)),*];
+        const ACTIONS: [&str; 132] = [$($a),*];
+        const UNPORTED: [&str; 132] = [$(concat!("agentApi:", $a)),*];
     };
 }
 
@@ -124,12 +125,14 @@ actions! {
     "run_claim", "run_update", "message_edit", "run_cancel", "board_update",
     // The core's own: the Intelligent UI (ui.rs). Before doc_update, so the list still ends as today's does.
     "ui_page_create", "ui_page_update", "ui_page_get", "ui_page_list", "ui_widget_save", "ui_widget_get",
-    "ui_widget_list", "template_install", "doc_update",
+    "ui_widget_list", "template_install",
+    // The core's own too: a cloud agent's doorbell (wakes.rs).
+    "agent_wake", "agent_wake_set", "agent_wake_clear", "doc_update",
 }
 
 /// The actions that only read (TS `READ_ACTIONS`). They run as a query: no writes, nothing for live
 /// queries to re-run. The first call under a new name still goes through `call`, which creates the member.
-pub const READ_ACTIONS: [&str; 41] = [
+pub const READ_ACTIONS: [&str; 42] = [
     "heartbeat",
     "work_queue",
     "invites",
@@ -171,6 +174,7 @@ pub const READ_ACTIONS: [&str; 41] = [
     "ui_page_list",
     "ui_widget_get",
     "ui_widget_list",
+    "agent_wake",
 ];
 
 /// A read action whose call writes, so it goes the write path: a row page's new body, or a query that
@@ -315,6 +319,9 @@ fn action_of(name: &str) -> Option<Action> {
         "ui_widget_get" => Action::Read(ui::ui_widget_get),
         "ui_widget_list" => Action::Read(ui::ui_widget_list),
         "template_install" => Action::Write(ui::template_install),
+        "agent_wake" => Action::Read(wakes::agent_wake),
+        "agent_wake_set" => Action::Write(wakes::agent_wake_set),
+        "agent_wake_clear" => Action::Write(wakes::agent_wake_clear),
         _ => {
             let at = ACTIONS.iter().position(|a| *a == name)?;
             Action::Unported(UNPORTED[at])

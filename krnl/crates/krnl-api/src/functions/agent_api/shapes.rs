@@ -176,6 +176,13 @@ pub fn message_out(m: &Doc, look: &Lookups, max: Option<f64>) -> AppResult<Value
     o.insert("id".into(), json!(id(m)));
     put(&mut o, "by", look.row(Table::Members, str_of(m, "authorId"))?.and_then(|a| a.get("name").cloned()));
     o.insert("text".into(), json!(text));
+    // The files it carries (the core's own), so an agent knows of a message that is only a file.
+    let files = m.get("files").and_then(Value::as_array).filter(|f| !f.is_empty());
+    if let Some(files) = files {
+        let named =
+            |f: &Value| json!({ "name": f.get("name"), "size": f.get("size"), "storageId": f.get("storageId") });
+        o.insert("files".into(), Value::Array(files.iter().map(named).collect()));
+    }
     if !names.is_empty() {
         // A Map by id, so one name per id however often it is mentioned.
         let mut seen: Vec<&str> = Vec::new();

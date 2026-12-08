@@ -22,7 +22,8 @@ accepted, and the server never sees `hub/.env.local`, `R2_*`, `WORKOS_*` or `SUP
    - Creates the schema `atlas_verify_<key>`, starts vite with `hub/vite.verify.config.ts`, and
      waits for the page and `/api/health`.
    - Seeds a workspace "Verify" with a project "Launch" (key `LAU`): channel `#launch` with one
-     message, issue `LAU-1`, doc "Launch plan" and board "Launch map".
+     message, issue `LAU-1`, doc "Launch plan" and board "Launch map". Verify Owner, and every
+     `person()`, has already agreed to the Terms; to see the Terms gate, sign in as a new person.
    - Prints the state: URL, ids and named routes. `info` prints it again later.
 3. `up --preview` instead runs `npm run preview:design`'s sample data with no backend. Use it for
    pure layout checks; nothing saves there.

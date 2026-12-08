@@ -109,6 +109,14 @@ const sum = (counts: Record<string, number>) => Object.values(counts).reduce((a,
 const missingPath = (storageId: string) => `missing/${storageId}`;
 const tableOf = (table: string) => `tables/${table}.json`;
 
+/** The tables whose rows bring files into an export: the media tables, and messages with files on them. */
+const FILE_TABLES = ['boardMedia', 'docMedia', 'issueMedia', 'messages'];
+type FileRow = { storageId?: string; files?: { storageId: string }[] | null };
+const filesOfRow = (row: FileRow) => [
+  ...(row.storageId ? [row.storageId] : []),
+  ...(Array.isArray(row.files) ? row.files.map((f) => f.storageId) : []),
+];
+
 /** Rewind only the active table. Its first row chunk precedes every other chunk the table wrote. */
 async function restartTable(run: Run, staging: Staging, table: string) {
   let first = run.seq;
@@ -123,14 +131,19 @@ async function restartTable(run: Run, staging: Staging, table: string) {
       break;
     }
   }
-  if (['boardMedia', 'docMedia', 'issueMedia'].includes(table)) {
+  if (FILE_TABLES.includes(table)) {
+    // Keep the files of the tables already done: a media row names one, and a message names those it carries.
     const retained = new Set<string>();
     for (const earlier of run.plan.tables.slice(0, run.table)) {
-      if (!['boardMedia', 'docMedia', 'issueMedia'].includes(earlier)) continue;
+      if (!FILE_TABLES.includes(earlier)) continue;
       for await (const chunk of staging.read(run, tableOf(earlier))) {
-        if (chunk.kind !== 'text') continue;
-        const rows = JSON.parse(`[${chunk.text}]`) as { storageId: string }[];
-        for (const row of rows) retained.add(row.storageId);
+        const rows =
+          chunk.kind === 'text'
+            ? (JSON.parse(`[${chunk.text}]`) as FileRow[])
+            : chunk.kind === 'messages'
+              ? chunk.messages.map((m) => m.row as FileRow)
+              : [];
+        for (const row of rows) for (const id of filesOfRow(row)) retained.add(id);
       }
     }
     run.attachments = run.attachments.filter((a) => retained.has(a.storageId));

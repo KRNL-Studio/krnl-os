@@ -42,6 +42,11 @@ const ROUTES: [RegExp, readonly string[]][] = [
   [/^\/api\/storage\/[^/].*$/, ['GET', 'HEAD']],
   [/^\/api\/attachments\/[^/].*$/, ['POST', 'PUT']],
   [/^\/healthz$/, ['GET', 'HEAD']],
+  // A token core's invites and devices, for its admin (krnl-api remote_auth/invites.rs).
+  [/^\/api\/admin\/invites$/, ['GET', 'POST']],
+  [/^\/api\/admin\/devices$/, ['GET']],
+  [/^\/api\/admin\/invites\/inv_[0-9a-f]{16}$/, ['DELETE']],
+  [/^\/api\/admin\/devices\/dev_[0-9a-f]{16}$/, ['DELETE']],
 ];
 
 /** `path` as a path the app asks a remote home for with `method`, or a TypeError before it leaves the page. */

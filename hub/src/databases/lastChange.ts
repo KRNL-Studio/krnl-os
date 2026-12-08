@@ -14,14 +14,20 @@ export function useLastDatabaseChange(databaseId: string, memberId: string) {
   const key = JSON.stringify([databaseId, memberId]);
   const getBatch = () => batches.get(key);
   const batch = useSyncExternalStore(subscribe, getBatch, getBatch);
-  const remember = useCallback((next: string) => {
-    batches.set(key, next);
-    for (const listener of listeners) listener();
-  }, [key]);
-  const forget = useCallback((undone: string) => {
-    if (batches.get(key) !== undone) return;
-    batches.delete(key);
-    for (const listener of listeners) listener();
-  }, [key]);
+  const remember = useCallback(
+    (next: string) => {
+      batches.set(key, next);
+      for (const listener of listeners) listener();
+    },
+    [key],
+  );
+  const forget = useCallback(
+    (undone: string) => {
+      if (batches.get(key) !== undone) return;
+      batches.delete(key);
+      for (const listener of listeners) listener();
+    },
+    [key],
+  );
   return { batch, remember, forget };
 }

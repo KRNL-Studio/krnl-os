@@ -14,7 +14,8 @@ name: Side-by-side
 #
 # Run nightly on main, on request, or when a pull request that touches the comparison or either backend has the side-by-side label.
 # Before the comparison, node --test checks the scripts, the form page's HTML against the TS
-# renderer, and the core's dev mode passes against @krnl/devmode's verifier.
+# renderer, the core's dev mode passes against @krnl/devmode's verifier, and a browser's sign-in to a
+# token-mode core.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -31,6 +32,7 @@ on:
       - 'krnl/Cargo.lock'
       - 'krnl/rust-toolchain.toml'
       - 'krnl/tools/side-by-side/**'
+      - 'krnl/tools/token-signin.test.mjs'
       - 'hub/**'
       - '!hub/**/*.test.*'
       - '!hub/**/*.md'
@@ -61,16 +63,15 @@ env:
 jobs:
   side-by-side:
     name: side-by-side (G1)
-    # On pull requests it runs only with the side-by-side label: it takes ~20 min of one of the two guest slots.
+    # On pull requests it runs only with the side-by-side label: it takes ~20 min of a Boat VM.
     # The path filter above still skips it when the labelled PR cannot affect the comparison.
     if: >-
       github.event_name != 'pull_request' ||
       (contains(github.event.pull_request.labels.*.name, 'side-by-side') &&
       (github.event.action != 'labeled' || github.event.label.name == 'side-by-side'))
-    # Keep the Ubuntu 24.04 environment for both backends and the comparison.
-    runs-on: [self-hosted, linux, x64, krnl-2404]
-    # The setup hook waits for one of two slots. Allow an hour there and another
-    # hour for the cold build, the comparison and cleanup.
+    # A Boat VM: Ubuntu 24.04, as the guest this used. postgres.sh installs PostgreSQL 17 there.
+    runs-on: boat
+    # The cold build, the comparison and cleanup.
     timeout-minutes: 120
     env:
       ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
@@ -80,7 +81,7 @@ jobs:
           persist-credentials: false
           # Two commits, so the gate can read the list of known differences as it was before.
           fetch-depth: 2
-      - name: Start the guest's PostgreSQL 17
+      - name: Start a private PostgreSQL 17
         working-directory: .
         run: bash .github/ci/postgres.sh start
       - name: Read the Rust version
@@ -126,6 +127,12 @@ jobs:
       - name: Install Chromium for the verify skill
         working-directory: hub
         run: npx playwright install --with-deps --only-shell chromium
+      # A person signs in to a token-mode core from Chromium, and a form on another site cannot sign
+      # the browser in (krnl/tools/token-signin.test.mjs).
+      - name: Sign in to a token-mode core from a browser
+        env:
+          KRNL_SERVE: krnl/target/debug/krnl-serve
+        run: node --test krnl/tools/token-signin.test.mjs
       # The report is written to a folder this run makes, never into the checkout: a pull request can
       # commit a file there as a symlink, and writing to it or uploading it would reach whatever it
       # points to (a file of the runner's, or /proc/self/environ with the job's runtime token).
