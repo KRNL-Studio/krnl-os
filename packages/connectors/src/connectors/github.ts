@@ -56,6 +56,13 @@ export function parseGithubConfig(input: unknown): GithubConfig {
   const currency = typeof o.currency === 'string' ? o.currency.toUpperCase() : 'INR';
   if (!/^[A-Z]{3}$/.test(currency)) throw new Error('github: currency must be a 3-letter code');
   const rate = o.usdToInrRate ?? (currency === 'USD' ? 1 : undefined);
+  // GitHub bills in US dollars. Without a rate the connector cannot write the ledger, so it says so
+  // plainly rather than leaving a person to find out why it never loaded.
+  if (rate === undefined) {
+    throw new Error(
+      `github: usdToInrRate is required. GitHub bills in US dollars and the ledger is kept in ${currency}: set usdToInrRate to ${currency} per US dollar (for example 84 for INR), or set currency to "USD"`,
+    );
+  }
   if (typeof rate !== 'number' || !Number.isFinite(rate) || rate <= 0) throw new Error('github: usdToInrRate must be a positive number');
   return { owner, ownerType, usdToInrRate: rate, currency };
 }

@@ -119,6 +119,22 @@ jobs:
       - name: Typecheck, test and build
         run: npm run check
 
+  connectors-package:
+    if: github.event_name == 'pull_request'
+    runs-on: boat
+    defaults:
+      run:
+        working-directory: packages/connectors
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # node:sqlite needs 22.13 or later; '22' resolves to the latest 22.x.
+          node-version: '22'
+      - run: npm ci
+      - name: Typecheck, test and build
+        run: npm run check
+
   test-app:
     name: test app
     needs: changes
