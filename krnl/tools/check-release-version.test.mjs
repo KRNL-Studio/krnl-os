@@ -13,18 +13,20 @@ test('the checkout agrees, with or without either release tag', () => {
   assert.equal(checkReleaseVersion(read, `krnld-v${version}`), version);
 });
 
-test('a desktop release takes the built-in Client ID, or a well-formed one from the variable', () => {
-  for (const malformed of ['Iv23 li', 'Iv23li"', 'Ov23li/x']) {
-    assert.throws(() => checkGitHubApp('app-v1.2.3', malformed), /KRNL_GITHUB_APP_CLIENT_ID/);
-  }
-  assert.throws(() => checkGitHubApp('app-v1.2.3', 'Iv23liAbC', 'Atlas KRNL'), /KRNL_GITHUB_APP_SLUG/);
-  // Unset: the build uses KRNL OS's own OAuth App.
-  for (const unset of [undefined, '', '  ']) checkGitHubApp('app-v1.2.3', unset);
-  checkGitHubApp('app-v1.2.3', 'Ov23lir7k88ivS78wafV');
-  checkGitHubApp('app-v1.2.3', 'Iv23liAbC');
-  checkGitHubApp('app-v1.2.3', 'Iv1.0a1b2c', 'atlas-krnl');
+test('a desktop release checks only the App slug, and only on an app tag', () => {
+  assert.throws(() => checkGitHubApp('app-v1.2.3', 'Atlas KRNL'), /KRNL_GITHUB_APP_SLUG/);
+  for (const slug of [undefined, '', '  ', 'atlas-krnl']) checkGitHubApp('app-v1.2.3', slug);
   // Pull requests, manual runs and the runner's own tags are not checked.
-  for (const tag of [undefined, '', 'krnld-v1.2.3']) checkGitHubApp(tag, 'not a client id');
+  for (const tag of [undefined, '', 'krnld-v1.2.3']) checkGitHubApp(tag, 'Atlas KRNL');
+});
+
+test('releases always use the built-in Client ID, whatever a repository variable holds', () => {
+  // The desktop takes KRNL_GITHUB_APP_CLIENT_ID at compile time over its built-in OAuth App, so no release workflow
+  // may hand it one: a leftover variable naming the old GitHub App would quietly swap the app people sign in with.
+  for (const workflow of ['krnl-release.yml', 'krnld-release.yml', 'krnl-ci.yml', 'krnl-smoke.yml']) {
+    const body = read(`.github/workflows/${workflow}`);
+    assert.doesNotMatch(body.replace(/^\s*#.*$/gm, ''), /KRNL_GITHUB_APP_CLIENT_ID/, workflow);
+  }
 });
 
 test('wrong, prefixed and prerelease tag versions fail', () => {

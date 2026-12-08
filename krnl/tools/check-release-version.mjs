@@ -65,18 +65,11 @@ export function checkReleaseVersion(read, tag) {
 }
 
 /** A desktop release (an app-v tag) signs in to GitHub with KRNL OS's own OAuth App, whose public Client ID is built
- *  in (krnl-api's DEFAULT_CLIENT_ID). The repository variable KRNL_GITHUB_APP_CLIENT_ID, when set, replaces it at
- *  compile time, so a set value must be a Client ID: a malformed one would build an app with one-click sign-in
- *  quietly missing (docs/github.md). Pull requests, manual runs and local builds are not checked. */
-export function checkGitHubApp(tag, clientId, slug) {
+ *  in (krnl-api's DEFAULT_CLIENT_ID). The release workflow does not pass KRNL_GITHUB_APP_CLIENT_ID, so a repository
+ *  variable of that name cannot replace it. Only the App slug is read from a variable, and it must be well formed.
+ *  Pull requests, manual runs and local builds are not checked. */
+export function checkGitHubApp(tag, slug) {
   if (!tag?.startsWith('app-v')) return;
-  const set = clientId?.trim() ?? '';
-  if (set && !/^[A-Za-z0-9.]+$/.test(set)) {
-    throw new Error(
-      'the repository variable KRNL_GITHUB_APP_CLIENT_ID is malformed: leave it unset to use KRNL OS\'s own OAuth ' +
-        "App, or set it to a GitHub App's or OAuth App's public Client ID (its settings page, General)",
-    );
-  }
   if (slug?.trim() && !/^[a-z0-9-]+$/.test(slug.trim())) {
     throw new Error('the repository variable KRNL_GITHUB_APP_SLUG must be the App slug from its github.com/apps/ URL');
   }
@@ -84,7 +77,7 @@ export function checkGitHubApp(tag, clientId, slug) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    checkGitHubApp(process.argv[2], process.env.KRNL_GITHUB_APP_CLIENT_ID, process.env.KRNL_GITHUB_APP_SLUG);
+    checkGitHubApp(process.argv[2], process.env.KRNL_GITHUB_APP_SLUG);
     console.log(checkReleaseVersion((path) => readFileSync(new URL(path, repo), 'utf8'), process.argv[2]));
   } catch (error) {
     console.error(`release version: ${error.message}`);
