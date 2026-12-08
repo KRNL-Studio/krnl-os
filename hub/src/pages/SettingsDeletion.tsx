@@ -26,6 +26,7 @@ import { deletionDay } from '../../shared/deletion';
 import { useAuth } from '@/auth';
 import localProfile from './localProfileConfirm.txt?raw';
 import { useDeletionGrace } from '../lib/useDeletionGrace';
+import { SettingsRow } from './SettingsSection';
 
 /** The nightly database backups are kept 30 days (docs/go-live.md, Backups). Files are not in them. */
 const BACKUPS = 'Nightly backups of our database keep its records for up to 30 days more; then they are gone for good.';
@@ -48,16 +49,6 @@ function systemAuthError(e: unknown): string {
     return errorText(e);
   }
   return e instanceof Error ? e.message : errorText(e);
-}
-
-function Section({ title, desc, children }: { title: string; desc: ReactNode; children: ReactNode }) {
-  return (
-    <div className="mb-10">
-      <h2 className="text-md font-semibold">{title}</h2>
-      <p className="mt-1 text-base text-muted-foreground">{desc}</p>
-      <div className="mt-4">{children}</div>
-    </div>
-  );
 }
 
 /** Open when Settings was reached by signing in again for this dialog; the mark is then taken off the address. */
@@ -83,19 +74,19 @@ export function DeleteWorkspace() {
   if (w.me.kind !== 'human' || w.me.role !== 'owner') return null;
   if (deletion)
     return (
-      <Section
+      <SettingsRow
         title="Delete workspace"
-        desc={`${name} will be deleted on ${deletionDay(deletion.at)}. ${canCancel ? 'Until then it is read-only, and any owner can cancel.' : 'The cancellation period has ended.'}`}
+        description={`Deleted on ${deletionDay(deletion.at)}. ${canCancel ? 'Read-only until then' : 'It can no longer be cancelled'}`}
       >
         {canCancel && <CancelWorkspaceDeletion />}
-      </Section>
+      </SettingsRow>
     );
   return (
-    <Section
+    <SettingsRow
       title="Delete workspace"
-      desc={`Everything in ${name} goes, for everyone in it: messages, issues, pages, boards, files and runs. Export it first to keep a copy.${native ? ' This deletes it from this computer only. Your hosted account and workspaces are not touched.' : ''}`}
+      description={native ? 'Deletes it from this computer only. Export it first to keep a copy' : 'Everything in it goes, for everyone. Export it first to keep a copy'}
     >
-      <Button variant="destructive" aria-haspopup="dialog" onClick={() => setAsking(true)}>
+      <Button variant="danger" size="sm" aria-haspopup="dialog" onClick={() => setAsking(true)}>
         Delete workspace
       </Button>
       <TypedConfirm
@@ -105,7 +96,7 @@ export function DeleteWorkspace() {
         title={`Delete ${name}?`}
         description={
           <>
-            For 14 days it stays read-only: nothing new is written, device keys and room codes stop, and any owner can
+            For 14 days it stays read-only: nothing new is written, device keys and invite codes stop, and any owner can
             cancel. Then every message, issue, page, board, file and run in it is deleted.{!native && ` ${BACKUPS}`}
           </>
         }
@@ -117,7 +108,7 @@ export function DeleteWorkspace() {
           toast.success(`${name} will be deleted on ${deletionDay(at)}`);
         }}
       />
-    </Section>
+    </SettingsRow>
   );
 }
 
@@ -130,15 +121,16 @@ export function DeleteAccount() {
   const { email, blockers, alone } = preview;
   const list = (places: { name: string }[]) => places.map((p) => p.name).join(', ');
   return (
-    <Section
+    <SettingsRow
       title={native ? 'Delete local profile' : 'Delete account'}
-      desc={
+      description={
         native
-          ? 'Your local profile and History go. Your hosted account and sign-in remain separate. In workspaces shared with others, what you wrote stays, under Deleted user.'
-          : 'Your account, your History and your sign-in go. In workspaces shared with others, what you wrote stays, under Deleted user.'
+          ? 'Your local profile and History go. Your hosted account is not touched'
+          : 'Your account, History and sign-in go. What you wrote for others stays'
       }
     >
-      <Button variant="destructive" aria-haspopup="dialog" onClick={() => setAsking(true)}>
+      {/* One red button per screen: Delete workspace (spec 7). This one asks in a danger dialog before anything goes. */}
+      <Button variant="secondary" size="sm" aria-haspopup="dialog" onClick={() => setAsking(true)}>
         {native ? 'Delete local profile' : 'Delete account'}
       </Button>
       <TypedConfirm
@@ -187,7 +179,7 @@ export function DeleteAccount() {
           await schedule({ confirm });
         }}
       />
-    </Section>
+    </SettingsRow>
   );
 }
 
@@ -316,12 +308,12 @@ function TypedConfirm({
             aria-describedby={error ? `${id}-error` : undefined}
           />
           {error && (
-            <p id={`${id}-error`} role="alert" className="text-sm text-destructive">
+            <p id={`${id}-error`} role="alert" className="text-xs text-danger-fg">
               {error.text}
             </p>
           )}
           <DialogFooter className="mt-2">
-            <Button type="button" variant="outline" disabled={pending === 'saving'} onClick={() => change(false)}>
+            <Button type="button" variant="ghost" disabled={pending === 'saving'} onClick={() => change(false)}>
               Cancel
             </Button>
             {reauthenticate && (error?.reauth || pending === 'authenticating') ? (
@@ -341,7 +333,7 @@ function TypedConfirm({
               <Button
                 key="confirm"
                 type="submit"
-                variant="destructive"
+                variant="danger"
                 disabled={!!pending || blocked || !matches(typed)}
               >
                 {pending ? 'Working…' : confirmLabel}

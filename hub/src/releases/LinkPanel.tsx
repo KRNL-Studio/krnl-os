@@ -4,8 +4,9 @@ import { ConvexError } from 'convex/values';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
 import { productLabel, type LinkedProduct } from './model';
@@ -17,7 +18,7 @@ export function UnlinkQuestion({ product, open, onOpenChange, onConfirm }: { pro
       open={open}
       onOpenChange={onOpenChange}
       title={`Unlink ${productLabel(product)}?`}
-      description="Its token is revoked, so this project no longer reads or writes its log. The product stays in what changed? with everything it has published."
+      description="Its token is revoked, so this project stops reading and writing its log. The product keeps what it has published."
       confirmLabel="Unlink"
       destructive
       onConfirm={onConfirm}
@@ -28,10 +29,10 @@ export function UnlinkQuestion({ product, open, onOpenChange, onConfirm }: { pro
 /** What the server said when it refused (it writes these for people); our own words only when the call never got an answer. */
 const said = (e: unknown, fallback: string) => (e instanceof ConvexError ? errorText(e) : fallback);
 
-/** Link a what changed? product to this project with a product-scoped credential: another one, or a new token for one
- *  it links already. Owners and admins only. `current` is the product on screen, which Unlink removes. `done` is
- *  called when the panel is finished with, and with a notice when unlinking left something to do. With `form`, only
- *  the fields and Save link are drawn, for the Self-hosted what changed? tab of the Enable releases dialog. */
+/** Link a product of the changelog service to this project with a product-scoped token: another one, or a new token
+ *  for one it links already. Owners and admins only. `current` is the product on screen, which Unlink removes. `done`
+ *  is called when the person is finished, with a notice when unlinking left something to do. With `form`, only the
+ *  fields and Save link are drawn, for the Self-hosted tab of the Enable releases dialog; otherwise it is a dialog. */
 export function LinkPanel({ projectId, current, done, form = false }: { projectId: Id<'projects'>; current: LinkedProduct | null; done: (notice?: string | null) => void; form?: boolean }) {
   const link = useAction(api.whatChanged.link);
   const unlink = useAction(api.whatChanged.unlink);
@@ -41,8 +42,11 @@ export function LinkPanel({ projectId, current, done, form = false }: { projectI
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [asking, setAsking] = useState(false);
+  const ready = !busy && !!origin && !!product && !!token;
 
-  async function save() {
+  async function save(event?: React.FormEvent) {
+    event?.preventDefault();
+    if (!ready) return;
     setBusy(true);
     setError('');
     try {
@@ -50,7 +54,7 @@ export function LinkPanel({ projectId, current, done, form = false }: { projectI
       setToken('');
       done();
     } catch (e) {
-      setError(said(e, 'Could not link this product. Check the approved service address, the product ID and the credential.'));
+      setError(said(e, 'Could not link this product. Check the service address, the product ID and the token.'));
     } finally {
       setBusy(false);
     }
@@ -70,50 +74,47 @@ export function LinkPanel({ projectId, current, done, form = false }: { projectI
   }
 
   const fields = (
-    <>
-      <label className="block space-y-1.5 text-sm font-medium">
-        <span>Service address</span>
-        <Input value={origin} onChange={(e) => setOrigin(e.target.value)} placeholder="https://changes.example.com" />
-      </label>
-      <label className="block space-y-1.5 text-sm font-medium">
-        <span>Product ID</span>
-        <Input value={product} onChange={(e) => setProduct(e.target.value)} />
-      </label>
-      <label className="block space-y-1.5 text-sm font-medium">
-        <span>Product token</span>
-        <Input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} />
-      </label>
-    </>
+    <form id="link-product-form" className="space-y-4" onSubmit={(e) => void save(e)}>
+      <div className="space-y-1.5">
+        <Label htmlFor="link-origin">Service address</Label>
+        <Input id="link-origin" value={origin} onChange={(e) => setOrigin(e.target.value)} placeholder="https://changes.example.com" autoComplete="off" spellCheck={false} />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="link-product">Product ID</Label>
+        <Input id="link-product" value={product} onChange={(e) => setProduct(e.target.value)} autoComplete="off" spellCheck={false} />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="link-token">Product token</Label>
+        <Input id="link-token" type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} />
+      </div>
+      {error && <p role="alert" className="text-sm text-danger-fg">{error}</p>}
+    </form>
   );
-  const alert = error && <p role="alert" className="text-sm text-destructive">{error}</p>;
+
   if (form)
     return (
       <div className="space-y-4">
-        <p className="text-sm text-muted-foreground">
-          For a what changed? you run yourself. Create a product token there with publish access, then paste it here. People in this project read and write through their own project access, never more.
-        </p>
+        <p className="text-sm text-muted-foreground">For a changelog service you run yourself. Make a product token there with publish access, then paste it here.</p>
         {fields}
-        {alert}
-        <Button disabled={busy || !origin || !product || !token} onClick={() => void save()}>{busy ? 'Saving…' : 'Save link'}</Button>
+        <Button type="submit" form="link-product-form" variant="primary" disabled={!ready}>{busy ? 'Saving' : 'Save link'}</Button>
       </div>
     );
 
   return (
-    <Card render={<section />} className="animate-rise mx-auto w-full max-w-lg space-y-4 p-6" aria-label="Link what changed?">
-      <div>
-        <h2 className="font-display text-lg font-bold tracking-[-0.02em]">{current ? 'Link another product' : 'Link a what changed? product'}</h2>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Create a product token in what changed? with publish access, then paste it here.{current && ' Each product keeps its own changelog. Link one again to replace its token.'} People in this project read and write through their own project access, never more.
-        </p>
-      </div>
-      {fields}
-      <div className="flex flex-wrap gap-2">
-        <Button disabled={busy || !origin || !product || !token} onClick={() => void save()}>{busy ? 'Saving…' : 'Save link'}</Button>
-        {current && <Button variant="outline" aria-haspopup="dialog" disabled={busy} onClick={() => setAsking(true)}>Unlink {productLabel(current)}</Button>}
-        <Button variant="ghost" disabled={busy} onClick={() => done()}>Cancel</Button>
-      </div>
-      {alert}
-      {current && <UnlinkQuestion product={current} open={asking} onOpenChange={setAsking} onConfirm={remove} />}
-    </Card>
+    <Dialog open onOpenChange={(open) => !open && !busy && done()}>
+      <DialogContent size="md">
+        <DialogHeader>
+          <DialogTitle>{current ? 'Link another product' : 'Set up releases'}</DialogTitle>
+          <DialogDescription>Make a product token with publish access in the changelog service, then paste it here.</DialogDescription>
+        </DialogHeader>
+        {fields}
+        <DialogFooter>
+          {current && <Button variant="ghost" className="sm:mr-auto" aria-haspopup="dialog" disabled={busy} onClick={() => setAsking(true)}>Unlink {productLabel(current)}</Button>}
+          <Button variant="ghost" disabled={busy} onClick={() => done()}>Cancel</Button>
+          <Button type="submit" form="link-product-form" variant="primary" disabled={!ready}>{busy ? 'Saving' : 'Save link'}</Button>
+        </DialogFooter>
+        {current && <UnlinkQuestion product={current} open={asking} onOpenChange={setAsking} onConfirm={remove} />}
+      </DialogContent>
+    </Dialog>
   );
 }

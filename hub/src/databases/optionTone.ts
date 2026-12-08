@@ -1,4 +1,5 @@
 import type { BadgeTone } from '@/components/ui/badge';
+import { OPTION_COLOURS } from './presentation';
 
 /**
  * Database select options store a free colour (a hex from the colour picker). Pills use the
@@ -25,8 +26,13 @@ function hexRgb(color: string | undefined): [number, number, number] | null {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 
-/** The Badge tone closest to an option's colour. */
+/**
+ * The Badge tone for an option's colour. One of the editor's ten swatches takes the swatch's own tone, so a pill on
+ * a board, a calendar or the table's canvas is the same colour. Any other hex goes to the nearest Badge tone.
+ */
 export function optionTone(color: string | undefined): BadgeTone {
+  const swatch = OPTION_COLOURS.find((c) => c.hex.toLowerCase() === color?.trim().toLowerCase());
+  if (swatch) return swatch.tone;
   const value = hexRgb(color);
   if (!value) return 'neutral';
   let best: BadgeTone = 'neutral';

@@ -96,9 +96,10 @@ async function openToolbar(t, width, layout = '') {
 }
 
 for (const width of [1100, 390]) {
-  test(`Add property returns focus to Properties at ${width}px`, async (t) => {
+  test(`Add property returns focus to Display at ${width}px`, async (t) => {
     const page = await openToolbar(t, width);
-    const properties = page.getByRole('button', { name: 'Properties', exact: true });
+    // A view's properties sit in Display (spec 3.5), so Display is where focus comes back to.
+    const properties = page.getByRole('button', { name: 'Display', exact: true });
     await properties.click();
     await page.getByRole('button', { name: 'Add property', exact: true }).click();
     const editor = page.getByRole('dialog');
@@ -110,7 +111,7 @@ for (const width of [1100, 390]) {
 
 test('the new-property type picker names the Properties list as its Back destination', async (t) => {
   const page = await openToolbar(t, 1100);
-  await page.getByRole('button', { name: 'Properties', exact: true }).click();
+  await page.getByRole('button', { name: 'Display', exact: true }).click();
   await page.getByRole('button', { name: 'Add property', exact: true }).click();
   const editor = page.getByRole('dialog');
   await editor.getByRole('button', { name: 'Back to properties', exact: true }).click({ timeout: 5000 });
@@ -119,8 +120,8 @@ test('the new-property type picker names the Properties list as its Back destina
 
 test('the filter summary reads correctly when one row out of one matches', async (t) => {
   const page = await openToolbar(t, 1100);
-  await page.getByRole('button', { name: 'Filter', exact: true }).click();
-  await expect(page.locator('.db-panel-foot')).toHaveText(/1 matching row out of 1/);
+  await page.getByRole('button', { name: 'Filter, 1 rule', exact: true }).click();
+  await expect(page.locator('.db-panel-foot')).toHaveText(/1 of 1 row/);
 });
 
 test('New scrolls to and edits a title past the currently loaded rows', async (t) => {
@@ -220,10 +221,8 @@ test('at phone width list properties show names and can scroll sideways', async 
 
 test('both device run limit checkboxes extend their tap targets past the visible squares', async (t) => {
   const page = await openToolbar(t, 390, 'agents');
-  await page.locator('details > summary').click();
-  await expect(page.locator('details')).toHaveAttribute('open', '');
   for (const name of ['Priya on Studio', 'Priya can message your running sessions on Studio']) {
-    // The label names the box (DeviceRunLimits), so it is found by that name.
+    // The label names the box (RunLimitsDialog), so it is found by that name.
     const checkbox = page.getByRole('checkbox', { name, exact: true });
     await checkbox.scrollIntoViewIfNeeded();
     const target = await checkbox.evaluate((element) => {

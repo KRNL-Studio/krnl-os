@@ -19,6 +19,7 @@
 compile_error!("the `smoke` feature prints the launch token: it is for the smoke test's debug builds, never a release");
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -40,12 +41,15 @@ mod remote_homes;
 mod save_file;
 mod startup;
 mod update;
+mod window_drag;
 mod window_theme;
 
 // The window serves exactly one person, the one whose profile this is: a core that signs others in
 // is for the side-by-side check only (krnl-api's `test-identities` feature).
 const _: () =
     assert!(!krnl_api::SERVES_TEST_PEOPLE, "krnl-desktop must not be built with krnl-api's test-identities feature");
+// GitHub's requests go to github.com, never to a local stand-in.
+const _: () = assert!(!krnl_api::GITHUB_STUB, "krnl-desktop must not be built with krnl-api's github-stub feature");
 
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -142,44 +146,123 @@ fn os_name() -> String {
     user
 }
 
-/// The launch token and window label, injected before any page script on this origin.
+/// The launch token, window label and platform, injected before any page script on this origin. The platform
+/// tells the page whether it draws under a Mac's traffic lights (window_drag.rs).
 fn token_script(origin: &str, token: &str, name: &str, window_label: &str) -> String {
-    let local = serde_json::json!({ "token": token, "name": name, "windowLabel": window_label });
+    let local = serde_json::json!({ "token": token, "name": name, "windowLabel": window_label, "platform": window_drag::PLATFORM });
     format!("if (window.location.origin === {}) {{ Object.defineProperty(window, '__KRNL_LOCAL__', {{ value: Object.freeze({local}), configurable: false }}); }}", serde_json::to_string(origin).unwrap())
 }
 
-fn open_window(app: &tauri::AppHandle, label: &str, origin: &str, script: &str, started: Instant) -> Result<()> {
-    let url: tauri::Url = format!("{origin}/").parse()?;
-    let allowed = origin.to_owned();
-    WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
-        .title("KRNL OS")
-        .inner_size(1280.0, 820.0)
-        .min_inner_size(380.0, 560.0)
-        .initialization_script(script)
-        // The window stays on the core. A link elsewhere is not followed inside it, so no other
-        // site ever runs where the launch token is.
-        .on_navigation(move |url| {
-            let ok = navigation::allow_navigation(url.as_str(), &allowed, |release| {
-                if !open_github_browser(release) {
-                    tracing::warn!("could not open the desktop release in the system browser");
+/// What every window of the app needs: the core's address, and what its page is given before any of
+/// its scripts run. Kept in Tauri's state for the windows opened later, from File > New Window or a
+/// core page opened in a new window.
+struct Windows {
+    origin: String,
+    token: String,
+    name: String,
+    started: Instant,
+    /// The number in the next window's label, `main-N`.
+    next: AtomicUsize,
+}
+
+impl Windows {
+    /// Open another window on `url`, a page of the core.
+    fn open(self: &Arc<Self>, app: &tauri::AppHandle, url: tauri::Url) -> Result<()> {
+        let label = format!("main-{}", self.next.fetch_add(1, Ordering::SeqCst));
+        let script = token_script(&self.origin, &self.token, &self.name, &label);
+        let (windows, opener) = (self.clone(), app.clone());
+        let allowed = self.origin.clone();
+        let started = self.started;
+        let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+            .title("KRNL OS")
+            .inner_size(1280.0, 820.0)
+            .min_inner_size(380.0, 560.0)
+            // The chrome colour, so the native strip and a resize never flash white before the page paints. The
+            // page keeps it in step with its own theme (hub/src/shell/desktopWindow.ts).
+            .background_color(window_drag::chrome(system_is_dark()));
+        // On a Mac the page draws its own title bar under the traffic lights (spec 4.1).
+        #[cfg(target_os = "macos")]
+        let builder = {
+            let (x, y) = window_drag::TRAFFIC_LIGHTS;
+            builder
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true)
+                .traffic_light_position(tauri::LogicalPosition::new(x, y))
+        };
+        builder
+            .initialization_script(&script)
+            .initialization_script(navigation::link_script(&self.origin))
+            // The window stays on the core. A link elsewhere is not followed inside it, so no other
+            // site ever runs where the launch token is.
+            .on_navigation(move |url| {
+                let ok = navigation::allow_navigation(url.as_str(), &allowed, |release| {
+                    if !open_in_browser(release) {
+                        tracing::warn!("could not open the desktop release in the system browser");
+                    }
+                });
+                if !ok {
+                    tracing::info!("blocked navigation outside the core");
                 }
-            });
-            if !ok {
-                tracing::info!("blocked navigation outside the core");
+                ok
+            })
+            // A link that opens in a new tab, or `window.open`. Another site opens in the system
+            // browser and a page of the core in another window. This window stays where it is.
+            .on_new_window(move |url, _| {
+                match navigation::new_window(url.as_str(), &windows.origin) {
+                    navigation::NewWindow::App => windows.open_later(&opener, url),
+                    navigation::NewWindow::Browser(url) => {
+                        if open_in_browser(&url) {
+                            tracing::info!("opened a link in the system browser");
+                        } else {
+                            tracing::warn!("could not open a link in the system browser");
+                        }
+                    }
+                    navigation::NewWindow::Refused => tracing::info!("refused a new window that is not a web page"),
+                }
+                tauri::webview::NewWindowResponse::Deny
+            })
+            .on_page_load(move |w, payload| {
+                // The page is going: the remote homes' sockets it opened go with it.
+                if payload.event() == PageLoadEvent::Started {
+                    remote_homes::page_gone(w.app_handle(), w.label());
+                }
+                if payload.event() == PageLoadEvent::Finished {
+                    tracing::info!(target: "krnl::timing", "window {} loaded at {} ms", w.label(), started.elapsed().as_millis());
+                }
+            })
+            .build()?;
+        Ok(())
+    }
+
+    /// Open another window once the event loop is free again, never inside the webview's own callback.
+    fn open_later(self: &Arc<Self>, app: &tauri::AppHandle, url: tauri::Url) {
+        let (windows, handle) = (self.clone(), app.clone());
+        let queued = app.run_on_main_thread(move || {
+            if let Err(error) = windows.open(&handle, url) {
+                tracing::warn!(%error, "could not open another window");
             }
-            ok
-        })
-        .on_page_load(move |w, payload| {
-            // The page is going: the remote homes' sockets it opened go with it.
-            if payload.event() == PageLoadEvent::Started {
-                remote_homes::page_gone(w.app_handle(), w.label());
-            }
-            if payload.event() == PageLoadEvent::Finished {
-                tracing::info!(target: "krnl::timing", "window {} loaded at {} ms", w.label(), started.elapsed().as_millis());
-            }
-        })
-        .build()?;
-    Ok(())
+        });
+        if let Err(error) = queued {
+            tracing::warn!(%error, "could not open another window");
+        }
+    }
+
+    /// Another window on the core's home page, as File > New Window opens it.
+    fn open_new(self: &Arc<Self>, app: &tauri::AppHandle) {
+        match format!("{}/", self.origin).parse() {
+            Ok(url) => self.open_later(app, url),
+            Err(error) => tracing::warn!(%error, "could not open another window"),
+        }
+    }
+}
+
+/// Whether the system is in dark mode now, for the window's first ground. The page's own theme takes over once it
+/// loads. Elsewhere than a Mac the window keeps its decorations, so dark is the safer guess.
+fn system_is_dark() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::prefers_dark();
+    #[cfg(not(target_os = "macos"))]
+    return true;
 }
 
 fn window_url(origin: &str, path: &str) -> Option<tauri::Url> {
@@ -286,7 +369,16 @@ async fn listen(db: &Path) -> Result<(tokio::net::TcpListener, u16), Failure> {
 }
 
 /// Open a fixed GitHub destination in the system browser.
-fn open_github_browser(url: &'static str) -> bool {
+fn open_github_browser(url: &str) -> bool {
+    open_in_browser(url)
+}
+
+/// Open a web address in the system browser. Only an http or https address comes here
+/// (navigation.rs), so the command never reads it as one of its options.
+fn open_in_browser(url: &str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
     #[cfg(target_os = "macos")]
     let command = std::process::Command::new("/usr/bin/open").arg(url).status();
     #[cfg(target_os = "linux")]
@@ -331,6 +423,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     if let Err(error) = window_theme::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable the native window theme");
     }
+    if let Err(error) = window_drag::allow(&handle, &origin) {
+        tracing::warn!(%error, "could not enable moving the window by its title row");
+    }
     if let Err(error) = save_file::install(&handle, &origin) {
         tracing::warn!(%error, "could not enable saving files");
     }
@@ -347,8 +442,15 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     // make is bound to this address (D7).
     app.set_mcp_origin(&origin);
     native_auth::install(&mut app);
+    // A release build always has the Client ID (the release workflow refuses a tag without it). A
+    // build made here may not: then the dialog offers only a personal access token, and says why.
+    let client_id = option_env!("KRNL_GITHUB_APP_CLIENT_ID").filter(|id| !id.trim().is_empty());
+    if client_id.is_none() {
+        tracing::warn!("built without KRNL_GITHUB_APP_CLIENT_ID: GitHub sign-in offers a personal access token only");
+    }
     app.install_github_device(
-        option_env!("KRNL_GITHUB_APP_CLIENT_ID"),
+        client_id,
+        option_env!("KRNL_GITHUB_APP_SLUG"),
         krnl_keys::GitHubEntry::new(&profile, &db),
         open_github_browser,
     );
@@ -360,12 +462,13 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);
-    for n in 0..windows {
-        let label = format!("main-{n}");
-        let script = token_script(&origin, &app.token, &name, &label);
-        open_window(&handle, &label, &origin, &script, started)?;
+    let home: tauri::Url = format!("{origin}/").parse().context("reading the core's address")?;
+    let opener = Arc::new(Windows { origin, token: app.token.clone(), name, started, next: AtomicUsize::new(0) });
+    for _ in 0..windows {
+        opener.open(&handle, home.clone())?;
     }
     // Kept only now: a failure before this lets go of the core, the database and its locks.
+    tauri_app.manage(opener);
     tauri_app.manage(app);
     tauri_app.manage(core);
     update::check_in_background(handle);
@@ -389,6 +492,7 @@ fn main() -> Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             remote_homes::remote_home_save,
+            remote_homes::remote_home_redeem,
             remote_homes::remote_home_forget,
             remote_homes::remote_home_status,
             remote_homes::remote_home_probe,
@@ -404,10 +508,21 @@ fn main() -> Result<()> {
             local_runner::local_runner_start,
             local_runner::local_runner_stop,
         ])
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                remote_homes::page_gone(window.app_handle(), window.label());
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Destroyed => {
+                if let Some(app) = window.app_handle().try_state::<Arc<App>>() {
+                    app.github_window_focus(window.label(), false);
+                }
+                remote_homes::page_gone(window.app_handle(), window.label())
             }
+            // The GitHub poller pauses while no window of the app has been in front for long. Each window says
+            // so for itself, so the order the system sends focus and blur in does not matter.
+            tauri::WindowEvent::Focused(focused) => {
+                if let Some(app) = window.app_handle().try_state::<Arc<App>>() {
+                    app.github_window_focus(window.label(), *focused);
+                }
+            }
+            _ => {}
         })
         .setup(move |tauri_app| {
             // Never an error back to Tauri: it would panic, and the app would vanish without a word.
@@ -431,6 +546,14 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use startup::notice;
+
+    #[test]
+    fn the_launch_script_names_the_platform_and_runs_only_on_the_core() {
+        let script = token_script("http://127.0.0.1:4321", "tok", "Maya", "main-0");
+        assert!(script.starts_with(r#"if (window.location.origin === "http://127.0.0.1:4321")"#));
+        assert!(script.contains(&format!(r#""platform":"{}""#, window_drag::PLATFORM)));
+        assert!(script.contains(r#""windowLabel":"main-0""#));
+    }
 
     #[test]
     fn mcp_handoff_window_navigation_stays_on_the_core() {

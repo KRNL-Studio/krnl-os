@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { Upload } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -105,7 +106,11 @@ function statusBody({
   if (sending) return progress('Sending rows:', sending.sent, sending.total);
   if (!job) return null;
   if (job.sourceNeeded !== undefined)
-    return <p role="status">Choose the original source to resume this import from row {(job.done + 2).toLocaleString('en-IN')}.</p>;
+    return (
+      <p role="status">
+        Choose the original source to resume this import from row {(job.done + 2).toLocaleString('en-IN')}.
+      </p>
+    );
   if (job.status === 'uploading') return progress('Sending rows:', job.received, job.total);
   if (job.status === 'checking') return progress('Checking rows:', job.done, job.total);
   if (job.status === 'writing') return progress('Adding rows:', job.done, job.total);
@@ -162,7 +167,7 @@ function ImportStatus(props: Parameters<typeof statusBody>[0] & { undoImport?: (
       {partial && undoImport && partial.batchId !== undoneBatch && (
         <Button
           className="mt-2"
-          variant="outline"
+          variant="secondary"
           disabled={undoing}
           onClick={async () => {
             setUndoing(true);
@@ -310,7 +315,8 @@ export function ImportExport({
     setNotice('');
     setJob(paused);
     try {
-      if (parsed.records.length !== paused.total) throw new ImportProblem('Choose the original source with the same number of rows.');
+      if (parsed.records.length !== paused.total)
+        throw new ImportProblem('Choose the original source with the same number of rows.');
       let step = paused;
       while (step.sourceNeeded !== undefined) {
         const { _id: importId, done: offset, sourceNeeded } = step;
@@ -508,7 +514,7 @@ export function ImportExport({
   return (
     <>
       {mode === undefined && editable && (
-        <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+        <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>
           Import CSV
         </Button>
       )}
@@ -527,7 +533,7 @@ export function ImportExport({
             <Card variant="list" render={<ul />}>
               <li className="flex items-center gap-3 p-3">
                 <p className="min-w-0 flex-1 text-sm text-muted-foreground">Visible properties and matching rows.</p>
-                <Button variant="outline" disabled={!!exporting} onClick={() => void exportCsv()}>
+                <Button variant="secondary" disabled={!!exporting} onClick={() => void exportCsv()}>
                   Export CSV
                 </Button>
               </li>
@@ -535,7 +541,7 @@ export function ImportExport({
                 <div className="flex items-center gap-3">
                   <p className="min-w-0 flex-1 text-sm text-muted-foreground">All rows, views and page content.</p>
                   <Button
-                    variant="outline"
+                    variant="secondary"
                     disabled={!!exporting || (includeRelated && !relatedDatabases)}
                     onClick={() => void exportJson()}
                   >
@@ -544,12 +550,7 @@ export function ImportExport({
                 </div>
                 {database.properties.some((p) => p.type === 'relation') && (
                   <label className="flex min-h-8 items-center gap-2 text-sm">
-                    <input
-                      type="checkbox"
-                      className="db-check"
-                      checked={includeRelated}
-                      onChange={(e) => setIncludeRelated(e.target.checked)}
-                    />
+                    <Checkbox checked={includeRelated} onCheckedChange={(checked) => setIncludeRelated(checked)} />
                     Include related databases
                   </label>
                 )}
@@ -610,11 +611,11 @@ export function ImportExport({
                 </label>
                 <p className="text-xs text-muted-foreground">Share the sheet with Anyone with the link → Viewer.</p>
                 <Button
-                  variant={tabs.length ? 'outline' : 'default'}
-                  disabled={!sheetLink.trim()}
+                  variant={tabs.length ? 'secondary' : 'primary'}
+                  disabled={!sheetLink.trim() || fetching}
                   onClick={() => void fetchSheet(true)}
                 >
-                  {fetching ? 'Loading…' : 'Find tabs'}
+                  Find tabs
                 </Button>
                 {tabs.length > 0 && (
                   <>
@@ -640,7 +641,7 @@ export function ImportExport({
                         {sheetNote}
                       </p>
                     )}
-                    <Button variant={parsed ? 'outline' : 'default'} onClick={() => void fetchSheet(false)}>
+                    <Button variant={parsed ? 'secondary' : 'primary'} onClick={() => void fetchSheet(false)}>
                       Load tab
                     </Button>
                   </>
@@ -649,7 +650,7 @@ export function ImportExport({
             ) : (
               // The same drop area as the history import's, in place of the browser's own file control.
               <label
-                className="flex cursor-pointer flex-col items-center gap-3 rounded-xl border border-dashed border-input p-6 text-center text-sm text-muted-foreground has-[:focus-visible]:border-ring has-[:disabled]:cursor-default"
+                className="flex cursor-pointer flex-col items-center gap-3 rounded-lg border border-dashed border-input p-6 text-center text-sm text-muted-foreground has-[:focus-visible]:border-ring has-[:disabled]:cursor-default"
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
@@ -664,10 +665,13 @@ export function ImportExport({
                     'Choose or drop a CSV file'
                   )}
                 </span>
-                <span className={cn(buttonVariants({ variant: 'outline', size: 'sm' }), 'text-foreground')} aria-hidden>
+                <span
+                  className={cn(buttonVariants({ variant: 'secondary', size: 'sm' }), 'text-foreground')}
+                  aria-hidden
+                >
                   {fileName ? 'Choose another file' : 'Choose file'}
                 </span>
-                <input
+                <Input
                   disabled={busy}
                   type="file"
                   accept=".csv,text/csv"
@@ -829,7 +833,11 @@ export function ImportExport({
               sending={busy && !job && parsed ? { sent, total: parsed.records.length } : undefined}
               undoImport={editable ? undoImport : undefined}
             />
-            {paused && <Button variant="outline" disabled={busy} onClick={() => void cancelPaused()}>Cancel import</Button>}
+            {paused && (
+              <Button variant="secondary" disabled={busy} onClick={() => void cancelPaused()}>
+                Cancel import
+              </Button>
+            )}
             {notice && (
               <p className="text-sm text-destructive" role="alert">
                 {notice}

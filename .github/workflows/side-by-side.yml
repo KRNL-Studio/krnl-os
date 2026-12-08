@@ -14,7 +14,8 @@ name: Side-by-side
 #
 # Run nightly on main, on request, or when a pull request that touches the comparison or either backend has the side-by-side label.
 # Before the comparison, node --test checks the scripts, the form page's HTML against the TS
-# renderer, and the core's dev mode passes against @krnl/devmode's verifier.
+# renderer, the core's dev mode passes against @krnl/devmode's verifier, and a browser's sign-in to a
+# token-mode core.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -31,6 +32,7 @@ on:
       - 'krnl/Cargo.lock'
       - 'krnl/rust-toolchain.toml'
       - 'krnl/tools/side-by-side/**'
+      - 'krnl/tools/token-signin.test.mjs'
       - 'hub/**'
       - '!hub/**/*.test.*'
       - '!hub/**/*.md'
@@ -125,6 +127,12 @@ jobs:
       - name: Install Chromium for the verify skill
         working-directory: hub
         run: npx playwright install --with-deps --only-shell chromium
+      # A person signs in to a token-mode core from Chromium, and a form on another site cannot sign
+      # the browser in (krnl/tools/token-signin.test.mjs).
+      - name: Sign in to a token-mode core from a browser
+        env:
+          KRNL_SERVE: krnl/target/debug/krnl-serve
+        run: node --test krnl/tools/token-signin.test.mjs
       # The report is written to a folder this run makes, never into the checkout: a pull request can
       # commit a file there as a symlink, and writing to it or uploading it would reach whatever it
       # points to (a file of the runner's, or /proc/self/environ with the job's runtime token).

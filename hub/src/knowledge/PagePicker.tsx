@@ -119,7 +119,7 @@ function PagePickerResults({
           <Button
             type="button"
             size="sm"
-            variant="outline"
+            variant="secondary"
             disabled={disabled || page === undefined || !previous.length}
             onClick={() => {
               setCursor(previous[previous.length - 1]);
@@ -131,7 +131,7 @@ function PagePickerResults({
           <Button
             type="button"
             size="sm"
-            variant="outline"
+            variant="secondary"
             disabled={disabled || !page || page.isDone}
             onClick={() => {
               if (page) {

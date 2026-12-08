@@ -17,7 +17,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
 
-/** Links a self-hosted what's true? with a product token someone made there. Owners and admins only. */
+/** Links a self-hosted docs service with a product token someone made there. Owners and admins only. */
 export function LinkTokenDialog({ projectId, done }: { projectId: Id<'projects'>; done: () => void }) {
   const link = useAction(api.whatsTrue.link);
   const [origin, setOrigin] = useState('');
@@ -48,16 +48,14 @@ export function LinkTokenDialog({ projectId, done }: { projectId: Id<'projects'>
 
   return (
     <Dialog open onOpenChange={(open) => !open && !busy && done()}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-md">
+      <DialogContent size="md" className="grid-cols-[minmax(0,1fr)]" aria-busy={busy || undefined}>
         <DialogHeader>
           <DialogTitle>Link with a token</DialogTitle>
-          <DialogDescription>
-            For a what's true? you run yourself. Make a product token there, then paste it here with its address.
-          </DialogDescription>
+          <DialogDescription>Paste a product token from your docs service, with its address.</DialogDescription>
         </DialogHeader>
         <form id="docs-token-form" className="space-y-4" onSubmit={(e) => void save(e)}>
           <div className="space-y-1.5">
-            <Label htmlFor="docs-origin">what's true? address</Label>
+            <Label htmlFor="docs-origin">Service address</Label>
             <Input
               id="docs-origin"
               value={origin}
@@ -89,17 +87,17 @@ export function LinkTokenDialog({ projectId, done }: { projectId: Id<'projects'>
             />
           </div>
           {error && (
-            <p role="alert" className="text-sm text-destructive">
+            <p role="alert" className="text-sm text-danger-fg">
               {error}
             </p>
           )}
         </form>
         <DialogFooter>
-          <Button variant="ghost" disabled={busy} onClick={() => done()}>
+          <Button variant="secondary" disabled={busy} onClick={() => done()}>
             Cancel
           </Button>
-          <Button type="submit" form="docs-token-form" disabled={busy || !origin.trim() || !token.trim()}>
-            {busy ? 'Linking…' : 'Link docs'}
+          <Button variant="primary" type="submit" form="docs-token-form" disabled={busy || !origin.trim() || !token.trim()}>
+            {busy ? 'Linking' : 'Link docs'}
           </Button>
         </DialogFooter>
       </DialogContent>

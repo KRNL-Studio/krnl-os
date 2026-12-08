@@ -57,9 +57,26 @@ async fn dispatch(app: Arc<App>, request: Request, env: Arc<Env>, now: Arc<Clock
     match (request.method().clone(), request.uri().path().trim_end_matches('/')) {
         (Method::GET, "/api/devmode/frame") => frame(app, request, now).await,
         (Method::POST, "/api/devmode/call") => call(app, request, env, now).await,
-        (Method::GET, "/.well-known/devmode-jwks.json") => jwks(&*env),
+        (Method::GET, "/.well-known/devmode-jwks.json") => {
+            match tokio::task::spawn_blocking(move || jwks(&app, &*env)).await {
+                Ok(response) => response,
+                Err(e) => failed(AppError::Internal(e.into())),
+            }
+        }
         _ => crate::no_route(),
     }
+}
+
+/// The key set this core signs passes with, as ATLAS_DEVMODE_KEYS takes it. The variable wins when set. A local
+/// core without it uses its own, made the first time and kept in its database. A hosted one has none.
+fn key_set(app: &App, env: &Env) -> anyhow::Result<Option<String>> {
+    if let Some(raw) = pass::configured(env("ATLAS_DEVMODE_KEYS")) {
+        return Ok(Some(raw));
+    }
+    if app.mode() != "local" {
+        return Ok(None);
+    }
+    pass::local_keys(&app.store).map(Some)
 }
 
 // TS: http.ts:17 STATUS and :26 json. No blanket cache policy on call replies.
@@ -213,8 +230,8 @@ async fn call(app: Arc<App>, request: Request, env: Arc<Env>, now: Arc<Clock>) -
             return Ok(reply(200, json!({"result":result.get("result").unwrap_or(&Value::Null)})));
         }
         // framePass has already committed access/budget/lastUsedAt before any key is loaded.
-        let keys =
-            pass::devmode_keys(env("ATLAS_DEVMODE_KEYS").as_deref()).map_err(|e| AppError::Internal(e.into()))?;
+        let raw = key_set(&app, &*env).map_err(AppError::Internal)?;
+        let keys = pass::devmode_keys(raw.as_deref()).map_err(|e| AppError::Internal(e.into()))?;
         let Some(keys) = keys else {
             return Ok(error(503, "not_configured", "This KRNL OS does not issue dev mode passes yet"));
         };
@@ -236,8 +253,11 @@ async fn call(app: Arc<App>, request: Request, env: Arc<Env>, now: Arc<Clock>) -
 }
 
 // TS: http.ts:373 GET /.well-known/devmode-jwks.json. Publish only the parser's explicit public projection.
-fn jwks(env: &Env) -> Response {
-    match pass::devmode_keys(env("ATLAS_DEVMODE_KEYS").as_deref()) {
+fn jwks(app: &App, env: &Env) -> Response {
+    let keys = key_set(app, env)
+        .map_err(|e| e.to_string())
+        .and_then(|raw| pass::devmode_keys(raw.as_deref()).map_err(|e| e.to_string()));
+    match keys {
         Ok(keys) => {
             let mut response = reply(200, keys.map_or_else(|| json!({"keys":[]}), |k| k.jwks));
             response
