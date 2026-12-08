@@ -4,6 +4,8 @@ KRNL OS runs at os.krnl.studio. This page lists everything a copy of it needs, s
 out from a failed deploy. It is written for Vercel and Supabase, which is how os.krnl.studio runs.
 Other hosts have not been tried: see [On another host](#on-another-host).
 
+For the Rust core on your own server instead (one command, with TLS), see [vps.md](vps.md).
+
 How os.krnl.studio itself is set up (its projects, keys and runbooks) is in [go-live.md](go-live.md).
 
 ## The parts

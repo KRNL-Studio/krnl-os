@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Set up KRNL OS on a fresh server, from a checkout of this repository (docs/vps.md):
+#
+#   sudo krnl/deploy/vps/setup.sh --domain krnl.example.com
+#
+# It checks the server first and stops with what to install or change, before it writes anything. Then it
+# makes the server's directory (/srv/krnl), writes a new database key and sign-in tokens there once (a
+# second run keeps them), builds the image (or uses --image), starts the workspace once with KRNL_INIT=1,
+# waits for it to be ready, starts it again without KRNL_INIT, and starts Caddy for TLS.
+#
+# Options:
+#   --domain DOMAIN       The name browsers use, e.g. krnl.example.com. Its DNS must point here. Required
+#   --dir DIR             Where the workspace and its settings live (/srv/krnl)
+#   --image IMAGE         Run this image instead of building one here. Building needs Docker BuildKit and
+#                         about 3 GiB of memory; an image built on another machine needs neither
+#   --name NAME           The name the first sign-in token signs in as (Owner)
+#   --no-caddy            Leave TLS to a proxy this server already has: it must send the domain on to
+#                         127.0.0.1:8080 and keep the Host header
+#   --skip-memory-check   Build even with less than 3 GiB of memory and swap together
+#   -h, --help            This text
+#
+# What it never does: install packages, change the firewall, or print a secret. The secrets stay in
+# DIR/krnl.env (mode 0600); keep a copy of the database key in VaultOS, as a backup cannot be opened
+# without it.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
+
+# The Rust build peaks at about 2.6 GB (krnl/Dockerfile.serve, CARGO_BUILD_JOBS=2). With the OS and Docker
+# beside it, less than this in memory and swap together is killed part way through.
+MIN_BUILD_KIB=$((3 * 1024 * 1024))
+meminfo=${KRNL_SETUP_MEMINFO:-/proc/meminfo}
+health_tries=${KRNL_SETUP_HEALTH_TRIES:-90}
+health_wait=${KRNL_SETUP_HEALTH_WAIT:-2}
+
+domain='' dir=/srv/krnl image='' name=Owner caddy=1 memory_check=1
+
+usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
+fail() { printf 'setup: %s\n' "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --domain) domain=${2:-}; shift 2 ;;
+    --dir) dir=${2:-}; shift 2 ;;
+    --image) image=${2:-}; shift 2 ;;
+    --name) name=${2:-}; shift 2 ;;
+    --no-caddy) caddy=0; shift ;;
+    --skip-memory-check) memory_check=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) fail "unknown option $1 (see --help)" ;;
+  esac
+done
+
+# ----- What was asked for -----
+
+[ -n "$domain" ] || fail "--domain is required: the name browsers will use, e.g. --domain krnl.example.com"
+case $domain in
+  *://*) fail "--domain takes a name, not an address: --domain ${domain#*://}" ;;
+esac
+domain=${domain%.}
+printf '%s' "$domain" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$' \
+  || fail "--domain $domain is not a lowercase DNS name such as krnl.example.com"
+[ -n "$dir" ] || fail "--dir must not be empty"
+case $dir in /*) ;; *) fail "--dir must be an absolute path" ;; esac
+printf '%s' "$name" | grep -Eq '^[A-Za-z0-9 ._-]{1,60}$' || fail "--name may hold letters, digits, spaces and . _ - only"
+
+# ----- The server, before anything is written -----
+
+problems=()
+command -v docker >/dev/null 2>&1 || problems+=("Docker is not installed. On Ubuntu or Debian: sudo apt-get install -y docker.io docker-buildx docker-compose-v2")
+if command -v docker >/dev/null 2>&1; then
+  docker info >/dev/null 2>&1 \
+    || problems+=("Docker is installed but this user cannot reach it. Run this script with sudo, or check that the Docker service is running (sudo systemctl start docker)")
+  docker compose version >/dev/null 2>&1 \
+    || problems+=("Docker Compose v2 is missing. On Ubuntu: sudo apt-get install -y docker-compose-v2 (with Docker's own packages: docker-compose-plugin)")
+  if [ -z "$image" ]; then
+    # Ubuntu's docker.io does not bring buildx with it, and without it `docker build` falls back to the
+    # legacy builder, which stops at the Dockerfile's first RUN --mount ("requires BuildKit").
+    docker buildx version >/dev/null 2>&1 \
+      || problems+=("Docker BuildKit (buildx) is missing, and the image cannot be built without it. On Ubuntu: sudo apt-get install -y docker-buildx (with Docker's own packages: docker-buildx-plugin). Or build the image elsewhere and pass --image")
+  fi
+fi
+command -v curl >/dev/null 2>&1 || problems+=("curl is missing, which this script uses to check the workspace is up: sudo apt-get install -y curl")
+if [ -z "$image" ]; then
+  [ -f "$repo/krnl/Dockerfile.serve" ] || problems+=("$repo is not a KRNL OS checkout (no krnl/Dockerfile.serve). Run the script from the repository, or pass --image")
+  if [ "$memory_check" = 1 ]; then
+    total=$(awk '/^(MemTotal|SwapTotal):/ { kib += $2 } END { print kib + 0 }' "$meminfo" 2>/dev/null || echo 0)
+    if [ "${total:-0}" -lt "$MIN_BUILD_KIB" ]; then
+      have=$(awk -v k="$total" 'BEGIN { printf "%.1f", k / 1048576 }')
+      problems+=("Building the image needs about 3 GiB of memory and swap together, and this server has $have GiB. Add swap first (sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile), build on another machine and pass --image, or pass --skip-memory-check to try anyway")
+    fi
+  fi
+fi
+if [ ${#problems[@]} -gt 0 ]; then
+  printf 'setup: this server is not ready yet. Nothing was changed.\n' >&2
+  for p in "${problems[@]}"; do printf '  - %s\n' "$p" >&2; done
+  exit 1
+fi
+
+# ----- Settings and secrets, made once -----
+
+random_hex() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32
+  else
+    od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
+  fi
+}
+
+umask 077
+mkdir -p "$dir/data"
+chmod 0700 "$dir" "$dir/data"
+env_file=$dir/krnl.env
+if [ -f "$env_file" ]; then
+  kept=$(sed -n 's/^KRNL_ALLOWED_HOSTS=//p' "$env_file")
+  [ "$kept" = "$domain" ] \
+    || fail "$env_file is for ${kept:-another domain}, not $domain. Edit KRNL_PUBLIC_ORIGIN and KRNL_ALLOWED_HOSTS there to move it, then run this again"
+  say "Keeping the key and tokens already in $env_file."
+else
+  db_key=$(random_hex)
+  sign_in=$(random_hex)
+  admin=$(random_hex)
+  for value in "$db_key" "$sign_in" "$admin"; do
+    [ ${#value} -eq 64 ] || fail "could not make random keys"
+  done
+  tmp=$(mktemp "$dir/.krnl.env.XXXXXX")
+  {
+    printf '# KRNL OS settings and secrets, written by setup.sh. Mode 0600: keep it that way.\n'
+    printf '# Keep KRNL_DB_KEY_HEX in VaultOS too: no backup or export of this workspace opens without it.\n'
+    printf 'KRNL_DB_KEY_HEX=%s\n' "$db_key"
+    printf 'KRNL_PUBLIC_ORIGIN=https://%s\n' "$domain"
+    printf 'KRNL_ALLOWED_HOSTS=%s\n' "$domain"
+    printf '# Sign in at https://%s/auth/sign-in with this token, or add it in the desktop app (Add Remote Home).\n' "$domain"
+    printf 'KRNL_AUTH_TOKENS='"'"'[{"token":"%s","id":"owner","name":"%s","admin":true}]'"'"'\n' "$sign_in" "$name"
+    printf '# Opens /api/admin (the fence before a move). Not a sign-in.\n'
+    printf 'KRNL_ADMIN_TOKEN=%s\n' "$admin"
+  } >"$tmp"
+  mv "$tmp" "$env_file"
+  unset db_key sign_in admin
+  say "Wrote a new database key and sign-in token to $env_file."
+fi
+
+image=${image:-krnl-serve:local}
+cp "$here/compose.yaml" "$dir/compose.yaml"
+cp "$here/Caddyfile" "$dir/Caddyfile"
+chmod 0600 "$dir/compose.yaml" "$dir/Caddyfile"
+printf 'KRNL_IMAGE=%s\nKRNL_DOMAIN=%s\n' "$image" "$domain" >"$dir/.env"
+
+compose() { docker compose --project-directory "$dir" -f "$dir/compose.yaml" "$@"; }
+
+# ----- The image -----
+
+if [ "$image" = krnl-serve:local ]; then
+  commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || true)
+  say "Building the image. This takes a while: the core is compiled here."
+  DOCKER_BUILDKIT=1 docker build -f "$repo/krnl/Dockerfile.serve" -t "$image" \
+    --build-arg "KRNL_BUILD_COMMIT=$commit" "$repo"
+fi
+
+# ----- Start -----
+
+wait_ready() {
+  local i answer
+  for ((i = 0; i < health_tries; i++)); do
+    answer=$(curl -fsS --max-time 2 http://127.0.0.1:8080/healthz 2>/dev/null || true)
+    case $answer in *'"ready":true'*) return 0 ;; esac
+    sleep "$health_wait"
+  done
+  printf 'setup: the workspace did not answer as ready. Its log:\n' >&2
+  compose logs --tail 40 krnl >&2 || true
+  exit 1
+}
+
+if [ -e "$dir/data/krnl.db" ]; then
+  say "Starting the workspace already in $dir/data."
+  compose up -d krnl
+else
+  # A hosted core makes a new database only when told to (KRNL_INIT), so a missing data directory never
+  # starts as an empty workspace by mistake. Told once here, then started again without it.
+  say "Starting a new workspace in $dir/data."
+  KRNL_INIT=1 compose up -d krnl
+  wait_ready
+  compose up -d krnl
+fi
+wait_ready
+
+if [ "$caddy" = 1 ]; then
+  compose --profile caddy up -d caddy
+fi
+
+say ""
+say "KRNL OS is running."
+say "  Open:      https://$domain/auth/sign-in"
+say "  Token:     KRNL_AUTH_TOKENS in $env_file (sudo grep KRNL_AUTH_TOKENS $env_file)"
+say "  Desktop:   Add Remote Home, VPS, https://$domain, the same token"
+say "  Back up:   KRNL_DB_KEY_HEX from $env_file into VaultOS now"
+if [ "$caddy" = 1 ]; then
+  say "  TLS:       Caddy gets the certificate on the first visit. Ports 80 and 443 must be open, and"
+  say "             $domain must point at this server"
+fi
