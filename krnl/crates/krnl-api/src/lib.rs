@@ -430,8 +430,9 @@ impl App {
     }
 
     /// Enable native GitHub for this locked local profile. Only the desktop shell calls this. A personal
-    /// access token always works; Device Flow on KRNL OS's App also needs the App's public Client ID
-    /// (and its slug, when it is not `atlas-krnl`), which a release build is given at compile time.
+    /// access token always works. Device Flow uses the public Client ID the build was given, or KRNL
+    /// OS's own OAuth App when it was given none (and the App's slug, for a GitHub App not called
+    /// `atlas-krnl`).
     pub fn install_github_device(
         &mut self,
         public_client_id: Option<&str>,
@@ -439,9 +440,9 @@ impl App {
         entry: krnl_keys::GitHubEntry,
         open_browser: fn(&str) -> bool,
     ) {
+        use functions::github_device::{client_id_for, Device};
         self.github_desktop = true;
-        self.github_device =
-            Some(functions::github_device::Device::new(public_client_id, app_slug, entry, open_browser));
+        self.github_device = Some(Device::new(Some(client_id_for(public_client_id)), app_slug, entry, open_browser));
     }
 
     /// The desktop's GitHub against a local stand-in at `base`, with its credential kept in memory: for
