@@ -9,6 +9,8 @@ pub mod agents;
 pub mod client;
 pub mod daemon;
 #[cfg(unix)]
+pub mod homes;
+#[cfg(unix)]
 pub mod install;
 #[cfg(unix)]
 pub mod known_hosts;

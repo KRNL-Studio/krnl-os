@@ -8,8 +8,8 @@
 //! opens (krnl-import), as the person with that email, and prints what went where.
 //!
 //! The UI talks to the core the way it talks to today's backend. Its native commands set the app
-//! appearance and reach the remote homes in the sidebar (src/remote_homes.rs), both scoped to the core's
-//! loopback origin. Rust calls the updater and dialog plugins directly (src/update.rs).
+//! appearance, reach the remote homes in the sidebar (src/remote_homes.rs) and run krnld, the runner,
+//! for this core (src/local_runner.rs), all scoped to the core's loopback origin. Rust calls the updater and dialog plugins directly (src/update.rs).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -31,6 +31,7 @@ use startup::{At, Failure, Step};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+mod local_runner;
 #[cfg(target_os = "macos")]
 mod macos;
 mod menu;
@@ -431,6 +432,10 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     if let Err(error) = remote_homes::install(&handle, &profile, &origin) {
         tracing::warn!(%error, "could not enable remote homes");
     }
+    // krnld, the runner, for this core: started again if it ran with the app last time.
+    if let Err(error) = local_runner::install(&handle, &origin, &db) {
+        tracing::warn!(%error, "could not enable running agents on this computer");
+    }
     let mut app = App::new(store, identity, Some(ui));
     app.started = started;
     // MCP clients on this computer (Claude Code, Codex) reach the core here, and every connection they
@@ -499,6 +504,9 @@ fn main() -> Result<()> {
             remote_homes::remote_home_socket_send,
             remote_homes::remote_home_socket_close,
             save_file::save_core_file,
+            local_runner::local_runner_status,
+            local_runner::local_runner_start,
+            local_runner::local_runner_stop,
         ])
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Destroyed => {
@@ -525,7 +533,12 @@ fn main() -> Result<()> {
         })
         .build(tauri::generate_context!())
         .context("building the app")?;
-    app.run(|handle, event| startup::on_event(handle, &event));
+    app.run(|handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            local_runner::on_exit(handle);
+        }
+        startup::on_event(handle, &event)
+    });
     Ok(())
 }
 

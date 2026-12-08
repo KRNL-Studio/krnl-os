@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Check, CircleAlert } from 'lucide-react';
 import { toast } from 'sonner';
@@ -22,7 +22,7 @@ import { PermsEditor } from '@/shell/PermsEditor';
 import { PRESETS, type Perms } from '@/shell/access';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
-import { setupCommand } from './setupCommand';
+import { fetchKitKey, krnldPairCommand, setupCommand, setupCommandState } from './setupCommand';
 
 // The agent API is served from this origin.
 const SITE = import.meta.env.VITE_ATLAS_API_URL || window.location.origin;
@@ -38,8 +38,21 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   const [os, setOs] = useState<'unix' | 'windows'>(/Windows/i.test(navigator.userAgent) ? 'windows' : 'unix');
   const status = useQuery(api.keys.pairing, pairing ? { pairingId: pairing.id } : 'skip');
-  const command = pairing ? setupCommand({ origin: window.location.origin, api: SITE, code: pairing.code, os }) : '';
+  // KRNL OS on this computer vouches for the kit it ships with a key of its own; the command carries it.
+  // Undefined while it is being asked for; the command waits for it on this computer.
+  const [kitKey, setKitKey] = useState<string | null | undefined>(undefined);
+  useEffect(() => {
+    let live = true;
+    void fetchKitKey(window.location.origin).then((k) => live && setKitKey(k));
+    return () => {
+      live = false;
+    };
+  }, []);
+  const commandState = setupCommandState(window.location.origin, kitKey);
+  const command = pairing ? setupCommand({ origin: window.location.origin, api: SITE, code: pairing.code, os, kitKey }) : '';
   const connected = status?.state === 'connected';
+  // krnld, the runner, first; the device kit for machines krnld has no build for.
+  const krnld = pairing ? krnldPairCommand({ api: SITE, code: pairing.code, os }) : null;
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -50,8 +63,8 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
           </DialogTitle>
           <DialogDescription>
             {pairing
-              ? 'Paste it into a terminal there. It finds Claude Code and Codex and links this workspace.'
-              : 'Its agents run through Claude Code and Codex on your own subscription.'}
+              ? 'Paste it into a terminal there. It finds Claude Code and Codex, links this workspace and keeps the runner on.'
+              : 'Its agents run through Claude Code and Codex on your own subscription. No API key needed.'}
           </DialogDescription>
         </DialogHeader>
         {!pairing ? (
@@ -79,7 +92,33 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
                 { value: 'windows', label: 'Windows' },
               ]}
             />
-            <Copyable text={command} label="setup command" />
+            {krnld && (
+              <div className="grid gap-1.5">
+                <p className="text-sm font-medium">With krnld, the KRNL OS runner</p>
+                <Copyable text={krnld} label="krnld command" />
+                <p className="text-xs text-subtle-foreground">
+                  For a Mac or Linux machine with krnld on it. To put krnld on another machine, run{' '}
+                  <code className="font-mono">krnld install --ssh &lt;machine&gt;</code> from one that has it. On the
+                  computer running the KRNL OS app, use Agents on this computer on the Agents page instead.
+                </p>
+                <p className="pt-2 text-sm font-medium">No krnld for this machine? Use the device kit</p>
+              </div>
+            )}
+            {!krnld && (
+              <p className="text-xs text-subtle-foreground">krnld has no Windows build yet, so Windows uses the device kit.</p>
+            )}
+            {commandState === 'ready' ? (
+              <Copyable text={command} label="setup command" />
+            ) : commandState === 'loading' ? (
+              <p className="flex items-center gap-2 text-base text-muted-foreground" role="status">
+                <AgentGlyph state="running" /> Getting the setup command
+              </p>
+            ) : (
+              <p className="text-base text-danger-fg" role="status">
+                This copy of KRNL OS cannot vouch for its device kit, so a device cannot check what it installs. Update
+                KRNL OS, then connect again.
+              </p>
+            )}
             {!status || status.state === 'waiting' ? (
               <p className="flex items-center gap-2 text-base text-muted-foreground" role="status">
                 <AgentGlyph state="running" /> Waiting for the device. The code works once, for 15 minutes.
@@ -109,7 +148,7 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
               </ul>
             )}
             <p className="text-xs text-subtle-foreground">
-              Needs Node 18+ and{' '}
+              Both need{' '}
               <a
                 className="text-muted-foreground underline underline-offset-2"
                 href="https://claude.com/product/claude-code"
@@ -127,7 +166,7 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
               >
                 Codex
               </a>
-              , signed in.
+              , signed in. The device kit also needs Node 18+.
             </p>
           </div>
         )}

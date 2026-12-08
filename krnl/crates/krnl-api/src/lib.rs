@@ -10,6 +10,7 @@
 pub mod access;
 #[cfg(test)]
 mod agent_keys_tests;
+pub mod agent_kit;
 mod attachments;
 pub mod backup;
 pub mod functions;
@@ -135,6 +136,8 @@ pub struct App {
     pub identity: Identity,
     /// The built UI (hub/dist-desktop), if this core serves it.
     pub ui: Option<PathBuf>,
+    /// The key this install signs the device kit in its UI with (`agent_kit`).
+    pub(crate) kit_key: agent_kit::KitKey,
     #[cfg(unix)]
     pub(crate) public_forms: std::sync::Mutex<Option<std::sync::Weak<public_ingress::Profile>>>,
     /// The port, once bound: requests for any other host are refused.
@@ -266,6 +269,7 @@ impl App {
         let secrets = Secrets::random();
         let mut token = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut token);
+        let kit_key = agent_kit::KitKey::from_seed(&store.derive_secret(agent_kit::KEY_LABEL));
         let app = App {
             store,
             topics: live::Topics::new(secrets.topic),
@@ -275,6 +279,7 @@ impl App {
             token: hex::encode(token),
             identity,
             ui,
+            kit_key,
             #[cfg(unix)]
             public_forms: Default::default(),
             port: std::sync::OnceLock::new(),
@@ -949,7 +954,9 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     // shell in its place would be cached as the script.
     let (file, immutable) = if safe && !rel.is_empty() && file.is_file() {
         (file, pinned)
-    } else if pinned {
+    } else if pinned || path.starts_with("/agent/") {
+        // A device kit file that is not there is not there: the app shell in its place would reach a
+        // device as a script or a manifest, and a manifest that is HTML only says "not signed".
         return missing_asset(req.method());
     } else {
         (root.join("index.html"), false)
@@ -1223,6 +1230,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(functions::devmode_router())
         .merge(history_http::router())
         .merge(pair::router())
+        .merge(agent_kit::router())
         .merge(mcp_handoff::router())
         .merge(side_by_side::router())
         .merge(functions::whats_true::events::router())
@@ -1528,6 +1536,71 @@ mod tests {
                 let expected = if method == Method::HEAD { "" } else { "Not found" };
                 assert_eq!(axum::body::to_bytes(res.into_body(), 100).await.unwrap(), expected);
             }
+        }
+    }
+
+    // A device fetching a kit file that is not there gets a 404, never the app shell; a core on this computer
+    // vouches for the kit in its own UI folder with its own key; a hosted core does not.
+    #[tokio::test]
+    async fn the_agent_kit_is_signed_by_this_install_and_a_missing_file_is_a_404() {
+        use axum::body::Body;
+        use base64::Engine as _;
+        use tower::ServiceExt;
+
+        let ui_dir = test_dir("krnl-kit-ui-");
+        let ui = ui_dir.path();
+        std::fs::write(ui.join("index.html"), "App shell").unwrap();
+        std::fs::create_dir_all(ui.join("agent")).unwrap();
+        std::fs::write(ui.join("agent/kit-files.json"), r#"["atlas-kit.mjs","setup-helper.sh"]"#).unwrap();
+        std::fs::write(ui.join("agent/atlas-kit.mjs"), "export {};\n").unwrap();
+        std::fs::write(ui.join("agent/setup-helper.sh"), "echo hi\n").unwrap();
+        let fetch = |router: Router, path: &'static str| async move {
+            let req = Request::builder().uri(path).header("host", "127.0.0.1:0").body(Body::empty()).unwrap();
+            let res = router.oneshot(req).await.unwrap();
+            let (status, headers) = (res.status(), res.headers().clone());
+            (status, headers, axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+        };
+
+        let (_app_dir, mut first) = app("agent-kit");
+        first.ui = Some(ui.to_path_buf());
+        let local = router(Arc::new(first));
+        for missing in ["/agent/kit.json", "/agent/kit.sig", "/agent/atlas-gone.mjs", "/agent/"] {
+            let (status, headers, body) = fetch(local.clone(), missing).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            assert_eq!(body, "Not found", "{missing}");
+        }
+        // Other paths are still the app's own routes.
+        assert_eq!(fetch(local.clone(), "/issues/KOB-1").await.2, "App shell");
+
+        let (status, _, public) = fetch(local.clone(), "/agent/kit-local.pub").await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, headers, json) = fetch(local.clone(), "/agent/kit-local.json").await;
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        let (_, _, sig) = fetch(local.clone(), "/agent/kit-local.sig").await;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let spki = b64.decode(std::str::from_utf8(&public).unwrap().trim()).unwrap();
+        let sig = b64.decode(std::str::from_utf8(&sig).unwrap().trim()).unwrap();
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &spki[12..]).verify(&json, &sig).unwrap();
+        let doc: Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(doc["files"].as_object().unwrap().len(), 2);
+
+        // The key is this install's: the same database key gives the same key after a restart, another does not.
+        let (_same_dir, same) = app("agent-kit");
+        assert_eq!(same.kit_key.public(), std::str::from_utf8(&public).unwrap().trim());
+        let other_dir = test_dir("krnl-caller-agent-kit-other-");
+        let other_store = Store::open_for_test(&other_dir.path().join("krnl.db"), &[9u8; 32]).unwrap();
+        let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
+        assert_ne!(App::new(other_store, me, None).kit_key.public(), same.kit_key.public());
+
+        // A hosted core's devices check KRNL OS's own signature: it vouches for nothing itself.
+        let (_hosted_dir, mut hosted) = app("agent-kit-hosted");
+        hosted.ui = Some(ui.to_path_buf());
+        let tokens = json!([{ "token": "t".repeat(40), "id": "ada", "name": "Ada", "admin": true }]).to_string();
+        hosted.install_remote_auth(remote_auth::RemoteAuth::tokens(&tokens, None).unwrap());
+        let hosted = router(Arc::new(hosted));
+        for path in ["/agent/kit-local.pub", "/agent/kit-local.json", "/agent/kit-local.sig"] {
+            assert_ne!(fetch(hosted.clone(), path).await.0, StatusCode::OK, "{path}");
         }
     }
 
