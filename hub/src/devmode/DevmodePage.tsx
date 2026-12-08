@@ -31,7 +31,7 @@ import { errorText } from '@/lib/errors';
 import { isMac } from '@/lib/keys';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { policy, policyText } from './install';
-import { devmodeShortcut, openWithDevmode } from './open';
+import { devmodeShortcut, onThisComputer, openWithDevmode } from './open';
 import { confirmAction } from '@/lib/confirm';
 
 type Site = {
@@ -86,6 +86,20 @@ export function DevmodePage() {
             late && <ListSkeleton density="default" rows={3} columns={['16px']} />
           ) : (
             <>
+              {onThisComputer(window.location.origin) && (
+                <div role="note" className="mb-6 grid gap-1 text-xs leading-5 text-subtle-foreground">
+                  <p>
+                    This KRNL OS runs on this computer, at {window.location.host}. The snippet and the Test panel work
+                    only for apps that run on this computer too, such as one at http://localhost:5173, opened in a
+                    browser here. Nobody else can reach them.
+                  </p>
+                  <p>
+                    For the Test panel, give the app's dev mode handler this issuer:{' '}
+                    <code className="font-mono">{window.location.origin}</code>. It checks each pass against that
+                    address, so the app's server must run here as well.
+                  </p>
+                </div>
+              )}
               {signing === false && (
                 <p role="status" className="mb-6 text-xs text-subtle-foreground">
                   Signing is not configured, so the Test panel cannot sign anyone in. Pins still work.
@@ -249,6 +263,7 @@ function SiteBlock({
         <p className="text-xs leading-5 text-subtle-foreground">
           Add it to the app's pages. It does nothing until someone opens dev mode: press{' '}
           <KbdKeys keys={shortcut} mac={isMac} className="align-middle" /> on the app or add #krnl to the address.
+          {onThisComputer(window.location.origin) && ' It loads from this computer, so it works only here.'}
         </p>
       </div>
     </section>

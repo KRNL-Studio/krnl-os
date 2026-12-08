@@ -4,6 +4,7 @@
 //! and only its own agents', and a rejected key stops the loop. `once` and shutdown wait for the
 //! runs still starting and for every last report, and no run is claimed while krnld is replaced. A
 //! last report the hub never answered is kept on disk and sent when the runner next starts.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -19,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const KEY: &str = "atlas_test_0123456789abcdef";
 
-include!("../common/hub.rs");
+include!("common/hub.rs");
 
 /// A device's kit folder of the test's own, with agent.json in it, removed when the test ends.
 struct Device {

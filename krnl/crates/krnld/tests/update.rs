@@ -2,8 +2,9 @@
 //! the test, as `tauri signer sign --app-version` signs them. Only a newer release, signed for its
 //! own version, whose krnld runs here as that version, goes in; a krnld takes one only once no
 //! session is running, and starts none while it goes in.
+#![cfg(unix)]
 
-use super::common;
+mod common;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;

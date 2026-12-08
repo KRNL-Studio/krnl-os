@@ -10,6 +10,7 @@
 //! `real_agent_in_a_terminal` (ignored) does the same with a real Claude Code or Codex CLI, named
 //! by KRNLD_REAL_AGENT (claude or codex), signed in as the person running it. It is the check a
 //! person runs once by hand; CI has neither CLI signed in.
+#![cfg(unix)]
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
