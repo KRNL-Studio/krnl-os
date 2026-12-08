@@ -237,7 +237,7 @@ function InviteDialog({
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent size="md">
         {open && <InviteForm make={make} onDone={() => onOpenChange(false)} />}
       </DialogContent>
     </Dialog>
