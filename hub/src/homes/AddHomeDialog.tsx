@@ -29,11 +29,15 @@ const AUTHS = [
   { value: 'workos', label: 'WorkOS (not in the desktop app yet)', disabled: true },
 ];
 
+export type AddHost = NewHome['hostType'];
+
 type Props = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   registry: HomeRegistry;
   env: HomeEnv;
+  /** The host the form starts on: a VPS unless the caller asks for KRNL Cloud. */
+  host?: AddHost;
   /** After the home is saved, with it, so the caller can open it. */
   onAdded?: (home: WorkspaceHome) => void;
 };
@@ -50,9 +54,9 @@ export function AddHomeDialog({ open, onOpenChange, ...rest }: Props) {
   );
 }
 
-function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open'>) {
+function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omit<Props, 'open'>) {
   const [name, setName] = useState('');
-  const [hostType, setHostType] = useState<NewHome['hostType']>('vps');
+  const [hostType, setHostType] = useState<NewHome['hostType']>(host);
   const [endpoint, setEndpoint] = useState('');
   const [authMode, setAuthMode] = useState<NewHome['authMode']>('token');
   const [token, setToken] = useState('');

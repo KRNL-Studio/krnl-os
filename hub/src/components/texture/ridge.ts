@@ -9,7 +9,11 @@
  * allocates nothing.
  */
 
-export type TextureSurface = 'band' | 'empty' | 'chrome' | 'cold';
+/**
+ * band: the Inbox greeting. empty: a full-panel empty. chrome and cold: sign-in and cold start. foot: the foot of the
+ * sidebar, under the projects and above the account row (spec 5.2).
+ */
+export type TextureSurface = 'band' | 'empty' | 'chrome' | 'cold' | 'foot';
 
 /** Ridge spacing in CSS px. */
 export const SPACING = 26;
@@ -93,12 +97,16 @@ const FOOT_FADE = 64;
  * Not in the spec's table: the header has no border, and a hard edge there read as a box.
  */
 const HEAD_FADE = 24;
+/** How far down the sidebar's foot field it takes to become opaque, as a share of its height. */
+const FOOT_RISE = 0.66;
 /** The clear ellipse round a form on chrome surfaces (full axes in CSS px), then opaque beyond the outer one. */
 const FORM_INNER = [480, 360] as const;
 const FORM_OUTER = [760, 560] as const;
 
 /** The mask at a point in CSS px, from 0 (clear) to 1 (opaque) (spec 5.2). */
 export function maskAt(m: MaskInput, x: number, y: number): number {
+  // The sidebar's foot: clear at its top edge, rising to opaque over its lower third.
+  if (m.surface === 'foot') return clamp01(y / (m.height * FOOT_RISE));
   if (m.surface === 'band' || m.surface === 'empty') {
     const corner = clamp01((CORNER_FAR - Math.hypot(m.width - x, y)) / (CORNER_FAR - CORNER_NEAR));
     if (corner === 0) return 0;
@@ -151,6 +159,14 @@ export function origin(compositionWidth: number): [number, number] {
   return [compositionWidth + 120, -80];
 }
 
+/**
+ * The sidebar's foot rings round a point beyond its bottom right instead, so the print rises from the corner the
+ * account row sits in, and reaches further, as the field is narrow.
+ */
+export function footOrigin(width: number, height: number): [number, number] {
+  return [width + 40, height + 60];
+}
+
 export function layoutField(input: FieldInput): Field {
   const k = input.k > 0 ? input.k : 1;
   const cd = cellSize(k);
@@ -158,8 +174,9 @@ export function layoutField(input: FieldInput): Field {
   const rows = Math.max(0, Math.ceil((input.height * k) / cd));
   const seed = input.seed ?? 7;
   const W = input.compositionWidth ?? input.width;
-  const [ox, oy] = origin(W);
-  const reach = 0.9 * Math.max(W, input.height);
+  const foot = input.surface === 'foot';
+  const [ox, oy] = foot ? footOrigin(W, input.height) : origin(W);
+  const reach = (foot ? 1.5 : 0.9) * Math.max(W, input.height);
   const n = cols * rows;
   const r = new Float32Array(n);
   const b = new Float32Array(n);

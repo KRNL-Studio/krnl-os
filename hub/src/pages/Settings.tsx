@@ -2,12 +2,13 @@ import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Navigate, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Copy, KeyRound, Monitor, Moon, MonitorSmartphone, Plus, Sun, Trash2, UserCog, UserMinus, UserPlus, UserRoundCog } from 'lucide-react';
+import { Cloud, Copy, KeyRound, Monitor, Moon, MonitorSmartphone, Plus, Sun, Trash2, UserCog, UserMinus, UserPlus, UserRoundCog } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import type { FunctionReturnType } from 'convex/server';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
@@ -29,6 +30,7 @@ import { Avatar } from '@/shell/Avatar';
 import { InviteDialog } from '@/shell/InviteDialog';
 import { PermsEditor } from '@/shell/PermsEditor';
 import { useLocality } from '@/shell/locality';
+import { useHomeChoices } from '@/homes/HomeSwitcher';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { confirmAction } from '@/lib/confirm';
 import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/shell/access';
@@ -40,6 +42,7 @@ import { WorkspaceRules } from '@/rules/WorkingRules';
 import { DeleteAccount, DeleteWorkspace } from '@/pages/SettingsDeletion';
 import { ConnectDevice } from '@/agents/ConnectDevice';
 import { errorText } from '@/lib/errors';
+import { isMac } from '@/lib/keys';
 import { useTheme } from '@/lib/theme';
 import { useTexture, type Texture } from '@/lib/texture';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -61,13 +64,15 @@ type Workspace = ReturnType<typeof useWorkspace>;
 
 /**
  * The workspace's settings tabs, in order. Their keys are the old addresses, so links keep working ('agents' is
- * Devices). A local workspace is one person: no Members and no invite codes (spec 4.2).
+ * Devices). A local workspace is one person: no Members and no invite codes, and Sharing in their place says so and
+ * offers KRNL Cloud (spec 4.2).
  */
 export function settingsTabs(w: Workspace, local: boolean): SettingsTab[] {
   const admin = isAdmin(w);
   return [
     { key: 'general', label: 'General', show: true },
     { key: 'members', label: 'Members', show: !local },
+    { key: 'sharing', label: 'Sharing', show: local },
     { key: 'rules', label: 'Working rules', show: true },
     { key: 'codes', label: 'Invite codes', show: admin && !local },
     { key: 'agents', label: 'Devices', show: admin },
@@ -117,6 +122,7 @@ export function Settings() {
       <SettingsFrame title={current.label} nav={<SettingsNav tabs={tabs} current={key} hrefOf={hrefOf} label="Settings sections" />}>
         {key === 'general' && <General local={local} />}
         {key === 'members' && <Members onInvite={() => setDialog('invite')} />}
+        {key === 'sharing' && <Sharing />}
         {key === 'rules' && <WorkspaceRules />}
         {key === 'codes' && <Codes onNew={() => setDialog('invite')} />}
         {key === 'agents' && <Keys onConnect={() => setDialog('device')} />}
@@ -125,6 +131,39 @@ export function Settings() {
       </SettingsFrame>
       {!local && <InviteDialog open={dialog === 'invite'} onOpenChange={(o) => setDialog(o ? 'invite' : null)} />}
       {dialog === 'device' && <ConnectDevice onClose={() => setDialog(null)} />}
+    </>
+  );
+}
+
+/* ---------- Sharing ---------- */
+
+/**
+ * A local workspace's Sharing tab (spec 4.2): it is one person's, on this computer, so there is no one to invite.
+ * The way to work with others is a KRNL Cloud home, with a workspace of its own: nothing here moves over, so the
+ * copy never says it does.
+ */
+export function Sharing() {
+  const homes = useHomeChoices();
+  const where = isMac ? 'this Mac' : 'this computer';
+  return (
+    <>
+      <Card variant="padded" data-slot="sharing-card" className="max-w-130">
+        <h2 className="type-section">Just you, on {where}</h2>
+        <p className="mt-1 text-sm text-muted-foreground">
+          This workspace lives on {where} and only you can open it. To work with other people, add a KRNL Cloud home and
+          make a workspace there. This one stays here, and nothing in it moves over.
+        </p>
+        {homes && (
+          <div className="mt-4 flex items-center gap-2">
+            <Button variant="primary" size="sm" onClick={() => homes.add('cloud')}>
+              <Cloud aria-hidden />
+              Set up KRNL Cloud
+            </Button>
+          </div>
+        )}
+      </Card>
+      <p className="mt-3 text-sm text-subtle-foreground">Agents keep their own access. Manage it in Devices.</p>
+      {homes?.dialogs}
     </>
   );
 }
@@ -178,7 +217,7 @@ function General({ local }: { local: boolean }) {
         <SettingsRow title="Theme" description="Follow the system, or stay light or dark" wide>
           <SegmentedControl aria-label="Theme" value={theme ?? 'system'} onValueChange={(v) => setTheme(v)} items={THEMES} block={phone} />
         </SettingsRow>
-        <SettingsRow title="Texture" description="The faint print on home and empty pages" wide>
+        <SettingsRow title="Texture" description="The faint print on the Inbox, empty pages and the sidebar" wide>
           <SegmentedControl aria-label="Texture" value={texture} onValueChange={setTexture} items={TEXTURES} block={phone} />
         </SettingsRow>
       </SettingsGroup>

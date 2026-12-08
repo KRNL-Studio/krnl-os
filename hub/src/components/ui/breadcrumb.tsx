@@ -52,7 +52,19 @@ function CrumbFace({ crumb }: { crumb: Crumb }) {
  * `headless` is for pages whose heading is in the body: no h1 is made. Every crumb with `to` is a link, except the
  * last one, which is the current page.
  */
-export function Breadcrumb({ items, className, headless }: { items: Crumb[]; className?: string; headless?: boolean }) {
+export function Breadcrumb({
+  items,
+  className,
+  headless,
+  tabbed,
+}: {
+  items: Crumb[];
+  className?: string;
+  headless?: boolean;
+  /** The page has project tabs that name it: from 768 px the last crumb is said only to a screen reader, and the
+   *  project's name before it reads as the title. */
+  tabbed?: boolean;
+}) {
   const last = items.length - 1;
   const whole = !!items[last]?.whole;
   const parent = last > 0 ? items[last - 1] : undefined;
@@ -84,6 +96,7 @@ export function Breadcrumb({ items, className, headless }: { items: Crumb[]; cla
                 isLast ? (whole ? 'shrink-0' : 'min-w-0 shrink') : whole && i === last - 1 ? 'min-w-0 shrink' : 'shrink-0',
                 // A phone keeps the title only: the back arrow above stands for the parents.
                 !isLast && 'max-md:hidden',
+                tabbed && isLast && 'md:sr-only',
               )}
             >
               {i > 0 && (
@@ -101,7 +114,10 @@ export function Breadcrumb({ items, className, headless }: { items: Crumb[]; cla
               ) : c.to && !isLast ? (
                 <Link
                   to={c.to}
-                  className="flex h-7 min-w-0 items-center gap-2 rounded-md px-2 text-subtle-foreground transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:text-foreground hover:duration-0"
+                  className={cn(
+                    'flex h-7 min-w-0 items-center gap-2 rounded-md px-2 text-subtle-foreground transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:text-foreground hover:duration-0',
+                    tabbed && i === last - 1 && 'md:font-medium md:text-foreground',
+                  )}
                 >
                   <CrumbFace crumb={c} />
                 </Link>

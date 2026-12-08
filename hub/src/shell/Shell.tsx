@@ -7,11 +7,9 @@ import {
   Bot,
   Check,
   ChevronDown,
-  ChevronRight,
   CircleDot,
   FileText,
   Hash,
-  History,
   Inbox as InboxIcon,
   Keyboard,
   KeyRound,
@@ -39,9 +37,6 @@ import {
   SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
-  SidebarMenuSub,
-  SidebarMenuSubButton,
-  SidebarMenuSubItem,
   SidebarProvider,
   useSidebar,
 } from '@/components/ui/sidebar';
@@ -57,7 +52,6 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Button } from '@/components/ui/button';
 import { Hint, ShortcutKeys } from '@/components/Hint';
 import { CrumbMark } from '@/components/ui/breadcrumb';
@@ -69,11 +63,12 @@ import { InviteDialog } from './InviteDialog';
 import { ClosingBanner } from './ClosingBanner';
 import { Avatar } from './Avatar';
 import { Logo } from './Logo';
-import { prefetchFor, prefetchRoute } from '@/lib/prefetch';
+import { prefetchRoute } from '@/lib/prefetch';
+import { TextureField } from '@/components/texture/TextureField';
 import { PanelBoundary } from './PanelBoundary';
 import { SkipLink } from './SkipLink';
 import { MAIN_ID } from './skipTarget';
-import { listedProjects, navActive, offersAgents, offersKnowledge, projectNav } from './projectPages';
+import { listedProjects, navActive, offersAgents, offersKnowledge } from './projectPages';
 import { ProjectsEmpty } from './ProjectsEmpty';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
@@ -81,7 +76,7 @@ import { modalOpen, modifierShortcut, pageKey } from '@/lib/keys';
 import { looksLikeId } from '@/lib/ids';
 import { useTexture, type Texture } from '@/lib/texture';
 import { ShortcutSheet } from './ShortcutSheet';
-import { listenForDesktopMenu, rememberDesktopPlace, useSidebarBranch } from '@/lib/desktopNavigation';
+import { listenForDesktopMenu, rememberDesktopPlace } from '@/lib/desktopNavigation';
 import { useDockSwitcher, useHomesContext } from '@/homes/context';
 import { homeLabel, OtherHomeItems, useHomeChoices } from '@/homes/HomeSwitcher';
 import { useLocality } from './locality';
@@ -258,7 +253,6 @@ export function AppSidebar({ data }: { data: WorkspaceData }) {
               {general && <NavItem to={`${base}/chat/${general._id}`} icon={Hash} label="Chat" />}
               {offersKnowledge(data) && <NavItem to={`${base}/docs`} icon={FileText} label="Knowledge" />}
               {offersAgents(data) && <NavItem to={`${base}/agents`} icon={Bot} label="Agents" />}
-              <NavItem to={`${base}/history`} icon={History} label="History" />
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
@@ -282,8 +276,8 @@ export function AppSidebar({ data }: { data: WorkspaceData }) {
           </div>
           <SidebarGroupContent>
             <SidebarMenu>
-              {projects.map(({ project, perms }) => (
-                <ProjectItem key={project._id} base={base} project={project} perms={perms} />
+              {projects.map(({ project }) => (
+                <ProjectItem key={project._id} base={base} project={project} />
               ))}
               <ProjectsEmpty w={data} />
             </SidebarMenu>
@@ -291,6 +285,8 @@ export function AppSidebar({ data }: { data: WorkspaceData }) {
         </SidebarGroup>
       </SidebarContent>
 
+      {/* The print at the sidebar's foot (spec 5.2): under everything, rising from the account row's corner. */}
+      <TextureField surface="foot" className="absolute inset-x-0 bottom-0 h-56" style={{ zIndex: -1 }} />
       <SidebarFooter className="px-2 pt-2 pb-2">
         <UserRow data={data} />
       </SidebarFooter>
@@ -368,73 +364,31 @@ function NavItem({ to, icon: Icon, label, badge }: { to: string; icon: typeof In
 }
 
 /**
- * One project (spec 4.2): a 28 px row with its 8 px mark and name, which opens the Overview. The chevron (on hover,
- * always on touch) shows four sub-links: Issues, Chat, Knowledge and Boards. Set-up tools, folders, rules and the
- * archive are not here: they live in project settings, the project's "⋯" menu and the command menu. A doc dropped
- * on the row leaves its folder.
+ * One project (spec 4.2): a 28 px row with its 8 px mark and name, which opens the Overview and stays lit on every
+ * page of the project. The project's own pages (Overview, Issues, Chat, Knowledge, Boards) are tabs in its page
+ * header (ProjectTabs), so the sidebar keeps one row per project. Set-up tools, folders, rules and the archive live
+ * in project settings, the project's "⋯" menu and the command menu. A doc dropped on the row leaves its folder.
  */
-function ProjectItem({
-  base,
-  project,
-  perms,
-}: {
-  base: string;
-  project: WorkspaceData['projects'][number]['project'];
-  perms: WorkspaceData['projects'][number]['perms'];
-}) {
+function ProjectItem({ base, project }: { base: string; project: WorkspaceData['projects'][number]['project'] }) {
   const { pathname } = useLocation();
   const root = `${base}/p/${project._id}`;
   const here = pathname === root || pathname.startsWith(root + '/');
-  const [open, setOpen] = useSidebarBranch('project', project._id, here);
-  const links = projectNav(root, perms);
   const drop = useDropInto(project._id, null);
   return (
-    <Collapsible open={open} onOpenChange={setOpen} render={<SidebarMenuItem />}>
-      <div {...drop.props} data-slot="sidebar-project" className="group/project relative flex items-center">
+    <SidebarMenuItem>
+      <div {...drop.props} data-slot="sidebar-project" className="relative flex items-center">
         <SidebarMenuButton
-          isActive={pathname === root}
-          className={cn('pr-8', drop.over && 'bg-fill-selected ring-1 ring-border-strong')}
-          render={<NavLink to={root} end onPointerEnter={() => prefetchRoute(root)} onFocus={() => prefetchRoute(root)} />}
+          isActive={here}
+          className={cn(drop.over && 'bg-fill-selected ring-1 ring-border-strong')}
+          render={<NavLink to={root} onPointerEnter={() => prefetchRoute(root)} onFocus={() => prefetchRoute(root)} />}
         >
           <span className="grid size-4 shrink-0 place-items-center max-md:size-5" aria-hidden>
             <CrumbMark colour={project.color} />
           </span>
           <span className="truncate">{project.name}</span>
         </SidebarMenuButton>
-        {links.length > 0 && (
-          <CollapsibleTrigger
-            aria-label={`${open ? 'Hide' : 'Show'} ${project.name} pages`}
-            className={cn(
-              'group/chevron absolute top-1/2 right-0.5 flex size-6 -translate-y-1/2 items-center justify-center rounded-md text-faint-foreground transition-opacity hover:bg-fill-hover hover:text-foreground hover:duration-0 max-md:size-11',
-              'opacity-0 group-hover/project:opacity-100 focus-visible:opacity-100 max-md:opacity-100 [@media(pointer:coarse)]:opacity-100',
-            )}
-          >
-            <ChevronRight className="size-3.5 transition-transform duration-(--dur-base) group-data-[panel-open]/chevron:rotate-90" aria-hidden />
-          </CollapsibleTrigger>
-        )}
       </div>
-      <CollapsibleContent>
-        <SidebarMenuSub>
-          {links.map((t) => (
-            <SidebarMenuSubItem key={t.key}>
-              <SidebarMenuSubButton
-                isActive={navActive(pathname, t.to)}
-                render={
-                  <NavLink
-                    to={t.to}
-                    onPointerEnter={() => (prefetchFor[t.key] ?? prefetchRoute)(t.to)}
-                    onFocus={() => (prefetchFor[t.key] ?? prefetchRoute)(t.to)}
-                  />
-                }
-              >
-                <t.icon aria-hidden />
-                <span>{t.label}</span>
-              </SidebarMenuSubButton>
-            </SidebarMenuSubItem>
-          ))}
-        </SidebarMenuSub>
-      </CollapsibleContent>
-    </Collapsible>
+    </SidebarMenuItem>
   );
 }
 

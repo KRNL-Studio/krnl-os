@@ -108,10 +108,15 @@ test('the greeting band names the person, and says nothing needs them when the l
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
-  act(() => root!.render(createElement(Greeting, { name: 'Ada', empty: false })));
+  const now = new Date(2026, 11, 8, 10);
+  act(() => root!.render(createElement(Greeting, { name: 'Ada', empty: false, now })));
   const band = host.querySelector('[data-slot=inbox-greeting]')!;
-  expect(band.textContent).toMatch(/^(Up late|Good (morning|afternoon|evening)), Ada$/);
-  expect(band.className).toContain('h-30');
+  // The day in the mono label, then the greeting as the title (spec 10.12).
+  expect(band.querySelector('[data-slot=inbox-date]')?.textContent).toBe('Tue 8 Dec');
+  expect(band.querySelector('[data-slot=inbox-date]')?.className).toContain('font-mono');
+  expect(band.querySelector('[data-slot=inbox-date]')?.className).not.toMatch(/accent|brand|primary/);
+  expect(band.querySelector('.type-title')?.textContent).toMatch(/^(Up late|Good (morning|afternoon|evening)), Ada$/);
+  expect(band.className).toContain('h-36');
   act(() => root!.render(createElement(Greeting, { name: 'Ada Lovelace', empty: true })));
   const empty = host.querySelector('[data-slot=inbox-greeting]')!;
   expect(empty.textContent).toContain('Nothing needs you');

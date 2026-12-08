@@ -153,8 +153,11 @@ Orange may appear **only** on:
 3. **One `attention` button** that answers a waiting item ("Answer", "Review", "Accept"): shown on the hovered
    or keyboard-current row only; other waiting rows show the dot alone. On a record page (an issue waiting on
    your review) the header may show it once.
-4. **The brand mark** (`Logo`, cold start). Never the texture or the agent glyph.
-5. **User content**: charts (`--chart-1`), a database select option or board note the user chose as orange.
+4. **The brand mark** (`Logo`, cold start). Never the agent glyph.
+5. **The signature print** (decision 14): the texture on the Inbox band, full-panel empties and the sidebar's
+   foot is drawn in amber (`--texture-ink-accent`), as ink in the print at low opacity. Never as a fill, text,
+   underline or icon. Sign-in and cold start keep the grey ink.
+6. **User content**: charts (`--chart-1`), a database select option or board note the user chose as orange.
 
 Everything else is neutral:
 - `Button variant="primary"` (was `default`) is **ink**: fill `--foreground`, text `--background`, hover fill
@@ -687,14 +690,22 @@ with a "+" on hover (always on touch). From top:
    workspaces with a check on the current one; in the desktop window, the **homes** as groups ("This Mac" or
    "This computer", then each remote home with its host icon), replacing the separate `HomeSwitcher` row;
    "Create a workspace"; hosted only, "Join with a code" and "Invite people".
-3. **Personal nav**: Inbox (count per 2.4), My issues, Chat (to #general; label "Chat"), Knowledge, Agents
-   (icon becomes the running agent glyph while any run is live, 5.7), History. 12 px gap below.
-4. **Projects**: each project is one 28 px row: gutter, 8 px mark, name. The name opens Overview; the chevron
-   (hover only on desktop, always on touch) expands four sub-links indented 20 px: Issues, Chat, Knowledge,
-   Boards. Folders, Product docs, Releases, Dev mode, Changelog, Rules and Archive are not in the sidebar.
-   Set-up tools live in project settings > Tools, the project "⋯" menu and the command menu. Dropping a doc on
-   a project row moves it out of its folder (`onDropRef`).
-5. **Footer**: one 32 px row: Avatar sm + name 13/500 text-2 + a 28 px Settings icon. Avatar menu `md`:
+3. **Personal nav**: five links: Inbox (count per 2.4), My issues, Chat (to #general; label "Chat"), Knowledge,
+   Agents (icon becomes the running agent glyph while any run is live, 5.7). History is a "History" ghost button
+   in the Agents header, and stays in the command menu (G H). 12 px gap below. (Decision 15.)
+4. **Projects**: each project is one 28 px row: gutter, 8 px mark, name, with no chevron and no sub-links. The
+   row opens Overview and stays active on every page of the project. A project's own pages are **tabs in its
+   page header** (`shell/ProjectTabs.tsx`), after the project's name: Overview, Issues, Chat, Knowledge, Boards,
+   as far as the person may see them; 13/400 text-3, the current one 13/500 text-1 with a 2 px ink line on the
+   header's foot. They show on those five pages only (any chat channel counts as Chat); an issue, a doc or
+   settings keep the trail alone. A last crumb that only repeats the tab's name is kept for screen readers and
+   phones, and hidden from 768 px. Below 768 px there are no tabs: the trail's back arrow and the command menu
+   reach every page. Folders, Product docs, Releases, Dev mode, Changelog, Rules and Archive are not tabs: set-up
+   tools live in project settings > Tools, the project "⋯" menu and the command menu. Dropping a doc on a
+   project row moves it out of its folder (`onDropRef`).
+5. **Foot print**: the signature print (5.2) rises behind the bottom 224 px of the sidebar, under the projects
+   and the footer.
+6. **Footer**: one 32 px row: Avatar sm + name 13/500 text-2 + a 28 px Settings icon. Avatar menu `md`:
    Settings, Connections, Keyboard shortcuts (?), Theme (System, Light, Dark), Texture (None, Dither, Grain),
    hosted only Sign out.
 
@@ -703,7 +714,11 @@ invite codes (Welcome, menus, Settings tab), Members tab, guest roles and permis
 folders, presence avatars and Sign out. One hook: `useLocality(): 'local' | 'hosted'` in `shell/locality.ts`
 from `__KRNL_LOCAL__` and the active home. The legacy backend always reads as hosted. Agents are paired in a
 local workspace through Settings > Devices > "Connect a device" (`agents/ConnectDevice.tsx`) and the Agents
-empty state; neither uses Invite.
+empty state; neither uses Invite. In place of Members, a local workspace's Settings has a **Sharing** tab: one
+card, "Just you, on this Mac" ("this computer" elsewhere), saying that only you can open it and that working
+with others means adding a KRNL Cloud home and making a workspace there, with a "Set up KRNL Cloud" button that
+opens Add Remote Home on KRNL Cloud. Nothing moves from a local workspace to Cloud, so the copy never says it
+does.
 
 ### 4.3 The inset panel
 
@@ -769,14 +784,17 @@ on chrome pages), the same ridge field and the same masks, so every appearance l
 
 | Surface | Region | Mask (distances in CSS px) |
 |---|---|---|
-| Inbox greeting band | the band (120 or 200 px, 7), full panel width | opaque within 280 px of the band's top-right corner, clear beyond 640 px, and a linear fade to 0 over the band's last 64 px |
+| Inbox greeting band | the band (144 or 200 px, 7), full panel width | opaque within 280 px of the band's top-right corner, clear beyond 640 px, and a linear fade to 0 over the band's last 64 px |
 | Full-panel Empty | the panel body from its top edge to 160 px above the Empty line | as the Inbox band, plus a linear fade to 0 over the last 64 px above that limit |
 | First run, Welcome, Terms, sign-in, Join, account closing, MCP review | the whole chrome-ground window | clear inside a 480 x 360 ellipse centred on the form, opaque beyond 760 x 560, linear between |
 | Cold-start screen | full window | as first run |
+| Sidebar foot | the bottom 224 px of the sidebar, full width, behind its content | clear at the top edge, rising linearly to opaque over the top two thirds; the field rings round a point beyond the bottom right, `(W + 40, H + 60)`, with reach `1.5 * max(W, H)` |
 
 An `Empty` inside a section (a small empty list in a page that has other content) has no texture.
 Never: behind a list row, table, form field, setting, menu, dialog, palette, toast, chat, doc text, issue
-page, board canvas, sidebar or header; never below 768 px except first run (static there).
+page, board canvas, header, or the sidebar above its foot; never below 768 px except first run (static there).
+The Inbox band, full-panel empties and the sidebar foot print in amber (`--texture-ink-accent`, 2.4); the chrome
+surfaces print in grey (`--texture-ink`).
 
 ### 5.3 Algorithm (original: a line screen on our own ridges)
 
@@ -1208,7 +1226,8 @@ Against after-pictures (1440 light and dark, 1024, 390) and the code on `ui/over
     empty reservation.
 13. Dragging empty title row or header space moves the window; double-click zooms; buttons do not drag.
 14. Linux, browser and full screen show no empty reservation; Linux and browser show the mark.
-15. A project in the sidebar shows exactly four sub-links (Issues, Chat, Knowledge, Boards).
+15. A project in the sidebar is one row with no sub-links; its page header shows the tabs Overview, Issues, Chat,
+    Knowledge and Boards, as far as the person may see them (decision 15).
 16. No working screen links to a "not set up" page; Releases and Changelog have different icons.
 17. In a local workspace the words Invite, Members, room, guest and Sign out appear nowhere, and Devices >
     Connect a device pairs an agent.
@@ -1293,6 +1312,16 @@ Against after-pictures (1440 light and dark, 1024, 390) and the code on `ui/over
 10. **Filter.** A Popover with cmdk, not a Menu, because Base UI's Menu fights a text field.
 11. **Wave order.** A contracts PR (2.0) and two steps in wave 2 remove the hidden dependencies; lint rules start
     in 2.0 on an allow-list; databases run alongside screens.
-12. **Inbox greeting.** Kept as the named exception to 4.4, but small (120 px, 15/500) while there is work and
-    full size only as the empty state.
+12. **Inbox greeting.** Kept as the named exception to 4.4. Revised by decision 14: 144 px while there is work,
+    with the day in an 11/500 mono label (text-3, never orange) over the greeting as a 20/600
+    title; 200 px as the empty state, adding "Nothing needs you".
 13. **Weights in dark.** Not decided from words: wave 1 renders both and the coordinator picks from the picture.
+14. **Dither signature (8 Dec 2026).** From the design options, Rohit picked look B: the print becomes the brand
+    signature. It is amber in three places (the Inbox band, full-panel empties and the sidebar's foot, 2.4 and
+    5.2), a little stronger than before, and the Inbox greeting grows a mono date line (12). Orange keeps its
+    meaning everywhere else: the print is ink, never a fill, text or control. The darker canvas in the option's
+    picture is not part of this change; the panel and chrome grounds stay as in 2.1.
+15. **Project tabs (8 Dec 2026).** Rohit picked sidebar option A: a project's Issues, Chat, Knowledge and Boards
+    leave the sidebar and become tabs in the project's page header (4.2), so the sidebar holds five workspace
+    links and one row per project. History moves into the Agents header. Local workspaces swap Members for a
+    Sharing tab that points to KRNL Cloud (4.2, option B of the single-user choice).

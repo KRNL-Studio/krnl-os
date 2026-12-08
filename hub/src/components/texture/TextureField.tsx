@@ -18,7 +18,7 @@ import {
 
 /**
  * The texture field (docs/design/kernel-ui-spec.md 5): broken fingerprint ridges in 3 px cells, on the Inbox band,
- * full-panel empties, first run and cold start only. Canvas 2D, no worker, no WebGL, nothing fetched.
+ * full-panel empties and the sidebar's foot in amber, and on first run and cold start in grey. Nowhere else. Canvas 2D, no worker, no WebGL, nothing fetched.
  *
  * It follows the per-device setting (None, Dither, Grain). None mounts nothing. Grain draws once. Dither drifts one
  * cell outwards every 1.6 s and draws nothing in between; it stops while the page is hidden, the window is blurred,
@@ -254,7 +254,13 @@ export function TextureField({ surface, clearFrom, texture: forced, still, class
 
   if (texture === 'none') return null;
   const opacity =
-    texture === 'grain' ? 'var(--grain-opacity)' : isChrome(surface) ? 'var(--texture-opacity-chrome)' : 'var(--texture-opacity)';
+    texture === 'grain'
+      ? 'var(--grain-opacity)'
+      : surface === 'foot'
+        ? 'var(--texture-opacity-foot)'
+        : isChrome(surface)
+          ? 'var(--texture-opacity-chrome)'
+          : 'var(--texture-opacity)';
   return (
     <div
       ref={wrap}

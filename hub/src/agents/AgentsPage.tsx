@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { useSearchParams } from 'react-router';
-import { Laptop, Play, Plus } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router';
+import { History, Laptop, Play, Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -134,8 +134,23 @@ export function AgentsPage() {
   const recent = allRecent ? sections.recent : sections.recent.slice(0, RECENT_SHOWN);
   const nothing = !loading && !agents.length && !runs.length && !waiting.length;
 
+  // History (your own Claude Code, Codex and chat-export sessions) lives here rather than in the sidebar (spec 4.2).
+  const history = (
+    <Hint label={mobile ? 'History' : undefined}>
+      <Button
+        variant="ghost"
+        size={mobile ? 'icon-sm' : 'sm'}
+        aria-label={mobile ? 'History' : undefined}
+        render={<Link to={`/w/${w.workspace._id}/history`} />}
+      >
+        <History aria-hidden />
+        {!mobile && 'History'}
+      </Button>
+    </Hint>
+  );
   const actions = (
     <>
+      {history}
       {admin && (
         <Hint label="Connect a device">
           <Button
@@ -183,7 +198,7 @@ export function AgentsPage() {
   return (
     <>
       {/* With nothing at all the Empty's one action is the page: the header keeps no duplicate of it. */}
-      <PageHeader trail={[{ label: 'Agents' }]} actions={nothing ? undefined : actions} />
+      <PageHeader trail={[{ label: 'Agents' }]} actions={nothing ? history : actions} />
       {nothing ? (
         <Empty
           line="No devices connected"

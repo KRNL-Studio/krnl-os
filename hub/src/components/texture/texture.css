@@ -1,5 +1,11 @@
 /* The texture and the cell language (docs/design/kernel-ui-spec.md 5). Owner: 2g. */
 
+/* The signature surfaces print in amber (spec 2.4, 5.3): the Inbox band, full-panel empties and the sidebar's foot.
+   Sign-in and cold start keep the grey ink. TextureField reads the ink from its own wrapper. */
+.texture-field:is([data-texture-field='band'], [data-texture-field='empty'], [data-texture-field='foot']) {
+  --texture-ink: var(--texture-ink-accent);
+}
+
 /* The panel fields are absent below 768 px (5.2); chrome fields stay, still. */
 @media (max-width: 767px) {
   .texture-field-panel { display: none; }

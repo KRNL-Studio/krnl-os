@@ -40,8 +40,10 @@ test('a hosted admin sees every workspace tab, in order', () => {
   expect(settingsTabs(as('owner'), false).find((t) => t.key === 'codes')?.label).toBe('Invite codes');
 });
 
-test('a local workspace has no members and no invite codes', () => {
-  expect(keys(settingsTabs(as('owner'), true))).toEqual(['general', 'rules', 'agents', 'archive', 'export']);
+test('a local workspace has Sharing in place of members and invite codes', () => {
+  expect(keys(settingsTabs(as('owner'), true))).toEqual(['general', 'sharing', 'rules', 'agents', 'archive', 'export']);
+  // Hosted, there is no Sharing tab: Members does that job.
+  expect(keys(settingsTabs(as('owner'), false))).not.toContain('sharing');
 });
 
 test('a member sees no admin tabs', () => {

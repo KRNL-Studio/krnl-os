@@ -14,7 +14,9 @@ vi.mock('../src/backend/react', () => ({
 }));
 vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
-vi.mock('../src/shell/workspace', () => ({
+vi.mock('../src/shell/workspace', async (real) => ({
+  // The real context, empty, so a page header can ask for project tabs and find none.
+  ...(await real<typeof import('../src/shell/workspace')>()),
   useWorkspace: () => ({ workspace: { _id: 'w1' }, me: { _id: 'm1', kind: 'human' }, projects: [] }),
   atLeast: () => true,
 }));
