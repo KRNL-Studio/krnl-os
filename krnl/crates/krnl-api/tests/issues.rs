@@ -450,6 +450,9 @@ async fn arguments_are_checked_as_the_validators_check_them() {
     bad("query", "issues:children", json!({ "issueId": project })).await;
     bad("query", "issues:parentChoices", json!({ "issueId": id, "extra": 1 })).await;
     bad("query", "issues:descriptionHistory", json!({})).await;
+    bad("query", "issues:keys", json!({ "workspaceId": project, "keys": ["LAU-1"] })).await;
+    bad("query", "issues:keys", json!({ "workspaceId": ws, "keys": "LAU-1" })).await;
+    bad("query", "issues:keys", json!({ "workspaceId": ws, "keys": [], "extra": 1 })).await;
     // Nothing above changed the issue.
     assert!(l.lines(&id).await.is_empty());
 }
