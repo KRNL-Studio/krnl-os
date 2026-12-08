@@ -12,7 +12,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { isMac } from '@/lib/keys';
 import { cn } from '@/lib/utils';
-import { AddHomeDialog } from './AddHomeDialog';
+import { AddHomeDialog, type AddHost } from './AddHomeDialog';
 import { homesEnabled } from './connection';
 import { switchHome, useDockSwitcher, useHomeList, useHomesContext } from './context';
 import { HostBadge, StatusDot } from './HomeBadge';
@@ -40,7 +40,8 @@ export function useHomeChoices(): null | {
   homes: readonly WorkspaceHome[];
   statuses: Record<string, HomeStatus>;
   open: (id: string) => void;
-  add: () => void;
+  /** Opens Add Remote Home, with KRNL Cloud chosen when `host` says so. */
+  add: (host?: AddHost) => void;
   manage: () => void;
   dialogs: ReactNode;
 } {
@@ -53,7 +54,8 @@ function useChoices(ctx: Ctx | null) {
   const registry = ctx?.registry;
   const homes = useHomeList(registry ?? EMPTY_REGISTRY);
   const statuses = useHomeStatuses(ctx ? homes : NO_HOMES, ctx?.env.bridge ?? null);
-  const [adding, setAdding] = useState(false);
+  // The host the dialog opens on, or false while it is closed.
+  const [adding, setAdding] = useState<AddHost | false>(false);
   const [managing, setManaging] = useState(false);
   if (!ctx) return null;
   const { env, home: current } = ctx;
@@ -62,13 +64,14 @@ function useChoices(ctx: Ctx | null) {
     homes,
     statuses,
     open: (id: string) => switchHome(ctx.registry, id),
-    add: () => setAdding(true),
+    add: (host?: AddHost) => setAdding(host === 'cloud' ? 'cloud' : 'vps'),
     manage: () => setManaging(true),
     dialogs: (
       <>
         <AddHomeDialog
-          open={adding}
-          onOpenChange={setAdding}
+          open={adding !== false}
+          onOpenChange={(o) => setAdding(o ? (adding === false ? 'vps' : adding) : false)}
+          host={adding === false ? 'vps' : adding}
           registry={ctx.registry}
           env={env}
           onAdded={(h) => switchHome(ctx.registry, h.id)}
@@ -109,7 +112,7 @@ export function OtherHomeItems({ choices }: { choices: NonNullable<ReturnType<ty
           })}
         </DropdownMenuGroup>
       )}
-      <DropdownMenuItem onClick={choices.add}>
+      <DropdownMenuItem onClick={() => choices.add()}>
         <Plus aria-hidden /> Add a remote home
       </DropdownMenuItem>
       <DropdownMenuItem onClick={choices.manage}>
@@ -174,7 +177,7 @@ function Switcher({ className, ctx }: { className?: string; ctx: Ctx }) {
             ))}
           </DropdownMenuGroup>
           <DropdownMenuSeparator />
-          <DropdownMenuItem onClick={choices.add}>
+          <DropdownMenuItem onClick={() => choices.add()}>
             <Plus aria-hidden /> Add remote home (VPS / Cloud)
           </DropdownMenuItem>
           <DropdownMenuItem onClick={choices.manage}>

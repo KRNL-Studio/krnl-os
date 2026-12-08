@@ -1,4 +1,4 @@
-// The pages of a project, which of them the sidebar lists, and who is offered each one.
+// The pages of a project, which of them are its header tabs, and who is offered each one.
 import { expect, test } from 'vitest';
 import { navActive, projectNav, projectPages, projectTools } from '../src/shell/projectPages';
 import { ALL_EDIT, NONE, type Perms } from '../convex/lib/access';
@@ -11,9 +11,9 @@ const labels = (perms: Perms) =>
 const nav = (perms: Perms) => projectNav(ROOT, perms).map((p) => p.label);
 const tools = (perms: Perms) => projectTools(ROOT, perms).map((p) => p.label);
 
-test('the sidebar shows exactly four sub-links: Issues, Chat, Knowledge, Boards', () => {
+test('after Overview, the header tabs are exactly Issues, Chat, Knowledge, Boards', () => {
   expect(nav(ALL_EDIT)).toEqual(['Issues', 'Chat', 'Knowledge', 'Boards']);
-  // The name opens the Overview, so it is not a sub-link; set-up tools never are.
+  // Overview is its own first tab; set-up tools never are tabs.
   expect(nav(ALL_EDIT)).not.toContain('Overview');
   for (const tool of ['Product docs', 'Releases', 'Dev mode', 'Changelog']) expect(nav(ALL_EDIT)).not.toContain(tool);
 });

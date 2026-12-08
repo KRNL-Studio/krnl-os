@@ -354,8 +354,12 @@
 
   /* The texture (spec 5.3): ink cells, at one opacity on the panel and another on the chrome. */
   --texture-ink: #6f6b62;
-  --texture-opacity: 0.12;
+  /* The amber of the signature surfaces (Inbox band, empties, sidebar foot): ink in the print only, never a fill or
+     text, so orange still marks only what waits on you everywhere else (spec 2.4). */
+  --texture-ink-accent: #d9661c;
+  --texture-opacity: 0.14;
   --texture-opacity-chrome: 0.12;
+  --texture-opacity-foot: 0.16;
   --grain-opacity: 0.05;
 }
 
@@ -477,8 +481,10 @@
   --glow: rgb(255 125 74 / 0.2);
 
   --texture-ink: #b8b4aa;
-  --texture-opacity: 0.1;
+  --texture-ink-accent: #ff7a2f;
+  --texture-opacity: 0.2;
   --texture-opacity-chrome: 0.08;
+  --texture-opacity-foot: 0.22;
   --grain-opacity: 0.06;
 }
 

@@ -25,6 +25,7 @@ const { RouteNotFound } = await import('../src/shell/NotFound');
 const { routeTrail } = await import('../src/shell/routeTrail');
 const { desktopPlatform, titleRow, CHROME, readFullscreen, resetTitleBarForTests } = await import('../src/shell/desktopWindow');
 const { markColour } = await import('../src/shell/projectColour');
+const { projectTabAt } = await import('../src/shell/ProjectTabs');
 
 const FULL: Perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
 
@@ -92,22 +93,31 @@ const open = async (name: RegExp | string) => {
 };
 
 describe('the sidebar', () => {
-  test('a project shows exactly four sub-links, and no set-up tools', async () => {
+  test('five workspace links, and one row per project with no sub-links or set-up tools', async () => {
     await sidebar('hosted');
-    const links = [...host.querySelectorAll('[data-slot="sidebar-menu-sub-button"]')].map((a) => a.textContent);
-    expect(links).toEqual(['Issues', 'Chat', 'Knowledge', 'Boards']);
-    for (const tool of ['Product docs', 'Releases', 'Changelog', 'Dev mode', 'Overview']) expect(host.textContent).not.toContain(tool);
-    // The workspace channel is "Chat", not "general".
-    expect([...host.querySelectorAll('[data-slot="sidebar-menu-button"]')].map((a) => a.textContent)).toContain('Chat');
+    const groups = host.querySelectorAll('[data-slot="sidebar-group"]');
+    const nav = [...groups[0].querySelectorAll('[data-slot="sidebar-menu-button"]')].map((a) => a.textContent);
+    // The workspace channel is "Chat", not "general"; History lives in the Agents header (spec 4.2).
+    expect(nav).toEqual(['Inbox', 'My issues', 'Chat', 'Knowledge', 'Agents']);
+    expect(host.querySelector('[data-slot="sidebar-menu-sub"]')).toBeNull();
+    expect(host.querySelector('[data-slot="sidebar-project"] [aria-label$="pages"]')).toBeNull();
+    for (const page of ['Issues', 'Boards', 'Product docs', 'Releases', 'Changelog', 'Dev mode', 'Overview', 'History'])
+      expect(host.textContent).not.toContain(page);
   });
 
-  test("the open project's chevron turns with its own open state", async () => {
+  test("the project's row stays lit on every page of the project", async () => {
     await sidebar('hosted');
-    const trigger = host.querySelector<HTMLElement>('[data-slot="sidebar-project"] [aria-label$="pages"]')!;
-    // The page is in the project, so its links are open, and the trigger says so to its own icon.
-    expect(trigger.hasAttribute('data-panel-open')).toBe(true);
-    expect(trigger.className).toContain('group/chevron');
-    expect(trigger.querySelector('svg')?.getAttribute('class')).toContain('group-data-[panel-open]/chevron:rotate-90');
+    const row = host.querySelector('[data-slot="sidebar-project"] [data-slot="sidebar-menu-button"]')!;
+    expect(row.getAttribute('href')).toBe('/w/w1/p/p1');
+    expect(row.getAttribute('data-active')).not.toBeNull();
+  });
+
+  test('the foot of the sidebar carries the amber print, under everything', async () => {
+    await sidebar('hosted');
+    const foot = host.querySelector<HTMLElement>('[data-texture-field="foot"]')!;
+    expect(foot).not.toBeNull();
+    expect(foot.style.zIndex).toBe('-1');
+    expect(foot.className).toContain('bottom-0');
   });
 
   test('the project mark is never orange: a stored amber shows mapped', async () => {
@@ -190,6 +200,45 @@ describe('the trail', () => {
     expect(routeTrail('/w/w1/p/p1/issues/abc', w)[0].markColour).toBe('#b45309');
     expect(routeTrail('/w/w1/docs/xyz', w).map((c) => c.label)).toEqual(['Knowledge']);
     expect(routeTrail('/w/w1/my-issues', w).map((c) => c.label)).toEqual(['My issues']);
+  });
+});
+
+describe('project tabs', () => {
+  const header = (path: string, trail: { label: string; to?: string }[], w = workspace()) =>
+    render(h(WorkspaceContext, { value: w }, h(SidebarProvider, null, h(PageHeader, { trail }))), path);
+
+  test('a project page shows Overview, Issues, Chat, Knowledge and Boards, with the current one marked', async () => {
+    await header('/w/w1/p/p1/issues', [{ label: 'Website relaunch', to: '/w/w1/p/p1' }, { label: 'Issues' }]);
+    const tabs = [...host.querySelectorAll<HTMLAnchorElement>('[data-slot="project-tabs"] a')];
+    expect(tabs.map((t) => t.textContent)).toEqual(['Overview', 'Issues', 'Chat', 'Knowledge', 'Boards']);
+    expect(tabs.map((t) => t.getAttribute('href'))).toEqual(['/w/w1/p/p1', '/w/w1/p/p1/issues', '/w/w1/p/p1/chat', '/w/w1/p/p1/docs', '/w/w1/p/p1/boards']);
+    expect(tabs.filter((t) => t.getAttribute('aria-current') === 'page').map((t) => t.textContent)).toEqual(['Issues']);
+    // The tab says the page's name, so its crumb is kept for a screen reader and a phone only; never in orange.
+    expect(host.querySelector('h1')?.textContent).toBe('Issues');
+    expect(host.querySelector('h1')?.closest('li')?.className).toContain('md:sr-only');
+    expect(host.querySelector('[data-slot="project-tabs"]')?.outerHTML).not.toMatch(/brand|primary-fill|accent/);
+  });
+
+  test('any chat channel is the Chat tab, and its channel crumb stays in view', async () => {
+    await header('/w/w1/p/p1/chat/c9', [{ label: 'Website relaunch', to: '/w/w1/p/p1' }, { label: 'Chat', to: '/w/w1/p/p1/chat' }, { label: 'design' }]);
+    expect(host.querySelector('[data-slot="project-tabs"] [aria-current="page"]')?.textContent).toBe('Chat');
+  });
+
+  test('only the tabs the person may see', async () => {
+    const w = workspace();
+    w.projects[0].perms = { ...FULL, boards: 'none', docs: 'none' };
+    await header('/w/w1/p/p1', [{ label: 'Website relaunch' }], w);
+    const tabs = [...host.querySelectorAll('[data-slot="project-tabs"] a')].map((t) => t.textContent);
+    expect(tabs).toEqual(['Overview', 'Issues', 'Chat']);
+  });
+
+  test('an issue, a doc or settings keep the trail alone', async () => {
+    for (const path of ['/w/w1/p/p1/issues/i1', '/w/w1/p/p1/docs/d1', '/w/w1/p/p1/settings', '/w/w1/inbox']) {
+      expect(projectTabAt(path)).toBeNull();
+      await header(path, [{ label: 'Website relaunch', to: '/w/w1/p/p1' }, { label: 'Page' }]);
+      expect(host.querySelector('[data-slot="project-tabs"]')).toBeNull();
+    }
+    expect(projectTabAt('/w/w1/p/p1/boards')).toEqual({ projectId: 'p1', key: 'boards' });
   });
 });
 

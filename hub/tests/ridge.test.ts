@@ -9,6 +9,7 @@ import {
   hash3,
   layoutField,
   maskAt,
+  footOrigin,
   origin,
   SPACING,
   stepState,
@@ -187,6 +188,34 @@ describe('masks', () => {
     const mid = maskAt(chrome, 720 + 310, 450);
     expect(mid).toBeGreaterThan(0.3);
     expect(mid).toBeLessThan(0.7);
+  });
+});
+
+describe('the sidebar foot', () => {
+  const foot = { surface: 'foot' as const, width: 240, height: 224 };
+
+  test('clear at its top edge, opaque over its lower third', () => {
+    expect(maskAt(foot, 120, 0)).toBe(0);
+    expect(maskAt(foot, 120, 74)).toBeCloseTo(0.5, 1);
+    expect(maskAt(foot, 120, 160)).toBe(1);
+    expect(maskAt(foot, 120, 223)).toBe(1);
+  });
+
+  test('rings round a point beyond its bottom right, so the print gathers in that corner', () => {
+    expect(footOrigin(240, 224)).toEqual([280, 284]);
+    const field = layoutField({ ...foot, k: 2 });
+    const { lit, count } = draw(field);
+    expect(count).toBeGreaterThan(0);
+    let top = 0;
+    let corner = 0;
+    for (let idx = 0; idx < lit.length; idx++) {
+      if (!lit[idx]) continue;
+      const [x, y] = centre(field, idx);
+      if (y < 40) top++;
+      if (x > 120 && y > 112) corner++;
+    }
+    expect(top).toBe(0);
+    expect(corner).toBeGreaterThan(count / 2);
   });
 });
 

@@ -21,6 +21,7 @@ import { asDesktopWindow, fakeNative, MemoryStorage, type FakeNative } from './f
 import { LocalHomeOnly } from '../LocalHomeOnly';
 import { STATUS_CHECKS_AT_ONCE } from '../status';
 import { useSaveGuard, type GuardedEditor } from '../../docs/saveGuard';
+import { Sharing } from '../../pages/Settings';
 
 vi.mock('@supabase/realtime-js', () => ({
   REALTIME_SUBSCRIBE_STATES: { SUBSCRIBED: 'SUBSCRIBED' },
@@ -641,5 +642,38 @@ describe('HomesRoot', () => {
     expect(routerHeard).toHaveBeenCalledTimes(1);
     expect(routerHeard.mock.results[0].value).toBe('/');
     expect((history.state as Record<string, unknown>)[HISTORY_HOME]).toBe('local');
+  });
+});
+
+describe("a local workspace's Sharing tab", () => {
+  test('says it is just you, never that the workspace moves, and opens Add Remote Home on KRNL Cloud', async () => {
+    const client = { close: async () => {} } as unknown as ConvexReactClient;
+    render(
+      <HomesContext.Provider value={{ registry, env, home: registry.active(), client }}>
+        <Sharing />
+      </HomesContext.Provider>,
+    );
+    await settle();
+    const card = document.querySelector<HTMLElement>('[data-slot="sharing-card"]')!;
+    expect(card.querySelector('h2')?.textContent).toMatch(/^Just you, on this (Mac|computer)$/);
+    expect(card.textContent).toContain('nothing in it moves over');
+    expect(card.textContent).not.toMatch(/Invite|Members|Sign out|room/);
+    await click(byText('Set up KRNL Cloud', 'button'));
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog).toBeTruthy();
+    // The host picker starts on KRNL Cloud, not on a VPS.
+    const host = [...dialog.querySelectorAll<HTMLElement>('button, [role="combobox"]')].find((b) =>
+      /VPS \(self-hosted\)|KRNL Cloud/.test(b.textContent ?? ''),
+    );
+    expect(host?.textContent).toContain('KRNL Cloud');
+  });
+
+  test('outside the desktop window there is no home to add, so no button', async () => {
+    undoWindow();
+    undoWindow = () => {};
+    render(<Sharing />);
+    await settle();
+    expect(document.querySelector('[data-slot="sharing-card"]')).toBeTruthy();
+    expect(byText('Set up KRNL Cloud', 'button')).toBeUndefined();
   });
 });

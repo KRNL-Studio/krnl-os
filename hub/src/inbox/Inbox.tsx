@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FocusEvent } from 'react';
 import { useQuery } from 'convex/react';
+import { format } from 'date-fns';
 import { Archive, ArchiveRestore, CheckCheck, Clock, FolderPlus, Hash, ListChecks, MailOpen, Undo2, UserPlus } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -157,7 +158,7 @@ export function Inbox() {
           </>
         }
       />
-      {tab === 'open' && <Greeting name={w.me.name.split(' ')[0]} empty={openEmpty} />}
+      {tab === 'open' && <Greeting name={w.me.name.split(' ')[0]} empty={openEmpty} open={listed ? current.length : undefined} />}
       <PageBody width="list" className={cn(tab === 'open' && 'pt-0')}>
         {loading ? (
           // The rows' tick box keeps its room at rest, and their "⋯" too, so the skeleton's avatars and times sit
@@ -215,28 +216,25 @@ export function Inbox() {
 }
 
 /**
- * The greeting band (spec 7 and 5.2), the one place the texture sits on a working screen. 120 px over the list
- * while items are open, the greeting in 15/500 text-2 16 px above the first row; 200 px when nothing is open, where
- * it is the empty state. It spans the panel, so its field composes with every other one; its text lines up with
- * the list's column.
+ * The greeting band (spec 7, 5.2 and 10.12), the one place the amber print sits on a working screen. 144 px over the
+ * list while items are open: the day and the open count in mono, then the greeting as a 20/600 title, 16 px above
+ * the first row. 200 px when nothing is open, where it is the empty state. It spans the panel, so its field composes
+ * with every other one; its text lines up with the list's column.
  */
-export function Greeting({ name, empty }: { name: string; empty: boolean }) {
+export function Greeting({ name, empty, open, now = new Date() }: { name: string; empty: boolean; open?: number; now?: Date }) {
   return (
-    <div data-slot="inbox-greeting" data-empty={empty ? '' : undefined} className={cn('relative w-full shrink-0', empty ? 'h-50' : 'h-30')}>
+    <div data-slot="inbox-greeting" data-empty={empty ? '' : undefined} className={cn('relative w-full shrink-0', empty ? 'h-50' : 'h-36')}>
       <TextureField surface="band" className="absolute inset-0" />
       <div className="relative z-1 mx-auto flex h-full w-full max-w-240 flex-col justify-end px-6 pb-4 max-md:px-4">
-        {empty ? (
-          <>
-            <p className="type-title text-foreground">
-              {greeting()}, {name}
-            </p>
-            <p className="mt-1 text-sm text-muted-foreground">Nothing needs you</p>
-          </>
-        ) : (
-          <p className="text-md font-medium text-muted-foreground">
-            {greeting()}, {name}
-          </p>
-        )}
+        {/* The day, and how many are open, in the mono label face (spec 10.12). Grey: the count is not a wait. */}
+        <p data-slot="inbox-date" className="font-mono text-2xs font-medium tracking-wider text-subtle-foreground uppercase tabular-nums">
+          {format(now, 'EEE d MMM')}
+          {open ? ` · ${open} open` : ''}
+        </p>
+        <p className="mt-1 type-title text-foreground">
+          {greeting()}, {name}
+        </p>
+        {empty && <p className="mt-1 text-sm text-muted-foreground">Nothing needs you</p>}
       </div>
     </div>
   );

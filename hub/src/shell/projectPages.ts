@@ -10,14 +10,14 @@ export type ProjectPage = {
   show: boolean;
   to: string;
   /**
-   * Where the page is listed. 'nav' pages are the project's four sidebar links. 'tool' pages are set-up tools
-   * (Product docs, Releases, Dev mode, Changelog): never in the sidebar, reached from project settings, the
-   * project's "⋯" menu and the command menu (docs/design/kernel-ui-spec.md 4.2).
+   * Where the page is listed. 'home' is the Overview and 'nav' pages are the other header tabs (ProjectTabs).
+   * 'tool' pages are set-up tools (Product docs, Releases, Dev mode, Changelog): never tabs, reached from project
+   * settings, the project's "⋯" menu and the command menu (docs/design/kernel-ui-spec.md 4.2).
    */
   place: 'home' | 'nav' | 'tool';
 };
 
-/** Every page of a project, in order, and who is offered each one. Their icons stay grey: the sidebar is quiet so
+/** Every page of a project, in order, and who is offered each one. Their icons stay grey: the chrome is quiet so
  *  that what waits on you stands out. Releases and Changelog have an icon each (spec 2.9). */
 export function projectPages(root: string, perms: Perms): ProjectPage[] {
   return [
@@ -42,8 +42,8 @@ export function projectPages(root: string, perms: Perms): ProjectPage[] {
   ];
 }
 
-/** The sub-links a project shows in the sidebar: Issues, Chat, Knowledge and Boards, as far as the person may see
- *  them. The name itself opens the Overview, so it is not repeated. */
+/** A project's working pages after its Overview: Issues, Chat, Knowledge and Boards, as far as the person may see
+ *  them. They are the project's header tabs (ProjectTabs), after Overview. */
 export const projectNav = (root: string, perms: Perms) => projectPages(root, perms).filter((p) => p.place === 'nav' && p.show);
 
 /** The set-up tools a person may open in a project. Shown only where the spec allows (settings, "⋯", command menu). */

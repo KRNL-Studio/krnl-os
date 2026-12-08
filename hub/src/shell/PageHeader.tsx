@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useInRouterContext } from 'react-router';
 import { PanelLeft } from 'lucide-react';
 import { SidebarTrigger, useOptionalSidebar } from '@/components/ui/sidebar';
 import { Button } from '@/components/ui/button';
@@ -6,6 +7,7 @@ import { Hint } from '@/components/Hint';
 import { Breadcrumb, type Crumb } from '@/components/ui/breadcrumb';
 import { cn } from '@/lib/utils';
 import { useTitleBar } from './desktopWindow';
+import { ProjectTabs, useProjectTabs } from './ProjectTabs';
 
 export type { Crumb };
 
@@ -45,8 +47,21 @@ function useScrolled() {
  * offers the way back to the sidebar. On a phone it is 52 px under the safe area, with the trail as a back arrow
  * and the title (mobile.css).
  */
-export function PageHeader({ trail, title, headless, actions, chips }: PageHeaderProps) {
+export function PageHeader(props: PageHeaderProps) {
+  // A header outside a router (a test, an embed) has no route to read, so no project tabs.
+  return useInRouterContext() ? <RoutedHeader {...props} /> : <HeaderView {...props} />;
+}
+
+/** A header on a route: on a project's tab page it carries the project's tabs (spec 4.2). */
+function RoutedHeader(props: PageHeaderProps) {
+  return <HeaderView {...props} tabs={useProjectTabs()} />;
+}
+
+function HeaderView({ trail, title, headless, actions, chips, tabs }: PageHeaderProps & { tabs?: ReturnType<typeof useProjectTabs> }) {
   const items: Crumb[] = trail?.length ? trail : [{ label: title }];
+  // With the tabs, a last crumb that only names the tab ("Issues") is said by the tab instead: it stays for a screen
+  // reader and on a phone. A last crumb that is a control (a channel switcher) stays in view.
+  const tabbed = !!tabs && items.length > 1 && typeof items[items.length - 1].label === 'string';
   const sidebar = useOptionalSidebar();
   const { platform, lights } = useTitleBar();
   const { mark, scrolled } = useScrolled();
@@ -77,7 +92,8 @@ export function PageHeader({ trail, title, headless, actions, chips }: PageHeade
             </Hint>
           )}
           {phoneMenu && <SidebarTrigger className="hidden max-md:inline-flex" aria-label="Open navigation" />}
-          <Breadcrumb items={items} headless={headless} />
+          <Breadcrumb items={items} headless={headless} tabbed={tabbed} />
+          {tabs && <ProjectTabs tabs={tabs.tabs} current={tabs.current} />}
           <div className="min-w-4 flex-1 self-stretch" />
           {actions && (
             <div data-header-actions className="flex shrink-0 items-center gap-1">
