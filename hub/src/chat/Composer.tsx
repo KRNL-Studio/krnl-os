@@ -3,6 +3,7 @@ import { useQuery } from 'convex/react';
 import { ArrowUp, Check, CircleHelp } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
+import { Hint } from '@/components/Hint';
 import { Avatar } from '@/shell/Avatar';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
@@ -13,6 +14,11 @@ import { agentDevice, agentOwnName, matchMentions, type Candidate } from './ment
 import { agentsToConfirm, skipAgents, skippedAgents } from './confirmAgents';
 import { RunConfirm } from './RunConfirm';
 import { composing } from '@/lib/keys';
+import './chat.css';
+import type { UploadTarget } from '@/knowledge/attachments';
+import { AttachButton, UploadTray } from '@/attachments/AttachUI';
+import { useAttachLimits, useFileDrop, useUploads } from '@/attachments/useUploads';
+import type { FileArg } from '@/attachments/files';
 
 export type ComposerHandle = { focus: () => void; setText: (s: string) => void };
 
@@ -30,8 +36,10 @@ export const Composer = forwardRef<
   ComposerHandle,
   {
     placeholder: string;
-    onSend: (body: string, opts: { needsReply: boolean }) => Promise<unknown>;
+    onSend: (body: string, opts: { needsReply: boolean; files: FileArg[] }) => Promise<unknown>;
     disabled?: boolean;
+    /** Whether this person may post is not known yet: the box waits, without saying they cannot. */
+    pending?: boolean;
     onArrowUpEmpty?: () => void;
     allowQuestion?: boolean;
     initial?: { text: string; mentions: Mention[] };
@@ -44,8 +52,15 @@ export const Composer = forwardRef<
     action?: string;
     /** A mention here only tells them, so nobody is asked before a run starts. */
     noRuns?: boolean;
+    /** The channel or issue files are uploaded for. Without it, or where the backend takes no files, the box
+     *  offers no way to attach. */
+    attach?: UploadTarget;
   }
->(function Composer({ placeholder, onSend, disabled, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact, projectId, label, action, noRuns }, ref) {
+>(function Composer({ placeholder, onSend, disabled: readOnly, pending, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact, projectId, label, action, noRuns, attach }, ref) {
+  const disabled = readOnly || pending;
+  const limits = useAttachLimits();
+  const uploads = useUploads(attach ?? null, attach ? limits : null);
+  const fileDrop = useFileDrop(uploads, disabled);
   const people = useMentionables();
   const availability = useRunAvailability();
   const noRun = useNoRun(projectId);
@@ -57,6 +72,9 @@ export const Composer = forwardRef<
   // Agents this message would start a run of, while the person is asked. `n` makes each ask a fresh dialog.
   const [asking, setAsking] = useState<{ agents: Candidate[]; open: boolean; n: number } | null>(null);
   const mentions = useRef<Mention[]>(initial?.mentions ?? []);
+  // A message waits for its files: none still uploading, none that failed and is still in the box.
+  const filesSettled = !uploads.busy && !uploads.failed;
+  const [sendingFiles, setSendingFiles] = useState(false);
   const area = useRef<HTMLTextAreaElement>(null);
   // The text as last rendered, for a send that fails after the box has been reused.
   const latest = useRef(text);
@@ -120,7 +138,7 @@ export const Composer = forwardRef<
   const send = async () => {
     const body = encodeMentions(text, mentions.current).trim();
     // While it asks, an Enter that reaches the box before the question takes focus does not ask again.
-    if (!body || asking?.open) return;
+    if ((!body && !uploads.ready.length) || asking?.open || !filesSettled) return;
     // Editing a message only starts runs for agents it newly names (the server does the same).
     const agents = noRuns
       ? []
@@ -138,18 +156,25 @@ export const Composer = forwardRef<
 
   const deliver = async () => {
     const body = encodeMentions(text, mentions.current).trim();
-    if (!body) return;
-    // Clear at once so the next message can be typed; put it back if sending fails.
+    const files = uploads.ready;
+    if ((!body && !files.length) || !filesSettled || sendingFiles) return;
+    // Clear at once so the next message can be typed; put it back if sending fails. Files stay in the box
+    // until the message carrying them has landed.
     const sent: Unsent = { text, question, mentions: mentions.current };
     setText('');
     setQuestion(false);
     mentions.current = [];
     if (area.current) area.current.style.height = 'auto';
+    if (files.length) setSendingFiles(true);
     try {
-      await onSend(body, { needsReply: sent.question });
+      await onSend(body, { needsReply: sent.question, files });
+      if (files.length) uploads.clear();
     } catch {
+      if (!body) return;
       if (!latest.current.trim()) restore(sent);
       else setUnsent((list) => [...list, sent]);
+    } finally {
+      if (files.length) setSendingFiles(false);
     }
   };
 
@@ -178,10 +203,44 @@ export const Composer = forwardRef<
 
   const listId = useId();
 
+  const filled = !!text.trim() || uploads.ready.length > 0;
+  const sendButton = (
+    <Hint label={onCancel ? null : uploads.busy ? 'Wait for the files to upload' : uploads.failed ? 'Remove the files that did not upload first' : 'Send'}>
+      <Button
+        type="button"
+        variant={onCancel || filled ? 'primary' : 'ghost'}
+        size={onCancel ? 'sm' : 'icon-sm'}
+        className={cn('composer-send', !onCancel && 'touch-face', !onCancel && !filled && 'text-faint-foreground')}
+        aria-label={action ?? (onCancel ? 'Save changes' : 'Send')}
+        onClick={() => void send()}
+        disabled={disabled || !filled || !filesSettled || sendingFiles}
+      >
+        {onCancel ? <><Check /> {action ?? 'Save'}</> : <ArrowUp />}
+      </Button>
+    </Hint>
+  );
+
   return (
-    <div className={cn('relative rounded-xl bg-card shadow-raised transition-shadow focus-within:ring-2 focus-within:ring-ring', compact && 'rounded-md', !onCancel && 'max-md:flex max-md:items-end max-md:rounded-[22px] max-md:p-1')}>
+    <div
+      data-composer
+      className={cn(
+        'relative rounded-lg border border-input bg-card transition-colors duration-(--dur-fast) hover:border-border-strong hover:duration-0',
+        !onCancel && 'flex flex-wrap items-end',
+        disabled && 'hover:border-input',
+        fileDrop.over && 'border-primary',
+      )}
+      onDragOver={fileDrop.onDragOver}
+      onDragLeave={fileDrop.onDragLeave}
+      onDrop={fileDrop.onDrop}
+    >
+      {fileDrop.over && (
+        <span className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-lg bg-card/90 text-sm font-medium">
+          Drop to attach
+        </span>
+      )}
+      <UploadTray uploads={uploads} className="w-full px-2 pt-2" />
       {query && matches.length > 0 && (
-        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(280px,45vh)] w-72 max-w-full overflow-y-auto rounded-xl bg-popover p-1 shadow-float">
+        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-(--z-layer) mb-1 max-h-[min(280px,45vh)] w-80 max-w-full overflow-y-auto rounded-lg bg-popover p-1 shadow-float">
           {[
             { key: 'people', title: 'People', rows: found.people, first: 0 },
             { key: 'agents', title: 'Agents', rows: found.agents, first: found.people.length },
@@ -190,7 +249,7 @@ export const Composer = forwardRef<
               section.rows.length > 0 && (
                 <li key={section.key} role="presentation">
                   <ul role="group" aria-labelledby={`${listId}-${section.key}`}>
-                    <li role="presentation" id={`${listId}-${section.key}`} className="px-2 pt-1.5 pb-0.5 text-xs text-muted-foreground">
+                    <li role="presentation" id={`${listId}-${section.key}`} className="flex h-7 items-center px-2 type-label">
                       {section.title}
                     </li>
                     {section.rows.map((c, j) => {
@@ -199,23 +258,21 @@ export const Composer = forwardRef<
                       const run = agent ? availability?.find((a) => a.agentId === c.id) : undefined;
                       const reason = run?.access.reason;
                       const device = agent ? (run?.device ?? agentDevice(c.name)) : undefined;
+                      const note = reason ? `No run: ${reason}` : run && !run.runner ? 'No runner connected: it sees this when it next checks in' : device ? `on ${device}` : undefined;
                       return (
                         <li
                           key={c.id}
                           role="option"
                           aria-selected={i === active}
                           onPointerDown={(e) => { e.preventDefault(); pick(c); }}
+                          onPointerEnter={() => setActive(i)}
                           tabIndex={0}
                           onKeyDown={(e) => { if ((e.key === 'Enter' && !composing(e)) || e.key === ' ') { e.preventDefault(); pick(c); } }}
-                          className={cn('flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-base', i === active && 'bg-muted')}
+                          className={cn('flex min-h-7 cursor-default items-center gap-2 rounded-md px-2 py-1 text-sm select-none', i === active && 'bg-fill-selected')}
                         >
-                          <Avatar name={c.name} url={c.avatarUrl} agent={agent} size={20} />
-                          <span className="min-w-0 flex-1">
-                            <span className="block truncate">{agent ? agentOwnName(c.name) : c.name}</span>
-                            {device && <span className="block truncate text-xs text-muted-foreground">on {device}</span>}
-                            {reason && <span className="block text-xs text-muted-foreground">Run unavailable: {reason} You can still mention this agent.</span>}
-                            {run && !run.runner && !reason && <span className="block text-xs text-muted-foreground">No runner connected, so no run starts: it sees this when it next checks in.</span>}
-                          </span>
+                          <Avatar name={c.name} url={c.avatarUrl} agent={agent} size="sm" />
+                          <span className="min-w-0 truncate text-foreground">{agent ? agentOwnName(c.name) : c.name}</span>
+                          {note && <span className={cn('min-w-0 flex-1 truncate text-xs', i === active ? 'text-muted-foreground' : 'text-subtle-foreground')}>{note}</span>}
                         </li>
                       );
                     })}
@@ -226,23 +283,24 @@ export const Composer = forwardRef<
         </ul>
       )}
       {unsent.length > 0 && (
-        <ul aria-label="Messages not sent" className="mx-2 mt-2 space-y-1">
+        <ul aria-label="Messages not sent" className={cn('mx-2 mt-2 space-y-1', !onCancel && 'absolute right-0 bottom-full left-0 mb-2')}>
           {unsent.map((s, i) => (
-            <li key={i} className="flex items-center gap-2 rounded-md bg-warning-bg px-2 py-1 text-xs">
+            <li key={i} className="flex items-center gap-2 rounded-md bg-warning-bg px-2 py-1 text-xs text-foreground">
               <span className="min-w-0 flex-1 truncate">Not sent: {s.text}</span>
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                disabled={!!text.trim()}
-                title={text.trim() ? 'Clear the box to restore this message' : undefined}
-                onClick={() => {
-                  restore(s);
-                  setUnsent((list) => list.filter((_, j) => j !== i));
-                }}
-              >
-                Restore
-              </Button>
+              <Hint label={text.trim() ? 'Clear the box to restore this message' : null}>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={!!text.trim()}
+                  onClick={() => {
+                    restore(s);
+                    setUnsent((list) => list.filter((_, j) => j !== i));
+                  }}
+                >
+                  Restore
+                </Button>
+              </Hint>
               <Button type="button" size="xs" variant="ghost" onClick={() => setUnsent((list) => list.filter((_, j) => j !== i))}>
                 Discard
               </Button>
@@ -255,52 +313,48 @@ export const Composer = forwardRef<
         value={text}
         onChange={onChange}
         onKeyDown={onKeyDown}
-        placeholder={disabled ? 'You can read this channel but not post in it' : placeholder}
+        onPaste={fileDrop.onPaste}
+        placeholder={readOnly ? 'You can read this channel but not post in it' : placeholder}
         disabled={disabled}
         rows={1}
         aria-label={label ?? placeholder}
         aria-autocomplete="list"
         aria-controls={query ? listId : undefined}
-        className={cn('block max-h-60 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-base outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed', !onCancel && 'max-md:min-h-11 max-md:min-w-0 max-md:flex-1 max-md:px-2 max-md:py-[11px] max-md:leading-[22px]')}
+        className={cn(
+          'block max-h-60 min-w-0 resize-none bg-transparent px-3 py-3 text-base text-foreground outline-none placeholder:text-faint-foreground disabled:cursor-not-allowed max-md:py-2.5',
+          onCancel ? 'w-full pb-1' : 'flex-1',
+          compact && 'py-2',
+        )}
       />
-      <div className={cn('flex items-center gap-1 px-2 pb-1.5', !onCancel && 'max-md:contents')}>
-        {allowQuestion && (
-          <Button
-            type="button"
-            variant={question ? 'secondary' : 'ghost'}
-            size="xs"
-            className={cn('max-md:order-first max-md:rounded-full', question ? 'max-md:px-3.5' : 'max-md:size-11 max-md:p-0 max-md:text-muted-foreground')}
-            aria-pressed={question}
-            onClick={() => setQuestion((q) => !q)}
-            disabled={disabled}
-            title="Ask a question that needs an answer: it goes to the inbox of whoever you mention"
-          >
-            <CircleHelp className="size-3 max-md:size-5" /> <span className={cn(!question && 'max-md:sr-only')}>{question ? 'Needs reply' : 'Ask'}</span>
-          </Button>
-        )}
-        <span data-mobile-hide className="ml-auto hidden text-xs text-muted-foreground md:inline">
-          <kbd className="font-sans">Enter</kbd> to send · <kbd className="font-sans">Shift+Enter</kbd> new line · <kbd className="font-sans">@</kbd> mention
-        </span>
-        {onCancel && (
-          <Button type="button" size="xs" variant="ghost" className="max-md:border-y-4 max-md:px-3" onClick={onCancel}>Cancel</Button>
-        )}
-        <Button
-          type="button"
-          className={cn('composer-send group/send ml-auto md:ml-0', onCancel && 'max-md:border-y-4 max-md:px-3 max-md:shadow-none', !onCancel && 'max-md:order-last max-md:size-11 max-md:rounded-full max-md:bg-transparent max-md:bg-none max-md:p-0 max-md:shadow-none max-md:hover:bg-transparent max-md:disabled:bg-transparent')}
-          size={onCancel ? 'sm' : 'icon-sm'}
-          aria-label={action ?? (onCancel ? 'Save changes' : 'Send')}
-          onClick={() => void send()}
-          disabled={disabled || !text.trim()}
-        >
-          {onCancel ? (
-            <><Check /> {action ?? 'Save'}</>
-          ) : (
-            <span className="contents max-md:grid max-md:size-9 max-md:place-items-center max-md:rounded-full max-md:bg-primary-fill max-md:text-primary-foreground max-md:transition-colors max-md:group-disabled/send:bg-muted max-md:group-disabled/send:text-muted-foreground max-md:group-disabled/send:shadow-none">
-              <ArrowUp className="max-md:size-[18px]" />
-            </span>
+      {onCancel ? (
+        <div className="flex items-center justify-end gap-1 px-2 pb-2">
+          <span className="mr-auto px-1 text-xs text-subtle-foreground select-none max-md:hidden">Esc to cancel</span>
+          <Button type="button" size="sm" variant="ghost" onClick={onCancel}>Cancel</Button>
+          {sendButton}
+        </div>
+      ) : (
+        <div className="flex shrink-0 items-center gap-1 self-end p-2 max-md:p-0">
+          <AttachButton uploads={uploads} disabled={disabled} size="icon-sm" className="touch-face text-faint-foreground" />
+          {allowQuestion && (
+            <Hint label={question ? 'This question goes to the inbox of whoever you mention' : 'Ask a question that needs an answer'}>
+              <Button
+                type="button"
+                variant="ghost"
+                size={question ? 'sm' : 'icon-sm'}
+                className={cn('touch-face', question ? 'bg-fill-selected text-foreground' : 'text-faint-foreground')}
+                aria-pressed={question}
+                aria-label={question ? undefined : 'Ask'}
+                onClick={() => setQuestion((q) => !q)}
+                disabled={disabled}
+              >
+                <CircleHelp />
+                {question && <span>Needs reply</span>}
+              </Button>
+            </Hint>
           )}
-        </Button>
-      </div>
+          {sendButton}
+        </div>
+      )}
       {asking && (
         <RunConfirm
           key={asking.n}

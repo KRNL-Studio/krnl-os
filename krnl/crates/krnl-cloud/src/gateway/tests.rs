@@ -258,6 +258,22 @@ pub(crate) async fn json_body(response: axum::http::Response<Incoming>) -> Value
 }
 
 #[tokio::test]
+async fn a_workspace_host_health_check_reaches_its_own_core() {
+    let cloud = Cloud::start().await;
+    for host in [ALPHA, BRAVO] {
+        let res = cloud.gateway.send(get_from(host, "/healthz")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["x-test-core"], host);
+        let body = json_body(res).await;
+        assert_eq!(body["ready"], true);
+        assert_ne!(body["service"], "krnl-cloud");
+    }
+    let own = cloud.gateway.send(get_from(HOST, "/healthz")).await;
+    assert!(!own.headers().contains_key("x-test-core"));
+    assert_eq!(json_body(own).await["service"], "krnl-cloud");
+}
+
+#[tokio::test]
 async fn hosts_route_only_to_their_own_core_and_reject_inactive_or_forged_names() {
     let cloud = Cloud::start().await;
     for host in [ALPHA, BRAVO] {

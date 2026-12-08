@@ -44,6 +44,32 @@ class RunnerCostTests(unittest.TestCase):
     def test_allows_shared_linux_runner(self):
         self.assertEqual(validate("pr.yml", workflow(LINUX.replace("krnl-2604", "krnl-linux"))), [])
 
+    def test_allows_boat_only_in_its_pull_request_workflows(self):
+        for filename in ("hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml", "side-by-side.yml"):
+            with self.subTest(filename=filename):
+                self.assertEqual(validate(filename, workflow("boat")), [])
+        for filename in ("krnl-release.yml", "krnld-release.yml", "backup.yml", "uptime.yml", "pr.yml"):
+            with self.subTest(filename=filename):
+                self.assertEqual(validate(filename, workflow("boat")), ["example: runs-on is outside the allowlist"])
+
+    def test_rejects_boat_as_a_list_a_larger_size_or_with_options(self):
+        for runner in ("[boat]", "[boat, linux]", "[self-hosted, boat]", "[self-hosted, linux, x64, boat]",
+                       "boat-large", "boat-xlarge", "boat-small", "boat/debug", "boat-large/from=ci-base",
+                       "Boat", "' boat'", "${{ inputs.runner }}"):
+            with self.subTest(runner=runner):
+                self.assertTrue(validate("krnl-ci.yml", workflow(runner)))
+
+    def test_rejects_boat_through_a_matrix(self):
+        extra = "    strategy:\n      matrix:\n        include:\n          - runner: boat\n"
+        self.assertTrue(validate("krnl-ci.yml", workflow("${{ matrix.runner }}", extra=extra)))
+        self.assertTrue(validate("krnl-ci.yml", workflow("[self-hosted, linux, x64, '${{ matrix.runner }}']", extra=extra)))
+
+    def test_self_hosted_linux_keeps_the_no_docker_rule(self):
+        for key in ("services:\n      db:\n        image: postgres", "container: ubuntu:24.04"):
+            with self.subTest(key=key):
+                self.assertEqual(validate("krnl-ci.yml", workflow(extra=f"    {key}\n")),
+                                 ["example: the isolated runner has no Docker socket"])
+
     def test_self_hosted_mac_requires_a_release_gate_and_timeout(self):
         runner = "[self-hosted, macOS, ARM64, krnl-mac]"
         gate = "github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')"

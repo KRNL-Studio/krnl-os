@@ -104,7 +104,8 @@
  *
  * Flags: --once (one cycle, wait for what it started, exit), --check
  * (validate config and connection, exit), --verbose,
- * --pair <site url> <code> (connect this device and write the config),
+ * --pair <site url> <code> [--kit-key <key>] (connect this device and write the config; the key
+ * is the public half of the kit key of a KRNL OS on this computer, which setup.sh passes on),
  * --projects <folder> (the folder edit runs work in, written to the config;
  * with no folder, prints the one set).
  */
@@ -236,7 +237,11 @@ function probe(preset) {
 /** --pair <site> <code>: trade the one-time code for this device's key and
  *  write the config. Keeps an existing config's folders and custom agents. */
 async function pair(site, code) {
-  if (!/^https?:\/\//.test(site || '') || !code) die('usage: atlas-runner.mjs --pair <site url> <code>');
+  if (!/^https?:\/\//.test(site || '') || !code) die('usage: atlas-runner.mjs --pair <site url> <code> [--kit-key <key>]');
+  // A KRNL OS on this computer vouches for its own kit with this key (atlas-kit.mjs kitTrust). It means
+  // nothing for any other address, whose kit must carry KRNL OS's signature, so it is refused there.
+  const kitKey = opt('kit-key');
+  if (kitKey !== undefined && !(kit?.isKitKey(kitKey) && kit.isLoopbackUrl(site))) die('--kit-key takes the key a KRNL OS on this computer shows in its setup command, for its own address only');
   const device = (opt('device') || os.hostname().split('.')[0]).toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '') || 'device';
   const found = { 'claude-code': probe('claude'), codex: probe('codex') };
   const here = Object.entries(found).filter(([, f]) => f.installed);
@@ -260,6 +265,8 @@ async function pair(site, code) {
   const config = {
     url: site.replace(/\/+$/, ''),
     key: data.result.key,
+    // Only from this pairing's command: a key kept from an earlier home would vouch for nothing here.
+    ...(kitKey ? { kitKey } : {}),
     device,
     agent: `${here[0][0]}@${device}`,
     agents,
@@ -389,9 +396,10 @@ function loadConfig() {
   if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) bad.push('maxConcurrent must be a whole number ≥ 1');
   if (!(timeoutMinutes > 0)) bad.push('timeoutMinutes must be positive');
   if (c.autoUpdate !== undefined && typeof c.autoUpdate !== 'boolean') bad.push('autoUpdate must be true or false');
+  if (c.kitKey !== undefined && typeof c.kitKey !== 'string') bad.push('kitKey must be the key from the setup command');
   if (bad.length) die(`${CONFIG_PATH} is not usable:\n  - ${bad.join('\n  - ')}\n\nThe shape is:\n\n${TEMPLATE}\n`);
   const presets = Object.fromEntries(Object.entries(c.agents || {}).filter(([, a]) => a?.preset).map(([n, a]) => [n, a.preset]));
-  return { url: c.url.replace(/\/+$/, ''), key: c.key, device: c.device, agents, chat, presets, dirs, maxConcurrent, timeoutMinutes, autoUpdate: c.autoUpdate !== false };
+  return { url: c.url.replace(/\/+$/, ''), key: c.key, kitKey: c.kitKey, device: c.device, agents, chat, presets, dirs, maxConcurrent, timeoutMinutes, autoUpdate: c.autoUpdate !== false };
 }
 
 const cfg = loadConfig();

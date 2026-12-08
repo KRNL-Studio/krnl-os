@@ -364,6 +364,34 @@ fn assert_no_session(response: &Response, status: StatusCode) {
 }
 
 #[tokio::test]
+async fn health_answers_on_the_dashboard_host_and_a_bare_address_only() {
+    let h = Harness::new();
+    let ask = |method: Method, host: &str, path: &str| {
+        Request::builder().method(method).uri(path).header(header::HOST, host).body(Body::empty()).unwrap()
+    };
+    // Fly's checks address the machine itself, so the host is its private IP and port.
+    for host in [HOST, "172.19.0.2:8080", "[fdaa::3]:8080"] {
+        let response = h.request(ask(Method::GET, host, "/healthz")).await;
+        assert_eq!(response.status(), StatusCode::OK, "{host}");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body: Value = serde_json::from_str(&read_body(response).await).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["ready"], true);
+        assert_eq!(body["database"], "ok");
+        assert_eq!(body["service"], "krnl-cloud");
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(h.request(ask(Method::HEAD, host, "/healthz")).await.status(), StatusCode::OK, "{host}");
+    }
+    // Writes and other paths keep their usual answers.
+    assert_eq!(h.request(ask(Method::POST, HOST, "/healthz")).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(h.request(ask(Method::GET, "172.19.0.2:8080", "/healthz/")).await.status(), StatusCode::NOT_FOUND);
+    // An unknown workspace host never gets the control plane's health.
+    let tenant = h.request(ask(Method::GET, "missing.krnlcloud.test", "/healthz")).await;
+    assert_eq!(tenant.status(), StatusCode::NOT_FOUND);
+    assert_eq!(read_body(tenant).await, "Workspace not found.");
+}
+
+#[tokio::test]
 async fn refuses_state_cookie_and_pkce_tampering() {
     let h = Harness::new();
     let flow = h.flow("/login").await;

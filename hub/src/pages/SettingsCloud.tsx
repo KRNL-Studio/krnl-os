@@ -9,7 +9,7 @@ import { CloudSignIn } from '@/homes/CloudSignIn';
 import { homesEnabled } from '@/homes/connection';
 import { useHomesContext } from '@/homes/context';
 import { HostBadge } from '@/homes/HomeBadge';
-import { SettingsSection } from '@/pages/SettingsSection';
+import { SettingsList } from '@/pages/SettingsSection';
 
 /*
  * Settings, KRNL Cloud: in the desktop app's window only.
@@ -66,10 +66,8 @@ function CloudCard({
   if (home.authMode === 'cloud' && home.cloudWorkspace) {
     const listed = account?.workspaces.find((w) => w.id === home.cloudWorkspace);
     return (
-      <SettingsSection
-        title="KRNL Cloud"
-        desc="This home is a workspace on KRNL Cloud. Its plan and billing are on the KRNL Cloud dashboard."
-      >
+      <SettingsList title="KRNL Cloud">
+        <p className="mb-3 text-xs text-subtle-foreground">This home is a workspace on KRNL Cloud. Its plan and billing are on the KRNL Cloud dashboard.</p>
         <Card data-testid="cloud-card">
           <Table>
             <TableBody>
@@ -102,14 +100,14 @@ function CloudCard({
             {account ? (
               <>
                 {listed?.billing_portal && (
-                  <Button variant="outline" size="sm" onClick={() => open('billing', home.cloudWorkspace)}>
+                  <Button variant="secondary" size="sm" onClick={() => open('billing', home.cloudWorkspace)}>
                     Manage billing
                   </Button>
                 )}
-                <Button variant="outline" size="sm" onClick={() => void navigate(`/w/${workspaceId}/settings/export`)}>
+                <Button variant="secondary" size="sm" onClick={() => void navigate(`/w/${workspaceId}/settings/export`)}>
                   Export workspace
                 </Button>
-                <Button variant="outline" size="sm" onClick={() => open('dashboard')}>
+                <Button variant="secondary" size="sm" onClick={() => open('dashboard')}>
                   Open the dashboard
                 </Button>
                 <Button variant="ghost" size="sm" className="ml-auto" onClick={() => void signOut()}>
@@ -121,16 +119,14 @@ function CloudCard({
             )}
           </div>
         </Card>
-      </SettingsSection>
+      </SettingsList>
     );
   }
 
   if (home.hostType !== 'local') return null;
   return (
-    <SettingsSection
-      title="Move to KRNL Cloud"
-      desc="KRNL Cloud runs a workspace for you, with backups and billing in one place."
-    >
+    <SettingsList title="Move to KRNL Cloud">
+      <p className="mb-3 text-xs text-subtle-foreground">KRNL Cloud runs a workspace for you, with backups and billing in one place.</p>
       <Card variant="padded" className="grid gap-3" data-testid="cloud-move-card">
         <p className="text-base text-muted-foreground">
           Moving this computer’s workspaces into KRNL Cloud is not open yet. You can create a workspace on KRNL Cloud
@@ -139,7 +135,7 @@ function CloudCard({
         {account ? (
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-base">Signed in as {account.email}</span>
-            <Button variant="outline" size="sm" className="ml-auto" onClick={() => open('dashboard')}>
+            <Button variant="secondary" size="sm" className="ml-auto" onClick={() => open('dashboard')}>
               Open the dashboard
             </Button>
             <Button variant="ghost" size="sm" onClick={() => void signOut()}>
@@ -150,6 +146,6 @@ function CloudCard({
           <CloudSignIn registry={registry} env={env} onSignedIn={() => setLoads((n) => n + 1)} />
         )}
       </Card>
-    </SettingsSection>
+    </SettingsList>
   );
 }

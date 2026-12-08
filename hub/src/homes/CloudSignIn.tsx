@@ -29,7 +29,7 @@ type Props = {
   /** After the sign-in, with the homes it added (none when every workspace was listed already). */
   onSignedIn?: (account: CloudAccount, added: WorkspaceHome[]) => void;
   label?: string;
-  variant?: 'default' | 'outline';
+  variant?: 'primary' | 'secondary';
   className?: string;
 };
 
@@ -42,7 +42,7 @@ export function CloudSignIn({
   env,
   onSignedIn,
   label = 'Sign in to KRNL Cloud',
-  variant = 'outline',
+  variant = 'secondary',
   className,
 }: Props) {
   const available = useCloudAvailable(env);

@@ -554,6 +554,26 @@ async fn portable_archive_scrubs_both_legacy_release_shapes_and_their_history() 
 }
 
 #[tokio::test]
+async fn portable_archive_leaves_out_the_profiles_own_dev_mode_keys() {
+    let dir = test_dir("krnl-export-devmode-keys-");
+    let s3 = mock_s3();
+    let app = workspace(&dir.path().join("source.db"), &s3, true);
+    app.store
+        .write(|w| Ok(w.conn().execute("INSERT INTO meta VALUES ('devmode_keys', 'fixture-private-key-set')", [])?))
+        .unwrap();
+    let key = [22; 32];
+    let archive = create_test_portable_archive(app, dir.path(), &s3, key).await;
+    let decoded = backup::open_portable_export(&archive, &archive, &key, 16 * 1024 * 1024).unwrap().unwrap();
+    let bundle = std::fs::read(&decoded.0).unwrap();
+    let manifest_bytes = u32::from_le_bytes(bundle[12..16].try_into().unwrap()) as usize;
+    let raw = dir.path().join("decoded.db");
+    std::fs::write(&raw, &bundle[16 + manifest_bytes..]).unwrap();
+    let conn = snapshot::open_keyed(&raw, &key, krnl_store::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let kept: i64 = conn.query_row("SELECT count(*) FROM meta WHERE key = 'devmode_keys'", [], |r| r.get(0)).unwrap();
+    assert_eq!(kept, 0);
+}
+
+#[tokio::test]
 async fn portable_import_keeps_a_github_pull_request_visible_on_its_issue() {
     let dir = test_dir("krnl-export-github-link-");
     let s3 = mock_s3();

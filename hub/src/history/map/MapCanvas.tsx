@@ -39,7 +39,7 @@ function readColors(el: Element): Colors {
 
 const baseR = (n: MNode) => (n.kind === 'root' ? 15 : n.kind === 'project' ? Math.min(15, 8 + Math.sqrt(n.count) * 0.9) : n.kind === 'topic' ? Math.min(10, 4.5 + Math.sqrt(n.count) * 1.2) : n.kind === 'session' ? 3.6 : 3.2);
 // Steps of the type scale (src/index.css), as the canvas draws them at full zoom.
-const FONTS: Record<MNode['kind'], string> = { root: '700 15px', project: '650 13px', topic: '560 12px', session: '450 11px', decision: '450 11px', open: '450 11px' };
+const FONTS: Record<MNode['kind'], string> = { root: '600 15px', project: '600 13px', topic: '500 12px', session: '400 11px', decision: '400 11px', open: '400 11px' };
 const MAXW: Record<MNode['kind'], number> = { root: 120, project: 210, topic: 190, session: 200, decision: 230, open: 230 };
 
 /** The map itself: a canvas, so a thousand nodes pan and zoom at the frame rate. Labels are chosen per
@@ -523,14 +523,14 @@ export const MapCanvas = forwardRef<MapHandle, Props>(function MapCanvas(props, 
   const n = tip?.n;
   return (
     <div ref={wrap} className="absolute inset-0 overflow-hidden bg-background">
-      <canvas ref={canvas} tabIndex={0} aria-label="Map of your history. Drag or use the arrow keys to pan, scroll, pinch or press plus and minus to zoom, click a branch to focus it. Press Tab for a list of the branches." className="block size-full cursor-grab touch-none outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset" />
-      <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-xl bg-card/90 p-1 shadow-raised backdrop-blur max-sm:hidden">
-        <canvas ref={mini} aria-hidden className="pointer-events-auto block h-[104px] w-[140px] cursor-crosshair" />
+      <canvas ref={canvas} tabIndex={0} aria-label="Map of your history. Drag or use the arrow keys to pan, scroll, pinch or press plus and minus to zoom, click a branch to focus it. Press Tab for a list of the branches." className="block size-full cursor-grab touch-none outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring" />
+      <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-lg bg-popover p-1 shadow-float max-sm:hidden">
+        <canvas ref={mini} aria-hidden className="pointer-events-auto block h-26 w-35 cursor-crosshair" />
       </div>
       {tip && n && (
-        <div className="pointer-events-none absolute z-20 max-w-xs rounded-lg bg-popover px-2.5 py-1.5 text-xs shadow-float" style={{ left: Math.min(tip.x + 14, (wrap.current?.clientWidth ?? 600) - 280), top: tip.y + 16 }}>
+        <div className="pointer-events-none absolute z-20 max-w-xs rounded-md bg-popover px-2 py-1 text-xs shadow-float" style={{ left: Math.min(tip.x + 14, (wrap.current?.clientWidth ?? 600) - 280), top: tip.y + 16 }}>
           <p className="font-medium text-foreground">{n.label}</p>
-          <p className="mt-0.5 text-muted-foreground">
+          <p className="mt-0.5 text-subtle-foreground">
             {n.kind === 'project' || n.kind === 'topic' ? `${n.count} session${n.count === 1 ? '' : 's'}` : n.kind === 'session' && n.meta ? `${n.meta.project} · ${n.meta.messages} messages · ${format(n.meta.endedAt, 'd MMM yyyy')}` : n.kind === 'decision' ? 'Decision' : n.kind === 'open' ? 'Open work' : ''}
             {n.meta?.kind ? ` · ${n.meta.kind}` : ''}
           </p>

@@ -7,10 +7,11 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
 import { errorText } from '@/lib/errors';
 import { STATUS } from '@/issues/meta';
 import { GitHubDialog } from './GitHubDialog';
+import { nativeGitHubToken } from './nativeGitHub';
+import { useGitHubPoll } from './useGitHubPoll';
 
 /**
  * KOB-128: where merging a pull request moves none of a project's issues, its issues list and issue pages say so. For
@@ -30,30 +31,55 @@ export function MergeBanner({
   const data = useQuery(api.github.forProject, { projectId });
   const found = useQuery(api.github.proposals, { projectId });
   const [managing, setManaging] = useState(false);
+  const [dismissedNow, setDismissedNow] = useState<string[]>([]);
+  const native = !!nativeGitHubToken() && !!data?.repos.length;
+  const poll = useGitHubPoll(projectId, native);
   // Without the App installed nothing here can have come from GitHub, so a workspace that doesn't use it is never asked.
   if (!data) return null;
   const moves = data.repos.some((r) => r.automation);
-  const warn = data.installed && !moves && !data.noRepository;
+  // A desktop core reads GitHub itself (its poller), so its repositories move issues as the hosted app's do and its
+  // GitHub settings have the switch. A desktop core built before the poller hears nothing between imports: say so
+  // instead of sending the person to look for a switch, and let them put the notice away. Until the core answers,
+  // say nothing.
+  const quiet = native && poll.status === null;
+  const asking = native && poll.status === undefined;
+  const dismissed = quiet && (dismissedNow.includes(projectId) || quietDismissed(projectId));
+  const warn = data.installed && !moves && !data.noRepository && !dismissed && !asking;
   const strays = issueId ? [] : data.strays;
   const proposals = (found?.rows ?? []).filter((p) => !issueId || p.issueId === issueId);
   if (!warn && !strays.length && !proposals.length) return null;
+  const these = issueId ? 'this issue' : 'these issues';
   return (
     // Not just "GitHub": an issue's side panel has a GitHub section too, and two landmarks need two names.
     <section
       aria-label="GitHub notices"
-      className="space-y-2 border-b border-border/70 bg-muted/50 px-4 py-2.5 text-base"
+      className="space-y-2 bg-raised px-6 py-2 text-sm text-muted-foreground max-md:px-4"
     >
       {warn && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          <GitMerge className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+          <GitMerge className="size-4 shrink-0 text-faint-foreground" aria-hidden />
           <p className="min-w-0 flex-[1_1_16rem]">
-            {data.repos.length
-              ? `Merges won't move ${issueId ? 'this issue' : 'these issues'}: moving issues is off for every repository connected to ${projectName}.`
-              : `Merges won't move ${issueId ? 'this issue' : 'these issues'}. ${data.canManage ? 'Connect a repository.' : 'An owner or admin can connect a repository.'}`}
+            {quiet
+              ? `Merges won't move ${these} yet: the desktop app does not get pull request updates from GitHub. Set the status after a merge.`
+              : data.repos.length
+                ? `Merges won't move ${these}: moving issues is off for every repository connected to ${projectName}.`
+                : `Merges won't move ${these}. ${data.canManage ? 'Connect a repository.' : 'An owner or admin can connect a repository.'}`}
           </p>
-          {data.canManage && (
+          {quiet && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                dismissQuiet(projectId);
+                setDismissedNow((ids) => [...ids, projectId]);
+              }}
+            >
+              Dismiss
+            </Button>
+          )}
+          {data.canManage && !quiet && (
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="outline" aria-haspopup="dialog" onClick={() => setManaging(true)}>
+              <Button size="xs" variant="secondary" aria-haspopup="dialog" onClick={() => setManaging(true)}>
                 {data.repos.length ? 'GitHub settings' : 'Connect'}
               </Button>
               {!data.repos.length && <NotCode projectId={projectId} />}
@@ -74,11 +100,30 @@ export function MergeBanner({
   );
 }
 
+/** Per viewer and per project: whether the desktop's "merges won't move these issues yet" notice was put away. */
+const quietKey = (projectId: string) => `atlas.github.quietNoticeDismissed.${projectId}`;
+
+function quietDismissed(projectId: string): boolean {
+  try {
+    return localStorage.getItem(quietKey(projectId)) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function dismissQuiet(projectId: string) {
+  try {
+    localStorage.setItem(quietKey(projectId), '1');
+  } catch {
+    // Without storage the notice stays away until the page reloads.
+  }
+}
+
 function NotCode({ projectId }: { projectId: Id<'projects'> }) {
   const set = useMutation(api.github.setNoRepository);
   return (
     <Button
-      size="sm"
+      size="xs"
       variant="ghost"
       onClick={() =>
         void set({ projectId, noRepository: true })
@@ -110,17 +155,17 @@ function Stray({ stray, projectId, projectName }: { stray: StrayRow; projectId: 
   };
   return (
     <li className="flex flex-wrap items-center gap-x-3 gap-y-2">
-      <GitMerge className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+      <GitMerge className="size-4 shrink-0 text-faint-foreground" aria-hidden />
       <p className="min-w-0 flex-[1_1_16rem]">
-        <a href={stray.url} target="_blank" rel="noreferrer" className="font-medium hover:underline">
+        <a href={stray.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:underline">
           PR #{stray.number}
         </a>{' '}
         in {stray.repo} mentions {stray.key}, but this repository isn't connected to {projectName}.
       </p>
       <div className="flex flex-wrap gap-2">
         <Button
-          size="sm"
-          variant="outline"
+          size="xs"
+          variant="secondary"
           disabled={busy}
           onClick={() =>
             void run(
@@ -132,7 +177,7 @@ function Stray({ stray, projectId, projectName }: { stray: StrayRow; projectId: 
           {busy ? 'Connecting…' : 'Connect'}
         </Button>
         <Button
-          size="sm"
+          size="xs"
           variant="ghost"
           disabled={busy}
           aria-label={`Dismiss ${stray.repo}`}
@@ -165,7 +210,7 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <GitMerge className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+        <GitMerge className="size-4 shrink-0 text-faint-foreground" aria-hidden />
         <p className="min-w-0 flex-[1_1_16rem]">
           {rows.length === 1 ? 'A pull request' : `${rows.length} pull requests`} merged before the repository was
           connected.{' '}
@@ -175,8 +220,8 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
         </p>
         {canAccept && all && rows.length > 1 && (
           <Button
-            size="sm"
-            variant="outline"
+            size="xs"
+            variant="secondary"
             disabled={busy}
             onClick={() => void run(accept({ ids: rows.map((r) => r._id) }), moved)}
           >
@@ -184,14 +229,14 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
           </Button>
         )}
       </div>
-      <Card render={<ul />} variant="list" aria-label="Merged before connecting">
+      <ul aria-label="Merged before connecting" className="-mx-2">
         {rows.map((r) => (
-          <li key={r._id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2">
+          <li key={r._id} className="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-1 rounded-md px-2 py-1 hover:bg-fill-hover">
             <div className="min-w-0 flex-[1_1_14rem]">
-              <p className="truncate">
-                <span className="font-mono text-xs text-muted-foreground">{r.key}</span> {r.issueTitle}
+              <p className="truncate text-foreground">
+                <span className="font-mono text-xs text-subtle-foreground">{r.key}</span> {r.issueTitle}
               </p>
-              <p className="truncate text-sm text-muted-foreground">
+              <p className="truncate text-xs text-subtle-foreground">
                 <a href={r.url} target="_blank" rel="noreferrer" className="hover:underline">
                   {r.repo}#{r.number}
                 </a>{' '}
@@ -201,8 +246,8 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
             {canAccept && (
               <div className="flex gap-2">
                 <Button
-                  size="sm"
-                  variant="outline"
+                  size="xs"
+                  variant="secondary"
                   disabled={busy}
                   aria-label={`Accept ${r.repo}#${r.number} for ${r.key}`}
                   onClick={() => void run(accept({ ids: [r._id] }), moved)}
@@ -210,7 +255,7 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
                   Accept
                 </Button>
                 <Button
-                  size="sm"
+                  size="xs"
                   variant="ghost"
                   disabled={busy}
                   aria-label={`Dismiss ${r.repo}#${r.number} for ${r.key}`}
@@ -222,7 +267,7 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
             )}
           </li>
         ))}
-      </Card>
+      </ul>
     </div>
   );
 }

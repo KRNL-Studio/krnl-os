@@ -4,7 +4,14 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
@@ -29,13 +36,19 @@ export function NewAgent({ onClose, onConnect }: { onClose: () => void; onConnec
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent size="md">
         <form
+          className="grid gap-4"
           onSubmit={async (e) => {
             e.preventDefault();
             try {
-              await create({ workspaceId: w.workspace._id, name, instructions: instructions || undefined, hostId: host as Id<'members'> });
-              toast.success(`${name} is ready. Mention it in chat or assign it an issue.`);
+              await create({
+                workspaceId: w.workspace._id,
+                name,
+                instructions: instructions || undefined,
+                hostId: host as Id<'members'>,
+              });
+              toast.success(`${name} is ready`);
               onClose();
             } catch (err) {
               toast.error(errorText(err));
@@ -45,40 +58,59 @@ export function NewAgent({ onClose, onConnect }: { onClose: () => void; onConnec
           <DialogHeader>
             <DialogTitle>New agent</DialogTitle>
             <DialogDescription>
-              Give it a name and standing instructions. When someone mentions it or assigns it an issue, it runs on a connected device through Claude Code or Codex, on that subscription.
+              It runs on a connected device when someone mentions it or assigns it an issue.
             </DialogDescription>
           </DialogHeader>
           {members && !hosts.length ? (
-            <div className="my-5 rounded-xl bg-muted/50 p-4 text-base">
-              <p className="font-medium">Connect a device first</p>
-              <p className="mt-1 text-muted-foreground">An agent needs a machine with Claude Code or Codex to run on.</p>
-              <Button type="button" size="sm" className="mt-3" onClick={onConnect}>Connect a device</Button>
+            <div className="flex items-center justify-between gap-3 py-2">
+              <p className="text-base text-muted-foreground">Connect a device first</p>
+              <Button type="button" variant="ghost" size="sm" onClick={onConnect}>
+                Connect a device
+              </Button>
             </div>
           ) : (
-            <div className="my-5 space-y-4">
-              <div className="space-y-2">
+            <div className="grid gap-4">
+              <div className="grid gap-1.5">
                 <Label htmlFor="agent-name">Name</Label>
-                <Input id="agent-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Scout, Editor, PM" />
+                <Input
+                  id="agent-name"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Scout, Editor, PM"
+                />
               </div>
-              <div className="space-y-2">
+              <div className="grid gap-1.5">
                 <Label htmlFor="agent-host">Runs on</Label>
                 <OptionSelect
                   id="agent-host"
                   className="w-full"
                   value={host}
                   onChange={setHostId}
-                  options={hosts.map((h) => ({ value: h.member._id, label: h.member.name + (h.status?.runner ? '' : ' (runner not on)') }))}
+                  options={hosts.map((h) => ({
+                    value: h.member._id,
+                    label: h.member.name + (h.status?.runner ? '' : ' (runner not on)'),
+                  }))}
                 />
               </div>
-              <div className="space-y-2">
+              <div className="grid gap-1.5">
                 <Label htmlFor="agent-instructions">Standing instructions (optional)</Label>
-                <Textarea id="agent-instructions" rows={4} value={instructions} onChange={(e) => setInstructions(e.target.value)} placeholder="e.g. You edit scripts for short explainer videos. Keep sentences short and concrete." />
+                <Textarea
+                  id="agent-instructions"
+                  rows={4}
+                  value={instructions}
+                  onChange={(e) => setInstructions(e.target.value)}
+                  placeholder="You edit scripts for short explainer videos. Keep sentences short."
+                />
               </div>
             </div>
           )}
           <DialogFooter>
-            <Button type="button" variant="ghost" onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={!name.trim() || !host}>Create agent</Button>
+            <Button type="button" variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" disabled={!name.trim() || !host}>
+              Create agent
+            </Button>
           </DialogFooter>
         </form>
       </DialogContent>
