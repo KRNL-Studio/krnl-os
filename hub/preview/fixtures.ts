@@ -1,5 +1,6 @@
 import { databaseAnswers, databaseMemberRows } from './databaseFixtures';
 import { knowledgeAnswers, knowledgeFolders } from './knowledge';
+import { TERMS_VERSION } from '../shared/legal';
 /* Sample data for the design preview: one workspace with a few people, two
    agents and two projects, enough to fill every screen. */
 
@@ -619,6 +620,8 @@ const answers: Record<string, (a: Any) => Any> = {
     name: 'Rohit Goyal',
     email: 'rohit@krnl.studio',
     lastWorkspaceId: 'ws1',
+    // Accepted, or the Terms gate stands in front of every page now the legal pages are live.
+    terms: { version: TERMS_VERSION, at: NOW - 90 * day },
   }),
   'workspaces:mine': () => [
     { _id: 'ws1', name: 'KRNL', color: '#4f46e5', role: 'owner' },
