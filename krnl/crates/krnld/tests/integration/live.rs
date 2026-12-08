@@ -2,9 +2,8 @@
 //! queued in KRNL OS wakes the runner over the websocket, though it would not poll for an hour, and
 //! after the core stops and starts again (a new process, new secrets, the same database and port)
 //! the runner connects again, renews its pass, resubscribes, and is woken for the next run.
-//! Polling stays the fallback: tests/runner.rs runs the loop against a stand-in hub that has no
+//! Polling stays the fallback: the runner module runs the loop against a stand-in hub that has no
 //! live updates.
-#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

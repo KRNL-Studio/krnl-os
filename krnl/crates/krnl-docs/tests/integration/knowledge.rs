@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 fn fixtures() -> Value {
-    serde_json::from_str(include_str!("fixtures/knowledge.json")).unwrap()
+    serde_json::from_str(include_str!("../fixtures/knowledge.json")).unwrap()
 }
 
 /// A result as the fixture holds it: `{value}` or `{error}`.
