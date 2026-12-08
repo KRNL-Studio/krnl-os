@@ -8,7 +8,7 @@ export function HostBadge({ hostType, className }: { hostType: HostType; classNa
     <span
       data-host={hostType}
       className={cn(
-        'inline-flex h-4.5 shrink-0 items-center rounded-sm border border-border px-1 font-mono text-2xs leading-none text-muted-foreground uppercase',
+        'inline-flex h-5 shrink-0 items-center rounded-xs border border-border px-1 font-mono text-2xs leading-none text-muted-foreground uppercase',
         className,
       )}
     >

@@ -1,6 +1,9 @@
 /* Comments on a board's cards (KOB-107), beside the board. Opened for one card from its badge or the Comment
    button over it, it shows that card's threads and a box to start another; opened from Board actions, it shows
-   every thread on the board, each under the card it is on. Writing here never changes the board. */
+   every thread on the board, each under the card it is on. Writing here never changes the board.
+
+   Drawn as the app's thread panel (docs/design/kernel-ui-spec.md 7, Chat): 400 px, comments as plain blocks
+   (avatar, name, time, body), threads parted by a hairline, no cards and no explanations. */
 import { useMemo, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { format } from 'date-fns';
@@ -9,8 +12,10 @@ import { api } from '../../convex/_generated/api';
 import type { FunctionReturnType } from 'convex/server';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
+import { Empty } from '@/components/ui/empty';
+import { ListSkeleton } from '@/components/ui/skeleton';
 import { Avatar } from '@/shell/Avatar';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
@@ -49,43 +54,44 @@ export function BoardComments({
   const ordered = [...threads.filter((t) => !t.resolved), ...threads.filter((t) => t.resolved)];
   const name = cardId ? cardName(cardId) : null;
   const canComment = !!data?.canComment;
+  const skeleton = useSkeletonDelay(data === undefined);
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
       <SheetContent
         side={mobile ? 'bottom' : 'right'}
-        className={cn('flex flex-col gap-0 p-0', mobile ? 'max-h-[85dvh] rounded-t-2xl' : 'w-full sm:max-w-md')}
+        className={cn('flex flex-col gap-0 p-0', mobile ? 'max-h-[85dvh] rounded-t-2xl' : 'w-full sm:max-w-100')}
       >
-        <SheetHeader className="shrink-0 border-b pr-12">
-          <SheetTitle>{cardId ? `Comments on ${name ?? 'a removed card'}` : 'Comments'}</SheetTitle>
-          <SheetDescription>
-            {cardId
-              ? 'Comments sit beside the card and never change what it says.'
-              : "Every comment on this board's cards."}
+        <SheetHeader className="shrink-0 gap-2 border-b border-border px-4 pt-3 pb-3 pr-12">
+          <SheetTitle className="truncate">{cardId ? `Comments on ${name ?? 'a removed card'}` : 'Comments'}</SheetTitle>
+          <SheetDescription className="sr-only">
+            {cardId ? 'The comments on this card. They never change what it says.' : "Every comment on this board's cards."}
           </SheetDescription>
           {cardId && (
-            <div className="flex flex-wrap gap-2 pt-1">
+            <div className="-ml-2 flex flex-wrap gap-1">
               {name && (
-                <Button size="sm" variant="outline" onClick={() => showCard(cardId)}>
+                <Button size="xs" variant="ghost" onClick={() => showCard(cardId)}>
                   Show the card
                 </Button>
               )}
-              <Button size="sm" variant="ghost" onClick={() => onCard(null)}>
+              <Button size="xs" variant="ghost" onClick={() => onCard(null)}>
                 All comments
               </Button>
             </div>
           )}
         </SheetHeader>
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
-          {data === undefined && <p className="text-sm text-muted-foreground">Loading…</p>}
-          {cardId && canComment && name && <NewThread key={cardId} boardId={boardId} cardId={cardId} />}
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          {data === undefined && skeleton && <ListSkeleton density="two-line" rows={3} />}
+          {cardId && canComment && name && (
+            <div className="border-b border-border p-4">
+              <NewThread key={cardId} boardId={boardId} cardId={cardId} />
+            </div>
+          )}
           {data && !ordered.length && (
-            <p className="text-sm text-muted-foreground">
-              {cardId
-                ? 'No comments on this card yet.'
-                : canComment
-                  ? 'No comments on this board yet. Select a card and press Comment in the bar over it.'
-                  : 'No comments on this board yet.'}
-            </p>
+            <Empty
+              line={cardId ? 'No comments on this card yet' : 'No comments on this board yet'}
+              hint={!cardId && canComment ? 'Select a card and press Comment in the bar over it' : undefined}
+              texture={false}
+            />
           )}
           {ordered.map((t) => (
             <ThreadView
@@ -97,7 +103,7 @@ export function BoardComments({
             />
           ))}
           {data?.truncated && (
-            <p className="text-xs text-muted-foreground">Only the newest 2,000 comments on this board are shown.</p>
+            <p className="px-4 py-3 text-xs text-subtle-foreground">Only the newest 2,000 comments on this board are shown</p>
           )}
         </div>
       </SheetContent>
@@ -152,52 +158,51 @@ function ThreadView({
   const first = thread.comments[0];
   const label = `Thread by ${first?.author ?? 'someone'}${cardName ? ` on ${cardName}` : ''}${thread.resolved ? ', resolved' : ''}`;
   return (
-    <Card render={<article />} aria-label={label} className={cn('space-y-3 p-3', thread.resolved && 'bg-muted/40')}>
+    <article aria-label={label} className="space-y-3 border-b border-border px-4 py-4 last:border-b-0">
       {(onCard || thread.resolved) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <div className="flex min-h-6 items-center justify-between gap-2 text-xs text-subtle-foreground">
           {onCard && cardName ? (
-            <button
-              type="button"
-              className="truncate rounded font-medium text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-              onClick={onCard}
-            >
-              On {cardName}
-            </button>
+            <Button size="xs" variant="ghost" className="-ml-2 min-w-0 text-muted-foreground" onClick={onCard}>
+              <span className="truncate">On {cardName}</span>
+            </Button>
           ) : (
             <span />
           )}
           {thread.resolved && <span>Resolved{thread.resolvedBy ? ` by ${thread.resolvedBy}` : ''}</span>}
         </div>
       )}
-      {thread.comments.map((c) => (
-        <div key={c._id} className="flex items-start gap-2.5">
-          <Avatar name={c.author} size={26} />
-          <div className="min-w-0 flex-1">
-            <p className="text-sm font-medium">
-              {c.author}
-              <span className="ml-2 text-xs font-normal text-muted-foreground">
-                {format(new Date(c.at), 'd MMM, HH:mm')}
-              </span>
-            </p>
-            <Markdown body={c.body} names={names} className="text-sm leading-6 break-words" />
-            {c.canRemove && (
-              <button
-                type="button"
-                aria-haspopup="dialog"
-                className="mt-0.5 text-xs text-muted-foreground hover:text-destructive"
-                onClick={(e) => {
-                  // Safari does not focus a tapped button, and the question returns the focus to it.
-                  e.currentTarget.focus({ preventScroll: true });
-                  const replies = c._id === thread._id ? thread.comments.length - 1 : 0;
-                  setRemoving({ id: c._id, line: firstLine(decodeMentions(c.body, names).text), replies, open: true });
-                }}
-              >
-                {c._id === thread._id && thread.comments.length > 1 ? 'Remove thread' : 'Remove comment'}
-              </button>
-            )}
+      <div className={cn('space-y-3', thread.resolved && 'opacity-70')}>
+        {thread.comments.map((c) => (
+          <div key={c._id} className="group/comment flex items-start gap-2">
+            <Avatar name={c.author} size="sm" />
+            <div className="min-w-0 flex-1">
+              <p className="flex items-baseline gap-2 text-sm font-medium">
+                <span className="truncate">{c.author}</span>
+                <span className="shrink-0 text-xs font-normal text-subtle-foreground tabular-nums">
+                  {format(new Date(c.at), 'd MMM, HH:mm')}
+                </span>
+              </p>
+              <Markdown body={c.body} names={names} className="text-sm leading-5 break-words" />
+              {c.canRemove && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  aria-haspopup="dialog"
+                  className="-ml-2 text-subtle-foreground hover:text-danger-fg"
+                  onClick={(e) => {
+                    // Safari does not focus a tapped button, and the question returns the focus to it.
+                    e.currentTarget.focus({ preventScroll: true });
+                    const replies = c._id === thread._id ? thread.comments.length - 1 : 0;
+                    setRemoving({ id: c._id, line: firstLine(decodeMentions(c.body, names).text), replies, open: true });
+                  }}
+                >
+                  {c._id === thread._id && thread.comments.length > 1 ? 'Remove thread' : 'Remove comment'}
+                </Button>
+              )}
+            </div>
           </div>
-        </div>
-      ))}
+        ))}
+      </div>
       {canComment &&
         (replying ? (
           <Composer
@@ -214,12 +219,12 @@ function ThreadView({
             onCancel={() => setReplying(false)}
           />
         ) : (
-          <div className="flex gap-2">
-            <Button size="sm" variant="outline" onClick={() => setReplying(true)}>
+          <div className="-ml-2 flex gap-1 pl-7">
+            <Button size="xs" variant="ghost" onClick={() => setReplying(true)}>
               Reply
             </Button>
             <Button
-              size="sm"
+              size="xs"
               variant="ghost"
               onClick={() =>
                 void resolve({ threadId: thread._id, resolved: !thread.resolved }).catch((e) =>
@@ -247,6 +252,6 @@ function ThreadView({
         destructive
         onConfirm={() => removing && remove({ commentId: removing.id })}
       />
-    </Card>
+    </article>
   );
 }

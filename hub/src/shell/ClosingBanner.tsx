@@ -36,7 +36,7 @@ export function CancelWorkspaceDeletion({ size }: { size?: 'sm' }) {
   const [busy, setBusy] = useState(false);
   return (
     <Button
-      variant="outline"
+      variant="secondary"
       size={size}
       disabled={busy}
       onClick={async () => {

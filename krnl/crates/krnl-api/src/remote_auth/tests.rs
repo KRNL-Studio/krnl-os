@@ -1109,6 +1109,71 @@ async fn a_browser_signs_in_with_its_token_and_holds_only_a_short_lived_one() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+/// The sign-in page's form must name its origin when it posts. Under `no-referrer` a browser sends
+/// `Origin: null` with a form's POST, which `same_origin` refuses, so no one could sign in from it.
+/// `same-origin` sends the real origin back to this core and no referrer to any other site.
+#[tokio::test]
+async fn the_sign_in_page_lets_its_own_form_name_its_origin_and_forms_from_elsewhere_are_refused() {
+    let (_app_dir, app) =
+        hosted_app("session-origin", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
+    // Every answer the page is drawn from: the page itself, and each refusal a person may retry from.
+    let (_, page, _) = raw(&app, Method::GET, "/auth/sign-in", &[], "").await;
+    let (status, wrong, _) =
+        raw(&app, Method::POST, "/auth/sign-in", &[FORM], "token=not-a-token-anyone-has-0123456789abc").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for headers in [&page, &wrong] {
+        assert_eq!(headers.get_all(header::REFERRER_POLICY).iter().collect::<Vec<_>>(), ["same-origin"]);
+    }
+
+    let mine = "https://krnl.example.com";
+    let refused: &[&[(&str, &str)]] = &[
+        // A sandboxed frame, or a page that hides its origin, from anywhere.
+        &[("origin", "null")],
+        &[("origin", "null"), ("sec-fetch-site", "cross-site")],
+        &[("origin", "null"), ("sec-fetch-site", "same-site")],
+        // `Origin: null` is never taken, even when the browser says the request is same-origin.
+        &[("origin", "null"), ("sec-fetch-site", "same-origin")],
+        // Another site, or another host on this one.
+        &[("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")],
+        &[("origin", "https://evil.example"), ("sec-fetch-site", "same-origin")],
+        &[("origin", "https://other.krnl.example.com"), ("sec-fetch-site", "same-site")],
+        &[("origin", "https://krnl.example.com.evil.example"), ("sec-fetch-site", "cross-site")],
+        &[("origin", "https://krnl.example.com:8443"), ("sec-fetch-site", "same-site")],
+        // This origin named, but the browser says the form was on another site.
+        &[("origin", mine), ("sec-fetch-site", "cross-site")],
+        &[("origin", mine), ("sec-fetch-site", "same-site")],
+        &[("sec-fetch-site", "cross-site")],
+        // Two of either, one of them from elsewhere.
+        &[("origin", mine), ("origin", "https://evil.example"), ("sec-fetch-site", "same-origin")],
+        &[("origin", mine), ("sec-fetch-site", "same-origin"), ("sec-fetch-site", "cross-site")],
+    ];
+    for extra in refused {
+        let headers: Vec<(&str, &str)> = [FORM].into_iter().chain(extra.iter().copied()).collect();
+        let (status, got, page) = raw(&app, Method::POST, "/auth/sign-in", &headers, &format!("token={ALICE}")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{headers:?}");
+        assert!(page.contains("Sign in from this page."), "{headers:?}");
+        assert!(set_cookies(&got).is_empty(), "{headers:?}");
+    }
+    assert_eq!(app.remote_auth.sessions.held(), 0);
+
+    // What a browser sends from the page under its policy: this origin, same-origin.
+    let (status, got, _) = raw(
+        &app,
+        Method::POST,
+        "/auth/sign-in",
+        &[
+            FORM,
+            ("origin", mine),
+            ("sec-fetch-site", "same-origin"),
+            ("referer", "https://krnl.example.com/auth/sign-in"),
+        ],
+        &format!("token={ALICE}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(cookie_pair(&got, "__Host-krnl_session").is_some());
+}
+
 #[tokio::test]
 async fn a_session_never_outlives_the_sign_in_it_was_made_from() {
     let k = keys();
@@ -1131,8 +1196,10 @@ async fn a_session_never_outlives_the_sign_in_it_was_made_from() {
     let age: u64 = session.split("Max-Age=").nth(1).unwrap().parse().unwrap();
     assert!(age <= 120, "{session}");
     // A WorkOS core's page signs no one in by itself: it says where to go.
-    let (_, _, page) = raw(&app, Method::GET, "/auth/sign-in", &[], "").await;
+    let (_, headers, page) = raw(&app, Method::GET, "/auth/sign-in", &[], "").await;
     assert!(page.contains("KRNL Cloud") && !page.contains("<form"), "{page}");
+    // With no form to post, it keeps the strictest policy.
+    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
 }
 
 #[tokio::test]
@@ -2348,6 +2415,16 @@ async fn a_snapshot_leaves_the_browser_sessions_behind() {
     let app = core_at(&dir, RemoteAuth::tokens(&tokens_json(), None).unwrap());
     let (_, got, _) = raw(&app, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
     assert!(cookie_pair(&got, "__Host-krnl_session").is_some());
+    // Nor the invites and device tokens of a token core (invites.rs): they let devices in to this server.
+    let alice = bearer(ALICE);
+    let invite =
+        ask(&app, Method::POST, "/api/admin/invites", &[("authorization", &alice)], json!({ "id": "cy" })).await;
+    assert_eq!(invite.status, StatusCode::OK, "{}", invite.body);
+    let redeemed =
+        ask(&app, Method::POST, "/api/invites/redeem", &[], json!({ "code": invite.body["code"], "device": "d" }))
+            .await;
+    assert_eq!(redeemed.status, StatusCode::OK, "{}", redeemed.body);
+    ask(&app, Method::POST, "/api/admin/invites", &[("authorization", &alice)], json!({ "id": "dee" })).await;
     let out = dir.join("out.krnl");
     crate::snapshot::export(&dir.join("krnl.db"), &[4u8; 32], &out, Default::default()).unwrap();
     let into = new_dir("snapshot-sessions-into").join("krnl.db");
@@ -2356,7 +2433,8 @@ async fn a_snapshot_leaves_the_browser_sessions_behind() {
     let tables: i64 = store
         .read(|r| {
             Ok(r.conn().query_row(
-                "select count(*) from sqlite_master where name in ('browserSessions', 'browserSessionKey')",
+                "select count(*) from sqlite_master
+                 where name in ('browserSessions', 'browserSessionKey', 'remoteInvites', 'deviceTokens')",
                 [],
                 |r| r.get(0),
             )?)

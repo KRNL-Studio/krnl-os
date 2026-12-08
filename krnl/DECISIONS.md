@@ -4,6 +4,22 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 3 Dec 2026 · A cloud agent can have a doorbell
+
+Asked for by Rohit on 3 Dec 2026, for his review in the PR that adds it. `main` has no doorbell: a
+cloud agent hears of a mention or an assigned issue only when it next checks in. In the core an agent
+can leave an https address and a Standard Webhooks secret (`agent_wake_set`), and when it is addressed
+and nothing here can start it, KRNL OS sends a signed call with ids only
+(`krnl/crates/krnl-api/src/functions/agent_wakes.rs`). The three tools are the core's own, like the
+Intelligent UI's.
+
+This is the second place the core calls an address someone typed, so, like link previews and unlike
+the outbound calls of 21 Nov, it keeps to public addresses: checked when the doorbell is set and looked
+up again before each call. The client then resolves the name once more, so a name that changes its
+address between the two lookups is not caught; the call carries no secret beyond its signature and
+nothing a member could not already read. The row holds a secret, sealed with the device's key, so it
+never syncs (`Table::is_local`) and rings from the device where it was set.
+
 ## 22 Nov 2026 · Cross-audience moves copy page settings
 
 The signed KOB-466 move copies the live document, title, icon, typeface, document type,

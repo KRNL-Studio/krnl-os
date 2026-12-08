@@ -63,10 +63,28 @@ export function useFileItem() {
     });
 }
 
-/* Dragging something onto a folder in the sidebar files it there. The list rows that can be
-   dragged put this on the drag; the sidebar reads it. */
+/* Dragging something onto a folder files it there. Rows built on the old lists put the item under DRAG_TYPE; a
+   ListRow puts its `dragData` under the shared ref type (spec 3.1), and Knowledge's rows make that the same JSON
+   (`dragRef`). A drop target reads either, so a doc dragged from Knowledge lands on a sidebar project row too. */
 export const DRAG_TYPE = 'application/x-atlas-item';
+export const REF_TYPE = 'application/x-krnl-ref';
 export type DragItem = { kind: ItemKind | 'folder'; id: string; projectId: string };
+
+/** A dragged item as a ListRow's `dragData`. */
+export function dragRef(item: DragItem): string {
+  return JSON.stringify(item);
+}
+
+/** The item a ListRow's `onDropRef` was handed, or null for anything that is not one of ours. */
+export function parseRef(raw: string | null | undefined): DragItem | null {
+  if (!raw) return null;
+  try {
+    const item = JSON.parse(raw) as Partial<DragItem>;
+    return typeof item?.kind === 'string' && typeof item.id === 'string' && typeof item.projectId === 'string' ? (item as DragItem) : null;
+  } catch {
+    return null;
+  }
+}
 
 export function dragProps(item: DragItem, enabled = true) {
   if (!enabled) return {};
@@ -80,20 +98,28 @@ export function dragProps(item: DragItem, enabled = true) {
 }
 
 export function readDrag(e: React.DragEvent): DragItem | null {
-  try {
-    const raw = e.dataTransfer.getData(DRAG_TYPE);
-    return raw ? (JSON.parse(raw) as DragItem) : null;
-  } catch {
-    return null;
-  }
+  return parseRef(e.dataTransfer.getData(DRAG_TYPE) || e.dataTransfer.getData(REF_TYPE));
+}
+
+/** Files a dropped item in `folderId` (null: the project's top level), or moves a dropped folder there. */
+export function useDropItem() {
+  const fileItem = useFileItem();
+  const move = useMutation(api.folders.move);
+  return (item: DragItem, projectId: string, folderId: Id<'folders'> | null) => {
+    if (item.projectId !== projectId) return false;
+    if (item.kind === 'folder') {
+      if (item.id === folderId) return false;
+      void move({ folderId: item.id as Id<'folders'>, parentId: folderId }).catch((err) => toast.error(errorText(err)));
+    } else void fileItem(item.kind, item.id, folderId);
+    return true;
+  };
 }
 
 /** Dropping a dragged item or folder on a folder (or, with none, on the project) files it there. */
 export function useDropInto(projectId: string, folderId: Id<'folders'> | null) {
-  const fileItem = useFileItem();
-  const move = useMutation(api.folders.move);
+  const drop = useDropItem();
   const [over, setOver] = useState(false);
-  const accepts = (e: React.DragEvent) => e.dataTransfer.types.includes(DRAG_TYPE);
+  const accepts = (e: React.DragEvent) => e.dataTransfer.types.includes(DRAG_TYPE) || e.dataTransfer.types.includes(REF_TYPE);
   return {
     over,
     props: {
@@ -111,10 +137,7 @@ export function useDropInto(projectId: string, folderId: Id<'folders'> | null) {
         if (!item || item.projectId !== projectId) return;
         e.preventDefault();
         e.stopPropagation();
-        if (item.kind === 'folder') {
-          if (item.id === folderId) return;
-          void move({ folderId: item.id as Id<'folders'>, parentId: folderId }).catch((err) => toast.error(errorText(err)));
-        } else void fileItem(item.kind, item.id, folderId);
+        drop(item, projectId, folderId);
       },
     },
   };

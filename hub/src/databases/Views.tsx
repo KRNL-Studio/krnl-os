@@ -52,6 +52,9 @@ import {
 } from '../../shared/databases';
 import { glideTo } from '@/lib/motion';
 import { plural } from '@/lib/selection';
+import { Hint } from '@/components/Hint';
+import { SegmentedControl } from '@/components/ui/segmented';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
 export type ViewProps = {
   offset?: number;
@@ -135,15 +138,15 @@ function GalleryCard({ row, props }: { row: DatabaseRow; props: ViewProps }) {
     <Card render={<article />} className="flex min-w-0 flex-col overflow-hidden">
       {cover && <Cover row={row} property={cover} />}
       <div className="flex-1 space-y-3 p-3">
-        <button className="text-left text-md font-medium" onClick={() => props.open(row)}>
+        <Button variant="ghost" className="db-card-name" onClick={() => props.open(row)}>
           {title(row, props)}
-        </button>
+        </Button>
         <Fields row={row} props={props} only={keyProperties} />
       </div>
       {owner && (
-        <footer className="flex items-center gap-2 border-t px-3 py-2 text-xs text-muted-foreground">
+        <footer className="flex items-center gap-2 px-3 pb-3 text-xs text-muted-foreground">
           {ownerName ? (
-            <Avatar name={ownerName} url={member?.url} agent={member?.agent} size={20} />
+            <Avatar name={ownerName} url={member?.url} agent={member?.agent} size="sm" />
           ) : (
             <span aria-hidden className="size-5 rounded-full border border-dashed border-input" />
           )}
@@ -178,7 +181,7 @@ function VirtualCards(props: ViewProps) {
   const virtual = useVirtualizer({
     count: Math.ceil(rows.length / columns),
     getScrollElement: () => scroll.current,
-    estimateSize: () => (gallery ? 130 + props.properties.length * 28 : width < 640 ? 104 : 64),
+    estimateSize: () => (gallery ? 130 + props.properties.length * 28 : width < 640 ? 104 : 36),
     overscan: 5,
   });
   // Cards remain bounded by the live page cache; list rows are virtualized individually.
@@ -188,12 +191,6 @@ function VirtualCards(props: ViewProps) {
         <div className="mb-2">
           <GroupChips metadata={props.metadata} group={group} collapsed={collapsed} setCollapsed={setCollapsed} />
         </div>
-      )}
-      {props.editable && props.add && (
-        <Button size="sm" variant="ghost" className="mb-2" onClick={() => props.add!({})}>
-          <Plus />
-          New
-        </Button>
       )}
       <div ref={scroll} className="db-card-scroll p-px">
         {gallery ? (
@@ -221,7 +218,7 @@ function VirtualCards(props: ViewProps) {
                   key={row._id}
                   ref={virtual.measureElement}
                   data-index={v.index}
-                  className="db-list-row absolute right-0 left-0 flex items-center gap-4 border-b px-3"
+                  className="db-list-row absolute right-0 left-0 flex items-center gap-3 px-1"
                   style={{ top: v.start, height: v.size, opacity: row.contextOnly ? 0.5 : 1 }}
                 >
                   <SubitemToggle
@@ -236,14 +233,9 @@ function VirtualCards(props: ViewProps) {
                       })
                     }
                   />
-                  {props.editable && <RowMenu databaseId={props.databaseId} row={row} />}
-                  <button
-                    className="min-w-20 flex-1 truncate text-left text-sm font-medium"
-                    title={title(row, props)}
-                    onClick={() => props.open(row)}
-                  >
-                    {title(row, props)}
-                  </button>
+                  <Button variant="ghost" size="sm" className="db-list-name" onClick={() => props.open(row)}>
+                    <span className="truncate">{title(row, props)}</span>
+                  </Button>
                   <div className="db-list-properties flex items-center gap-4 max-w-[65%] overflow-x-auto">
                     {props.properties
                       .filter((p) => p.type !== 'title')
@@ -264,12 +256,21 @@ function VirtualCards(props: ViewProps) {
                         </div>
                       ))}
                   </div>
+                  {props.editable && <RowMenu databaseId={props.databaseId} row={row} />}
                 </div>
               );
             })}
           </div>
         )}
       </div>
+      {props.editable && props.add && (
+        <div className="db-new-row">
+          <Button size="sm" variant="ghost" onClick={() => props.add!({})}>
+            <Plus />
+            New row
+          </Button>
+        </div>
+      )}
     </>
   );
 }
@@ -298,20 +299,22 @@ function BoardCard({
         opacity: isDragging ? 0.3 : 1,
       }}
     >
-      <Card className="space-y-2.5 p-3">
+      <Card className="space-y-2 p-3">
         <div className="flex items-start gap-1">
-          <button
+          <Button
+            variant="ghost"
+            size="icon-xs"
             {...attributes}
             {...listeners}
-            className="db-drag-handle -ml-1 grid size-6 shrink-0 touch-none place-items-center rounded-md text-muted-foreground hover:bg-muted"
+            className="db-drag-handle -ml-1 touch-none text-faint-foreground"
             aria-label={`Move ${title(row, props)}`}
             disabled={!props.editable}
           >
             <GripVertical className="size-3.5" aria-hidden />
-          </button>
-          <button className="min-h-6 text-left text-sm font-medium" onClick={() => props.open(row)}>
+          </Button>
+          <Button variant="ghost" className="db-card-name" onClick={() => props.open(row)}>
             {title(row, props)}
-          </button>
+          </Button>
         </div>
         <Fields row={row} props={props} />
       </Card>
@@ -351,29 +354,28 @@ function BoardColumn({
     overscan: 3,
   });
   return (
-    <section
-      ref={drop.setNodeRef}
-      className={`db-board-column w-72 shrink-0 rounded-xl bg-muted/60 p-2 ${landing ? 'ring-2 ring-ring' : ''}`}
-    >
-      <button
-        className="w-full rounded-md px-1.5 py-1.5 text-left text-sm font-medium"
+    <section ref={drop.setNodeRef} className="db-board-column" data-landing={landing || undefined}>
+      <Button
+        variant="ghost"
+        size="sm"
+        className="w-full justify-start px-1.5 aria-expanded:bg-transparent"
         aria-expanded={!collapsed}
         onClick={() => setCollapsed(!collapsed)}
       >
         <span className="flex items-center gap-2">
           {collapsed ? (
-            <ChevronRight aria-hidden className="size-3.5 text-muted-foreground" />
+            <ChevronRight aria-hidden className="text-faint-foreground" />
           ) : (
-            <ChevronDown aria-hidden className="size-3.5 text-muted-foreground" />
+            <ChevronDown aria-hidden className="text-faint-foreground" />
           )}
           <Badge tone={tone} className="max-w-none whitespace-normal">
             {label}
           </Badge>
-          <span className="text-muted-foreground tabular-nums">{count}</span>
+          <span className="font-normal text-subtle-foreground tabular-nums">{count}</span>
         </span>
-      </button>
+      </Button>
       {!collapsed && (
-        <div ref={scroll} className="h-[min(60dvh,600px)] overflow-y-auto p-px">
+        <div ref={scroll} className="db-board-scroll">
           <SortableContext items={rows.map((r) => r._id)} strategy={verticalListSortingStrategy}>
             <div style={{ height: virtual.getTotalSize(), position: 'relative' }}>
               {virtual.getVirtualItems().map((v) => (
@@ -395,7 +397,7 @@ function BoardColumn({
         <Button
           size="sm"
           variant="ghost"
-          className="w-full justify-start text-muted-foreground"
+          className="w-full justify-start"
           onClick={() => {
             const group = props.allProperties.find((p) => p.id === props.config.groupBy);
             const swimlane = props.allProperties.find((p) => p.id === props.config.settings?.swimlane);
@@ -408,7 +410,7 @@ function BoardColumn({
           }}
         >
           <Plus />
-          New
+          New row
         </Button>
       )}
     </section>
@@ -470,7 +472,7 @@ function Board(props: ViewProps) {
   });
   if (!group || !['select', 'status', 'person'].includes(group.type))
     return (
-      <p className="text-base text-muted-foreground p-6">
+      <p className="p-6 text-base text-muted-foreground">
         Choose a select, status or person property in Group by to make board columns.
       </p>
     );
@@ -507,30 +509,30 @@ function Board(props: ViewProps) {
         </p>
       )}
       {mobile && columns.length > 1 && (
-        <div role="tablist" aria-label="Stage" className="db-stage-tabs">
-          {columns.map((c, i) => {
-            const count = props.metadata.groups
-              .filter((g) => key(g.value) === c.value)
-              .reduce((n, g) => n + g.count, 0);
-            return (
-              <button
-                key={`${i}`}
-                type="button"
-                role="tab"
-                aria-selected={stage === i}
-                onClick={() => {
-                  setStage(i);
-                  glideTo(scroll.current, { left: i * columnWidth });
-                }}
-              >
-                <span className="truncate">
-                  {c.name === 'Unknown option' ? 'Unknown option' : presentValue(c.value, group) || c.name}
-                </span>
-                <span className="tabular-nums text-muted-foreground">{count}</span>
-              </button>
-            );
-          })}
-        </div>
+        <Tabs
+          value={String(stage)}
+          onValueChange={(next) => {
+            const i = Number(next);
+            setStage(i);
+            glideTo(scroll.current, { left: i * columnWidth });
+          }}
+        >
+          <TabsList variant="line" aria-label="Stage" className="db-stage-tabs">
+            {columns.map((c, i) => {
+              const count = props.metadata.groups
+                .filter((g) => key(g.value) === c.value)
+                .reduce((n, g) => n + g.count, 0);
+              return (
+                <TabsTrigger key={`${i}`} value={String(i)} className="flex-none">
+                  <span className="max-w-36 truncate">
+                    {c.name === 'Unknown option' ? 'Unknown option' : presentValue(c.value, group) || c.name}
+                  </span>
+                  <span className="text-subtle-foreground tabular-nums">{count}</span>
+                </TabsTrigger>
+              );
+            })}
+          </TabsList>
+        </Tabs>
       )}
       <div
         ref={scroll}
@@ -576,7 +578,7 @@ function Board(props: ViewProps) {
       </div>
       <DragOverlay>
         {active && (
-          <div className="w-64 rounded-xl bg-popover p-3 text-sm font-medium text-popover-foreground shadow-float">
+          <div className="w-64 rounded-lg bg-popover p-3 text-sm font-medium text-popover-foreground shadow-float">
             {title(active, props)}
           </div>
         )}
@@ -594,20 +596,22 @@ function CalendarCard({ row, props, day }: { row: DatabaseRow; props: ViewProps;
     <div
       ref={setNodeRef}
       style={{ transform: CSS.Translate.toString(transform), opacity: isDragging ? 0.4 : 1 }}
-      className="flex min-w-0 items-center gap-0.5 rounded-md border bg-card py-0.5 pr-1.5 text-xs"
+      className="db-calendar-card"
     >
-      <button
+      <Button
+        variant="ghost"
+        size="icon-xs"
         {...attributes}
         {...listeners}
-        className="db-drag-handle grid size-5 shrink-0 touch-none place-items-center text-muted-foreground"
+        className="db-drag-handle touch-none text-faint-foreground"
         disabled={!props.editable}
         aria-label={`Reschedule ${title(row, props)}`}
       >
         <GripVertical className="size-3" aria-hidden />
-      </button>
-      <button className="min-w-0 flex-1 truncate text-left" title={title(row, props)} onClick={() => props.open(row)}>
-        {title(row, props)}
-      </button>
+      </Button>
+      <Button variant="ghost" size="xs" className="db-calendar-name" onClick={() => props.open(row)}>
+        <span className="truncate">{title(row, props)}</span>
+      </Button>
     </div>
   );
 }
@@ -620,38 +624,36 @@ function CalendarDay({ day, props, rows }: { day: string; props: ViewProps; rows
     <div
       ref={setNodeRef}
       data-has-rows={rows.length > 0}
-      className={`db-calendar-day min-h-28 min-w-0 space-y-1 p-1.5 ${isOver ? 'bg-muted' : ''}`}
+      className={`db-calendar-day min-h-28 min-w-0 space-y-1 p-1.5 ${isOver ? 'bg-fill-hover' : ''}`}
     >
       <div className="flex min-h-6 items-center justify-between gap-1 pl-0.5 text-xs text-muted-foreground">
         {new Date(`${day}T00:00:00Z`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' })}
         {props.editable && props.add && (
-          <button
-            className="db-calendar-new grid size-6 place-items-center rounded-md hover:bg-muted hover:text-foreground"
-            aria-label={`New row on ${day}`}
-            title="New row"
-            onClick={() => {
-              const property =
-                props.allProperties.find((p) => p.id === props.config.settings?.dateProperty) ??
-                props.allProperties.find((p) => p.type === 'date');
-              if (property) props.add!({ [property.id]: { start: day } });
-            }}
-          >
-            <Plus className="size-3.5" aria-hidden />
-          </button>
+          <Hint label="New row">
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="db-calendar-new"
+              aria-label={`New row on ${day}`}
+              onClick={() => {
+                const property =
+                  props.allProperties.find((p) => p.id === props.config.settings?.dateProperty) ??
+                  props.allProperties.find((p) => p.type === 'date');
+                if (property) props.add!({ [property.id]: { start: day } });
+              }}
+            >
+              <Plus aria-hidden />
+            </Button>
+          </Hint>
         )}
       </div>
       {shown.map((r) => (
         <CalendarCard key={r._id} row={r} props={props} day={day} />
       ))}
       {rows.length > DAY_CARDS && (
-        <button
-          type="button"
-          className="text-xs text-muted-foreground underline-offset-2 hover:underline"
-          aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
-        >
+        <Button variant="ghost" size="xs" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
           {expanded ? 'Show less' : `+${rows.length - DAY_CARDS} more`}
-        </button>
+        </Button>
       )}
     </div>
   );
@@ -717,30 +719,31 @@ function Calendar(props: ViewProps) {
   return (
     <>
       <div className="flex flex-wrap items-center gap-2 mb-3">
-        <div role="group" aria-label="Calendar mode" className="db-segmented">
-          {(['month', 'week'] as const).map((value) => (
-            <button
-              key={value}
-              type="button"
-              aria-pressed={mode === value}
-              onClick={() =>
-                props.change({ ...props.config, settings: { ...props.config.settings, calendarMode: value } })
-              }
-            >
-              {value === 'month' ? 'Month' : 'Week'}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl
+          aria-label="Calendar mode"
+          value={mode}
+          items={[
+            { value: 'month', label: 'Month' },
+            { value: 'week', label: 'Week' },
+          ]}
+          onValueChange={(value) =>
+            props.change({ ...props.config, settings: { ...props.config.settings, calendarMode: value } })
+          }
+        />
         {/* Today and the arrows, as on the timeline, so the bar fits one line on a phone. */}
-        <Button size="sm" variant="outline" onClick={() => props.setAnchor(new Date().toISOString().slice(0, 10))}>
+        <Button size="sm" variant="secondary" onClick={() => props.setAnchor(new Date().toISOString().slice(0, 10))}>
           Today
         </Button>
-        <Button size="icon-sm" variant="ghost" aria-label="Previous" onClick={() => move(-1)}>
-          <ChevronLeft />
-        </Button>
-        <Button size="icon-sm" variant="ghost" aria-label="Next" onClick={() => move(1)}>
-          <ChevronRight />
-        </Button>
+        <Hint label="Previous">
+          <Button size="icon-sm" variant="ghost" aria-label="Previous" onClick={() => move(-1)}>
+            <ChevronLeft />
+          </Button>
+        </Hint>
+        <Hint label="Next">
+          <Button size="icon-sm" variant="ghost" aria-label="Next" onClick={() => move(1)}>
+            <ChevronRight />
+          </Button>
+        </Hint>
         <span className="text-sm font-medium">
           {new Date(`${props.anchor}T00:00:00Z`).toLocaleDateString('en-IN', {
             month: 'long',
@@ -779,8 +782,10 @@ function Calendar(props: ViewProps) {
               ))}
             </div>
           </div>
-          <Card render={<aside />} variant="padded" className="w-full shrink-0 space-y-2 p-3 lg:w-60">
-            <h3 className="text-sm font-medium">Undated · {undated?.total ?? 0}</h3>
+          <aside className="w-full shrink-0 space-y-1 lg:w-60">
+            <h3 className="flex h-8 items-center gap-2 text-sm font-medium">
+              Undated <span className="font-normal text-subtle-foreground tabular-nums">{undated?.total ?? 0}</span>
+            </h3>
             {undated?.rows
               .filter((row) => !props.hiddenGroups?.has(groupId(row.values[props.config.groupBy ?? ''])))
               .map((row) => (
@@ -796,7 +801,7 @@ function Calendar(props: ViewProps) {
                 More undated rows
               </Button>
             )}
-          </Card>
+          </aside>
         </div>
         <DragOverlay>
           {active && (
@@ -832,13 +837,16 @@ export function OtherViews(props: ViewProps) {
       ) : (
         <VirtualCards {...props} />
       )}
-      <p className="text-xs text-muted-foreground mt-3">
-        {plural(props.metadata.total, 'row')}
-        {Object.entries(props.metadata.aggregates).map(
-          ([id, value]) =>
-            ` · ${props.allProperties.find((p) => p.id === id)?.name}: ${value?.toLocaleString('en-IN') ?? '—'}`,
-        )}
-      </p>
+      {/* The count alone says nothing the rows do not (spec 6.1); it shows with the totals a view asks for. */}
+      {Object.keys(props.metadata.aggregates).length > 0 && (
+        <p className="mt-3 text-xs text-subtle-foreground tabular-nums">
+          {plural(props.metadata.total, 'row')}
+          {Object.entries(props.metadata.aggregates).map(
+            ([id, value]) =>
+              ` · ${props.allProperties.find((p) => p.id === id)?.name}: ${value?.toLocaleString('en-IN') ?? '—'}`,
+          )}
+        </p>
+      )}
     </div>
   );
 }

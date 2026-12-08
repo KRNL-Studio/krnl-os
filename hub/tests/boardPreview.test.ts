@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { PREVIEW_FILLS, PREVIEW_RAIL, fitPreview, previewCards, previewMarkup } from '../src/boards/previewLayout';
+import { PREVIEW_FILLS, fitPreview, previewCards, previewMarkup } from '../src/boards/previewLayout';
 
 /*
  * The board page draws a board as boxes while the canvas starts (KOB-83), and the canvas then draws the
@@ -115,28 +115,30 @@ describe('where a preview puts the board', () => {
   const two = previewCards(board([card('a', 0, 0), card('b', 1000, 500)]), null);
   const view = { width: 1101, height: 836, readonly: false, sideOpen: false, coarse: false };
 
-  it("keeps clear of the tool rail, which is as wide as the canvas's stylesheet makes it", () => {
-    const rail = chrome.match(/#tools \{[^}]*left: (\d+)px[^}]*padding: (\d+)px/)!;
-    const button = chrome.match(/#tools button \{[^}]*width: (\d+)px/)!;
-    // railInset: the rail's right edge, and 12px more.
-    expect(PREVIEW_RAIL).toBe(Number(rail[1]) + Number(button[1]) + 2 * Number(rail[2]) + 12);
+  it('keeps no rail on the left: the tool bar runs along the bottom, where railInset measures nothing', () => {
+    const tools = chrome.match(/#tools \{([^}]*)\}/)![1];
+    expect(tools).toMatch(/bottom: \d+px/);
+    expect(tools).not.toMatch(/top: 50%/);
+    expect(tools).toMatch(/height: 40px/);
+    // railInset: a bar wider than it is tall is no inset at all.
+    expect(app).toMatch(/return r\.height > r\.width \? r\.right \+ 12 : 0;/);
   });
 
   it("fits the board as the canvas's Fit does", () => {
     const at = fitPreview(two, view)!;
-    const availW = 1101 - PREVIEW_RAIL - 80,
+    const availW = 1101 - 80,
       availH = 836 - 130;
     const z = Math.min(availW / 1380, availH / 660);
     expect(at.z).toBeCloseTo(z);
-    expect(at.x).toBeCloseTo(PREVIEW_RAIL + 40 + (availW - 1380 * z) / 2);
+    expect(at.x).toBeCloseTo(40 + (availW - 1380 * z) / 2);
     expect(at.y).toBeCloseTo(70 + (availH - 660 * z) / 2);
     // Never past 100%, however small the board.
     expect(fitPreview([two[0]], view)!.z).toBe(1);
   });
 
-  it('has no rail on a board that is view only or on a phone, more room for the bars on a touch screen, and room for an open panel', () => {
+  it('puts a view-only board where an editable one goes, keeps more room for the bars on a touch screen, and room for an open panel', () => {
     const base = fitPreview(two, view)!;
-    expect(fitPreview(two, { ...view, readonly: true })!.x).toBeLessThan(base.x);
+    expect(fitPreview(two, { ...view, readonly: true })!.x).toBeCloseTo(base.x);
     const phone = fitPreview(two, { ...view, width: 390, height: 700, coarse: true })!;
     const z = Math.min((390 - 80) / 1380, (700 - 160) / 660);
     expect(phone.z).toBeCloseTo(z);

@@ -86,7 +86,7 @@ export function BlockRenderer({ block }: { block: UiBlock }) {
       return (
         <section data-ui-block="section" data-block-id={block.id} aria-label={block.title} className="flex flex-col gap-3">
           <header className="flex flex-col gap-0.5">
-            <h2 className="text-md font-semibold text-foreground">{block.title}</h2>
+            <h2 className="type-section text-foreground">{block.title}</h2>
             {block.description && <p className="text-sm text-muted-foreground">{block.description}</p>}
           </header>
           {block.children.map((child) => (

@@ -1,12 +1,21 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { Check, CircleAlert, Loader2 } from 'lucide-react';
+import { Check, CircleAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Copyable } from '@/components/Copyable';
+import { AgentGlyph } from '@/components/texture/AgentGlyph';
+import { SegmentedControl } from '@/components/ui/segmented';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { PermsEditor } from '@/shell/PermsEditor';
@@ -34,51 +43,63 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-2xl">
+      <DialogContent size="md">
         <DialogHeader>
-          <DialogTitle>{connected ? `${status.device} is connected` : pairing ? 'Run this on the device' : 'Connect a device'}</DialogTitle>
+          <DialogTitle>
+            {connected ? `${status.device} is connected` : pairing ? 'Run this on the device' : 'Connect a device'}
+          </DialogTitle>
           <DialogDescription>
             {pairing
-              ? 'Paste it into a terminal on the machine. It finds Claude Code and Codex, links this workspace, and keeps a small runner on so an @mention starts a fresh agent run. Only orchestrator sessions need a board watcher.'
-              : 'Agents run on your own machines through Claude Code and Codex, signed in with your own subscription. KRNL OS never needs an API key.'}
+              ? 'Paste it into a terminal there. It finds Claude Code and Codex and links this workspace.'
+              : 'Its agents run through Claude Code and Codex on your own subscription.'}
           </DialogDescription>
         </DialogHeader>
         {!pairing ? (
-          <div className="space-y-5 py-2">
-            <div className="space-y-2">
+          <div className="grid gap-4">
+            <div className="grid gap-1.5">
               <Label htmlFor="device-name">Device name</Label>
-              <Input id="device-name" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. MacBook, rog, office-linux" />
+              <Input
+                id="device-name"
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                placeholder="MacBook, rog, office-linux"
+              />
             </div>
             <PermsEditor idPrefix="key" value={perms} onChange={setPerms} />
-            <p className="text-xs text-muted-foreground">Agents on this device get this access across the workspace. Narrow it per agent later in Settings.</p>
           </div>
         ) : (
-          <div className="space-y-4 py-2">
-            <div className="flex gap-1" role="group" aria-label="Device's system">
-              {(
-                [
-                  ['unix', 'macOS or Linux'],
-                  ['windows', 'Windows (PowerShell)'],
-                ] as const
-              ).map(([k, label]) => (
-                <Button key={k} size="xs" variant={os === k ? 'secondary' : 'ghost'} aria-pressed={os === k} onClick={() => setOs(k)}>
-                  {label}
-                </Button>
-              ))}
-            </div>
+          <div className="grid gap-4">
+            <SegmentedControl
+              aria-label="Device's system"
+              className="justify-self-start"
+              value={os}
+              onValueChange={setOs}
+              items={[
+                { value: 'unix', label: 'macOS or Linux' },
+                { value: 'windows', label: 'Windows' },
+              ]}
+            />
             <Copyable text={command} label="setup command" />
             {!status || status.state === 'waiting' ? (
               <p className="flex items-center gap-2 text-base text-muted-foreground" role="status">
-                <Loader2 className="size-4 animate-spin" aria-hidden /> Waiting for the device… the code works once, for 15 minutes.
+                <AgentGlyph state="running" /> Waiting for the device. The code works once, for 15 minutes.
               </p>
             ) : status.state === 'expired' ? (
-              <p className="text-base text-destructive" role="status">This code expired. Close this and connect again.</p>
+              <p className="text-base text-danger-fg" role="status">
+                This code expired. Close this and connect again.
+              </p>
             ) : (
               <ul className="space-y-1.5 text-base" role="status" aria-label="What the device found">
                 {status.found.map((f) => (
                   <li key={f.name} className="flex items-center gap-2">
-                    {f.ready ? <Check className="size-4 text-success-fg" aria-hidden /> : <CircleAlert className="size-4 text-warning-fg" aria-hidden />}
-                    <span className="font-medium">{f.name}@{status.device}</span>
+                    {f.ready ? (
+                      <Check className="size-4 text-success-fg" aria-hidden />
+                    ) : (
+                      <CircleAlert className="size-4 text-warning-fg" aria-hidden />
+                    )}
+                    <span className="font-medium">
+                      {f.name}@{status.device}
+                    </span>
                     <span className="text-muted-foreground">
                       {f.note}
                       {!f.ready && f.note?.startsWith('run:') && ' on the device, then it is ready'}
@@ -87,20 +108,41 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
                 ))}
               </ul>
             )}
-            <p className="text-xs text-muted-foreground">
-              Needs Node 18+ and at least one of{' '}
-              <a className="underline" href="https://claude.com/product/claude-code" target="_blank" rel="noreferrer">Claude Code</a> or{' '}
-              <a className="underline" href="https://developers.openai.com/codex/cli" target="_blank" rel="noreferrer">Codex</a>, signed in.
+            <p className="text-xs text-subtle-foreground">
+              Needs Node 18+ and{' '}
+              <a
+                className="text-muted-foreground underline underline-offset-2"
+                href="https://claude.com/product/claude-code"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Claude Code
+              </a>{' '}
+              or{' '}
+              <a
+                className="text-muted-foreground underline underline-offset-2"
+                href="https://developers.openai.com/codex/cli"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Codex
+              </a>
+              , signed in.
             </p>
           </div>
         )}
         <DialogFooter>
           {pairing ? (
-            <Button onClick={onClose} variant={connected ? 'default' : 'ghost'}>{connected ? 'Done' : 'Close'}</Button>
+            <Button onClick={onClose} variant={connected ? 'primary' : 'ghost'}>
+              {connected ? 'Done' : 'Close'}
+            </Button>
           ) : (
             <>
-              <Button variant="ghost" onClick={onClose}>Cancel</Button>
+              <Button variant="ghost" onClick={onClose}>
+                Cancel
+              </Button>
               <Button
+                variant="primary"
                 disabled={!label.trim() || busy}
                 onClick={async () => {
                   setBusy(true);

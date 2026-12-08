@@ -32,7 +32,10 @@ export function useBulkJob() {
     setJobId(null);
     if (job.kind === 'undo') {
       const later = job.kept ? ` ${count(job.kept)} later ${job.kept === 1 ? 'change' : 'changes'} kept.` : '';
-      toast.success(`Undone.${later}`, job.skipped ? { description: `Skipped ${count(job.skipped)} you can't edit.` } : undefined);
+      toast.success(
+        `Undone.${later}`,
+        job.skipped ? { description: `Skipped ${count(job.skipped)} you can't edit.` } : undefined,
+      );
       return;
     }
     const n = `Updated ${count(job.updated)} ${job.updated === 1 ? 'issue' : 'issues'}`;

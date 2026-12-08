@@ -265,7 +265,7 @@ export function testPanel(opts: Options) {
 export const PANEL_CSS = `
   .panel { position: fixed; right: 16px; bottom: 60px; width: 360px; max-height: calc(100vh - 80px); overflow: auto; padding: 10px 12px 12px; box-shadow: 0 8px 24px rgba(0, 0, 0, .25); }
   .panel .head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 2px; }
-  .panel h2 { margin: 0; font-size: 14px; font-weight: 650; color: #fff; }
+  .panel h2 { margin: 0; font-size: 14px; font-weight: 600; color: #fff; }
   .panel h3 { margin: 0; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
   .panel p { margin: 4px 0; }
   .panel .muted { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }

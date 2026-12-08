@@ -1,5 +1,6 @@
 self-hosted-runner:
   labels:
+    - boat
     - krnl-2204
     - krnl-2404
     - krnl-2604

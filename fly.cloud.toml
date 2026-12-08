@@ -1,0 +1,81 @@
+# KRNL Cloud control plane on Fly.io: krnl-cloud, the dashboard at app.krnlcloud.app and the gateway
+# for every <slug>.krnlcloud.app workspace. Not the krnl-serve pilot: that is fly.toml.
+#
+# Always deploy it with this file named: `fly deploy --config fly.cloud.toml`. A plain `fly deploy`
+# reads fly.toml and deploys the pilot instead.
+#
+# Secrets are set with `fly secrets set`, never here. docs/cloud-deploy.md lists every setting and
+# secret by name, the first deploy, DNS and TLS, and docs/cloud-rollback.md the rollback.
+
+app = "krnl-cloud" # Placeholder. In the paid workspace organisation, on the gateway network (docs/cloud-deploy.md)
+primary_region = "sin" # Singapore, the launch region of the workspaces it routes to
+# krnl-cloud stops taking requests on SIGINT and lets the ones in flight finish.
+kill_signal = "SIGINT"
+kill_timeout = 30
+
+[build]
+  # The context is the repository's root. The image builds krnl/ only, plus one hub/ file it compiles in.
+  dockerfile = "krnl/Dockerfile.cloud"
+  ignorefile = "krnl/Dockerfile.cloud.dockerignore"
+
+[deploy]
+  # One machine holds the control database. Rolling stops it, starts the new image on the same volume
+  # and waits for the health check before calling the deploy done.
+  strategy = "rolling"
+
+[env]
+  KRNL_CLOUD_BASE_DOMAIN = "krnlcloud.app"
+  KRNL_CLOUD_CALLBACK_URL = "https://app.krnlcloud.app/auth/callback"
+  KRNL_CLOUD_LOGOUT_RETURN_URL = "https://app.krnlcloud.app/"
+  KRNL_CLOUD_DB_PATH = "/data/control.db"
+  # IPv4 only. Fly's proxy reaches the machine over IPv4, and other machines in the organisation over
+  # IPv6 only, so nothing but the proxy can reach the port and send a Fly-Client-IP of its own.
+  KRNL_CLOUD_LISTEN = "0.0.0.0:8080"
+  # The peers trusted to name the caller in Fly-Client-IP, so each workspace core sees its callers'
+  # own addresses for its per-address limits. krnl-cloud refuses a catch-all range. Fly's proxy
+  # connects from a private IPv4 address. Confirm the peer range on the first deploy
+  # (docs/cloud-deploy.md, "Check the proxy's address"). A peer outside it is taken as the caller.
+  KRNL_CLOUD_TRUSTED_FLY_PROXIES = "172.16.0.0/12"
+  # The provisioning worker's Fly settings that are not secret. The token and the image digest are.
+  KRNL_CLOUD_FLY_ORG = "krnl-cloud-workspaces" # Placeholder: the dedicated paid workspace organisation
+  KRNL_CLOUD_FLY_GATEWAY_NETWORK = "krnl-cloud-gateway" # Placeholder: this app's own private network
+  # Billing stays off until the Dodo settings are in place. A control database is pinned to the
+  # first mode it runs billing in, so production starts in "live". Test mode belongs on a rehearsal
+  # app with its own volume.
+  # KRNL_CLOUD_DODO_MODE = "live"
+
+[mounts]
+  source = "krnl_cloud_data"
+  destination = "/data"
+  initial_size = "1gb"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # One machine holds the control database, the workers and every workspace's relayed sockets.
+  # It never stops for being idle.
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+  [http_service.concurrency]
+    # Requests in flight across every workspace, relayed realtime sockets included. A starting point;
+    # watch the ops counters and raise it with the machine size.
+    type = "requests"
+    soft_limit = 2000
+    hard_limit = 4000
+
+  [[http_service.checks]]
+    grace_period = "20s"
+    interval = "15s"
+    timeout = "5s"
+    method = "GET"
+    path = "/healthz"
+    # krnl-cloud answers its health on the dashboard host or the machine's own address. Naming the
+    # dashboard host keeps the check working whichever of the two Fly sends.
+    [http_service.checks.headers]
+      Host = "app.krnlcloud.app"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "1gb"

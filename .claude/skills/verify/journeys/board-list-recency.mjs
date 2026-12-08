@@ -29,7 +29,8 @@ export default async ({ page, url, state, rpc, shot, person }) => {
   await rows.first().filter({ hasText: 'Older' }).waitFor({ timeout: 75_000 });
   const took = Date.now() - changedAt;
   const top = await rows.first().innerText();
-  assert.match(top, /Bea/, `the list names who changed it: ${top}`);
+  // The card says how many cards and how long ago; who changed it is on the board itself.
+  assert.match(top, /\d+ cards? · (now|\d+[smhdw])/, `the list says how many cards and when: ${top}`);
   await shot('boards-list-after-change');
 
   const listed = await rpc('query', 'boards:list', { workspaceId, projectId });

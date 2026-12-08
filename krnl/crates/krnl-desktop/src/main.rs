@@ -39,6 +39,7 @@ mod remote_homes;
 mod save_file;
 mod startup;
 mod update;
+mod window_drag;
 mod window_theme;
 
 // The window serves exactly one person, the one whose profile this is: a core that signs others in
@@ -143,19 +144,33 @@ fn os_name() -> String {
     user
 }
 
-/// The launch token and window label, injected before any page script on this origin.
+/// The launch token, window label and platform, injected before any page script on this origin. The platform
+/// tells the page whether it draws under a Mac's traffic lights (window_drag.rs).
 fn token_script(origin: &str, token: &str, name: &str, window_label: &str) -> String {
-    let local = serde_json::json!({ "token": token, "name": name, "windowLabel": window_label });
+    let local = serde_json::json!({ "token": token, "name": name, "windowLabel": window_label, "platform": window_drag::PLATFORM });
     format!("if (window.location.origin === {}) {{ Object.defineProperty(window, '__KRNL_LOCAL__', {{ value: Object.freeze({local}), configurable: false }}); }}", serde_json::to_string(origin).unwrap())
 }
 
 fn open_window(app: &tauri::AppHandle, label: &str, origin: &str, script: &str, started: Instant) -> Result<()> {
     let url: tauri::Url = format!("{origin}/").parse()?;
     let allowed = origin.to_owned();
-    WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .title("KRNL OS")
         .inner_size(1280.0, 820.0)
         .min_inner_size(380.0, 560.0)
+        // The chrome colour, so the native strip and a resize never flash white before the page paints. The
+        // page keeps it in step with its own theme (hub/src/shell/desktopWindow.ts).
+        .background_color(window_drag::chrome(system_is_dark()));
+    // On a Mac the page draws its own title bar under the traffic lights (spec 4.1).
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let (x, y) = window_drag::TRAFFIC_LIGHTS;
+        builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(x, y))
+    };
+    builder
         .initialization_script(script)
         // The window stays on the core. A link elsewhere is not followed inside it, so no other
         // site ever runs where the launch token is.
@@ -181,6 +196,15 @@ fn open_window(app: &tauri::AppHandle, label: &str, origin: &str, script: &str, 
         })
         .build()?;
     Ok(())
+}
+
+/// Whether the system is in dark mode now, for the window's first ground. The page's own theme takes over once it
+/// loads. Elsewhere than a Mac the window keeps its decorations, so dark is the safer guess.
+fn system_is_dark() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::prefers_dark();
+    #[cfg(not(target_os = "macos"))]
+    return true;
 }
 
 fn window_url(origin: &str, path: &str) -> Option<tauri::Url> {
@@ -332,6 +356,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     if let Err(error) = window_theme::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable the native window theme");
     }
+    if let Err(error) = window_drag::allow(&handle, &origin) {
+        tracing::warn!(%error, "could not enable moving the window by its title row");
+    }
     if let Err(error) = save_file::install(&handle, &origin) {
         tracing::warn!(%error, "could not enable saving files");
     }
@@ -393,6 +420,7 @@ fn main() -> Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             remote_homes::remote_home_save,
+            remote_homes::remote_home_redeem,
             remote_homes::remote_home_forget,
             remote_homes::remote_home_status,
             remote_homes::remote_home_probe,
@@ -427,6 +455,14 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use startup::notice;
+
+    #[test]
+    fn the_launch_script_names_the_platform_and_runs_only_on_the_core() {
+        let script = token_script("http://127.0.0.1:4321", "tok", "Maya", "main-0");
+        assert!(script.starts_with(r#"if (window.location.origin === "http://127.0.0.1:4321")"#));
+        assert!(script.contains(&format!(r#""platform":"{}""#, window_drag::PLATFORM)));
+        assert!(script.contains(r#""windowLabel":"main-0""#));
+    }
 
     #[test]
     fn mcp_handoff_window_navigation_stays_on_the_core() {

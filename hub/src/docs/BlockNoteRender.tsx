@@ -25,7 +25,10 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { createInlineDatabase, DatabaseBlockContext, insertDatabaseBlock, type DocumentEditor } from './databaseBlock';
 import { documentToolbarItems } from './documentToolbar';
 import { insertMention, MentionMenu, mentionItems, useDocMentionables, type MentionItem } from './mention';
+import './blocknote.css';
+import { keyCaps } from './keyCaps';
 import './editor.css';
+import { Hint } from '@/components/Hint';
 
 type Editor = DocumentEditor;
 
@@ -69,6 +72,7 @@ function documentSlashItems(editor: DocumentEditor, createDatabase: () => void) 
         title: meta.title ?? item.title,
         subtext: meta.subtext ?? item.subtext,
         aliases: [...(item.aliases ?? []), ...(meta.aliases ?? [])],
+        badge: keyCaps(item.badge),
       },
     ];
   });
@@ -339,24 +343,28 @@ export function BlockNoteRender({
                   ))}
                 </DropdownMenuContent>
               </DropdownMenu>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="touch-face"
-                aria-label="Undo"
-                onClick={() => instance.undo()}
-              >
-                <Undo2 />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="touch-face"
-                aria-label="Redo"
-                onClick={() => instance.redo()}
-              >
-                <Redo2 />
-              </Button>
+              <Hint label="Undo">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="touch-face"
+                  aria-label="Undo"
+                  onClick={() => instance.undo()}
+                >
+                  <Undo2 />
+                </Button>
+              </Hint>
+              <Hint label="Redo">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="touch-face"
+                  aria-label="Redo"
+                  onClick={() => instance.redo()}
+                >
+                  <Redo2 />
+                </Button>
+              </Hint>
             </>
           )}
           <Button
