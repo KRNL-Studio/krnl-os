@@ -24,6 +24,7 @@ import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { SummonDialog } from './SummonDialog';
 import { ConnectDevice } from './ConnectDevice';
+import { LocalRunner } from './LocalRunner';
 import { kitUpdateCommand, latestKitVersion } from './setupCommand';
 import { NewAgent } from './NewAgent';
 import { DeviceRunLimits, HeldRuns } from './DeviceRunLimits';
@@ -232,6 +233,9 @@ export function AgentsPage() {
             summoned.
           </p>
           <HeldRuns key={w.workspace._id} workspaceId={w.workspace._id} />
+          <div className="mt-6 empty:hidden">
+            <LocalRunner />
+          </div>
           {(devices.length > 0 || !!policies?.length) && (
             <>
               <h2 className="mt-6 mb-2 text-base font-semibold">Devices</h2>

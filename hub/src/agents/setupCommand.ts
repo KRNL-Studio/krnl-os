@@ -51,6 +51,16 @@ export function setupCommand({
     : `curl -fsSL ${origin}/agent/setup.sh | sh -s -- ${args}`;
 }
 
+/**
+ * The command that pairs krnld, the runner, with this KRNL OS: it trades the code for the device's key at the
+ * agent API's address (`api`) and keeps the key in a file only that account can read. krnld has builds for macOS
+ * and Linux; Windows has none yet, so it gets no krnld command (the device kit is its way in).
+ */
+export function krnldPairCommand({ api, code, os }: { api: string; code: string; os: 'unix' | 'windows' }): string | null {
+  if (os === 'windows') return null;
+  return `krnld pair ${api.replace(/\/+$/, '')} ${code} && krnld service install --runner`;
+}
+
 /** The command that brings a connected device's kit up to date from the KRNL OS it is paired with:
  *  this one, at `origin`. A device set up with a kit key keeps checking the kit against it. */
 export function kitUpdateCommand({ origin, os }: { origin: string; os: 'unix' | 'windows' }): string {
