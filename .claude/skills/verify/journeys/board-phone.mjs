@@ -163,8 +163,8 @@ export default async ({ page, url, state, rpc, shot }) => {
     "Board actions are on screen",
   );
   expect(
-    await page.getByText("tap a card, then its text, to write").isVisible(),
-    "the hint says how to write",
+    await f.locator("#tools").isVisible(),
+    "the tool bar is on screen",
   );
   // The view bar fits across the phone: nothing in it is cut off or overlapping.
   const bar = await f.evaluate(() => {
@@ -236,7 +236,7 @@ export default async ({ page, url, state, rpc, shot }) => {
         const r = b.getBoundingClientRect();
         return r.left < 0 || r.right > innerWidth;
       })
-      .map((b) => b.getAttribute("aria-label") || b.title),
+      .map((b) => b.getAttribute("aria-label") || b.dataset.tip),
   );
   expect(
     !offScreen.length,

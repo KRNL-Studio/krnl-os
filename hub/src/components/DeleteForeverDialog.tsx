@@ -20,6 +20,8 @@ import { cannotUndo } from '@/lib/deleteForever';
 
 export type DeleteTarget = FunctionArgs<typeof api.deleteForever.remove>['target'];
 
+/** Kinds with no archive to offer instead: an issue is closed, or deleted for good. */
+
 /**
  * Deletes something for good (KOB-35): says what goes with it and what stays, and asks for its name.
  * The server decides who may; when it refuses, the dialog says why and offers nothing to press.
@@ -52,7 +54,7 @@ export function DeleteForeverDialog({
         if (!busy) onOpenChange(next);
       }}
     >
-      <AlertDialogContent className="sm:max-w-md" initialFocus={cancel}>
+      <AlertDialogContent initialFocus={cancel}>
         {open && (
           <Confirm
             target={target}
@@ -229,7 +231,7 @@ function Confirm({
           {preview === null || refused ? 'Close' : 'Cancel'}
         </AlertDialogCancel>
         {preview && !refused && (
-          <Button type="submit" variant="destructive" disabled={!matches || busy}>
+          <Button type="submit" variant="danger" disabled={!matches || busy}>
             {busy ? 'Deleting…' : resuming ? 'Finish deleting' : 'Delete forever'}
           </Button>
         )}

@@ -12,6 +12,9 @@ What is in the repository:
   runs the core as the `krnl` user (uid 10001), never root. Fly mounts its volumes owned by root,
   so the entrypoint gives `/data` to `krnl` before it drops to that user.
 
+`fly.cloud.toml` and `krnl/Dockerfile.cloud` are not this. They are the KRNL Cloud control plane,
+a separate app ([docs/cloud-deploy.md](cloud-deploy.md)).
+
 The pilot is deployed as `krnl-os-next` in the `krnl-studio` Fly org. The first-deploy steps below
 describe how to set up another instance from scratch.
 
@@ -90,7 +93,7 @@ never in a commit, never pasted into an issue.
 | `KRNL_DB_KEY_HEX` | The database key, 64 hex digits. Hosted backups need this key to restore. Keep it in VaultOS before making the first backup |
 | `KRNL_AUTH_TOKENS` | With `KRNL_AUTH_MODE=token` (the image's default): the JSON list of sign-in tokens |
 | `KRNL_AUTH_MODE`, `KRNL_WORKOS_JWKS_URL`, `KRNL_WORKOS_ISSUER`, `KRNL_WORKOS_ORG_ID` | With WorkOS sign-in instead of tokens (see `krnl/Dockerfile.serve`) |
-| `KRNL_ADMIN_TOKEN` | Opens `/api/admin/fence` and the private KRNL Cloud provisioning routes |
+| `KRNL_ADMIN_TOKEN` | Opens `/api/admin/fence` and the private KRNL Cloud provisioning routes. On a token core it also makes device invites (`krnl-serve invite create`), and the core may then start with no `KRNL_AUTH_TOKENS` at all |
 | `KRNL_CLOUD_WORKSPACE_ID` | Set by the worker on provisioned cores. A canonical lowercase hyphenated UUID |
 | `KRNL_S3_ENDPOINT` | `https://<account id>.r2.cloudflarestorage.com` |
 | `KRNL_S3_BUCKET` | The R2 bucket for this core's files and backups |

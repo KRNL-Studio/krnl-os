@@ -15,7 +15,7 @@ export function NoDateProperty({ view, onAdd }: { view: 'calendar' | 'timeline';
           : `Someone who can edit this database can add a date property to place rows on the ${view}.`}
       </p>
       {onAdd && (
-        <Button size="sm" variant="outline" onClick={onAdd}>
+        <Button size="sm" variant="secondary" onClick={onAdd}>
           <Plus />
           Add a date property
         </Button>

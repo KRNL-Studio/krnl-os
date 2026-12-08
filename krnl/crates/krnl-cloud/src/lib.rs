@@ -4,6 +4,7 @@ mod billing;
 mod db;
 mod email;
 mod gateway;
+mod health;
 mod invites;
 mod lifecycle;
 mod ops;
@@ -425,6 +426,7 @@ fn dashboard_router(state: Arc<Dashboard>) -> Router {
     Router::new()
         .fallback_service(dashboard)
         .layer(middleware::from_fn_with_state(state.clone(), gateway::route_host))
+        .layer(middleware::from_fn_with_state(state.clone(), health::check))
         .layer(middleware::from_fn_with_state(state, ops::boundary))
 }
 

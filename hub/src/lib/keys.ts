@@ -6,6 +6,10 @@
  * - A key that a focused control has already handled (it called preventDefault) is not handled again.
  * - Keys typed while an input method is composing belong to the input method.
  * - Single-key shortcuts never fire while typing, nor inside an open dialog, menu or list.
+ * - A sequence ("G then I") follows the single-key rules, and the key that completes it goes nowhere else.
+ *
+ * No React here: dev mode's overlay bundles this file into other people's pages (tests/devmode-bundle.test.ts).
+ * The hooks that bind these rules are in lib/useKeys.ts.
  */
 
 export const isMac =
@@ -85,4 +89,74 @@ export function modalOpen(except?: Element | null) {
 /** A shell shortcut must leave typing and open dialogs alone. */
 export function shellShortcut(e: KeyboardEvent, key: string) {
   return !typingIn(e.target) && !insideOverlay(e.target) && !modalOpen() && modifierShortcut(e, key);
+}
+
+/** A page-level single key with no dialog open: what the shell's and the lists' plain keys check. */
+export function plainKey(e: KeyboardEvent) {
+  return pageKey(e) && !modalOpen();
+}
+
+/** How long the second key of a sequence ("G then I") waits after the first, in milliseconds. */
+export const SEQUENCE_MS = 1000;
+
+export type SequenceBinding<T> = { keys: readonly [string, string]; value: T };
+
+type SequenceKey = Pick<KeyboardEvent, 'key' | 'timeStamp' | 'shiftKey'>;
+
+/**
+ * Two-key sequences such as G then I. `press` takes each key that may act and returns the value the key completes,
+ * or null. A first key waits SEQUENCE_MS, timed by the events' own `timeStamp`, so the window is the person's typing
+ * and not when a handler happened to run. A key that completes nothing may start a sequence of its own. Shift is
+ * never part of one.
+ */
+export function sequences<T>(source: readonly SequenceBinding<T>[] | (() => readonly SequenceBinding<T>[])) {
+  const list = typeof source === 'function' ? source : () => source;
+  const norm = (k: string) => k.toLowerCase();
+  let first: { key: string; at: number } | null = null;
+  const press = (e: SequenceKey): T | null => {
+    const key = norm(e.key);
+    const held = first;
+    first = null;
+    if (e.shiftKey || key.length !== 1) return null;
+    if (held && e.timeStamp - held.at <= SEQUENCE_MS) {
+      const hit = list().find((b) => norm(b.keys[0]) === held.key && norm(b.keys[1]) === key);
+      if (hit) return hit.value;
+    }
+    if (list().some((b) => norm(b.keys[0]) === key)) first = { key, at: e.timeStamp };
+    return null;
+  };
+  /** Forget a first key: something else took the keyboard. */
+  const reset = () => {
+    first = null;
+  };
+  return { press, reset };
+}
+
+/** What a list does with a key (spec 4.5): J and K or the arrows move, Enter opens, X selects, E edits, H hides. */
+export type ListAction = 'down' | 'up' | 'open' | 'select' | 'edit' | 'hide';
+
+const LIST_LETTERS: Record<string, ListAction> = { j: 'down', k: 'up', x: 'select', e: 'edit', h: 'hide' };
+
+/**
+ * The list action a key asks for, or null. Plain keys only, outside fields, overlays and open dialogs. A focused
+ * button, link or row control keeps Enter and the arrows for itself, so Enter on "Assign" never also opens the row.
+ */
+export function listKey(e: KeyboardEvent): ListAction | null {
+  if (!plainKey(e) || e.shiftKey || composing(e)) return null;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter') {
+    if (onControl(e.target)) return null;
+    return e.key === 'Enter' ? 'open' : e.key === 'ArrowDown' ? 'down' : 'up';
+  }
+  return e.key.length === 1 ? (LIST_LETTERS[e.key.toLowerCase()] ?? null) : null;
+}
+
+/**
+ * Run `fn` for a shell-wide single key once every page has seen the key. A page that handles the same key (C on the
+ * issues list opens its own New issue) calls preventDefault, and the shell then leaves it. Window listeners run in
+ * the order they were added, not by who is nearer the page, so the shell asks once the dispatch is over.
+ */
+export function afterPages(e: KeyboardEvent, fn: () => void) {
+  setTimeout(() => {
+    if (!e.defaultPrevented) fn();
+  }, 0);
 }

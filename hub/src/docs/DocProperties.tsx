@@ -1,11 +1,11 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { formatDistanceToNowStrict } from 'date-fns';
-import { ChevronDown, X } from 'lucide-react';
+import { ChevronRight, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc } from '../../convex/_generated/dataModel';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import {
@@ -75,19 +75,26 @@ export function StatusBadge({ status, overdue }: { status: Status; overdue?: boo
   );
 }
 
-/**
- * On a phone each property is a 32px chip (Field) and its control fills the chip. The control's
- * ::before extends the touch area to 44px tall without making the chip taller.
- */
-const triggerClass =
-  "inline-flex h-7 min-w-0 items-center gap-1 rounded-md px-1.5 -mx-1.5 text-sm text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60 max-sm:relative max-sm:h-full max-sm:-mx-0 max-sm:px-0 max-sm:hover:bg-transparent max-sm:before:absolute max-sm:before:-inset-y-1.5 max-sm:before:-inset-x-1 max-sm:before:content-['']";
+/** A property's value as a ghost trigger: 28 px, text-1, the hover fill only. */
+const triggerClass = 'h-7 max-sm:h-11 max-w-full min-w-0 justify-start gap-1 px-2 font-normal text-foreground';
 
 /** Who made a page: a person (round, with their photo if any) or an agent (a rounded square). */
 export type DocOwner = { name: string; agent: boolean; avatarUrl?: string };
 
+/** Whether a page has a property set beyond the defaults, which opens its properties when it loads. */
+export function hasProperties(doc: Pick<Doc<'docs'>, 'docType' | 'status' | 'tags' | 'reviewDueAt'>) {
+  return (
+    (doc.docType ?? 'note') !== 'note' ||
+    (doc.status ?? 'draft') !== 'draft' ||
+    !!doc.tags?.length ||
+    doc.reviewDueAt !== undefined
+  );
+}
+
 /**
- * Type, status, owner, tags and updated time, in one quiet row under the title. Type, status
- * and tags are edited in place; each change saves on its own.
+ * Type, status, owner, tags and the review date, behind a 28 px "Properties" disclosure under the title
+ * (docs/design/kernel-ui-spec.md 7, Doc page). It starts open when any of them is set beyond the defaults.
+ * Rows are 32 px: a 12 px text-3 label, then the value as a ghost trigger. Each change saves on its own.
  */
 export function DocProperties({
   doc,
@@ -104,6 +111,7 @@ export function DocProperties({
   const metadata = useMutation(api.knowledge.updateMetadata);
   const [busy, setBusy] = useState(false);
   const [now] = useState(Date.now);
+  const [open, setOpen] = useState(() => hasProperties(doc));
   const status: Status = doc.status ?? 'draft';
   const docType: DocType = doc.docType ?? 'note';
   const save = async (patch: Partial<Parameters<typeof metadata>[0]>, message?: string) => {
@@ -132,104 +140,116 @@ export function DocProperties({
   const reviewDue = doc.reviewDueAt;
   const overdue = reviewDue !== undefined && reviewDue < now;
   return (
-    <div
-      role="group"
-      aria-label="Page properties"
-      className="flex flex-wrap items-center gap-2 py-2.5 text-sm sm:gap-x-5 sm:gap-y-2 sm:border-y"
-    >
-      <Field label="Type">
-        {canEdit ? (
-          <DropdownMenu>
-            <DropdownMenuTrigger render={<button type="button" className={triggerClass} disabled={busy} />}>
-              {templates[docType].label}
-              <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="w-80">
-              <DropdownMenuRadioGroup
-                value={docType}
-                onValueChange={(value) => {
-                  if (value !== docType) void save({ docType: value as DocType }, 'Type changed');
-                }}
+    <div data-slot="doc-properties">
+      <Button
+        variant="ghost"
+        size="sm"
+        aria-expanded={open}
+        aria-controls="doc-properties"
+        onClick={() => setOpen((v) => !v)}
+        className="-ml-2 font-normal text-subtle-foreground aria-expanded:bg-transparent aria-expanded:text-subtle-foreground hover:aria-expanded:bg-fill-hover max-sm:h-11"
+      >
+        <ChevronRight
+          aria-hidden
+          className={`transition-transform duration-(--dur-fast) ${open ? 'rotate-90' : ''}`}
+        />
+        Properties
+      </Button>
+      {open && (
+        <div id="doc-properties" role="group" aria-label="Page properties" className="mt-1 grid">
+          <Field label="Type">
+            {canEdit ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={<Button variant="ghost" size="sm" className={triggerClass} disabled={busy} />}
+                >
+                  {templates[docType].label}
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" width="lg">
+                  <DropdownMenuRadioGroup
+                    value={docType}
+                    onValueChange={(value) => {
+                      if (value !== docType) void save({ docType: value as DocType }, 'Type changed');
+                    }}
+                  >
+                    {(Object.keys(templates) as DocType[]).map((key) => (
+                      <DropdownMenuRadioItem key={key} value={key} className="items-start">
+                        <span className="grid min-w-0 gap-0.5">
+                          <span>{templates[key].label}</span>
+                          <span className="text-xs font-normal text-subtle-foreground">{TYPE_HINT[key]}</span>
+                        </span>
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : (
+              <span className="px-2">{templates[docType].label}</span>
+            )}
+          </Field>
+          <Field label="Status">
+            {canEdit ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={<Button variant="ghost" size="sm" className={triggerClass} disabled={busy} />}
+                >
+                  <StatusBadge status={status} overdue={lapsed} />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="start" width="sm">
+                  <DropdownMenuRadioGroup
+                    value={lapsed ? 'review_overdue' : status}
+                    onValueChange={(value) => chooseStatus(value as Status)}
+                  >
+                    {statuses.map((option) => (
+                      <DropdownMenuRadioItem key={option} value={option} disabled={!transitions[status].includes(option)}>
+                        <StatusBadge status={option} />
+                      </DropdownMenuRadioItem>
+                    ))}
+                  </DropdownMenuRadioGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : (
+              <span className="px-2">
+                <StatusBadge status={status} overdue={lapsed} />
+              </span>
+            )}
+          </Field>
+          {owner && (
+            <Field label="Owner">
+              <span className="inline-flex min-w-0 items-center gap-2 px-2">
+                <Avatar name={owner.name} agent={owner.agent} url={owner.avatarUrl} size="xs" />
+                <span className="truncate">{owner.name}</span>
+              </span>
+            </Field>
+          )}
+          <Field label="Tags">
+            <TagsEditor doc={doc} canEdit={canEdit} onSave={(tags) => save({ tags }, 'Tags saved')} busy={busy} />
+          </Field>
+          {reviewDue !== undefined && (
+            <Field label="Review by">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => onSettings('review')}
+                className={`${triggerClass} ${overdue ? 'text-danger-fg' : ''}`}
+                aria-label={`Review by ${new Date(reviewDue).toLocaleDateString()}. Open settings`}
               >
-                {(Object.keys(templates) as DocType[]).map((key) => (
-                  <DropdownMenuRadioItem key={key} value={key} className="items-start">
-                    <span className="grid min-w-0 gap-0.5">
-                      <span>{templates[key].label}</span>
-                      <span className="text-xs font-normal text-muted-foreground">{TYPE_HINT[key]}</span>
-                    </span>
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : (
-          <span className="text-foreground">{templates[docType].label}</span>
-        )}
-      </Field>
-      <Field label="Status">
-        {canEdit ? (
-          <DropdownMenu>
-            <DropdownMenuTrigger render={<button type="button" className={triggerClass} disabled={busy} />}>
-              <StatusBadge status={status} overdue={lapsed} />
-              <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden />
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="min-w-48">
-              <DropdownMenuRadioGroup
-                value={lapsed ? 'review_overdue' : status}
-                onValueChange={(value) => chooseStatus(value as Status)}
-              >
-                {statuses.map((option) => (
-                  <DropdownMenuRadioItem key={option} value={option} disabled={!transitions[status].includes(option)}>
-                    <StatusBadge status={option} />
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : (
-          <span>
-            <StatusBadge status={status} overdue={lapsed} />
-          </span>
-        )}
-      </Field>
-      {owner && (
-        <Field label="Owner">
-          <span className="inline-flex items-center gap-1.5 text-foreground">
-            <Avatar name={owner.name} agent={owner.agent} url={owner.avatarUrl} size={18} />
-            {owner.name}
-          </span>
-        </Field>
+                {overdue ? 'Overdue, ' : ''}
+                {new Date(reviewDue).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}
+              </Button>
+            </Field>
+          )}
+        </div>
       )}
-      <Field label="Tags">
-        <TagsEditor doc={doc} canEdit={canEdit} onSave={(tags) => save({ tags }, 'Tags saved')} busy={busy} />
-      </Field>
-      {reviewDue !== undefined && (
-        <Field label="Review">
-          <button
-            type="button"
-            onClick={() => onSettings('review')}
-            className={`${triggerClass} ${overdue ? 'text-status-blocked-fg' : ''}`}
-            aria-label={`Review by ${new Date(reviewDue).toLocaleDateString()}. Open settings`}
-          >
-            {overdue ? 'Overdue · ' : ''}
-            {new Date(reviewDue).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}
-          </button>
-        </Field>
-      )}
-      <Field label="Updated">
-        <span className="text-muted-foreground" title={new Date(doc.updatedAt).toLocaleString()}>
-          {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
-        </span>
-      </Field>
     </div>
   );
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex min-w-0 max-w-full items-center gap-2 max-sm:h-8 max-sm:gap-1.5 max-sm:rounded-full max-sm:border max-sm:bg-muted/40 max-sm:px-2.5 sm:shrink-0">
-      <span className="text-xs text-muted-foreground">{label}</span>
-      {children}
+    <div className="flex h-8 min-w-0 items-center gap-2 text-sm max-sm:h-11">
+      <span className="w-22 shrink-0 text-xs text-subtle-foreground">{label}</span>
+      <div className="flex min-w-0 flex-1 items-center">{children}</div>
     </div>
   );
 }
@@ -280,28 +300,19 @@ function TagsEditor({
     if (next.join('\u0000') !== tags.join('\u0000')) await onSave(next);
   };
   const list = (
-    <span className="flex min-w-0 flex-wrap items-center gap-1">
+    <span className="flex min-w-0 items-center gap-1 overflow-hidden">
       {tags.length ? (
-        <>
-          {tags.map((tag, index) => (
-            <Badge
-              key={tag}
-              variant="outline"
-              tone="neutral"
-              className={`max-w-40 truncate ${index > 0 ? 'max-sm:hidden' : ''}`}
-            >
-              {tag}
-            </Badge>
-          ))}
-          {/* A phone shows the first tag and a count; the chip stays one line tall. */}
-          {tags.length > 1 && <span className="text-xs text-muted-foreground sm:hidden">+{tags.length - 1}</span>}
-        </>
+        tags.map((tag) => (
+          <Badge key={tag} variant="outline" tone="neutral" className="max-w-40 truncate">
+            {tag}
+          </Badge>
+        ))
       ) : (
-        <span className="text-muted-foreground">{canEdit ? 'Add tags' : 'None'}</span>
+        <span className="text-faint-foreground">{canEdit ? 'Add tags' : 'None'}</span>
       )}
     </span>
   );
-  if (!canEdit) return <span className="flex min-w-0 flex-wrap gap-1">{list}</span>;
+  if (!canEdit) return <span className="flex min-w-0 px-2">{list}</span>;
   return (
     <Popover
       open={open}
@@ -311,29 +322,26 @@ function TagsEditor({
         setOpen(next);
       }}
     >
-      <PopoverTrigger
-        render={
-          <button type="button" className={`${triggerClass} max-w-[16rem] min-w-0 max-sm:max-w-full`} disabled={busy} />
-        }
-      >
+      <PopoverTrigger render={<Button variant="ghost" size="sm" className={triggerClass} disabled={busy} />}>
         {list}
       </PopoverTrigger>
       <PopoverContent align="start" className="w-80 gap-3 p-3">
-        <p className="text-sm font-medium">Tags</p>
+        <p className="type-label">Tags</p>
         {chosen.length > 0 && (
           <ul className="flex flex-wrap gap-1.5" aria-label="Chosen tags">
             {chosen.map((tag) => (
               <li key={tag}>
-                <Badge variant="outline" tone="neutral" className="gap-1 pr-1">
+                <Badge variant="outline" tone="neutral" className="gap-1 pr-0.5">
                   {tag}
-                  <button
-                    type="button"
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
                     aria-label={`Remove ${tag}`}
-                    className="grid size-4 place-items-center rounded-sm hover:bg-muted"
+                    className="size-4"
                     onClick={() => setDraft(chosen.filter((item) => item !== tag).join(', '))}
                   >
                     <X className="size-3" aria-hidden />
-                  </button>
+                  </Button>
                 </Badge>
               </li>
             ))}
@@ -351,28 +359,23 @@ function TagsEditor({
               void commit();
             }
           }}
-          className="font-normal"
         />
         {known.length > 0 && (
           <div className="grid gap-1.5">
-            <p className="text-xs text-muted-foreground">In this workspace</p>
+            <p className="type-label">In this workspace</p>
             <ul className="flex flex-wrap gap-1.5" aria-label="Suggested tags">
               {known.slice(0, 10).map((tag) => (
                 <li key={tag}>
-                  <button
-                    type="button"
-                    className="rounded-full border px-2.5 py-0.5 text-xs text-ink-700 hover:bg-muted"
-                    onClick={() => setDraft([...chosen, tag].join(', '))}
-                  >
+                  <Button variant="secondary" size="xs" onClick={() => setDraft([...chosen, tag].join(', '))}>
                     {tag}
-                  </button>
+                  </Button>
                 </li>
               ))}
             </ul>
           </div>
         )}
-        <p id="doc-tags-hint" className="text-xs text-muted-foreground">
-          Separate tags with commas. Press Enter or leave the field to save.
+        <p id="doc-tags-hint" className="text-xs text-subtle-foreground">
+          Separate tags with commas
         </p>
       </PopoverContent>
     </Popover>

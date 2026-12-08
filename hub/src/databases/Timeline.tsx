@@ -13,12 +13,14 @@ import {
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { ViewProps } from './Views';
 import { Button } from '@/components/ui/button';
+import { Skeleton, barWidth } from '@/components/ui/skeleton';
 import { Cell } from './Cell';
 import { useRows } from './useRows';
 import { presentValue } from './presentation';
 import { dayNumber, shiftDay, timelineDates, timelineEdit, timelineWindow } from '../../shared/databaseTimeline';
 import { displayValue, type DatabaseRow, type ViewRequest } from '../../shared/databases';
 import { glideTo } from '@/lib/motion';
+import { Hint } from '@/components/Hint';
 import { NoDateProperty } from './NoDateProperty';
 
 const ReadOnlyCell = memo(function ReadOnlyCell({
@@ -345,7 +347,7 @@ export function Timeline(props: ViewProps) {
       <div className="db-timeline-toolbar db-controls">
         <Button
           size="sm"
-          variant="outline"
+          variant="secondary"
           onClick={() => {
             const today = new Date().toISOString().slice(0, 10);
             props.setAnchor(today);
@@ -354,30 +356,34 @@ export function Timeline(props: ViewProps) {
         >
           Today
         </Button>
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          aria-label="Previous dates"
-          onClick={() =>
-            props.setAnchor(
-              shiftDay(props.anchor, -Math.max(1, Math.floor((scroll.current?.clientWidth ?? 700) / scale))),
-            )
-          }
-        >
-          <ChevronLeft />
-        </Button>
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          aria-label="Next dates"
-          onClick={() =>
-            props.setAnchor(
-              shiftDay(props.anchor, Math.max(1, Math.floor((scroll.current?.clientWidth ?? 700) / scale))),
-            )
-          }
-        >
-          <ChevronRight />
-        </Button>
+        <Hint label="Previous dates">
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label="Previous dates"
+            onClick={() =>
+              props.setAnchor(
+                shiftDay(props.anchor, -Math.max(1, Math.floor((scroll.current?.clientWidth ?? 700) / scale))),
+              )
+            }
+          >
+            <ChevronLeft />
+          </Button>
+        </Hint>
+        <Hint label="Next dates">
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label="Next dates"
+            onClick={() =>
+              props.setAnchor(
+                shiftDay(props.anchor, Math.max(1, Math.floor((scroll.current?.clientWidth ?? 700) / scale))),
+              )
+            }
+          >
+            <ChevronRight />
+          </Button>
+        </Hint>
       </div>
       <div className="db-timeline-layout">
         <div
@@ -445,10 +451,10 @@ export function Timeline(props: ViewProps) {
                     key={item.index}
                     data-index={item.index}
                     ref={virtual.measureElement}
-                    className="db-timeline-row animate-pulse"
+                    className="db-timeline-row flex items-center px-3"
                     style={{ height: item.size }}
                   >
-                    Loading rows…
+                    <Skeleton className="h-3" style={{ width: barWidth(item.index) }} />
                   </div>
                 );
               if ('label' in entry)
@@ -460,7 +466,9 @@ export function Timeline(props: ViewProps) {
                     className="db-timeline-lane"
                     style={{ height: item.size }}
                   >
-                    <button
+                    <Button
+                      variant="ghost"
+                      size="xs"
                       aria-expanded={!collapsed.has(entry.key)}
                       onClick={() =>
                         setCollapsed((old) => {
@@ -472,12 +480,12 @@ export function Timeline(props: ViewProps) {
                       }
                     >
                       {collapsed.has(entry.key) ? (
-                        <ChevronRight aria-hidden className="size-3.5 text-muted-foreground" />
+                        <ChevronRight aria-hidden className="text-faint-foreground" />
                       ) : (
-                        <ChevronDown aria-hidden className="size-3.5 text-muted-foreground" />
+                        <ChevronDown aria-hidden className="text-faint-foreground" />
                       )}
                       {entry.label}
-                    </button>
+                    </Button>
                   </div>
                 );
               const row = entry.row;
@@ -492,9 +500,14 @@ export function Timeline(props: ViewProps) {
                     className="db-timeline-row db-timeline-undated"
                     style={{ height: item.size }}
                   >
-                    <button type="button" className="db-timeline-undated-name" onClick={() => props.open(row)}>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="db-timeline-undated-name"
+                      onClick={() => props.open(row)}
+                    >
                       {name(row)}
-                    </button>
+                    </Button>
                     {status && values[status.id] != null && (
                       <span className="db-timeline-undated-status">{displayValue(values[status.id], status)}</span>
                     )}
@@ -520,45 +533,50 @@ export function Timeline(props: ViewProps) {
                     style={{ left: tableWidth + left * scale, width }}
                     title={`${label} · ${dates.start} → ${dates.end}`}
                   >
-                    <button
+                    <Button
+                      variant="ghost"
                       {...control(row, 'start')}
                       className="db-timeline-edge"
                       disabled={!props.editable}
                       aria-label={`Change start of ${name(row)}`}
                     />
-                    <button
+                    <Button
+                      variant="ghost"
                       {...control(row, 'move')}
                       className="db-timeline-move"
                       aria-label={`Move ${label}`}
                       onDoubleClick={() => props.open(row)}
                     >
                       {outside ? '' : <span className="db-timeline-label">{label}</span>}
-                    </button>
+                    </Button>
                     {outside && (
                       <span className="db-timeline-outside-label" aria-hidden>
                         {label}
                       </span>
                     )}
-                    <button
+                    <Button
+                      variant="ghost"
                       onClick={() => props.open(row)}
                       aria-label={`Open ${name(row)}`}
                       className="db-timeline-open"
                     >
                       <ArrowUpRight aria-hidden />
-                    </button>
-                    <button
+                    </Button>
+                    <Button
+                      variant="ghost"
                       {...control(row, 'end')}
                       className="db-timeline-edge"
                       disabled={!props.editable}
                       aria-label={`Change end of ${name(row)}`}
                     />
-                    <button
+                    <Button
+                      variant="ghost"
                       className="db-timeline-phone"
                       aria-label={`Open ${name(row)}`}
                       onClick={() => props.open(row)}
                     >
                       {outside ? '' : <span className="db-timeline-label">{label}</span>}
-                    </button>
+                    </Button>
                   </div>
                 </div>
               );
@@ -574,9 +592,16 @@ export function Timeline(props: ViewProps) {
               draggable={props.editable}
               onDragStart={(event) => event.dataTransfer.setData('atlas-timeline-row', row._id)}
             >
-              <button onClick={() => props.open(row)} title={name(row)}>
-                {name(row)}
-              </button>
+              <Hint label={name(row)}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="min-w-0 flex-1 justify-start"
+                  onClick={() => props.open(row)}
+                >
+                  <span className="truncate">{name(row)}</span>
+                </Button>
+              </Hint>
               {props.editable && (
                 <Button
                   size="xs"
@@ -618,7 +643,12 @@ export function Timeline(props: ViewProps) {
               More undated rows
             </Button>
           )}
-          {!tray.metadata && <p role="status">Loading…</p>}
+          {!tray.metadata && (
+            <div className="grid gap-2" aria-hidden>
+              <Skeleton className="h-9" />
+              <Skeleton className="h-9" />
+            </div>
+          )}
         </aside>
       </div>
       {!props.rows.length && !props.loading && (

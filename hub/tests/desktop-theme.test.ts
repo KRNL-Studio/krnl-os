@@ -43,8 +43,10 @@ test('a desktop window follows the saved theme changes from a second window', as
   };
   try {
     await act(() => root.render(createElement(ThemeProvider, null, createElement(Appearance))));
-    expect(host.textContent).toBe('light');
-    await act(() => otherWindow('dark', 'light'));
+    // Nothing saved yet: the window follows the system, and the native window is told to as well.
+    expect(host.textContent).toBe('system');
+    expect(invoke).toHaveBeenLastCalledWith('plugin:app|set_app_theme', { theme: null });
+    await act(() => otherWindow('dark', 'system'));
     expect(host.textContent).toBe('dark');
     expect(document.documentElement.classList.contains('dark')).toBe(true);
     expect(document.documentElement.style.colorScheme).toBe('dark');

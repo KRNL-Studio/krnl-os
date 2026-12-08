@@ -7,8 +7,9 @@
  * `burnTrackerSampleData(today)` builds matching databases with six months of expenses dated relative
  * to `today`, so previews and tests always have a current month.
  *
- * This is `burn-tracker@v2` (krnl-serve's ui_templates/burn_tracker_v2.json; `burn-tracker@v1`, the first
- * two-database layout, stays as shipped, and v2 over a v1 install upgrades it in place, keeping every id).
+ * This is `burn-tracker@v3` (krnl-serve's ui_templates/burn_tracker_v3.json; `burn-tracker@v1`, the first
+ * two-database layout, and v2, whose gauge showed a breach in the brand orange, stay as shipped, and v3 over
+ * a v1 or v2 install upgrades it in place, keeping every id).
  * The three databases carry the columns packages/connectors writes and reads (runtime/sinks.ts): every row
  * a connector makes is keyed by `Sync key`, and `Decision`, `Owner` and `Hard cap` are people's alone. Their
  * names are the ones `resolveBindings()` binds by: Expenses, Fixed Subscriptions and Metered Infra.
@@ -78,7 +79,7 @@ const GAUGE_HTML = String.raw`<style>
 .facts dt{font-size:var(--text-xs);color:var(--muted-foreground)}
 .facts dd{margin:2px 0 0;font-family:var(--font-mono);font-size:var(--text-md);font-variant-numeric:tabular-nums;color:var(--foreground)}
 .warn{color:var(--warning-fg)!important}
-.breach{color:var(--accent-500)!important}
+.breach{color:var(--danger-fg)!important}
 .note{margin:0;font-size:var(--text-xs);color:var(--muted-foreground)}
 .add{display:flex;gap:6px;flex-wrap:wrap;align-items:center;border-top:1px solid var(--border);padding-top:10px}
 .add input{font:inherit;font-size:var(--text-sm);height:28px;padding:0 8px;border:1px solid var(--input);border-radius:var(--radius-md);background:var(--background);color:var(--foreground);min-width:0;flex:1 1 120px}
@@ -137,7 +138,7 @@ const GAUGE_HTML = String.raw`<style>
     var state = ratio >= 1 ? 'breach' : ratio >= 0.8 ? 'warn' : 'ok';
     var arc = $('g-arc');
     arc.setAttribute('stroke-dasharray', Math.min(ratio, 1) * 100 + ' 100');
-    arc.style.stroke = state === 'breach' ? 'var(--brand)' : state === 'warn' ? 'var(--warning-fg)' : 'var(--ink-700)';
+    arc.style.stroke = state === 'breach' ? 'var(--danger-fg)' : state === 'warn' ? 'var(--warning-fg)' : 'var(--ink-700)';
     $('g-pct').textContent = Math.round(ratio * 100) + '%';
     $('f-spend').textContent = inr.format(spend);
     $('f-spend').className = state === 'ok' ? '' : state;
