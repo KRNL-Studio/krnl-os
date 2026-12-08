@@ -8,6 +8,7 @@ import { errorText } from '@/lib/errors';
 import { takePendingCode } from '@/lib/pending';
 import { AuthFrame, AuthHeading, authLinkClass } from '@/shell/AuthFrame';
 import { useLocality } from '@/shell/locality';
+import { ImportCard } from '@/export/ImportCard';
 
 /**
  * First run: the window's one question, the workspace's name (docs/design/kernel-ui-spec.md 7, Welcome and first run).
@@ -70,6 +71,11 @@ export function Welcome() {
           </p>
         )}
       </form>
+      <details className="mt-6 text-left">
+        <summary className="cursor-default text-sm text-subtle-foreground select-none">Import a workspace export</summary>
+        <p className="mt-2 mb-3 text-sm text-subtle-foreground">Bring in a workspace from the ZIP that Settings › Export workspace made.</p>
+        <ImportCard onWelcome />
+      </details>
       {/* .auth-links: on a phone each link keeps a 44 px target (mobile.css). */}
       <p className="auth-links mt-8 flex items-center justify-center gap-4">
         {!local && (
