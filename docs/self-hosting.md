@@ -4,6 +4,9 @@ KRNL OS runs at os.krnl.studio. This page lists everything a copy of it needs, s
 out from a failed deploy. It is written for Vercel and Supabase, which is how os.krnl.studio runs.
 Other hosts have not been tried: see [On another host](#on-another-host).
 
+This page is about the legacy TypeScript backend. To run `krnl-serve`, the core the desktop app and
+KRNL Cloud use, on your own server, see [vps.md](vps.md).
+
 How os.krnl.studio itself is set up (its projects, keys and runbooks) is in [go-live.md](go-live.md).
 
 ## The parts
