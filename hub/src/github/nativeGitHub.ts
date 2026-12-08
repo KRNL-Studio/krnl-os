@@ -7,8 +7,9 @@ export type GitHubDeviceCommand =
   | { operation: 'poll' | 'open' | 'confirm' | 'cancel'; id: string }
   | { operation: 'useToken'; token: string };
 
-/** What the core says about the ways in when no sign-in is open. A core from before tokens leaves both out. */
-type Ways = { appSignIn?: boolean; appSignInUnavailable?: string };
+/** What the core says about the ways in when no sign-in is open. A core from before tokens leaves these out, and
+ *  one from before the OAuth App leaves out `appInstall` (it always signed in with a GitHub App to install). */
+type Ways = { appSignIn?: boolean; appSignInUnavailable?: string; appInstall?: boolean };
 
 export type GitHubDeviceState =
   | { state: 'disabled' | 'cancelled' }
