@@ -15,7 +15,8 @@
 //! directory too) before the request is answered, and `App::new` reads it back before anything else
 //! runs, so a fenced core that restarts comes back read-only, its scheduler and offloader held, and
 //! takes writes again only when an admin takes the fence down (`{ "readOnly": false }`), which removes
-//! the file first.
+//! the file first. A copy whose workspace has moved to another core (`{db}.moved`, moves.rs) is fenced
+//! whatever the file says, and its fence cannot be taken down.
 //!
 //! While fenced, a request that may write is refused before its body is read, unless it is signed in: an
 //! `/api/rpc` body is read (32 MiB at most) only for a signed-in caller, to see whether it only asks.
@@ -355,7 +356,7 @@ pub fn fence_path(db: &std::path::Path) -> PathBuf {
 
 /// Write the fence's file durably: a private temporary file, fsynced, renamed into place, and the
 /// directory fsynced.
-fn persist_fence(path: &std::path::Path) -> Result<()> {
+pub(crate) fn persist_fence(path: &std::path::Path) -> Result<()> {
     use std::io::Write as _;
     let tmp = crate::snapshot::private_file(path, "fence")?;
     let written = (|| {
@@ -411,7 +412,8 @@ impl App {
     /// back fenced, by the flag; `install_maintenance` then holds its write lock too.
     pub(crate) fn restore_fence(&self) {
         let path = fence_path(self.store.path());
-        let fenced = path.exists();
+        // A copy whose workspace moved to another core (moves.rs) stays read-only, fence file or not.
+        let fenced = path.exists() || crate::moves::moved_path(self.store.path()).exists();
         self.fence.state.set(path).ok();
         if fenced {
             self.fence.on.store(true, Ordering::SeqCst);
@@ -504,21 +506,38 @@ impl App {
     }
 }
 
-fn fenced() -> Response {
+/// A write refused by the fence. A copy that moved away says where it went, since trying again here will
+/// never work (moves.rs).
+fn fenced(app: &App) -> Response {
+    let moved = app.moved_to();
+    let message = match &moved {
+        Some(m) if !m.name.is_empty() => {
+            format!("This copy moved to {}. It is read-only here, so open the workspace there to change it.", m.name)
+        }
+        Some(_) => "This copy moved to another home. It is read-only here.".to_owned(),
+        None => "This workspace is read-only while it moves to another server. Try again in a moment.".to_owned(),
+    };
     json_answer(
         StatusCode::SERVICE_UNAVAILABLE,
         json!({
             "error": "workspace_fenced",
             "code": "workspace_fenced",
             "status": "error",
-            "errorMessage": "This workspace is read-only while it moves to another server. Try again in a moment.",
+            "errorMessage": message,
+            "movedTo": moved,
         }),
     )
 }
 
 /// The routes a fenced core still answers whatever their method: none of them writes to the database.
-const FENCED_ALLOWED: [&str; 8] = [
+const FENCED_ALLOWED: [&str; 13] = [
     ADMIN_FENCE,
+    // A move runs with the fence up: none of these writes to the database (moves.rs).
+    crate::moves::STATE,
+    crate::moves::EXPORT,
+    crate::moves::IMPORT,
+    crate::moves::SUMMARY,
+    crate::moves::MARK,
     "/api/realtime-token",
     "/api/health",
     "/healthz",
@@ -540,7 +559,7 @@ pub(crate) async fn fence(State(app): State<Arc<App>>, req: Request, next: Next)
     // A rewritten route (`__path`) is not looked into: refused.
     let rewritten = req.uri().query().is_some_and(|q| q.contains("__path"));
     if rewritten {
-        return fenced();
+        return fenced(&app);
     }
     if FENCED_ALLOWED.contains(&path.as_str()) {
         return next.run(req).await;
@@ -548,7 +567,7 @@ pub(crate) async fn fence(State(app): State<Arc<App>>, req: Request, next: Next)
     if path == "/api/rpc" {
         // Only a signed-in caller's body is read at all; anyone else is refused before it is buffered.
         if !crate::signed_in(&app, req.headers()) {
-            return fenced();
+            return fenced(&app);
         }
         let declared = req
             .headers()
@@ -556,19 +575,19 @@ pub(crate) async fn fence(State(app): State<Arc<App>>, req: Request, next: Next)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<usize>().ok());
         if declared.is_some_and(|n| n > RPC_BODY_LIMIT) {
-            return fenced();
+            return fenced(&app);
         }
         let (parts, body) = req.into_parts();
-        let Ok(bytes) = axum::body::to_bytes(body, RPC_BODY_LIMIT).await else { return fenced() };
+        let Ok(bytes) = axum::body::to_bytes(body, RPC_BODY_LIMIT).await else { return fenced(&app) };
         let calls: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let only_queries =
             calls["calls"].as_array().is_some_and(|calls| calls.iter().all(|c| c["kind"].as_str() == Some("query")));
         if !only_queries {
-            return fenced();
+            return fenced(&app);
         }
         return next.run(Request::from_parts(parts, Body::from(bytes))).await;
     }
-    fenced()
+    fenced(&app)
 }
 
 /// Whether the caller may use the admin routes: a hosted caller marked admin, the admin token
@@ -611,6 +630,19 @@ pub(crate) async fn admin_fence(State(app): State<Arc<App>>, req: Request) -> Re
             json!({ "error": "bad_request", "errorMessage": "Send { \"readOnly\": true | false }" }),
         );
     };
+    if !on {
+        if let Some(moved) = app.moved_to() {
+            return json_answer(
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "moved",
+                    "readOnly": true,
+                    "movedTo": moved,
+                    "errorMessage": format!("This copy moved to {}. It stays read-only, so the workspace is only written in one place.", moved.name),
+                }),
+            );
+        }
+    }
     let worker = app.clone();
     match tokio::task::spawn_blocking(move || worker.set_read_only(on)).await {
         Ok(Ok(done)) => json_answer(

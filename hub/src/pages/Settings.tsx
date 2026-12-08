@@ -40,6 +40,7 @@ import { ImportCard } from '@/export/ImportCard';
 import { SettingsArchive } from '@/pages/SettingsArchive';
 import { SettingsServerDevices } from '@/pages/SettingsServerDevices';
 import { LocalRunner } from '@/agents/LocalRunner';
+import { SettingsMoveWorkspace } from '@/pages/SettingsMoveWorkspace';
 import { WorkspaceRules } from '@/rules/WorkingRules';
 import { DeleteAccount, DeleteWorkspace } from '@/pages/SettingsDeletion';
 import { ConnectDevice } from '@/agents/ConnectDevice';
@@ -240,6 +241,8 @@ function General({ local }: { local: boolean }) {
           </SettingsRow>
         </SettingsGroup>
       )}
+      {/* Moving this computer's home to a server and back: the desktop app's window only. */}
+      {admin && <SettingsMoveWorkspace />}
       <SettingsGroup title="Danger">
         {!local && <LeaveWorkspace />}
         <DeleteWorkspace />
