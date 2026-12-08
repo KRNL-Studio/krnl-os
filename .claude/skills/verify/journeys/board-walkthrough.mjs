@@ -173,7 +173,7 @@ export default async ({ page: first, url, state, rpc, person }) => {
   await task('5. Change a card and its style', async () => {
     await clickCard(a);
     did('click the card');
-    const colours = await f.locator('#selbar').getByRole('button').evaluateAll((all) => all.map((x) => x.getAttribute('aria-label') || x.title));
+    const colours = await f.locator('#selbar').getByRole('button').evaluateAll((all) => all.map((x) => x.getAttribute('aria-label') || x.dataset.tip));
     await toolbar(colours[1]).click();
     did('click a colour');
     await page.waitForTimeout(250);
@@ -258,7 +258,7 @@ export default async ({ page: first, url, state, rpc, person }) => {
   });
 
   const tips = await f.evaluate(() =>
-    [...document.querySelectorAll('[data-tool="text"], [data-tool="image"], [data-act="undo"], [data-act="redo"], [data-act="fit"], [data-act="overview"], [data-act="find"], #keysBtn')].map((x) => ({ name: x.getAttribute('aria-label') || x.textContent.trim(), tip: x.title })),
+    [...document.querySelectorAll('[data-tool="text"], [data-tool="image"], [data-act="undo"], [data-act="redo"], [data-act="fit"], [data-act="overview"], [data-act="find"], #keysBtn')].map((x) => ({ name: x.getAttribute('aria-label') || x.textContent.trim(), tip: x.dataset.tip })),
   );
   const video = await page.video().path();
   await page.close();

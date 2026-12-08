@@ -28,7 +28,7 @@ use crate::functions::delete_forever::{
     release_resource,
 };
 use crate::functions::github_store::drop_product_feeds;
-use crate::functions::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
+use crate::functions::js::{js_len, js_number, js_number_text, js_slice, js_space, js_trim, truthy};
 use crate::functions::{fields, now_ms, str_of};
 use crate::rpc::{ActionCtx, Ctx};
 
@@ -491,7 +491,7 @@ fn is_slug(s: &str) -> bool {
 
 /// `replace(/\s+/g, ' ')`: each run of JavaScript whitespace as one space.
 fn one_line(s: &str) -> String {
-    let space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
+    let space = js_space;
     let mut out = String::with_capacity(s.len());
     let mut in_space = false;
     for c in s.chars() {

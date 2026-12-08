@@ -7,10 +7,10 @@ import type { KpiCardBlock } from '../schema';
 import { BlockFrame } from './BlockFrame';
 import { RepairBindingCard } from './RepairBindingCard';
 
-const barTone = { ok: 'bg-ink-700', warning: 'bg-warning-fg', breach: 'bg-brand' } as const;
-const stateText = { ok: 'text-muted-foreground', warning: 'text-warning-fg', breach: 'text-accent-500' } as const;
+const barTone = { ok: 'bg-ink-700', warning: 'bg-warning-fg', breach: 'bg-danger-fg' } as const;
+const stateText = { ok: 'text-muted-foreground', warning: 'text-warning-fg', breach: 'text-danger-fg' } as const;
 
-/** One big number. With a cap it shows a progress bar that turns amber near the cap and orange past it. */
+/** One big number. With a cap it shows a progress bar that turns amber near the cap and red past it: orange is only for what waits on you (spec 2.4). */
 export function KpiCard({ block }: { block: KpiCardBlock }) {
   const env = useIntelligentUi();
   const r = useMemo(() => resolveKpi(block, env.data, env.resolve), [block, env.data, env.resolve]);

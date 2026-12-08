@@ -25,6 +25,7 @@ mod agent_hooks;
 mod agent_hooks_tests;
 mod agent_limits;
 mod agent_live;
+mod agent_wakes;
 mod agents;
 mod archive;
 mod board_comments;
@@ -118,7 +119,7 @@ mod ui_pages;
 mod ui_pages_tests;
 mod ui_spec;
 mod ui_templates;
-mod users;
+pub(crate) mod users;
 mod what_changed;
 pub(crate) mod whats_true;
 mod whats_true_move_in;
@@ -129,7 +130,7 @@ mod working_rules;
 #[cfg(test)]
 mod working_rules_tests;
 mod workspace_deletion;
-mod workspaces;
+pub(crate) mod workspaces;
 
 /// A live agent key by its hash, as the agent API reads it (keys.ts keyFor), for its realtime pass.
 pub(crate) use agent_api::key_for as live_key;
@@ -149,7 +150,7 @@ pub(crate) use database_form_http::serve_public_form;
 pub(crate) use database_forms::valid_form_token;
 pub(crate) use devmode_http::router as devmode_router;
 mod duplicates;
-mod inbox;
+pub(crate) mod inbox;
 mod issue_aging;
 mod issue_bulk;
 mod issue_bulk_move;
@@ -296,6 +297,7 @@ const MODULES: &[Functions] = &[
 
 const MODULE_JOBS: &[Jobs] = &[
     account_deletion::JOBS,
+    agent_wakes::JOBS,
     agents::JOBS,
     client_errors::JOBS,
     database_agent::JOBS,

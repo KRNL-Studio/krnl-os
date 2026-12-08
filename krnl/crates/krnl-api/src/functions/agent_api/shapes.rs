@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use super::args::js_number_json;
 use super::checklist::checklist_of;
 use crate::access::{folder_path, Access};
-use crate::functions::js::{js_len, js_slice, truthy};
+use crate::functions::js::{js_len, js_slice, js_space, truthy};
 use crate::functions::people::mention_ids;
 use crate::functions::{now_ms, str_of};
 
@@ -160,7 +160,7 @@ pub fn message_out(m: &Doc, look: &Lookups, max: Option<f64>) -> AppResult<Value
     let text = match max.filter(|x| *x != 0.0 && !x.is_nan()) {
         Some(max) if js_len(&text) as f64 > max => {
             let cut = js_slice(&text, max as usize);
-            format!("{}…", cut.trim_end_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'))
+            format!("{}…", cut.trim_end_matches(js_space))
         }
         _ => text,
     };

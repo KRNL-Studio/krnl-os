@@ -42,6 +42,28 @@ export function when(at: number, now = Date.now()): string {
   return `${day}, ${time}`;
 }
 
+/** How long ago, as a row's trailing cell shows it: "now", "5m", "3h", "2d", then the date ("3 Dec"). */
+export function shortAgo(at: number, now = Date.now()): string {
+  const s = Math.max(0, Math.floor((now - at) / 1000));
+  if (s < 60) return 'now';
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h`;
+  const d = Math.floor(h / 24);
+  if (d < 7) return `${d}d`;
+  const sameYear = new Date(at).getFullYear() === new Date(now).getFullYear();
+  return new Intl.DateTimeFormat('en-GB', sameYear ? { day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short', year: 'numeric' }).format(at);
+}
+
+/** The greeting for the hour of the day where the person is. */
+export function greeting(hour = new Date().getHours()): string {
+  return hour < 5 ? 'Up late' : hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+}
+
+/** Whether an item waits on the viewer (spec, words: a question asked of them). Only these get the orange dot. */
+export const isWaiting = (item: Item) => item.n.kind === 'question';
+
 /** Move items back to open after a bulk move to Done. Each stamp is one call's worth of items. */
 function useUndoDone() {
   const w = useWorkspace();
@@ -61,6 +83,9 @@ function useUndoDone() {
   };
 }
 
+/* Each action below says what went wrong in a toast and resolves to whether every item moved, so a selection
+   is kept for another try when some did not. */
+
 /** Move exactly these items to Done, with an Undo. A group, or the list as the page showed it: never
  *  anything the page did not show. */
 export function useMarkDone() {
@@ -77,8 +102,11 @@ export function useMarkDone() {
       }
     } catch (e) {
       toastError(e);
+      if (moved) offerUndo(stamps, moved);
+      return false;
     }
     if (moved) offerUndo(stamps, moved);
+    return true;
   };
 }
 
@@ -92,8 +120,11 @@ export function useReopen() {
       for (const piece of pieces(ids)) moved += await reopen({ workspaceId: w.workspace._id, ids: piece });
     } catch (e) {
       toastError(e);
+      if (moved) toast(`Moved ${plural(moved)} back to open`);
+      return false;
     }
     if (moved) toast(`Moved ${plural(moved)} back to open`);
+    return true;
   };
 }
 
@@ -105,7 +136,9 @@ export function useMarkRead() {
       for (const piece of pieces(ids)) await markRead({ workspaceId: w.workspace._id, ids: piece });
     } catch (e) {
       toastError(e);
+      return false;
     }
+    return true;
   };
 }
 
@@ -120,7 +153,7 @@ export function useSnooze() {
       for (const piece of pieces(ids)) await snooze({ workspaceId: w.workspace._id, ids: piece, until });
     } catch (e) {
       toastError(e);
-      return;
+      return false;
     }
     const undo = async () => {
       try {
@@ -133,6 +166,7 @@ export function useSnooze() {
       duration: 6000,
       action: { label: 'Undo', onClick: () => void undo() },
     });
+    return true;
   };
 }
 
@@ -145,6 +179,8 @@ export function useUnsnooze() {
       for (const piece of pieces(ids)) await unsnooze({ workspaceId: w.workspace._id, ids: piece });
     } catch (e) {
       toastError(e);
+      return false;
     }
+    return true;
   };
 }

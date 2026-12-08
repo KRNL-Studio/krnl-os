@@ -1,11 +1,12 @@
 // Changing many issues at once (KOB-52): each as if changed alone, skipped with a reason when it cannot be, put back
 // by Undo, told once per person, and moved to another project with its old key still finding it.
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
 import { issueAt } from './lib/issueKeys';
 import { setup, signIn } from '../tests/setup';
+import * as bulk from '../shared/bulk';
 
 /* Rohit owns the workspace and a MacBook whose runner hosts lead@mac. Priya is a member. Vale and Ops are projects. */
 async function world() {
@@ -873,7 +874,7 @@ test('dropping a card back where it was keeps Undo, and so does a hundred at a t
   await expect(w.owner.mutation(api.issueBulk.move, { issueIds: many, projectId: w.ops })).rejects.toThrow(/at most 100 issues at once/);
 });
 
-// More than one call takes (KOB-153): 1,200 issues, in pieces of BULK_MAX.
+// Background changes (KOB-153) still cross several pieces with a small fixture.
 async function many(w: Awaited<ReturnType<typeof world>>, n: number, folders: (Id<'folders'> | undefined)[] = [undefined]) {
   const first = await w.file('Seed');
   return await w.t.run(async (ctx) => {
@@ -892,44 +893,48 @@ const startJob = async (w: Awaited<ReturnType<typeof world>>, args: Record<strin
   return jobId;
 };
 
-test('1,200 issues change in the background in pieces, and one Undo puts them all back but for what changed since', async () => {
+test('issues change in the background in pieces, and one Undo puts them all back but for what changed since', async ({ onTestFinished }) => {
+  const pieceSize = vi.spyOn(bulk, 'bulkJobPieceSize').mockReturnValue(5);
+  onTestFinished(() => { pieceSize.mockRestore(); });
   const w = await world();
   const parent = await w.file('Parent');
-  const ids = await many(w, 1200);
+  const ids = await many(w, 12);
   // A parent closed with its sub-issues goes last, across the pieces.
-  await w.owner.mutation(api.issues.update, { issueId: ids[1100], parentId: parent.id });
+  await w.owner.mutation(api.issues.update, { issueId: ids[11], parentId: parent.id });
   const jobId = await w.owner.mutation(api.issueBulk.start, { workspaceId: w.ws, issueIds: [parent.id, ...ids], status: 'done' });
   const pieces = await w.t.run((ctx) => ctx.db.query('issueBulkPieces').withIndex('by_jobId_and_index', (q) => q.eq('jobId', jobId)).take(10));
-  expect(pieces.map((p) => p.issueIds.length)).toEqual([500, 500, 201]);
+  expect(pieces.map((p) => p.issueIds.length)).toEqual([5, 5, 3]);
   expect(pieces[2].issueIds.at(-1)).toBe(parent.id);
   await w.t.finishAllScheduledFunctions(() => {});
   const job = (await w.owner.query(api.issueBulk.job, { workspaceId: w.ws, jobId }))!;
-  expect(job).toMatchObject({ kind: 'update', total: 1201, processed: 1201, updated: 1201, skipped: 0, finished: true });
-  for (const id of [ids[0], ids[600], ids[1199], parent.id]) expect((await w.issue(id)).issue.status).toBe('done');
+  expect(job).toMatchObject({ kind: 'update', total: 13, processed: 13, updated: 13, skipped: 0, finished: true });
+  for (const id of [ids[0], ids[6], ids[11], parent.id]) expect((await w.issue(id)).issue.status).toBe('done');
 
-  // Priya changes one since: it stays hers, as it would in a 500-issue Undo.
-  await w.priya.mutation(api.issues.update, { issueId: ids[700], status: 'in_progress' });
+  // Priya changes one in the middle piece, so Undo leaves it as she set it.
+  await w.priya.mutation(api.issues.update, { issueId: ids[7], status: 'in_progress' });
   const undoId = await w.owner.mutation(api.issueBulk.undoJob, { workspaceId: w.ws, jobId });
   await w.t.finishAllScheduledFunctions(() => {});
   const undone = (await w.owner.query(api.issueBulk.job, { workspaceId: w.ws, jobId: undoId }))!;
-  expect(undone).toMatchObject({ kind: 'undo', total: 1201, updated: 1200, kept: 1, finished: true });
+  expect(undone).toMatchObject({ kind: 'undo', total: 13, updated: 12, kept: 1, finished: true });
   expect((await w.issue(ids[0])).issue.status).toBe('todo');
-  expect((await w.issue(ids[1199])).issue.status).toBe('todo');
-  expect((await w.issue(ids[700])).issue.status).toBe('in_progress');
+  expect((await w.issue(ids[11])).issue.status).toBe('todo');
+  expect((await w.issue(ids[7])).issue.status).toBe('in_progress');
   await expect(w.owner.mutation(api.issueBulk.undoJob, { workspaceId: w.ws, jobId })).rejects.toThrow(/cannot be undone/);
   // Only the person who started a job sees it or undoes it.
   expect(await w.priya.query(api.issueBulk.job, { workspaceId: w.ws, jobId })).toBeNull();
-}, 300_000);
+});
 
-test('a job past 500 tells each person once and starts one run per folder, and says what it skipped', async () => {
+test('a job spanning pieces tells each person once and starts one run per folder', async ({ onTestFinished }) => {
+  const pieceSize = vi.spyOn(bulk, 'bulkJobPieceSize').mockReturnValue(5);
+  onTestFinished(() => { pieceSize.mockRestore(); });
   const w = await world();
   const folderId = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Inner' });
   await w.owner.mutation(api.folders.setAccess, { folderId, members: [w.ids.lead, w.ids.priya] });
-  const ids = await many(w, 1200, [undefined, folderId]);
+  const ids = await many(w, 12, [undefined, folderId]);
 
   const jobId = await startJob(w, { issueIds: ids, assigneeId: w.ids.priya, runs: 0 });
-  expect((await w.owner.query(api.issueBulk.job, { workspaceId: w.ws, jobId }))!.updated).toBe(1200);
-  expect((await w.inbox(w.priya)).filter((i) => i.n.kind === 'assigned').map((i) => i.n.title)).toEqual(['1200 issues']);
+  expect((await w.owner.query(api.issueBulk.job, { workspaceId: w.ws, jobId }))!.updated).toBe(12);
+  expect((await w.inbox(w.priya)).filter((i) => i.n.kind === 'assigned').map((i) => i.n.title)).toEqual(['12 issues']);
 
   // The count of runs is checked before anything changes: a job that went on could not take it back.
   await expect(w.owner.mutation(api.issueBulk.start, { workspaceId: w.ws, issueIds: ids, assigneeId: w.ids.lead, runs: 1 })).rejects.toThrow(/more runs/);
@@ -937,21 +942,23 @@ test('a job past 500 tells each person once and starts one run per folder, and s
 
   await startJob(w, { issueIds: ids, assigneeId: w.ids.lead, runs: 2 });
   expect((await w.runsOf(w.ids.lead)).length).toBe(2);
-  expect((await w.issue(ids[1199])).issue.assigneeId).toBe(w.ids.lead);
+  expect((await w.issue(ids[11])).issue.assigneeId).toBe(w.ids.lead);
 
   const started = await w.t.run(async (ctx) => ctx.db.query('issueBulkJobs').take(5));
   expect(started).toHaveLength(2);
-}, 300_000);
+});
 
 test('an issue that cannot change is counted as skipped over every piece, and the rest go on', async () => {
   const w = await world();
-  const ids = await many(w, 700);
+  const ids = await many(w, 501);
   await w.t.run(async (ctx) => {
     await ctx.db.delete('issues', ids[3]);
-    await ctx.db.delete('issues', ids[650]);
+    await ctx.db.delete('issues', ids[500]);
   });
   const jobId = await startJob(w, { issueIds: ids, priority: 1 });
-  expect(await w.owner.query(api.issueBulk.job, { workspaceId: w.ws, jobId })).toMatchObject({ updated: 698, skipped: 2, finished: true });
+  const pieces = await w.t.run((ctx) => ctx.db.query('issueBulkPieces').withIndex('by_jobId_and_index', (q) => q.eq('jobId', jobId)).take(3));
+  expect(pieces.map((p) => p.issueIds.length)).toEqual([500, 1]);
+  expect(await w.owner.query(api.issueBulk.job, { workspaceId: w.ws, jobId })).toMatchObject({ updated: 499, skipped: 2, finished: true });
 }, 120_000);
 
 test('a job refuses more than it can take, and nothing to change', async () => {

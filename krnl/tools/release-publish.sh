@@ -18,7 +18,8 @@
 #    replaced or deleted: when TAG is already there (a re-run after a later step failed) it must hold
 #    these very files, its manifest differing at most in pub_date, or nothing is changed.
 # 3. Every file of TAG is downloaded from the public address an installed app would use, with no
-#    token, and must have the bytes published.
+#    token, and must have the bytes published. The app tag must also be latest, and its three
+#    latest download links must match their versioned installers.
 # 4. One GitHub Contents API commit replaces the manifest at updates/<manifest> on main. Clients
 #    can read the whole previous or replacement file throughout. The legacy release asset stays
 #    available to installs that still use it.
@@ -44,7 +45,8 @@ version=$(jq -r .version "$dir/$manifest")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 repo="repos/$RELEASES_REPO"
-base="https://github.com/$RELEASES_REPO/releases/download"
+releases_url="https://github.com/$RELEASES_REPO/releases"
+base="$releases_url/download"
 channel="$repo/contents/updates/$manifest"
 channel_url="https://raw.githubusercontent.com/$RELEASES_REPO/refs/heads/main/updates/$manifest"
 
@@ -141,9 +143,13 @@ fi
 
 # 3 and 4: as the public sees them. CDN caches can take a minute or two to show a new file.
 public() {
-  local name=$1 file=$2 i
+  local name=$1 file=$2 expected actual i
+  expected=$(sha256sum < "$file")
   for i in $(seq 40); do
-    if curl -fsL -o "$work/got" "$name" 2> /dev/null && cmp -s "$work/got" "$file"; then return 0; fi
+    if curl -q -fsL -o "$work/got" "$name" 2> /dev/null; then
+      actual=$(sha256sum < "$work/got")
+      [ "$actual" != "$expected" ] || return 0
+    fi
     [ "$i" = 1 ] && echo "waiting for $name"
     sleep 15
   done
@@ -157,6 +163,15 @@ for f in "$dir"/*; do
   fi
 done
 echo "every file of $tag downloads from $base/$tag/ as published"
+if [ "$latest" = true ]; then
+  latest_tag=$(curl -q -fsL "https://api.github.com/$repo/releases/latest" | jq -er .tag_name) ||
+    fail "could not read the public latest release"
+  [ "$latest_tag" = "$tag" ] || fail "the public latest release is $latest_tag, expected $tag"
+  for suffix in universal.dmg amd64.deb amd64.AppImage; do
+    public "$releases_url/latest/download/krnl-os_$suffix" "$dir/krnl-os_${version}_$suffix"
+  done
+  echo "all three latest downloads match $tag's installers by SHA-256"
+fi
 
 # 4. Replace the file in one commit. The old SHA is a precondition so a stale publisher cannot
 # overwrite another publisher's manifest. If the response is lost, read back the bytes.

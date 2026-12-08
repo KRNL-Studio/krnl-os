@@ -50,11 +50,8 @@ umask 077
 tar -xf /run/krnl-ci-seed/runner-state.tar .runner .credentials .credentials_rsaparams
 chown ci:ci .runner .credentials .credentials_rsaparams
 umount /run/krnl-ci-seed
-# One job, then power off even if the runner does not exit after it: twice the listener stayed up,
-# offline and holding its slot, after a job of a few seconds. The job-completed hook marks the job
-# done; a minute later the disposable guest is switched off outright. The runner has reported the
-# job within a second or two of the hook, and the guest never exited sooner than this timer, so every
-# job paid the wait: it was three minutes.
+# Give the listener time to report completion and exit. If it stays offline and holds the slot,
+# force the disposable guest off after 30 seconds.
 umask 022
 install -d -o ci -g ci -m 700 /run/krnl-ci-done
 cat > /usr/local/lib/krnl-ci/job-done.sh <<'EOF'
@@ -63,6 +60,21 @@ sync
 exec touch /run/krnl-ci-done/job
 EOF
 chmod 755 /usr/local/lib/krnl-ci/job-done.sh
+cat > /usr/local/lib/krnl-ci/poweroff-after-job.sh <<'EOF'
+#!/bin/sh
+attempt=0
+while [ "$attempt" -lt 15 ]; do
+  # A failed process lookup must leave the completion grace period in place.
+  pgrep -x Runner.Listener >/dev/null || [ "$?" -ne 1 ] || break
+  sleep 2
+  attempt=$((attempt + 1))
+done
+rm -f /var/cache/krnl-ci/Runner_*.log
+cp /opt/actions-runner/_diag/Runner_*.log /var/cache/krnl-ci/ 2>/dev/null
+sync
+exec systemctl poweroff --force --force
+EOF
+chmod 755 /usr/local/lib/krnl-ci/poweroff-after-job.sh
 install -d /etc/systemd/system/krnl-actions-runner.service.d
 cat > /etc/systemd/system/krnl-actions-runner.service.d/job-done.conf <<'EOF'
 [Service]
@@ -75,7 +87,7 @@ EOF
 cat > /etc/systemd/system/krnl-ci-done.service <<'EOF'
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'sleep 60; rm -f /var/cache/krnl-ci/Runner_*.log; cp /opt/actions-runner/_diag/Runner_*.log /var/cache/krnl-ci/ 2>/dev/null; sync; exec systemctl poweroff --force --force'
+ExecStart=/usr/local/lib/krnl-ci/poweroff-after-job.sh
 EOF
 # The build cache disk, when the host attached one (CACHE_GIB). The guest is switched off without
 # unmounting it, so check it first, and start it empty if it cannot be repaired: it is only a cache.

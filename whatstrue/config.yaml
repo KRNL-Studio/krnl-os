@@ -1,11 +1,11 @@
 # KRNL OS's legal pages, read by what's true?.
 product: krnl-os
-docs: ["hub/src/pages/legal/*.md"]
+docs: ["hub/src/pages/legal/*.md", "hub/src/pages/legal/docs/*.md"]
 guard:
   people: []
   internal: []
   # The services KRNL OS uses, as the legal pages name them. The privacy page also names Anthropic
   # and OpenAI, as the reader's own AI provider; they wait for whoever settles the guard's findings.
-  publicVendors: [Vercel, Supabase, Cloudflare, WorkOS, Google, GitHub]
+  publicVendors: [Fly.io, Vercel, Supabase, Cloudflare, WorkOS, Dodo Payments, Google, GitHub]
 review: { support: P90D, legal: P365D }
 skipLabels: [not-user-facing]

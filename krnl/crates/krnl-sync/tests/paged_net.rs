@@ -4,6 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{ensure, Result};
 use common::Device;
@@ -17,6 +18,8 @@ use krnl_sync::net::framing::{
 use krnl_sync::net::{Net, V2Node, SYNC_V2_ALPN};
 use krnl_sync::store::{SyncDb, V2HistoryRoute, V2Link, V2Stream, V2_FRAME_BYTES, V2_ROUND_BYTES, V2_ROUND_ITEMS};
 use tokio::sync::Notify;
+
+const PAIR_WAIT_STEPS: usize = 4;
 
 struct Host {
     peer: (EndpointId, DeviceId),
@@ -108,7 +111,15 @@ impl V2Admission for Admission {
                 if data == b"blocked" {
                     channel.read().await?;
                 } else if data == b"delayed" {
-                    tokio::time::sleep(std::time::Duration::from_secs(31)).await;
+                    // Exceed the 30-second sync deadline. Exchange a frame between clock jumps
+                    // so the QUIC path stays alive while the confirmation is pending.
+                    for _ in 0..PAIR_WAIT_STEPS {
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_secs(8)).await;
+                        tokio::time::resume();
+                        channel.write(b"waiting".to_vec()).await?;
+                        ensure!(channel.read().await? == b"continue", "missing confirmation acknowledgement");
+                    }
                 }
             }
             channel.write(data).await
@@ -447,6 +458,10 @@ async fn pairing_confirmation_can_outlast_a_sync_round() {
         .admit(a.addr(), AdmissionKind::Pair, |channel| {
             Box::pin(async move {
                 channel.write(b"delayed".to_vec()).await?;
+                for _ in 0..PAIR_WAIT_STEPS {
+                    ensure!(channel.read().await? == b"waiting", "confirmation returned early");
+                    channel.write(b"continue".to_vec()).await?;
+                }
                 channel.read().await
             })
         })

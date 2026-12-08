@@ -3,6 +3,7 @@ import type { OptimisticLocalStore } from 'convex/browser';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { STATUSES } from './meta';
+import { normaliseLabels } from './edit';
 
 type Patch = Partial<Pick<Doc<'issues'>, 'status' | 'priority' | 'title' | 'labels' | 'rank'>>;
 
@@ -32,8 +33,8 @@ export function useUpdateIssue() {
     const patch: Patch = {};
     if (a.status !== undefined) patch.status = a.status;
     if (a.priority !== undefined) patch.priority = a.priority;
-    if (a.title !== undefined) patch.title = a.title;
-    if (a.labels !== undefined) patch.labels = a.labels;
+    if (a.title !== undefined) patch.title = a.title.trim();
+    if (a.labels !== undefined) patch.labels = normaliseLabels(a.labels);
     if (Object.keys(patch).length) applyToIssue(store, a.issueId, patch);
   });
 }

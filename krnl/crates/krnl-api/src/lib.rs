@@ -15,6 +15,7 @@ pub mod backup;
 pub mod functions;
 mod history_http;
 pub mod hosted;
+pub mod inbox_history;
 pub mod live;
 mod mcp_handoff;
 pub mod native_auth;
@@ -176,6 +177,10 @@ pub struct App {
     pub(crate) backups: std::sync::OnceLock<backup::BackupConfig>,
     /// What the offloader knows of the backups before it deletes an object (backup.rs `BackupGc`).
     pub(crate) backup_gc: backup::BackupGc,
+    /// The ID read from a provisioned workspace's database before serving.
+    pub(crate) provisioned_workspace: Option<uuid::Uuid>,
+    #[cfg(any(test, feature = "export-testkit"))]
+    pub(crate) shared_export_scratch_for_test: bool,
     /// The origin a hosted core is reached at (`set_public_origin`), for the links it makes.
     pub(crate) public_origin: std::sync::OnceLock<url::Url>,
     /// The one other origin (a KRNL Cloud dashboard) that may hand a browser a session at
@@ -291,6 +296,9 @@ impl App {
             blob_delete_grace_ms: std::sync::atomic::AtomicU64::new(storage::DEFAULT_DELETE_GRACE.as_millis() as u64),
             backups: Default::default(),
             backup_gc: Default::default(),
+            provisioned_workspace: None,
+            #[cfg(any(test, feature = "export-testkit"))]
+            shared_export_scratch_for_test: false,
             public_origin: Default::default(),
             session_origin: Default::default(),
             trust_proxy: Default::default(),
@@ -300,6 +308,16 @@ impl App {
         // A fence kept from before a restart is in force before anything else runs (hosted.rs).
         app.restore_fence();
         app
+    }
+
+    /// Install the ID read from the workspace database during hosted startup.
+    #[cfg(any(test, feature = "export-testkit"))]
+    pub fn allow_shared_export_scratch_for_test(&mut self) {
+        self.shared_export_scratch_for_test = true;
+    }
+
+    pub fn set_provisioned_workspace(&mut self, id: Option<uuid::Uuid>) {
+        self.provisioned_workspace = id;
     }
 
     /// Make file links for `origin` (krnl-serve `--public-origin`, storage.rs `parse_public_origin`).
@@ -339,6 +357,7 @@ impl App {
     pub fn install_backups(&self, config: backup::BackupConfig) -> anyhow::Result<()> {
         anyhow::ensure!(self.blobs.get().is_some(), "backups need an object store (KRNL_BLOB_BACKEND=s3)");
         anyhow::ensure!(self.maintenance_key().is_some(), "backups need the database key");
+        backup::check_dbpage()?;
         self.backups.set(config).ok();
         Ok(())
     }
@@ -352,6 +371,12 @@ impl App {
         if self.remote_auth.is_remote() {
             if let Err(e) = self.remote_auth.sessions.attach(&self.store, !self.read_only()) {
                 tracing::error!("[auth] browser sessions could not be read back, so none is kept: {e:#}");
+            }
+        }
+        // A token core's device tokens (remote_auth/invites.rs): read back, or none signs in.
+        if self.remote_auth.mode() == remote_auth::AuthMode::Token {
+            if let Err(e) = self.remote_auth.invites.attach(&self.store, !self.read_only()) {
+                tracing::error!("[auth] device tokens could not be read back, so none signs in: {e:#}");
             }
         }
     }
@@ -1063,15 +1088,60 @@ impl EffectivePath {
         let route = rewritten.as_deref().unwrap_or_else(|| url.path()).trim_end_matches('/').to_owned();
         Self { url, route }
     }
+
+    fn redispatch(&mut self, raw: &str) -> bool {
+        if ![self.route.as_str(), raw, self.url.path()].into_iter().any(needs_normalized_path) {
+            return false;
+        }
+        if self.route != self.url.path() {
+            self.url.set_path(&self.route);
+        }
+        true
+    }
+}
+
+/// The cloud gateway reserves the hosted sign-in routes for its own session handoff.
+/// Refuse alternate spellings here so they cannot fall through to the upstream router.
+pub fn is_hosted_sign_in_alias(uri: &Uri) -> bool {
+    use remote_auth::session::{SESSION, SIGN_IN};
+    let reserved = |path: &str| matches!(path, "/signin" | SIGN_IN | SESSION | remote_auth::CALLBACK);
+    let raw = uri.path();
+    if reserved(raw) {
+        return false;
+    }
+    let mut effective = EffectivePath::of(uri);
+    if effective.redispatch(raw) && reserved(effective.url.path()) {
+        return true;
+    }
+    // Also refuse escaped spellings and redundant separators of these reserved routes.
+    normalise_path_alias(&mut effective.url, raw).is_some_and(reserved)
+}
+
+fn is_api_path_alias(uri: &Uri, matches: impl Fn(&str) -> bool) -> bool {
+    let EffectivePath { mut url, route } = EffectivePath::of(uri);
+    let paths = [uri.path(), route.as_str()];
+    paths
+        .iter()
+        .any(|path| normalise_path_alias(&mut url, path).is_some_and(|path| matches(path.trim_end_matches('/'))))
+}
+
+fn normalise_path_alias<'a>(url: &'a mut url::Url, raw: &str) -> Option<&'a str> {
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8().ok()?;
+    let mut path = String::new();
+    for segment in decoded.split(['/', '\\']).filter(|segment| !segment.is_empty()) {
+        path.push('/');
+        path.push_str(segment);
+    }
+    url.set_path(&path);
+    Some(url.path())
 }
 
 // TS: hub/server/handler.ts:245-251,308. The parsed pathname or the rewrite selects the route.
 // Setting URL.pathname then normalizes the path again for the protocol handler's endpoint lookup.
 async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
-    let EffectivePath { mut url, route } =
-        req.extensions_mut().remove().unwrap_or_else(|| EffectivePath::of(req.uri()));
+    let mut effective: EffectivePath = req.extensions_mut().remove().unwrap_or_else(|| EffectivePath::of(req.uri()));
     let raw = req.uri().path();
-    let path = route.as_str();
+    let path = effective.route.as_str();
     // TS: hub/server/handler.ts:244-263. The missing-asset exception uses the effective path,
     // and HEAD is refused before an API request reaches any route.
     if path == "/api/missing-asset" {
@@ -1089,15 +1159,10 @@ async fn normalize_api_path(State(app): State<Arc<App>>, mut req: Request, next:
             .into_response();
     }
     let mcp = is_mcp_path(path);
-    if ![path, raw, url.path()].into_iter().any(needs_normalized_path) {
+    if !effective.redispatch(raw) {
         return next.run(req).await;
     }
-
-    if path != url.path() {
-        let path = path.to_owned();
-        url.set_path(&path);
-    }
-    let path = url.path();
+    let path = effective.url.path();
     if raw != path {
         let mut parts = req.uri().clone().into_parts();
         // Only the pathname changes here. The authorize endpoint handles its own query.
@@ -1125,7 +1190,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/attachments/{*path}", any(attachments::handle))
         .route("/api/health", axum::routing::any(health))
         .route("/healthz", get(health))
-        .route(hosted::ADMIN_FENCE, any(hosted::admin_fence))
         .route("/realtime/v1/websocket", any(websocket))
         .route("/realtime/v1/api/broadcast", post(rest_broadcast))
         .merge(functions::agent_router())
@@ -1138,6 +1202,9 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(functions::whats_true::events::router())
         .merge(functions::github_http::router())
         .fallback(static_ui);
+    if app.provisioned_workspace.is_none() {
+        routes = routes.route(hosted::ADMIN_FENCE, any(hosted::admin_fence));
+    }
     if app.github_desktop {
         routes = routes.route(functions::github_device::PATH, post(functions::github_device::handle));
     }
@@ -1152,6 +1219,16 @@ pub fn router(app: Arc<App>) -> Router {
             .route(session::SESSION, any(session::session))
             .route(session::TOKEN, post(session::token))
             .route(session::SIGN_OUT, post(session::sign_out));
+        if app.remote_auth.mode() == remote_auth::AuthMode::Token {
+            use remote_auth::invites;
+            routes = routes
+                .route(invites::PAGE, get(invites::page))
+                .route(invites::REDEEM, any(invites::redeem))
+                .route(invites::ADMIN_INVITES, any(invites::admin_invites))
+                .route(&format!("{}/{{id}}", invites::ADMIN_INVITES), any(invites::admin_invite))
+                .route(invites::ADMIN_DEVICES, any(invites::admin_devices))
+                .route(&format!("{}/{{id}}", invites::ADMIN_DEVICES), any(invites::admin_device));
+        }
     }
     // Outermost last: request ids, CORS (so a preflight is answered as it is), the host check, the hosted
     // sign-in, the writer fence, then the path normalization the routes see.
@@ -1164,11 +1241,12 @@ pub fn router(app: Arc<App>) -> Router {
     } else {
         inner
     };
-    inner
+    let public = inner
         .layer(middleware::from_fn_with_state(app.clone(), local_only))
         .layer(middleware::from_fn_with_state(app.clone(), hosted::cors))
         .layer(middleware::from_fn(request_id))
-        .layer(middleware::from_fn_with_state(app, hosted::forwarded_client))
+        .layer(middleware::from_fn_with_state(app.clone(), hosted::forwarded_client));
+    hosted::provisioning::router(app, public)
 }
 
 /// Listen on 127.0.0.1 (`port` 0 picks a free one) and serve until the task is dropped. The app's
@@ -1230,6 +1308,14 @@ pub fn serve_on_until(
 mod tests {
     use super::*;
     use krnl_store::test_support::{test_dir, TempDir};
+
+    ctor::declarative::ctor! {
+        #[ctor(unsafe)]
+        fn configure_sqlite_for_unit_tests() {
+            // SAFETY: This runs in the unit test executable before the test harness.
+            unsafe { krnl_store::test_support::disable_sqlite_memory_accounting() };
+        }
+    }
 
     fn app(name: &str) -> (TempDir, App) {
         let dir = test_dir(&format!("krnl-caller-{name}-"));

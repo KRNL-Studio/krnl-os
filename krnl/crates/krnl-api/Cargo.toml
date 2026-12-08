@@ -42,12 +42,17 @@ webpki-roots = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 brotli-decompressor = "6"
 regex = "1"
+percent-encoding = "2"
 url = "2"
 # The GitHub App's RS256 token (lib/github.ts appJwt), on the ring rustls already uses.
 ring = "0.17"
 # Tokens sealed to a project (lib/whatChanged.ts and lib/whatsTrue.ts seal/unseal): AES-256-GCM, the
 # version krnl-sync uses.
-aes-gcm = "0.11"
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+# Compress hosted database backups in bounded frames.
+zstd = { version = "0.13", default-features = false }
+zeroize = "1"
+uuid = { workspace = true, features = ["serde"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 # Existing locked dependency: native proof needs a clock that includes system sleep ("time"), and a
@@ -58,8 +63,13 @@ nix = { version = "=0.31.3", default-features = false, features = ["time", "fs"]
 # Serve several people in one process, for the side-by-side check (lib.rs, SERVES_TEST_PEOPLE).
 # Off by default; krnl-desktop refuses to compile with it.
 test-identities = []
+# In-process AuthKit and JWKS fixtures for krnl-cloud tests.
+workos-testkit = []
+# In-process export fixtures have no separate filesystem.
+export-testkit = []
 
 [dev-dependencies]
+ctor = { version = "1.0.13", default-features = false }
 krnl-store = { workspace = true, features = ["testkit"] }
 tokio = { workspace = true, features = ["test-util"] }
 # One request through the router with a caller's address (pair/tests.rs), as `serve` hands it over.

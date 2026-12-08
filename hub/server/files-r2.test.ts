@@ -273,7 +273,7 @@ test('the storage ceiling refuses uploads from every workspace once all of them 
   const refused = await upload(other, Buffer.alloc(500, 2));
   expect(refused.status).toBe(507);
   expect(await refused.json()).toEqual({ error: STORAGE_FULL, code: 'storage_full' });
-  expect(STORAGE_FULL).toMatch(/storage is full.*team@krnl\.studio/);
+  expect(STORAGE_FULL).toMatch(/storage is full.*support@krnl\.studio/);
   expect(fake.requests.PUT ?? 0).toBe(puts);
 
   // A chunked upload is refused when it starts, so no session is left behind and no bytes are sent.

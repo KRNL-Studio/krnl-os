@@ -53,7 +53,7 @@ esac`);
   // on in pieces as they come, so a listing can arrive in two parts (catalogue, then catalogue.later).
   stand(
     'docker',
-    `printf '%s\\0' "$@" | jq -Rsc 'split("\\u0000")[:-1]' >> "$STATE/docker"
+    `for a in "$@"; do printf '%s' "$a" | jq -Rs .; done | jq -sc . >> "$STATE/docker"
 case " $* " in
   *" pg_dump "* | *"pg_dump --dbname"*) head -c "\${DUMP_BYTES:-20000}" /dev/zero | tr '\\0' x ;;
   *"pg_restore --list"*) cat "$STATE/catalogue"; if [ -s "$STATE/catalogue.later" ]; then sleep 0.3; cat "$STATE/catalogue.later"; fi ;;
@@ -64,7 +64,7 @@ esac`,
   // Notes the call; a listing answers from a file, and a download makes the file.
   stand(
     'aws',
-    `printf '%s\\0' "$@" | jq -Rsc 'split("\\u0000")[:-1]' >> "$STATE/aws"
+    `for a in "$@"; do printf '%s' "$a" | jq -Rs .; done | jq -sc . >> "$STATE/aws"
 case "$1 $2" in
   "s3api list-objects-v2") cat "$STATE/objects.json" ;;
   "s3 cp") case "$3" in s3://*) echo "copy of $3" > "$4" ;; esac ;;

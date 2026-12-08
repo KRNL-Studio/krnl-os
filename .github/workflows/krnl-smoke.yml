@@ -57,7 +57,9 @@ jobs:
     name: desktop smoke (linux)
     # Labelling a pull request leaves its code as it was, already tested here.
     if: github.event.action != 'labeled'
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    # A Boat VM: Ubuntu 24.04, whose systemd 255 is too old for the keychain fallback. The
+    # linux-keychain job below runs those checks on the 26.04 guest with the app built here.
+    runs-on: boat
     defaults:
       run:
         working-directory: krnl
@@ -95,18 +97,72 @@ jobs:
         working-directory: hub
         run: npm ci && npm run build:desktop
       - name: Build the app, with the smoke feature
-        run: cargo build -p krnl-desktop --features smoke --locked
+        run: bash ../.github/ci/with-memory-report.sh cargo build -p krnl-desktop --features smoke --locked
       - name: Smoke test
         run: |
           node --test tools/smoke.test.mjs
           node tools/smoke.mjs --bin target/debug/krnl-desktop
-      # A machine with no Secret Service: the app keeps its database key as a systemd credential
-      # (krnl-keys' Linux fallback), then opens the database with it after a restart. Ubuntu 26.04's
-      # systemd is new enough (256 or newer), so these run here rather than being skipped.
+      # An unbundled app reads its UI from a `ui` folder beside it when it sits in a cargo output
+      # folder (target/debug), and otherwise from this checkout's path, which the keychain job's
+      # machine does not have. So the UI goes with it, laid out as target/debug. Without its debug
+      # info the app is small enough to hand on.
+      - name: Keep the app and its UI for the keychain job
+        run: |
+          app="$RUNNER_TEMP/smoke-app/target/debug"
+          mkdir -p "$app"
+          objcopy --strip-debug target/debug/krnl-desktop "$app/krnl-desktop"
+          cp -R ../hub/dist-desktop "$app/ui"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-smoke-linux
+          path: ${{ runner.temp }}/smoke-app
+          if-no-files-found: error
+          retention-days: 1
+
+  # A machine with no Secret Service: the app keeps its database key as a systemd credential
+  # (krnl-keys' Linux fallback), then opens the database with it after a restart. That needs
+  # systemd 256 or newer, which Ubuntu 26.04 has and Boat's 24.04 does not, so these run on the
+  # 26.04 guest rather than being skipped. The app comes from the job above, so this builds only
+  # krnl-keys' tests.
+  linux-keychain:
+    name: desktop smoke, keychain fallback (linux)
+    needs: linux
+    if: github.event.action != 'labeled'
+    runs-on: [self-hosted, linux, x64, krnl-2604]
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # The guest's image has them (.github/ci/runner/provision-guest.sh), so this only checks.
+      - name: Install WebKitGTK, D-Bus and a virtual display
+        run: |
+          packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config
+            dbus-daemon dbus-bin xvfb xauth)
+          dpkg -s "${packages[@]}" > /dev/null 2>&1 || { sudo apt-get update -q && sudo apt-get install -y -q "${packages[@]}"; }
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-smoke-linux
+          path: ${{ runner.temp }}/smoke-app
       - name: The keychain fallback, for real
         run: cargo test -p krnl-keys --locked -- --ignored
+      # Tauri takes a folder for cargo's output only if cargo's lock file is in it. Artifacts drop
+      # hidden files and the executable bit, so both are put back here.
       - name: Smoke test with no Secret Service
-        run: node tools/smoke.mjs --bin target/debug/krnl-desktop --no-keyring
+        run: |
+          app="$RUNNER_TEMP/smoke-app/target/debug"
+          touch "$app/.cargo-lock"
+          chmod +x "$app/krnl-desktop"
+          node tools/smoke.mjs --bin "$app/krnl-desktop" --no-keyring
 
   # The desktop window and keychain require a Mac, so run only with explicit opt-in.
   mac:

@@ -159,8 +159,8 @@ only to change the defaults; a value that is not a whole number is ignored.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `ATLAS_WORKSPACE_CAP` | `3` | Workspaces one account may create. An account already over it keeps its workspaces; only creating another is refused, with a message that names team@krnl.studio. `0` closes workspace creation. Joining workspaces is never limited. |
-| `ATLAS_STORAGE_CEILING_BYTES` | `53687091200` (50 GiB) | Bytes all workspaces together may store. Past it every upload and file copy is refused (507) with "KRNL OS storage is full right now ... Email team@krnl.studio". Each workspace also keeps its own 5 GB limit. The total is read at most every 30 seconds per server instance, never per upload, so the ceiling can be passed by a few uploads, not more. |
+| `ATLAS_WORKSPACE_CAP` | `3` | Workspaces one account may create. An account already over it keeps its workspaces; only creating another is refused, with a message that names support@krnl.studio. `0` closes workspace creation. Joining workspaces is never limited. |
+| `ATLAS_STORAGE_CEILING_BYTES` | `53687091200` (50 GiB) | Bytes all workspaces together may store. Past it every upload and file copy is refused (507) with "KRNL OS storage is full right now ... Email support@krnl.studio". Each workspace also keeps its own 5 GB limit. The total is read at most every 30 seconds per server instance, never per upload, so the ceiling can be passed by a few uploads, not more. |
 
 Sign-in is limited in code, with no variable (`convex/signInLimits.ts`), because WorkOS alone allows
 about a hundred guesses at each six-digit code. Sending a code: three in ten minutes and ten a day to
@@ -346,18 +346,19 @@ free service. A flood from many addresses at once is for the platform: turn on V
 Mode or add a firewall rule for `/api/forms/` and `/api/devmode/frame` if it ever happens. The public
 changelog is not served from here; it is what changed?, which has its own limits.
 
-### Privacy, Terms, Security, Pricing and Contact (KOB-16)
+### Privacy, Terms, Refunds, DPA, Security, Pricing and Contact (KOB-16)
 
-The five pages are in `hub/src/pages/legal/*.md` and render at `/privacy`, `/terms`, `/security`,
-`/pricing` and `/contact`. They are **off on production** until Rohit approves the text: `LEGAL_LIVE` in
-`hub/shared/legal.ts` is `false`, so production has no such routes, no footer links and no Terms to
-accept. Local development and the verify skill show them with a "Draft" note, and each fact still to
-come is written `[confirm: …]` and highlighted.
+The seven pages are in `hub/src/pages/legal/*.md` and render at `/privacy`, `/terms`, `/refunds`,
+`/dpa`, `/security`, `/pricing` and `/contact`. They describe selling through Dodo Payments as merchant
+of record. Dodo's verification reviews the live site: a visitor with no account must be able to reach
+Pricing, Terms, Privacy, Refunds and Contact from the footer. Production hides these routes and links
+while `LEGAL_LIVE` in `hub/shared/legal.ts` is `false`. Local development and the verify skill show
+the pages with a draft note.
 
-To publish: fill in every `[confirm: …]`, set the dates, set `LEGAL_LIVE = true`, and deploy. From then
-on, anyone signed in who has not accepted the current `TERMS_VERSION` sees "Before you go on" before the
-app, and `users.acceptTerms` records the version and time on their account. Raise `TERMS_VERSION` when
-the Terms change in a way people must accept again.
+Set `LEGAL_LIVE = true` to publish the pages. Complete the lawyer review before taking
+the first payment. Anyone signed in to the legacy app who has yet to accept the current
+`TERMS_VERSION` then sees "Before you go on". `users.acceptTerms` records the version and time
+on their account. Raise `TERMS_VERSION` when the Terms change in a way people must accept again.
 
 ## Check it
 

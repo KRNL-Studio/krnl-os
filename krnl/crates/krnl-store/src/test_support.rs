@@ -5,9 +5,23 @@ use anyhow::{ensure, Result};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::Connection;
 
-use crate::{configure_connection, connect_with_sync, migrate, DbLock, Store, SyncMode};
+use crate::{configure_connection, connect_with_sync, migrate, open_sqlite, DbLock, Store, SyncMode};
 
 pub use tempfile::TempDir;
+
+/// Disable SQLite's allocation statistics in a unit test executable. The counters take a
+/// process-wide mutex on allocation and free, even for tests using separate database files.
+///
+/// # Safety
+///
+/// Call during process startup, before SQLite is initialised and before any thread can use it.
+pub unsafe fn disable_sqlite_memory_accounting() {
+    use rusqlite::ffi::{sqlite3_config, SQLITE_CONFIG_MEMSTATUS, SQLITE_OK};
+
+    // SAFETY: The caller guarantees exclusive access before SQLite starts. MEMSTATUS takes an int.
+    let status = unsafe { sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0) };
+    assert_eq!(status, SQLITE_OK, "configure SQLite allocation statistics before initialisation");
+}
 
 /// Create a test directory that is removed on drop. Set KRNL_KEEP_TEST_DIRS=1 to inspect it afterwards.
 pub fn test_dir(prefix: &str) -> TempDir {
@@ -33,12 +47,13 @@ impl Store {
     /// Use `Store::open` to exercise production migrations or durability.
     pub fn open_for_test(path: &Path, key: &[u8; 32]) -> Result<Self> {
         let lock = DbLock::take(path)?;
+        lock.check_interrupted()?;
         let fresh = !path.try_exists()?;
         if fresh {
             let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
             tempfile::NamedTempFile::new_in(directory)?.persist_noclobber(path)?;
         }
-        let opened = Self::try_open_with(lock, path, key, SyncMode::Off, || {
+        let opened = Self::try_open_with(lock, key, SyncMode::Off, super::JournalMode::Full, false, |path| {
             let mut conn = connect_with_sync(path, key, SyncMode::Off)?;
             if fresh {
                 copy_template(&mut conn)?;
@@ -61,7 +76,7 @@ impl Store {
 fn copy_template(dest: &mut Connection) -> Result<()> {
     let mut template = TEMPLATE.lock().unwrap();
     if template.is_none() {
-        let conn = Connection::open_in_memory()?;
+        let conn = open_sqlite(Path::new(":memory:"), Default::default())?;
         // SQLCipher needs the same page size and codec reserve on both sides of a page copy.
         // This key only configures the in-memory source. The destination has the caller's key.
         configure_connection(&conn, &[0; 32], SyncMode::Off)?;
@@ -77,6 +92,22 @@ fn copy_template(dest: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    ctor::declarative::ctor! {
+        #[ctor(unsafe)]
+        fn configure_sqlite_for_unit_tests() {
+            // SAFETY: This runs in the unit test executable before the test harness.
+            unsafe { disable_sqlite_memory_accounting() };
+        }
+    }
+
+    #[test]
+    fn unit_tests_disable_sqlite_allocation_statistics() {
+        let conn = open_sqlite(Path::new(":memory:"), Default::default()).unwrap();
+        conn.execute_batch("create table fixture (id integer primary key)").unwrap();
+        // SAFETY: SQLite supports querying its allocation count concurrently.
+        assert_eq!(unsafe { rusqlite::ffi::sqlite3_memory_used() }, 0);
+    }
 
     #[test]
     fn test_directories_are_removed_during_unwind_and_can_be_kept() {

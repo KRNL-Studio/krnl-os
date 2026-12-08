@@ -24,6 +24,12 @@
 //! to one workspace (`workspace_id`): its caller is then a member of that workspace only, whatever other
 //! memberships their account has (`workspace_scope`, read by the membership checks).
 //!
+//! # Invites
+//!
+//! A token core also lets an admin invite a device (invites.rs): the invite is used once, for a device
+//! token of its own, which the admin can revoke on its own. A person invited is limited to the workspace
+//! a static token for them is limited to, if there is one.
+//!
 //! # Browser sessions
 //!
 //! A browser signs in at `/auth/sign-in` (session.rs): with a static token typed there, or, on a WorkOS
@@ -39,7 +45,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -55,6 +61,9 @@ use crate::{App, Identity};
 
 /// The header `layer` names a verified caller in. Any a request arrives with is removed first.
 pub(crate) const VERIFIED: &str = "x-krnl-verified-caller";
+/// The header `layer` names the device a device token belongs to in (invites.rs). Any a request arrives
+/// with is removed first.
+pub(crate) const VERIFIED_DEVICE: &str = "x-krnl-verified-device";
 
 /// How the core tells who a request is from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -158,6 +167,19 @@ impl std::fmt::Debug for AuthKitConfig {
 }
 
 impl AuthKitConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=128).contains(&self.client_id.len())
+                && self.client_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "--workos-client-id is not a WorkOS client id"
+        );
+        ensure!(
+            !self.api_key.trim().is_empty() && self.api_key.trim() == self.api_key,
+            "--workos-client-id needs KRNL_WORKOS_API_KEY, the WorkOS API key"
+        );
+        Ok(())
+    }
+
     /// WorkOS's key set for this client, and the issuer its access tokens name, as WorkOS publishes
     /// them (https://workos.com/docs/reference/authkit/session-tokens): the defaults when no
     /// `--jwks-url` or `--issuer` is given.
@@ -198,6 +220,8 @@ pub struct RemoteAuth {
     pub(crate) sessions: session::Sessions,
     /// Browser sign-in through WorkOS AuthKit, when this core has a WorkOS client (authkit.rs).
     pub(crate) authkit: Option<authkit::AuthKit>,
+    /// Invites and the device tokens made from them (`--auth-mode token`, invites.rs).
+    pub(crate) invites: invites::Invites,
 }
 
 impl Default for RemoteAuth {
@@ -209,6 +233,7 @@ impl Default for RemoteAuth {
             admin_token: None,
             sessions: Default::default(),
             authkit: None,
+            invites: Default::default(),
         }
     }
 }
@@ -256,11 +281,16 @@ pub fn admin_token_hash(token: Option<&str>) -> Result<Option<[u8; 32]>> {
 }
 
 impl RemoteAuth {
-    /// `--auth-mode token`: `json` is a JSON array of token entries.
+    /// `--auth-mode token`: `json` is a JSON array of token entries. It may be empty when there is an
+    /// admin token, which invites devices (invites.rs).
     pub fn tokens(json: &str, admin_token: Option<&str>) -> Result<RemoteAuth> {
         let specs: Vec<TokenSpec> =
             serde_json::from_str(json).context("KRNL_AUTH_TOKENS is not a JSON array of tokens")?;
-        ensure!(!specs.is_empty(), "--auth-mode token needs at least one token");
+        let admin_token = admin_token_hash(admin_token)?;
+        ensure!(
+            !specs.is_empty() || admin_token.is_some(),
+            "--auth-mode token needs at least one token, or KRNL_ADMIN_TOKEN to invite devices with"
+        );
         let mut tokens = Vec::new();
         for (i, spec) in specs.into_iter().enumerate() {
             let hash = match (spec.token.as_deref(), spec.sha256.as_deref()) {
@@ -306,9 +336,10 @@ impl RemoteAuth {
             mode: AuthMode::Token,
             tokens,
             workos: None,
-            admin_token: admin_token_hash(admin_token)?,
+            admin_token,
             sessions: Default::default(),
             authkit: None,
+            invites: Default::default(),
         })
     }
 
@@ -328,15 +359,7 @@ impl RemoteAuth {
         ensure!(config.max_stale >= KEYS_LIVE_FOR, "the JWKS max-stale time must be at least an hour");
         let authkit = match &config.authkit {
             Some(kit) => {
-                ensure!(
-                    (1..=128).contains(&kit.client_id.len())
-                        && kit.client_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-                    "--workos-client-id is not a WorkOS client id"
-                );
-                ensure!(
-                    !kit.api_key.trim().is_empty() && kit.api_key.trim() == kit.api_key,
-                    "--workos-client-id needs KRNL_WORKOS_API_KEY, the WorkOS API key"
-                );
+                kit.validate()?;
                 Some(authkit::AuthKit::new(kit.clone()))
             }
             None => None,
@@ -344,16 +367,27 @@ impl RemoteAuth {
         Ok(RemoteAuth {
             mode: AuthMode::Workos,
             tokens: Vec::new(),
-            workos: Some(Workos { config, keys: RwLock::new(Jwks::default()), refresh: tokio::sync::Mutex::new(()) }),
+            workos: Some(Workos::new(config)),
             admin_token: admin_token_hash(admin_token)?,
             sessions: Default::default(),
             authkit,
+            invites: Default::default(),
         })
     }
 
     /// The organization a WorkOS core serves, if one is bound.
     pub(crate) fn workos_org(&self) -> Option<&str> {
         self.workos.as_ref()?.config.org_id.as_deref().map(str::trim).filter(|o| !o.is_empty())
+    }
+
+    pub(crate) fn matches_provisioned_owner(&self, subject: &str, organisation: Option<&str>) -> bool {
+        let Some(workos) = &self.workos else { return false };
+        let bound_subject = workos.config.subject.as_deref();
+        self.workos_org() == organisation
+            && match organisation {
+                Some(_) => bound_subject.is_none(),
+                None => bound_subject == Some(subject),
+            }
     }
 
     /// Whether browsers sign in here through WorkOS AuthKit (authkit.rs).
@@ -389,15 +423,31 @@ impl RemoteAuth {
             && self.admin_token.is_some_and(|want| bool::from(want.ct_eq(&sha256(token.as_bytes()))))
     }
 
-    /// The one workspace the caller signed in as `token_identifier` is limited to, if they are.
+    /// The one workspace the caller signed in as `token_identifier` is limited to, if they are. A device
+    /// invited for them is limited as their static token is (invites.rs): an invite names no workspace.
     pub fn workspace_scope(&self, token_identifier: &str) -> Option<&str> {
+        self.static_person(token_identifier).and_then(|v| v.workspace_id.as_deref())
+    }
+
+    /// Who a static token signs in as `token_identifier`, if the tokens file names them.
+    pub(crate) fn static_person(&self, token_identifier: &str) -> Option<&Verified> {
         if self.mode != AuthMode::Token {
             return None;
         }
-        self.tokens
-            .iter()
-            .find(|t| t.verified.identity.token_identifier == token_identifier)
-            .and_then(|t| t.verified.workspace_id.as_deref())
+        self.tokens.iter().map(|t| &t.verified).find(|v| v.identity.token_identifier == token_identifier)
+    }
+
+    /// The rights a device has now (invites.rs). When the tokens file names its person, the rights it
+    /// gives them, as they are today. When it named them at the invite and no longer does, none: the
+    /// device no longer signs in. Otherwise, for a person only ever invited, the rights the invite gave.
+    pub(crate) fn device_rights(&self, verified: Verified, of_token: bool) -> Option<Verified> {
+        match self.static_person(&verified.identity.token_identifier) {
+            Some(person) => {
+                Some(Verified { is_admin: person.is_admin, workspace_id: person.workspace_id.clone(), ..verified })
+            }
+            None if of_token => None,
+            None => Some(verified),
+        }
     }
 
     /// Who `token` signs in, if anyone: a configured token or WorkOS token, or a browser session's access
@@ -408,6 +458,15 @@ impl RemoteAuth {
         }
         if token.starts_with(session::ACCESS_PREFIX) {
             return self.is_remote().then(|| self.sessions.verify_access(token)).flatten();
+        }
+        // A device token signs in to the API only, never a browser session (`verify_sign_in`): so a revoked
+        // device leaves no session behind.
+        if token.starts_with(invites::DEVICE_PREFIX) {
+            if self.mode != AuthMode::Token {
+                return None;
+            }
+            let (verified, of_token) = self.invites.verify(token)?;
+            return self.device_rights(verified, of_token);
         }
         self.verify_sign_in(token).await
     }
@@ -493,6 +552,8 @@ struct Workos {
     keys: RwLock<Jwks>,
     /// One fetch at a time.
     refresh: tokio::sync::Mutex<()>,
+    #[cfg(feature = "workos-testkit")]
+    fixture_jwks: Option<Vec<u8>>,
 }
 
 /// The keys of a JWKS document this core can use: RSA keys for RS256 and P-256 keys for ES256, each
@@ -529,7 +590,21 @@ fn parse_jwks(body: &[u8]) -> Result<HashMap<String, Key>> {
 }
 
 impl Workos {
+    fn new(config: WorkosConfig) -> Self {
+        Self {
+            config,
+            keys: RwLock::new(Jwks::default()),
+            refresh: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "workos-testkit")]
+            fixture_jwks: None,
+        }
+    }
+
     async fn fetch(&self) -> Result<HashMap<String, Key>> {
+        #[cfg(feature = "workos-testkit")]
+        if let Some(jwks) = &self.fixture_jwks {
+            return parse_jwks(jwks);
+        }
         let url = self.config.jwks_url.clone();
         let response = tokio::time::timeout(Duration::from_secs(10), async {
             let headers = vec![("accept".to_owned(), "application/json".to_owned())];
@@ -614,6 +689,10 @@ impl Workos {
     }
 
     async fn verify(&self, token: &str) -> Result<Verified> {
+        self.verify_with_claims(token).await.map(|(identity, _)| identity)
+    }
+
+    async fn verify_with_claims(&self, token: &str) -> Result<(Verified, Value)> {
         let mut parts = token.split('.');
         let (Some(head), Some(body), Some(sig), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
             bail!("not a JWT");
@@ -639,7 +718,8 @@ impl Workos {
             _ => bail!("alg {alg:?} does not fit key {kid:?}"),
         }
         let claims: Value = serde_json::from_slice(&decode(body)?)?;
-        self.check_claims(&claims, jiff::Timestamp::now().as_second() as f64)
+        let verified = self.check_claims(&claims, jiff::Timestamp::now().as_second() as f64)?;
+        Ok((verified, claims))
     }
 
     fn check_claims(&self, claims: &Value, now: f64) -> Result<Verified> {
@@ -724,9 +804,20 @@ pub(crate) fn caller_from_value(v: &Value) -> Option<Verified> {
     })
 }
 
+/// A bearer with a WorkOS signing algorithm could sign in directly through WorkOS.
+/// The paid gateway only delivers those credentials through its workspace-bound session handoff.
+pub fn has_workos_bearer(headers: &HeaderMap) -> bool {
+    let Some(token) = crate::functions::bearer_token(headers) else { return false };
+    let Some((head, _)) = token.split_once('.') else { return false };
+    let Ok(head) = URL_SAFE_NO_PAD.decode(head) else { return false };
+    let Ok(header) = serde_json::from_slice::<Value>(&head) else { return false };
+    header["alg"].as_str().is_some_and(|alg| ALGORITHMS.contains(&alg))
+}
+
 /// Before every route, in a hosted mode: see the module's documentation.
 pub(crate) async fn layer(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
     req.headers_mut().remove(VERIFIED);
+    req.headers_mut().remove(VERIFIED_DEVICE);
     if let Some(token) = crate::functions::bearer_token(req.headers()) {
         if bool::from(token.as_bytes().ct_eq(app.token.as_bytes())) {
             // Never from outside: the launch token is only ever stood in by this layer.
@@ -738,12 +829,23 @@ pub(crate) async fn layer(State(app): State<Arc<App>>, mut req: Request, next: N
                 req.headers_mut().insert(VERIFIED, caller);
                 req.headers_mut().insert(header::AUTHORIZATION, launch);
             }
+            if token.starts_with(invites::DEVICE_PREFIX) {
+                if let Some(id) = app.remote_auth.invites.id_of(&token).and_then(|id| HeaderValue::from_str(&id).ok()) {
+                    req.headers_mut().insert(VERIFIED_DEVICE, id);
+                }
+                invites::note_use(&app, &token);
+            }
         }
     }
     next.run(req).await
 }
 
 pub(crate) mod authkit;
+pub mod browser;
+pub mod invites;
+#[cfg(feature = "workos-testkit")]
+pub use authkit::{Answer, WorkosApi};
+pub use authkit::{DashboardAuth, DashboardAuthError, DashboardIdentity, CALLBACK};
 pub(crate) mod session;
 pub use session::parse_allowed_origin;
 

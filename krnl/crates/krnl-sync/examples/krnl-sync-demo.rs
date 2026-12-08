@@ -161,7 +161,7 @@ fn open(dir: &Path) -> Result<Profile> {
     std::fs::create_dir_all(dir)?;
     let root = secret_file(&dir.join("device-root"))?;
     let key = secret_file(&dir.join("store-key"))?;
-    let store = Store::open(&dir.join("krnl.db"), &key)?;
+    let store = Store::open_with_legacy_ops(&dir.join("krnl.db"), &key)?;
     Profile::open(dir, DeviceRoot::from_bytes(root), store)
 }
 

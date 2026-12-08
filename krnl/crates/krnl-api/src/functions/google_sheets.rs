@@ -17,7 +17,7 @@ use regex::{Captures, Regex};
 use serde_json::{json, Value};
 use url::Url;
 
-use super::js::{js_len, js_slice, js_trim};
+use super::js::{js_len, js_slice, js_space, js_trim};
 use crate::outbound::{Failure, Outbound, Request, Response};
 
 /// TS: googleSheets.ts:2
@@ -76,11 +76,6 @@ fn out_of_reach() -> AppError {
 // TS: googleSheets.ts:59
 fn too_big() -> AppError {
     bad("This sheet is too big. Export at most 20 MB at a time.")
-}
-
-/// JavaScript's `\s`, which takes in U+FEFF and leaves out U+0085.
-fn js_space(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
 /// `s` without `prefix`, matched as the `i` flag matches ASCII letters.

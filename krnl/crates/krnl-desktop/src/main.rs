@@ -34,10 +34,12 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 mod macos;
 mod menu;
 mod native_auth;
+mod navigation;
 mod remote_homes;
 mod save_file;
 mod startup;
 mod update;
+mod window_drag;
 mod window_theme;
 
 // The window serves exactly one person, the one whose profile this is: a core that signs others in
@@ -89,36 +91,21 @@ fn key_profile() -> Result<String> {
 }
 
 /// The file `DbLock` locks for the database at `db`.
-fn lock_file(db: &Path) -> PathBuf {
-    let mut name = db.as_os_str().to_owned();
-    name.push(".krnl-lock");
-    PathBuf::from(name)
-}
-
-/// The lock on a link's own name, held as long as the app runs.
-struct LinkLock(#[allow(dead_code)] DbLock);
-
 struct Opened {
     /// The database's real path, every link resolved.
     db: PathBuf,
     store: Store,
-    /// Held when the database was named through a link.
-    link: Option<LinkLock>,
 }
 
 /// Opens the database at `given` under its lock, with its key from `keys`.
 fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Opened, Failure> {
     let found = |path: &Path| krnl_keys::real_path(path).at(Step::Find(given.to_owned()));
     // One path for the lock, the key and the store, so two names for one file (a link) share a lock.
-    let db = found(given)?;
+    found(given)?;
     // The lock comes first: two launches at once must not both make a key.
-    let lock = DbLock::take(&db).at(Step::Lock(db.clone()))?;
-    // krnl-serve locks the name it is given (KOB-243), so a link is locked under its own name too.
-    let link = if found(&lock_file(given))? != found(&lock_file(&db))? {
-        Some(LinkLock(DbLock::take(given).at(Step::Lock(given.to_owned()))?))
-    } else {
-        None
-    };
+    let lock = DbLock::take(given).at(Step::Lock(given.to_owned()))?;
+    let db = lock.path().to_owned();
+    lock.check_interrupted().at(Step::Open(db.clone()))?;
     // The key's step checks the files too; a database whose files don't add up fails here instead,
     // so that step fails only for the keychain.
     krnl_keys::database_is_new(&db).at(Step::Files(db.clone()))?;
@@ -128,7 +115,7 @@ fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Ope
         .with_context(|| format!("opening {}", db.display()))
         .at(Step::Open(db.clone()))?;
     tracing::info!(target: "krnl::timing", "database open at {} ms ({})", started.elapsed().as_millis(), db.display());
-    Ok(Opened { db, store, link })
+    Ok(Opened { db, store })
 }
 
 /// The person's name, from the account they are signed in to the computer with.
@@ -155,24 +142,42 @@ fn os_name() -> String {
     user
 }
 
-/// The launch token and window label, injected before any page script on this origin.
+/// The launch token, window label and platform, injected before any page script on this origin. The platform
+/// tells the page whether it draws under a Mac's traffic lights (window_drag.rs).
 fn token_script(origin: &str, token: &str, name: &str, window_label: &str) -> String {
-    let local = serde_json::json!({ "token": token, "name": name, "windowLabel": window_label });
+    let local = serde_json::json!({ "token": token, "name": name, "windowLabel": window_label, "platform": window_drag::PLATFORM });
     format!("if (window.location.origin === {}) {{ Object.defineProperty(window, '__KRNL_LOCAL__', {{ value: Object.freeze({local}), configurable: false }}); }}", serde_json::to_string(origin).unwrap())
 }
 
 fn open_window(app: &tauri::AppHandle, label: &str, origin: &str, script: &str, started: Instant) -> Result<()> {
     let url: tauri::Url = format!("{origin}/").parse()?;
     let allowed = origin.to_owned();
-    WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
         .title("KRNL OS")
         .inner_size(1280.0, 820.0)
         .min_inner_size(380.0, 560.0)
+        // The chrome colour, so the native strip and a resize never flash white before the page paints. The
+        // page keeps it in step with its own theme (hub/src/shell/desktopWindow.ts).
+        .background_color(window_drag::chrome(system_is_dark()));
+    // On a Mac the page draws its own title bar under the traffic lights (spec 4.1).
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let (x, y) = window_drag::TRAFFIC_LIGHTS;
+        builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(x, y))
+    };
+    builder
         .initialization_script(script)
         // The window stays on the core. A link elsewhere is not followed inside it, so no other
         // site ever runs where the launch token is.
         .on_navigation(move |url| {
-            let ok = url.as_str().starts_with(&format!("{allowed}/"));
+            let ok = navigation::allow_navigation(url.as_str(), &allowed, |release| {
+                if !open_github_browser(release) {
+                    tracing::warn!("could not open the desktop release in the system browser");
+                }
+            });
             if !ok {
                 tracing::info!("blocked navigation outside the core");
             }
@@ -189,6 +194,15 @@ fn open_window(app: &tauri::AppHandle, label: &str, origin: &str, script: &str, 
         })
         .build()?;
     Ok(())
+}
+
+/// Whether the system is in dark mode now, for the window's first ground. The page's own theme takes over once it
+/// loads. Elsewhere than a Mac the window keeps its decorations, so dark is the safer guess.
+fn system_is_dark() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::prefers_dark();
+    #[cfg(not(target_os = "macos"))]
+    return true;
 }
 
 fn window_url(origin: &str, path: &str) -> Option<tauri::Url> {
@@ -294,7 +308,7 @@ async fn listen(db: &Path) -> Result<(tokio::net::TcpListener, u16), Failure> {
     Ok((listener, port))
 }
 
-/// Native GitHub opens only fixed github.com destinations selected by krnl-api.
+/// Open a fixed GitHub destination in the system browser.
 fn open_github_browser(url: &'static str) -> bool {
     #[cfg(target_os = "macos")]
     let command = std::process::Command::new("/usr/bin/open").arg(url).status();
@@ -317,7 +331,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         .with_context(|| format!("making {}", data.display()))
         .at(Step::Files(data.clone()))?;
     let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
-    let Opened { db, store, link } = open_database(&given, &KeySource::Keychain { profile: profile.clone() }, started)?;
+    let Opened { db, store } = open_database(&given, &KeySource::Keychain { profile: profile.clone() }, started)?;
     if let Some(file) = arg("--import") {
         let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
         let report = krnl_import::import(&store, Path::new(&file), &email).at(Step::Files(PathBuf::from(&file)))?;
@@ -339,6 +353,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     let origin = format!("http://127.0.0.1:{port}");
     if let Err(error) = window_theme::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable the native window theme");
+    }
+    if let Err(error) = window_drag::allow(&handle, &origin) {
+        tracing::warn!(%error, "could not enable moving the window by its title row");
     }
     if let Err(error) = save_file::install(&handle, &origin) {
         tracing::warn!(%error, "could not enable saving files");
@@ -373,9 +390,6 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     // Kept only now: a failure before this lets go of the core, the database and its locks.
     tauri_app.manage(app);
     tauri_app.manage(core);
-    if let Some(link) = link {
-        tauri_app.manage(link);
-    }
     update::check_in_background(handle);
     Ok(())
 }
@@ -397,6 +411,7 @@ fn main() -> Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             remote_homes::remote_home_save,
+            remote_homes::remote_home_redeem,
             remote_homes::remote_home_forget,
             remote_homes::remote_home_status,
             remote_homes::remote_home_probe,
@@ -431,6 +446,14 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use startup::notice;
+
+    #[test]
+    fn the_launch_script_names_the_platform_and_runs_only_on_the_core() {
+        let script = token_script("http://127.0.0.1:4321", "tok", "Maya", "main-0");
+        assert!(script.starts_with(r#"if (window.location.origin === "http://127.0.0.1:4321")"#));
+        assert!(script.contains(&format!(r#""platform":"{}""#, window_drag::PLATFORM)));
+        assert!(script.contains(r#""windowLabel":"main-0""#));
+    }
 
     #[test]
     fn mcp_handoff_window_navigation_stays_on_the_core() {
@@ -547,6 +570,16 @@ mod tests {
         let (_dir, db) = temp_db("held");
         let _held = open(&db, 2).unwrap();
         assert_eq!(refused(&db, 2).title, "KRNL OS is already open");
+    }
+
+    #[test]
+    fn desktop_refuses_an_interrupted_replacement() {
+        let (_dir, db) = temp_db("interrupted");
+        drop(open(&db, 2).unwrap());
+        let before = std::fs::read(&db).unwrap();
+        std::fs::write(krnl_store::import_sentinel(&db), b"{}").unwrap();
+        assert!(open(&db, 2).is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), before);
     }
 
     #[test]

@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
@@ -37,6 +38,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::rustls::{self, pki_types::ServerName};
 use tokio_rustls::TlsConnector;
 use url::Url;
+use zeroize::Zeroizing;
 
 /// The SHA-256 of an empty payload, as SigV4 names it.
 pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -46,6 +48,8 @@ pub const MULTIPART_THRESHOLD: u64 = 64 * 1024 * 1024;
 pub const PART_BYTES: u64 = 16 * 1024 * 1024;
 /// The longest one exchange with the bucket may take, from connecting to the last byte read.
 const TIMEOUT: Duration = Duration::from_secs(120);
+const FULL_TRANSFER_BYTES_PER_SECOND: u64 = 1024 * 1024;
+const FULL_TRANSFER_CAP: Duration = Duration::from_secs(24 * 60 * 60);
 /// The most a response body read into memory may hold (an error document or a ranged read).
 const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 /// The longest a response body may go without a byte arriving.
@@ -149,6 +153,53 @@ pub struct S3Client {
     pub config: S3Config,
 }
 
+/// Borrowed credentials for signing S3 requests.
+pub struct S3SigningKey<'a> {
+    pub access_key_id: &'a str,
+    pub secret_access_key: &'a str,
+    pub region: &'a str,
+}
+
+impl S3SigningKey<'_> {
+    /// The headers one request to `url` is sent with, signed: Host, the payload's hash, the time,
+    /// `extra`, and Authorization.
+    pub fn signed_headers(
+        &self,
+        method: &str,
+        url: &Url,
+        extra: &[(&str, String)],
+        payload_sha256: &str,
+        amz_date: &str,
+    ) -> Vec<(String, String)> {
+        let (canonical_uri, canonical_query) = (url.path(), url.query().unwrap_or_default());
+        let host = match url.port() {
+            Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
+            None => url.host_str().unwrap_or_default().to_owned(),
+        };
+        let mut headers: Vec<(String, String)> = vec![
+            ("host".into(), host),
+            ("x-amz-content-sha256".into(), payload_sha256.into()),
+            ("x-amz-date".into(), amz_date.into()),
+        ];
+        headers.extend(extra.iter().map(|(n, v)| (n.to_ascii_lowercase(), v.trim().to_owned())));
+        headers.sort();
+        let canonical = canonical_request(method, canonical_uri, canonical_query, &headers, payload_sha256);
+        let names = headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(";");
+        let date = &amz_date[..8];
+        let scope = format!("{date}/{}/s3/aws4_request", self.region);
+        let to_sign = string_to_sign(amz_date, &scope, &canonical);
+        let signature = signature(self.secret_access_key, date, self.region, "s3", &to_sign);
+        headers.push((
+            "authorization".into(),
+            format!(
+                "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={signature}",
+                self.access_key_id
+            ),
+        ));
+        headers
+    }
+}
+
 /// The object store client of each app's database, by the database's path as SQLite names it. A read
 /// that has only the store (storage.rs `read_range`) finds its own app's client here, and only when the
 /// bucket it was asked for is that client's bucket exactly.
@@ -177,6 +228,7 @@ pub fn client_for(db: Option<&Path>, bucket: &str) -> Result<Arc<S3Client>> {
 pub struct Listed {
     pub key: String,
     pub size: u64,
+    pub last_modified: Option<jiff::Timestamp>,
 }
 
 /// An answer from the bucket, read whole.
@@ -237,6 +289,12 @@ pub(crate) fn without_xml_comments(xml: &str) -> Result<String> {
     out.push_str(rest);
     ensure!(!out.contains("<!") && !out.contains("<?"), "an XML answer holds markup an object store never sends");
     Ok(out)
+}
+
+fn listing_xml(xml: &str) -> Result<String> {
+    let xml = xml.trim_start();
+    let body = xml.strip_prefix("<?xml").and_then(|t| t.split_once("?>")).map_or(xml, |(_, after)| after);
+    without_xml_comments(body)
 }
 
 /// A CompleteMultipartUpload answer that says it completed: S3 can answer 200 and then put an error
@@ -401,32 +459,12 @@ impl S3Client {
         payload_sha256: &str,
         amz_date: &str,
     ) -> Vec<(String, String)> {
-        let (canonical_uri, canonical_query) = (url.path(), url.query().unwrap_or_default());
-        let host = match url.port() {
-            Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
-            None => url.host_str().unwrap_or_default().to_owned(),
-        };
-        let mut headers: Vec<(String, String)> = vec![
-            ("host".into(), host),
-            ("x-amz-content-sha256".into(), payload_sha256.into()),
-            ("x-amz-date".into(), amz_date.into()),
-        ];
-        headers.extend(extra.iter().map(|(n, v)| (n.to_ascii_lowercase(), v.trim().to_owned())));
-        headers.sort();
-        let canonical = canonical_request(method, canonical_uri, canonical_query, &headers, payload_sha256);
-        let names = headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(";");
-        let date = &amz_date[..8];
-        let scope = format!("{date}/{}/s3/aws4_request", self.config.region);
-        let to_sign = string_to_sign(amz_date, &scope, &canonical);
-        let signature = signature(&self.config.secret_access_key, date, &self.config.region, "s3", &to_sign);
-        headers.push((
-            "authorization".into(),
-            format!(
-                "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={signature}",
-                self.config.access_key_id
-            ),
-        ));
-        headers
+        S3SigningKey {
+            access_key_id: &self.config.access_key_id,
+            secret_access_key: &self.config.secret_access_key,
+            region: &self.config.region,
+        }
+        .signed_headers(method, url, extra, payload_sha256, amz_date)
     }
 
     fn prepare(
@@ -438,7 +476,9 @@ impl S3Client {
         payload_sha256: &str,
     ) -> Result<(Url, Vec<(String, String)>)> {
         // Only a listing addresses the bucket itself, and it names a prefix inside this one's.
-        let listing = key.is_empty() && query.iter().any(|(k, v)| *k == "list-type" && *v == "2");
+        let listing = method == "GET"
+            && key.is_empty()
+            && query.iter().any(|&(k, v)| matches!((k, v), ("list-type", "2") | ("uploads", "")));
         if !listing {
             self.check_key(key)?;
         }
@@ -472,6 +512,32 @@ impl S3Client {
             return Err(answer.error("upload"));
         }
         Ok(())
+    }
+
+    /// Upload a file with its already computed payload hash, sending one buffer at a time.
+    pub(crate) fn put_file(&self, key: &str, path: &Path, size: u64, sha256: &str) -> Result<()> {
+        let (url, headers) = self.prepare("PUT", key, &[], &[("content-length", size.to_string())], sha256)?;
+        let file = std::fs::File::open(path)?;
+        ensure!(file.metadata()?.len() == size, "the file changed before it was uploaded");
+        blocking(|| async move {
+            // This runtime serves only this exchange. The file is read when hyper asks for bytes.
+            let stream = futures_util::stream::try_unfold((file, size), |(mut file, left)| async move {
+                if left == 0 {
+                    return Ok::<_, std::io::Error>(None);
+                }
+                let mut bytes = vec![0; left.min(64 * 1024) as usize];
+                file.read_exact(&mut bytes)?;
+                let left = left - bytes.len() as u64;
+                Ok(Some((Bytes::from(bytes), (file, left))))
+            });
+            let body = axum::body::Body::from_stream(stream);
+            let response = exchange_body(&url, "PUT", &headers, body).await?;
+            let answer = read_whole(response, 4096).await?;
+            if answer.status / 100 != 2 {
+                return Err(answer.error("upload"));
+            }
+            Ok(())
+        })
     }
 
     /// Start a multipart upload of `key`: its upload id.
@@ -624,7 +690,9 @@ impl S3Client {
     /// through ListObjectsV2 to the end.
     pub fn list(&self, under: &str) -> Result<Vec<Listed>> {
         // `under` ends in a slash; the key check takes it without.
-        self.check_key(under.trim_end_matches('/'))?;
+        if !under.is_empty() || !self.config.prefix.is_empty() {
+            self.check_key(under.trim_end_matches('/'))?;
+        }
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         for _ in 0..10_000 {
@@ -637,16 +705,14 @@ impl S3Client {
                 return Err(answer.error("listing"));
             }
             let text = String::from_utf8_lossy(&answer.body).into_owned();
-            let text = match text.trim_start().strip_prefix("<?xml").and_then(|t| t.split_once("?>")) {
-                Some((_, after)) => without_xml_comments(after)?,
-                None => without_xml_comments(&text)?,
-            };
+            let text = listing_xml(&text)?;
             ensure!(text.contains("<ListBucketResult"), "the object store's listing is not a ListBucketResult");
             for block in xml_blocks(&text, "Contents") {
                 let key = xml_value(block, "Key").context("a listed object had no key")?;
                 let size = xml_value(block, "Size").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+                let last_modified = xml_value(block, "LastModified").and_then(|s| s.trim().parse().ok());
                 ensure!(key.starts_with(under), "the listing named {key:?}, outside {under:?}");
-                out.push(Listed { key, size });
+                out.push(Listed { key, size, last_modified });
             }
             if xml_value(&text, "IsTruncated").as_deref() != Some("true") {
                 return Ok(out);
@@ -656,13 +722,79 @@ impl S3Client {
         bail!("the object store's listing did not end")
     }
 
+    /// Empty a dedicated bucket, or clear a single prefix and its pending multipart uploads.
+    pub fn clear(&self, under: &str) -> Result<()> {
+        if !under.is_empty() || !self.config.prefix.is_empty() {
+            self.check_key(under.trim_end_matches('/'))?;
+        }
+        // Re-list after each page. Aborting uploads first prevents an in-progress
+        // upload from recreating an object after the object inventory is taken.
+        loop {
+            let answer = self.send("GET", "", &[("uploads", ""), ("prefix", under)], &[], Bytes::new())?;
+            ensure!(answer.status == 200, "multipart listing failed: HTTP {}", answer.status);
+            let xml = std::str::from_utf8(&answer.body)?;
+            let xml = listing_xml(xml)?;
+            ensure!(xml.contains("<ListMultipartUploadsResult"), "invalid multipart listing");
+            let mut found = false;
+            for upload in xml_blocks(&xml, "Upload") {
+                let key = xml_value(upload, "Key").context("multipart listing did not name a key")?;
+                let id = xml_value(upload, "UploadId").context("multipart listing did not name an upload")?;
+                ensure!(key.starts_with(under), "multipart listing returned a key outside its prefix");
+                self.check_key(&key)?;
+                self.abort_multipart(&key, &id)?;
+                found = true;
+            }
+            if !found {
+                ensure!(xml_value(&xml, "IsTruncated").as_deref() != Some("true"), "empty truncated listing");
+                break;
+            }
+        }
+        for object in self.list(under)? {
+            self.check_key(&object.key)?;
+            self.delete(&object.key)?;
+        }
+        ensure!(self.list(under)?.is_empty(), "objects remain after deletion");
+        Ok(())
+    }
+
     /// The bytes `start..=end` of `key`, an object this core recorded as `size` bytes, as a body that
     /// streams them as they arrive, for a download. An answer for an object of another size is refused;
     /// a body that stalls for `IDLE`, takes longer than `TIMEOUT` in all, or ends short ends the download
     /// with an error. Runs on the caller's runtime.
     pub async fn stream_range(&self, key: &str, start: u64, end: u64, size: u64) -> Result<axum::body::Body> {
+        let (body, _) = self.stream_range_response(key, start, end, size, false).await?;
+        Ok(body)
+    }
+
+    /// Stream a complete export with a size-scaled transfer deadline.
+    pub async fn stream_object(&self, key: &str, size: u64) -> Result<axum::body::Body> {
+        ensure!(size > 0, "empty export object");
+        let (body, _) = self.stream_range_response(key, 0, size - 1, size, true).await?;
+        Ok(body)
+    }
+
+    /// Backup transfer starting at `start`. A store may send the full object on the first request.
+    pub(crate) async fn stream_backup_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+        size: u64,
+    ) -> Result<(axum::body::Body, u64)> {
+        self.stream_range_response(key, start, end, size, true).await
+    }
+
+    async fn stream_range_response(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+        size: u64,
+        accept_full: bool,
+    ) -> Result<(axum::body::Body, u64)> {
         let (url, headers) =
             self.prepare("GET", key, &[], &[("range", format!("bytes={start}-{end}"))], EMPTY_SHA256)?;
+        let started = tokio::time::Instant::now();
         let response = tokio::time::timeout(TIMEOUT, exchange(&url, "GET", &headers, Bytes::new()))
             .await
             .map_err(|_| anyhow::anyhow!("the object store did not answer in time"))??;
@@ -670,7 +802,19 @@ impl S3Client {
             206 => {
                 let range = response.headers().get("content-range").and_then(|v| v.to_str().ok());
                 check_content_range(range, start, end, None, Some(size))?;
-                Ok(timed_body(response.into_body(), end - start + 1, IDLE, TIMEOUT))
+                let expected = end - start + 1;
+                let remaining = if accept_full && expected == size {
+                    backup_range_timeout(start, size).saturating_sub(started.elapsed())
+                } else if accept_full {
+                    TIMEOUT.saturating_sub(started.elapsed())
+                } else {
+                    TIMEOUT
+                };
+                Ok((timed_body(response.into_body(), expected, IDLE, remaining), expected))
+            }
+            200 if accept_full && start == 0 => {
+                let remaining = backup_range_timeout(start, size).saturating_sub(started.elapsed());
+                Ok((timed_body(response.into_body(), size, IDLE, remaining), size))
             }
             404 => Err(krnl_core::AppError::app("not_found", "File removed during download").into()),
             _ => Err(read_whole(response, 4096).await?.error("download")),
@@ -678,41 +822,59 @@ impl S3Client {
     }
 }
 
-/// `incoming` as a body that fails when no frame arrives for `idle`, when the whole of it takes longer
+/// The initial backup GET may return the entire object. Allow one second per MiB on top of the
+/// usual response budget, up to one day, while still requiring regular progress.
+pub(crate) fn backup_range_timeout(start: u64, size: u64) -> Duration {
+    if start == 0 {
+        (TIMEOUT + Duration::from_secs(size.div_ceil(FULL_TRANSFER_BYTES_PER_SECOND))).min(FULL_TRANSFER_CAP)
+    } else {
+        TIMEOUT
+    }
+}
+
+/// `incoming` as a body that fails when no bytes arrive for `idle`, when the whole of it takes longer
 /// than `overall`, or when it ends having sent other than `expected` bytes.
-pub(crate) fn timed_body(incoming: Incoming, expected: u64, idle: Duration, overall: Duration) -> axum::body::Body {
+pub(crate) fn timed_body<B>(incoming: B, expected: u64, idle: Duration, overall: Duration) -> axum::body::Body
+where
+    B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     use std::io::{Error, ErrorKind};
-    let deadline = tokio::time::Instant::now() + overall;
-    let stream = futures_util::stream::unfold((incoming, 0u64, false), move |(mut body, seen, done)| async move {
-        if done {
-            return None;
-        }
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let next = tokio::time::timeout(idle.min(left), body.frame()).await;
-        match next {
-            Err(_) => Some((
-                Err(Error::new(ErrorKind::TimedOut, "the object store stopped sending the file")),
-                (body, seen, true),
-            )),
-            Ok(None) if seen == expected => None,
-            Ok(None) => Some((
-                Err(Error::new(ErrorKind::UnexpectedEof, "the object store sent less than the file")),
-                (body, seen, true),
-            )),
-            Ok(Some(Err(e))) => Some((Err(Error::other(e)), (body, seen, true))),
-            Ok(Some(Ok(frame))) => {
-                let data = frame.into_data().unwrap_or_default();
-                let seen = seen + data.len() as u64;
-                if seen > expected {
-                    return Some((
-                        Err(Error::new(ErrorKind::InvalidData, "the object store sent more than the file")),
-                        (body, seen, true),
-                    ));
-                }
-                Some((Ok(data), (body, seen, false)))
+    let started = tokio::time::Instant::now();
+    let deadline = started + overall;
+    let stream = futures_util::stream::unfold(
+        (incoming, 0u64, false, started + idle),
+        move |(mut body, seen, done, progress)| async move {
+            if done {
+                return None;
             }
-        }
-    });
+            let next = tokio::time::timeout_at(deadline.min(progress), body.frame()).await;
+            match next {
+                Err(_) => Some((
+                    Err(Error::new(ErrorKind::TimedOut, "the object store stopped sending the file")),
+                    (body, seen, true, progress),
+                )),
+                Ok(None) if seen == expected => None,
+                Ok(None) => Some((
+                    Err(Error::new(ErrorKind::UnexpectedEof, "the object store sent less than the file")),
+                    (body, seen, true, progress),
+                )),
+                Ok(Some(Err(e))) => Some((Err(Error::other(e)), (body, seen, true, progress))),
+                Ok(Some(Ok(frame))) => {
+                    let data = frame.into_data().unwrap_or_default();
+                    let seen = seen + data.len() as u64;
+                    if seen > expected {
+                        return Some((
+                            Err(Error::new(ErrorKind::InvalidData, "the object store sent more than the file")),
+                            (body, seen, true, progress),
+                        ));
+                    }
+                    let progress = if data.is_empty() { progress } else { tokio::time::Instant::now() + idle };
+                    Some((Ok(data), (body, seen, false, progress)))
+                }
+            }
+        },
+    );
     axum::body::Body::from_stream(stream)
 }
 
@@ -772,10 +934,11 @@ fn hmac(key: &[u8], data: &str) -> Vec<u8> {
 
 /// The signature of `string_to_sign` with the key SigV4 derives from the secret for `date` (YYYYMMDD).
 pub fn signature(secret: &str, date: &str, region: &str, service: &str, string_to_sign: &str) -> String {
-    let key = hmac(format!("AWS4{secret}").as_bytes(), date);
-    let key = hmac(&key, region);
-    let key = hmac(&key, service);
-    let key = hmac(&key, "aws4_request");
+    let prefixed = Zeroizing::new(format!("AWS4{secret}"));
+    let key = Zeroizing::new(hmac(prefixed.as_bytes(), date));
+    let key = Zeroizing::new(hmac(&key, region));
+    let key = Zeroizing::new(hmac(&key, service));
+    let key = Zeroizing::new(hmac(&key, "aws4_request"));
     hex::encode(hmac(&key, string_to_sign))
 }
 
@@ -800,12 +963,21 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<T>>,
 {
+    blocking_with_timeout(TIMEOUT, work)
+}
+
+pub(crate) fn blocking_with_timeout<T, F, Fut>(timeout: Duration, work: F) -> Result<T>
+where
+    T: Send,
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<T>>,
+{
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
                 let out = runtime.block_on(async {
-                    tokio::time::timeout(TIMEOUT, work())
+                    tokio::time::timeout(timeout, work())
                         .await
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("the remote service did not answer in time")))
                 });
@@ -824,6 +996,19 @@ pub(crate) async fn exchange(
     headers: &[(String, String)],
     body: Bytes,
 ) -> Result<hyper::Response<Incoming>> {
+    exchange_body(url, method, headers, Full::new(body)).await
+}
+
+async fn exchange_body<B>(
+    url: &Url,
+    method: &str,
+    headers: &[(String, String)],
+    body: B,
+) -> Result<hyper::Response<Incoming>>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let host = url.host_str().context("no host in URL")?.trim_start_matches('[').trim_end_matches(']').to_owned();
     let port = url.port_or_known_default().context("no port for URL")?;
     let tcp =
@@ -846,10 +1031,12 @@ pub(crate) async fn exchange(
         };
         builder = builder.header("host", authority);
     }
-    if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("content-length")) && !body.is_empty() {
-        builder = builder.header("content-length", body.len());
+    if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("content-length")) {
+        if let Some(size) = body.size_hint().exact().filter(|&size| size != 0) {
+            builder = builder.header("content-length", size);
+        }
     }
-    let request = builder.body(Full::new(body))?;
+    let request = builder.body(body)?;
     match url.scheme() {
         "https" => {
             let name = ServerName::try_from(host.trim_end_matches('.').to_owned())?;

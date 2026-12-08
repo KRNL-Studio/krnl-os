@@ -22,8 +22,15 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
 const GATES = { G0: 'Build', G1: 'Parity', G2: 'Tests', G3: 'Live' };
+const CORE_LINKER_TRIAL = 'Core CI mold trial';
 // The jobs G0 needs from .github/workflows/krnl-ci.yml, by name. A renamed job shows as missing.
-const CORE_JOBS = ['core (fmt, clippy, test)', 'desktop shell (clippy)', 'mac (build, test)', 'windows (check)'];
+const CORE_JOBS = [
+  'core checks (fmt, clippy)',
+  'core tests',
+  'desktop shell (clippy)',
+  'mac (build, test)',
+  'windows (check)',
+];
 // Files in krnl/tools/side-by-side/ that are not module scripts.
 const HARNESS_CODE = new Set(['lib', 'run', 'setup']);
 
@@ -132,7 +139,7 @@ function g0() {
   if (!core && !hub) return { status: 'yes', lines: ['Nothing in krnl/ or hub/ changed, so there is nothing to build.'] };
   const runs = api(`repos/${repo}/actions/runs?head_sha=${head}&per_page=100`).workflow_runs;
   const parts = [];
-  if (core) parts.push(workflow(runs, 'Core CI', CORE_JOBS));
+  if (core) parts.push(workflow(runs.filter((run) => run.display_title !== CORE_LINKER_TRIAL), 'Core CI', CORE_JOBS));
   if (hub) parts.push(workflow(runs, 'Hub CI', null));
   return { status: worst(parts.map((p) => p.status)), lines: parts.flatMap((p) => p.lines) };
 }

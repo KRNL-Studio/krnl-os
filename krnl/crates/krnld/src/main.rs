@@ -432,14 +432,16 @@ mod unix {
                 }
                 // Older updaters hand off to the new binary with both paths from the plist.
                 // Keep that definition and restart even on the first update to this version.
-                let update_handoff = cfg!(target_os = "macos")
+                let update_handoff = !force
+                    && cfg!(target_os = "macos")
                     && a.flag("--socket").is_some()
                     && a.flag("--state").is_some()
                     && s.installed()?.is_some_and(|d| d.program == s.program && d.args == s.args);
                 let s = if update_handoff { s } else { s.with_terminal_path() };
-                let unchanged = cfg!(target_os = "macos") && (update_handoff || s.launchd_install_is_noop()?);
+                let unchanged =
+                    !force && cfg!(target_os = "macos") && (update_handoff || s.launchd_install_is_noop()?);
                 // The SSH installer also puts a binary at the stable program path.
-                let restart = force || update_handoff || std::env::var("KRNLD_RESTART_SERVICE").as_deref() == Ok("1");
+                let restart = update_handoff || std::env::var("KRNLD_RESTART_SERVICE").as_deref() == Ok("1");
                 if unchanged && !restart {
                     return wait_for_service(&s, &dirs.socket, None).await;
                 }
@@ -457,7 +459,7 @@ mod unix {
                     print_notes(note);
                     previous
                 } else {
-                    print_notes(s.install()?);
+                    print_notes(s.install(force)?);
                     None
                 };
                 wait_for_service(&s, &dirs.socket, previous).await

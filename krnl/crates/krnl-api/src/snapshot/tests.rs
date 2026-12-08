@@ -27,8 +27,8 @@ const LIVE_KEY: [u8; 32] = [6; 32];
 thread_local! {
     /// Makes the next install on this thread fail just before its rename into place.
     pub(crate) static FAIL_INSTALL_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Makes the next install on this thread fail just after its rename into place.
-    pub(crate) static FAIL_INSTALL_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Makes the next install on this thread fail when syncing its rename.
+    pub(crate) static FAIL_INSTALL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Every table's rows, hashed in rowid order, read with a connection of its own.
@@ -116,7 +116,8 @@ fn calls(kind: &str, path: &str, args: Value) -> Value {
 
 #[tokio::test]
 async fn a_fenced_workspace_moves_whole_and_takes_no_writes_meanwhile() {
-    let w = World::new("snapshot-move");
+    let mut w = World::new("snapshot-move");
+    Arc::get_mut(&mut w.app).unwrap().store.stop_recording_legacy_ops().unwrap();
     w.app.install_maintenance(LIVE_KEY).unwrap();
     let live = w.app.store.path().to_owned();
     let doc = w.put(
@@ -464,29 +465,6 @@ fn a_checkpoint_that_cannot_finish_stops_the_import() {
 }
 
 #[test]
-fn an_install_that_fails_its_check_puts_the_old_database_back() {
-    let dir = scratch("rollback");
-    let dir = dir.path();
-    let target = dir.join("live.db");
-    let store = Store::open(&target, &LIVE_KEY).unwrap();
-    store.write(|w| w.insert(Table::Users, crate::functions::fields(json!({ "name": "Live" }))).map(|_| ())).unwrap();
-    drop(store);
-    let live = fingerprint(&target, &LIVE_KEY);
-    // A staged file that will not open with the target's key, as if it were damaged on the way in.
-    let staged = private_file(&target, "importing").unwrap();
-    fs::write(&staged, b"SQLite format 3\0 but not really").unwrap();
-    let err = install(&target, &staged, &LIVE_KEY, true).unwrap_err();
-    assert!(format!("{err:#}").contains("rolled back"), "{err:#}");
-    assert_eq!(fingerprint(&target, &LIVE_KEY), live);
-    let replaced: Vec<_> = fs::read_dir(dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().contains("replaced-"))
-        .collect();
-    assert!(replaced.is_empty(), "the rollback left a copy behind");
-}
-
-#[test]
 fn a_failed_open_keeps_the_destination_locked_during_rollback() {
     let dir = scratch("rollback-lock");
     let target = dir.path().join("fresh.db");
@@ -496,7 +474,7 @@ fn a_failed_open_keeps_the_destination_locked_during_rollback() {
     open_keyed(&staged, &LIVE_KEY, read_write()).unwrap().execute_batch("pragma user_version = 2147483647").unwrap();
     let (target, lock) = lock_destination(&target).unwrap();
     let installed = install(&target, &staged, &LIVE_KEY, false).unwrap();
-    let (lock, err) = Store::try_open_locked(lock, &target, &LIVE_KEY).err().unwrap();
+    let (lock, err) = installed.open(lock, &LIVE_KEY, false).err().unwrap();
     assert!(err.to_string().contains(krnl_store::WRITTEN_BY_NEWER), "{err:#}");
     assert!(DbLock::take(&target).is_err(), "the open error released the lock");
     installed.roll_back();
@@ -930,7 +908,7 @@ fn an_export_or_import_missing_a_listed_files_bytes_is_refused() {
     let (format, _) = stage(&bundle, &staged, u64::MAX).unwrap();
     sql(&staged, "delete from fileChunks where id = ?1", [&key]);
     sql(&staged, "delete from _snapshotBlobs where key = ?1", [&key]);
-    let err = prepare(&staged, &LIVE_KEY, format, &Pointers::None, None).unwrap_err();
+    let err = prepare(&staged, &LIVE_KEY, format, &Pointers::None, None, false).unwrap_err();
     assert!(format!("{err:#}").contains("missing a stored file's bytes"), "{err:#}");
     // The bundle as exported imports, its file whole.
     let info = import(&bundle, &dir.join("whole-in.db"), &LIVE_KEY, im(None, false)).unwrap();
@@ -962,6 +940,10 @@ fn an_export_onto_the_database_or_a_file_beside_it_is_refused_even_with_force() 
     let err = export(&db, &LIVE_KEY, &link, ExportOptions { force: true, ..ex(None) }).unwrap_err();
     assert!(format!("{err:#}").contains("the database being exported"), "{err:#}");
     assert_eq!(fingerprint(&db, &LIVE_KEY), before, "the source database changed");
+    let aside = dir.join("hard-linked-source.krnl");
+    let err = export(&db, &LIVE_KEY, &aside, ex(None)).unwrap_err();
+    assert!(format!("{err:#}").contains("multiple hard links"), "{err:#}");
+    fs::remove_file(&link).unwrap();
     // The database named through a symbolic link: the files named after the link (its `.krnl-lock`,
     // and an import's `.importing`) and those named after its target are all refused.
     #[cfg(unix)]
@@ -1037,7 +1019,7 @@ fn a_forced_import_cut_short_at_any_step_leaves_the_old_database_and_no_sentinel
     store.write(|w| w.insert(Table::Users, crate::functions::fields(json!({ "name": "Live" }))).map(|_| ())).unwrap();
     drop(store);
     let live = fingerprint(&target, &LIVE_KEY);
-    for (step, flag) in [("before the rename", &FAIL_INSTALL_RENAME), ("after the rename", &FAIL_INSTALL_CHECK)] {
+    for (step, flag) in [("before the rename", &FAIL_INSTALL_RENAME), ("after the rename", &FAIL_INSTALL_SYNC)] {
         flag.with(|f| f.set(true));
         let err = import(&bundle, &target, &LIVE_KEY, im(None, true)).unwrap_err();
         assert!(format!("{err:#}").contains("rolled back"), "{step}: {err:#}");
@@ -1170,7 +1152,7 @@ fn a_snapshot_whose_parts_are_not_the_width_a_download_reads_is_refused() {
             at += len;
         }
         assert_eq!(at, bytes.len());
-        prepare(&staged, &LIVE_KEY, format, &Pointers::None, None)
+        prepare(&staged, &LIVE_KEY, format, &Pointers::None, None, false)
     };
     let small: Vec<u8> = (0..5000).map(|i| (i % 241) as u8).collect();
     let err = rechunk("split", &small, &[2500, 2500]).unwrap_err();
@@ -1182,4 +1164,30 @@ fn a_snapshot_whose_parts_are_not_the_width_a_download_reads_is_refused() {
     assert!(format!("{err:#}").contains("width"), "{err:#}");
     // Split where a download reads them, it is taken.
     rechunk("even", &large, &[width, 10]).unwrap();
+}
+
+#[test]
+fn portable_capacity_counts_reservations_until_the_export_releases_them() {
+    let reserved = AtomicU64::new(0);
+    let free = || Some(EXPORT_SCRATCH_HEADROOM + 100);
+    let mut first = ScratchReservation { reserved: &reserved, bytes: 0 };
+    first.grow(60, free).unwrap();
+
+    let mut second = ScratchReservation { reserved: &reserved, bytes: 0 };
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                assert!(second.grow(60, free).is_err());
+                second.grow(40, free).unwrap();
+            })
+            .join()
+            .unwrap();
+    });
+    assert_eq!(reserved.load(Ordering::Relaxed), 100);
+    drop(first);
+    second.grow(60, free).unwrap();
+    drop(second);
+    assert_eq!(reserved.load(Ordering::Relaxed), 0);
+    let mut below_floor = ScratchReservation { reserved: &reserved, bytes: 0 };
+    assert!(below_floor.grow(0, || Some(EXPORT_SCRATCH_HEADROOM - 1)).is_err());
 }

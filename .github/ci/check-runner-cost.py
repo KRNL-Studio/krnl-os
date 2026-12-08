@@ -9,10 +9,15 @@ import yaml
 
 LINUX_LABELS = {"krnl-2204", "krnl-2404", "krnl-2604", "krnl-linux"}
 HOSTED_LINUX = {"backup.yml": {"backup", "restore-check"}, "uptime.yml": {"uptime"}}
+# Boat (boat.dev) VMs, a paid third-party runner the owner approved on 5 December 2026. Only the
+# plain `boat` label (4 vCPU, 8 GB), and only in these pull request workflows: never a release.
+BOAT = "boat"
+BOAT_WORKFLOWS = {"hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml", "side-by-side.yml"}
 HOSTED_DESKTOP = {"macos-15", "macos-15-intel", "windows-2025"}
 SCHEDULES = {
     "backup.yml": {"17 2 * * *", "47 3 1 * *"},
     "hub-ci.yml": {"47 18 * * *"},
+    "krnl-ci.yml": {"23 19 * * *"},
     "krnl-smoke.yml": {"0 21 * * *"},
     "side-by-side.yml": {"47 22 * * *"},
 }
@@ -107,6 +112,8 @@ def validate(filename, text):
             if not isinstance(timeout, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", timeout) or int(timeout) > 120:
                 errors.append(f"{job_id}: krnl-mac requires a timeout of 1 to 120 minutes")
         elif runner == "ubuntu-latest" and job_id in HOSTED_LINUX.get(filename, ()):
+            continue
+        elif runner == BOAT and filename in BOAT_WORKFLOWS:
             continue
         elif isinstance(runner, str) and runner in HOSTED_DESKTOP:
             condition = job.get("if", "")

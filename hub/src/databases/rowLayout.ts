@@ -4,7 +4,7 @@ export const ROW_HEIGHT = 36;
 /** A row whose title wraps to two lines. */
 export const TWO_LINE_ROW_HEIGHT = 50;
 export const TITLE_LINE_HEIGHT = 17;
-export const HEADER_HEIGHT = 34;
+export const HEADER_HEIGHT = 32;
 /** Room kept at the end of a title cell. The hover controls (Open and the row menu) sit over the text. */
 export const TITLE_RESERVED = 12;
 /** Indent per level of the subitem tree, plus the width of the expand control. */
@@ -12,7 +12,7 @@ export const TREE_INDENT = 20;
 export const TREE_CONTROL_WIDTH = 24;
 /** The row checkbox sits at the start of every title cell. */
 export const CHECK_GUTTER = 30;
-export const CHECK_SIZE = 14;
+export const CHECK_SIZE = 16;
 export const NAME_COLUMN_WIDTH = 240;
 export const COLUMN_WIDTH = 160;
 /** Option pills and relation chips inside a cell: Badge's height (h-5). */

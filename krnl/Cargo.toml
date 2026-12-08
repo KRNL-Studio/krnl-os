@@ -3,13 +3,13 @@
 # same /api/rpc protocol it uses with today's TypeScript backend. See README.md.
 [workspace]
 resolver = "2"
-members = ["crates/krnl-core", "crates/krnl-store", "crates/krnl-keys", "crates/krnl-identity", "crates/krnl-sync", "crates/krnl-api", "crates/krnl-mcp", "crates/krnl-desktop", "crates/krnl-import", "crates/krnld", "crates/krnl-docs"]
+members = ["crates/krnl-core", "crates/krnl-store", "crates/krnl-keys", "crates/krnl-identity", "crates/krnl-sync", "crates/krnl-api", "crates/krnl-mcp", "crates/krnl-desktop", "crates/krnl-import", "crates/krnld", "crates/krnl-docs", "crates/krnl-cloud"]
 
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
 publish = false
-license = "UNLICENSED"
+license = "FSL-1.1-ALv2"
 
 [workspace.dependencies]
 krnl-core = { path = "crates/krnl-core" }
@@ -24,7 +24,8 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
-rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
+# SQLCipher 4.14 includes the SQLite WAL-reset fix and supports pager writes for restore.
+rusqlite = { version = "0.40.2", features = ["bundled-sqlcipher", "fallible_uint"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
 axum = { version = "0.8", features = ["ws"] }
 # A websocket client on the version axum's server already uses: krnld's live client, and tests.

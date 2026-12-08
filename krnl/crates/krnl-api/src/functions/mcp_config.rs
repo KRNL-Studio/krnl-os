@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use regex::Regex;
 use url::Url;
 
-use super::js::js_len;
+use super::js::{js_len, js_space};
 
 /// Where mcpConfig.ts reads `process.env`.
 pub(crate) type Env = dyn Fn(&str) -> Option<String> + Send + Sync;
@@ -64,11 +64,6 @@ pub(crate) fn process_env(name: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) fn process_env(name: &str) -> Option<String> {
     (name == "ATLAS_PUBLIC_URL").then(|| "https://atlas.test".to_owned())
-}
-
-/// JavaScript's `\s`: Rust's whitespace with U+FEFF and without U+0085.
-fn js_space(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
 /// OAuth's issuer and audience come from deployment configuration, never a request. The error is the

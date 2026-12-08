@@ -109,7 +109,7 @@ mod tests {
         for already_normalized in [false, true] {
             let (_path_dir, path) = crate::temp_db("upgrade-sync-journal");
             let key = [3u8; 32];
-            let old = crate::Store::open(&path, &key).unwrap();
+            let old = crate::Store::open_with_legacy_ops(&path, &key).unwrap();
             let row_id = "zx700000000000000000000000000khk";
             let created = "0000000000001-000000-0000000000000002";
             let whole = "0000000000001-000001-0000000000000002";
@@ -150,7 +150,7 @@ mod tests {
 
             let mut migration_times = None;
             for _ in 0..2 {
-                let store = crate::Store::open(&path, &key).unwrap();
+                let store = crate::Store::open_with_legacy_ops(&path, &key).unwrap();
                 assert_eq!(store.ops_since(0, 10).unwrap(), history);
                 store
                     .read(|r| {
@@ -197,7 +197,7 @@ mod tests {
     fn journal_records_a_required_migration_for_older_readers() {
         let (_path_dir, path) = crate::temp_db("sync-journal-reader-floor");
         let key = [3u8; 32];
-        let store = crate::Store::open(&path, &key).unwrap();
+        let store = crate::Store::open_with_legacy_ops(&path, &key).unwrap();
         store
             .write(|w| {
                 // The previous reader runs the same unknown-name check, without this name in its
@@ -213,14 +213,14 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        let error = crate::Store::open(&path, &key).err().expect("old reader accepted a newer journal");
+        let error = crate::Store::open_with_legacy_ops(&path, &key).err().expect("old reader accepted a newer journal");
         assert!(error.to_string().starts_with(crate::WRITTEN_BY_NEWER), "{error}");
         assert!(error.to_string().contains("slice/999-sync-journal-required"), "{error}");
     }
 
     #[test]
     fn normalization_does_not_rewrite_a_literal_escape() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::open_sqlite(std::path::Path::new(":memory:"), Default::default()).unwrap();
         conn.execute_batch(
             "create table docs (id text primary key, doc text);
              create table updated (id text);
@@ -247,7 +247,7 @@ mod tests {
     fn a_profile_with_an_unparsable_document_still_opens() {
         let (_path_dir, path) = crate::temp_db("normalize-damaged-document");
         let key = [3u8; 32];
-        let store = crate::Store::open(&path, &key).unwrap();
+        let store = crate::Store::open_with_legacy_ops(&path, &key).unwrap();
         let damaged = r#"{"text":"a\u0000b","#;
         let valid = json!({"text": "a\0b"}).to_string();
         store
@@ -259,7 +259,7 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        let store = crate::Store::open(&path, &key).unwrap();
+        let store = crate::Store::open_with_legacy_ops(&path, &key).unwrap();
         store
             .read(|r| {
                 let mut doc = r.conn().prepare("select doc from workspaces where id = ?1")?;
@@ -274,7 +274,7 @@ mod tests {
     fn a_profile_with_a_normalization_collision_keeps_both_rows() {
         let (_path_dir, path) = crate::temp_db("normalize-index-collision");
         let key = [3u8; 32];
-        let store = crate::Store::open(&path, &key).unwrap();
+        let store = crate::Store::open_with_legacy_ops(&path, &key).unwrap();
         let canonical = json!({"tokenIdentifier": "ab", "userId": "existing"}).to_string();
         let colliding = json!({"tokenIdentifier": "a\0b", "userId": "legacy"}).to_string();
         let cleanable = json!({"tokenIdentifier": "c\0d"}).to_string();
@@ -289,7 +289,7 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        let store = crate::Store::open(&path, &key).unwrap();
+        let store = crate::Store::open_with_legacy_ops(&path, &key).unwrap();
         store
             .read(|r| {
                 let mut doc = r.conn().prepare("select doc from deviceSignIns where id = ?1")?;

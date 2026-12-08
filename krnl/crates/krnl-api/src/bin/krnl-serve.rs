@@ -17,9 +17,19 @@
 //!   krnl-serve backup restore --db PATH (--keychain PROFILE | --key-hex HEX) [--force] [--backup-key KEY]
 //!              [--max-import-bytes N]
 //!   krnl-serve backup list
+//!   krnl-serve maintenance confirm-single-writer --db PATH (--keychain PROFILE | --key-hex HEX)
+//!   krnl-serve maintenance prune-ops --db PATH --confirm-single-writer (--keychain PROFILE | --key-hex HEX)
+//!   krnl-serve maintenance vacuum --db PATH (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve auth sign-ins --db PATH (--keychain PROFILE | --key-hex HEX)
 //!   krnl-serve auth rebind-owner --db PATH (--keychain PROFILE | --key-hex HEX) --from FROM|auto --to TO
-//!   krnl-serve auth rebind --db PATH (--keychain PROFILE | --key-hex HEX) --email EMAIL --to TO
+//!   krnl-serve auth rebind --db PATH (--keychain PROFILE | --key-hex HEX) --email EMAIL --to TO [--also]
+//!   krnl-serve inbox import --db PATH (--keychain PROFILE | --key-hex HEX) --in FILE
+//!   krnl-serve invite create [--server URL] [--host HOST] (--email E | --id ID) [--name N] [--admin]
+//!              [--expires-in-secs N] [--note TEXT]
+//!   krnl-serve invite list [--server URL] [--host HOST]
+//!   krnl-serve invite withdraw ID [--server URL] [--host HOST]
+//!   krnl-serve devices list [--server URL] [--host HOST]
+//!   krnl-serve devices revoke ID [--server URL] [--host HOST]
 //!
 //! (`snapshot-export` and `snapshot-import` are the same as `snapshot export` and `snapshot import`.)
 //!
@@ -37,8 +47,10 @@
 //! KRNL_WORKOS_API_KEY (no flag: a flag shows in the process list), KRNL_ADMIN_TOKEN, KRNL_CORS_ORIGINS and
 //! KRNL_ALLOWED_HOSTS (comma separated), KRNL_BACKUP_INTERVAL_SECS, KRNL_BACKUP_RETAIN,
 //! KRNL_BLOB_DELETE_GRACE_SECS, KRNL_MAX_IMPORT_BYTES, KRNL_SHUTDOWN_GRACE_SECS, KRNL_TRUST_PROXY (1),
-//! KRNL_TRUST_PROXY_HEADER, KRNL_TRUSTED_PROXIES (comma separated), KRNL_INIT (1), KRNL_RESTORE (1), KRNL_WORKOS_ALLOWED_ORIGIN, KRNL_BACKUP_KEY, and the object store's KRNL_BLOB_BACKEND and KRNL_S3_*
+//! KRNL_TRUST_PROXY_HEADER, KRNL_TRUSTED_PROXIES (comma separated), KRNL_INIT (1), KRNL_RESTORE (1), KRNL_WORKOS_ALLOWED_ORIGIN, KRNL_BACKUP_KEY, KRNL_CLOUD_WORKSPACE_ID, and the object store's KRNL_BLOB_BACKEND and KRNL_S3_*
 //! (storage_s3.rs).
+//! The server defaults to two Tokio workers and up to 16 blocking threads. Set KRNL_WORKER_THREADS or
+//! TOKIO_WORKER_THREADS to change the worker count, and KRNL_MAX_BLOCKING_THREADS for the blocking pool.
 //!
 //! `--workos-client-id` (with KRNL_WORKOS_API_KEY) has a WorkOS core sign browsers in itself, with WorkOS
 //! AuthKit (remote_auth/authkit.rs): `/auth/sign-in` goes to WorkOS, which comes back to the redirect URI
@@ -49,7 +61,8 @@
 //! `auth rebind` gives the one person with `--email` the sign-in `--to` (`workos|<user id>`, `token|<id>`
 //! or `local`), for an account WorkOS cannot match by itself. A WorkOS sign-in no one is bound to yet is
 //! given, when WorkOS says its email is verified, to the one member here with that email and no WorkOS
-//! sign-in, without this (snapshot.rs `bind_by_verified_email`).
+//! sign-in, without this (snapshot.rs `bind_by_verified_email`). With the core stopped, `--also` adds
+//! an unused `workos|<user id>` to an active member's sign-ins and keeps the existing ones.
 //!
 //! A hosted core refuses to start when its database is missing (a new or unmounted volume) rather than
 //! make an empty workspace: restore a backup or import an export first, or pass `--init` (KRNL_INIT=1)
@@ -67,6 +80,16 @@
 //! (`POST /auth/session`) across origins; it must be on the same site as this core for the cookie to
 //! stick.
 //!
+//! `invite` and `devices` talk to a token core that is running (`--auth-mode token`), with KRNL_ADMIN_TOKEN
+//! from the environment (never a flag: a flag shows in the process list). `invite create` makes a one-use
+//! invite for a person and prints its code and, when the server knows its public origin, its link, for
+//! the desktop's Add home dialog. The code is shown once. `devices revoke` signs one device out
+//! (remote_auth/invites.rs). The server is `--server` (KRNL_SERVER_URL), else this machine at
+//! `--listen`'s port (KRNL_LISTEN). The request names `--host`, else the public origin's host
+//! (KRNL_PUBLIC_ORIGIN), else the first allowed host (KRNL_ALLOWED_HOSTS), so a server that keeps to its
+//! own name answers. A server with KRNL_ADMIN_TOKEN may start with no static tokens at all, and invite
+//! everyone.
+//!
 //! `backup restore` restores `--backup-key` (one `backup list` names), or else the newest verified backup
 //! that passes every check, passing over a damaged one for the next older.
 //!
@@ -81,13 +104,14 @@
 //! KRNL_SHUTDOWN_GRACE_SECS (10), and only then folds the WAL into the database file.
 
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use krnl_api::backup::BackupConfig;
-use krnl_api::hosted::{Cors, TrustProxy};
+use krnl_api::hosted::{provisioning, Cors, TrustProxy};
 use krnl_api::remote_auth::{AuthKitConfig, AuthMode, RemoteAuth, WorkosConfig};
 use krnl_api::snapshot::{ExportOptions, ImportOptions, Rebind};
 use krnl_api::storage_s3::{S3Client, S3Config};
@@ -122,6 +146,29 @@ fn number(args: &[String], name: &str, env: &str) -> Result<Option<u64>> {
         .transpose()
 }
 
+fn serve_runtime(env: impl Fn(&str) -> Option<String>) -> Result<tokio::runtime::Runtime> {
+    let configured = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+    let limit = |name: &str, fallback: Option<&str>, default| {
+        let (name, value) = match configured(name) {
+            Some(value) => (name, Some(value)),
+            None => fallback.map_or((name, None), |name| (name, configured(name))),
+        };
+        match value {
+            Some(value) => value
+                .trim()
+                .parse::<NonZeroUsize>()
+                .map(NonZeroUsize::get)
+                .with_context(|| format!("{name} must be a positive thread count")),
+            None => Ok(default),
+        }
+    };
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(limit("KRNL_WORKER_THREADS", Some("TOKIO_WORKER_THREADS"), 2)?)
+        .max_blocking_threads(limit("KRNL_MAX_BLOCKING_THREADS", None, 16)?)
+        .enable_all()
+        .build()?)
+}
+
 fn main() -> Result<()> {
     krnl_api::limit_heaps();
     tracing_subscriber::fmt()
@@ -137,12 +184,132 @@ fn main() -> Result<()> {
         (Some("backup"), Some("restore")) => backup_restore(&args),
         (Some("backup"), Some("list")) => backup_list(),
         (Some("backup"), other) => bail!("backup takes restore or list, not {other:?}"),
+        (Some("maintenance"), _) => maintenance(&args),
         (Some("auth"), Some("rebind-owner")) => auth_rebind(&args),
         (Some("auth"), Some("rebind")) => auth_rebind_email(&args),
         (Some("auth"), Some("sign-ins")) => auth_sign_ins(&args),
         (Some("auth"), other) => bail!("auth takes rebind-owner, rebind or sign-ins, not {other:?}"),
-        _ => tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve(&args)),
+        (Some("inbox"), Some("import")) => import_inbox(&args),
+        (Some("inbox"), _) => bail!("inbox takes import"),
+        (Some("invite" | "devices"), _) => {
+            serve_runtime(|name| std::env::var(name).ok())?.block_on(admin_command(&args))
+        }
+        _ => serve_runtime(|name| std::env::var(name).ok())?.block_on(serve(&args)),
     }
+}
+
+/// Where `invite` and `devices` reach the running server, and the host they name (see the module's
+/// documentation).
+fn admin_target(args: &[String]) -> Result<(url::Url, Option<String>)> {
+    let (server, named) = match arg(args, "--server", Some("KRNL_SERVER_URL")) {
+        Some(server) => (server, true),
+        None => {
+            let listen = arg(args, "--listen", Some("KRNL_LISTEN"))
+                .context("name the running server with --server URL (KRNL_SERVER_URL), or set KRNL_LISTEN")?;
+            let addr: SocketAddr =
+                listen.parse().with_context(|| format!("KRNL_LISTEN {listen:?} is not HOST:PORT"))?;
+            let ip = match addr.ip() {
+                ip if !ip.is_unspecified() => ip,
+                std::net::IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+                std::net::IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+            };
+            (format!("http://{}", SocketAddr::new(ip, addr.port())), false)
+        }
+    };
+    let server = url::Url::parse(server.trim()).with_context(|| format!("--server {server:?} is not a URL"))?;
+    ensure!(matches!(server.scheme(), "http" | "https"), "--server must be an http:// or https:// address");
+    // The admin token goes with every call: in the clear only to this machine.
+    let loopback = match server.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    ensure!(
+        server.scheme() == "https" || !named || loopback,
+        "--server may be http:// only on this machine (localhost, 127.0.0.1, [::1]): use https:// for another, \
+         so the admin token is not sent in the clear"
+    );
+    let host = arg(args, "--host", None)
+        .or_else(|| {
+            let origin = arg(args, "--public-origin", Some("KRNL_PUBLIC_ORIGIN"))?;
+            let url = url::Url::parse(origin.trim()).ok()?;
+            Some(match url.port() {
+                Some(port) => format!("{}:{port}", url.host_str()?),
+                None => url.host_str()?.to_owned(),
+            })
+        })
+        .or_else(|| args_all(args, "--allowed-host", "KRNL_ALLOWED_HOSTS").into_iter().next());
+    Ok((server, host))
+}
+
+/// `krnl-serve invite ...` and `krnl-serve devices ...`: one admin call to the running server.
+async fn admin_command(args: &[String]) -> Result<()> {
+    let (method, path, body) = admin_request(args)?;
+    let token = std::env::var("KRNL_ADMIN_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .context("set KRNL_ADMIN_TOKEN, the server's admin token, in the environment")?;
+    let (server, host) = admin_target(args)?;
+    let (status, answer) =
+        krnl_api::remote_auth::invites::admin_call(&server, host.as_deref(), &token, method, &path, body)
+            .await
+            .with_context(|| format!("could not reach the server at {server}"))?;
+    if status == 404 && answer.get("errorMessage").is_none() {
+        bail!("the server at {server} has no invites: is it a token core (--auth-mode token) of this version?");
+    }
+    ensure!(
+        status == 200,
+        "the server answered {status}: {}",
+        answer["errorMessage"].as_str().or(answer["error"].as_str()).unwrap_or("no reason given")
+    );
+    println!("{}", serde_json::to_string_pretty(&answer)?);
+    Ok(())
+}
+
+/// What `invite` or `devices` asks the server: the method, the path and the body.
+fn admin_request(args: &[String]) -> Result<(&'static str, String, Option<serde_json::Value>)> {
+    use krnl_api::remote_auth::invites::{ADMIN_DEVICES, ADMIN_INVITES};
+    let id = || -> Result<String> {
+        let id = args.get(3).filter(|a| !a.starts_with("--")).context("name the one to remove: its id, from list")?;
+        ensure!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'), "{id:?} is not an id from list");
+        Ok(id.clone())
+    };
+    Ok(match (args.get(1).map(String::as_str), args.get(2).map(String::as_str)) {
+        (Some("invite"), Some("create")) => {
+            let mut body = serde_json::json!({ "admin": flag(args, "--admin") });
+            for (name, key) in [("--id", "id"), ("--email", "email"), ("--name", "name"), ("--note", "note")] {
+                if let Some(value) = arg(args, name, None) {
+                    body[key] = value.into();
+                }
+            }
+            ensure!(
+                body.get("id").is_some() || body.get("email").is_some(),
+                "name the person the invite is for: --email E or --id ID"
+            );
+            if let Some(secs) = number(args, "--expires-in-secs", "KRNL_INVITE_EXPIRES_IN_SECS")? {
+                body["expiresInSecs"] = secs.into();
+            }
+            ("POST", ADMIN_INVITES.to_owned(), Some(body))
+        }
+        (Some("invite"), Some("list")) => ("GET", ADMIN_INVITES.to_owned(), None),
+        (Some("invite"), Some("withdraw")) => ("DELETE", format!("{ADMIN_INVITES}/{}", id()?), None),
+        (Some("invite"), other) => bail!("invite takes create, list or withdraw, not {other:?}"),
+        (Some("devices"), Some("list")) => ("GET", ADMIN_DEVICES.to_owned(), None),
+        (Some("devices"), Some("revoke")) => ("DELETE", format!("{ADMIN_DEVICES}/{}", id()?), None),
+        (Some("devices"), other) => bail!("devices takes list or revoke, not {other:?}"),
+        _ => bail!("not an invite or devices command"),
+    })
+}
+
+fn import_inbox(args: &[String]) -> Result<()> {
+    let db = db_path(args)?;
+    let input = arg(args, "--in", None).context("--in FILE is required")?;
+    let key = database_key(args, false)?;
+    let report = krnl_api::inbox_history::import_file(&db, &key, Path::new(&input))?;
+    println!("{}", serde_json::to_string(&report)?);
+    Ok(())
 }
 
 fn db_path(args: &[String]) -> Result<PathBuf> {
@@ -230,6 +397,66 @@ fn backup_list() -> Result<()> {
     Ok(())
 }
 
+fn maintenance(args: &[String]) -> Result<()> {
+    let action = args.get(2).map(String::as_str);
+    let prune = action == Some("prune-ops");
+    let usage = match action {
+        Some("confirm-single-writer") =>
+            "usage: krnl-serve maintenance confirm-single-writer --db PATH [--key-hex HEX | --keychain PROFILE]",
+        Some("prune-ops") =>
+            "usage: krnl-serve maintenance prune-ops --db PATH --confirm-single-writer [--key-hex HEX | --keychain PROFILE]",
+        Some("vacuum") =>
+            "usage: krnl-serve maintenance vacuum --db PATH [--key-hex HEX | --keychain PROFILE]",
+        _ => bail!("maintenance takes confirm-single-writer, prune-ops or vacuum"),
+    };
+    let options = &args[3..];
+    if options.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) {
+        println!("{usage}");
+        return Ok(());
+    }
+
+    let mut db = None;
+    let mut key = false;
+    let mut confirmed = false;
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let mut value = || {
+            options
+                .next()
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                .with_context(|| format!("{option} requires a value\n{usage}"))
+        };
+        match option.as_str() {
+            "--db" if db.is_none() => db = Some(PathBuf::from(value()?)),
+            "--key-hex" | "--keychain" if !key => {
+                value()?;
+                key = true;
+            }
+            "--confirm-single-writer" if prune && !confirmed => confirmed = true,
+            _ => bail!("unexpected or duplicate maintenance argument\n{usage}"),
+        }
+    }
+    let db = db.with_context(|| usage)?;
+    ensure!(!prune || confirmed, "{usage}");
+    let key = database_key(args, false)?;
+    match action {
+        Some("confirm-single-writer") => {
+            krnl_api::hosted::confirm_workspace_single_writer(&db, &key)?;
+            println!("{}", serde_json::json!({ "confirmedSingleWriter": true }));
+        }
+        Some("prune-ops") => {
+            let deleted = krnl_api::hosted::prune_workspace_ops(&db, &key, confirmed)?;
+            println!("{}", serde_json::json!({ "deletedOps": deleted }));
+        }
+        Some("vacuum") => {
+            let (before, after) = krnl_api::hosted::vacuum_workspace(&db, &key)?;
+            println!("{}", serde_json::json!({ "beforeBytes": before, "afterBytes": after }));
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 fn auth_rebind(args: &[String]) -> Result<()> {
     let db = db_path(args)?;
     let key = database_key(args, false)?;
@@ -243,12 +470,35 @@ fn auth_rebind(args: &[String]) -> Result<()> {
 }
 
 fn auth_rebind_email(args: &[String]) -> Result<()> {
+    let also = flag(args, "--also");
+    if also {
+        let mut seen = std::collections::HashSet::new();
+        let mut options = args[3..].iter().map(String::as_str);
+        while let Some(option) = options.next() {
+            ensure!(seen.insert(option), "duplicate auth rebind argument {option}");
+            match option {
+                "--also" => {}
+                "--db" | "--key-hex" | "--keychain" | "--email" | "--to" => {
+                    ensure!(
+                        options.next().is_some_and(|v| !v.is_empty() && !v.starts_with('-')),
+                        "{option} requires a value"
+                    );
+                }
+                _ => bail!("unexpected auth rebind argument"),
+            }
+        }
+        ensure!(!(seen.contains("--key-hex") && seen.contains("--keychain")), "pass one database key source");
+    }
     let db = db_path(args)?;
     let key = database_key(args, false)?;
     let email = arg(args, "--email", None).context("--email EMAIL is required")?;
     let to = arg(args, "--to", None).context("--to SIGN-IN is required (workos|ID, token|ID or local)")?;
-    let store = Store::open(&db, &key)?;
-    let done = krnl_api::snapshot::rebind_email(&store, &email, &to)?;
+    let done = if also {
+        krnl_api::snapshot::add_workos_sign_in(&db, &key, &email, &to)?
+    } else {
+        let store = Store::open(&db, &key)?;
+        krnl_api::snapshot::rebind_email(&store, &email, &to)?
+    };
     println!("{}", serde_json::to_string(&done)?);
     Ok(())
 }
@@ -286,8 +536,14 @@ fn remote_auth(args: &[String], mode: AuthMode) -> Result<RemoteAuth> {
         AuthMode::Token => {
             let json = match arg(args, "--tokens-file", Some("KRNL_TOKENS_FILE")) {
                 Some(file) => std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))?,
-                None => std::env::var("KRNL_AUTH_TOKENS")
-                    .context("--auth-mode token needs KRNL_AUTH_TOKENS or --tokens-file")?,
+                // With an admin token, a server may start with no static token: it invites devices instead.
+                None => match std::env::var("KRNL_AUTH_TOKENS") {
+                    Ok(json) => json,
+                    Err(_) if admin.as_deref().is_some_and(|a| !a.trim().is_empty()) => "[]".to_owned(),
+                    Err(_) => bail!(
+                        "--auth-mode token needs KRNL_AUTH_TOKENS or --tokens-file, or KRNL_ADMIN_TOKEN to invite devices with"
+                    ),
+                },
             };
             RemoteAuth::tokens(&json, admin.as_deref())
         }
@@ -356,7 +612,15 @@ fn backups_and_grace(args: &[String], blobs: bool) -> Result<(Option<BackupConfi
     Ok((Some(config), grace))
 }
 
-fn open_workspace(args: &[String], db: &Path, hosted: bool, blobs: Option<&S3Config>) -> Result<(Store, [u8; 32])> {
+fn open_workspace(
+    args: &[String],
+    db: &Path,
+    hosted: bool,
+    blobs: Option<&S3Config>,
+    cloud_id: Option<&str>,
+) -> Result<(Store, [u8; 32], Option<uuid::Uuid>)> {
+    let cloud_id = cloud_id.map(provisioning::parse_workspace_id).transpose()?;
+    ensure!(hosted || cloud_id.is_none(), "{} needs hosted authentication", provisioning::WORKSPACE_ID_ENV);
     let (init, restore) = (init(args), flag(args, "--restore") || env_on("KRNL_RESTORE"));
     ensure!(!(init && restore), "--init makes a new workspace and --restore brings one back: pass one of them");
     let (db, lock) = krnl_api::snapshot::lock_destination(db)?;
@@ -372,14 +636,19 @@ fn open_workspace(args: &[String], db: &Path, hosted: bool, blobs: Option<&S3Con
         if new {
             let key = database_key(args, true)?;
             let client = S3Client::new(config.clone());
-            let (info, store) = krnl_api::backup::restore_locked(&client, lock, &db, &key, &options)?;
-            tracing::info!("restored {} onto {} before starting", info.object, db.display());
-            return Ok((store, key));
+            let (info, store) = krnl_api::backup::restore_locked(&client, lock, &db, &key, &options, hosted, cloud_id)?;
+            tracing::info!(backup_format = info.format, backup_bytes = info.bytes, database_bytes = ?info.database_bytes,
+                "restored {} onto {} before starting", info.object, db.display());
+            return Ok((store, key, cloud_id));
         }
         tracing::info!("--restore: {} has data already, so nothing was restored", db.display());
     }
     let key = database_key(args, new)?;
-    Ok((Store::open_locked(lock, &db, &key)?, key))
+    let store = Store::open_for_serving(lock, &db, &key, hosted)?;
+    if hosted {
+        provisioning::bind_workspace(&store, cloud_id, init)?;
+    }
+    Ok((store, key, cloud_id))
 }
 
 async fn serve(args: &[String]) -> Result<()> {
@@ -399,7 +668,13 @@ async fn serve(args: &[String]) -> Result<()> {
     );
     let (backups, grace) = backups_and_grace(args, blobs.is_some())?;
     let trust = trust_proxy(args)?;
-    let (store, key) = open_workspace(args, &db, mode != AuthMode::Local, blobs.as_ref())?;
+    let cloud_id = std::env::var_os(provisioning::WORKSPACE_ID_ENV)
+        .map(|value| {
+            value.into_string().map_err(|_| anyhow::anyhow!("{} must be valid UTF-8", provisioning::WORKSPACE_ID_ENV))
+        })
+        .transpose()?;
+    let (store, key, workspace_id) =
+        open_workspace(args, &db, mode != AuthMode::Local, blobs.as_ref(), cloud_id.as_deref())?;
     let identity = Identity {
         token_identifier: format!("local|{}", store.device()),
         name: arg(args, "--name", None).unwrap_or_default(),
@@ -407,6 +682,7 @@ async fn serve(args: &[String]) -> Result<()> {
     };
     // A fence kept from before a restart is back in force here, before anything is served or runs.
     let mut app = App::new(store, identity, arg(args, "--ui", Some("KRNL_UI_DIR")).map(PathBuf::from));
+    app.set_provisioned_workspace(workspace_id);
     if let Some(t) = arg(args, "--token", None) {
         app.token = t;
     }
@@ -446,6 +722,7 @@ async fn serve(args: &[String]) -> Result<()> {
     let (port, mut task) = krnl_api::serve_on_until(app.clone(), listener, async {
         stopped.await.ok();
     })?;
+    app.start_legacy_history_backfill();
     let url = match app.public_origin_text() {
         Some(origin) => origin,
         None => {
@@ -578,6 +855,182 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    #[test]
+    fn invite_and_devices_commands_ask_the_running_server_what_they_name() {
+        let made = admin_request(&args(&[
+            "krnl-serve",
+            "invite",
+            "create",
+            "--email",
+            "ana@example.com",
+            "--name",
+            "Ana",
+            "--admin",
+            "--expires-in-secs",
+            "3600",
+        ]))
+        .unwrap();
+        assert_eq!((made.0, made.1.as_str()), ("POST", "/api/admin/invites"));
+        assert_eq!(
+            made.2.unwrap(),
+            serde_json::json!({ "email": "ana@example.com", "name": "Ana", "admin": true, "expiresInSecs": 3600 })
+        );
+        let revoke = admin_request(&args(&["krnl-serve", "devices", "revoke", "dev_0123456789abcdef"])).unwrap();
+        assert_eq!((revoke.0, revoke.1.as_str()), ("DELETE", "/api/admin/devices/dev_0123456789abcdef"));
+        assert_eq!(admin_request(&args(&["krnl-serve", "invite", "list"])).unwrap().0, "GET");
+        for bad in [
+            &["krnl-serve", "invite", "create", "--name", "No one"][..],
+            &["krnl-serve", "devices", "revoke"],
+            &["krnl-serve", "devices", "revoke", "../fence"],
+            &["krnl-serve", "invite", "make"],
+        ] {
+            assert!(admin_request(&args(bad)).is_err(), "{bad:?}");
+        }
+        let (server, host) = admin_target(&args(&[
+            "krnl-serve",
+            "invite",
+            "list",
+            "--server",
+            "http://127.0.0.1:8080",
+            "--host",
+            "krnl.example.com",
+        ]))
+        .unwrap();
+        assert_eq!((server.as_str(), host.as_deref()), ("http://127.0.0.1:8080/", Some("krnl.example.com")));
+        // The admin token is sent in the clear only to this machine.
+        for (server, ok) in [
+            ("http://localhost:8080", true),
+            ("http://[::1]:8080", true),
+            ("https://krnl.example.com", true),
+            ("http://krnl.example.com", false),
+            ("http://10.0.0.5:8080", false),
+        ] {
+            let target = admin_target(&args(&["krnl-serve", "invite", "list", "--server", server]));
+            assert_eq!(target.is_ok(), ok, "{server}");
+        }
+        let (server, _) =
+            admin_target(&args(&["krnl-serve", "invite", "list", "--listen", "0.0.0.0:8080", "--host", "h"])).unwrap();
+        // A server listening on every address is reached on this machine. Unless KRNL_SERVER_URL names another.
+        if std::env::var("KRNL_SERVER_URL").is_err() {
+            assert_eq!(server.as_str(), "http://127.0.0.1:8080/");
+        }
+    }
+
+    #[test]
+    fn auth_rebind_also_adds_only_an_unused_workos_sign_in_to_an_active_member() {
+        use krnl_api::functions::fields;
+        use krnl_core::Table;
+        use krnl_store::{sign_in, DbLock, ALREADY_OPEN};
+        use serde_json::json;
+
+        let dir = test_dir("krnl-rebind-also");
+        let db = dir.path().join("krnl.db");
+        let key = [4; 32];
+        let store = Store::open_for_serving(DbLock::take(&db).unwrap(), &db, &key, true).unwrap();
+        let user = store
+            .write(|w| {
+                let workspace = w.insert(Table::Workspaces, fields(json!({ "name": "KRNL" })))?;
+                let person = |email, token, removed| {
+                    let user = w.insert(Table::Users, fields(json!({ "email": email, "tokenIdentifier": token })))?;
+                    w.insert(
+                        Table::Members,
+                        fields(json!({ "workspaceId": workspace, "userId": user, "removed": removed })),
+                    )?;
+                    sign_in::bind(w, token, &user, sign_in::Via::Ensure)?;
+                    Ok::<_, anyhow::Error>(user)
+                };
+                let user = person("one@example.com", "workos|user_one", false)?;
+                person("two@example.com", "workos|user_two", false)?;
+                person("two@example.com", "workos|user_other", false)?;
+                person("gone@example.com", "workos|user_gone", true)?;
+                Ok(user)
+            })
+            .unwrap();
+        let rebind = |email, to| {
+            args(&[
+                "krnl-serve",
+                "auth",
+                "rebind",
+                "--db",
+                db.to_str().unwrap(),
+                "--key-hex",
+                &hex::encode(key),
+                "--email",
+                email,
+                "--to",
+                to,
+                "--also",
+            ])
+        };
+        let add = rebind("one@example.com", "workos|user_personal");
+        assert!(auth_rebind_email(&add).unwrap_err().to_string().contains(ALREADY_OPEN));
+        drop(store);
+        let before = krnl_api::snapshot::sign_ins(&db, &key).unwrap();
+        for (email, to, why) in [
+            ("one@example.com", "workos|user_two", "already signs in another person"),
+            ("one@example.com", "workos|user_one", "already signs in with"),
+            ("none@example.com", "workos|user_personal", "nobody here has"),
+            ("two@example.com", "workos|user_personal", "more than one person"),
+            ("gone@example.com", "workos|user_personal", "is not an active member"),
+            ("one@example.com", "token|personal", "--also requires --to workos|ID"),
+        ] {
+            let err = auth_rebind_email(&rebind(email, to)).unwrap_err().to_string();
+            assert!(err.contains(why), "{email} {to}: {err}");
+        }
+        let mut invalid = add.clone();
+        invalid.insert(invalid.len() - 1, "--email".into());
+        assert!(auth_rebind_email(&invalid).is_err());
+        assert_eq!(krnl_api::snapshot::sign_ins(&db, &key).unwrap(), before);
+
+        auth_rebind_email(&add).unwrap();
+        assert!(auth_rebind_email(&add).unwrap_err().to_string().contains("already signs in with"));
+        let mut expected = before.as_array().unwrap().clone();
+        expected.push(json!({ "tokenIdentifier": "workos|user_personal", "userId": user, "via": "import" }));
+        assert_eq!(krnl_api::snapshot::sign_ins(&db, &key).unwrap(), json!(expected));
+        let store = Store::open_for_serving(DbLock::take(&db).unwrap(), &db, &key, true).unwrap();
+        store
+            .read(|r| {
+                let person = r.get(Table::Users, &user)?.unwrap();
+                assert_eq!(person["tokenIdentifier"], "workos|user_one");
+                assert_eq!(
+                    r.conn().query_row(
+                        "select count(*) from meta where key = 'hosted_journal_opened_locally'",
+                        [],
+                        |row| row.get::<_, u32>(0)
+                    )?,
+                    0
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_server_runtime_bounds_threads_and_accepts_overrides() {
+        assert_eq!(serve_runtime(|_| None).unwrap().metrics().num_workers(), 2);
+        let runtime = serve_runtime(|name| match name {
+            "KRNL_WORKER_THREADS" => Some("3".into()),
+            "TOKIO_WORKER_THREADS" => Some("4".into()),
+            "KRNL_MAX_BLOCKING_THREADS" => Some("8".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(runtime.metrics().num_workers(), 3);
+        let runtime = serve_runtime(|name| (name == "TOKIO_WORKER_THREADS").then(|| "4".into())).unwrap();
+        assert_eq!(runtime.metrics().num_workers(), 4);
+        for blank in ["", " \t"] {
+            let runtime = serve_runtime(|_| Some(blank.into())).unwrap();
+            assert_eq!(runtime.metrics().num_workers(), 2);
+            let runtime =
+                serve_runtime(|name| Some(if name == "TOKIO_WORKER_THREADS" { "4" } else { blank }.into())).unwrap();
+            assert_eq!(runtime.metrics().num_workers(), 4);
+        }
+        for key in ["KRNL_WORKER_THREADS", "TOKIO_WORKER_THREADS", "KRNL_MAX_BLOCKING_THREADS"] {
+            let err = serve_runtime(|name| (key == name).then(|| "0".into())).unwrap_err();
+            assert!(err.to_string().contains(key), "{err:#}");
+        }
+    }
+
     fn restore_config() -> S3Config {
         S3Config::from_env(|name| {
             Some(
@@ -605,7 +1058,7 @@ mod tests {
             let log = dir.join(name);
             std::fs::write(&log, b"pages").unwrap();
             for flag in ["--init", "--restore"] {
-                let err = open_workspace(&args(&[flag]), &db, true, Some(&restore_config())).err().unwrap();
+                let err = open_workspace(&args(&[flag]), &db, true, Some(&restore_config()), None).err().unwrap();
                 assert!(err.to_string().contains(kind), "{flag}: {err:#}");
                 assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
                 assert_eq!(std::fs::read(&log).unwrap(), b"pages");
@@ -625,15 +1078,110 @@ mod tests {
             if name == "empty.db" {
                 std::fs::write(&db, []).unwrap();
             }
-            let (store, _) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None).unwrap();
+            let (store, _, _) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None, None).unwrap();
             assert!(std::fs::metadata(&db).unwrap().len() > 0);
             let device = store.device().to_owned();
             drop(store);
-            let (store, _) =
-                open_workspace(&args(&["--restore", "--key-hex", &key]), &db, true, Some(&restore_config())).unwrap();
+            let (store, _, _) =
+                open_workspace(&args(&["--restore", "--key-hex", &key]), &db, true, Some(&restore_config()), None)
+                    .unwrap();
             assert_eq!(store.device(), device);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_cloud_workspace_persists_its_identity_on_init_and_checks_it_on_restart() {
+        let dir = krnl_store::test_support::test_dir("krnl-serve-cloud-id-");
+        let db = dir.path().join("krnl.db");
+        let key = hex::encode([4; 32]);
+        let id = uuid::Uuid::from_u128(1);
+        let setting = id.to_string();
+        let mut config = restore_config();
+        config.prefix = format!("workspaces/{id}");
+        let initial = args(&["--init", "--key-hex", &key]);
+        let regular = args(&["--key-hex", &key]);
+        let restore = args(&["--restore", "--key-hex", &key]);
+        let (store, _, persisted) = open_workspace(&initial, &db, true, Some(&config), Some(&setting)).unwrap();
+        assert_eq!(persisted, Some(id));
+        drop(store);
+
+        let other = uuid::Uuid::from_u128(2).to_string();
+        for args in [&regular, &initial, &restore] {
+            for (setting, message) in
+                [(None, "KRNL_CLOUD_WORKSPACE_ID is missing"), (Some(other.as_str()), "workspace ID differs")]
+            {
+                let err = open_workspace(args, &db, true, Some(&config), setting).err().unwrap();
+                assert!(err.to_string().contains(message), "{err:#}");
+            }
+        }
+        config.prefix = "another-prefix".into();
+        for args in [&regular, &initial] {
+            let (_, _, persisted) = open_workspace(args, &db, true, Some(&config), Some(&setting)).unwrap();
+            assert_eq!(persisted, Some(id));
+        }
+    }
+
+    #[test]
+    fn cloud_init_validates_the_setting_before_creation_and_can_retry_after_schema_creation() {
+        let dir = krnl_store::test_support::test_dir("krnl-serve-cloud-init-");
+        let db = dir.path().join("krnl.db");
+        let key = [4; 32];
+        let key_hex = hex::encode(key);
+        let initial = args(&["--init", "--key-hex", &key_hex]);
+        let regular = args(&["--key-hex", &key_hex]);
+        let id = uuid::Uuid::parse_str("abcd1234-5678-4abc-8def-1234567890ab").unwrap();
+        let setting = id.to_string();
+        for invalid in [
+            String::new(),
+            "bad-uuid".into(),
+            setting.to_uppercase(),
+            id.simple().to_string(),
+            format!(" {setting}"),
+            format!("{{{setting}}}"),
+            format!("urn:uuid:{setting}"),
+        ] {
+            let err = open_workspace(&initial, &db, true, None, Some(&invalid)).err().unwrap();
+            assert!(err.to_string().contains("KRNL_CLOUD_WORKSPACE_ID must be a canonical lowercase hyphenated UUID"));
+            assert!(!db.exists());
+            assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        }
+
+        // Stop at the point where the schema is durable but its workspace ID has not been bound.
+        let (db, lock) = krnl_api::snapshot::lock_destination(&db).unwrap();
+        let store = Store::open_for_serving(lock, &db, &key, true).unwrap();
+        let device = store.device().to_owned();
+        drop(store);
+        let err = open_workspace(&regular, &db, true, None, Some(&setting)).err().unwrap();
+        assert!(err.to_string().contains("no persisted cloud workspace ID"));
+        let (store, _, persisted) = open_workspace(&initial, &db, true, None, Some(&setting)).unwrap();
+        assert_eq!(store.device(), device);
+        assert_eq!(persisted, Some(id));
+    }
+
+    #[test]
+    fn an_existing_hosted_database_stays_unbound_with_a_uuid_prefix_and_cannot_bind_over_data() {
+        let dir = krnl_store::test_support::test_dir("krnl-serve-cloud-legacy-");
+        let db = dir.path().join("krnl.db");
+        let key = hex::encode([4; 32]);
+        let id = uuid::Uuid::from_u128(1).to_string();
+        let mut config = restore_config();
+        config.prefix = format!("workspaces/{id}");
+        let initial = args(&["--init", "--key-hex", &key]);
+        let regular = args(&["--key-hex", &key]);
+        let (store, _, persisted) = open_workspace(&initial, &db, true, Some(&config), None).unwrap();
+        assert_eq!(persisted, None);
+        store
+            .write(|w| {
+                w.conn().execute("INSERT INTO workspaces VALUES ('existing', 1, '{}')", [])?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let err = open_workspace(&initial, &db, true, Some(&config), Some(&id)).err().unwrap();
+        assert!(err.to_string().contains("database with existing data"));
+        let (_, _, persisted) = open_workspace(&regular, &db, true, Some(&config), None).unwrap();
+        assert_eq!(persisted, None);
     }
 
     #[cfg(unix)]
@@ -644,7 +1192,7 @@ mod tests {
         let db = dir.join("actual.db");
         let alias = dir.join("workspace.db");
         let key = hex::encode([4; 32]);
-        let (store, key) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None).unwrap();
+        let (store, key, _) = open_workspace(&args(&["--init", "--key-hex", &key]), &db, true, None, None).unwrap();
         std::os::unix::fs::symlink(&db, &alias).unwrap();
         let client = S3Client::new(restore_config());
         let options = krnl_api::backup::RestoreOptions { force: true, ..Default::default() };
@@ -748,9 +1296,105 @@ mod tests {
         krnl_api::snapshot::check_interrupted(&db).unwrap();
         std::fs::write(krnl_api::snapshot::import_sentinel(&db), br#"{"rollback":"/data/krnl.db.replaced-1-ab"}"#)
             .unwrap();
-        let err = open_workspace(&args(&["--init"]), &db, true, None).err().unwrap().to_string();
+        let err = open_workspace(&args(&["--init"]), &db, true, None, None).err().unwrap().to_string();
         assert!(err.contains("interrupted") && err.contains("/data/krnl.db.replaced-1-ab"), "{err}");
         assert!(!db.exists(), "an empty database was made in its place");
+    }
+
+    #[test]
+    fn offline_prune_refuses_to_open_a_fenced_database() {
+        let dir = test_dir("krnl-prune-fenced-");
+        let db = dir.path().join("workspace.db");
+        let key = [3; 32];
+        let store = Store::open_with_legacy_ops(&db, &key).unwrap();
+        store.write(|w| w.insert(krnl_core::Table::Workspaces, Default::default())).unwrap();
+        drop(store);
+        let before = std::fs::read(&db).unwrap();
+        let marker = krnl_api::hosted::fence_path(&db);
+        std::fs::write(&marker, b"{}").unwrap();
+        let db_arg = db.to_str().unwrap();
+        let key_hex = hex::encode(key);
+        let command = |name: &str| {
+            args(&[
+                "krnl-serve",
+                "maintenance",
+                "prune-ops",
+                "--db",
+                name,
+                "--confirm-single-writer",
+                "--key-hex",
+                &key_hex,
+            ])
+        };
+        let error = maintenance(&command(db_arg)).unwrap_err().to_string();
+        assert!(error.contains("workspace is fenced"), "{error}");
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias.db");
+            std::os::unix::fs::symlink(&db, &alias).unwrap();
+            let error = maintenance(&command(alias.to_str().unwrap())).unwrap_err().to_string();
+            assert!(error.contains("workspace is fenced"), "{error}");
+        }
+        std::fs::remove_file(marker).unwrap();
+        let error = maintenance(&command(db_arg)).unwrap_err();
+        assert!(error.to_string().contains("confirmed hosted single-writer workspace"), "{error:#}");
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        let (existing, _, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None, None).unwrap();
+        assert!(existing.records_legacy_ops());
+        drop(existing);
+        let confirm =
+            args(&["krnl-serve", "maintenance", "confirm-single-writer", "--db", db_arg, "--key-hex", &key_hex]);
+        maintenance(&confirm).unwrap();
+        maintenance(&confirm).unwrap();
+        let (hosted, _, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, true, None, None).unwrap();
+        assert!(!hosted.records_legacy_ops());
+        drop(hosted);
+        maintenance(&command(db_arg)).unwrap();
+        krnl_api::hosted::vacuum_workspace(&db, &key).unwrap();
+        // Vacuum preserves hosted eligibility. Opening through local serving revokes it.
+        maintenance(&command(db_arg)).unwrap();
+        let (local, _, _) = open_workspace(&args(&["--key-hex", &key_hex]), &db, false, None, None).unwrap();
+        assert!(local.records_legacy_ops());
+        assert!(local.retained_ops_for_test(0, 10).unwrap().0.is_empty());
+        local.write(|w| w.insert(krnl_core::Table::Issues, Default::default())).unwrap();
+        assert_eq!(local.retained_ops_for_test(0, 10).unwrap().0.len(), 1);
+        drop(local);
+        let error = maintenance(&command(db_arg)).unwrap_err();
+        assert!(error.to_string().contains("opened locally"), "{error:#}");
+    }
+
+    #[test]
+    fn maintenance_help_and_invalid_arguments_leave_the_database_unopened() {
+        let dir = test_dir("krnl-prune-args-");
+        let db = dir.path().join("workspace.db");
+        let key = [3; 32];
+        let store = Store::open_with_legacy_ops(&db, &key).unwrap();
+        store.write(|w| w.insert(krnl_core::Table::Workspaces, Default::default())).unwrap();
+        drop(store);
+        let before = std::fs::read(&db).unwrap();
+        let key_hex = hex::encode(key);
+        let name = db.to_str().unwrap();
+        for (name_arg, prune) in [("prune-ops", true), ("confirm-single-writer", false), ("vacuum", false)] {
+            let mut command = args(&["krnl-serve", "maintenance", name_arg, "--db", name, "--key-hex", &key_hex]);
+            if prune {
+                command.push("--confirm-single-writer".into());
+            }
+            let run = |tail: &[&str]| {
+                let mut invocation = command.clone();
+                invocation.extend(args(tail));
+                maintenance(&invocation)
+            };
+            run(&["--help"]).unwrap();
+            for tail in [&["--dry-run"][..], &["extra"], &["--keychain", "other"], &["--db"], &["--db", name]] {
+                assert!(run(tail).is_err(), "{tail:?}");
+            }
+            assert!(maintenance(&args(&["krnl-serve", "maintenance", name_arg, "--db"])).is_err());
+        }
+        let unconfirmed = args(&["krnl-serve", "maintenance", "prune-ops", "--db", name, "--key-hex", &key_hex]);
+        assert!(maintenance(&unconfirmed).is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert!(!db.with_file_name("workspace.db.krnl-copy-lock").exists());
     }
 
     #[cfg(unix)]
@@ -765,7 +1409,7 @@ mod tests {
         for path in [&db, &alias] {
             let sentinel = krnl_api::snapshot::import_sentinel(path);
             std::fs::write(&sentinel, br#"{"rollback":"kept.db"}"#).unwrap();
-            let err = open_workspace(&args(&["--init"]), &alias, true, None).err().unwrap().to_string();
+            let err = open_workspace(&args(&["--init"]), &alias, true, None, None).err().unwrap().to_string();
             assert!(err.contains("interrupted") && err.contains("kept.db"), "{err}");
             assert_eq!(std::fs::metadata(&db).unwrap().len(), 0);
             std::fs::remove_file(sentinel).unwrap();

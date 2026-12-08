@@ -19,7 +19,7 @@ use crate::functions::duplicates::{duplicates_of, open_titles, words_of, Candida
 use crate::functions::issues::{
     add_activity, check_item, create_issue, key_of_issue, lands_in, triage_is_on, CheckItemArgs, CreateIssueArgs,
 };
-use crate::functions::js::js_trim;
+use crate::functions::js::{js_space, js_trim};
 use crate::functions::{now_ms, str_of};
 use crate::rpc::Ctx;
 
@@ -201,12 +201,7 @@ pub(super) fn issue_check(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified
     let index = match which {
         Value::Number(n) if n.as_f64().is_some_and(|n| n.fract() == 0.0) => n.as_f64().unwrap() - 1.0,
         Value::String(s) if !js_trim(s).is_empty() => {
-            let normal = s
-                .split(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_lowercase();
+            let normal = s.split(js_space).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase();
             items.iter().position(|x| x.to_lowercase() == normal).map_or(-1.0, |i| i as f64)
         }
         _ => return Err(bad("item must be the item's number in the \"Done when\" list (1 is the first) or its text")),

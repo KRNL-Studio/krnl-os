@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 
 use super::agent_api::shapes::plain;
 use super::args::{args, id_arg};
-use super::js::{js_len, js_number_text, js_slice, js_trim, truthy};
+use super::js::{js_len, js_number_text, js_slice, js_space, js_trim, truthy};
 use super::knowledge::search::{search_for, SearchArgs};
 use super::{str_of, Functions, Run};
 use crate::access::{access, ask_page, folder_path, in_workspace, member_of, viewer_for, Level, Place};
@@ -77,7 +77,7 @@ fn hit(kind: &str, id: &str, title: &str, sub: &str, more: &[(&str, Option<&str>
 
 /// `replace(/\s+/g, ' ')`: each run of JavaScript whitespace as one space.
 fn one_line(s: &str) -> String {
-    let space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
+    let space = js_space;
     let mut out = String::with_capacity(s.len());
     let mut in_space = false;
     for c in s.chars() {

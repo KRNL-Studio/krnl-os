@@ -7,6 +7,7 @@ import { HomesRoot, homesEnabled, pageHomes } from '@/homes';
 import { ErrorBoundary } from './ErrorBoundary';
 import { AppToaster } from '@/shell/AppToaster';
 import { ConfirmHost } from '@/components/ConfirmDialog';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import { App } from './app/App';
 
 export function boot() {
@@ -22,9 +23,12 @@ export function boot() {
               VITE_ATLAS_API_URL for a local build pointed elsewhere. Switching homes remounts the router and app. */}
           <HomesRoot useLocalAuth={useAuth}>
             <BrowserRouter>
-              <App />
-              <AppToaster />
-              <ConfirmHost />
+              {/* One provider for every Hint (spec 3.12), so first run and sign-in pages group theirs too. */}
+              <TooltipProvider>
+                <App />
+                <AppToaster />
+                <ConfirmHost />
+              </TooltipProvider>
             </BrowserRouter>
           </HomesRoot>
         </AuthProvider>

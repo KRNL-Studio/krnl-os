@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 use super::args::args;
-use super::js::js_len;
+use super::js::{js_len, js_space};
 use super::{Functions, Run};
 use crate::rpc::ActionCtx;
 
@@ -115,7 +115,7 @@ const V4_STR: &str =
 
 /// Whether an address a lookup gave is one the preview may connect to: not private, local,
 /// shared, reserved or for documentation; for IPv6, only global unicast. TS: linkPreview.ts:12
-fn public_address(address: &str) -> bool {
+pub(crate) fn public_address(address: &str) -> bool {
     match is_ip(address) {
         4 => {
             let parts: Vec<u32> = address.split('.').map(|p| p.parse().unwrap_or(0)).collect();
@@ -262,9 +262,7 @@ fn meta(html: &str, key: &str) -> Vec<u16> {
 
 /// `trim()` on UTF-16 units: JavaScript's whitespace is all in the BMP.
 fn trim_units(u: &[u16]) -> &[u16] {
-    let space = |x: &u16| {
-        char::from_u32(u32::from(*x)).is_some_and(|c| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
-    };
+    let space = |x: &u16| char::from_u32(u32::from(*x)).is_some_and(js_space);
     let start = u.iter().position(|x| !space(x)).unwrap_or(u.len());
     let end = u.iter().rposition(|x| !space(x)).map_or(start, |e| e + 1);
     &u[start..end]

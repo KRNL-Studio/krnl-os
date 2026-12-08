@@ -1,10 +1,11 @@
 name: Core CI
+run-name: ${{ github.event.action == 'labeled' && github.event.label.name == 'ci-mold-benchmark' && 'Core CI mold trial' || '' }}
 
 # Run the Rust workspace checks for core code and its CI inputs.
 on:
   pull_request:
     # labeled: adding the "mac windows" label runs the Mac and Windows jobs on that pull request. A
-    # label event runs nothing else, and no other label runs anything.
+    # label event runs only its requested jobs, including the opt-in mold trial.
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'krnl/**'
@@ -12,8 +13,7 @@ on:
       - '.github/workflows/krnl-ci.yml'
       - '.github/ci/side-by-side-tests.py'
       - '.github/ci/test-with-temp.py'
-  # Also on main, so a pull request's first run starts from main's build cache instead of
-  # compiling SQLCipher and OpenSSL from scratch.
+  # Also check the combined result of changes that land on main.
   push:
     branches: [main]
     paths:
@@ -33,6 +33,9 @@ on:
       - 'hub/server/engine/validate.ts'
       - 'hub/shared/databases.ts'
       - 'hub/shared/issueView.ts'
+  # Keep the parked sync and identity crates exercised on main.
+  schedule:
+    - cron: '23 19 * * *'
   # On demand in Actions → Core CI → Run workflow.
   workflow_dispatch:
 
@@ -51,27 +54,45 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
-# Third-party actions are pinned to a commit, since main's run writes the build cache every pull request
-# reads. Move a pin on deliberately.
+# The Linux jobs run on fresh Boat VMs, with no build cache of their own: the jobs with
+# Swatinem/rust-cache restore main's from GitHub, and the others build cold.
 jobs:
   core-checks:
     name: core checks (fmt, clippy)
-    if: github.event.action != 'labeled'
-    runs-on: [self-hosted, linux, x64, krnl-linux]
+    if: github.event_name != 'schedule' && github.event.action != 'labeled'
+    runs-on: boat
+    outputs:
+      sync: ${{ steps.scope.outputs.sync }}
     defaults:
       run:
         working-directory: krnl
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 2
           persist-credentials: false
+      - name: Check whether the PR affects sync or identity
+        id: scope
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        run: |
+          # Compare the PR merge commit to its base parent. Count both sides of a rename.
+          # Core and store are the only other workspace crates in the sync and identity graph.
+          changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            krnl/crates/krnl-sync/ krnl/crates/krnl-identity/ \
+            krnl/crates/krnl-core/ krnl/crates/krnl-store/ \
+            krnl/Cargo.toml krnl/Cargo.lock krnl/.cargo/ krnl/rust-toolchain.toml \
+            .github/workflows/krnl-ci.yml .github/ci/test-with-temp.py)
+          if [[ -n "$changed" ]]; then echo 'sync=true' >> "$GITHUB_OUTPUT"; fi
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Check the release versions
+      - name: Check the release versions and build gate
         run: |
           node tools/check-release-version.mjs
-          node --test tools/check-release-version.test.mjs
+          node --test tools/check-release-version.test.mjs tools/gates.test.mjs
+      - name: Check the VPS setup script
+        run: node --test tools/vps-setup.test.mjs
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -82,18 +103,10 @@ jobs:
       # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
       - name: Install libdbus
         run: pkg-config --exists dbus-1 || (sudo apt-get update -q && sudo apt-get install -y -q libdbus-1-dev pkg-config)
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # Only main writes the cache. Pull request saves pushed the repo past GitHub's 10 GB limit,
-          # evicting main's, which every pull request restores from.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: krnl
-          # Each guest runs a different Ubuntu release and links against its libraries.
-          shared-key: core-checks-${{ runner.name }}
       - name: Format
         run: cargo fmt --check
       - name: Clippy
-        run: cargo clippy --workspace --exclude krnl-desktop --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --exclude krnl-desktop --exclude krnl-sync --exclude krnl-identity --all-targets --locked -- -D warnings
       # The runner's release builds it by itself, so a feature another crate happens to switch on for the
       # whole workspace is not there. The workspace build above cannot see that.
       - name: The runner alone, as its release builds it
@@ -103,8 +116,76 @@ jobs:
 
   core-tests:
     name: core tests
-    if: github.event.action != 'labeled'
-    runs-on: [self-hosted, linux, x64, krnl-2604] # The workspace tests need this guest's larger memory allocation.
+    if: github.event_name != 'schedule' && (github.event.action != 'labeled' || github.event.label.name == 'ci-mold-benchmark')
+    runs-on: boat
+    env:
+      # The workspace tests can outlast the compiler cache server's idle timeout.
+      SCCACHE_IDLE_TIMEOUT: '0'
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check whether the PR affects the test-identities suite
+        id: identities
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        run: |
+          changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            krnl/crates/krnl-api/ krnl/crates/krnl-core/ krnl/crates/krnl-docs/ \
+            krnl/crates/krnl-import/ krnl/crates/krnl-keys/ krnl/crates/krnl-mcp/ \
+            krnl/crates/krnl-store/ krnl/.cargo/ krnl/Cargo.toml krnl/Cargo.lock \
+            krnl/rust-toolchain.toml hub/ .github/workflows/krnl-ci.yml \
+            .github/ci/side-by-side-tests.py .github/ci/test-with-temp.py)
+          if [[ -n "$changed" ]]; then echo 'run=true' >> "$GITHUB_OUTPUT"; fi
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
+      - name: Install libdbus
+        run: pkg-config --exists dbus-1 || (sudo apt-get update -q && sudo apt-get install -y -q libdbus-1-dev pkg-config)
+      - name: Use mold for the labelled linker trial
+        if: github.event.action == 'labeled' && github.event.label.name == 'ci-mold-benchmark'
+        run: |
+          command -v mold >/dev/null || (sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends mold)
+          mold --version
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold' >> "$GITHUB_ENV"
+      # SCCACHE_IDLE_TIMEOUT=0 keeps one cache server for both test steps. Start it here, outside
+      # test-with-temp.py, so its scratch directory is not the per-step TMPDIR removed after each step.
+      - name: Start the compiler cache server
+        run: if [[ "${RUSTC_WRAPPER:-}" == */sccache ]]; then "$RUSTC_WRAPPER" --start-server || "$RUSTC_WRAPPER" --show-stats > /dev/null; fi
+      # Keep fixtures on the guest's quota disk. Both configurations share the Cargo target,
+      # and the feature-on suite runs even if the production-feature suite fails.
+      - name: Test the workspace
+        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test --workspace --exclude krnl-desktop --exclude krnl-sync --exclude krnl-identity --locked --no-fail-fast
+      - name: Test the Rust code that test-identities can change
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.identities.outputs.run != '') }}
+        run: python3 ../.github/ci/test-with-temp.py python3 ../.github/ci/side-by-side-tests.py --locked
+      - name: Report compiler cache stats
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          if [[ "${RUSTC_WRAPPER:-}" != */sccache ]]; then
+            echo 'sccache is unavailable on this guest'
+            exit 0
+          fi
+          "$RUSTC_WRAPPER" --show-stats
+          if [[ -n "${SCCACHE_DIR:-}" ]]; then df -h -- "$SCCACHE_DIR"; fi
+
+  sync-tests:
+    name: sync and identity (clippy, test)
+    needs: core-checks
+    if: >-
+      !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      needs.core-checks.outputs.sync == 'true')
+    runs-on: boat
     defaults:
       run:
         working-directory: krnl
@@ -119,49 +200,17 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.version }}
           components: rustfmt, clippy
-      # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
-      - name: Install libdbus
-        run: pkg-config --exists dbus-1 || (sudo apt-get update -q && sudo apt-get install -y -q libdbus-1-dev pkg-config)
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # Only main writes the cache. Pull request saves pushed the repo past GitHub's 10 GB limit,
-          # evicting main's, which every pull request restores from.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: krnl
-          # Reuse the default API shard's cache across this one target directory.
-          shared-key: core-tests-api-lib-1
-      - name: Test the workspace and the side-by-side build
-        run: |
-          # Run both configurations even when one fails. A second Cargo invocation keeps
-          # test-identities out of the production-feature tests and reuses common dependencies.
-          # The second runs only the krnl-api tests the feature can change (side-by-side-tests.py
-          # says which and why): the other 2,000 or so run the same code either way.
-          # The guest's /tmp is RAM-backed. Keep fixtures on its quota disk and release them
-          # between invocations, while both test builds continue to share the Cargo target.
-          result=0
-          python3 ../.github/ci/test-with-temp.py cargo test --workspace --exclude krnl-desktop --features krnl-identity/testkit --locked --no-fail-fast || result=$?
-          python3 ../.github/ci/test-with-temp.py python3 ../.github/ci/side-by-side-tests.py --locked || result=$?
-          exit "$result"
+      - name: Clippy
+        run: bash ../.github/ci/with-memory-report.sh cargo clippy -p krnl-identity -p krnl-sync --features krnl-identity/testkit --all-targets --locked -- -D warnings
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test -p krnl-identity -p krnl-sync --features krnl-identity/testkit --locked --no-fail-fast
 
-  core:
-    name: core (fmt, clippy, test)
-    if: ${{ !cancelled() && github.event.action != 'labeled' }}
-    needs: [core-checks, core-tests]
-    runs-on: [self-hosted, linux, x64, krnl-linux]
-    steps:
-      - name: Require all core checks and tests
-        env:
-          CHECKS: ${{ needs.core-checks.result }}
-          TESTS: ${{ needs.core-tests.result }}
-        run: |
-          [[ "$CHECKS" == success && "$TESTS" == success ]]
-
-  # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job: the core job above
-  # does not wait for those packages.
+  # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job.
   desktop:
     name: desktop shell (clippy)
-    if: github.event.action != 'labeled'
-    runs-on: [self-hosted, linux, x64, krnl-linux]
+    if: github.event_name != 'schedule' && github.event.action != 'labeled'
+    runs-on: boat
     defaults:
       run:
         working-directory: krnl
@@ -182,13 +231,11 @@ jobs:
         run: |
           packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config)
           dpkg -s "${packages[@]}" > /dev/null 2>&1 || { sudo apt-get update -q && sudo apt-get install -y -q "${packages[@]}"; }
+      # Keep the native build outputs, including vendored OpenSSL. The guest's sccache wraps rustc.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Only main writes the cache. Pull request saves pushed the repo past GitHub's 10 GB limit,
-          # evicting main's, which every pull request restores from.
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
-          key: ${{ runner.name }}
       # The app bundles the built UI from hub/dist-desktop. Checking the code does not need it built,
       # only there.
       - name: Stand in for the built UI

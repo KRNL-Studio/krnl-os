@@ -97,30 +97,32 @@ mod tests {
             json!({ "clientId": "opaque", "name": "Kept only", "redirectUris": [], "createdAt": 3 }).to_string();
         let old_stamps;
         {
-            let conn = connect(&path, &key).unwrap();
-            conn.execute_batch("create table migrations (name text primary key, at real not null) without rowid; pragma user_version=1000;").unwrap();
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations (name text primary key, at real not null) without rowid; pragma user_version=1000;").unwrap();
             for m in schema::migrations().filter(|m| m.name != "mcpOAuth/002-connection-management") {
-                conn.execute_batch(m.sql).unwrap();
-                conn.execute("insert into migrations values (?1, 123.25)", [m.name]).unwrap();
+                tx.execute_batch(m.sql).unwrap();
+                tx.execute("insert into migrations values (?1, 123.25)", [m.name]).unwrap();
             }
-            conn.execute(
+            tx.execute(
                 "insert into mcpGrants (id, created, doc) values (?1, 17.5, ?2)",
                 (&grant, grant_doc.to_string()),
             )
             .unwrap();
-            conn.execute(
+            tx.execute(
                 "insert into mcpTokens (id, created, doc) values (?1, 18.5, ?2)",
                 (&token, token_doc.to_string()),
             )
             .unwrap();
-            conn.execute("insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'mcpClients', 19.5, ?2, 'old-container')", (&client, &kept_doc)).unwrap();
-            old_stamps = conn
+            tx.execute("insert into importedRows (id, tbl, created, doc, workspaceId) values (?1, 'mcpClients', 19.5, ?2, 'old-container')", (&client, &kept_doc)).unwrap();
+            old_stamps = tx
                 .prepare("select name, at from migrations order by name")
                 .unwrap()
                 .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)))
                 .unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap();
+            tx.commit().unwrap();
         }
         let store = Store::open(&path, &key).unwrap();
         store
@@ -245,22 +247,24 @@ mod tests {
         let token_doc =
             json!({ "tokenHash": "h", "grantId": grant, "kind": "refresh", "family": "f-1", "expiresAt": 9 });
         {
-            let conn = connect(&path, &key).unwrap();
-            conn.execute_batch("create table migrations (name text primary key, at real not null) without rowid; pragma user_version=1000;").unwrap();
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations (name text primary key, at real not null) without rowid; pragma user_version=1000;").unwrap();
             for m in schema::migrations().filter(|m| m.name != "mcpOAuth/003-codes-and-indexes") {
-                conn.execute_batch(m.sql).unwrap();
-                conn.execute("insert into migrations values (?1, 1.5)", [m.name]).unwrap();
+                tx.execute_batch(m.sql).unwrap();
+                tx.execute("insert into migrations values (?1, 1.5)", [m.name]).unwrap();
             }
-            conn.execute(
+            tx.execute(
                 "insert into mcpGrants (id, created, doc) values (?1, 2.5, ?2)",
                 (&grant, grant_doc.to_string()),
             )
             .unwrap();
-            conn.execute(
+            tx.execute(
                 "insert into mcpTokens (id, created, doc) values (?1, 3.5, ?2)",
                 (&token, token_doc.to_string()),
             )
             .unwrap();
+            tx.commit().unwrap();
         }
         let store = Store::open(&path, &key).unwrap();
         let viewer = Viewer { user_id: String::new(), memberships: Default::default() };

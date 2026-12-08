@@ -7,7 +7,7 @@ export const workflowText = (file: string) => readFileSync(workflowPath(file), '
 
 /** A stand-in `gh` for the shell of a step: it answers from files in $STATE (open, previous, body, comments),
  *  as the GitHub CLI would from the API, and notes every call as one line of JSON in $STATE/gh. */
-export const GH_STAND_IN = `printf '%s\\0' "$@" | jq -Rsc 'split("\\u0000")[:-1]' >> "$STATE/gh"
+export const GH_STAND_IN = `for a in "$@"; do printf '%s' "$a" | jq -Rs .; done | jq -sc . >> "$STATE/gh"
 expr=''
 args=("$@")
 for ((i = 0; i < \${#args[@]}; i++)); do [ "\${args[i]}" = --jq ] && expr="\${args[i + 1]}"; done

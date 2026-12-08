@@ -467,10 +467,26 @@ fn hub_gauge_html() -> String {
     ts[start..end].to_owned()
 }
 
+// v1 and v2 are byte for byte as shipped (every install's digest is the bundle's), so their gauge is still the one
+// that showed a breach in the brand orange; v3 has the hub's, which shows it in red.
 #[test]
-fn the_built_in_burn_tracker_is_the_hubs_template() {
+fn the_built_in_burn_tracker_v1_and_v2_are_as_shipped() {
+    use sha2::{Digest, Sha256};
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/functions/ui_templates");
+    let hex = |f: &str| {
+        let bytes = std::fs::read(format!("{dir}/{f}")).unwrap();
+        Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    assert_eq!(hex("burn_tracker_v1.json"), "6b8155b88c190fb2f47f14fb81a8423d30a8bb91d814483b57aadc4bc0a7bbc2");
+    assert_eq!(hex("burn_tracker_v2.json"), "14abf9cfae6878717375398125ad0bf5bf5c49e53b307c9591ce0c40d8989f7b");
     let t = super::ui_templates::built_in("burn-tracker@v1").unwrap();
-    assert_eq!(t["widgets"][0]["htmlBundle"].as_str().unwrap(), hub_gauge_html());
+    let v2 = super::ui_templates::built_in("burn-tracker@v2").unwrap();
+    let v3 = super::ui_templates::built_in("burn-tracker@v3").unwrap();
+    let gauge = t["widgets"][0]["htmlBundle"].as_str().unwrap();
+    assert_eq!(gauge, v2["widgets"][0]["htmlBundle"].as_str().unwrap());
+    assert!(gauge.contains(".breach{color:var(--accent-500)!important}"));
+    assert_ne!(gauge, hub_gauge_html());
+    assert_eq!(v3["widgets"][0]["htmlBundle"].as_str().unwrap(), hub_gauge_html());
     assert_eq!(t["widgets"][0]["manifest"]["slug"], "burn-runway-gauge");
     assert_eq!(t["pages"][0]["spec"]["templateKey"], "burn_tracker");
     assert_eq!(t["pages"][0]["spec"]["root"]["children"][0]["children"][0]["databaseId"], "db_burn_expenses");
@@ -526,7 +542,8 @@ fn an_agent_installs_the_burn_tracker_in_one_call_and_its_bindings_survive_renam
     );
     assert_eq!(page["widgets"][0]["id"], json!(widget_id));
     assert_eq!(page["widgets"][0]["manifest"]["allowedActions"][0]["databaseId"], json!(expenses));
-    assert_eq!(page["widgets"][0]["htmlBundle"].as_str().unwrap(), hub_gauge_html());
+    let v1 = super::ui_templates::built_in("burn-tracker@v1").unwrap();
+    assert_eq!(page["widgets"][0]["htmlBundle"], v1["widgets"][0]["htmlBundle"]);
     let statuses: Vec<&Value> = page["bindings"].as_array().unwrap().iter().map(|b| &b["status"]).collect();
     assert!(statuses.iter().all(|s| **s == "ok"), "{}", page["bindings"]);
     // The stored spec is still a valid spec, the same one the hub renders.
@@ -605,7 +622,7 @@ fn an_install_lands_whole_or_not_at_all() {
     assert_eq!(page["template"]["id"], "crm@v1");
     assert_eq!(page["title"], "CRM");
     let (_, message) = refused(&w, "templates:install", json!({ "workspaceId": s.ws, "template": "nope@v1" }));
-    assert_eq!(message, "No template nope@v1. Built in: burn-tracker@v1, burn-tracker@v2");
+    assert_eq!(message, "No template nope@v1. Built in: burn-tracker@v1, burn-tracker@v2, burn-tracker@v3");
 }
 
 #[test]
@@ -1665,36 +1682,99 @@ fn property_ids(d: &Value) -> Vec<String> {
 }
 
 // P1-3: v1 is as first shipped (two databases, Item/Vendor/Service/Monthly cost), so its installs replay; v2 is the
-// hub's three-database template, and every v1 property is in v2 under the same id and type.
+// three-database template, and every v1 property is in v2 under the same id and type. v3 is the hub's: v2's
+// databases and pages with the hub's gauge, and `burn-tracker` alone is v3.
 #[test]
-fn burn_tracker_v1_is_as_shipped_and_v2_is_the_hubs_three_database_template() {
+fn burn_tracker_v1_is_as_shipped_and_v3_is_the_hubs_three_database_template() {
     let v1 = super::ui_templates::built_in("burn-tracker@v1").unwrap();
     let v2 = super::ui_templates::built_in("burn-tracker@v2").unwrap();
-    assert_eq!(super::ui_templates::built_in("burn-tracker").unwrap(), v2);
-    assert_eq!((&v1["version"], &v2["version"]), (&json!(1), &json!(2)));
+    let v3 = super::ui_templates::built_in("burn-tracker@v3").unwrap();
+    assert_eq!(super::ui_templates::built_in("burn-tracker").unwrap(), v3);
+    assert_eq!((&v1["version"], &v2["version"], &v3["version"]), (&json!(1), &json!(2), &json!(3)));
+    for k in ["key", "name", "description", "databases", "pages"] {
+        assert_eq!(v3[k], v2[k], "{k}");
+    }
+    assert_eq!(v3["widgets"][0]["manifest"], v2["widgets"][0]["manifest"]);
     let refs = |t: &Value| t["databases"].as_array().unwrap().iter().map(|d| d["ref"].clone()).collect::<Vec<_>>();
     assert_eq!(refs(&v1), [json!("db_burn_expenses"), json!("db_burn_subscriptions")]);
     assert_eq!(refs(&v2), [json!("db_burn_expenses"), json!("db_burn_subscriptions"), json!("db_burn_metered")]);
     assert_eq!(v1["databases"][0]["properties"][0]["name"], "Item");
-    assert_eq!(v2["widgets"][0]["htmlBundle"].as_str().unwrap(), hub_gauge_html());
+    assert_eq!(v3["widgets"][0]["htmlBundle"].as_str().unwrap(), hub_gauge_html());
     for (old, new) in v1["databases"].as_array().unwrap().iter().zip(v2["databases"].as_array().unwrap()) {
         for p in old["properties"].as_array().unwrap() {
             let q = new["properties"].as_array().unwrap().iter().find(|q| q["id"] == p["id"]).expect("kept in v2");
             assert_eq!(q["type"], p["type"], "{}", p["id"]);
         }
     }
-    // The hub's preview names the same databases and properties as v2.
+    // The hub's preview names the same databases and properties as v3.
     let ts = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../hub/src/components/intelligent-ui/templates/burnTracker.ts"
     ))
     .unwrap();
-    for d in v2["databases"].as_array().unwrap() {
+    for d in v3["databases"].as_array().unwrap() {
         assert!(ts.contains(&format!("'{}'", d["ref"].as_str().unwrap())), "{}", d["ref"]);
         for p in d["properties"].as_array().unwrap() {
             assert!(ts.contains(&format!("'{}'", p["id"].as_str().unwrap())), "{}", p["id"]);
         }
     }
+}
+
+// burn-tracker@v3 (and `burn-tracker` alone) over a v2 or v1 install upgrades it in place: the same databases, page
+// and widget, and the widget, still as the earlier version shipped it, takes the hub's gauge, which shows a breach in
+// red. Installing v3 again is a replay, and v2 is now a conflict, as v1 is after v2.
+#[test]
+fn burn_tracker_v3_over_a_v2_or_v1_install_turns_its_gauge_red_in_place() {
+    for from in ["burn-tracker@v1", "burn-tracker@v2"] {
+        let f = Fixture::new("ui-template-v3");
+        let before = f.agent("template_install", json!({ "template": from, "project": "KOB" }));
+        let widget = before["widgets"][0]["id"].clone();
+        let was = f.agent("ui_widget_get", json!({ "widget": "burn-runway-gauge" }));
+        assert_ne!(was["htmlBundle"].as_str().unwrap(), hub_gauge_html());
+
+        let up = f.agent("template_install", json!({ "template": "burn-tracker", "project": "KOB" }));
+        assert_eq!(
+            (&up["installed"], &up["upgradedFrom"], &up["template"]),
+            (&json!(true), &json!(from), &json!("burn-tracker@v3"))
+        );
+        assert_eq!((&up["pages"][0]["id"], &up["widgets"][0]["id"]), (&before["pages"][0]["id"], &widget));
+        for d in before["databases"].as_array().unwrap() {
+            assert_eq!(by_ref(&up, d["ref"].as_str().unwrap())["id"], d["id"]);
+        }
+        let now = f.agent("ui_widget_get", json!({ "widget": "burn-runway-gauge" }));
+        assert_eq!(now["htmlBundle"].as_str().unwrap(), hub_gauge_html(), "{from}");
+        assert!(now["htmlBundle"].as_str().unwrap().contains(".breach{color:var(--danger-fg)!important}"));
+        assert_eq!((&now["manifest"], &now["title"]), (&was["manifest"], &was["title"]));
+        assert_eq!(now["version"].as_f64().unwrap(), was["version"].as_f64().unwrap() + 1.0);
+        let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+        assert_eq!(page["template"]["id"], "burn-tracker@v3");
+        assert_eq!(page["widgets"][0]["htmlBundle"].as_str().unwrap(), hub_gauge_html());
+        assert!(page["bindings"].as_array().unwrap().iter().all(|b| b["status"] == "ok"), "{}", page["bindings"]);
+
+        let again = f.agent("template_install", json!({ "template": "burn-tracker@v3", "project": "KOB" }));
+        assert_eq!((&again["installed"], &again["widgets"]), (&json!(false), &up["widgets"]));
+        assert_eq!(f.agent("ui_widget_get", json!({ "widget": "burn-runway-gauge" }))["version"], now["version"]);
+        let e = f.w.call(&f.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+        assert_eq!(code_and_message(e.unwrap_err()).0, "conflict");
+    }
+}
+
+// A gauge a person changed keeps their markup when v3 upgrades the install it came from.
+#[test]
+fn burn_tracker_v3_keeps_a_gauge_a_person_changed() {
+    let f = Fixture::new("ui-template-v3-own");
+    f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
+    let was = f.agent("ui_widget_get", json!({ "widget": "burn-runway-gauge" }));
+    let mine = was["htmlBundle"].as_str().unwrap().replace("var(--accent-500)", "hotpink");
+    f.agent(
+        "ui_widget_save",
+        json!({ "manifest": was["manifest"], "html_bundle": mine, "expected_version": was["version"] }),
+    );
+    let up = f.agent("template_install", json!({ "template": "burn-tracker@v3", "project": "KOB" }));
+    assert_eq!((&up["upgradedFrom"], &up["template"]), (&json!("burn-tracker@v2"), &json!("burn-tracker@v3")));
+    let now = f.agent("ui_widget_get", json!({ "widget": "burn-runway-gauge" }));
+    assert_eq!(now["htmlBundle"], json!(mine));
+    assert_eq!(now["version"].as_f64().unwrap(), was["version"].as_f64().unwrap() + 1.0);
 }
 
 // P1-3: burn-tracker@v2 over a burn-tracker@v1 install upgrades it in place: every database, property and page
@@ -2008,7 +2088,16 @@ fn a_rematerialized_legacy_v1_install_upgrades_with_native_sync_enabled() {
 //    creates duplicate databases even if the widget is later archived).
 #[test]
 fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_in_place() {
-    let f = Fixture::new("ui-template-renamed-pre002-burn");
+    renamed_pre_002_burn_tracker_upgrade(false);
+}
+
+#[test]
+fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_after_hosted_pruning() {
+    renamed_pre_002_burn_tracker_upgrade(true);
+}
+
+fn renamed_pre_002_burn_tracker_upgrade(hosted: bool) {
+    let mut f = Fixture::new("ui-template-renamed-pre002-burn");
     let v1 = f.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     let page = v1["pages"][0]["id"].as_str().unwrap().to_owned();
     let expenses = by_ref(&v1, "db_burn_expenses")["id"].as_str().unwrap().to_owned();
@@ -2033,10 +2122,21 @@ fn a_renamed_pre_002_burn_tracker_v1_install_upgrades_in_place() {
             Ok(())
         })
         .unwrap();
+    if hosted {
+        crate::functions::world::prune_legacy_history(&mut f.w.app);
+    }
     let up = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!((&up["installed"], &up["upgradedFrom"]), (&json!(true), &json!("burn-tracker@v1")));
     assert_eq!(up["pages"][0]["id"], page);
     assert_eq!(by_ref(&up, "db_burn_expenses")["id"], expenses);
+    if hosted {
+        let remaining: u64 =
+            f.w.app
+                .store
+                .read(|r| Ok(r.conn().query_row("select count(*) from template_creation", [], |row| row.get(0))?))
+                .unwrap();
+        assert_eq!(remaining, 0);
+    }
     let metered = by_ref(&up, "db_burn_metered")["id"].as_str().unwrap().to_owned();
     let replay = f.agent("template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }));
     assert_eq!(replay["installed"], false);
@@ -3077,7 +3177,7 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
 
     // 17. Round 25 P1-1: A Phase 2B custom copy of `burn-tracker@v1` created WITHOUT `icon`, and
     //     edited LATER to add `icon: "🔥"`, MUST NOT qualify as built-in on `burn-tracker@v2`.
-    let f17 = Fixture::new("ui-template-p2b-later-icon-edit");
+    let mut f17 = Fixture::new("ui-template-p2b-later-icon-edit");
     let t17 = f17.agent("template_install", json!({ "template": "burn-tracker@v1", "project": "KOB" }));
     let t17_orig = t17["pages"][0]["id"].as_str().unwrap().to_owned();
     let t17_wid = t17["widgets"][0]["id"].as_str().unwrap().to_owned();
@@ -3110,6 +3210,7 @@ fn phase_2b_named_copy_and_custom_burn_tracker_are_never_confused_with_default_b
             Ok(())
         })
         .unwrap();
+    crate::functions::world::prune_legacy_history(&mut f17.w.app);
     let err17 = f17
         .w
         .call(&f17.key, BOT, "template_install", json!({ "template": "burn-tracker@v2", "project": "KOB" }))

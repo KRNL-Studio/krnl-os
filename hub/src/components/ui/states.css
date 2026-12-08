@@ -1,0 +1,31 @@
+/* Loading and empty states (docs/design/kernel-ui-spec.md 3.13 and 3.14). Owner: 2c. */
+
+/* The skeleton pulse: opacity 1 to 0.5 and back over --dur-pulse, ease-in-out, every bar in step. */
+@keyframes skeleton-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+
+.skeleton {
+  animation: skeleton-pulse var(--dur-pulse) ease-in-out infinite;
+}
+
+/*
+ * Reduced motion: the bars hold still. The global clamp shortens animations to 0.01 ms, which on an infinite pulse
+ * is a flicker, so the pulse is switched off here instead.
+ */
+@media (prefers-reduced-motion: reduce) {
+  .skeleton { animation: none !important; }
+}
+
+/*
+ * A full-panel empty state sits lower than one inside a section, so the texture has the panel body above it to
+ * fill (5.2: the field stops 160 px above the line). On a phone there is no panel texture, and the line is at 96.
+ */
+.empty-panel {
+  padding-top: clamp(96px, 32vh, 320px);
+}
+
+@media (max-width: 767px) {
+  .empty-panel { padding-top: 96px; }
+}

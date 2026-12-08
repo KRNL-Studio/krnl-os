@@ -17,7 +17,7 @@ use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use icu_properties::CodePointMapData;
 
 use super::issues::key_of;
-use super::js::js_len;
+use super::js::{js_len, js_space};
 use super::str_of;
 use crate::access::{take, Access, Feature, Level, Place};
 
@@ -80,11 +80,6 @@ pub(crate) fn duplicates_of<'a>(title: &str, candidates: &'a [Candidate], skip: 
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
     scored.into_iter().take(3).map(|(c, _)| c).collect()
-}
-
-/// JavaScript's `\s`: Unicode's white space without U+0085, and U+FEFF (as `js_trim`).
-fn js_space(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
 fn category(c: char) -> GeneralCategory {

@@ -15,7 +15,7 @@ use super::agent_api::shapes::plain;
 use super::chat::note_reply;
 use super::doc_content::shared_workspace;
 use super::issue_bulk::BULK_MAX;
-use super::js::{js_len, js_number, js_number_text, js_trim, truthy};
+use super::js::{js_len, js_number, js_number_text, js_space, js_trim, truthy};
 use super::notify::{notify, Notice};
 use super::people::mention_ids;
 use super::prosemirror::take_rows;
@@ -111,6 +111,9 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
     let runs_on = host.unwrap_or_else(|| json!(id(agent)));
     let status = unique(w, Table::AgentStatus, &[("memberId", runs_on)])?;
     if !status.is_some_and(|s| truthy(s.get("runner"))) {
+        // Nothing here can start it, so it hears of this in its inbox. A cloud agent that left a doorbell
+        // is told to look now (agent_wakes.rs).
+        super::agent_wakes::ring(w, agent)?;
         return Ok(false);
     }
 
@@ -352,8 +355,7 @@ pub(crate) fn restart_at(body: &str, agent_id: &str) -> Option<(usize, usize)> {
     body.match_indices(mention.as_str()).find_map(|(at, m)| {
         let end_of_mention = at + m.len();
         let rest = &body[end_of_mention..];
-        let spaces = rest.len()
-            - rest.trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}').len();
+        let spaces = rest.len() - rest.trim_start_matches(js_space).len();
         let after = rest[spaces..].strip_prefix("/new")?;
         let word = after.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
         (!word).then_some((end_of_mention, end_of_mention + spaces + 4))
@@ -1065,7 +1067,7 @@ mod tests {
     // TS: hub/convex/issueBulk.test.ts:607, adapted for cross-scope delivery.
     #[test]
     fn a_batch_link_waits_for_its_run_and_is_removed_only_on_confirmed_end() {
-        let f = Fixture::new("hooks-stale-rows");
+        let mut f = Fixture::new("hooks-stale-rows");
         let run = f.run(&f.b, &f.agent, Some(10.0), "queued");
         let mut ended = Vec::new();
         for status in ["done", "failed", "cancelled"] {
@@ -1102,6 +1104,7 @@ mod tests {
         assert!(f.waits(&run));
 
         f.w.app.store.write(|w| w.delete(Table::Runs, &late)).unwrap();
+        crate::functions::world::prune_legacy_history(&mut f.w.app);
         assert!(!f.waits(&run));
         assert_eq!(f.links(&late), 0);
         assert!(f.w.app.store.read(|r| r.tombstoned(&link)).unwrap());

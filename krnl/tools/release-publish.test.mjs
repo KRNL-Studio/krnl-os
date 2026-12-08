@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +11,8 @@ const script = fileURLToPath(new URL('./release-publish.sh', import.meta.url));
 const manifest = (version) => JSON.stringify({ version, pub_date: '2026-11-21T00:00:00Z' });
 const old = manifest('1.0.0');
 const next = manifest('1.1.0');
+const installers = ['universal.dmg', 'amd64.deb', 'amd64.AppImage'];
+const sha256 = (body) => 'sha256:' + createHash('sha256').update(body).digest('hex');
 
 const gh = `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -63,16 +66,23 @@ else if (command === 'release' && method === 'upload' && verb === 'updates') {
 
 const curl = `#!/usr/bin/env node
 const fs = require('node:fs');
-const [, , , , output, url] = process.argv;
+const args = process.argv.slice(2);
+if (args[0] !== '-q') process.exit(2);
+const url = args.at(-1);
+const output = args[3];
 const state = JSON.parse(fs.readFileSync(process.env.KRNL_TEST_RELEASE_STATE));
 const name = url.split('/').at(-1);
-if (url.startsWith('https://raw.githubusercontent.com/') && url.endsWith('/refs/heads/main/updates/' + state.name)) {
+const fault = process.env.KRNL_TEST_RELEASE_FAULT;
+if (url === 'https://api.github.com/repos/fixture/releases/releases/latest') {
+  console.log(JSON.stringify({ tag_name: fault === 'wrong-latest' ? 'app-v1.0.0' : state.tag }));
+} else if (url.startsWith('https://raw.githubusercontent.com/') && url.endsWith('/refs/heads/main/updates/' + state.name)) {
   fs.writeFileSync(output, state.channel.body);
 } else {
   const assets = url.includes('/releases/download/updates/') ? state.legacy : state.published;
   const asset = assets.find((asset) => asset.name === name);
   if (!asset) process.exit(22);
-  fs.writeFileSync(output, asset.body);
+  const wrongAlias = url.includes('/releases/latest/download/') && fault === name;
+  fs.writeFileSync(output, wrongAlias ? 'older installer' : asset.body);
 }
 `;
 
@@ -92,10 +102,20 @@ function fixture(t, product) {
   writeFileSync(join(bin, 'gh'), gh, { mode: 0o755 });
   writeFileSync(join(bin, 'curl'), curl, { mode: 0o755 });
   writeFileSync(join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  writeFileSync(join(bin, 'seq'), '#!/bin/sh\necho 1\n', { mode: 0o755 });
+  const published = [{ id: 2, name, body: next }];
+  if (product === 'app') {
+    for (const suffix of installers) {
+      const body = `installer ${suffix}`;
+      for (const name of [`krnl-os_1.1.0_${suffix}`, `krnl-os_${suffix}`]) {
+        writeFileSync(join(dist, name), body);
+        published.push({ id: published.length + 2, name, body, digest: sha256(body) });
+      }
+    }
+  }
   writeFileSync(state, JSON.stringify({
-    name, tag, channel: { sha: 'old', body: old },
+    name, tag, published, channel: { sha: 'old', body: old },
     legacy: [{ id: 1, name, body: old }],
-    published: [{ id: 2, name, body: next }],
   }));
   const env = {
     ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: dir, GH_TOKEN: 'fixture',
@@ -108,7 +128,7 @@ function fixture(t, product) {
     const url = legacy ? `https://github.com/fixture/releases/releases/download/updates/${name}` :
       configured.replace('KRNL-Studio/krnl-os-releases', 'fixture/releases');
     const output = join(dir, 'client.json');
-    const response = spawnSync(join(bin, 'curl'), ['-fsL', '-o', output, url], { env });
+    const response = spawnSync(join(bin, 'curl'), ['-q', '-fsL', '-o', output, url], { env });
     assert.equal(response.status, 0, `${url} must still answer`);
     return readFileSync(output, 'utf8');
   };
@@ -153,3 +173,22 @@ test('a rejected switch leaves the old manifest live and a lost reply is read ba
   assert.equal(published.status, 0, published.stderr);
   assert.equal(mock.client(), next);
 });
+
+test('a retry with the wrong public latest tag leaves the old feed live', (t) => {
+  const mock = fixture(t, 'app');
+  const failed = mock.run('wrong-latest');
+  assert.equal(failed.status, 1);
+  assert.match(failed.stderr, /public latest release is app-v1\.0\.0, expected app-v1\.1\.0/);
+  assert.equal(mock.client(), old);
+});
+
+for (const suffix of installers) {
+  test(`a retry with stale latest ${suffix} bytes leaves the old feed live`, (t) => {
+    const mock = fixture(t, 'app');
+    const alias = `krnl-os_${suffix}`;
+    const failed = mock.run(alias);
+    assert.equal(failed.status, 1);
+    assert.ok(failed.stderr.includes(`/releases/latest/download/${alias} did not download as published`));
+    assert.equal(mock.client(), old);
+  });
+}

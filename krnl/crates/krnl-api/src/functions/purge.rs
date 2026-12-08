@@ -318,6 +318,8 @@ pub(crate) static CASCADE: &[Entry] = &[
         ..ENTRY
     },
     Entry { table: Table::AgentStatus, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
+    // The core's own: a cloud agent's doorbell, which goes with its workspace.
+    Entry { table: Table::AgentWakes, parents: &[in_workspace!("by_workspaceId")], ..ENTRY },
     Entry {
         table: Table::AgentSessions,
         parents: &[under!(Members, "by_agentId_and_conversation_and_audience", "agentId")],
@@ -1089,9 +1091,7 @@ fn verified_kept_claim(r: &Read, table: Table, id: &str, workspace: &str, claim:
     if !is_id_of_table(id, table.name())
         || r.get(table, id)?.is_some()
         || r.conn()
-            .query_row("select exists(select 1 from ops where id = ?1 and field = '_deleted')", [id], |row| {
-                row.get::<_, bool>(0)
-            })
+            .query_row("select exists(select 1 from deleted_rows where id = ?1)", [id], |row| row.get::<_, bool>(0))
             .map_err(anyhow::Error::from)?
         || (table.in_workspace() && claim.get("workspaceId").and_then(Value::as_str) != Some(workspace))
     {

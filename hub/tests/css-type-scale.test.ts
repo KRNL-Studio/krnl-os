@@ -1,11 +1,15 @@
-// Font sizes in the app's CSS come from the type scale in src/index.css, as class names do (atlas/type-scale).
-// KOB-166 found the database and editor stylesheets setting 12.5, 14, 22, 24, 26 and 32 px by hand, so a table
-// cell, a row title and a page heading each had a size no other screen used.
+// The app's stylesheets keep to the tokens, as class names do (atlas/type-scale and atlas/class-discipline).
+// Font sizes: KOB-166 found the database and editor stylesheets setting 12.5, 14, 22, 24, 26 and 32 px by hand, so a
+// table cell, a row title and a page heading each had a size no other screen used. Weights (spec 2.8): 400, 500 and
+// 600 only; 650 and 700 had crept in. Radii (spec 2.6): the radius tokens, a pill or a circle; the canvas had 1, 2, 3,
+// 9, 10 and 13 px corners beside the 4, 6 and 8 of the tokens.
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const src = new URL('../src/', import.meta.url).pathname;
+const hub = new URL('../', import.meta.url).pathname;
+const src = join(hub, 'src');
+const canvas = join(hub, 'public/canvas');
 
 function cssFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
@@ -13,52 +17,135 @@ function cssFiles(dir: string): string[] {
   );
 }
 
-/** A size that is a step of the scale, or follows its parent. */
-const SCALED = /^(?:var\(--text-[\w-]+\)|\d*\.?\d+(?:em|%)|inherit)$/;
-/** A length in a font shorthand: `600 11px/16px`. */
-const LENGTH = /\d(?:px|rem|pt)\b/;
+type Found = { line: number; selector: string; property: string; value: string };
 
-/** Every font-size and font shorthand in a stylesheet, with its line, selector and value. */
-function fontSizes(css: string) {
-  const out: { line: number; selector: string; value: string }[] = [];
+/** Every declaration of the given properties in a stylesheet, with its line and selector. Comments are skipped. */
+function declarations(css: string, property: RegExp): Found[] {
+  const out: Found[] = [];
   const text = css.replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, ' '));
-  const re = /(?:^|[;{\s])(font-size|font)\s*:\s*([^;}]+)/g;
+  const re = new RegExp(`(?:^|[;{\\s])(${property.source})\\s*:\\s*([^;}]+)`, 'g');
   for (const m of text.matchAll(re)) {
     const at = m.index ?? 0;
     const open = text.lastIndexOf('{', at);
     const close = text.lastIndexOf('}', open);
     const selector = text.slice(close + 1, open).trim().replace(/\s+/g, ' ');
-    const value = m[2].replace(/!important/, '').trim();
-    const off = m[1] === 'font-size' ? !SCALED.test(value) : LENGTH.test(value);
-    if (off) out.push({ line: text.slice(0, at).split('\n').length, selector, value });
+    out.push({ line: text.slice(0, at).split('\n').length, selector, property: m[1], value: m[2].replace(/!important/, '').trim() });
   }
   return out;
+}
+
+/** A size that is a step of the scale, or follows its parent. */
+const SCALED = /^(?:var\(--text-[\w-]+\)|\d*\.?\d+(?:em|%)|inherit)$/;
+/** A length in a font shorthand: `600 11px/16px`. */
+const LENGTH = /\d(?:px|rem|pt)\b/;
+
+/** Font sizes off the scale: a font-size that is not a step, or a shorthand with a length in it. */
+function fontSizes(css: string) {
+  return declarations(css, /font-size|font/).filter((d) => (d.property === 'font-size' ? !SCALED.test(d.value) : LENGTH.test(d.value)));
+}
+
+/** A weight of the three, a weight token, or the parent's. */
+const WEIGHT = /^(?:400|500|600|normal|inherit|var\(--font-weight-(?:normal|medium|semibold)\))$/;
+
+/** Weights off the three: a font-weight, or the weight that leads a font shorthand (`700 13px/18px …`). */
+function fontWeights(css: string) {
+  return declarations(css, /font-weight|font/).filter((d) => {
+    if (d.property === 'font-weight') return !WEIGHT.test(d.value);
+    const lead = /^(\d{3}|bold|bolder|lighter)\b/.exec(d.value);
+    return !!lead && !WEIGHT.test(lead[1]);
+  });
+}
+
+/** One corner of a radius: a radius token, a pill, a circle, none, or the parent's. */
+const CORNER = /^(?:var\(--radius-[\w-]+\)|9999px|50%|0|inherit)$/;
+
+/** Radii off the tokens. A shorthand's corners (`var(--radius-2xl) var(--radius-2xl) 0 0`) are checked one by one. */
+function radii(css: string) {
+  return declarations(css, /border(?:-[a-z]+)*-radius/).filter((d) => {
+    const corners = d.value.split('/').flatMap((half) => half.trim().split(/\s+(?![^(]*\))/));
+    return !corners.every((c) => CORNER.test(c));
+  });
+}
+
+type Allowed = { file: string; selector?: RegExp; value?: string; why: string };
+
+function check(name: string, found: Found[], allowed: Allowed[]) {
+  return found
+    .filter((f) => !allowed.some((a) => a.file === name && (!a.selector || a.selector.test(f.selector)) && (!a.value || a.value === f.value)))
+    .map((f) => `${name}:${f.line} ${f.selector} { ${f.property}: ${f.value} }`);
 }
 
 /**
  * Sizes allowed off the scale, each with its reason. The landing page is its own look with its own display sizes.
  * iOS zooms into any field set under 16 px when it takes focus, so on a phone every field is 16 px.
  */
-const allowed: { file: string; selector?: RegExp; value?: string; why: string }[] = [
+const sizesAllowed: Allowed[] = [
   { file: 'pages/landing/landing.css', why: 'the public landing page keeps its own look' },
   { file: 'mobile.css', selector: /input:not\(\[type='checkbox'\], \[type='radio'\]\), textarea/, value: '16px', why: 'iOS zooms into a field under 16 px' },
 ];
 
-describe('CSS font sizes are on the type scale', () => {
-  it('finds the sizes it is meant to refuse', () => {
+/** Weights and radii allowed off the tokens. The landing page is out of the overhaul (spec 8). */
+const weightsAllowed: Allowed[] = [{ file: 'pages/landing/landing.css', why: 'the public landing page keeps its own look' }];
+
+const radiiAllowed: Allowed[] = [
+  { file: 'pages/landing/landing.css', why: 'the public landing page keeps its own look' },
+  // On a phone a header button keeps its 6 px face inside a 4 px transparent border that widens the hit to 44 px
+  // (mobile.css, face versus hit), so the outer corner is the face's plus the border.
+  { file: 'mobile.css', selector: /\.touch-face/, value: 'calc(var(--radius-md) + 4px)', why: 'a 6 px face inside a 4 px hit border' },
+  // The board canvas draws shapes, not controls (spec 2.6): a rectangle has 2 px corners.
+  { file: 'canvas/style.css', selector: /^\.card\.shape-rectangle$/, value: '2px', why: 'the rectangle shape on a board' },
+  // A comment bubble is a pill with one sharp corner where it points. Its round corners are half its height (26 px, 32
+  // on touch): 9999px would scale the sharp corner away with them.
+  { file: 'canvas/style.css', selector: /(?:^|\s)\.talk$/, value: '13px 13px 13px var(--radius-xs)', why: 'a comment bubble, 26 px high' },
+  { file: 'canvas/style.css', selector: /(?:^|\s)\.talk$/, value: '16px 16px 16px var(--radius-xs)', why: 'a comment bubble on touch, 32 px high' },
+];
+
+const files = [...cssFiles(src).map((f) => ({ file: f, name: relative(src, f) })), ...cssFiles(canvas).map((f) => ({ file: f, name: `canvas/${relative(canvas, f)}` }))];
+
+describe('the stylesheet checks find what they are meant to refuse', () => {
+  it('sizes', () => {
     const found = fontSizes(`.a { font-size: 12.5px; } .b { font-size: var(--text-sm); } .c { font: 600 11px/16px var(--font-sans); }
       .d { font-size: 0.875rem !important; } .e { font-size: 0.9em; } /* font-size: 40px */ .f { font: inherit; }`);
     expect(found.map((f) => f.value)).toEqual(['12.5px', '600 11px/16px var(--font-sans)', '0.875rem']);
     expect(found[0].selector).toBe('.a');
   });
 
-  for (const file of cssFiles(src)) {
-    const name = relative(src, file);
+  it('weights', () => {
+    const found = fontWeights(`.a { font-weight: 700; } .b { font-weight: 500; } .c { font: 650 13px/18px var(--font-sans); }
+      .d { font-weight: bold !important; } .e { font-weight: var(--font-weight-semibold); } .f { font: 600 13px/22px x; }
+      .g { font: inherit; } /* font-weight: 800 */ .h { font-weight: normal; }`);
+    expect(found.map((f) => f.value)).toEqual(['700', '650 13px/18px var(--font-sans)', 'bold']);
+  });
+
+  it('radii', () => {
+    const found = radii(`.a { border-radius: 8px; } .b { border-radius: var(--radius-lg); } .c { border-radius: 0 0 9px 9px; }
+      .d { border-radius: var(--radius-2xl) var(--radius-2xl) 0 0 !important; } .e { border-top-left-radius: 3px; }
+      .f { border-radius: 50%; } .g { border-radius: 9999px; } .h { --radius: 0.5rem; } .i { border-radius: inherit; }
+      .j { border-radius: calc(var(--radius-md) + 4px); }`);
+    expect(found.map((f) => `${f.selector} ${f.value}`)).toEqual(['.a 8px', '.c 0 0 9px 9px', '.e 3px', '.j calc(var(--radius-md) + 4px)']);
+  });
+});
+
+describe('CSS font sizes are on the type scale', () => {
+  for (const { file, name } of files.filter((f) => !f.name.startsWith('canvas/'))) {
     it(name, () => {
-      const off = fontSizes(readFileSync(file, 'utf8')).filter(
-        (f) => !allowed.some((a) => a.file === name && (!a.selector || a.selector.test(f.selector)) && (!a.value || a.value === f.value)),
-      );
-      expect(off.map((f) => `${name}:${f.line} ${f.selector} { ${f.value} }`), 'use var(--text-2xs) to var(--text-2xl), em, % or inherit').toEqual([]);
+      expect(check(name, fontSizes(readFileSync(file, 'utf8')), sizesAllowed), 'use var(--text-2xs) to var(--text-2xl), em, % or inherit').toEqual([]);
+    });
+  }
+});
+
+describe('CSS font weights are 400, 500 or 600', () => {
+  for (const { file, name } of files) {
+    it(name, () => {
+      expect(check(name, fontWeights(readFileSync(file, 'utf8')), weightsAllowed), 'use 400, 500 or 600 (spec 2.8)').toEqual([]);
+    });
+  }
+});
+
+describe('CSS radii are the tokens, a pill or a circle', () => {
+  for (const { file, name } of files) {
+    it(name, () => {
+      expect(check(name, radii(readFileSync(file, 'utf8')), radiiAllowed), 'use var(--radius-xs) to var(--radius-2xl), 9999px, 50% or 0 (spec 2.6)').toEqual([]);
     });
   }
 });

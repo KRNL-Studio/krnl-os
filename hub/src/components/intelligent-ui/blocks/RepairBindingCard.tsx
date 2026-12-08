@@ -38,7 +38,7 @@ function RepairRow({ binding, onRepair }: { binding: BrokenBinding; onRepair?: (
             options={binding.replacements.map((r) => ({ value: r.propertyId, label: r.name }))}
           />
           {canRepair && (
-            <Button size="sm" variant="outline" onClick={() => onRepair({ blockId: binding.blockId, path: binding.path, propertyId: effectiveChoice })}>
+            <Button size="sm" variant="secondary" onClick={() => onRepair({ blockId: binding.blockId, path: binding.path, propertyId: effectiveChoice })}>
               Use this property
             </Button>
           )}

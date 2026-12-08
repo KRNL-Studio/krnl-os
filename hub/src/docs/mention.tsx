@@ -97,7 +97,7 @@ export function MentionMenu({ items, loadingState, selectedIndex, onItemClick }:
         item={{
           title: agent ? agentOwnName(c.name) : c.name,
           subtext: agent ? `${device ? `On ${device}. ` : ''}Finds the page in its inbox. No run starts.` : undefined,
-          icon: <Avatar name={c.name} url={c.avatarUrl} agent={agent} size={20} />,
+          icon: <Avatar name={c.name} url={c.avatarUrl} agent={agent} size="sm" />,
         }}
       />,
     );

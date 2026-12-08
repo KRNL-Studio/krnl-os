@@ -2,13 +2,14 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
 import { profileHint } from '@/homes/localOnly';
 import { LocalHomeOnly } from '@/homes/LocalHomeOnly';
-import { Navigate, Route, Routes, useLocation } from 'react-router';
+import { matchPath, Navigate, Route, Routes, useLocation } from 'react-router';
 import { useAuth } from '@/auth';
 import { api } from '../../convex/_generated/api';
 import { AlreadySignedIn, SignIn } from '@/pages/SignIn';
 import { Loading } from '@/shell/Loading';
 import { prefetchData, prefetchRoute } from '@/lib/prefetch';
 import { PanelBoundary } from '@/shell/PanelBoundary';
+import { RouteNotFound } from '@/shell/NotFound';
 import { hasSession, markSession } from '@/lib/session';
 import { takePendingCode } from '@/lib/pending';
 import { takePendingMcpRequest } from '@/agents/mcpRequest';
@@ -45,7 +46,7 @@ const McpSignIn = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ defaul
 const ConnectDevmode = lazy(() => import('@/devmode/ConnectDevmode').then((m) => ({ default: m.ConnectDevmode })));
 const DevmodeSignIn = lazy(() => import('@/devmode/ConnectDevmode').then((m) => ({ default: m.DevmodeSignIn })));
 
-/** /privacy, /terms and the rest, for anyone, signed in or not (KOB-16). None while the pages are off. */
+/** Public pages for signed-in and signed-out visitors. */
 const legalRoutes = legalShown
   ? LEGAL_PAGES.map((p) => (
       <Route
@@ -150,14 +151,14 @@ function SignedIn() {
       </Suspense>
     );
   // The Terms come first, but the pages they link to stay readable (KOB-16).
-  if (me && needsTerms(LEGAL_LIVE, me.terms) && !LEGAL_PAGES.some((p) => pathname === `/${p.slug}`))
+  if (me && needsTerms(LEGAL_LIVE, me.terms) && !LEGAL_PAGES.some((p) => matchPath(`/${p.slug}`, pathname)))
     return (
       <Suspense fallback={<Loading />}>
         <TermsGate again={!!me.terms} />
       </Suspense>
     );
   return (
-    <PanelBoundary label="page">
+    <PanelBoundary label="page" home>
       <Suspense fallback={<Loading />}>
         <Routes>
           <Route path="/" element={<Home />} />
@@ -188,12 +189,15 @@ function SignedIn() {
             <Route path="boards" element={<BoardsPage />} />
             <Route path="boards/:boardId" element={<BoardRoute />} />
             <Route path="agents" element={<AgentsPage />} />
+            <Route path="connections" element={<McpConnectionsPage />} />
             <Route path="history/map" element={<HistoryMap />} />
             <Route path="history/:sessionId?" element={<HistoryPage />} />
             <Route path="p/:projectId/*" element={<ProjectPage />} />
             <Route path="settings/:tab?" element={<Settings />} />
+            {/* A path inside a workspace that names nothing: Not found, never the Inbox (spec 3.18). */}
+            <Route path="*" element={<RouteNotFound />} />
           </Route>
-          <Route path="*" element={<Navigate to="/" replace />} />
+          <Route path="*" element={<RouteNotFound />} />
         </Routes>
       </Suspense>
     </PanelBoundary>

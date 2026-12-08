@@ -283,7 +283,8 @@ async fn a_key_the_hub_rejects_stops_the_runs_and_keeps_their_reports_but_not_th
     let at = Instant::now();
     loop {
         let sessions = krnld.sessions().await;
-        let line = sessions.lines().find(|l| l.contains(&run_id)).unwrap_or_else(|| panic!("{sessions}"));
+        // The terminal is not kept, so on a fast machine it can be gone before the first look.
+        let Some(line) = sessions.lines().find(|l| l.contains(&run_id)) else { break };
         if !line.contains("running") {
             break;
         }

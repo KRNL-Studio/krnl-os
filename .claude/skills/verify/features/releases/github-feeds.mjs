@@ -53,13 +53,15 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     const enabled = await rpc('action', 'whatChanged:enable', { projectId, workspaceId: personal, slug: 'site', name: 'Site' });
     const productId = enabled.productId;
     const releases = url(`${state.routes.project}/releases`);
-    const region = () => page.getByRole('region', { name: 'From GitHub' });
+    const region = () => page.getByRole('dialog', { name: 'From GitHub' });
+    // What GitHub sends is a dialog the header's "⋯" menu opens.
+    const openFeeds = async () => { await page.getByRole('button', { name: 'More actions' }).click(); await page.getByRole('menuitem', { name: 'From GitHub' }).click(); await region().waitFor(); };
 
     // No repository yet: the panel says how to connect one.
     await page.goto(releases);
     await settle();
-    await region().getByRole('button', { name: 'Choose' }).click();
-    await region().getByText('No repository is connected to this project.').waitFor();
+    await openFeeds();
+    await region().getByText('No repository is connected to this project').waitFor();
     const connect = region().getByRole('link', { name: 'Connect GitHub' });
     check((await connect.getAttribute('href')).endsWith('/changelog?github=manage'), 'Connect GitHub goes somewhere else');
     await shot('feeds-empty');
@@ -77,8 +79,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
 
     await page.reload();
     await settle();
-    check(await region().getByText('Nothing sent to the log yet').isVisible(), 'the summary should say nothing is sent');
-    await region().getByRole('button', { name: 'Choose' }).click();
+    await openFeeds();
+    await region().getByText('Nothing sent to the log yet').waitFor();
     const site = region().getByRole('combobox', { name: 'What krnl/site sends' });
     const tools = region().getByRole('combobox', { name: 'What krnl/tools sends' });
     // The system Select: open it, then pick the option by its label.
@@ -105,8 +107,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     check(modes['krnl/site'] === 'pulls' && modes['krnl/tools'] === 'pushes' && listed.repos.length === 2, `server says ${JSON.stringify(listed)}`);
     await page.reload();
     await settle();
+    await openFeeds();
     await region().getByText('2 of 2 repositories send to the log').waitFor();
-    await region().getByRole('button', { name: 'Choose' }).click();
     check((await site.textContent()).includes('Merged pull requests') && (await tools.textContent()).includes('Pushes to trunk'), 'the choices did not survive a reload');
 
     // One change what changed? stopped taking and one on its way, as a long outage leaves them. The waiting one is not due
@@ -119,7 +121,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     }
     await page.reload();
     await settle();
-    await region().getByRole('button', { name: 'Choose' }).click();
+    await openFeeds();
     await region().getByText('One change on the way.').waitFor();
     await region().getByText('One change wasn’t sent.').waitFor();
     const sendAgain = region().getByRole('button', { name: 'Send again from krnl/site' });
@@ -139,7 +141,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     check(captured.length === 1 && captured[0].args.capture.pull.number === 7, `what changed? got ${JSON.stringify(captured)}`);
     await page.reload();
     await settle();
-    await region().getByRole('button', { name: 'Choose' }).click();
+    await openFeeds();
     await region().getByText(/Last sent .*: 1 captured\./).waitFor();
     check((await region().getByText('One change wasn’t sent.').count()) === 0, 'the stopped change is still shown after Send again');
     await shot('feeds-sent-again');

@@ -22,6 +22,25 @@ use crate::functions::{find, job, now_ms, Job};
 
 type Rows = BTreeMap<String, (Table, Value)>;
 
+#[test]
+fn a_pruned_tombstone_still_overrides_an_imported_media_claim() {
+    let mut w = World::new("purge-pruned-media-claim");
+    let document = w.put(Table::Docs, json!({"workspaceId":w.ws, "title":"document"}));
+    let claim = crate::functions::fields(json!({"workspaceId":w.ws, "docId":document}));
+    let media = w.put(Table::DocMedia, Value::Object(claim.clone()));
+    let verify = |world: &World, id: &str| {
+        world
+            .app
+            .store
+            .read(|r| verified_kept_claim(r, Table::DocMedia, id, &world.ws, &claim).map_err(Into::into))
+            .unwrap()
+    };
+    assert!(verify(&w, &krnl_core::new_id(Table::DocMedia)));
+    w.app.store.write(|tx| tx.delete(Table::DocMedia, &media)).unwrap();
+    crate::functions::world::prune_legacy_history(&mut w.app);
+    assert!(!verify(&w, &media));
+}
+
 // TS: hub/convex/lib/purge.ts children. Project issues follow status and rank before creation.
 #[test]
 fn a_partial_project_purge_takes_issues_in_the_hosted_index_order() {
@@ -1415,7 +1434,7 @@ fn purging_a_databases_project_takes_its_templates() {
 
 // TS: hub/convex/lib/purge.ts:108 `cascade`, its keys in order (copied from :108 to :527). ORDER is the whole list,
 // as a census meets the tables, kept ones among them; the map is the list without the tables the core does not have,
-// with deviceSignIns, the core's own, after users, uiPages and uiWidgets after databaseConfirmations, and alertKeys after messages. So at the census's limit the same rows are met first, and equal
+// with deviceSignIns, the core's own, after users, uiPages and uiWidgets after databaseConfirmations, and alertKeys after messages, and agentWakes after agentStatus. So at the census's limit the same rows are met first, and equal
 // counts come out in the same order.
 #[test]
 fn the_map_is_in_todays_order() {
@@ -1509,6 +1528,8 @@ fn the_map_is_in_todays_order() {
     core.splice(confirmations + 1..confirmations + 1, ["uiPages", "uiWidgets"]);
     let messages = core.iter().position(|t| *t == "messages").unwrap();
     core.insert(messages + 1, "alertKeys");
+    let status = core.iter().position(|t| *t == "agentStatus").unwrap();
+    core.insert(status + 1, "agentWakes");
     let ours: Vec<&str> = CASCADE.iter().map(|e| e.table.name()).collect();
     assert_eq!(ours, core);
     // Every table krnl-import keeps rows of under a parent is in the order, so a census meets them where today's does.

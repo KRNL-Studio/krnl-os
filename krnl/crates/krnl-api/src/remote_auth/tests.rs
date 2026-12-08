@@ -322,7 +322,10 @@ struct Answer {
 }
 
 async fn ask(app: &Arc<App>, method: Method, path: &str, headers: &[(&str, &str)], body: Value) -> Answer {
-    let mut req = axum::http::Request::builder().method(method).uri(path).header("host", "krnl.example.com");
+    let mut req = axum::http::Request::builder().method(method).uri(path);
+    if !headers.iter().any(|(name, _)| *name == "host") {
+        req = req.header("host", "krnl.example.com");
+    }
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
@@ -433,6 +436,99 @@ async fn a_workos_caller_signs_in_with_their_access_token() {
         c
     }));
     assert_eq!(rpc(&app, &[("authorization", &expired)], "query", "users:me").await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn hosted_first_handoff_opens_the_purchased_workspace_for_solo_and_team() {
+    use crate::hosted::provisioning::{bind_workspace, BACKUP_PATH, BOOTSTRAP_PATH, HOST};
+    use crate::storage_s3::{tests::mock_s3, S3Client};
+
+    const OWNER: &str = "user_owner";
+    const DASHBOARD: &str = "https://dashboard.example.com";
+    const PUBLIC: &str = "https://krnl.example.com";
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    for org in [None, Some(ORG_A)] {
+        let id = uuid::Uuid::new_v4();
+        let s3 = mock_s3();
+        let storage = s3.config(&format!("workspaces/{id}"));
+        let mut config = workos_config(&set, REFRESH_AT_MOST_EVERY);
+        config.org_id = org.map(str::to_owned);
+        config.subject = org.is_none().then(|| OWNER.to_owned());
+        let dir = test_dir("krnl-hosted-purchase-");
+        let store = Store::open(&dir.path().join("krnl.db"), &[4; 32]).unwrap();
+        bind_workspace(&store, Some(id), true).unwrap();
+        let identity = Identity { token_identifier: "local|owner".into(), name: String::new(), email: String::new() };
+        let mut app = App::new(store, identity, None);
+        app.install_remote_auth(RemoteAuth::workos(config, Some(ADMIN)).unwrap());
+        app.set_provisioned_workspace(Some(id));
+        app.set_public_origin(PUBLIC.parse().unwrap());
+        app.set_session_origin(DASHBOARD.into());
+        app.install_maintenance([4; 32]).unwrap();
+        app.install_blob_store(storage.clone());
+        app.install_backups(crate::backup::BackupConfig::new(Duration::from_secs(3600), 24).unwrap()).unwrap();
+        let app = Arc::new(app);
+        let admin = bearer(ADMIN);
+        let headers = [("host", HOST), ("authorization", admin.as_str())];
+        let input =
+            json!({"workspaceId": id, "name": "Purchased workspace", "ownerSubject": OWNER, "organisation": org});
+        let prior = ask(&app, Method::POST, BACKUP_PATH, &headers, Value::Null).await;
+        assert_eq!(prior.status, StatusCode::OK, "{}", prior.body);
+        let mut bad = input.clone();
+        bad["organisation"] = json!("org_wrong");
+        assert_eq!(ask(&app, Method::POST, BOOTSTRAP_PATH, &headers, bad).await.status, StatusCode::CONFLICT);
+        let bootstrapped = ask(&app, Method::POST, BOOTSTRAP_PATH, &headers, input.clone()).await;
+        assert_eq!(bootstrapped.status, StatusCode::OK, "{}", bootstrapped.body);
+        assert_ne!(bootstrapped.body["reference"], prior.body["reference"]);
+        let mut other_owner = input.clone();
+        other_owner["ownerSubject"] = json!("user_different");
+        assert_eq!(ask(&app, Method::POST, BOOTSTRAP_PATH, &headers, other_owner).await.status, StatusCode::CONFLICT);
+        let replay = ask(&app, Method::POST, BOOTSTRAP_PATH, &headers, input).await;
+        assert_eq!(replay.status, StatusCode::OK);
+        assert_eq!(replay.body, bootstrapped.body);
+
+        let mut claims = claims(OWNER);
+        claims["role"] = json!("admin");
+        let token = rs256(&k.rsa, "rsa-1", &claims);
+        let handoff = ask(&app, Method::POST, "/auth/session", &[("origin", DASHBOARD)], json!({"token": token})).await;
+        assert_eq!(handoff.status, StatusCode::OK, "{}", handoff.body);
+        let cookie = cookie_pair(&handoff.headers, "__Host-krnl_session").unwrap();
+        let session =
+            ask(&app, Method::POST, "/api/auth/token", &[("cookie", &cookie), ("origin", PUBLIC)], json!({})).await;
+        assert_eq!(session.status, StatusCode::OK, "{}", session.body);
+        let access = bearer(session.body["accessToken"].as_str().unwrap());
+        let auth = [("authorization", access.as_str())];
+        let me = rpc(&app, &auth, "query", "users:me").await.body;
+        let mine = rpc(&app, &auth, "query", "workspaces:mine").await.body;
+        let workspaces = mine["results"][0]["value"].as_array().expect("owner's workspace list");
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0]["name"], "Purchased workspace");
+        assert_eq!(workspaces[0]["role"], "owner");
+        let selected = &me["results"][0]["value"]["lastWorkspaceId"];
+        assert_eq!(*selected, workspaces[0]["_id"]);
+
+        let restored_path = dir.path().join("first-backup.db");
+        let restore = crate::backup::RestoreOptions {
+            backup: Some(bootstrapped.body["reference"].as_str().unwrap().to_owned()),
+            ..Default::default()
+        };
+        crate::backup::restore(&S3Client::new(storage), &restored_path, &[4; 32], &restore).unwrap();
+        let restored = Store::open(&restored_path, &[4; 32]).unwrap();
+        restored
+            .read(|r| {
+                let workspace = r.get(krnl_core::Table::Workspaces, selected.as_str().unwrap())?.unwrap();
+                assert_eq!(workspace["name"], "Purchased workspace");
+                let owner = &me["results"][0]["value"]["_id"];
+                assert_eq!(workspace["createdBy"], *owner);
+                assert!(r.get(krnl_core::Table::Users, owner.as_str().unwrap())?.is_some());
+                let membership = r
+                    .first(krnl_core::Table::Members, &[("workspaceId", selected.clone()), ("userId", owner.clone())])?
+                    .unwrap();
+                assert_eq!(membership["role"], "owner");
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1013,6 +1109,71 @@ async fn a_browser_signs_in_with_its_token_and_holds_only_a_short_lived_one() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+/// The sign-in page's form must name its origin when it posts. Under `no-referrer` a browser sends
+/// `Origin: null` with a form's POST, which `same_origin` refuses, so no one could sign in from it.
+/// `same-origin` sends the real origin back to this core and no referrer to any other site.
+#[tokio::test]
+async fn the_sign_in_page_lets_its_own_form_name_its_origin_and_forms_from_elsewhere_are_refused() {
+    let (_app_dir, app) =
+        hosted_app("session-origin", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
+    // Every answer the page is drawn from: the page itself, and each refusal a person may retry from.
+    let (_, page, _) = raw(&app, Method::GET, "/auth/sign-in", &[], "").await;
+    let (status, wrong, _) =
+        raw(&app, Method::POST, "/auth/sign-in", &[FORM], "token=not-a-token-anyone-has-0123456789abc").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for headers in [&page, &wrong] {
+        assert_eq!(headers.get_all(header::REFERRER_POLICY).iter().collect::<Vec<_>>(), ["same-origin"]);
+    }
+
+    let mine = "https://krnl.example.com";
+    let refused: &[&[(&str, &str)]] = &[
+        // A sandboxed frame, or a page that hides its origin, from anywhere.
+        &[("origin", "null")],
+        &[("origin", "null"), ("sec-fetch-site", "cross-site")],
+        &[("origin", "null"), ("sec-fetch-site", "same-site")],
+        // `Origin: null` is never taken, even when the browser says the request is same-origin.
+        &[("origin", "null"), ("sec-fetch-site", "same-origin")],
+        // Another site, or another host on this one.
+        &[("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")],
+        &[("origin", "https://evil.example"), ("sec-fetch-site", "same-origin")],
+        &[("origin", "https://other.krnl.example.com"), ("sec-fetch-site", "same-site")],
+        &[("origin", "https://krnl.example.com.evil.example"), ("sec-fetch-site", "cross-site")],
+        &[("origin", "https://krnl.example.com:8443"), ("sec-fetch-site", "same-site")],
+        // This origin named, but the browser says the form was on another site.
+        &[("origin", mine), ("sec-fetch-site", "cross-site")],
+        &[("origin", mine), ("sec-fetch-site", "same-site")],
+        &[("sec-fetch-site", "cross-site")],
+        // Two of either, one of them from elsewhere.
+        &[("origin", mine), ("origin", "https://evil.example"), ("sec-fetch-site", "same-origin")],
+        &[("origin", mine), ("sec-fetch-site", "same-origin"), ("sec-fetch-site", "cross-site")],
+    ];
+    for extra in refused {
+        let headers: Vec<(&str, &str)> = [FORM].into_iter().chain(extra.iter().copied()).collect();
+        let (status, got, page) = raw(&app, Method::POST, "/auth/sign-in", &headers, &format!("token={ALICE}")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{headers:?}");
+        assert!(page.contains("Sign in from this page."), "{headers:?}");
+        assert!(set_cookies(&got).is_empty(), "{headers:?}");
+    }
+    assert_eq!(app.remote_auth.sessions.held(), 0);
+
+    // What a browser sends from the page under its policy: this origin, same-origin.
+    let (status, got, _) = raw(
+        &app,
+        Method::POST,
+        "/auth/sign-in",
+        &[
+            FORM,
+            ("origin", mine),
+            ("sec-fetch-site", "same-origin"),
+            ("referer", "https://krnl.example.com/auth/sign-in"),
+        ],
+        &format!("token={ALICE}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(cookie_pair(&got, "__Host-krnl_session").is_some());
+}
+
 #[tokio::test]
 async fn a_session_never_outlives_the_sign_in_it_was_made_from() {
     let k = keys();
@@ -1035,8 +1196,10 @@ async fn a_session_never_outlives_the_sign_in_it_was_made_from() {
     let age: u64 = session.split("Max-Age=").nth(1).unwrap().parse().unwrap();
     assert!(age <= 120, "{session}");
     // A WorkOS core's page signs no one in by itself: it says where to go.
-    let (_, _, page) = raw(&app, Method::GET, "/auth/sign-in", &[], "").await;
+    let (_, headers, page) = raw(&app, Method::GET, "/auth/sign-in", &[], "").await;
     assert!(page.contains("KRNL Cloud") && !page.contains("<form"), "{page}");
+    // With no form to post, it keeps the strictest policy.
+    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
 }
 
 #[tokio::test]
@@ -2090,7 +2253,10 @@ fn legacy_member(app: &App, email: &str, token: &str) -> String {
                 krnl_core::Table::Users,
                 crate::functions::fields(json!({ "tokenIdentifier": token, "name": "Cofounder", "email": email })),
             )?;
-            let ws = w.insert(krnl_core::Table::Workspaces, crate::functions::fields(json!({ "name": "KRNL" })))?;
+            let ws = w.insert(
+                krnl_core::Table::Workspaces,
+                crate::functions::fields(json!({ "name": "KRNL", "color": "#6366f1" })),
+            )?;
             w.insert(
                 krnl_core::Table::Members,
                 crate::functions::fields(
@@ -2183,11 +2349,82 @@ fn an_admin_rebinds_a_member_by_email_by_hand() {
 }
 
 #[tokio::test]
+async fn two_workos_sign_ins_share_one_membership_and_lose_it_together() {
+    use krnl_core::Table;
+
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let dir = test_dir("krnl-second-sign-in");
+    let db = dir.path().join("krnl.db");
+    let email = "user_work@example.com";
+    let app = fixture_at(dir.path(), authkit_auth(&set, &fake));
+    let user = legacy_member(&app, email, "legacy|cofounder");
+    let workspace = app
+        .store
+        .read(|r| Ok(r.first(Table::Members, &[("userId", json!(user))])?.unwrap()["workspaceId"].clone()))
+        .unwrap();
+    crate::snapshot::rebind_email(&app.store, email, "workos|user_work").unwrap();
+    drop(app);
+
+    let added = crate::snapshot::add_workos_sign_in(&db, &[4; 32], email, "workos|user_personal").unwrap();
+    assert_eq!(added.user_id, user);
+    let app = fixture_at(dir.path(), authkit_auth(&set, &fake));
+    let mut sign_ins = Vec::new();
+    for sub in ["user_work", "user_personal", "user_other"] {
+        let mut answer = workos_answer(&k, sub, now() + 300, "r", true);
+        if sub == "user_other" {
+            // Even a verified email matching the account cannot add a WorkOS sign-in.
+            answer["user"]["email"] = json!("user_personal@example.com");
+        }
+        let jar = sign_in_through_workos(&app, &fake, answer).await;
+        let signed_in = my_id(&app, &jar).await;
+        let (status, _, body) = trade(&app, &jar).await;
+        assert_eq!(status, StatusCode::OK);
+        let access = bearer(body["accessToken"].as_str().unwrap());
+        let mine = rpc(&app, &[("authorization", &access)], "query", "workspaces:mine").await;
+        let mine = &mine.body["results"][0]["value"];
+        if sub == "user_other" {
+            assert_ne!(signed_in, user);
+            assert_eq!(*mine, json!([]));
+        } else {
+            assert_eq!(signed_in, user);
+            assert_eq!(*mine, json!([{ "_id": workspace, "name": "KRNL", "role": "member", "color": "#6366f1" }]));
+            sign_ins.push(access);
+        }
+    }
+
+    let left = ask(
+        &app,
+        Method::POST,
+        "/api/rpc",
+        &[("authorization", &sign_ins[0])],
+        json!({ "calls": [{ "kind": "mutation", "path": "members:leave", "args": { "workspaceId": workspace } }] }),
+    )
+    .await;
+    assert_eq!(left.body["results"][0]["status"], "success", "{}", left.body);
+    for access in &sign_ins {
+        let mine = rpc(&app, &[("authorization", access)], "query", "workspaces:mine").await;
+        assert_eq!(mine.body["results"][0]["value"], json!([]));
+    }
+}
+
+#[tokio::test]
 async fn a_snapshot_leaves_the_browser_sessions_behind() {
     let dir = new_dir("snapshot-sessions");
     let app = core_at(&dir, RemoteAuth::tokens(&tokens_json(), None).unwrap());
     let (_, got, _) = raw(&app, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
     assert!(cookie_pair(&got, "__Host-krnl_session").is_some());
+    // Nor the invites and device tokens of a token core (invites.rs): they let devices in to this server.
+    let alice = bearer(ALICE);
+    let invite =
+        ask(&app, Method::POST, "/api/admin/invites", &[("authorization", &alice)], json!({ "id": "cy" })).await;
+    assert_eq!(invite.status, StatusCode::OK, "{}", invite.body);
+    let redeemed =
+        ask(&app, Method::POST, "/api/invites/redeem", &[], json!({ "code": invite.body["code"], "device": "d" }))
+            .await;
+    assert_eq!(redeemed.status, StatusCode::OK, "{}", redeemed.body);
+    ask(&app, Method::POST, "/api/admin/invites", &[("authorization", &alice)], json!({ "id": "dee" })).await;
     let out = dir.join("out.krnl");
     crate::snapshot::export(&dir.join("krnl.db"), &[4u8; 32], &out, Default::default()).unwrap();
     let into = new_dir("snapshot-sessions-into").join("krnl.db");
@@ -2196,7 +2433,8 @@ async fn a_snapshot_leaves_the_browser_sessions_behind() {
     let tables: i64 = store
         .read(|r| {
             Ok(r.conn().query_row(
-                "select count(*) from sqlite_master where name in ('browserSessions', 'browserSessionKey')",
+                "select count(*) from sqlite_master
+                 where name in ('browserSessions', 'browserSessionKey', 'remoteInvites', 'deviceTokens')",
                 [],
                 |r| r.get(0),
             )?)

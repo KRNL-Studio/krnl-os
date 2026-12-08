@@ -27,7 +27,7 @@ use super::agent_api::shapes::plain;
 use super::agent_hooks::{on_agent_addressed, on_agent_given_issues, Addressed};
 use super::args::{args, id_arg, nullable, optional};
 use super::duplicates::{likeliest, words_of};
-use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
+use super::js::{js_len, js_number, js_number_text, js_slice, js_space, js_trim, truthy};
 use super::notify::{notify, notify_routed, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
@@ -44,6 +44,7 @@ pub const FUNCTIONS: Functions = &[
     ("issues:list", Run::Query(list)),
     ("issues:mine", Run::Query(mine)),
     ("issues:get", Run::Query(get)),
+    ("issues:keys", Run::Query(keys)),
     ("issues:children", Run::Query(children)),
     ("issues:parentChoices", Run::Query(parent_choices)),
     ("issues:duplicateChoices", Run::Query(duplicate_choices)),
@@ -666,6 +667,67 @@ pub fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         o.insert("tickers".into(), json!(tickers));
         Value::Object(o)
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KeysArgs {
+    workspace_id: String,
+    keys: Vec<String>,
+}
+
+/// Keys looked up per call: a chat message or a comment rarely names more.
+const KEYS_MAX: usize = 50;
+
+/// `WR-12` split into its project key and number, as `find_issue` reads one: letters and digits, a dash, digits.
+/// A number with a leading zero (`WR-012`) is not a key as one is shown, so it names nothing.
+fn key_parts(text: &str) -> Option<(&str, f64)> {
+    let (key, number) = text.rsplit_once('-')?;
+    let fits = (1..=10).contains(&key.len())
+        && key.bytes().all(|b| b.is_ascii_alphanumeric())
+        && (1..=9).contains(&number.len())
+        && !number.starts_with('0')
+        && number.bytes().all(|b| b.is_ascii_digit());
+    fits.then(|| (key, number.parse().unwrap_or(f64::NAN)))
+}
+
+/// The issues that keys such as `WR-12` name in a workspace, for the links chat, comments and docs draw on them.
+/// Only issues the caller may read come back; a key that names nothing, an issue they cannot see, or a key two
+/// projects share is left out, so the answer never says whether a hidden issue exists. A key a project used to
+/// have still finds its issue, as the agent API's `find_issue` does. Not in the TypeScript backend: the UI shows
+/// plain text there.
+pub fn keys(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let KeysArgs { workspace_id, keys } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    let Some((_, me)) = seen_member(ctx, r, &workspace_id)? else { return Ok(no_rows()) };
+    let projects = super::project_keys::workspace_projects(r, &workspace_id)?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for asked in keys.iter().take(KEYS_MAX) {
+        let asked = asked.to_uppercase();
+        if !seen.insert(asked.clone()) {
+            continue;
+        }
+        let Some((key, number)) = key_parts(&asked) else { continue };
+        let [project] = super::project_keys::projects_with_key(r, &projects, key)?[..] else { continue };
+        let Some(issue) = super::agent_api::names::issue_at(r, str_of(project, "_id"), number)? else { continue };
+        if str_of(&issue, "workspaceId") != workspace_id {
+            continue;
+        }
+        let Some((p, issue)) = readable_issue(ctx, r, str_of(&issue, "_id"))? else { continue };
+        let current = key_of(p.project.get(), issue.get());
+        out.push(issue.zip(p.project).map(|(i, _)| {
+            json!({
+                "key": asked,
+                "current": current,
+                "issueId": i.get("_id"),
+                "projectId": i.get("projectId"),
+                "title": i.get("title"),
+                "status": i.get("status"),
+            })
+        }));
+    }
+    Ok(Visible::from_rows(out).flatten().zip(me).map(|(rows, _)| Value::Array(rows)))
 }
 
 /// An issue's sub-issues the reader can see, in the order they were made.
@@ -2284,11 +2346,6 @@ pub(crate) fn move_issue_for(
 }
 
 /* ------------------------------------------------------------------ "Done when" */
-
-/// JavaScript's `\s`: what `trim` takes away.
-fn js_space(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
-}
 
 /// One item's text as ticks keep it: spaces run together, nothing at either end (shared/checklist.ts itemKey).
 fn item_key(text: &str) -> String {

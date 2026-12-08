@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   changes:
-    runs-on: [self-hosted, linux, x64, krnl-2604]
+    runs-on: boat
     outputs:
       app: ${{ steps.tests.outputs.app }}
       legacy: ${{ steps.tests.outputs.legacy }}
@@ -51,7 +51,7 @@ jobs:
 
           # Compare the PR merge commit to its base parent. Count both sides of a rename.
           app=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
-            hub/ .github/workflows/backup.yml .github/workflows/uptime.yml)
+            hub/ .github/workflows/backup.yml .github/workflows/hub-ci.yml .github/workflows/uptime.yml)
           legacy_tests=()
           while IFS= read -r test; do
             legacy_tests+=("hub/$test")
@@ -59,6 +59,8 @@ jobs:
           # Include the client code, test helpers and fixtures that the legacy suites use.
           legacy=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
             hub/server/ hub/convex/ hub/shared/ hub/scripts/ hub/vitest.legacy-files.txt \
+            hub/vitest.config.ts hub/package.json hub/package-lock.json hub/tsconfig*.json \
+            .github/workflows/hub-ci.yml .github/ci/postgres.sh \
             hub/tests/setup.ts hub/tests/cost.ts hub/tests/exportSecrets.ts hub/tests/htmlSinks.ts hub/tests/helpers/ \
             hub/src/backend/ hub/src/auth/ hub/src/chat/ hub/src/devmode/embed/ hub/src/export/ hub/src/history/import/ \
             hub/src/agents/ConnectMcp.tsx hub/src/agents/mcpRequest.ts hub/src/components/intelligent-ui/ \
@@ -72,20 +74,22 @@ jobs:
 
   check:
     if: github.event_name == 'pull_request'
-    runs-on: [self-hosted, linux, x64, krnl-linux]
+    runs-on: boat
     defaults:
       run:
         working-directory: hub
     steps:
       - uses: actions/checkout@v4
+      # The detector's test reads this workflow with PyYAML. The guests and Boat's image have it.
+      - name: Check for PyYAML
+        working-directory: .
+        run: python3 -c 'import yaml' 2> /dev/null || (sudo apt-get update -q && sudo apt-get install -y -q python3-yaml)
       - name: Test the Hub change detector
         working-directory: .
         run: python3 -B -m unittest discover -s .github/ci -p test_hub_test_groups.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: npm
-          cache-dependency-path: hub/package-lock.json
       - run: npm ci
       - name: Check Vitest discovers every test file once
         run: node scripts/check-vitest-files.mjs
@@ -102,7 +106,7 @@ jobs:
 
   devmode-package:
     if: github.event_name == 'pull_request'
-    runs-on: [self-hosted, linux, x64, krnl-linux]
+    runs-on: boat
     defaults:
       run:
         working-directory: packages/devmode
@@ -111,60 +115,57 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: npm
-          cache-dependency-path: packages/devmode/package-lock.json
       - run: npm ci
       - name: Typecheck, test and build
         run: npm run check
 
-  test:
+  test-app:
+    name: test app
     needs: changes
-    if: >-
-      !cancelled() && (needs.changes.result != 'success' ||
-      needs.changes.outputs.app == 'true' || needs.changes.outputs.legacy == 'true')
-    # The 22.04 guest does not have the PostgreSQL 17 binaries these shards use.
-    runs-on: [self-hosted, linux, x64, krnl-2604]
-    # Split the suite by test file to keep each job bounded.
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    name: test (${{ matrix.shard }}/3)
+    if: needs.changes.outputs.app == 'true'
+    runs-on: boat
     defaults:
       run:
         working-directory: hub
     env:
-      RUN_TESTS: ${{ needs.changes.outputs.app == 'true' || needs.changes.outputs.legacy == 'true' }}
-      # The runner's systemd scope tests run here (the runner user has a systemd user manager); this
-      # makes a run where they would be skipped fail instead.
+      # Fail if the runner's systemd scope tests would otherwise be skipped.
       ATLAS_REQUIRE_SCOPES: '1'
     steps:
-      - name: Require a successful change check
-        if: needs.changes.result != 'success'
-        run: exit 1
-        working-directory: .
       - uses: actions/checkout@v4
-        if: env.RUN_TESTS == 'true'
       - uses: actions/setup-node@v4
-        if: env.RUN_TESTS == 'true'
         with:
           node-version: '22'
-          cache: npm
-          cache-dependency-path: hub/package-lock.json
       - run: npm ci
-        id: install
-        if: env.RUN_TESTS == 'true'
-      - name: Run app tests
-        if: needs.changes.outputs.app == 'true'
-        run: npx vitest run --project=app --shard=${{ matrix.shard }}/3
-      - name: Start the guest's PostgreSQL 17
+      - name: Give the runner's user systemd scopes
+        working-directory: .
+        run: bash .github/ci/user-scopes.sh
+      - run: npx vitest run --project=app
+
+  test-legacy:
+    name: test legacy (${{ matrix.shard }}/2)
+    needs: changes
+    if: needs.changes.outputs.legacy == 'true'
+    # postgres.sh installs PostgreSQL 17 when the Boat VM lacks it.
+    runs-on: boat
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    defaults:
+      run:
+        working-directory: hub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - name: Start a private PostgreSQL 17
         id: postgres
-        if: ${{ !cancelled() && steps.install.outcome == 'success' && needs.changes.outputs.legacy == 'true' }}
         working-directory: .
         run: bash .github/ci/postgres.sh start
       - name: Run legacy backend tests
-        if: ${{ !cancelled() && steps.postgres.outcome == 'success' }}
-        run: npx vitest run --project=legacy --project=long-transactions --project=database-performance --shard=${{ matrix.shard }}/3
+        run: bash ../.github/ci/with-memory-report.sh npx vitest run --project=legacy --project=long-transactions --project=database-performance --shard=${{ matrix.shard }}/2
         env:
           ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
       - name: Stop PostgreSQL

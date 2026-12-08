@@ -20,7 +20,7 @@ use super::database_runtime::{
 };
 use super::database_shared::{computed, display_value, field, instant_ms, js_string, result_type, stable_serialize};
 use super::database_values::error_text;
-use super::js::{engine_number, js_number, number_in, to_iso_string, truthy};
+use super::js::{engine_number, js_number, js_space, number_in, to_iso_string, truthy};
 use super::now_ms;
 use crate::access::{access, Access, Feature, Level, Place};
 use crate::rpc::Ctx;
@@ -757,7 +757,7 @@ pub const TIME_REFRESH_MS: f64 = 15.0 * 60_000.0;
 /// `\s` takes in U+FEFF and leaves out U+0085.
 fn calls_now(expression: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
+    let space = js_space;
     expression.match_indices("now").any(|(at, _)| {
         expression[..at].chars().next_back().is_none_or(|c| !word(c))
             && expression[at + 3..].trim_start_matches(space).starts_with('(')
