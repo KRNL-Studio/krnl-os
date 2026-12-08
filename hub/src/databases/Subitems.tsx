@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronRight, MoreHorizontal } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Hint } from '@/components/Hint';
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -30,8 +31,9 @@ export function SubitemToggle({
       style={{ paddingLeft: (row.ancestors?.length ?? 0) * 20 }}
     >
       {row.hasChildren ? (
-        <button
-          className="inline-flex h-7 w-6 items-center justify-center"
+        <Button
+          variant="ghost"
+          size="icon-xs"
           aria-label={`${collapsed ? 'Expand' : 'Collapse'} sub-items`}
           aria-expanded={!collapsed}
           onClick={(e) => {
@@ -44,7 +46,7 @@ export function SubitemToggle({
           ) : (
             <ChevronDown aria-hidden className="size-3.5 text-muted-foreground" />
           )}
-        </button>
+        </Button>
       ) : (
         <span className="w-6" />
       )}
@@ -74,15 +76,12 @@ export function RowMenu({ databaseId, row }: { databaseId: Id<'databases'>; row:
         if (!next) setChoice(false);
       }}
     >
-      <DropdownMenuTrigger
-        data-row-actions
-        render={<Button size="icon-sm" variant="ghost" />}
-        aria-label="Row actions"
-        title="Row actions"
-      >
-        <MoreHorizontal />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="min-w-48">
+      <Hint label="Row actions">
+        <DropdownMenuTrigger data-row-actions render={<Button size="icon-sm" variant="ghost" />} aria-label="Row actions">
+          <MoreHorizontal />
+        </DropdownMenuTrigger>
+      </Hint>
+      <DropdownMenuContent align="end" width="sm">
         <DropdownMenuItem
           disabled={(row.ancestors?.length ?? 0) >= 4}
           onClick={() => void run(() => add({ databaseId, rowId: row._id as Id<'databaseRows'> }))}

@@ -25,6 +25,7 @@ mod agent_hooks;
 mod agent_hooks_tests;
 mod agent_limits;
 mod agent_live;
+mod agent_wakes;
 mod agents;
 mod archive;
 pub(crate) mod attached_files;
@@ -90,6 +91,7 @@ mod github_issue_links;
 mod github_lib;
 mod github_management;
 mod github_move_in;
+pub(crate) mod github_poll;
 mod github_read;
 mod github_store;
 mod google_sheets;
@@ -298,6 +300,7 @@ const MODULES: &[Functions] = &[
 
 const MODULE_JOBS: &[Jobs] = &[
     account_deletion::JOBS,
+    agent_wakes::JOBS,
     agents::JOBS,
     client_errors::JOBS,
     database_agent::JOBS,

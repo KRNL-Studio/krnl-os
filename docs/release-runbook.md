@@ -16,12 +16,13 @@ git fetch --no-tags origin main
 release_sha=$(git rev-parse FETCH_HEAD)
 test -z "$(git status --short)" && test "$(git rev-parse HEAD)" = "$release_sha"
 node --test krnl/tools/check-release-version.test.mjs
-node krnl/tools/check-release-version.mjs "$app_tag"
+KRNL_GITHUB_APP_CLIENT_ID=$(gh variable get KRNL_GITHUB_APP_CLIENT_ID --repo "$source_repo") \
+  node krnl/tools/check-release-version.mjs "$app_tag"
 node krnl/tools/check-release-version.mjs "$runner_tag"
 gh run list --repo "$source_repo" --commit "$release_sha" --limit 30
 ```
 
-Expect a clean checkout, two prints of `0.1.0` and green required checks for that SHA. In **Actions**, check Core CI and Desktop smoke on the chosen SHA, including the Mac jobs. Core CI runs Mac and Windows on demand. If those jobs or Desktop smoke's Mac job have yet to pass on that SHA, use **Run workflow → main** on the relevant workflows and confirm the run SHA. Check Hub CI, side-by-side and the owner's release gates for the same candidate. If a required job was skipped or the SHA moved, stop and establish a green candidate.
+Expect a clean checkout, two prints of `0.1.0` and green required checks for that SHA. The app tag's check fails when the repository variable `KRNL_GITHUB_APP_CLIENT_ID` is unset, as the release workflow does: set it first ([GitHub](github.md)). In **Actions**, check Core CI and Desktop smoke on the chosen SHA, including the Mac jobs. Core CI runs Mac and Windows on demand. If those jobs or Desktop smoke's Mac job have yet to pass on that SHA, use **Run workflow → main** on the relevant workflows and confirm the run SHA. Check Hub CI, side-by-side and the owner's release gates for the same candidate. If a required job was skipped or the SHA moved, stop and establish a green candidate.
 
 ## 2. Check credentials by name and the hosted site
 

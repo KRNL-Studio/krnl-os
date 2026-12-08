@@ -136,9 +136,14 @@ pub(crate) fn sites_for(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option
     Ok(json!({"sites":out,"canManage":decider.as_ref().is_some_and(is_admin)}))
 }
 // TS: hub/convex/devmode.ts:110 (signing)
-fn signing(_: &Ctx, _: &Read, a: Value) -> Reply {
+// A local core without ATLAS_DEVMODE_KEYS always signs: the first pass or key set request makes its own set,
+// and replaces a kept one that no longer signs (devmode_http::key_set, pass::local_keys).
+fn signing(ctx: &Ctx, _: &Read, a: Value) -> Reply {
     super::args::no_args(a)?;
-    shown(json!(pass::signs(std::env::var("ATLAS_DEVMODE_KEYS").ok().as_deref())))
+    match pass::configured(std::env::var("ATLAS_DEVMODE_KEYS").ok()) {
+        Some(raw) => shown(json!(pass::signs(Some(&raw)))),
+        None => shown(json!(ctx.app.mode() == "local")),
+    }
 }
 // TS: hub/convex/devmode.ts:119 (manager)
 fn manager(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option<&Doc>) -> AppResult<(Doc, Doc)> {

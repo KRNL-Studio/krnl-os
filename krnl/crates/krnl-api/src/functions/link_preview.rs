@@ -115,7 +115,7 @@ const V4_STR: &str =
 
 /// Whether an address a lookup gave is one the preview may connect to: not private, local,
 /// shared, reserved or for documentation; for IPv6, only global unicast. TS: linkPreview.ts:12
-fn public_address(address: &str) -> bool {
+pub(crate) fn public_address(address: &str) -> bool {
     match is_ip(address) {
         4 => {
             let parts: Vec<u32> = address.split('.').map(|p| p.parse().unwrap_or(0)).collect();

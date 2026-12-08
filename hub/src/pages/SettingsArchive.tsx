@@ -5,23 +5,25 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
 import { OptionSelect } from '@/components/OptionSelect';
 import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
-import { ProjectMark } from '@/shell/ProjectMark';
+import { List, ListRow } from '@/components/ui/list-row';
+import { ListSkeleton } from '@/components/ui/skeleton';
+import { Empty } from '@/components/ui/empty';
+import { CrumbMark } from '@/components/ui/breadcrumb';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { useChecked, useEscapeClears } from '@/lib/selection';
-import { SelectCheck } from '@/components/SelectionBar';
 import { ItemsBar, type Picked } from '@/components/ItemsBar';
-import { SettingsSection } from '@/pages/SettingsSection';
+import { SettingsList } from '@/pages/SettingsSection';
 
 type Project = Omit<Doc<'projects'>, 'whatChanged' | 'whatChangedLease'>;
 type Deleting = { kind: 'project'; id: Id<'projects'> } | { kind: 'channel'; id: Id<'channels'> };
 
 /**
- * Settings, Archive (KOB-35): archived projects and workspace channels, to restore, or to delete for good. A project
- * can first send its docs, databases and boards elsewhere. A project's own channels are in its Archive page.
+ * Settings, Archive (KOB-35): archived projects and workspace channels as rows, with Restore and Delete forever in each
+ * row's menu, or ticked several at a time. A project can first send its docs, databases and boards elsewhere. A
+ * project's own channels are in its settings' Archive.
  */
 export function SettingsArchive() {
   const w = useWorkspace();
@@ -31,8 +33,7 @@ export function SettingsArchive() {
   const [deleting, setDeleting] = useState<Deleting | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const archived = w.projects.filter((p) => p.project.status === 'archived').map((p) => p.project);
-  const live =
-    deleting?.kind === 'project' ? w.projects.find((p) => p.project._id === deleting.id)?.project : undefined;
+  const live = deleting?.kind === 'project' ? w.projects.find((p) => p.project._id === deleting.id)?.project : undefined;
   const workspaceChannels = (channels ?? []).filter((c) => !c.projectId);
   // Ticking several projects and channels to restore or delete them together (KOB-146).
   const all: Picked[] = [
@@ -43,9 +44,7 @@ export function SettingsArchive() {
   const { checked, toggle, clear, all: tickAll } = useChecked();
   useEscapeClears(checked.size > 0, clear);
   const picked = all.filter((p) => checked.has(p.id));
-  const tick = (p: Picked) => (
-    <SelectCheck name={p.name} checked={checked.has(p.id)} onCheck={(range) => toggle(ids, ids.indexOf(p.id), range)} />
-  );
+  const tick = (id: string) => (_: boolean, range: boolean) => toggle(ids, ids.indexOf(id), range);
   const act = async (id: string, run: () => Promise<unknown>, done: string) => {
     setBusy(id);
     try {
@@ -58,107 +57,58 @@ export function SettingsArchive() {
     }
   };
   const restore = (project: Project) =>
-    act(
-      project._id,
-      () => update({ projectId: project._id, status: 'active' }),
-      `${project.name} is back in the sidebar`,
-    );
+    act(project._id, () => update({ projectId: project._id, status: 'active' }), `${project.name} is back in the sidebar`);
+
+  if (channels === undefined && !archived.length) return <ListSkeleton density="default" rows={3} />;
+  if (!all.length) return <Empty line="Nothing archived" texture={false} />;
   return (
-    <section aria-labelledby="archived-projects" data-selecting={checked.size ? '' : undefined}>
-      <SettingsSection
-        id="archived-projects"
-        title="Archived projects"
-        desc="Archived projects are out of the sidebar, with everything in them. Restore one to bring it back. Deleting one forever cannot be undone, so move its docs, databases and boards to another project first if you want to keep them."
-      >
-        {archived.length ? (
-          <Card render={<ul />} variant="list" className="animate-rise">
-            {archived.map((project) => (
-              <li key={project._id} data-select-row className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
-                {tick({ kind: 'project', id: project._id, name: project.name })}
-                {/* At least 160px for the name: on a phone the actions go under it rather than squeezing it. */}
-                <div className="min-w-0 flex-1 basis-40 text-base font-medium">
-                  <ProjectMark name={project.name} color={project.color} />
-                  {project.deletingAt ? (
-                    <p className="text-xs font-normal text-muted-foreground">Being deleted for good…</p>
-                  ) : project.moving ? (
-                    <p className="text-xs font-normal text-muted-foreground">Moving its docs, databases and boards…</p>
-                  ) : null}
-                </div>
-                <div className="ml-auto flex shrink-0 gap-1">
-                  {!project.deletingAt && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={busy === project._id || !!project.moving}
-                      aria-label={`Restore ${project.name}`}
-                      onClick={() => void restore(project)}
-                    >
-                      <RotateCcw /> Restore
-                    </Button>
-                  )}
-                  {/* Being deleted already: the dialog says so, or, if a batch failed, carries it on. */}
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-destructive"
-                    aria-haspopup="dialog"
-                    aria-label={`Delete ${project.name} forever`}
-                    onClick={() => setDeleting({ kind: 'project', id: project._id })}
-                  >
-                    <Trash2 /> Delete forever
-                  </Button>
-                </div>
-              </li>
-            ))}
-          </Card>
-        ) : (
-          <Card variant="padded" className="text-base text-muted-foreground">
-            No project is archived.
-          </Card>
-        )}
-      </SettingsSection>
-      {!!workspaceChannels.length && (
-        <SettingsSection title="Archived workspace channels">
-          <Card render={<ul />} variant="list" className="animate-rise">
-            {workspaceChannels.map((c) => (
-              <li key={c._id} data-select-row className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
-                {tick({ kind: 'channel', id: c._id, name: `#${c.name}` })}
-                <p className="flex min-w-0 flex-1 basis-40 items-center gap-1 text-base font-medium">
-                  <Hash className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-                  <span className="truncate">{c.name}</span>
-                </p>
-                <div className="ml-auto flex shrink-0 gap-1">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={busy === c._id}
-                    aria-label={`Restore #${c.name}`}
-                    onClick={() =>
-                      void act(
-                        c._id,
-                        () => setChannelArchived({ channelId: c._id, archived: false }),
-                        `#${c.name} is restored`,
-                      )
-                    }
-                  >
-                    <RotateCcw /> Restore
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-destructive"
-                    aria-haspopup="dialog"
-                    aria-label={`Delete #${c.name} forever`}
-                    onClick={() => setDeleting({ kind: 'channel', id: c._id })}
-                  >
-                    <Trash2 /> Delete forever
-                  </Button>
-                </div>
-              </li>
-            ))}
-          </Card>
-        </SettingsSection>
-      )}
+    <div data-selecting={checked.size ? '' : undefined}>
+      <SettingsList title="Projects" count={archived.length} empty={!archived.length}>
+        <List aria-label="Archived projects" density="default" columns={['16px']}>
+          {archived.map((project) => (
+            <ListRow
+              key={project._id}
+              title={project.name}
+              lead={[<CrumbMark key="m" colour={project.color} />]}
+              meta={project.deletingAt ? 'Being deleted for good' : project.moving ? 'Moving its docs, databases and boards' : undefined}
+              selected={checked.has(project._id)}
+              onSelectedChange={tick(project._id)}
+              menuLabel={`Actions for ${project.name}`}
+              menu={[
+                ...(project.deletingAt
+                  ? []
+                  : [{ id: 'restore', label: 'Restore', icon: RotateCcw, disabled: busy === project._id || !!project.moving, onSelect: () => void restore(project) }]),
+                // Being deleted already: the dialog says so, or, if a batch failed, carries it on.
+                { id: 'delete', label: 'Delete forever', icon: Trash2, danger: true, onSelect: () => setDeleting({ kind: 'project', id: project._id }) },
+              ]}
+            />
+          ))}
+        </List>
+      </SettingsList>
+      <SettingsList title="Channels" count={workspaceChannels.length} empty={!workspaceChannels.length}>
+        <List aria-label="Archived workspace channels" density="default" columns={['16px']}>
+          {workspaceChannels.map((c) => (
+            <ListRow
+              key={c._id}
+              title={c.name}
+              lead={[<Hash key="h" className="size-4 text-faint-foreground" aria-hidden />]}
+              selected={checked.has(c._id)}
+              onSelectedChange={tick(c._id)}
+              menuLabel={`Actions for #${c.name}`}
+              menu={[
+                {
+                  id: 'restore',
+                  label: 'Restore',
+                  icon: RotateCcw,
+                  disabled: busy === c._id,
+                  onSelect: () => void act(c._id, () => setChannelArchived({ channelId: c._id, archived: false }), `#${c.name} is restored`),
+                },
+                { id: 'delete', label: 'Delete forever', icon: Trash2, danger: true, onSelect: () => setDeleting({ kind: 'channel', id: c._id }) },
+              ]}
+            />
+          ))}
+        </List>
+      </SettingsList>
       {picked.length > 0 && (
         <ItemsBar
           workspaceId={w.workspace._id}
@@ -184,7 +134,7 @@ export function SettingsArchive() {
           }
         />
       )}
-    </section>
+    </div>
   );
 }
 
@@ -244,7 +194,7 @@ function BeforeDeleting({ projectId }: { projectId: Id<'projects'> }) {
   if (!preview || preview.deleting) return null;
   const links = preview.links ?? [];
   return (
-    <div className="grid gap-3 rounded-lg bg-muted p-3 text-sm">
+    <div className="grid gap-3 rounded-lg border border-border p-3 text-sm">
       <div className="grid gap-1.5">
         <p className="font-medium">Keep its docs, databases and boards</p>
         {project?.moving ? (
@@ -290,7 +240,7 @@ function BeforeDeleting({ projectId }: { projectId: Id<'projects'> }) {
               />
               <Button
                 type="button"
-                variant="outline"
+                variant="secondary"
                 size="sm"
                 disabled={!to || busy}
                 onClick={() => void move(to as Id<'projects'>)}
@@ -305,16 +255,16 @@ function BeforeDeleting({ projectId }: { projectId: Id<'projects'> }) {
       </div>
       {!!links.length && (
         <div className="grid gap-1.5 border-t pt-3">
-          <p className="font-medium">Linked to what changed?</p>
+          <p className="font-medium">Linked to Releases</p>
           <p className="text-muted-foreground">
-            Unlink each product first, so its token is revoked. The product itself stays in what changed? as it is.
+            Unlink each product first, so its token is revoked. The product itself is not touched.
           </p>
           {links.map((l) => (
             <div key={l.productId} className="flex items-center gap-2">
               <span className="min-w-0 flex-1 truncate">{l.name ?? l.slug ?? 'A product'}</span>
               <Button
                 type="button"
-                variant="outline"
+                variant="secondary"
                 size="sm"
                 disabled={busy}
                 onClick={() => void letGo(l.productId, l.name ?? 'The product')}

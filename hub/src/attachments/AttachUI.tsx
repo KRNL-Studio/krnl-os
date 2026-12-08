@@ -4,6 +4,9 @@ import { Download, FileText, Paperclip, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Hint } from '@/components/Hint';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
 import { openFile, savedMessage } from '@/lib/openFile';
@@ -29,23 +32,27 @@ export function AttachButton({
   if (!uploads.enabled) return null;
   return (
     <>
-      <Button
-        type="button"
-        variant="ghost"
-        size={size}
-        className={className}
-        aria-label={label}
-        title={`${label} (up to ${formatSize(uploads.limits?.maxBytes ?? 0)} each). You can also paste or drop them here.`}
-        disabled={disabled}
-        onClick={() => input.current?.click()}
+      <Hint
+        label={`${label} (up to ${formatSize(uploads.limits?.maxBytes ?? 0)} each). You can also paste or drop them here.`}
       >
-        <Paperclip />
-        {size === 'sm' && label}
-      </Button>
-      <input
+        <Button
+          type="button"
+          variant="ghost"
+          size={size}
+          className={className}
+          aria-label={label}
+          disabled={disabled}
+          onClick={() => input.current?.click()}
+        >
+          <Paperclip />
+          {size === 'sm' && label}
+        </Button>
+      </Hint>
+      <Input
         ref={input}
         type="file"
         multiple
+        tabIndex={-1}
         className="hidden"
         aria-label={label}
         onChange={(e) => {
@@ -110,17 +117,18 @@ export function UploadTray({ uploads, className }: { uploads: Uploads; className
                   </span>
                 )}
               </span>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                className="absolute top-1 right-1"
-                aria-label={u.status === 'uploading' ? `Cancel upload of ${u.name}` : `Remove ${u.name}`}
-                title={u.status === 'uploading' ? 'Cancel upload' : 'Remove'}
-                onClick={() => uploads.cancel(u.key)}
-              >
-                <X />
-              </Button>
+              <Hint label={u.status === 'uploading' ? 'Cancel upload' : 'Remove'}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  className="absolute top-1 right-1"
+                  aria-label={u.status === 'uploading' ? `Cancel upload of ${u.name}` : `Remove ${u.name}`}
+                  onClick={() => uploads.cancel(u.key)}
+                >
+                  <X />
+                </Button>
+              </Hint>
             </li>
           ))}
         </ul>
@@ -161,27 +169,31 @@ function Picture({ file, onOpen }: { file: AttachedFile; onOpen: () => void }) {
   // A file on a message still on its way has no link yet.
   const shown = useQuery(api.filesAccess.read, file.sending ? 'skip' : { storageId: file.storageId });
   return (
-    <button
-      type="button"
-      onClick={onOpen}
-      disabled={file.sending}
-      className="block overflow-hidden rounded-md border bg-muted focus-visible:outline-2 focus-visible:outline-ring"
-      aria-label={`Open ${file.name}`}
-      title={`${file.name} · ${formatSize(file.size)}`}
-    >
-      {shown ? (
-        <img
-          src={shown.url}
-          alt={file.name}
-          loading="lazy"
-          className="block max-h-60 max-w-full object-contain sm:max-w-sm"
-        />
-      ) : (
-        <span className="flex h-24 w-36 items-center justify-center px-2 text-xs text-muted-foreground">
-          {file.sending ? file.name : shown === null ? 'Unavailable' : 'Loading…'}
-        </span>
-      )}
-    </button>
+    <Hint label={`${file.name} · ${formatSize(file.size)}`}>
+      <Button
+        type="button"
+        variant="ghost"
+        onClick={onOpen}
+        disabled={file.sending}
+        className="block h-auto overflow-hidden border-border bg-muted p-0"
+        aria-label={`Open ${file.name}`}
+      >
+        {shown ? (
+          <img
+            src={shown.url}
+            alt={file.name}
+            loading="lazy"
+            className="block max-h-60 max-w-full object-contain sm:max-w-sm"
+          />
+        ) : shown === undefined && !file.sending ? (
+          <Skeleton className="h-24 w-36" />
+        ) : (
+          <span className="flex h-24 w-36 items-center justify-center px-2 text-xs text-subtle-foreground">
+            {file.sending ? file.name : 'Unavailable'}
+          </span>
+        )}
+      </Button>
+    </Hint>
   );
 }
 
@@ -208,17 +220,18 @@ export function AttachedFiles<F extends AttachedFile>({
     onRemove &&
     !file.sending &&
     (canRemove?.(file) ?? true) && (
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-xs"
-        className={className}
-        aria-label={`Remove ${file.name}`}
-        title="Remove file"
-        onClick={() => setRemoving(file)}
-      >
-        <X />
-      </Button>
+      <Hint label="Remove file">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          className={className}
+          aria-label={`Remove ${file.name}`}
+          onClick={() => setRemoving(file)}
+        >
+          <X />
+        </Button>
+      </Hint>
     );
   return (
     <div className={cn('mt-1.5 space-y-1.5', className)}>
@@ -247,19 +260,22 @@ export function AttachedFiles<F extends AttachedFile>({
                 <span className="block truncate text-sm" title={f.name}>
                   {f.name}
                 </span>
-                <span className="block text-xs text-muted-foreground">{f.sending ? 'Sending…' : formatSize(f.size)}</span>
+                <span className="block text-xs text-muted-foreground">
+                  {f.sending ? 'Sending…' : formatSize(f.size)}
+                </span>
               </span>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label={`Download ${f.name}`}
-                title="Download"
-                onClick={() => void open(f)}
-                disabled={f.sending}
-              >
-                <Download />
-              </Button>
+              <Hint label="Download">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={`Download ${f.name}`}
+                  onClick={() => void open(f)}
+                  disabled={f.sending}
+                >
+                  <Download />
+                </Button>
+              </Hint>
               {remove(f)}
             </li>
           ))}

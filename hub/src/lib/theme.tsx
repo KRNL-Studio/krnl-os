@@ -8,15 +8,18 @@ const Ctx = createContext<{ theme: Theme; resolvedTheme: 'light' | 'dark'; setTh
 function read(): Theme {
   try {
     const t = localStorage.getItem(KEY);
-    return t === 'light' || t === 'dark' || t === 'system' ? t : 'light';
+    return t === 'light' || t === 'dark' ? t : 'system';
   } catch {
-    return 'light';
+    return 'system';
   }
 }
 
 const media = () => window.matchMedia('(prefers-color-scheme: dark)');
 
-/** Light, dark or follow the system; light until someone picks. index.html sets the class before first paint. */
+/**
+ * Light, dark or follow the system; the system until someone picks, so a dark Mac opens on the dark look.
+ * public/theme-init.js sets the class before first paint by the same rule.
+ */
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, set] = useState<Theme>(read);
   const [systemDark, setSystemDark] = useState(() => media().matches);

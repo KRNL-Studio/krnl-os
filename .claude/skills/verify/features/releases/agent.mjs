@@ -70,7 +70,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     if (!gone.revoked) throw new Error(`release_unlink: ${JSON.stringify(gone)}`);
     await page.reload();
     await settle();
-    await page.getByRole('button', { name: 'Enable releases' }).first().waitFor();
+    await page.getByRole('button', { name: 'Set up releases' }).first().waitFor();
     await shot('agent-unlinked-releases');
     if ((await rpc('query', 'whatChanged:status', { projectId })).linked) throw new Error('still linked');
   } finally {

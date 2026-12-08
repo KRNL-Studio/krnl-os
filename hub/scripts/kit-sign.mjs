@@ -19,26 +19,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** Every file a device downloads: the same list update.sh fetches. */
-export const KIT_FILES = [
-  'atlas-runner.mjs',
-  'atlas-live.mjs',
-  'atlas-push.mjs',
-  'atlas-hook.mjs',
-  'atlas-feed.mjs',
-  'atlas-watch.mjs',
-  'atlas-mcp.mjs',
-  'atlas-mcp-register.mjs',
-  'atlas-tools.mjs',
-  'atlas-knowledge.mjs',
-  'atlas-history.mjs',
-  'atlas-redact.mjs',
-  'atlas-history-label.mjs',
-  'atlas-kit.mjs',
-  'atlas-kit-recover.mjs',
-  'install.sh',
-  'update.sh',
-];
+/** Every file a device downloads: the same list update.sh fetches. One list, in public/agent/kit-files.json,
+ *  which a core on this computer also reads to sign the kit it ships (krnl-api agent_kit.rs). */
+export const KIT_FILES = JSON.parse(fs.readFileSync(new URL('../public/agent/kit-files.json', import.meta.url), 'utf8'));
 
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 

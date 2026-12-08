@@ -15,6 +15,16 @@ pub fn ignore_saved_state() {
     });
 }
 
+/// Whether the Mac is in dark mode now (the account's appearance setting), for the window's first ground.
+pub fn prefers_dark() -> bool {
+    autoreleasepool(|_| {
+        let defaults = NSUserDefaults::standardUserDefaults();
+        defaults
+            .stringForKey(ns_string!("AppleInterfaceStyle"))
+            .is_some_and(|style| style.to_string().eq_ignore_ascii_case("dark"))
+    })
+}
+
 /// The full name of the account signed in to the Mac, or `None` when it has none.
 pub fn full_name() -> Option<String> {
     let name = autoreleasepool(|_| NSFullUserName().to_string());

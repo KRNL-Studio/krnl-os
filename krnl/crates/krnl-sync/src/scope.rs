@@ -104,6 +104,8 @@ impl Scope {
             // The dedupe keys `post` has seen stay with the device whose krnl-serve the connectors post to;
             // the messages they made travel as messages.
             Table::AlertKeys => None,
+            // A cloud agent's doorbell holds a secret sealed with this device's key, and rings from here.
+            Table::AgentWakes => None,
             // A person's own transcripts, private to the `userId` each row names. Every member's
             // device opens the workspace's scopes, so these stay on the device until a scope of
             // one person's own exists.
@@ -220,6 +222,7 @@ pub fn v2_table(table: Table) -> Option<V2Table> {
         Table::DocUpdates | Table::DocMedia => (Docs, Inherit("docId", Table::Docs)),
         Table::AgentSessions
         | Table::AgentStatus
+        | Table::AgentWakes
         | Table::AlertKeys
         | Table::ApiKeys
         | Table::ClientErrors
@@ -480,6 +483,7 @@ mod v2_tests {
         let local = [
             AgentSessions,
             AgentStatus,
+            AgentWakes,
             AlertKeys,
             ApiKeys,
             ClientErrors,

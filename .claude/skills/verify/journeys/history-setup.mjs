@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
-/* KOB-57: the History page tells someone whose watcher has never said it is on what it does and how to turn it on,
-   with a copy button, and hides that once the watcher reports. Labels say who answered them: a session labelled by
-   their Claude is found by the kind and outcome filters and says "Labelled by your Claude".
+/* KOB-57: Import > Claude Code tells someone how to turn the history watcher on, with a copy button, and says once
+   the watcher has reported. The page itself shows no shell commands (docs/design/kernel-ui-spec.md 7, History).
+   Labels say who answered them: a session labelled by their Claude is found by the Kind and Outcome filters and
+   says "Labelled by your Claude".
    A disposable device key stands in for the watcher and the labeller (no CLI or model runs); it is revoked at the end.
    Run it with and without --phone. */
 
@@ -53,13 +54,27 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   };
 
   try {
-    /* ---- never reported: what the watcher does, that it is opt-in, and the one command, with a copy button */
+    /* ---- never reported: one line and Import, and the watcher's command with a copy button in Import > Claude Code */
     await page.goto(url(state.routes.history));
     await settle();
-    const setup = page.getByRole('region', { name: 'Bring in your Claude Code and Codex chats' });
-    await setup.waitFor();
-    await setup.getByText('Passwords and keys are taken out before anything leaves your computer').waitFor();
-    await setup.getByText('It is off until you turn it on.').waitFor();
+    const agree = page.getByRole('button', { name: 'I agree' });
+    if (await agree.isVisible().catch(() => false)) {
+      await agree.click();
+      await settle();
+    }
+    const openSetup = async () => {
+      const empty = page.getByRole('button', { name: 'Import history' });
+      if (await empty.isVisible().catch(() => false)) await empty.click();
+      else {
+        await page.getByRole('button', { name: 'Import', exact: true }).click();
+        await page.getByRole('menuitem', { name: 'Claude Code' }).click();
+      }
+      await page.getByRole('radio', { name: 'Claude Code' }).click();
+      return page.getByRole('group', { name: 'Bring in your Claude Code and Codex chats' });
+    };
+    assert.equal(await page.getByText('~/.atlas').count(), 0, 'the page shows a shell command');
+    let setup = await openSetup();
+    await setup.getByText('passwords and keys taken out first').waitFor();
     assert.equal(
       (await setup.getByLabel('command that turns the history watcher on', { exact: true }).innerText()).trim(),
       'sh ~/.atlas/install.sh history',
@@ -71,13 +86,14 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       'sh ~/.atlas/install.sh history',
       'the copy button did not copy the command',
     );
-    await setup.getByText('Labelled by your Claude: each session gets').waitFor();
     assert.equal(
       (await setup.getByLabel('command that adds a TypeSafe key', { exact: true }).innerText()).trim(),
       'node ~/.atlas/atlas-history.mjs set-typesafe-key',
     );
+    assert.equal(await setup.getByText('The watcher is on').count(), 0, 'says the watcher is on before it reported');
     await fits();
     await shot(`history-setup${tag}`);
+    await page.keyboard.press('Escape');
 
     /* ---- the watcher reports, with no TypeSafe key: the setup goes, the line on labels stays */
     const title = `Invoice rounding ${stamp}`;
@@ -117,22 +133,26 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     // A reload, so the check does not wait on when the live update lands.
     await page.reload();
     await settle();
-    await page.getByRole('list', { name: 'Sessions' }).waitFor();
-    assert.equal(await setup.count(), 0, 'the setup stayed after the watcher reported');
-    const labelling = page.getByText('Labelled by your Claude: each session gets');
-    await labelling.waitFor();
+    await page.getByRole('grid', { name: 'Sessions' }).waitFor();
+    setup = await openSetup();
+    await setup.getByText('The watcher is on. Your Claude labels each session.').waitFor();
+    await setup.getByLabel('command that adds a TypeSafe key', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
 
     /* ---- the filters find what Claude labelled, and the session says who labelled it */
-    // The system Select: open it, then pick the option by its label.
+    // Filter: pick the field, then its value; each adds a chip.
     for (const [name, option] of [['Kind', 'bug fix'], ['Outcome', 'shipped']]) {
-      await page.getByRole('combobox', { name }).click();
+      await page.locator('[data-slot=filter-button]').click();
+      await page.getByRole('option', { name, exact: true }).click();
       await page.getByRole('option', { name: option, exact: true }).click();
+      // A facet takes one value, so choosing it closes Filter.
+      await page.getByRole('option').first().waitFor({ state: 'detached' });
     }
-    const row = page.getByRole('list', { name: 'Sessions' }).getByRole('link', { name: new RegExp(title) });
+    const row = page.getByRole('grid', { name: 'Sessions' }).getByRole('row', { name: new RegExp(title) });
     await row.waitFor();
     await fits();
     await shot(`history-labelled-by-claude${tag}`);
-    await row.click();
+    await row.getByRole('link').first().click();
     await page.getByText('Labelled by your Claude', { exact: true }).waitFor();
     await page.getByText(`Fixed invoice rounding ${stamp}.`).waitFor();
     await fits();
@@ -167,9 +187,10 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await shot(`history-session-jev${tag}`);
     await page.goto(url(state.routes.history));
     await settle();
-    await page.getByRole('list', { name: 'Sessions' }).waitFor();
-    assert.equal(await labelling.count(), 0, 'the line on labels stayed with Jev checking them');
-    assert.equal(await setup.count(), 0, 'the setup came back');
+    await page.getByRole('grid', { name: 'Sessions' }).waitFor();
+    setup = await openSetup();
+    await setup.getByText('The watcher is on. Jev checks each session’s labels.').waitFor();
+    assert.equal(await setup.getByLabel('command that adds a TypeSafe key', { exact: true }).count(), 0, 'the key command stayed with Jev checking');
     const watcher = await rpc('query', 'history:watcher', {});
     assert.ok(watcher?.claude && watcher.jev, 'the watcher report was not saved');
     return { title };

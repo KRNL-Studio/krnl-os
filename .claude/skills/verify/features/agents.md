@@ -1,19 +1,20 @@
 # Agents and runs
 
 Agents are named instructions that run on a connected device's Claude Code or Codex. Runs show
-every time an agent starts, live. MCP clients connect here too.
+every time an agent starts, live. MCP clients are listed on Connections (`/w/<ws>/connections`).
 
 ## Sub-features
 
-- `agents-device` connects a device ("Connect a device").
+- `agents-device` connects a device ("Connect a device": the header icon, or the Empty's button when
+  nothing is connected, when the header shows no actions).
 - `agents-new` makes a named agent ("New agent").
 - `agents-run` starts a run ("Start a run"; disabled with no device).
-- `agents-mcp` shows the MCP server URL ("Server URL", "Copy server URL").
+- `agents-mcp` is Connections: "Copy server URL" in its header, one row per MCP client, Revoke in the row menu.
 - `agents-archive` puts an agent away and brings it back (KOB-3). Owners and admins only: each row
-  has "Agent actions: <name>" with "Archive"; the toast has "Undo". Archived agents are under the
-  "Archived (N)" button, each with "Restore: <name>".
+  has the menu "Actions for <name>" with "Archive"; the toast has "Undo". Archived agents are under the
+  collapsible group "Archived" in the Agents list, each with "Restore" on its row.
 - `agents-ask-again` lists the agents this browser no longer asks about before a run (KOB-66), under the
-  "Started without asking (N)" button, each with "Ask again: <name>". The list is local storage
+  collapsible group "Started without asking", each with "Ask again" on its row. The list is local storage
   (`atlas.runConfirm.skip`), so it is per browser, and it is hidden when empty.
 - `agents-push` sets who can message the owner's running Claude Code sessions (KOB-15). Under a device,
   "Who can start runs: <device>" opens the form; each other person has a checkbox "<name> can message your
@@ -28,7 +29,7 @@ every time an agent starts, live. MCP clients connect here too.
 - `agents-projects` asks a device's owner for a projects folder (KOB-11). When the runner polls with
   `projects: false`, the device row says "No projects folder, so every run here works in an empty folder of
   its own." and shows the `--projects <folder>` command; a poll with `projects: true` takes it away.
-- `agents-idle` folds agents not about for 7 days under the "Idle (N)" button. A named agent is
+- `agents-idle` folds agents not about for 7 days under the collapsible group "Idle for a week". A named agent is
   about when the device agent it runs as is.
 
 ## How to get to it (user POV)
@@ -39,9 +40,11 @@ every time an agent starts, live. MCP clients connect here too.
 
 Preconditions: `doctor` is healthy; route `agents`.
 
-- **Open.** `page.goto(url(state.routes.agents))`, `settle()`. Regions `Agents`, `Runs` and
-  `MCP connections`; "Start a run" is disabled.
-- **MCP URL.** `getByRole('textbox', { name: 'Server URL' })` reads `<instance url>/api/mcp`.
+- **Open.** `page.goto(url(state.routes.agents))`, `settle()`. With nothing connected the page is one
+  line, "No devices connected", and "Connect a device". With content, regions `Waiting on you`, `Running`,
+  `Queue`, `Recent`, `Agents`, `Your sessions`, `Devices` and `Held runs`, each only with items. A run row
+  opens its details dialog (`?run=<id>`); live rows have a checkbox that takes the glyph's place on hover.
+- **MCP URL.** On Connections, the header's "Copy server URL" copies `<instance url>/api/mcp`.
 - **Proof.** `shot agents`.
 
 For saved named-agent and run coverage, use `atlas-verify.mjs dogfood [--phone]`. It creates a

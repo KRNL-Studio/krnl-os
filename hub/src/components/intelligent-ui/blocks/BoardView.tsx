@@ -21,7 +21,7 @@ export function BoardView({ block }: { block: BoardViewBlock }) {
       ) : (
         <div className="-mx-4 flex gap-3 overflow-x-auto overscroll-x-contain px-4 pb-1">
           {data.columns.map((col) => (
-            <section key={col.key} aria-label={col.label} className="flex w-60 shrink-0 flex-col gap-2 rounded-lg bg-muted/50 p-2">
+            <section key={col.key} aria-label={col.label} className="flex w-60 shrink-0 flex-col gap-2 rounded-lg bg-raised p-2">
               <header className="flex items-center justify-between gap-2 px-1">
                 <Badge tone={col.key === '__empty' ? 'neutral' : toneFor(col.color)}>{col.label}</Badge>
                 <span className="font-mono text-2xs text-muted-foreground">{col.cards.length}</span>

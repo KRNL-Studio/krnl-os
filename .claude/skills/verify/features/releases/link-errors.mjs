@@ -47,14 +47,16 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await page.goto(url(`${state.routes.project}/releases`));
     await settle();
     // Where this server can enable releases, the manual form is the dialog's Self-hosted tab.
-    const enable = page.getByRole('button', { name: 'Enable releases' }).first();
-    if (await enable.count()) {
-      await enable.click();
-      await page.getByRole('tab', { name: 'Self-hosted what changed?' }).click();
+    // Set up releases opens the enable dialog where this server can enable releases, or the link form where it cannot.
+    await page.getByRole('button', { name: 'Set up releases' }).first().click();
+    await page.getByRole('dialog').waitFor();
+    const selfHosted = page.getByRole('tab', { name: 'Self-hosted' });
+    if (await selfHosted.count()) {
+      await selfHosted.click();
       // Opening it asked the provisioning route for the person's products. Only the link's own calls count below.
       await settle();
       seen.length = 0;
-    } else await page.getByRole('button', { name: 'Link a product' }).click();
+    }
     const origin = page.getByLabel('Service address');
     const product = page.getByLabel('Product ID');
     const token = page.getByLabel('Product token');
@@ -89,7 +91,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     server = await start(seen);
     await page.getByRole('button', { name: 'Save link' }).click();
     await page.getByRole('alert').waitFor({ state: 'detached', timeout: 15_000 });
-    await page.getByRole('tab', { name: /Log/ }).waitFor({ timeout: 15_000 });
+    await page.getByRole('radio', { name: /Log/ }).waitFor({ timeout: 15_000 });
     if (!(await status()).linked) throw new Error('the link was not saved');
     await shot('7-linked-after-service-returns');
     await rpc('action', 'whatChanged:unlink', { projectId });
