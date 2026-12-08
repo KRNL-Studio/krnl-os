@@ -1,5 +1,5 @@
 import { AppWindow, Code2, Newspaper, Webhook, type LucideIcon } from 'lucide-react';
-import { Avatar } from '@/shell/Avatar';
+import { Avatar, avatarPx, type AvatarSize } from '@/shell/Avatar';
 import { cn } from '@/lib/utils';
 import type { Author } from './model';
 
@@ -36,7 +36,8 @@ export function Logo({ name, size = 16, className }: { name: LogoName; size?: nu
 /** A provider's mark on its colour, or KRNL OS's own mark, which is a picture with its ground drawn in. */
 type Mark = { bg: string; fg?: string; logo?: LogoName; Icon?: LucideIcon } | { krnl: true };
 const MARKS: Record<string, Mark> = {
-  hosted: { bg: '#ff4a2e', Icon: Newspaper },
+  // The hosted page is the changelog service's own surface, so it takes the neutral tile, never orange (spec 2.4).
+  hosted: { bg: '#141b2d', Icon: Newspaper },
   widget: { bg: '#141b2d', Icon: AppWindow },
   embed: { bg: '#141b2d', Icon: Code2 },
   rss: { bg: LOGOS.rss.color, logo: 'rss' },
@@ -56,14 +57,16 @@ const MARKS: Record<string, Mark> = {
   webhook: { bg: 'var(--muted)', fg: 'var(--foreground)', Icon: Webhook },
 };
 
-/** Where a release goes: the provider's own mark on its colour, or a plain icon for what changed?'s own surfaces. */
-export function DestinationLogo({ kind, size = 28, className }: { kind: string; size?: number; className?: string }) {
+/** Where a release goes: the provider's own mark on its colour, or a plain icon for the changelog service's own
+ *  surfaces. Sized as an Avatar is (16, 20, 24 or 32), on the 4 px radius of an agent's square avatar. */
+export function DestinationLogo({ kind, size = 'md', className }: { kind: string; size?: AvatarSize; className?: string }) {
   const mark = MARKS[kind] ?? MARKS.webhook;
-  if ('krnl' in mark) return <img src="/brand/krnl-os-mark.svg" alt="" width={size} height={size} className={cn('shrink-0', className)} />;
-  const inner = Math.round(size * 0.52);
+  const px = avatarPx(size);
+  if ('krnl' in mark) return <img src="/brand/krnl-os-mark.svg" alt="" width={px} height={px} className={cn('shrink-0', className)} />;
+  const inner = Math.round(px * 0.6);
   return (
-    <span aria-hidden className={cn('inline-grid shrink-0 place-items-center rounded-[28%] text-white', className)} style={{ width: size, height: size, background: mark.bg, color: mark.fg }}>
-      {mark.logo ? <Logo name={mark.logo} size={inner} /> : mark.Icon ? <mark.Icon size={inner} strokeWidth={2.2} /> : null}
+    <span aria-hidden className={cn('inline-grid shrink-0 place-items-center rounded-xs text-white', className)} style={{ width: px, height: px, background: mark.bg, color: mark.fg }}>
+      {mark.logo ? <Logo name={mark.logo} size={inner} /> : mark.Icon ? <mark.Icon size={inner} /> : null}
     </span>
   );
 }
@@ -77,12 +80,13 @@ function authorLogo(author: Author): LogoName | null {
 }
 
 /** Who made a change: Claude, Codex and GitHub by their marks, everyone else as KRNL OS draws them. */
-export function AuthorMark({ author, size = 24, className }: { author: Author; size?: number; className?: string }) {
+export function AuthorMark({ author, size = 'md', className }: { author: Author; size?: AvatarSize; className?: string }) {
   const logo = authorLogo(author);
   if (!logo) return <Avatar name={author.name} agent={author.type === 'agent'} size={size} className={className} />;
+  const px = avatarPx(size);
   return (
-    <span aria-hidden title={author.name} className={cn('inline-grid shrink-0 place-items-center rounded-[30%] text-white ring-1 ring-border ring-inset', className)} style={{ width: size, height: size, background: LOGOS[logo].color }}>
-      <Logo name={logo} size={Math.round(size * 0.58)} />
+    <span role="img" aria-label={author.name} className={cn('inline-grid shrink-0 place-items-center rounded-xs text-white', className)} style={{ width: px, height: px, background: LOGOS[logo].color }}>
+      <Logo name={logo} size={Math.round(px * 0.6)} />
     </span>
   );
 }

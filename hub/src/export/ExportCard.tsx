@@ -1,20 +1,22 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { useConvex } from 'convex/react';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Download, LoaderCircle } from 'lucide-react';
+import { Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { SettingsRow } from '@/pages/SettingsSection';
 import { cancel, discard, look, reset, saveBlob, start, subscribe, viewOf, type View } from './controller';
 import { keyOf, type Progress, type Target } from './runner';
 
 /*
- * One export on a screen: a button to start it, a bar while it runs, a way to stop it, and a way to pick up
- * one that was stopped part way. The work itself is in controller.ts and runner.ts.
+ * One export as a settings row (docs/design/kernel-ui-spec.md 7, Settings > Export): its name and one line, and a
+ * secondary button on the right. While it runs the row holds a progress bar and Cancel; once done, Download again;
+ * after one stopped part way, Resume. The work itself is in controller.ts and runner.ts.
  */
 
-const size = (bytes: number) =>
+export const size = (bytes: number) =>
   bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 
-function percent(p: Progress) {
+export function percent(p: Progress) {
   if (p.phase === 'done') return 100;
   if (p.phase === 'building') return 95;
   const tables = p.tables ? p.tableIndex / p.tables : 0;
@@ -22,15 +24,15 @@ function percent(p: Progress) {
   return 70 + Math.round(25 * (p.files ? p.filesDone / p.files : 1));
 }
 
-function describe(p: Progress) {
-  if (p.waiting) return 'The server asked for a pause. Trying again shortly.';
+export function describe(p: Progress) {
+  if (p.waiting) return 'The server asked for a pause. Trying again shortly';
   switch (p.phase) {
     case 'starting':
       return 'Starting';
     case 'tables':
-      return `Reading table ${Math.min(p.tableIndex + 1, p.tables)} of ${p.tables}${p.table ? `: ${p.table}` : ''}. ${p.rows.toLocaleString()} rows so far.`;
+      return `Table ${Math.min(p.tableIndex + 1, p.tables)} of ${p.tables}, ${p.rows.toLocaleString('en-GB')} rows so far`;
     case 'files':
-      return `Fetching files: ${p.filesDone} of ${p.files}`;
+      return `Files ${p.filesDone} of ${p.files}`;
     case 'building':
       return 'Building the ZIP';
     default:
@@ -38,7 +40,7 @@ function describe(p: Progress) {
   }
 }
 
-export function ExportCard({ target, action, resumeNote }: { target: Target; action: string; resumeNote?: string }) {
+export function ExportRow({ target, title, description, action }: { target: Target; title: string; description: string; action: string }) {
   const convex = useConvex();
   const key = keyOf(target);
   const view: View = useSyncExternalStore(
@@ -53,96 +55,99 @@ export function ExportCard({ target, action, resumeNote }: { target: Target; act
   if (view.kind === 'running') {
     const pct = percent(view.progress);
     return (
-      <div className="max-w-xl">
-        <div
-          role="progressbar"
-          aria-label="Export progress"
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={pct}
-          className="h-1.5 overflow-hidden rounded-full bg-muted"
-        >
-          <div className="h-full rounded-full bg-primary transition-[width]" style={{ width: `${pct}%` }} />
-        </div>
-        <p aria-live="polite" className="mt-2 flex items-start gap-2 text-base">
-          <LoaderCircle className="mt-0.5 size-4 shrink-0 animate-spin text-muted-foreground" aria-hidden />
-          <span className="min-w-0 break-words">{describe(view.progress)}</span>
-        </p>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Keep this tab open until the file downloads. If it closes, you can pick up where it stopped.
-        </p>
-        <Button className="mt-3" variant="outline" onClick={() => cancel(key)}>
-          Cancel export
+      <SettingsRow
+        title={title}
+        description={<span aria-live="polite">{describe(view.progress)}. Keep this tab open</span>}
+        below={
+          <div
+            role="progressbar"
+            aria-label="Export progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={pct}
+            className="h-1 overflow-hidden rounded-full bg-fill-selected"
+          >
+            <div className="h-full rounded-full bg-foreground transition-[width] duration-(--dur-base)" style={{ width: `${pct}%` }} />
+          </div>
+        }
+      >
+        <Button variant="ghost" size="sm" onClick={() => cancel(key)}>
+          Cancel
         </Button>
-      </div>
+      </SettingsRow>
     );
   }
 
   if (view.kind === 'done') {
     return (
-      <div className="max-w-xl">
-        <p aria-live="polite" className="text-base">
-          Downloaded <span className="font-medium break-all">{view.name}</span> ({size(view.size)},{' '}
-          {view.rows.toLocaleString()} rows).
-        </p>
-        {view.warnings.length > 0 && (
-          <div className="mt-2 text-sm text-muted-foreground">
-            <p>Some things were left out, and the README in the ZIP says which:</p>
-            <ul className="mt-1 list-disc pl-5">
-              {view.warnings.slice(0, 5).map((w) => (
-                <li key={w} className="break-words">
-                  {w}
-                </li>
-              ))}
-              {view.warnings.length > 5 && <li>and {view.warnings.length - 5} more</li>}
-            </ul>
-          </div>
-        )}
-        <div className="mt-3 flex flex-wrap gap-2">
-          <Button variant="outline" onClick={() => saveBlob(view.blob, view.name)}>
-            <Download /> Download again
-          </Button>
-          <Button variant="ghost" onClick={() => reset(key)}>
-            Done
-          </Button>
-        </div>
-      </div>
+      <SettingsRow
+        title={title}
+        description={
+          <span aria-live="polite" className="break-all">
+            Downloaded {view.name}, {size(view.size)}
+          </span>
+        }
+        below={
+          view.warnings.length > 0 ? (
+            <details className="text-xs text-muted-foreground">
+              <summary className="cursor-default select-none">
+                {view.warnings.length === 1 ? 'One thing was left out' : `${view.warnings.length} things were left out`}
+              </summary>
+              <ul className="mt-1 list-disc pl-5">
+                {view.warnings.slice(0, 5).map((w) => (
+                  <li key={w} className="break-words">
+                    {w}
+                  </li>
+                ))}
+                {view.warnings.length > 5 && <li>and {view.warnings.length - 5} more, listed in the README</li>}
+              </ul>
+            </details>
+          ) : undefined
+        }
+      >
+        <Button variant="ghost" size="sm" onClick={() => reset(key)}>
+          Done
+        </Button>
+        <Button variant="secondary" size="sm" onClick={() => saveBlob(view.blob, view.name)}>
+          <Download aria-hidden /> Download again
+        </Button>
+      </SettingsRow>
     );
   }
 
   const saved = view.saved;
   return (
-    <div className="max-w-xl">
-      {view.kind === 'error' && (
-        <p role="alert" className="mb-3 text-base text-destructive">
-          {view.message}
-        </p>
-      )}
-      {saved && (
-        <p className="mb-3 text-base">
-          An export stopped part way {formatDistanceToNowStrict(saved.startedAt, { addSuffix: true })}, after{' '}
-          {saved.tableIndex} of {saved.tables} tables
-          {saved.files ? ` and with ${saved.files} ${saved.files === 1 ? 'file' : 'files'} to fetch` : ''}. {resumeNote}
-        </p>
-      )}
-      <div className="flex flex-wrap gap-2">
-        {saved ? (
-          <>
-            <Button onClick={() => run(false)}>Resume export</Button>
-            <Button variant="outline" onClick={() => run(true)}>
-              Start again
-            </Button>
-            <Button variant="ghost" onClick={() => void discard(key)}>
-              Discard
-            </Button>
-          </>
+    <SettingsRow
+      title={title}
+      description={
+        view.kind === 'error' ? (
+          <span role="alert" className="text-danger-fg">
+            {view.message}
+          </span>
+        ) : saved ? (
+          `Stopped ${formatDistanceToNowStrict(saved.startedAt, { addSuffix: true })}, after ${saved.tableIndex} of ${saved.tables} tables`
         ) : (
-          // Two exports share the page, so neither start is the page's one orange button.
-          <Button variant="outline" onClick={() => run(true)}>
-            <Download /> {action}
+          description
+        )
+      }
+    >
+      {saved ? (
+        <>
+          <Button variant="ghost" size="sm" onClick={() => void discard(key)}>
+            Discard
           </Button>
-        )}
-      </div>
-    </div>
+          <Button variant="ghost" size="sm" onClick={() => run(true)}>
+            Start again
+          </Button>
+          <Button variant="secondary" size="sm" onClick={() => run(false)}>
+            Resume
+          </Button>
+        </>
+      ) : (
+        <Button variant="secondary" size="sm" aria-label={action} onClick={() => run(true)}>
+          <Download aria-hidden /> Export
+        </Button>
+      )}
+    </SettingsRow>
   );
 }

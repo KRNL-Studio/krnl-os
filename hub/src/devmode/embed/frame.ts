@@ -168,7 +168,7 @@ const STYLE = `
   * { box-sizing: border-box; }
   body { margin: 0; font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; color: #e7e7e6; background: #1f1f1e; }
   main { padding: 14px 16px 16px; }
-  h1 { margin: 0 0 4px; font-size: 14px; font-weight: 650; color: #fff; }
+  h1 { margin: 0 0 4px; font-size: 14px; font-weight: 600; color: #fff; }
   p { margin: 0 0 12px; color: #b5b5b3; }
   button { font: inherit; font-weight: 600; border: 0; border-radius: 8px; padding: 8px 12px; cursor: pointer; background: #ea4711; color: #fff; width: 100%; }
   button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }

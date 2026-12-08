@@ -54,7 +54,7 @@ function Page({ spec, hideHeader = false, ...props }: IntelligentUiPageProps) {
       <article data-ui-page={page.id} data-template={page.templateKey} className="flex min-w-0 flex-col gap-5">
         {!hideHeader && (
           <header className="flex flex-col gap-1">
-            <h1 className="text-xl font-semibold tracking-display text-foreground">{page.title}</h1>
+            <h1 className="type-title text-foreground">{page.title}</h1>
             {page.description && <p className="text-sm text-muted-foreground">{page.description}</p>}
           </header>
         )}

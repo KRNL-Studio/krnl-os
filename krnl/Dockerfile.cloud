@@ -1,0 +1,102 @@
+# syntax=docker/dockerfile:1.7
+#
+# krnl-cloud: the KRNL Cloud control plane. One process serves the owner dashboard on
+# app.<base domain>, the gateway for every <slug>.<base domain> workspace host, the billing
+# webhook, and the billing, provisioning, lifecycle, email and backup workers. It is not
+# krnl-serve: each workspace's own core is built from krnl/Dockerfile.serve and runs on its own
+# Fly machine, which this process creates.
+#
+# Build from the repository's root, so the one hub/ file the core library compiles in is in the
+# context:
+#
+#   docker build -f krnl/Dockerfile.cloud -t krnl-cloud .
+#
+# On Fly.io: fly.cloud.toml at the repository's root, and docs/cloud-deploy.md for every setting,
+# the first deploy and the rollback. docs/cloud.md says what each part of the control plane does.
+#
+# It speaks plain HTTP on KRNL_CLOUD_LISTEN (0.0.0.0:8080 here, IPv4 only). Serve HTTPS at the
+# edge and keep the incoming Host header. The control database is one SQLCipher file on the
+# volume at /data (KRNL_CLOUD_DB_PATH). It has one writer, so run one machine.
+#
+# Health: GET /healthz on the dashboard host or on the machine's own address answers
+# {"ok":true,"ready":true,"database":"ok",...}, or 503 when the control database does not answer.
+# A workspace host's /healthz is that workspace's core, not this process.
+#
+# Stopping: the process stops taking requests on SIGINT and lets the requests in flight finish.
+# The image says so with STOPSIGNAL, and fly.cloud.toml with kill_signal.
+
+ARG RUST_VERSION=1.93.1
+
+# ----- The control plane -----
+FROM rust:${RUST_VERSION}-bookworm AS build
+ARG RUST_VERSION
+# libdbus for the keychain crate krnl-api links. SQLCipher links system libcrypto.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} CARGO_TERM_COLOR=never
+# Fly's remote builder has 4 GB and no swap. The same settings as krnl/Dockerfile.serve keep the
+# krnl-api dependency under that. A builder with more memory, such as the CI guest, passes a
+# larger CARGO_BUILD_JOBS with --build-arg.
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+WORKDIR /src/krnl
+COPY krnl/ ./
+# The one file outside krnl/ the build compiles in (include_str! in
+# crates/krnl-api/src/functions/account_deletion.rs), at the same place relative to it.
+COPY hub/src/pages/localProfileConfirm.txt /src/hub/src/pages/localProfileConfirm.txt
+ARG KRNL_BUILD_COMMIT=""
+ENV KRNL_BUILD_COMMIT=${KRNL_BUILD_COMMIT}
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/krnl/target \
+    cargo build --release --locked -p krnl-cloud --bin krnl-cloud \
+ && install -D -m 0755 target/release/krnl-cloud /out/krnl-cloud
+
+# ----- What runs -----
+FROM debian:bookworm-slim AS cloud
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates libdbus-1-3 libssl3 \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin krnl \
+ && install -d -o krnl -g krnl -m 0700 /data
+COPY --from=build /out/krnl-cloud /usr/local/bin/krnl-cloud
+# The process runs as krnl, never root. Fly mounts its volumes owned by root, so the entrypoint,
+# started as root, gives /data and what is in it to krnl and then runs the command as krnl.
+# Started as any other user, it runs the command as it is. setpriv is util-linux's.
+#
+# Hold: while /data/krnl-cloud.hold exists, the machine starts without the control plane, so an
+# operator can replace the control database with nothing holding it open
+# (docs/cloud-rollback.md). Other commands, such as `krnl-cloud ops-status`, still run.
+COPY --chmod=0755 <<'EOF' /usr/local/bin/krnl-entrypoint
+#!/bin/sh
+set -eu
+if [ "$*" = krnl-cloud ] && [ -e /data/krnl-cloud.hold ]; then
+  echo "krnl-entrypoint: /data/krnl-cloud.hold is present, so krnl-cloud is not running. Remove it and restart the machine to serve again." >&2
+  # Wait in this shell, not in `sleep`: as PID 1 under Docker, a process without its own handler
+  # ignores SIGINT and SIGTERM, and every stop would wait for SIGKILL.
+  trap 'exit 0' INT TERM
+  while :; do
+    sleep 3600 &
+    wait $! || true
+  done
+fi
+if [ "$(id -u)" = 0 ]; then
+  chown krnl:krnl /data
+  chmod 0700 /data
+  find /data -xdev \( ! -user krnl -o ! -group krnl \) -exec chown -h krnl:krnl {} +
+  exec setpriv --reuid=krnl --regid=krnl --init-groups -- "$@"
+fi
+exec "$@"
+EOF
+VOLUME ["/data"]
+# Settings that are not secrets. fly.cloud.toml sets the rest, and docs/cloud-deploy.md lists the
+# secrets by name.
+# The control database backup worker stages its encrypted snapshot in a private directory under
+# /tmp, on the machine's own disk.
+ENV KRNL_CLOUD_DB_PATH=/data/control.db \
+    KRNL_CLOUD_LISTEN=0.0.0.0:8080
+EXPOSE 8080
+STOPSIGNAL SIGINT
+ENTRYPOINT ["/usr/local/bin/krnl-entrypoint"]
+CMD ["krnl-cloud"]

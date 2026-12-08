@@ -23,11 +23,13 @@
 //! template's ids, or a property of the same name and type the database already has; databases; widgets;
 //! pages), the pages take the new version's specs, and the record becomes the new version's, so installing it
 //! again is a replay. Nothing is deleted or retyped: a property whose type differs from the template's is a
-//! conflict, and nothing is written.
+//! conflict, and nothing is written. A widget still exactly as the earlier version shipped it takes the new
+//! version's markup; one a person has changed keeps theirs.
 //!
-//! Built in: `burn-tracker@v1` (ui_templates/burn_tracker_v1.json, as first shipped) and `burn-tracker@v2`
-//! (ui_templates/burn_tracker_v2.json, hub/src/components/intelligent-ui/templates/burnTracker.ts as JSON; the
-//! tests check its markup is still the hub's). `burn-tracker` alone is the latest.
+//! Built in: `burn-tracker@v1` (ui_templates/burn_tracker_v1.json, as first shipped), `burn-tracker@v2`
+//! (ui_templates/burn_tracker_v2.json, as shipped) and `burn-tracker@v3` (ui_templates/burn_tracker_v3.json,
+//! hub/src/components/intelligent-ui/templates/burnTracker.ts as JSON; the tests check its markup is still the
+//! hub's). `burn-tracker` alone is the latest.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -56,6 +58,9 @@ const BURN_TRACKER_V1: &str = include_str!("ui_templates/burn_tracker_v1.json");
 // v2: Expenses, Fixed Subscriptions and Metered Infra with every column packages/connectors writes. Over a v1
 // install it upgrades that install in place (`upgrade`).
 const BURN_TRACKER_V2: &str = include_str!("ui_templates/burn_tracker_v2.json");
+// v3: v2's databases and pages, with the hub's gauge, which shows a breach in red and not the brand orange. v2 is
+// byte for byte as shipped, like v1. Over a v1 or v2 install it upgrades that install in place (`upgrade`).
+const BURN_TRACKER_V3: &str = include_str!("ui_templates/burn_tracker_v3.json");
 pub(crate) const MAX_DATABASES: usize = 16;
 pub(crate) const MAX_WIDGETS: usize = 16;
 pub(crate) const MAX_PAGES: usize = 8;
@@ -72,14 +77,15 @@ fn conflict(message: impl Into<String>) -> AppError {
 pub(crate) fn built_in(name: &str) -> Option<Value> {
     match name {
         "burn-tracker@v1" => Some(serde_json::from_str(BURN_TRACKER_V1).expect("the built-in template")),
-        "burn-tracker@v2" | "burn-tracker" => {
-            Some(serde_json::from_str(BURN_TRACKER_V2).expect("the built-in template"))
+        "burn-tracker@v2" => Some(serde_json::from_str(BURN_TRACKER_V2).expect("the built-in template")),
+        "burn-tracker@v3" | "burn-tracker" => {
+            Some(serde_json::from_str(BURN_TRACKER_V3).expect("the built-in template"))
         }
         _ => None,
     }
 }
 
-pub(crate) const BUILT_IN: &[&str] = &["burn-tracker@v1", "burn-tracker@v2"];
+pub(crate) const BUILT_IN: &[&str] = &["burn-tracker@v1", "burn-tracker@v2", "burn-tracker@v3"];
 
 /// Whether a key is a built-in template's, at any version: no custom bundle may use one.
 fn reserved(key: &str) -> bool {
@@ -1912,7 +1918,9 @@ fn upgrade(
         w.patch(Table::Databases, id, fields(json!({ "templateInstallKey": first_slug, "templateRef": r })))?;
     }
 
-    // Widgets: the earlier install's, by their template slug, else made.
+    // Widgets: the earlier install's, by their template slug, else made. One still as the earlier version shipped
+    // it takes the new version's markup.
+    let earlier = built_in(&from_id);
     let mut slugs: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut saved = vec![];
     for (i, wd) in list(bundle, "widgets", MAX_WIDGETS, false)?.iter().enumerate() {
@@ -1920,7 +1928,11 @@ fn upgrade(
         let kept = ids(from, "widgets").find(|x| x["slug"] == base).and_then(|x| x["id"].as_str());
         let row = kept.and_then(|id| widget_meta_for(ctx, w, me, id, Level::View).ok());
         let (base, id, slug) = match row {
-            Some(row) => (base.to_owned(), str_of(&row, "_id").to_owned(), str_of(&row, "slug").to_owned()),
+            Some(row) => {
+                let id = str_of(&row, "_id").to_owned();
+                refresh_markup(ctx, w, me, &id, earlier.as_ref(), base, wd)?;
+                (base.to_owned(), id, str_of(&row, "slug").to_owned())
+            }
             None => make_widget(ctx, w, me, a, install_name, &refs, &props, i, wd)?,
         };
         slugs.insert(base.clone(), (id.clone(), slug));
@@ -1973,6 +1985,47 @@ fn upgrade(
     let view = template_view(ctx, w, me, &record)?;
     Ok(json!({ "installed": true, "upgradedFrom": from_id, "template": template_id, "source": record["source"],
                "pages": view["pages"], "databases": view["databases"], "widgets": view["widgets"] }))
+}
+
+/// A widget an upgrade keeps takes the new version's markup (`htmlBundle`) when it still has exactly the markup
+/// the earlier version shipped it with, as a new version of the widget. One a person has changed keeps theirs,
+/// and its manifest, title and description stay as they are either way.
+fn refresh_markup(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    id: &str,
+    earlier: Option<&Value>,
+    base: &str,
+    wd: &Value,
+) -> AppResult<()> {
+    let shipped = earlier
+        .and_then(|b| b["widgets"].as_array())
+        .and_then(|ws| ws.iter().find(|x| x.pointer("/manifest/slug").and_then(Value::as_str) == Some(base)))
+        .and_then(|x| x.get("htmlBundle"));
+    let (Some(shipped), Some(next), Some(row)) = (shipped, wd.get("htmlBundle"), w.get(Table::UiWidgets, id)?) else {
+        return Ok(());
+    };
+    let current = row.get("htmlBundle").unwrap_or(&Value::Null);
+    if current != shipped || current == next {
+        return Ok(());
+    }
+    let text = |k: &str| row.get(k).and_then(Value::as_str).map(str::to_owned);
+    save_widget(
+        ctx,
+        w,
+        me,
+        SaveWidget {
+            project_id: None,
+            folder_id: None,
+            manifest: row["manifest"].clone(),
+            html_bundle: next.clone(),
+            title: text("title"),
+            description: text("description"),
+            expected_version: row.get("version").and_then(Value::as_f64),
+        },
+    )?;
+    Ok(())
 }
 
 #[derive(Deserialize)]

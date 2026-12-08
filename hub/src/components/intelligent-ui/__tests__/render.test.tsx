@@ -92,7 +92,9 @@ describe('the burn tracker page, both tiers', () => {
     expect(frame.style.height).toBe('300px');
 
     // The action button has no host handler here, so it cannot run.
-    expect(q<HTMLButtonElement>('[data-block-id="action_log_expense"] button')?.disabled).toBe(true);
+    // A Hint says why, so the button keeps its pointer events and is disabled through aria-disabled.
+    const action = q<HTMLButtonElement>('[data-block-id="action_log_expense"] button');
+    expect(action?.disabled || action?.getAttribute('aria-disabled') === 'true').toBe(true);
   });
 
   test('a deleted property shows a repair card instead of crashing, and offers replacements', async () => {

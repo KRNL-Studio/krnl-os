@@ -1,24 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAction, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
-import { Link, useParams } from 'react-router';
+import { useNavigate, useParams } from 'react-router';
 import { format, formatDistanceToNowStrict } from 'date-fns';
 import { toast } from 'sonner';
-import {
-  AlertTriangle,
-  ArrowUpRight,
-  FileCheck2,
-  FolderGit2,
-  KeyRound,
-  RotateCcw,
-  ShieldAlert,
-  ShieldCheck,
-  ShieldQuestion,
-} from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, FileCheck2, Link2Off, RotateCcw, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
-import { Badge } from '@/components/ui/badge';
-import { Button, buttonVariants } from '@/components/ui/button';
+import { Button } from '@/components/ui/button';
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -28,8 +17,16 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
-import { Card } from '@/components/ui/card';
-import { Empty, PageHeader } from '@/shell/PageHeader';
+import { Empty } from '@/components/ui/empty';
+import { List, ListRow } from '@/components/ui/list-row';
+import { ListSkeleton } from '@/components/ui/skeleton';
+import { Toolbar } from '@/components/ui/toolbar';
+import type { MenuItemSpec } from '@/components/ui/context-menu';
+import { Hint } from '@/components/Hint';
+import { StatusGlyph } from '@/components/StatusGlyph';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { PageBody, PageHeader, PageSection, type Crumb } from '@/shell/PageHeader';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
@@ -37,21 +34,15 @@ import { cn } from '@/lib/utils';
 import { webHref } from '@/releases/model';
 import { EnableDocsDialog } from './EnableDocsDialog';
 import { LinkTokenDialog } from './LinkTokenDialog';
-import {
-  dayOf,
-  statusLabel,
-  statusTone,
-  tierLabel,
-  today,
-  type DueDoc,
-  type Overview,
-  type StaleRecord,
-} from './model';
+import { dayOf, managersLine, protection, statusGlyph, statusLabel, tierLabel, today, type DueDoc, type Overview, type StaleRecord } from './model';
 
 type Linked = { name: string; appUrl: string };
 
-/** A project's product docs (the legal, support and changelog pages in its repository), kept true by the linked
- *  what's true? product. This page reads it; approving a fix or answering a legal question is done in what's true?. */
+/**
+ * A project's product docs (spec 7, Product docs): the legal, support and changelog pages in its repository, kept true
+ * by the linked docs service. This page reads it; approving a fix or answering a legal question happens in the docs
+ * service. Before a product is linked the page is one line and "Set up product docs".
+ */
 export function ProductDocsPage() {
   const { projectId } = useParams();
   const w = useWorkspace();
@@ -59,49 +50,41 @@ export function ProductDocsPage() {
   const pid = entry.project._id;
   const allowed = entry.perms.docs !== 'none';
   const status = useQuery(api.whatsTrue.status, allowed ? { projectId: pid } : 'skip');
-  const [dialog, setDialog] = useState<'enable' | 'token' | null>(null);
+  const [dialog, setDialog] = useState<'enable' | 'token' | 'unlink' | null>(null);
   // What the last unlink left to do, such as a token that could not be revoked. It stays until dismissed.
   const [notice, setNotice] = useState<string | null>(null);
+  const late = useSkeletonDelay(allowed && status === undefined);
+  const linked = status?.product ?? null;
+  const trail = [homeCrumb(w, pid), { label: 'Product docs' }];
 
   return (
     <>
-      <PageHeader trail={[homeCrumb(w, pid), { label: 'Product docs' }]} />
+      {linked ? (
+        <LinkedHeader trail={trail} projectId={pid} linked={linked} canManage={!!status?.canManage} unlink={() => setDialog('unlink')} />
+      ) : (
+        <PageHeader trail={trail} />
+      )}
       {notice && (
-        <div
-          role="status"
-          className="flex items-start gap-3 border-b border-border/70 bg-warning-bg px-4 py-2.5 text-sm text-warning-fg"
-        >
-          <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />
+        <div role="status" className="flex min-h-8 items-center gap-2 bg-raised px-6 py-1 text-sm text-muted-foreground max-md:px-4">
+          <AlertTriangle className="size-4 shrink-0 text-warning-fg" aria-hidden />
           <p className="min-w-0 flex-1">{notice}</p>
-          <Button variant="ghost" size="sm" onClick={() => setNotice(null)}>
+          <Button variant="ghost" size="xs" onClick={() => setNotice(null)}>
             Dismiss
           </Button>
         </div>
       )}
       {!allowed ? (
-        <Empty title="Product docs are not shared with you">
-          You need access to knowledge in this project to see them.
-        </Empty>
+        <Empty line="Product docs are not shared with you" />
       ) : status === undefined ? (
-        <p className="p-6 text-base text-muted-foreground" role="status">
-          Loading…
-        </p>
-      ) : status.product ? (
-        <LinkedDocs
-          key={status.product.appUrl}
-          projectId={pid}
-          linked={status.product}
-          canManage={status.canManage}
-          unlinked={setNotice}
-        />
+        <PageBody width="list">{late && <ListSkeleton density="two-line" rows={5} columns={['16px']} trailingColumns={['64px', '96px']} />}</PageBody>
+      ) : linked ? (
+        <LinkedDocs key={linked.appUrl} projectId={pid} linked={linked} />
       ) : (
         <NotLinked
           projectId={pid}
           canManage={status.canManage}
           available={status.available}
-          provisioning={status.provisioning}
-          openEnable={() => setDialog('enable')}
-          openToken={() => setDialog('token')}
+          setUp={() => setDialog(status.provisioning ? 'enable' : 'token')}
         />
       )}
       {dialog === 'enable' && status?.provisioning && (
@@ -110,10 +93,62 @@ export function ProductDocsPage() {
           projectName={entry.project.name}
           origin={status.provisioning}
           done={() => setDialog(null)}
+          useToken={() => setDialog('token')}
         />
       )}
       {dialog === 'token' && <LinkTokenDialog projectId={pid} done={() => setDialog(null)} />}
+      {dialog === 'unlink' && linked && (
+        <UnlinkDialog
+          projectId={pid}
+          name={linked.name}
+          done={(result) => {
+            setDialog(null);
+            if (result) setNotice(result.notice);
+          }}
+        />
+      )}
     </>
+  );
+}
+
+/** The header of a linked page: "Review" opens the product in the docs service, and the "⋯" holds Unlink. */
+function LinkedHeader({
+  trail,
+  linked,
+  canManage,
+  unlink,
+}: {
+  trail: Crumb[];
+  projectId: Id<'projects'>;
+  linked: Linked;
+  canManage: boolean;
+  unlink: () => void;
+}) {
+  const mobile = useIsMobile();
+  const appUrl = webHref(linked.appUrl);
+  const more: MenuItemSpec[] = canManage ? [{ id: 'unlink', label: 'Unlink docs', icon: Link2Off, danger: true, onSelect: unlink }] : [];
+  return (
+    <PageHeader
+      trail={trail}
+      actions={
+        <div className="flex items-center gap-1">
+          {appUrl && (
+            <Hint label="Review in the docs service">
+              <Button
+                variant="ghost"
+                size={mobile ? 'icon-sm' : 'sm'}
+                aria-label="Review docs"
+                render={<a href={appUrl} target="_blank" rel="noreferrer" />}
+              >
+                <ArrowUpRight aria-hidden />
+                {!mobile && 'Review'}
+              </Button>
+            </Hint>
+          )}
+          {more.length > 0 && <Toolbar more={more} />}
+        </div>
+      }
+    />
   );
 }
 
@@ -121,53 +156,25 @@ function NotLinked({
   projectId,
   canManage,
   available,
-  provisioning,
-  openEnable,
-  openToken,
+  setUp,
 }: {
   projectId: Id<'projects'>;
   canManage: boolean;
   available: boolean;
-  provisioning: string | null;
-  openEnable: () => void;
-  openToken: () => void;
+  setUp: () => void;
 }) {
   const people = useQuery(api.members.ofProject, canManage || !available ? 'skip' : { projectId });
   const managers = (people ?? [])
     .filter((p) => p.kind === 'human' && (p.role === 'owner' || p.role === 'admin'))
     .map((p) => p.name);
-  // Until this server can hold a what's true? token, nobody here can link docs, so nothing is offered.
-  if (!available)
-    return (
-      <Empty title="Keep your product docs true">
-        what's true? finds docs that may no longer be true after a merge. It isn't set up on this KRNL OS yet.
-      </Empty>
-    );
-  return (
-    <Empty
-      title="Keep your product docs true"
-      action={
-        canManage && [
-          !!provisioning && { label: <><FileCheck2 aria-hidden /> Enable docs</>, main: true, 'aria-haspopup': 'dialog', onClick: openEnable },
-          { label: <><KeyRound aria-hidden /> Link with a token</>, main: !provisioning, 'aria-haspopup': 'dialog', onClick: openToken },
-        ]
-      }
-    >
-      what's true? finds docs that may no longer be true after a merge and opens{' '}
-      <code className="font-mono text-xs">docs</code> issues here. People approve the fixes in what's true? itself.
-      {!canManage && (
-        <span className="mt-3 block">
-          {managers.length
-            ? `Only an owner or admin can link it: ${managers.slice(0, 3).join(', ')}${managers.length > 3 ? ` and ${managers.length - 3} more` : ''}.`
-            : 'Only an owner or admin can link it.'}
-        </span>
-      )}
-    </Empty>
-  );
+  // Until this server can hold a docs token, nobody here can link docs, so nothing is offered.
+  if (!available || !canManage)
+    return <Empty line="Product docs are not set up" hint={available ? managersLine(managers) : undefined} />;
+  return <Empty line="Product docs are not set up" action={{ label: 'Set up product docs', icon: FileCheck2, onClick: setUp }} />;
 }
 
-/** The overview, read from what's true? with the project's token when the page opens and each time it is looked at
- *  again. A later answer never puts an earlier one back. */
+/** The overview, read from the docs service with the project's token when the page opens and each time it is looked
+ *  at again. A later answer never puts an earlier one back. */
 function useOverview(projectId: Id<'projects'>) {
   const read = useAction(api.whatsTrue.overview);
   const [state, setState] = useState<{ overview: Overview | null; error: string; reading: boolean }>({
@@ -183,7 +190,7 @@ function useOverview(projectId: Id<'projects'>) {
       const overview = await read({ projectId });
       if (mine === generation.current) setState({ overview, error: '', reading: false });
     } catch (e) {
-      const error = e instanceof ConvexError ? errorText(e) : "Could not reach what's true? just now. Try again in a moment.";
+      const error = e instanceof ConvexError ? errorText(e) : 'Could not reach the docs service just now. Try again in a moment.';
       if (mine === generation.current) setState((was) => ({ overview: was.overview, error, reading: false }));
     }
   }, [read, projectId]);
@@ -204,319 +211,156 @@ function useOverview(projectId: Id<'projects'>) {
   return { ...state, reload: load };
 }
 
-function LinkedDocs({
-  projectId,
-  linked,
-  canManage,
-  unlinked,
-}: {
-  projectId: Id<'projects'>;
-  linked: Linked;
-  canManage: boolean;
-  unlinked: (notice: string | null) => void;
-}) {
+const SHIELD = { on: ShieldCheck, off: ShieldAlert, unknown: ShieldQuestion };
+
+function LinkedDocs({ projectId, linked }: { projectId: Id<'projects'>; linked: Linked }) {
   const { overview, error, reading, reload } = useOverview(projectId);
-  const [confirming, setConfirming] = useState(false);
+  const late = useSkeletonDelay(!overview && !error);
   const product = overview?.product;
-  const appUrl = webHref(product?.appUrl ?? linked.appUrl);
+  if (!overview && error)
+    return <Empty line="The docs service did not answer" hint={error} action={{ label: 'Try again', icon: RotateCcw, onClick: () => void reload() }} />;
+  if (!overview)
+    return <PageBody width="list">{late && <ListSkeleton density="two-line" rows={5} columns={['16px']} trailingColumns={['64px', '96px']} />}</PageBody>;
+  const guard = protection(product?.enforced ?? null);
+  const Shield = SHIELD[guard.key];
+  const nothing = !overview.stale.length && !overview.due.length;
   return (
-    <div className="animate-rise mx-auto w-full max-w-4xl space-y-6 px-4 py-6 sm:px-6">
-      <Card render={<section />} variant="padded" aria-label="Linked product">
-        <div className="flex flex-wrap items-start gap-3">
-          <div className="min-w-0 flex-1">
-            <h2 className="font-display text-lg font-bold tracking-[-0.02em] break-words">
-              {product?.name ?? linked.name}
-            </h2>
-            {product && (
-              <p className="mt-0.5 flex min-w-0 items-center gap-1.5 text-sm text-muted-foreground">
-                <FolderGit2 className="size-4 shrink-0" aria-hidden />
-                {product.repo ? (
-                  <span className="truncate font-mono text-xs">{product.repo}</span>
-                ) : (
-                  <span>No repository connected in what's true? yet</span>
-                )}
-              </p>
-            )}
-          </div>
-          {appUrl && (
-            // A link that looks like a button: it opens what's true?, so it reads as a link.
-            <a
-              href={appUrl}
-              target="_blank"
-              rel="noreferrer"
-              className={buttonVariants({ variant: 'outline', size: 'sm' })}
-            >
-              Review in what's true? <ArrowUpRight aria-hidden />
-            </a>
-          )}
-        </div>
-        {product && (
-          <ul className="mt-3 space-y-1.5 text-sm">
-            <Protection enforced={product.enforced} />
-            <li className="pl-6 text-xs text-muted-foreground">
-              {product.indexedAt
-                ? `Docs last read from the repository ${formatDistanceToNowStrict(product.indexedAt, { addSuffix: true })}.`
-                : 'Docs not read from the repository yet.'}
-            </li>
-          </ul>
+    <PageBody width="list">
+      <section aria-label="Linked product" className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-subtle-foreground">
+        <h2 className="sr-only">{product?.name ?? linked.name}</h2>
+        <span className="font-mono">{product?.repo || 'No repository yet'}</span>
+        <Hint label={guard.text}>
+          <span className="inline-flex items-center gap-1" tabIndex={0}>
+            <Shield className={cn('size-3.5', guard.key === 'on' ? 'text-status-done-fg' : guard.key === 'off' ? 'text-warning-fg' : 'text-faint-foreground')} aria-hidden />
+            {guard.word}
+          </span>
+        </Hint>
+        <span>{product?.indexedAt ? `Read ${formatDistanceToNowStrict(product.indexedAt, { addSuffix: true })}` : 'Not read yet'}</span>
+        {error && (
+          <span role="status" className="inline-flex items-center gap-1">
+            May be out of date
+            <Button variant="ghost" size="xs" disabled={reading} onClick={() => void reload()}>
+              <RotateCcw aria-hidden /> Try again
+            </Button>
+          </span>
         )}
-        {product?.indexError && (
-          <p role="alert" className="mt-3 rounded-lg bg-danger-bg px-3 py-2 text-sm text-danger-fg">
-            what's true? could not read the docs: {product.indexError}
-          </p>
-        )}
-      </Card>
-
-      {error && overview && (
-        <div
-          role="status"
-          className="flex flex-wrap items-center gap-3 rounded-lg bg-warning-bg px-3 py-2 text-sm text-warning-fg"
-        >
-          <p className="min-w-0 flex-1">This may be out of date. {error}</p>
-          <Button variant="ghost" size="sm" disabled={reading} onClick={() => void reload()}>
-            <RotateCcw aria-hidden /> Try again
-          </Button>
-        </div>
-      )}
-
-      {overview ? (
-        <>
-          <Tiers tiers={overview.tiers} />
-          <Stale records={overview.stale} />
-          <Due docs={overview.due} />
-        </>
-      ) : error ? (
-        <Empty
-          title="what's true? did not answer"
-          action={{ label: <><RotateCcw aria-hidden /> Try again</>, disabled: reading, onClick: () => void reload() }}
-        >
-          {error}
-        </Empty>
-      ) : (
-        <p className="py-6 text-base text-muted-foreground" role="status">
-          Loading docs from what's true?…
+      </section>
+      {product?.indexError && (
+        <p role="alert" className="mt-3 rounded-md bg-danger-bg px-3 py-2 text-sm text-danger-fg">
+          The docs could not be read: {product.indexError}
         </p>
       )}
 
-      <footer className="space-y-4 border-t border-border pt-4 text-sm text-muted-foreground">
-        <p>Approving fixes and answering legal questions happen only in what's true? itself.</p>
-        {canManage && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <p className="min-w-0 flex-1 text-xs">Unlinking stops new docs issues here. Issues already opened stay.</p>
-            <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => setConfirming(true)}>
-              Unlink docs
-            </Button>
-          </div>
-        )}
-      </footer>
-      {confirming && (
-        <UnlinkDialog
-          projectId={projectId}
-          name={product?.name ?? linked.name}
-          done={(result) => {
-            setConfirming(false);
-            if (result) unlinked(result.notice);
-          }}
-        />
-      )}
-    </div>
+      <Tiers tiers={overview.tiers} />
+      <Stale records={overview.stale} />
+      <Due docs={overview.due} />
+      {nothing && <Empty line="Every doc is true and none is due" texture={false} />}
+    </PageBody>
   );
 }
 
-const PROTECTION = {
-  on: {
-    Icon: ShieldCheck,
-    tone: 'text-status-done-fg',
-    text: "Branch protection requires the what's true? check, so a merge waits until the docs agree.",
-  },
-  off: {
-    Icon: ShieldAlert,
-    tone: 'text-status-progress-fg',
-    text: "Branch protection does not require the what's true? check yet. Merges can go in while a doc disagrees.",
-  },
-  unknown: {
-    Icon: ShieldQuestion,
-    tone: 'text-muted-foreground',
-    text: "Not checked yet whether branch protection requires the what's true? check.",
-  },
-};
-
-function Protection({ enforced }: { enforced: boolean | null }) {
-  const { Icon, tone, text } = PROTECTION[enforced === true ? 'on' : enforced === false ? 'off' : 'unknown'];
-  return (
-    <li className="flex items-start gap-2">
-      <Icon className={cn('mt-0.5 size-4 shrink-0', tone)} aria-hidden />
-      <span>{text}</span>
-    </li>
-  );
-}
-
-function Section({ title, count, children }: { title: string; count?: number; children: React.ReactNode }) {
-  return (
-    <section aria-label={title}>
-      <h2 className="mb-2 flex items-baseline gap-2 text-sm font-semibold">
-        {title}
-        {count !== undefined && (
-          <span className="font-mono text-xs font-normal text-muted-foreground tabular-nums">{count}</span>
-        )}
-      </h2>
-      {children}
-    </section>
-  );
-}
-
-/** Nothing to list: a quiet line in the card the list would have filled. */
-function Quiet({ children }: { children: React.ReactNode }) {
-  return (
-    <Card render={<p />} className="px-4 py-5 text-center text-sm text-muted-foreground">
-      {children}
-    </Card>
-  );
-}
-
+/** Published, stale and overdue per tier, one compact row each. */
 function Tiers({ tiers }: { tiers: Overview['tiers'] }) {
   return (
-    <Section title="Health by tier">
-      {tiers.length ? (
-        <ul className="grid grid-cols-2 gap-2 md:grid-cols-4">
-          {tiers.map((t) => (
-            <Card key={t.tier} render={<li />} className="px-3 py-2.5">
-              <p className="text-xs font-medium text-muted-foreground">{tierLabel(t.tier)}</p>
-              <p className="mt-1 font-display text-2xl leading-none font-bold tabular-nums">
-                {t.published}
-                <span className="ml-1.5 font-sans text-xs font-normal text-muted-foreground">published</span>
-              </p>
-              <p className="mt-2 flex flex-wrap gap-x-2 text-xs tabular-nums">
-                <span className={t.stale ? 'font-medium text-status-progress-fg' : 'text-muted-foreground'}>
-                  {t.stale} stale
-                </span>
-                <span className={t.overdue ? 'font-medium text-status-blocked-fg' : 'text-muted-foreground'}>
-                  {t.overdue} overdue
-                </span>
-              </p>
-            </Card>
-          ))}
-        </ul>
-      ) : (
-        <Quiet>No published docs yet. They show here once what's true? has read them from the repository.</Quiet>
-      )}
-    </Section>
+    <PageSection title="Health by tier" empty={!tiers.length} className="mt-8">
+      <List aria-label="Health by tier" density="compact" trailingColumns={['88px', '64px', '80px']}>
+        {tiers.map((t) => (
+          <ListRow
+            key={t.tier}
+            // Tier rows have no menu; this keeps their numbers in line with the "⋯" rows below on a desktop.
+            className="md:pr-11"
+            title={tierLabel(t.tier)}
+            trailing={[
+              <span key="p" className="tabular-nums">{t.published} published</span>,
+              <span key="s" className={cn('tabular-nums', t.stale > 0 && 'text-foreground')}>{t.stale} stale</span>,
+              <span key="o" className={cn('tabular-nums', t.overdue > 0 && 'text-foreground')}>{t.overdue} overdue</span>,
+            ]}
+          />
+        ))}
+      </List>
+    </PageSection>
   );
 }
 
-/** A link to the KRNL OS issue a record opened: inside the app when it is this KRNL OS, a plain link otherwise. */
-function IssueLink({ issue }: { issue: { key: string; url: string } }) {
-  const href = webHref(issue.url);
-  if (!href) return <span className="font-mono">{issue.key}</span>;
+/** A link to the KRNL OS issue a record opened, for inside the app when it is this KRNL OS. */
+function issuePath(issue: { url: string } | null | undefined) {
+  const href = webHref(issue?.url);
+  if (!href) return undefined;
   const url = new URL(href);
-  return url.origin === window.location.origin ? (
-    <Link to={`${url.pathname}${url.search}`} className="font-mono font-medium text-foreground hover:underline">
-      {issue.key}
-    </Link>
-  ) : (
-    <a href={href} className="font-mono font-medium text-foreground hover:underline">
-      {issue.key}
-    </a>
+  return url.origin === window.location.origin ? `${url.pathname}${url.search}` : undefined;
+}
+
+export function StaleRow({ record: r }: { record: StaleRecord }) {
+  const navigate = useNavigate();
+  const review = webHref(r.url);
+  const inside = issuePath(r.issue);
+  const menu: MenuItemSpec[] = [
+    ...(r.issue && (inside || webHref(r.issue.url))
+      ? [{ id: 'issue', label: `Open ${r.issue.key}`, onSelect: () => (inside ? void navigate(inside) : void window.open(webHref(r.issue?.url), '_blank', 'noopener,noreferrer')) }]
+      : []),
+    ...(review ? [{ id: 'review', label: `Review ${r.docTitle}`, icon: ArrowUpRight, onSelect: () => void window.open(review, '_blank', 'noopener,noreferrer') }] : []),
+  ];
+  return (
+    <ListRow
+      title={r.docTitle}
+      secondary={r.reasons.join(' · ') || statusLabel(r.status)}
+      lead={[<StatusGlyph key="s" s={statusGlyph(r.status)} label={statusLabel(r.status)} />]}
+      meta={r.issue?.key}
+      trailing={[
+        <span key="t">{tierLabel(r.tier)}</span>,
+        <Hint key="o" label={format(r.openedAt, 'PPpp')}>
+          <time dateTime={new Date(r.openedAt).toISOString()} className="whitespace-nowrap">
+            {formatDistanceToNowStrict(r.openedAt, { addSuffix: true })}
+          </time>
+        </Hint>,
+      ]}
+      href={inside}
+      onOpen={!inside && review ? () => void window.open(review, '_blank', 'noopener,noreferrer') : undefined}
+      menu={menu.length ? menu : undefined}
+      menuLabel={`Actions for ${r.docTitle}`}
+    />
   );
 }
 
 function Stale({ records }: { records: StaleRecord[] }) {
   return (
-    <Section title="May no longer be true" count={records.length}>
-      {records.length ? (
-        <Card variant="list" render={<ol />}>
-          {records.map((r) => (
-            <li key={r.id} className="px-4 py-3">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <p className="min-w-0 flex-1 basis-48 text-base font-medium break-words">{r.docTitle}</p>
-                <Badge variant="outline">{tierLabel(r.tier)}</Badge>
-                <Badge tone={statusTone(r.status)}>{statusLabel(r.status)}</Badge>
-              </div>
-              {r.reasons.length > 0 && (
-                <ul className="mt-1.5 list-disc space-y-0.5 pl-5 text-sm text-muted-foreground marker:text-ink-300">
-                  {r.reasons.map((reason, i) => (
-                    <li key={i} className="break-words">
-                      {reason}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                <time dateTime={new Date(r.openedAt).toISOString()} title={format(r.openedAt, 'PPpp')}>
-                  Opened {formatDistanceToNowStrict(r.openedAt, { addSuffix: true })}
-                </time>
-                {r.issue && (
-                  <span>
-                    Issue <IssueLink issue={r.issue} />
-                  </span>
-                )}
-                {webHref(r.url) && (
-                  <a
-                    href={webHref(r.url)}
-                    target="_blank"
-                    rel="noreferrer"
-                    aria-label={`Review ${r.docTitle} in what's true?`}
-                    className="inline-flex items-center gap-0.5 font-medium text-primary hover:underline"
-                  >
-                    Review in what's true? <ArrowUpRight className="size-3" aria-hidden />
-                  </a>
-                )}
-              </p>
-            </li>
-          ))}
-        </Card>
-      ) : (
-        <Quiet>No doc is stale. When a merge may make one untrue, it shows here and a docs issue opens.</Quiet>
-      )}
-    </Section>
+    <PageSection title="May no longer be true" count={records.length} empty={!records.length}>
+      <List aria-label="May no longer be true" density="two-line" columns={['16px']} trailingColumns={['64px', '96px']}>
+        {records.map((r) => (
+          <StaleRow key={r.id} record={r} />
+        ))}
+      </List>
+    </PageSection>
   );
 }
 
 function Due({ docs }: { docs: DueDoc[] }) {
   const now = today();
   return (
-    <Section title="Due for review in the next 30 days" count={docs.length}>
-      {docs.length ? (
-        <Card variant="list" render={<ul />}>
-          {docs.map((d) => {
-            const late = d.due < now;
-            return (
-              <li key={d.docId} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5">
-                <span className="min-w-0 flex-1 basis-48">
-                  {webHref(d.url) ? (
-                    <a
-                      href={webHref(d.url)}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex max-w-full items-center gap-1 text-base font-medium hover:underline"
-                    >
-                      <span className="truncate">{d.title}</span>
-                      <ArrowUpRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-                      <span className="sr-only"> (review in what's true?)</span>
-                    </a>
-                  ) : (
-                    <span className="text-base font-medium">{d.title}</span>
-                  )}
-                </span>
-                <Badge variant="outline">{tierLabel(d.tier)}</Badge>
-                <time
-                  dateTime={d.due}
-                  className={cn(
-                    'text-xs whitespace-nowrap tabular-nums sm:min-w-32 sm:text-right',
-                    late ? 'font-medium text-status-blocked-fg' : 'text-muted-foreground',
-                  )}
-                >
+    <PageSection title="Due for review" count={docs.length} empty={!docs.length}>
+      <List aria-label="Due for review in the next 30 days" trailingColumns={['64px', '128px']}>
+        {docs.map((d) => {
+          const late = d.due < now;
+          const href = webHref(d.url);
+          return (
+            <ListRow
+              key={d.docId}
+              title={d.title}
+              trailing={[
+                <span key="t">{tierLabel(d.tier)}</span>,
+                <time key="d" dateTime={d.due} className={cn('whitespace-nowrap tabular-nums', late && 'text-foreground')}>
                   {late ? 'Overdue since ' : 'Due '}
-                  {format(dayOf(d.due), 'd MMM yyyy')}
-                </time>
-              </li>
-            );
-          })}
-        </Card>
-      ) : (
-        <Quiet>Nothing is due for review in the next 30 days.</Quiet>
-      )}
-    </Section>
+                  {format(dayOf(d.due), 'd MMM')}
+                </time>,
+              ]}
+              onOpen={href ? () => void window.open(href, '_blank', 'noopener,noreferrer') : undefined}
+              menu={href ? [{ id: 'review', label: `Review ${d.title}`, icon: ArrowUpRight, onSelect: () => void window.open(href, '_blank', 'noopener,noreferrer') }] : undefined}
+              menuLabel={`Actions for ${d.title}`}
+            />
+          );
+        })}
+      </List>
+    </PageSection>
   );
 }
 
@@ -549,20 +393,17 @@ function UnlinkDialog({
       <AlertDialogContent aria-busy={busy || undefined}>
         <AlertDialogHeader>
           <AlertDialogTitle>Unlink {name}?</AlertDialogTitle>
-          <AlertDialogDescription>
-            what's true? stops opening docs issues in this project, and KRNL OS revokes the project's token where it
-            can. Issues already opened stay.
-          </AlertDialogDescription>
+          <AlertDialogDescription>No new docs issues open here, and the token is revoked. Issues already opened stay.</AlertDialogDescription>
         </AlertDialogHeader>
         {error && (
-          <p role="alert" className="text-sm text-destructive">
+          <p role="alert" className="text-sm text-danger-fg">
             {error}
           </p>
         )}
         <AlertDialogFooter>
           <AlertDialogCancel disabled={busy} />
-          <Button variant="destructive" disabled={busy} onClick={() => void confirm()}>
-            {busy ? 'Unlinking…' : 'Unlink docs'}
+          <Button variant="danger" disabled={busy} onClick={() => void confirm()}>
+            {busy ? 'Unlinking' : 'Unlink docs'}
           </Button>
         </AlertDialogFooter>
       </AlertDialogContent>

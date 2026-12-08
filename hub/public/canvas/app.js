@@ -1730,8 +1730,8 @@ function componentHTML(k, selected, selectedId, editable = false) {
   const attr = `class="${cls}" data-k="${attrEsc(k.id)}"`;
   const ce = editable ? 'contenteditable' : '';
   const grip = `<span class="grip">
-      <button class="draghandle" data-dragcmp="${attrEsc(k.id)}" title="Drag to move" aria-label="Drag to move">⠿</button>
-      <button data-act="rm" title="Remove" aria-label="Remove">✕</button></span>`;
+      <button class="draghandle" data-dragcmp="${attrEsc(k.id)}" data-tip="Drag to move" aria-label="Drag to move">⠿</button>
+      <button data-act="rm" data-tip="Remove" aria-label="Remove">✕</button></span>`;
 
   switch (k.kind) {
     case 'title': case 'headline': case 'text': case 'quote': case 'code':
@@ -1766,7 +1766,7 @@ function componentHTML(k, selected, selectedId, editable = false) {
         ${Safe.image(k.image) ? `<img class="linkimage" src="${attrEsc(Safe.image(k.image))}" alt="">` : ''}
         <div class="fav"></div>
         <div class="linkbody"><b>${esc(k.title)}</b>${k.description ? `<em>${esc(String(k.description).slice(0, 120))}</em>` : ''}<span>${esc(k.host)}</span></div>
-        ${url ? `<a class="openlink" href="${attrEsc(url)}" target="_blank" rel="noopener noreferrer" title="Open ${attrEsc(k.host || url)}" aria-label="Open ${attrEsc(k.title || k.host || url)}">↗</a>` : ''}
+        ${url ? `<a class="openlink" href="${attrEsc(url)}" target="_blank" rel="noopener noreferrer" data-tip="Open ${attrEsc(k.host || url)}" aria-label="Open ${attrEsc(k.title || k.host || url)}">↗</a>` : ''}
         ${grip}</div>`;
     }
     case 'board': {
@@ -1838,7 +1838,7 @@ function cardHTML(c, nested = false, placed = !nested) {
     </div>`;
   const handles = selected && !nested
     ? `<div class="rz e" data-rz="e"></div><div class="rz s" data-rz="s"></div><div class="rz se" data-rz="se"></div>` +
-      ['n', 'e', 's', 'w'].map(d => `<div class="dot ${d}" data-dot="${d}" title="Drag to connect"></div>`).join('')
+      ['n', 'e', 's', 'w'].map(d => `<div class="dot ${d}" data-dot="${d}" data-tip="Drag to connect"></div>`).join('')
     : '';
 
   // An ellipse or a diamond is drawn behind the card's words; a rectangle is the card's own box.
@@ -2161,6 +2161,16 @@ function render() {
   if (renderAgain) { renderAgain = false; render(); }
 }
 
+/* How many cards the board holds, told to the page whenever it changes: an empty board shows
+   the page's own "Double-click to add a card" over the canvas (BoardPage.tsx). */
+let toldCount = -1;
+function tellCount() {
+  const n = Atlas.board?.cards?.length ?? 0;
+  if (n === toldCount || !window.Bridge) return;
+  toldCount = n;
+  Bridge.tell('cards', n);
+}
+
 function draw() {
   /* Nothing to draw with no board, and nothing worth drawing while another
      screen is in front: the stage is `display:none` then, so every card measures
@@ -2189,12 +2199,13 @@ function draw() {
   if (fb) {
     fb.classList.toggle('on', flowOn());
     fb.textContent = flowOn() ? 'Layout on' : 'Layout off';
-    fb.title = (flowOn()
+    fb.dataset.tip = (flowOn()
       ? 'Connected cards are held in the layout. Click to place them freely.'
       : 'Place cards freely. Click to lay them out along the arrows.') + ` (${shortcutFor('toggleFlow')})`;
   }
   renderArrows();
   drawSidebar();
+  tellCount();
   restoreCaret(caret);
   if (connecting) {
     if (!Atlas.card(connecting.from) || !Atlas.card(connecting.to)) stopConnecting(); else paintConnecting();
@@ -2297,7 +2308,7 @@ function drawFrames() {
     if (label && label.textContent !== name) {
       label.textContent = name;
       label.setAttribute('aria-label', `Frame ${name}: select its cards`);
-      label.title = window.READONLY ? name : 'Click to select its cards, double-click to rename';
+      label.dataset.tip = window.READONLY ? name : 'Click to select its cards, double-click to rename';
     }
   }
   for (const [id, el] of frameEls) if (!drawn.has(id)) { el.remove(); frameEls.delete(id); }
@@ -2449,7 +2460,7 @@ function drawTalk() {
     el.style.top = y + 'px';
     const label = `${n} open ${n === 1 ? 'comment' : 'comments'} on ${cardName(cardId)}`;
     if (el.textContent !== String(n)) el.textContent = String(n);
-    if (el.getAttribute('aria-label') !== label) { el.setAttribute('aria-label', label); el.title = label; }
+    if (el.getAttribute('aria-label') !== label) { el.setAttribute('aria-label', label); el.dataset.tip = label; }
   }
   for (const [id, el] of talkEls) if (!drawn.has(id)) { el.remove(); talkEls.delete(id); }
 }
@@ -3512,8 +3523,8 @@ function boardFramesHTML() {
         <input class="url" data-framename="${attrEsc(f.id)}" value="${attrEsc(name)}" maxlength="80"
           aria-label="Name of frame ${attrEsc(name)}"${ro ? ' readonly' : ''}>
         <span class="readout">${n} card${n === 1 ? '' : 's'}</span>
-        <button class="b ico" data-frameshow="${attrEsc(f.id)}" aria-label="Show ${attrEsc(name)}" title="Show"${n ? '' : ' disabled'}>${ICON_SHOW}</button>
-        ${ro ? '' : `<button class="b ico" data-frameremove="${attrEsc(f.id)}" aria-label="Remove frame ${attrEsc(name)}" title="Remove the frame. Its cards stay.">${ICON_REMOVE}</button>`}
+        <button class="b ico" data-frameshow="${attrEsc(f.id)}" aria-label="Show ${attrEsc(name)}" data-tip="Show"${n ? '' : ' disabled'}>${ICON_SHOW}</button>
+        ${ro ? '' : `<button class="b ico" data-frameremove="${attrEsc(f.id)}" aria-label="Remove frame ${attrEsc(name)}" data-tip="Remove the frame. Its cards stay.">${ICON_REMOVE}</button>`}
       </li>`;
     }).join('')}</ul>
     <div class="muted">Present shows each frame as one stop, under its name.</div>`
@@ -3561,7 +3572,7 @@ function colourHTML(cards) {
   const same = cards.every(c => c.chrome.background && c.chrome.fill === cards[0].chrome.fill);
   const shown = same ? (cards[0].chrome.fill === 'ink' ? 'paper' : cards[0].chrome.fill) : null;
   return `<div class="sec"><h3>Colour</h3><div class="swrow">${NOTE_COLOURS.map(([f, name]) =>
-    `<button class="sw" data-fill="${f}" style="--fill:var(${FILLS[f]})" title="${name}" aria-label="${name}" aria-pressed="${shown === f}"></button>`).join('')}
+    `<button class="sw" data-fill="${f}" style="--fill:var(${FILLS[f]})" data-tip="${name}" aria-label="${name}" aria-pressed="${shown === f}"></button>`).join('')}
   </div></div>`;
 }
 
@@ -3569,7 +3580,7 @@ function shapeHTML(cards) {
   const kinds = new Set(cards.map(c => shapeOf(c) || 'card'));
   const one = kinds.size === 1 ? [...kinds][0] : null;
   return `<div class="sec"><h3>Shape</h3><div class="seg">${[['card', 'Card'], ...SHAPES].map(([v, name]) =>
-    `<button class="b ico ${one === v ? 'on' : ''}" data-shape="${v}" aria-label="${name}" aria-pressed="${one === v}" title="${name}"><svg viewBox="0 0 24 24" aria-hidden="true">${SHAPE_ICONS[v]}</svg></button>`).join('')}
+    `<button class="b ico ${one === v ? 'on' : ''}" data-shape="${v}" aria-label="${name}" aria-pressed="${one === v}" data-tip="${name}"><svg viewBox="0 0 24 24" aria-hidden="true">${SHAPE_ICONS[v]}</svg></button>`).join('')}
   </div></div>`;
 }
 
@@ -3586,7 +3597,7 @@ function textSizeHTML() {
   const one = sizes.size === 1 ? [...sizes][0] : null;
   const whole = !(Atlas.sk && !Atlas.picked.size && isTextKind(Atlas.sk.kind));
   return `<div class="sec"><h3>${whole ? 'Text size' : 'Text size of this part'}</h3><div class="seg">${TEXT_SIZES.map(([v, short, name]) =>
-    `<button class="b ${one === v ? 'on' : ''}" data-textsize="${v}" aria-label="${name}" aria-pressed="${one === v}" title="${name}">${short}</button>`).join('')}
+    `<button class="b ${one === v ? 'on' : ''}" data-textsize="${v}" aria-label="${name}" aria-pressed="${one === v}" data-tip="${name}">${short}</button>`).join('')}
   </div></div>`;
 }
 
@@ -3688,9 +3699,9 @@ function selectionPanel() {
           <span class="name">${esc(componentLabel(x))}</span>
           <span class="kind">${esc(KINDS.find(y => y[0] === x.kind)?.[1] ?? x.kind)}</span>
           <span class="acts">
-            <button data-cmp="up:${attrEsc(x.id)}" aria-label="Move up" title="Move up">↑</button>
-            <button data-cmp="down:${attrEsc(x.id)}" aria-label="Move down" title="Move down">↓</button>
-            <button data-cmp="rm:${attrEsc(x.id)}" aria-label="Remove" title="Remove">✕</button>
+            <button data-cmp="up:${attrEsc(x.id)}" aria-label="Move up" data-tip="Move up">↑</button>
+            <button data-cmp="down:${attrEsc(x.id)}" aria-label="Move down" data-tip="Move down">↓</button>
+            <button data-cmp="rm:${attrEsc(x.id)}" aria-label="Remove" data-tip="Remove">✕</button>
           </span>
         </div>`).join('') || '<div class="muted">Empty card.</div>'}
     </div>
@@ -3766,7 +3777,7 @@ function historyPanel() {
   // Who made each change (KOB-96): you, or the person or agent the server names.
   const who = e => e.theirs ? (e.by || 'Someone') : 'You';
   const rows = Atlas.log.map((e, i) =>
-    `<button class="hrow ${i === Atlas.log.length - 1 ? 'now' : ''}" data-revert="${i}" title="${esc(`${e.label}, by ${who(e)} at ${fmt(e.time)}`)}">
+    `<button class="hrow ${i === Atlas.log.length - 1 ? 'now' : ''}" data-revert="${i}" data-tip="${esc(`${e.label}, by ${who(e)} at ${fmt(e.time)}`)}">
        <span class="name">${esc(e.label)}</span><span class="when">${esc(who(e))} · ${fmt(e.time)}</span></button>`).reverse().join('');
   return `${undoRedo}
   <div class="sec">
@@ -4389,7 +4400,7 @@ function newCardPlace(w) {
   return { x, y: clearY(x, y) };
 }
 
-/* The rail's Shape button opens a short menu of shapes beside it (KOB-104). Arrow keys move through it,
+/* The tool bar's Shape button opens a short menu of shapes above it (KOB-104). Arrow keys move through it,
    Enter or a click adds one, and Esc or a click elsewhere closes it. */
 function openShapeMenu() {
   const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
@@ -4397,9 +4408,9 @@ function openShapeMenu() {
   if (!menu.hidden) { closeShapeMenu(); return; }
   const r = btn.getBoundingClientRect();
   menu.hidden = false;
-  const narrow = innerWidth <= 640;
-  menu.style.left = (narrow ? Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8)) : r.right + 8) + 'px';
-  menu.style.top = (narrow ? r.top - menu.offsetHeight - 8 : r.top) + 'px';
+  // The bar runs along the bottom, so the menu opens above its button.
+  menu.style.left = Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8)) + 'px';
+  menu.style.top = (r.top - menu.offsetHeight - 8) + 'px';
   btn.setAttribute('aria-expanded', 'true');
   menu.querySelector('[role="menuitem"]')?.focus();
 }
@@ -5739,13 +5750,13 @@ function runCommand(cmd) {
   else Atlas.menu(cmd);
 }
 
-/* Tooltips say the key from BINDINGS, so they are right on every computer and cannot
+/* Hints (tips.js) say the key from BINDINGS, so they are right on every computer and cannot
    name a key that does nothing. */
 function labelShortcuts() {
   const label = (el, cmd) => {
     const key = shortcutFor(cmd);
-    const base = (el.getAttribute('title') || '').replace(/\s*\([^)]*\)$/, '');
-    if (base) el.setAttribute('title', key ? `${base} (${key})` : base);
+    const base = (el.dataset.tip || '').replace(/\s*\([^)]*\)$/, '');
+    if (base) el.dataset.tip = key ? `${base} (${key})` : base;
   };
   document.querySelectorAll('#tools [data-tool]').forEach(el => label(el, 'add:' + el.dataset.tool));
   const shapes = document.getElementById('shapeBtn');

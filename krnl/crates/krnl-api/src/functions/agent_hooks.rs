@@ -111,6 +111,9 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
     let runs_on = host.unwrap_or_else(|| json!(id(agent)));
     let status = unique(w, Table::AgentStatus, &[("memberId", runs_on)])?;
     if !status.is_some_and(|s| truthy(s.get("runner"))) {
+        // Nothing here can start it, so it hears of this in its inbox. A cloud agent that left a doorbell
+        // is told to look now (agent_wakes.rs).
+        super::agent_wakes::ring(w, agent)?;
         return Ok(false);
     }
 
