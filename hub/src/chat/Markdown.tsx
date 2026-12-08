@@ -29,7 +29,7 @@ export function Markdown({ body, names = {}, className }: { body: string; names?
             typeof part === 'string' ? (
               part
             ) : (
-              <span key={i} className="rounded bg-primary/10 px-1 font-medium text-primary">
+              <span key={i} className="rounded-xs bg-fill-selected px-1 font-medium text-foreground">
                 @{part.name}
               </span>
             ),

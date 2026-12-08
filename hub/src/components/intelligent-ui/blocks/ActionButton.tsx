@@ -2,11 +2,13 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { Button } from '@/components/ui/button';
+import { Hint } from '@/components/Hint';
 import { errorText } from '@/lib/errors';
 import { describeAction } from '../actionText';
 import { useIntelligentUi } from '../context';
 import type { ActionButtonBlock, UiAction } from '../schema';
 import { ActionSummaryText } from './ActionSummaryText';
+import { buttonVariant } from './buttonVariant';
 
 /** Opens an in-app path in place and anything else in a new tab, without handing it this window. */
 function openUrl(url: string) {
@@ -42,15 +44,16 @@ export function ActionButton({ block }: { block: ActionButtonBlock }) {
   const summary = describeAction(block.action, env.data, env.resolve);
   return (
     <div data-ui-block="action_button" data-block-id={block.id} className="flex items-center">
-      <Button
-        variant={block.variant ?? 'default'}
-        disabled={!canRun || running}
-        title={canRun ? undefined : 'Actions are not connected here'}
-        aria-haspopup={asks ? 'dialog' : undefined}
-        onClick={() => void onClick()}
-      >
-        {block.label}
-      </Button>
+      <Hint label={canRun ? null : 'Actions are not connected here'}>
+        <Button
+          variant={buttonVariant(block.variant)}
+          disabled={!canRun || running}
+          aria-haspopup={asks ? 'dialog' : undefined}
+          onClick={() => void onClick()}
+        >
+          {block.label}
+        </Button>
+      </Hint>
       {asks && (
         <ConfirmDialog
           open={asking}

@@ -1,17 +1,22 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useParams } from 'react-router';
-import { Check, Copy, ExternalLink, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Check, CircleHelp, Copy, ExternalLink, Globe, Pencil, Plus, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Empty } from '@/components/ui/empty';
 import { Input } from '@/components/ui/input';
-import { Kbd } from '@/components/ui/kbd';
+import { KbdKeys } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
+import { List, ListRow } from '@/components/ui/list-row';
+import { ListSkeleton } from '@/components/ui/skeleton';
 import { Textarea } from '@/components/ui/textarea';
-import { PageHeader } from '@/shell/PageHeader';
+import { Hint } from '@/components/Hint';
+import { PageBody, PageHeader } from '@/shell/PageHeader';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { AssigneePicker, PriorityPicker } from '@/issues/pickers';
@@ -24,6 +29,7 @@ import { agentDevice, agentOwnName, type Candidate } from '@/chat/mentionPicker'
 import { useRunAvailability } from '@/agents/useRunAvailability';
 import { errorText } from '@/lib/errors';
 import { isMac } from '@/lib/keys';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { policy, policyText } from './install';
 import { devmodeShortcut, openWithDevmode } from './open';
 import { confirmAction } from '@/lib/confirm';
@@ -38,64 +44,78 @@ type Site = {
   priority?: number;
 };
 
-/** A project's dev mode sites: where the pencil works, and where its pins go. */
+/**
+ * A project's dev mode sites (spec 7, Dev mode): where the pencil works and where its pins go. Read width; each site
+ * is a row with its addresses, its snippet and the key that opens dev mode under it. Before the first site the page
+ * is one line and "Set up dev mode".
+ */
 export function DevmodePage() {
   const { projectId } = useParams();
   const { project } = useProject(projectId)!;
   const w = useWorkspace();
+  const mobile = useIsMobile();
   const data = useQuery(api.devmode.sites, { projectId: project._id });
   const signing = useQuery(api.devmode.signing, {});
   const [editing, setEditing] = useState<Site | 'new' | null>(null);
+  const late = useSkeletonDelay(data === undefined);
   const canManage = !!data?.canManage;
+  const add = canManage && !!data?.sites.length && (
+    <Hint label={mobile ? 'Add a site' : undefined}>
+      <Button
+        variant="ghost"
+        size={mobile ? 'icon-sm' : 'sm'}
+        aria-label={mobile ? 'Add a site' : undefined}
+        onClick={() => setEditing('new')}
+      >
+        <Plus aria-hidden />
+        {!mobile && 'Add a site'}
+      </Button>
+    </Hint>
+  );
   return (
     <>
-      <PageHeader trail={[homeCrumb(w, project._id), { label: 'Dev mode' }]}>
-        {canManage && editing === null && (
-          <Button size="sm" variant="outline" onClick={() => setEditing('new')}>
-            <Plus aria-hidden /> Add a site
-          </Button>
-        )}
-      </PageHeader>
-      <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-6 sm:px-6">
-        <p className="text-base text-muted-foreground">
-          Dev mode puts a pencil on the apps {project.name} builds. Point at anything on the page, say what is wrong,
-          and it becomes an issue here, with the element, screenshots and what led up to it. Only people who can add
-          issues in this project can connect.
-        </p>
-        {signing === false && (
-          <p role="status" className="rounded-lg bg-muted px-3 py-2 text-base text-muted-foreground">
-            Signing is not configured on this server. Pins still work, but the Test panel cannot sign anyone in
-            until the server has its dev mode keys.
-          </p>
-        )}
-        {editing === 'new' && <SiteForm projectId={project._id} onDone={() => setEditing(null)} />}
-        {data === undefined ? (
-          <p role="status">Loading…</p>
-        ) : data.sites.length === 0 ? (
-          editing === null && (
-            <Card variant="padded" className="text-base text-muted-foreground">
-              {canManage
-                ? 'No sites yet. Add the address your app runs at to get its snippet.'
-                : 'No sites yet. An owner or admin can add one.'}
-            </Card>
-          )
-        ) : (
-          data.sites.map((site) =>
-            editing !== null && editing !== 'new' && editing._id === site._id ? (
-              <SiteForm key={site._id} projectId={project._id} site={site} onDone={() => setEditing(null)} />
-            ) : (
-              <SiteCard
-                key={site._id}
-                projectId={project._id}
-                site={site}
-                canManage={canManage}
-                onEdit={() => setEditing(site)}
-              />
-            ),
-          )
-        )}
-        {data !== undefined && data.sites.length > 0 && <PolicyCard />}
-      </div>
+      <PageHeader trail={[homeCrumb(w, project._id), { label: 'Dev mode' }]} actions={add} />
+      {data && !data.sites.length ? (
+        <Empty
+          line={canManage ? 'Dev mode is not set up' : 'No sites yet'}
+          action={canManage ? { label: 'Set up dev mode', icon: Plus, onClick: () => setEditing('new') } : undefined}
+        />
+      ) : (
+        <PageBody width="read">
+          {data === undefined ? (
+            late && <ListSkeleton density="default" rows={3} columns={['16px']} />
+          ) : (
+            <>
+              {signing === false && (
+                <p role="status" className="mb-6 text-xs text-subtle-foreground">
+                  Signing is not configured, so the Test panel cannot sign anyone in. Pins still work.
+                </p>
+              )}
+              {data.sites.map((site) => (
+                <SiteBlock
+                  key={site._id}
+                  projectId={project._id}
+                  site={site}
+                  canManage={canManage}
+                  onEdit={() => setEditing(site)}
+                />
+              ))}
+              <PolicySection />
+            </>
+          )}
+        </PageBody>
+      )}
+      {editing !== null && (
+        <Dialog open onOpenChange={(o) => !o && setEditing(null)}>
+          <DialogContent size="md">
+            <SiteForm
+              projectId={project._id}
+              site={editing === 'new' ? undefined : editing}
+              onDone={() => setEditing(null)}
+            />
+          </DialogContent>
+        </Dialog>
+      )}
     </>
   );
 }
@@ -104,42 +124,40 @@ export function DevmodePage() {
 function CopyBlock({ text, label }: { text: string; label: string }) {
   const { copied, copy } = useCopy();
   return (
-    <div className="flex items-start gap-2">
-      <code className="block min-w-0 flex-1 whitespace-pre-wrap break-all rounded-md bg-muted px-3 py-2 font-mono text-xs">
-        {text}
-      </code>
-      <Button size="sm" variant="outline" onClick={() => void copy(text)} aria-label={`Copy ${label}`}>
-        {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
-      </Button>
+    <div className="flex items-start gap-1 rounded-lg bg-raised py-1 pr-1 pl-3">
+      <code className="block min-w-0 flex-1 py-1 font-mono text-xs break-all whitespace-pre-wrap">{text}</code>
+      <Hint label={`Copy ${label}`}>
+        <Button size="icon-sm" variant="ghost" onClick={() => void copy(text)} aria-label={`Copy ${label}`}>
+          {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
+        </Button>
+      </Hint>
     </div>
   );
 }
 
-/** What an app that sets a Content-Security-Policy has to allow for dev mode. */
-function PolicyCard() {
+/** What an app that sets a Content-Security-Policy has to allow for dev mode: one row per directive. */
+function PolicySection() {
   const os = window.location.origin;
   return (
-    <Card variant="padded" render={<section />} aria-label="Content-Security-Policy">
-      <h2 className="font-display text-lg font-semibold">If the app sets a Content-Security-Policy</h2>
-      <p className="mt-1 text-sm text-muted-foreground">
-        Add these to the matching directives. The snippet is a file from {new URL(os).host}, so every page needs
-        script-src; the rest are used only while dev mode is open.
-      </p>
-      <div className="mt-3">
-        <CopyBlock text={policyText(os)} label="the directives" />
+    <section aria-label="Content-Security-Policy" className="mt-10">
+      <div className="mb-3 flex h-7 items-center">
+        <h2 className="type-section">Content-Security-Policy</h2>
       </div>
-      <ul className="mt-3 space-y-1 text-sm text-muted-foreground">
-        {policy(os).map((p) => (
-          <li key={p.directive}>
-            <code className="font-mono text-xs">{p.directive}</code>: {p.why}.
-          </li>
-        ))}
-      </ul>
-    </Card>
+      <CopyBlock text={policyText(os)} label="the directives" />
+      {/* One muted line (spec 6.1); why each directive is there lives in the Hint. */}
+      <p className="mt-2 flex items-center gap-1 text-xs text-subtle-foreground">
+        Only if the app sets one: every page needs script-src, the rest apply while dev mode is open.
+        <Hint label={policy(os).map((p) => `${p.directive}: ${p.why}`).join('. ')}>
+          <Button variant="ghost" size="icon-xs" aria-label="Why each directive" className="text-faint-foreground max-md:hidden">
+            <CircleHelp aria-hidden />
+          </Button>
+        </Hint>
+      </p>
+    </section>
   );
 }
 
-function SiteCard({
+function SiteBlock({
   projectId,
   site,
   canManage,
@@ -155,7 +173,8 @@ function SiteCard({
   const people = useMentionables();
   const assignee = people.find((p) => p.id === site.assigneeId);
   const snippet = `<script src="${window.location.origin}/devmode.js" data-site="${site._id}" async></script>`;
-  const shortcut = devmodeShortcut(isMac).join('+');
+  // The same key as the overlay listens for, as caps: ⌥ ⇧ K on a Mac, Alt Shift K elsewhere.
+  const shortcut = [devmodeShortcut(isMac).map((k) => (k === 'Option' ? 'Alt' : k))];
   const remove = async () => {
     const yes = await confirmAction({
       title: `Remove ${site.name}?`,
@@ -170,56 +189,69 @@ function SiteCard({
       toast.error(errorText(e));
     }
   };
+  const goes = [
+    `Pins go to ${site.folderId ? folders.path(site.folderId) : 'the backlog'}`,
+    assignee && `assigned to ${assignee.name}`,
+    site.priority && `${PRIORITIES[priorityOf(site.priority)].label.toLowerCase()} priority`,
+  ]
+    .filter(Boolean)
+    .join(', ');
   return (
-    <Card render={<section />} variant="padded" aria-label={site.name}>
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <h2 className="text-md font-semibold">{site.name}</h2>
-          <p className="text-sm text-muted-foreground">
-            Pins go to {site.folderId ? folders.path(site.folderId) : 'the backlog'}
-            {assignee ? `, assigned to ${assignee.name}` : ''}
-            {site.priority ? `, ${PRIORITIES[priorityOf(site.priority)].label.toLowerCase()} priority` : ''}.
-          </p>
-          {assignee?.kind === 'agent' && <PinsStartRuns agent={assignee} />}
-        </div>
-        {canManage && (
-          <div className="flex gap-1">
-            <Button size="sm" variant="ghost" onClick={onEdit}>
-              <Pencil aria-hidden /> Edit
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => void remove()} aria-label={`Remove ${site.name}`}>
-              <Trash2 aria-hidden />
-            </Button>
-          </div>
-        )}
-      </div>
-      <ul className="mt-3 space-y-1">
-        {site.origins.map((origin) => (
-          <li key={origin} className="flex min-w-0 items-center gap-2 text-base">
-            <span className="truncate font-mono text-sm">{origin}</span>
-            <a
-              className="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-primary hover:underline"
-              href={openWithDevmode(origin)}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              Open with dev mode <ExternalLink className="size-3.5" aria-hidden />
-            </a>
-          </li>
-        ))}
-      </ul>
-      <p className="mt-2 text-sm text-muted-foreground">
-        On the app, press <Kbd>{shortcut}</Kbd> to open or close dev mode.
-      </p>
-      <div className="mt-4">
-        <p className="mb-1 text-sm font-medium">Add this to the app's pages</p>
+    <section aria-label={site.name} className="mb-10">
+      <List aria-label={site.name} density="two-line" columns={['16px']}>
+        <ListRow
+          title={site.name}
+          titleWeight={500}
+          secondary={goes}
+          lead={[<Globe key="i" className="size-4 text-faint-foreground" aria-hidden />]}
+          persistentActions={
+            canManage ? (
+              <span className="flex items-center">
+                <Hint label="Edit">
+                  <Button size="icon-sm" variant="ghost" onClick={onEdit} aria-label="Edit">
+                    <Pencil aria-hidden />
+                  </Button>
+                </Hint>
+                <Hint label="Remove">
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    onClick={() => void remove()}
+                    aria-label={`Remove ${site.name}`}
+                  >
+                    <Trash2 aria-hidden />
+                  </Button>
+                </Hint>
+              </span>
+            ) : undefined
+          }
+        />
+      </List>
+      <div className="mt-2 grid gap-3">
+        {assignee?.kind === 'agent' && <PinsStartRuns agent={assignee} />}
+        <ul className="grid gap-1">
+          {site.origins.map((origin) => (
+            <li key={origin} className="flex min-h-8 min-w-0 items-center gap-3 text-base">
+              <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">{origin}</span>
+              <a
+                className="ml-auto inline-flex shrink-0 items-center gap-1 text-sm text-foreground underline-offset-2 hover:underline"
+                href={openWithDevmode(origin)}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open with dev mode <ExternalLink className="size-3.5 text-faint-foreground" aria-hidden />
+              </a>
+            </li>
+          ))}
+        </ul>
         <CopyBlock text={snippet} label="the snippet" />
-        <p className="mt-2 text-xs text-muted-foreground">
-          It does nothing until someone opens dev mode with #krnl in the address or {shortcut}. If the app sets a
-          Content-Security-Policy, it needs the directives listed under the sites.
+        {/* Plain inline text, so the line wraps as a sentence and the key cap stays in it. */}
+        <p className="text-xs leading-5 text-subtle-foreground">
+          Add it to the app's pages. It does nothing until someone opens dev mode: press{' '}
+          <KbdKeys keys={shortcut} mac={isMac} className="align-middle" /> on the app or add #krnl to the address.
         </p>
       </div>
-    </Card>
+    </section>
   );
 }
 
@@ -230,7 +262,7 @@ function PinsStartRuns({ agent }: { agent: Candidate }) {
   const own = agentOwnName(agent.name);
   const device = run?.device ?? agentDevice(agent.name);
   return (
-    <p className="text-sm text-muted-foreground">
+    <p className="text-xs text-subtle-foreground">
       {run && !run.runner
         ? `${own} has no runner connected, so no run starts: it finds each pin in its inbox.`
         : `Each pin added here starts a run of ${own}${device ? ` on ${device}` : ''}, as the person who adds it. Dev mode does not ask first.`}
@@ -270,51 +302,52 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
     }
   };
   return (
-    <Card
-      render={<form onSubmit={(e) => void submit(e)} aria-label={site ? `Edit ${site.name}` : 'Add a site'} />}
-      variant="padded"
-      className="space-y-4"
+    <form
+      onSubmit={(e) => void submit(e)}
+      aria-label={site ? `Edit ${site.name}` : 'Add a site'}
+      className="grid gap-4"
     >
-      <h2 className="text-md font-semibold">{site ? `Edit ${site.name}` : 'Add a site'}</h2>
-      <div className="space-y-1.5">
+      <DialogHeader>
+        <DialogTitle>{site ? `Edit ${site.name}` : 'Add a site'}</DialogTitle>
+      </DialogHeader>
+      <div className="grid gap-1.5">
         <Label htmlFor="devmode-name">Name</Label>
         <Input
           id="devmode-name"
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="ResumeGuru app"
+          placeholder="Customer app"
           maxLength={80}
           required
         />
       </div>
-      <div className="space-y-1.5">
+      <div className="grid gap-1.5">
         <Label htmlFor="devmode-origins">Addresses</Label>
         <Textarea
           id="devmode-origins"
           value={origins}
           onChange={(e) => setOrigins(e.target.value)}
-          placeholder={'https://app.example.com\nhttps://staging.example.com\nhttp://localhost:5173'}
+          placeholder={'https://app.example.com\nhttp://localhost:5173'}
           rows={3}
-          className="font-mono text-sm"
         />
-        <p className="text-xs text-muted-foreground">
-          One per line, exactly as the browser shows them: https, or http on localhost. Dev mode works only on these.
+        <p className="text-xs text-subtle-foreground">
+          One a line, as the browser shows them: https, or http on localhost
         </p>
       </div>
-      <dl className="grid grid-cols-[96px_1fr] items-center gap-y-2 text-base">
-        <dt className="text-muted-foreground">Folder</dt>
+      <dl className="grid grid-cols-[88px_1fr] items-center gap-y-1 text-base">
+        <dt className="text-xs text-subtle-foreground">Folder</dt>
         {/* The picker and its hint wrap as two pieces, so a phone puts the hint under the picker, not around it. */}
-        <dd className="flex min-w-0 flex-wrap items-center gap-x-2">
+        <dd className="flex min-h-8 min-w-0 flex-wrap items-center gap-x-2">
           <FolderPicker
             projectId={projectId}
             value={folderId}
             onChange={(id) => setFolderId(id ?? undefined)}
             className="max-w-full"
           />
-          {!folderId && <span className="text-sm text-muted-foreground"> Pins go to the backlog</span>}
+          {!folderId && <span className="text-xs text-subtle-foreground">Pins go to the backlog</span>}
         </dd>
-        <dt className="text-muted-foreground">Assign to</dt>
-        <dd>
+        <dt className="text-xs text-subtle-foreground">Assign to</dt>
+        <dd className="min-h-8">
           {/* Choosing who pins go to starts nothing, so it does not ask; the line below says what each pin will do. */}
           <AssigneePicker
             askBeforeRun={false}
@@ -325,25 +358,25 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
           />
           {who?.kind === 'agent' && <PinsStartRuns agent={who} />}
         </dd>
-        <dt className="text-muted-foreground">Priority</dt>
-        <dd className="flex min-w-0 flex-wrap items-center gap-x-2">
+        <dt className="text-xs text-subtle-foreground">Priority</dt>
+        <dd className="flex min-h-8 min-w-0 flex-wrap items-center gap-x-2">
           <PriorityPicker value={priority} onChange={setPriority} />
-          {!priority && <span className="text-sm text-muted-foreground"> Pins start with none</span>}
+          {!priority && <span className="text-xs text-subtle-foreground">Pins start with none</span>}
         </dd>
       </dl>
       {error && (
-        <p role="alert" className="text-base text-destructive">
+        <p role="alert" className="text-base text-danger-fg">
           {error}
         </p>
       )}
-      <div className="flex justify-end gap-2">
+      <DialogFooter>
         <Button type="button" variant="ghost" onClick={onDone}>
           Cancel
         </Button>
-        <Button type="submit" disabled={busy || !name.trim() || !origins.trim()}>
-          {busy ? 'Saving…' : 'Save'}
+        <Button type="submit" variant="primary" disabled={busy || !name.trim() || !origins.trim()}>
+          {site ? 'Save' : 'Add site'}
         </Button>
-      </div>
-    </Card>
+      </DialogFooter>
+    </form>
   );
 }

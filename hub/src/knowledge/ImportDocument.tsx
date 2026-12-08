@@ -6,6 +6,7 @@ import { Upload } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import {
   Dialog,
   DialogContent,
@@ -24,19 +25,27 @@ type PendingImport = ReturnType<typeof parseImportedDocument> & {
 };
 type LatestDocument = { doc: Doc<'docs'>; revision: number; baseVersion: number; markdown: string };
 
-export function ImportDocument({
-  workspaceId,
-  projectId,
-  folderId,
-  disabled,
-  compact = false,
-}: {
-  workspaceId: Id<'workspaces'>;
-  projectId?: Id<'projects'>;
-  folderId?: Id<'folders'>;
-  disabled?: boolean;
-  compact?: boolean;
-}) {
+type ImportTarget = { workspaceId: Id<'workspaces'>; projectId?: Id<'projects'>; folderId?: Id<'folders'> };
+
+/** An Import button that opens the file picker: for a page with room for one. Knowledge puts Import in its "⋯". */
+export function ImportDocument({ disabled, compact = false, ...target }: ImportTarget & { disabled?: boolean; compact?: boolean }) {
+  const importer = useImportDocument(target);
+  return (
+    <>
+      <Button variant="ghost" size="sm" disabled={disabled || importer.busy} onClick={importer.open} aria-label="Import document">
+        {compact && <Upload />}
+        <span className={compact ? 'max-sm:sr-only' : undefined}>{importer.busy ? 'Importing' : 'Import'}</span>
+      </Button>
+      {importer.element}
+    </>
+  );
+}
+
+/**
+ * Importing a Markdown or JSON file as a page: `open()` shows the file picker, and `element` (render it once) holds the
+ * hidden file field and the dialog that asks before replacing a page imported from the same file.
+ */
+export function useImportDocument({ workspaceId, projectId, folderId }: ImportTarget) {
   const input = useRef<HTMLInputElement>(null);
   const importDocument = useAction(api.knowledge.importDocument);
   const exportPage = useAction(api.knowledge.exportPage);
@@ -84,23 +93,14 @@ export function ImportDocument({
     }
   };
 
-  return (
+  const element = (
     <>
-      <Button
-        variant="ghost"
-        size="sm"
-        disabled={disabled || busy}
-        onClick={() => input.current?.click()}
-        aria-label="Import document"
-      >
-        {compact && <Upload />}
-        <span className={compact ? 'max-sm:sr-only' : undefined}>{busy ? 'Importing…' : 'Import'}</span>
-      </Button>
-      <input
+      <Input
         ref={input}
         type="file"
         accept=".md,.markdown,.txt,.json"
         className="hidden"
+        tabIndex={-1}
         aria-label="Import Markdown or JSON"
         onChange={async (event) => {
           const selected = event.currentTarget.files?.[0];
@@ -140,7 +140,7 @@ export function ImportDocument({
           }
         }}
       >
-        <DialogContent className="max-h-[85dvh] overflow-auto sm:max-w-xl">
+        <DialogContent size="lg">
           <DialogHeader>
             <DialogTitle>Review the existing document</DialogTitle>
             <DialogDescription>
@@ -154,7 +154,7 @@ export function ImportDocument({
             </p>
           )}
           {latest && (
-            <div className="min-w-0 rounded border p-3">
+            <div className="min-w-0 rounded-lg border p-3">
               <p className="font-medium break-words">{latest.doc.title}</p>
               <p className="mt-1 text-xs text-muted-foreground">Current revision {latest.revision}</p>
               <pre className="mt-3 max-h-56 overflow-auto whitespace-pre-wrap break-words font-sans text-base">
@@ -170,21 +170,23 @@ export function ImportDocument({
               Cancel
             </Button>
             <Button
-              variant="outline"
+              variant="secondary"
               disabled={busy || !pending}
               onClick={() => pending && void submit(pending, undefined, true)}
             >
               Import as a new page
             </Button>
             <Button
+              variant="primary"
               disabled={busy || !pending || !latest}
               onClick={() => pending && latest && void submit(pending, latest)}
             >
-              {busy ? 'Importing…' : 'Replace existing page'}
+              Replace existing page
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
     </>
   );
+  return { open: () => input.current?.click(), busy, element };
 }

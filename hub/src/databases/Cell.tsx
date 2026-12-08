@@ -3,6 +3,8 @@ import { Check, Pencil, X } from 'lucide-react';
 import { Markdown } from '@/chat/Markdown';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Input } from '@/components/ui/input';
 import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/popover';
 import { DateField } from '@/components/DateField';
 import { Avatar } from '@/shell/Avatar';
@@ -26,6 +28,7 @@ import {
 } from '../../shared/databases';
 import { composing } from '@/lib/keys';
 import { cn } from '@/lib/utils';
+import { Hint } from '@/components/Hint';
 
 type Member = CellMember;
 type DateValue = Extract<CellValue, { start: string }>;
@@ -58,41 +61,34 @@ export const Cell = memo(function Cell({
   selectOnEdit?: boolean;
   onFinishEditing?: () => void;
 }) {
-  if (error)
-    return (
-      <span className="text-destructive break-words" title={error}>
-        Error: {error}
-      </span>
-    );
+  if (error) return <span className="break-words text-danger-fg">Error: {error}</span>;
   if (property.type === 'relation')
     return <RelationCell property={property} value={value} relations={relations} editable={editable} commit={commit} />;
   if (property.type === 'date' && editable)
     return <DateCell property={property} value={value} commit={commit} wrap={wrap} />;
   if (property.type === 'checkbox')
     return (
-      <label className="inline-flex min-w-11 items-center">
-        <input
-          type="checkbox"
-          className="db-check"
+      <span className="inline-flex min-w-11 items-center">
+        <Checkbox
           aria-label={property.name}
           checked={value === true}
           disabled={!editable}
-          onChange={(e) => commit(e.target.checked)}
+          onCheckedChange={(checked) => commit(checked)}
         />
-      </label>
+      </span>
     );
   if (property.type === 'files')
     return (
       <div className="flex min-w-0 items-center gap-2">
-        <button className="truncate text-primary" onClick={open}>
+        <Button variant="link" size="xs" className="min-w-0 truncate px-0" onClick={open}>
           {Array.isArray(value) && value.length
             ? `${value.length} file${value.length === 1 ? '' : 's'}`
             : 'Attach files'}
-        </button>
+        </Button>
         {editable && upload && (
           <label className="cursor-pointer text-xs text-muted-foreground">
             +
-            <input
+            <Input
               type="file"
               multiple
               className="sr-only"
@@ -163,13 +159,9 @@ function Clamp({ children }: { children: React.ReactNode }) {
         {children}
       </div>
       {(overflows || open) && (
-        <button
-          type="button"
-          className="mt-0.5 text-xs font-medium text-muted-foreground hover:text-foreground"
-          onClick={() => setOpen(!open)}
-        >
+        <Button variant="ghost" size="xs" className="mt-0.5 -ml-2 text-muted-foreground" onClick={() => setOpen(!open)}>
           {open ? 'Show less' : 'Show more'}
-        </button>
+        </Button>
       )}
     </div>
   );
@@ -178,9 +170,11 @@ function Clamp({ children }: { children: React.ReactNode }) {
 /** The pencil sits beside the value, never over it, so long values are not clipped by it. */
 function EditButton({ label, onClick }: { label: string; onClick: () => void }) {
   return (
-    <button type="button" className="db-cell-edit shrink-0" onClick={onClick} aria-label={label} title={label}>
-      <Pencil aria-hidden />
-    </button>
+    <Hint label={label}>
+      <Button variant="ghost" size="icon-xs" className="db-cell-edit" onClick={onClick} aria-label={label}>
+        <Pencil aria-hidden />
+      </Button>
+    </Hint>
   );
 }
 
@@ -230,7 +224,7 @@ function OptionCell({
     if (property.type === 'person')
       return (
         <span key={id} className="inline-flex max-w-full min-w-0 items-center gap-1.5">
-          <Avatar name={option?.name ?? 'Member'} url={option?.url} agent={option?.agent} size={18} />
+          <Avatar name={option?.name ?? 'Member'} url={option?.url} agent={option?.agent} size="sm" />
           <span className={wrap ? 'min-w-0' : 'truncate'}>{option?.name ?? 'Member'}</span>
         </span>
       );
@@ -243,6 +237,7 @@ function OptionCell({
   });
   const display = (
     <span
+      data-pills
       className={cn('flex min-w-0 flex-wrap items-center', property.type === 'person' ? 'gap-x-3 gap-y-1' : 'gap-1')}
     >
       {pills.length ? pills : <span className="text-muted-foreground">Empty</span>}
@@ -258,7 +253,7 @@ function OptionCell({
       }}
     >
       <div className="flex min-w-0 items-start gap-1">
-        <PopoverTrigger className="min-w-0 flex-1 rounded-sm text-left" aria-label={`Edit ${property.name}`}>
+        <PopoverTrigger className="min-w-0 flex-1 rounded-xs text-left" aria-label={`Edit ${property.name}`}>
           {display}
         </PopoverTrigger>
       </div>
@@ -272,8 +267,8 @@ function OptionCell({
       >
         <div role={multiple ? 'group' : 'listbox'} aria-label={property.name} className="max-h-72 overflow-auto">
           {!multiple && (
-            <button
-              type="button"
+            <Button
+              variant="ghost"
               role="option"
               aria-selected={selected.length === 0}
               className="db-option-row"
@@ -281,7 +276,7 @@ function OptionCell({
             >
               <span className="flex-1 text-muted-foreground">Empty</span>
               {selected.length === 0 && <Check aria-hidden />}
-            </button>
+            </Button>
           )}
           {options.length === 0 && (
             <p className="px-2 py-3 text-sm text-muted-foreground">
@@ -292,8 +287,8 @@ function OptionCell({
             const on = multiple ? picked.includes(option.id) : selected.includes(option.id);
             const swatch = optionSwatch(option.color);
             return (
-              <button
-                type="button"
+              <Button
+                variant="ghost"
                 key={option.id}
                 role={multiple ? 'checkbox' : 'option'}
                 aria-checked={multiple ? on : undefined}
@@ -303,7 +298,7 @@ function OptionCell({
               >
                 {property.type === 'person' ? (
                   <span className="inline-flex max-w-[12rem] min-w-0 items-center gap-2">
-                    <Avatar name={option.name} url={option.url} agent={option.agent} size={20} />
+                    <Avatar name={option.name} url={option.url} agent={option.agent} size="sm" />
                     <span className="truncate">{option.name}</span>
                   </span>
                 ) : (
@@ -312,7 +307,7 @@ function OptionCell({
                   </Badge>
                 )}
                 {on && <Check aria-hidden className="ml-auto" />}
-              </button>
+              </Button>
             );
           })}
         </div>
@@ -396,7 +391,7 @@ function TextCell({
             : 'text';
     return (
       <div className="min-w-0">
-        <input
+        <Input
           autoFocus
           type={inputType}
           inputMode={property.type === 'number' ? 'decimal' : undefined}
@@ -423,7 +418,7 @@ function TextCell({
           }}
         />
         {problem && (
-          <p role="alert" className="mt-1 text-xs text-destructive">
+          <p role="alert" className="mt-1 text-xs text-danger-fg">
             {problem}
           </p>
         )}
@@ -460,9 +455,9 @@ function TextCell({
   const titleClass = `font-medium text-left ${wrap ? 'break-words' : 'line-clamp-2 break-words'}`;
   if (property.type === 'title')
     body = open ? (
-      <button onClick={open} className={titleClass}>
+      <Button variant="link" onClick={open} className={cn('h-auto px-0 text-foreground', titleClass)}>
         {text || 'Untitled'}
-      </button>
+      </Button>
     ) : (
       <span className={titleClass}>{text || 'Untitled'}</span>
     );
@@ -576,9 +571,8 @@ function DateCell({
     >
       <div className="flex min-w-0 items-start gap-1">
         <PopoverTrigger
-          className={`min-w-0 rounded-sm text-left ${wrap ? '' : 'flex-1'}`}
+          className={`min-w-0 rounded-xs text-left ${wrap ? '' : 'flex-1'}`}
           aria-label={`Edit ${property.name}`}
-          title={shown}
         >
           <span className={valueClass(wrap, !shown)}>{shown || 'Empty'}</span>
         </PopoverTrigger>
@@ -600,7 +594,7 @@ function DateCell({
         }}
       >
         <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" className="db-check" checked={withTime} onChange={(e) => flip(e.target.checked)} />
+          <Checkbox checked={withTime} onCheckedChange={(checked) => flip(checked)} />
           Include time
         </label>
         <div className="grid gap-1 text-sm">
@@ -630,7 +624,7 @@ function DateCell({
         </div>
         <label className="grid gap-1 text-sm">
           <span className="text-muted-foreground">Time zone</span>
-          <input
+          <Input
             className="db-cell-input"
             value={zone}
             placeholder="Asia/Kolkata"
@@ -638,7 +632,7 @@ function DateCell({
           />
         </label>
         {problem && (
-          <p role="alert" className="text-xs text-destructive">
+          <p role="alert" className="text-xs text-danger-fg">
             {problem}
           </p>
         )}
@@ -646,7 +640,7 @@ function DateCell({
           <Button
             size="sm"
             variant="ghost"
-            className="text-destructive"
+            className="text-danger-fg"
             disabled={!current && !start && !end}
             onClick={() => {
               if (current) commit(null);
@@ -659,7 +653,7 @@ function DateCell({
             <X aria-hidden />
             Clear date
           </Button>
-          <Button size="sm" onClick={() => save(false)}>
+          <Button size="sm" variant="primary" onClick={() => save(false)}>
             Done
           </Button>
         </div>

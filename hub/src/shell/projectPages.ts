@@ -1,4 +1,4 @@
-import { CircleDot, FileCheck2, FileText, Hash, LayoutDashboard, MapPin, ScrollText, Waypoints, type LucideIcon } from 'lucide-react';
+import { CircleDot, FileCheck2, FileText, Hash, LayoutDashboard, MapPin, Rocket, ScrollText, Waypoints, type LucideIcon } from 'lucide-react';
 import type { Perms } from '../../convex/lib/access';
 import { atLeast, type WorkspaceData } from './workspace';
 
@@ -9,66 +9,55 @@ export type ProjectPage = {
   /** Whether the person with these permissions is offered the page. */
   show: boolean;
   to: string;
+  /**
+   * Where the page is listed. 'nav' pages are the project's four sidebar links. 'tool' pages are set-up tools
+   * (Product docs, Releases, Dev mode, Changelog): never in the sidebar, reached from project settings, the
+   * project's "⋯" menu and the command menu (docs/design/kernel-ui-spec.md 4.2).
+   */
+  place: 'home' | 'nav' | 'tool';
 };
 
-/** The pages in a project's own navigation, in order, and who is offered each one. Their icons stay grey:
- *  the sidebar is quiet so that what waits on you stands out. */
+/** Every page of a project, in order, and who is offered each one. Their icons stay grey: the sidebar is quiet so
+ *  that what waits on you stands out. Releases and Changelog have an icon each (spec 2.9). */
 export function projectPages(root: string, perms: Perms): ProjectPage[] {
   return [
-    { key: 'overview', label: 'Overview', icon: LayoutDashboard, show: true, to: root },
-    { key: 'chat', label: 'Chat', icon: Hash, show: perms.chat !== 'none', to: `${root}/chat` },
-    {
-      key: 'issues',
-      label: 'Issues',
-      icon: CircleDot,
-      show: perms.issues !== 'none',
-      to: `${root}/issues`,
-    },
-    // The docs what's true? keeps true (convex/whatsTrue.ts). Anyone who can see the project's knowledge reads them.
-    {
-      key: 'product-docs',
-      label: 'Product docs',
-      icon: FileCheck2,
-      show: perms.docs !== 'none',
-      to: `${root}/product-docs`,
-    },
+    { key: 'overview', label: 'Overview', icon: LayoutDashboard, show: true, to: root, place: 'home' },
+    { key: 'issues', label: 'Issues', icon: CircleDot, show: perms.issues !== 'none', to: `${root}/issues`, place: 'nav' },
+    { key: 'chat', label: 'Chat', icon: Hash, show: perms.chat !== 'none', to: `${root}/chat`, place: 'nav' },
+    { key: 'docs', label: 'Knowledge', icon: FileText, show: perms.docs !== 'none', to: `${root}/docs`, place: 'nav' },
+    { key: 'boards', label: 'Boards', icon: Waypoints, show: perms.boards !== 'none', to: `${root}/boards`, place: 'nav' },
+    // The docs Product docs keeps true (convex/whatsTrue.ts). Anyone who can see the project's knowledge reads them.
+    { key: 'product-docs', label: 'Product docs', icon: FileCheck2, show: perms.docs !== 'none', to: `${root}/product-docs`, place: 'tool' },
     {
       key: 'releases',
       label: 'Releases',
-      icon: ScrollText,
+      icon: Rocket,
       show: perms.issues !== 'none' && perms.docs !== 'none',
       to: `${root}/releases`,
+      place: 'tool',
     },
     // Anyone who can see the issues can see which apps are connected (convex/devmode.ts, sites).
-    {
-      key: 'devmode',
-      label: 'Dev mode',
-      icon: MapPin,
-      show: perms.issues !== 'none',
-      to: `${root}/devmode`,
-    },
-    {
-      key: 'changelog',
-      label: 'Changelog',
-      icon: ScrollText,
-      show: perms.issues !== 'none',
-      to: `${root}/changelog`,
-    },
-    {
-      key: 'docs',
-      label: 'Knowledge',
-      icon: FileText,
-      show: perms.docs !== 'none',
-      to: `${root}/docs`,
-    },
-    {
-      key: 'boards',
-      label: 'Boards',
-      icon: Waypoints,
-      show: perms.boards !== 'none',
-      to: `${root}/boards`,
-    },
+    { key: 'devmode', label: 'Dev mode', icon: MapPin, show: perms.issues !== 'none', to: `${root}/devmode`, place: 'tool' },
+    { key: 'changelog', label: 'Changelog', icon: ScrollText, show: perms.issues !== 'none', to: `${root}/changelog`, place: 'tool' },
   ];
+}
+
+/** The sub-links a project shows in the sidebar: Issues, Chat, Knowledge and Boards, as far as the person may see
+ *  them. The name itself opens the Overview, so it is not repeated. */
+export const projectNav = (root: string, perms: Perms) => projectPages(root, perms).filter((p) => p.place === 'nav' && p.show);
+
+/** The set-up tools a person may open in a project. Shown only where the spec allows (settings, "⋯", command menu). */
+export const projectTools = (root: string, perms: Perms) => projectPages(root, perms).filter((p) => p.place === 'tool' && p.show);
+
+/**
+ * Whether a sidebar link is the page on screen. Knowledge also owns its folders and databases (`f/…`,
+ * `databases/…`), whose trail reads Knowledge, so its link stays lit there. `to` ends in `/docs` for Knowledge.
+ */
+export function navActive(pathname: string, to: string): boolean {
+  if (pathname === to || pathname.startsWith(to + '/')) return true;
+  if (!to.endsWith('/docs')) return false;
+  const root = to.slice(0, -'/docs'.length);
+  return pathname.startsWith(`${root}/f/`) || pathname.startsWith(`${root}/databases/`);
 }
 
 /** The projects the navigation lists: an archived one is reached from Settings, Archive. */

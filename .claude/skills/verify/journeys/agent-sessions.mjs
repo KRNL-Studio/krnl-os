@@ -33,11 +33,11 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
 
     await page.goto(url(state.routes.agents));
     await settle();
-    const list = page.getByRole('list', { name: `Sessions of ${agent}` });
+    const list = page.getByRole('grid', { name: 'Your sessions' });
     await list.waitFor();
-    const rows = await list.getByRole('listitem').allInnerTexts();
+    const rows = await list.getByRole('row').filter({ hasText: agent }).allInnerTexts();
     assert.equal(rows.length, 2, JSON.stringify(rows));
-    assert.ok(rows.some((r) => r.includes('#7f3a') && r.includes('krnl-os') && r.includes('active')), JSON.stringify(rows));
+    assert.ok(rows.some((r) => r.includes('#7f3a') && r.includes('krnl-os') && r.includes('Active')), JSON.stringify(rows));
     assert.ok(rows.some((r) => r.includes('#9b2c') && r.includes('what-changed')), JSON.stringify(rows));
     // The list stays inside the page at phone width.
     const box = await list.boundingBox();

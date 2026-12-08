@@ -8,6 +8,8 @@ import { type DatabaseRow, type Property, type Values } from '../../shared/datab
 import type { Coordinate } from './clipboard';
 import type { Id } from '../../convex/_generated/dataModel';
 import { SubitemToggle, RowMenu } from './Subitems';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   CHECK_GUTTER,
   CHECK_SIZE,
@@ -209,18 +211,18 @@ function drawCheck(
   context.save();
   context.globalAlpha = alpha;
   context.beginPath();
-  context.roundRect(x + 0.5, y + 0.5, CHECK_SIZE - 1, CHECK_SIZE - 1, 3);
+  context.roundRect(x + 0.5, y + 0.5, CHECK_SIZE - 1, CHECK_SIZE - 1, 4);
   if (on) {
     context.fillStyle = primary;
     context.fill();
     context.strokeStyle = tick;
-    context.lineWidth = 1.75;
+    context.lineWidth = 2;
     context.lineCap = 'round';
     context.lineJoin = 'round';
     context.beginPath();
-    context.moveTo(x + 3.5, cy);
-    context.lineTo(x + 6, cy + 2.5);
-    context.lineTo(x + 10.5, cy - 2.5);
+    context.moveTo(x + 4.5, cy);
+    context.lineTo(x + 7, cy + 2.5);
+    context.lineTo(x + 11.5, cy - 2.5);
     context.stroke();
   } else {
     context.strokeStyle = border;
@@ -237,7 +239,7 @@ export function CanvasRows(props: Props) {
   const activeElement = useRef<HTMLDivElement>(null);
   const hovered = useRef<Coordinate | null>(null);
   const repaint = useRef<(() => void) | null>(null);
-  const [size, setSize] = useState({ width: 0, viewport: 0, header: 34, footer: 0 });
+  const [size, setSize] = useState({ width: 0, viewport: 0, header: 32, footer: 0 });
   const height = canvasHeight(size.viewport, size.header, size.footer, layout.total);
   const starts = useMemo(() => widths.map((_, i) => widths.slice(0, i).reduce((a, b) => a + b, 0)), [widths]);
   const totalWidth = widths.reduce((a, b) => a + b, 0);
@@ -255,7 +257,7 @@ export function CanvasRows(props: Props) {
       const next = {
         width: el.clientWidth,
         viewport: el.clientHeight,
-        header: el.querySelector<HTMLElement>(':scope > .db-grid-header')?.offsetHeight ?? 34,
+        header: el.querySelector<HTMLElement>(':scope > .db-grid-header')?.offsetHeight ?? 32,
         footer: el.querySelector<HTMLElement>(':scope > .db-grid-totals')?.offsetHeight ?? 0,
       };
       setSize((old) =>
@@ -304,9 +306,14 @@ export function CanvasRows(props: Props) {
       const foreground = css.color;
       const primary = gridCss.getPropertyValue('--primary').trim();
       const errorColor = gridCss.getPropertyValue('--destructive').trim() || foreground;
-      const border = gridCss.borderTopColor;
-      const strong = gridCss.getPropertyValue('--muted-foreground').trim() || border;
       const token = (name: string) => gridCss.getPropertyValue(name).trim();
+      // Hairlines between rows, the hover and selection fills and the controls' edges: the list's own tokens (spec 2.3).
+      const border = token('--border') || foreground;
+      const borderStrong = token('--border-strong') || border;
+      const fillHover = token('--fill-hover') || background;
+      const fillSelected = token('--fill-selected') || background;
+      const strong = token('--subtle-foreground') || border;
+      const faint = token('--faint-foreground') || strong;
       const tones = new Map<OptionTone, Tone>();
       const tone = (color: string | undefined) => {
         const name = optionSwatch(color).tone;
@@ -364,20 +371,20 @@ export function CanvasRows(props: Props) {
           context.fillStyle = background;
           context.fillRect(x, y, width, h);
           if (r === hovered.current?.row && !(props.engaged && r === end.row)) {
-            context.fillStyle = `color-mix(in srgb, ${foreground} 4%, ${background})`;
+            context.fillStyle = fillHover;
             context.fillRect(x, y, width, h);
           }
-          if (ticked) {
-            context.fillStyle = `color-mix(in srgb, ${primary} 6%, ${background})`;
+          if (ticked || selected) {
+            context.fillStyle = fillSelected;
             context.fillRect(x, y, width, h);
           }
-          if (selected) {
-            context.fillStyle = `color-mix(in srgb, ${primary} 9%, ${background})`;
-            context.fillRect(x, y, width, h);
-          }
+          // One hairline under each row; no lines between cells (spec 7, database).
           context.strokeStyle = border;
           context.lineWidth = 1;
-          context.strokeRect(x + 0.5, y + 0.5, width, h);
+          context.beginPath();
+          context.moveTo(x, y + h - 0.5);
+          context.lineTo(x + width, y + h - 0.5);
+          context.stroke();
           const alpha = row.contextOnly ? 0.65 : 1;
           context.globalAlpha = alpha;
           context.fillStyle = foreground;
@@ -403,7 +410,7 @@ export function CanvasRows(props: Props) {
             context.font = textFont;
           } else if (p.type === 'checkbox' && !error) {
             drawCheck(context, x + 10, cy, row.values[p.id] === true, {
-              border: strong,
+              border: faint,
               primary,
               tick: background,
               alpha,
@@ -508,7 +515,7 @@ export function CanvasRows(props: Props) {
               const hover = r === hovered.current?.row;
               if (hover || ticked || selecting)
                 drawCheck(context, x + (CHECK_GUTTER - CHECK_SIZE) / 2, cy, ticked, {
-                  border: strong,
+                  border: faint,
                   primary,
                   tick: background,
                   alpha: ticked || hover ? 1 : 0.6,
@@ -526,13 +533,18 @@ export function CanvasRows(props: Props) {
                 const menu = props.editable && !!props.databaseId;
                 const controls = titleControls(width, menu);
                 context.save();
-                context.fillStyle = hover ? `color-mix(in srgb, ${foreground} 4%, ${background})` : background;
-                context.fillRect(x + controls.open.left - 6, y + 1, width - controls.open.left + 5, h - 2);
+                context.fillStyle = background;
+                context.fillRect(x + controls.open.left - 6, y, width - controls.open.left + 6, h - 1);
+                if (hover) {
+                  context.fillStyle = fillHover;
+                  context.fillRect(x + controls.open.left - 6, y, width - controls.open.left + 6, h - 1);
+                }
+                // Open: a 24 px secondary button (spec 3.8), its edge the strong hairline.
                 context.beginPath();
-                context.roundRect(x + controls.open.left, cy - 11, controls.open.width, 22, 5);
+                context.roundRect(x + controls.open.left + 0.5, cy - 11.5, controls.open.width - 1, 23, 6);
                 context.fillStyle = background;
                 context.fill();
-                context.strokeStyle = border;
+                context.strokeStyle = borderStrong;
                 context.stroke();
                 context.fillStyle = foreground;
                 context.font = `500 12px ${css.fontFamily}`;
@@ -653,21 +665,16 @@ export function CanvasRows(props: Props) {
       }}
     >
       {property.type === 'title' && (
-        <label className="db-row-check" title="Select row">
-          <input
-            type="checkbox"
-            className="db-check"
+        <span className="db-row-check">
+          <Checkbox
             aria-label={`Select ${labels(active, property) || 'row'}`}
             checked={props.checked.has(active._id)}
-            onChange={() => props.toggleCheck(end.row, false)}
             onClick={(event) => {
-              if (event.shiftKey) {
-                event.preventDefault();
-                props.toggleCheck(end.row, true);
-              }
+              event.preventDefault();
+              props.toggleCheck(end.row, event.shiftKey);
             }}
           />
-        </label>
+        </span>
       )}
       {property.type === 'title' && props.tree && (
         <SubitemToggle
@@ -695,9 +702,9 @@ export function CanvasRows(props: Props) {
       {active.contextOnly && property.type === 'title' && <span className="sr-only"> (parent context)</span>}
       {property.type === 'title' && (
         <span className="db-title-actions">
-          <button type="button" className="db-title-open" onClick={() => props.open(active)}>
+          <Button variant="secondary" size="xs" className="db-title-open" onClick={() => props.open(active)}>
             Open
-          </button>
+          </Button>
           {props.editable && props.databaseId && (
             <RowMenu key={active._id} databaseId={props.databaseId} row={active} />
           )}

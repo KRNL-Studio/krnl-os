@@ -26,7 +26,7 @@ ask questions that need a reply.
 Preconditions: `doctor` is healthy; route `chat` opens `#launch` in the project.
 
 - **Open.** `page.goto(url(state.routes.chat))`, `settle()`. The breadcrumb reads
-  "Launch › Chat › # launch" and the seed message is shown.
+  "Launch / Chat / # launch" (the last crumb is the channel menu) and the seed message is shown.
 - **Send.** `getByRole('textbox', { name: 'Message #launch' })`, `fill('…')`, `press('Enter')`.
   The message appears under "Today".
 - **Confirm.** `rpc('query', 'messages:list', { channelId: state.ids.channelId, paginationOpts: { numItems: 10, cursor: null } })`;
@@ -35,7 +35,8 @@ Preconditions: `doctor` is healthy; route `chat` opens `#launch` in the project.
 
 ## Gotchas
 
-- The composer's accessible name is its placeholder, `Message #<channel>`. A read-only member
+- The composer's accessible name is its placeholder, `Message #<channel>`; in a project's #general it is
+  `Message <project>`, since that channel is the project's chat. A read-only member
   sees "You can read this channel but not post in it" instead.
 - Enter sends; Shift+Enter is a new line. `fill` then `press('Enter')` is reliable. Typing `@`
   opens the mention list, which takes Enter until it closes.

@@ -102,21 +102,19 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     const before = await status();
     check(!before.product && before.canManage && before.provisioning === ORIGIN, `status before: ${JSON.stringify(before)}`);
 
-    // 1. Not linked, as the owner: what linking does, Enable docs and Link with a token.
+    // 1. Not linked, as the owner: one line and Set up product docs.
     await page.goto(url(route));
     await settle();
-    await main.getByText('Keep your product docs true').waitFor();
-    await main.getByText(/finds docs that may no longer be true after a merge/).waitFor();
-    check(await main.getByRole('button', { name: 'Enable docs' }).isVisible(), 'no Enable docs');
-    check(await main.getByRole('button', { name: 'Link with a token' }).isVisible(), 'no Link with a token');
+    await main.getByText('Product docs are not set up').waitFor();
+    check(await main.getByRole('button', { name: 'Set up product docs' }).isVisible(), 'no Set up product docs');
     if (!phone) check(await page.getByRole('link', { name: 'Product docs' }).first().isVisible(), 'no Product docs in the project navigation');
     await noOverflow('not linked');
     await look('not-linked');
 
-    // 2. Enable docs: the person's workspaces, a product another project holds shown as taken, a bad address.
-    await main.getByRole('button', { name: 'Enable docs' }).click();
-    await dialog.getByText(/Checking your what's true\? workspaces/).waitFor({ state: 'hidden' });
-    check(await dialog.getByRole('combobox', { name: "what's true? workspace" }).isVisible(), 'no workspace picker');
+    // 2. Set up product docs: the person's workspaces, a product another project holds shown as taken, a bad address.
+    await main.getByRole('button', { name: 'Set up product docs' }).click();
+    await dialog.getByRole('combobox', { name: 'Docs workspace' }).waitFor();
+    check(await dialog.getByRole('button', { name: 'Use a token instead' }).isVisible(), 'no way to use a token');
     await dialog.getByRole('tab', { name: 'Existing product' }).click();
     await dialog.getByText('Taken: linked to another KRNL OS project').waitFor();
     check(await dialog.getByRole('radio').nth(1).isDisabled(), 'the taken product can be chosen');
@@ -127,11 +125,11 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     check((await dialog.getByLabel('Product name').inputValue()) === 'Launch', 'the name is not the project name');
     await dialog.getByLabel('Address (optional)').fill('Launch docs!');
     await dialog.getByText(/Use 2 to 60 lowercase letters/).waitFor();
-    check(await dialog.getByRole('button', { name: 'Enable docs' }).isDisabled(), 'Enable docs is on with a bad address');
+    check(await dialog.getByRole('button', { name: 'Set up docs' }).isDisabled(), 'Set up docs is on with a bad address');
     await dialog.getByLabel('Address (optional)').fill('launch-docs');
     await noOverflow('enable, new');
     await look('enable-new');
-    await dialog.getByRole('button', { name: 'Enable docs' }).click();
+    await dialog.getByRole('button', { name: 'Set up docs' }).click();
     await dialog.waitFor({ state: 'hidden' });
     const enabled = await status();
     check(enabled.product?.name === 'Launch' && enabled.product.slug === 'launch-docs' && enabled.product.provisioned, `status after enable: ${JSON.stringify(enabled)}`);
@@ -152,13 +150,19 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await page.goto(url(route));
     await settle();
     await main.getByRole('region', { name: 'May no longer be true' }).getByText('Refund policy', { exact: true }).waitFor();
-    for (const text of ['acme/launch-site', "Branch protection requires the what's true? check", 'Health by tier', 'PR 12, "Change refund window", changed app/billing.ts, app/refunds/policy.ts', 'refund_window_days changed from "30" to "14" in PR 12', 'PR 14, "New returns flow", is labelled returns', 'Being fixed', 'Fix in review', 'Terms of service', 'Approving fixes and answering legal questions happen only in what\'s true? itself.'])
-      check(await main.getByText(text, { exact: false }).first().isVisible(), `not shown: ${text}`);
+    for (const text of ['acme/launch-site', 'Protected', 'Health by tier', 'PR 12, "Change refund window", changed app/billing.ts, app/refunds/policy.ts', 'refund_window_days changed from "30" to "14" in PR 12', 'PR 14, "New returns flow", is labelled returns', refund.krnlIssue.key, 'Terms of service'])
+      check((await main.getByText(text, { exact: false }).count()) > 0, `not shown: ${text}`);
+    // A stale record's state is its status glyph, named for screen readers.
+    for (const label of ['Open', 'Being fixed', 'Fix in review']) check((await main.getByLabel(label, { exact: true }).count()) > 0, `no ${label} glyph`);
     check(!(await main.getByText('Privacy policy').count()), 'a doc due in 80 days is listed as due');
-    const issueLink = main.getByRole('link', { name: refund.krnlIssue.key });
-    check((await issueLink.getAttribute('href'))?.endsWith(`/issues/${opened.body.data.issue.url.split('/').pop()}`), 'the issue key does not link to the issue');
-    check((await main.getByRole('link', { name: "Review Refund policy in what's true?" }).getAttribute('href')) === `${ORIGIN}/app/p/launch-docs/stale/${refund.id}`, 'the record does not link to what\'s true?');
-    check((await main.getByRole('link', { name: "Review in what's true?", exact: true }).getAttribute('href')) === `${ORIGIN}/app/p/launch-docs`, 'the product does not link to what\'s true?');
+    // The row of a record that opened an issue here goes to that issue; its menu reviews the record in the docs service.
+    const issueLink = main.getByRole('link', { name: /Refund policy/ });
+    check((await issueLink.getAttribute('href'))?.endsWith(`/issues/${opened.body.data.issue.url.split('/').pop()}`), 'the row does not link to the issue');
+    await main.getByRole('button', { name: 'Actions for Refund policy' }).click();
+    const [review] = await Promise.all([page.waitForEvent('popup'), page.getByRole('menuitem', { name: 'Review Refund policy' }).click()]);
+    check(review.url() === `${ORIGIN}/app/p/launch-docs/stale/${refund.id}`, `the record opened ${review.url()}`);
+    await review.close();
+    check((await page.getByRole('link', { name: 'Review docs', exact: true }).getAttribute('href')) === `${ORIGIN}/app/p/launch-docs`, 'the product does not link to the docs service');
     await noOverflow('linked');
     await look('linked');
     await tall('linked-full');
@@ -189,10 +193,9 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     Object.assign(product, { enforced: false, indexError: 'docs/legal/terms.md: the front matter has no tier' });
     await page.goto(url(route));
     await settle();
-    await main.getByText('No doc is stale.', { exact: false }).waitFor();
-    await main.getByText('Nothing is due for review in the next 30 days.').waitFor();
-    await main.getByText("Branch protection does not require the what's true? check yet", { exact: false }).waitFor();
-    await main.getByText("what's true? could not read the docs: docs/legal/terms.md", { exact: false }).waitFor();
+    await main.getByText('Every doc is true and none is due').waitFor();
+    await main.getByText('Not protected', { exact: true }).waitFor();
+    await main.getByText('The docs could not be read: docs/legal/terms.md', { exact: false }).waitFor();
     await noOverflow('empty');
     await look('empty');
 
@@ -200,7 +203,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     standin.refuseCommands = { status: 401, code: 'unauthorized', message: 'Invalid or revoked token.' };
     await page.goto(url(route));
     await settle();
-    await main.getByText("what's true? did not answer").waitFor();
+    await main.getByText('The docs service did not answer').waitFor();
     await main.getByText("what's true? no longer accepts this project's token. An admin can enable docs again.").waitFor();
     await noOverflow('error');
     await look('error');
@@ -211,12 +214,14 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     // 8. Unlink, on an alert dialog with Cancel focused first. The token is revoked in what's true? and the page
     // is back to not linked.
     const alert = page.getByRole('alertdialog');
-    await main.getByRole('button', { name: 'Unlink docs' }).click();
+    // Unlink sits in the header's "⋯" menu.
+    await page.getByRole('button', { name: 'More actions' }).click();
+    await page.getByRole('menuitem', { name: 'Unlink docs' }).click();
     await alert.getByText('Unlink Launch?').waitFor();
     check(await alert.getByRole('button', { name: 'Cancel' }).evaluate((b) => b === document.activeElement), 'Cancel is not focused first');
     await look('unlink-confirm');
     await alert.getByRole('button', { name: 'Unlink docs' }).click();
-    await main.getByText('Keep your product docs true').waitFor();
+    await main.getByText('Product docs are not set up').waitFor();
     check(!(await status()).product, 'still linked after unlink');
     check(!standin.live().some((t) => t.productId === product.id), 'the token was not revoked');
 
@@ -224,8 +229,11 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     const selfHosted = standin.addProduct('ws_studio', 'Self-hosted docs', 'self-hosted-docs', { repo: 'acme/handbook', indexedAt: Date.now() - 3 * HOUR });
     const token = standin.addToken(selfHosted.id);
     standin.docs = [{ docId: 'handbook', title: 'Handbook', tier: 'internal', status: 'published', due: day(5) }];
-    await main.getByRole('button', { name: 'Link with a token' }).click();
-    await dialog.getByLabel("what's true? address").fill(ORIGIN);
+    // Set up product docs, then "Use a token instead" in its footer.
+    await main.getByRole('button', { name: 'Set up product docs' }).click();
+    await dialog.getByRole('button', { name: 'Use a token instead' }).click();
+    await page.getByRole('dialog', { name: 'Link with a token' }).waitFor();
+    await dialog.getByLabel('Service address').fill(ORIGIN);
     await dialog.getByLabel('Product token').fill(`wt_${'0'.repeat(64)}`);
     await dialog.getByRole('button', { name: 'Link docs' }).click();
     await dialog.getByText("what's true? did not accept this token.", { exact: false }).waitFor();
@@ -234,7 +242,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await dialog.getByLabel('Product token').fill(token);
     await dialog.getByRole('button', { name: 'Link docs' }).click();
     await dialog.waitFor({ state: 'hidden' });
-    await main.getByText('Self-hosted docs').first().waitFor();
+    await main.getByRole('heading', { name: 'Self-hosted docs' }).waitFor({ state: 'attached' });
     await main.getByText('Handbook', { exact: true }).waitFor();
     const manual = await status();
     check(manual.product?.slug === 'self-hosted-docs' && !manual.product.provisioned, `status after manual link: ${JSON.stringify(manual)}`);

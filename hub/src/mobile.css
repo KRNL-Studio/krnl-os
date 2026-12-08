@@ -1,25 +1,53 @@
+/*
+ * Phone rules, in owned sections (docs/design/kernel-ui-spec.md 8). Each section has one owner per wave: change only
+ * your own, and put a change you need in someone else's in your PR description. Sections keep their order, since a
+ * later rule can depend on an earlier one. Every phone section uses the same query:
+ *   @media (max-width: 767px), (max-height: 500px) and (pointer: coarse)
+ *
+ * Face versus hit (spec 2.7): every interactive element has a hit area of at least 44 x 44. Its visible face may be
+ * smaller (32 for a chip, 36 for a segment) only through `.touch-face`, whose transparent border takes the
+ * difference; the small native-looking controls (checkbox, radio, switch) widen theirs with a 44 px ::after.
+ */
+
+/* == owner: 2.0 base (wave 5 after wave 2) == */
 .feed-scroll { overflow-anchor: none; }
 
 /* Phone ergonomics. Desktop spacing remains in the component utilities. */
 .prose-chat { min-width: 0; max-width: 100%; }
 .prose-chat img, .prose-chat video, .prose-chat iframe { max-width: 100%; }
 .prose-chat pre { max-width: 100%; white-space: pre; overflow-wrap: normal; }
-.scroll-box { min-width: 0; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border-radius: 8px; }
+.scroll-box { min-width: 0; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border-radius: var(--radius-lg); }
 .scroll-hint { margin-top: 4px; font-size: var(--text-xs); color: var(--muted-foreground); }
 
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   /* Every control's least size on a touch screen. In the base layer, under the utilities and the components' own CSS,
      so a control that sets its own (a list's min-w-0 title, a field's min-w-40) keeps it on a phone too. The touch
-     sizes stay for every control that sets none. */
+     sizes stay for every control that sets none. A row counts when it is a ListRow or a ListGroup ([data-slot]);
+     the rows of a database grid or a calendar month are cells' containers, and their cells carry the hit. */
   @layer base {
     /* Actual control boxes leave room between neighbours, unlike inflated pseudo hit areas. */
     button, [role='button'], [role='tab'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox'], [role='option'], summary,
+    [role='row'][data-slot], [role='treeitem'],
     [data-slot='button'], nav a, [data-slot='sidebar-menu-button'], [data-slot='sidebar-menu-sub-button'] {
       min-height: 44px;
       min-width: 44px;
     }
     input:not([type='checkbox'], [type='radio']), select { min-height: 44px; min-width: 0; }
     textarea { min-width: 0; }
+    /* The anchor for the 44 px square below. In the base layer, so a box placed with `absolute` (a library card's
+       tick box) stays where its own class puts it. */
+    [role='checkbox'], [role='radio'], [role='switch'] { position: relative; }
+  }
+  /* Checkbox, radio and switch keep their 16 px face; a 44 px square centred on it takes the touch. */
+  [role='checkbox']::after, [role='radio']::after, [role='switch']::after {
+    content: '';
+    position: absolute;
+    inset: auto;
+    top: 50%;
+    left: 50%;
+    width: max(44px, 100%);
+    height: max(44px, 100%);
+    translate: -50% -50%;
   }
   [data-slot='button']::before { content: none !important; }
   input:not([type='checkbox'], [type='radio']), textarea:not(.font-display), select, [contenteditable='true'] {
@@ -28,15 +56,17 @@
   [contenteditable='true'] { overflow-wrap: anywhere; }
   input[type='checkbox'], input[type='radio'] { width: 20px; height: 20px; }
   label:has(> input[type='checkbox'], > input[type='radio']) { min-height: 44px; }
-  /* A list row's tick box has no label around it, so the box itself is the target. */
-  [data-slot='checkbox'].select-check { width: 24px; height: 24px; }
-  /* A row that cannot be ticked keeps the box's room, so its avatar lines up with the rest (SelectCheckSpace). */
-  .select-check-space { width: 24px; }
-  /* Choosing issues on a phone: every row shows its box from the start, as on a touch screen. */
-  .phone-issue-pick .select-check { opacity: 1; }
   summary { display: flex; align-items: center; }
   img, video { max-width: 100%; }
+  [data-mobile-hide] { display: none; }
+  /* Search result titles on a phone: two lines, then cut. ListRow has its own rule. */
+  .search-result-title {
+    min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; white-space: normal; font-size: var(--text-base); font-weight: 500; line-height: 18px;
+  }
+}
 
+/* == owner: 2a shell (sidebar, header, panel, dialogs, sheets, menus) == */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   [data-slot='sidebar-wrapper'] {
     position: fixed;
     inset-inline: 0;
@@ -55,23 +85,22 @@
     border-radius: 0;
     box-shadow: none;
   }
+  /* The page header on a phone (spec 2.7, 3.3): 52 px under the safe area, a back arrow with the parent's name and
+     the title at 15/600 (breadcrumb.tsx), and the actions as 44 px targets. */
   .atlas-header {
     min-height: calc(52px + env(safe-area-inset-top));
     height: auto;
     padding: env(safe-area-inset-top) 4px 0;
-    gap: 2px;
+    gap: 0;
   }
-  .atlas-header h1 { font-size: var(--text-md); font-weight: 600; min-width: 0; }
-  .atlas-header [data-slot='separator'] { display: none; }
-  .atlas-header [data-slot='sidebar-trigger'], .atlas-header [data-header-search], [data-mobile-only] { display: inline-flex; }
-  [data-header-actions] { gap: 0; padding-right: 4px; }
-  /* A 44px target with a 36px face: the transparent border takes the difference, and the fill stops at the padding box. */
-  [data-header-actions] [data-slot='button'], .touch-face { border: 4px solid transparent !important; box-shadow: none; padding-inline: 8px; border-radius: 14px; }
-  /* With no shadow there is no ring, so focus draws one round the face, inside the transparent border. */
-  [data-header-actions] [data-slot='button']:focus-visible, .touch-face:focus-visible { outline: 2px solid var(--ring); outline-offset: -4px; }
-  [data-header-actions]:has(> :nth-child(3)) [data-header-search] { display: none; }
-  [data-mobile-hide] { display: none; }
-  [data-slot='tabs-list'] { min-height: 48px; height: auto; }
+  .atlas-header h1 { min-width: 0; }
+  .atlas-header [data-slot='sidebar-trigger'], [data-mobile-only] { display: inline-flex; }
+  [data-header-actions] { gap: 0; padding-right: 0; }
+  /* A 44px target with a 36px face: the transparent border takes the difference, and the fill stops at the padding box.
+     The face keeps the control radius (spec 2.6). */
+  [data-header-actions] [data-slot='button'], .touch-face { border: 4px solid transparent !important; box-shadow: none; padding-inline: 8px; border-radius: calc(var(--radius-md) + 4px); }
+  /* The one inset ring (spec 2.10): 2 px inside the visible face, so inside the 4 px transparent border too. */
+  [data-header-actions] [data-slot='button']:focus-visible, .touch-face:focus-visible { outline: 2px solid var(--ring); outline-offset: -6px; }
   [data-mobile='true'] {
     top: var(--visual-top, 0px) !important;
     height: var(--visual-h, 100dvh) !important;
@@ -80,6 +109,8 @@
     padding-bottom: env(safe-area-inset-bottom);
   }
 
+  /* A dialog is a bottom sheet with 12 px top corners (spec 3.11, 2.6), as are the command sheet and the properties
+     sheet below. */
   [data-slot='dialog-content'] {
     top: auto !important;
     bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh))) !important;
@@ -91,12 +122,17 @@
     max-height: calc(var(--visual-h, 100dvh) - max(env(safe-area-inset-top), var(--toast-room, 0px)) - 8px);
     transform: none !important;
     translate: none !important;
-    border-radius: 20px 20px 0 0 !important;
+    border-radius: var(--radius-2xl) var(--radius-2xl) 0 0 !important;
     padding: 24px 20px calc(20px + env(safe-area-inset-bottom));
     overflow-y: auto;
     overscroll-behavior: contain;
     overflow-wrap: anywhere;
   }
+  /* A dialog that pads its own parts (p-0: New issue, triage, the shortcut sheet) keeps them flush with the sheet's
+     edges, so its separators span the sheet and its footer sits on the safe area, not 20 px above it. */
+  [data-slot='dialog-content'].p-0 { padding: 0 0 env(safe-area-inset-bottom); }
+  /* Its 44 px close centres on the title's line (16 px down), not 22 px under it. */
+  [data-slot='dialog-content'].p-0 > [data-slot='dialog-close'] { top: 2px; right: 4px; }
   /* Room for the close button in the corner. A question (AlertDialog) has none, so its text spans the sheet. */
   [data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 36px; }
   [data-slot='dialog-title'] { line-height: 1.4; }
@@ -111,7 +147,7 @@
     overflow: hidden;
   }
   [data-slot='dialog-content']:has(> [data-slot='command']) > [data-slot='dialog-close'] { top: 10px; right: 8px; }
-  [data-slot='command'] { flex: 1; min-height: 0; border-radius: 20px 20px 0 0 !important; }
+  [data-slot='command'] { flex: 1; min-height: 0; border-radius: var(--radius-2xl) var(--radius-2xl) 0 0 !important; }
   [data-slot='command-input-wrapper'] { padding: 10px 56px 8px 12px; }
   [data-slot='command-input-wrapper'] [data-slot='input-group'] { height: 44px !important; }
   [data-slot='command-list'] { flex: 1; max-height: none; }
@@ -133,18 +169,134 @@
   [data-slot='sheet-content'] > [data-slot='sheet-close'] { right: calc(12px + env(safe-area-inset-right)); top: calc(12px + env(safe-area-inset-top)); }
   [data-slot='sheet-content'].thread-sheet { width: 100% !important; max-width: none; border: 0; padding-bottom: 0; }
   [data-slot='sheet-content'].map-sheet { top: auto !important; bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh))) !important; height: calc(var(--visual-h, 100dvh) * 0.65) !important; }
-  [data-slot='sheet-content'].properties-sheet {
+}
+
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  [data-slot="dialog-content"] .grid-cols-2 { grid-template-columns: minmax(0, 1fr); }
+  [data-slot="dialog-content"] [data-slot="dialog-footer"] { flex-wrap: wrap; }
+}
+
+/* == owner: 2b ListRow (rows, selection, context menu) == */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  /* A list row's tick box has no label around it, so the box itself is the target. */
+  [data-slot='checkbox'].select-check { width: 24px; height: 24px; }
+  /* A row that cannot be ticked keeps the box's room, so its avatar lines up with the rest (SelectCheckSpace). */
+  .select-check-space { width: 24px; }
+
+  /* ListRow heights on a phone (spec 2.7): compact 44, default 52, two-line 60; a group header 44. */
+  [data-slot='list-row'][data-density='compact'] { height: 44px; }
+  [data-slot='list-row'][data-density='default'] { height: 52px; }
+  [data-slot='list-row'][data-density='two-line'] { height: 60px; }
+  [data-slot='list-group'] { height: 44px; }
+  /* The 44 px "⋯" sits at the row's end, its own face giving the room the padding gave. */
+  [data-slot='list-row']:has(> div > [data-slot='row-menu']) { padding-right: 0; }
+  [data-slot='list-row'][data-layout='full']:has(> div > [data-slot='row-menu']) { padding-right: 4px; }
+  /* Trailing keeps its first column only. */
+  [data-slot='row-trailing-cell']:not(:first-child) { display: none; }
+  /* While the attention button shows, it takes the trailing column's room, so the title keeps its own. */
+  [data-slot='list-row']:is(:hover, [data-current], :focus-within) [data-slot='row-attention'] + [data-slot='row-trailing'] { display: none; }
+  /* The "⋯" is always there, a 44 px target; long press opens the same menu. */
+  [data-slot='list-row'] [data-slot='row-menu'] { opacity: 1; margin-right: 0; }
+  /* Any button: a Hint's trigger renames the slot. */
+  [data-slot='row-menu'] button { width: 44px; height: 44px; }
+  /* Hover-only affordances are always visible on touch; the tick box keeps its 16 px face and a 44 px hit. */
+  [data-slot='list-row'] [data-slot='row-check'], [data-slot='list-group'] [data-slot='group-add'] { opacity: 1; }
+  /* Buttons in a row keep their small face inside a 44 px hit, so the row does not turn into a slab of buttons. */
+  :is([data-slot='row-attention'], [data-slot='row-persistent']) button {
+    position: relative;
+    min-height: 0;
+  }
+  :is([data-slot='row-attention'], [data-slot='row-persistent']) button::after {
+    content: '';
+    position: absolute;
+    inset: auto 0;
+    top: 50%;
+    height: 44px;
+    translate: 0 -50%;
+  }
+  /* The tree toggle keeps its 16 px face, so indentation holds; a 44 px square centred on it takes the touch. */
+  [data-slot='tree-toggle']::after { content: ''; position: absolute; top: 50%; left: 50%; width: 44px; height: 44px; translate: -50% -50%; }
+
+  /* A long menu opens as a bottom sheet, not the full-height side sheet (2a's sheet rule above). */
+  [data-slot='sheet-content'].menu-sheet {
     top: auto !important;
     bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh))) !important;
     height: auto !important;
     max-height: calc(var(--visual-h, 100dvh) - 56px);
     width: 100% !important;
     overflow-y: auto;
-    border: 0;
-    border-radius: 20px 20px 0 0;
-    padding: 20px max(20px, env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+    padding: 8px max(8px, env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
   }
-  [data-slot='sheet-content'].properties-sheet > [data-slot='sheet-close'] { top: 12px; right: 12px; }
+
+  /* The bulk bar: full width minus 16, above the safe area; past three actions the rest go in a "⋯". */
+  .selection-bar {
+    left: 8px;
+    right: 8px;
+    bottom: calc(8px + env(safe-area-inset-bottom));
+    width: auto;
+    max-width: none;
+    height: 52px;
+    transform: none;
+    padding: 0 4px 0 12px;
+  }
+  .selection-actions { flex: 1; }
+  .selection-dock { height: auto; padding: 8px 0 calc(8px + env(safe-area-inset-bottom)); }
+  /* selection-bar.css loads after this file, so the docked bar restates the phone look with the higher specificity. */
+  .selection-dock > .selection-bar { position: relative; left: auto; right: auto; bottom: auto; transform: none; width: 100%; height: 52px; }
+}
+
+/* == owner: 2c states (skeleton, QueryState, Empty) == */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  /* Skeleton rows keep ListRow's phone heights (2.7), so the list does not jump when the rows arrive. */
+  [data-slot='skeleton-row'][data-density='compact'] { height: 44px; }
+  [data-slot='skeleton-row'][data-density='default'] { height: 52px; }
+  [data-slot='skeleton-row'][data-density='two-line'] { height: 60px; }
+  [data-slot='skeleton-group'] { height: 44px; }
+  /* Trailing keeps its first column only, as the real rows do. */
+  [data-slot='skeleton-trailing'] > [data-slot='skeleton-cell']:not(:first-child) { display: none; }
+  /* The "⋯" slot is 44 px at the row's end, as ListRow's is. */
+  [data-slot='skeleton-row']:has(> div > [data-slot='skeleton-menu']) { padding-right: 0; }
+  [data-slot='skeleton-row'][data-layout='full']:has(> div > [data-slot='skeleton-menu']) { padding-right: 4px; }
+  [data-slot='skeleton-menu'] { width: 44px; margin-right: 0; }
+}
+
+/* == owner: 2e controls (segmented, filter chip, toolbar, OptionSelect, DateField) == */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  [data-slot='tabs-list'] { min-height: 48px; height: auto; }
+  /* SegmentedControl (spec 3.7): a 44 px track, 40 px segments inside its 2 px inset. */
+  [data-slot='segmented'] { height: var(--h-44); }
+  [data-slot='segmented'] > [data-slot='segment'] { min-height: 0; min-width: 44px; height: 40px; padding-inline: 12px; }
+  [data-slot='segmented'][data-block] > [data-slot='segment'] { padding-inline: 4px; }
+  /* FilterChip (spec 3.6): a 32 px face; each segment reaches 44 px to the touch, above and below the face. */
+  [data-slot='filter-chip'] { height: 32px; }
+  [data-slot='filter-chip'] > button { min-height: 0; min-width: 44px; justify-content: center; padding-inline: 10px; }
+  [data-slot='filter-chip'] > button:last-child { width: 44px; padding-inline: 0; }
+  [data-slot='filter-chip'] > button::after { content: ''; position: absolute; inset: -6px 0; }
+  [data-slot='filter-chips'] { min-height: var(--h-44); gap: 8px; }
+  /* The Display popover's rows are touch rows. */
+  [data-slot='display-row'] { min-height: var(--h-44); }
+}
+
+/* == owner: S2 issues == */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  /* The issue rows, groups, filters and pickers are the shared primitives now, with their own phone rules. */
+  [data-header-actions] > .folder-filter { max-width: 132px; }
+  .phone-add-issue { width: auto; gap: 4px; padding-inline: 8px; }
+  /* The selection dock spans the panel on a phone, 8 px in from each side, above the safe area. */
+  .issues-dock { padding-inline: 8px; }
+  .issues-dock > .selection-bar { max-width: none; }
+  /* The board scrolls a column at a time. */
+  .issue-board { scroll-snap-type: x mandatory; scroll-padding-inline: 12px; overscroll-behavior-x: contain; }
+  .issue-board > section { scroll-snap-align: start; width: min(280px, calc(100vw - 48px)); }
+  .issue-activity-heading { flex-wrap: wrap; }
+  .issue-activity-heading time { flex-basis: 100%; margin-left: 28px; }
+}
+
+/* == owner: S9 settings and project (overview) == */
+/* Settings and the overview are the shared primitives now, with their own phone rules. */
+
+/* == owner: S4 chat == */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   .chat-composer { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
   .chat-composer.phone-editing { display: none; }
   .chat-composer textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -152,6 +304,16 @@
   .message-editor textarea { max-height: max(48px, min(240px, calc(var(--visual-h, 100dvh) - 260px))); }
   .message-editor button[aria-label='Save changes'] { margin-left: auto; }
   :root[data-keyboard] .chat-composer { padding-bottom: 8px; }
+  .chat-message { margin-top: 12px; padding: 4px; gap: 12px; }
+  .chat-message.is-grouped { margin-top: 4px; padding-block: 2px; }
+  .message-hover-actions { display: none !important; }
+  .message-tags { flex-wrap: wrap; }
+  .message-heading { min-height: 24px; }
+  .prose-chat { font-size: var(--text-md); line-height: 1.5; }
+}
+
+/* == owner: S5 boards == */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   /* Keep the embedded canvas itself above the home indicator. */
   .phone-board { padding-bottom: env(safe-area-inset-bottom); }
   .phone-board[data-presenting] {
@@ -159,98 +321,28 @@
     height: var(--visual-h, 100dvh);
     padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   }
-  .chat-message { margin-top: 10px; padding: 4px; gap: 10px; }
-  .chat-message.is-grouped { margin-top: 6px; padding-block: 1px; }
-  .message-hover-actions { display: none !important; }
-  .message-tags { flex-wrap: wrap; }
-  .message-heading { min-height: 24px; }
-  .prose-chat { font-size: var(--text-md); line-height: 1.5; }
+  /* The boards list on a phone is in boards.css, after the grid it changes. */
+}
 
-  .project-rooms a { min-height: 44px; }
-  .project-status { padding-inline: 8px; }
-  .project-status > :first-child { min-height: 32px; gap: 4px; }
-  .project-status .truncate { white-space: normal; overflow: visible; }
-  .project-row .project-issue-title { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+/* == owner: S1 inbox == */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  /* The selection dock spans the panel on a phone, 8 px in from each side, above the safe area. */
+  .inbox-dock { padding-inline: 8px; }
+  .inbox-dock > .selection-bar { max-width: none; }
+  /* A group's count opens the rest: a 16 px face with a 44 px target. */
+  .inbox-group-toggle { position: relative; overflow: visible; min-height: 0; min-width: 0; }
+  .inbox-group-toggle::after { content: ''; position: absolute; top: 50%; left: 50%; width: 44px; height: 44px; translate: -50% -50%; }
+  /* The greeting band has no texture on a phone (5.2), so it needs room for its words only. */
+  [data-slot='inbox-greeting'] { height: auto; padding-top: 16px; }
+  [data-slot='inbox-greeting'][data-empty] { padding-top: 48px; }
+}
 
-  .issue-filters { flex-wrap: nowrap; gap: 8px; padding-inline: 12px; }
-  .issue-filters > .relative { min-width: 0; flex: 1; }
-  .issue-filters input { width: 100%; }
-  /* The search, one Filter button (the filters live in its sheet) and the view switch share a row. */
-  .issue-filters > .issue-filter-button { flex: 0 0 auto; }
-  /* As wide as the view it names, so "Work queue" is never cut short. */
-  .issue-filters > .phone-issue-view { flex: 0 0 auto; }
-  .issue-filters > span.text-muted-foreground { display: none; }
-  [data-header-actions] > .folder-filter { max-width: 132px; }
-  .issue-filter-sheet .folder-filter { width: 100%; }
-  /* The choices scroll; Clear and "Show N issues" stay in reach below them. */
-  [data-slot='sheet-content'].issue-filter-sheet { overflow-y: hidden; padding-bottom: 0; }
-  .issue-filter-body { min-height: 0; flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; margin-inline: -4px; padding-inline: 4px; }
-  .issue-filter-sheet [data-slot='sheet-footer'] { border-top: 1px solid var(--border); padding-top: 12px; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
-  .issue-group-header { height: auto; min-height: 48px; padding-inline: 12px; }
-  .phone-issue-group-header { min-height: 28px; }
-  .phone-add-issue, .phone-agent-run, .phone-fit-map { width: auto; gap: 4px; padding-inline: 8px; }
-  /* A single row-sized target lets metadata stay compact without tiny picker buttons. */
-  .phone-issue-row { display: flex; min-height: 64px; flex-direction: column; justify-content: center; gap: 2px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
-  .phone-issue-row:hover { background: var(--muted); }
-  .phone-issue-meta { display: flex; min-height: 18px; align-items: center; gap: 8px; font-size: var(--text-xs); color: var(--muted-foreground); }
-  .phone-list-title, .my-issue-row .issue-title, .inbox-title, .doc-library-title, .board-library-title, .agent-list-title, .history-list-title, .member-list-title, .search-result-title {
-    min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; white-space: normal; font-size: var(--text-base); font-weight: 500; line-height: 18px;
-  }
-  .issue-board { scroll-snap-type: x mandatory; scroll-padding-inline: 12px; overscroll-behavior-x: contain; }
-  .issue-board > section { scroll-snap-align: start; width: min(320px, calc(100vw - 48px)); }
-  .properties-sheet [data-slot='badge']:has(button) { min-height: 44px; padding-inline: 8px; }
-  .my-issue-row { display: grid; min-height: 64px; height: auto; grid-template-columns: 16px auto 16px minmax(0, 1fr); align-content: center; gap: 2px 8px; padding-block: 8px; }
-  .my-issue-row .issue-title { grid-column: 1 / -1; grid-row: 1; }
-  .my-issue-priority { grid-column: 1; grid-row: 2; }
-  .my-issue-key { grid-column: 2; grid-row: 2; width: auto; }
-  .my-issue-status { grid-column: 3; grid-row: 2; }
-  .my-issue-due { grid-column: 4; grid-row: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
-  .issue-activity-heading { flex-wrap: wrap; }
-  .issue-activity-heading time { flex-basis: 100%; margin-left: 28px; }
-  .inbox-title { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-  .inbox-row { min-height: 64px; align-items: center; gap: 8px; padding: 8px 12px; }
-  .inbox-row > button:first-of-type { min-height: 44px; display: flex; flex-direction: column; justify-content: center; }
-  .inbox-title { line-height: 18px; }
-  .inbox-meta { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .inbox-meta svg { display: inline; vertical-align: -2px; }
-  .inbox-preview { display: none; }
-  /* A group's toggle and its other items line up with the titles above them:
-     the row's 12px edge, the 24px tick box, the 28px avatar and two 8px gaps. */
-  .inbox-more { min-height: 44px; margin-top: -8px; padding: 0 12px 0 80px; }
-  .inbox-nested .inbox-row { padding-left: 80px; }
-  .doc-library-row { min-height: 64px; align-items: center; gap: 8px; padding: 8px 12px; }
-  .doc-library-excerpt { display: none; }
-  .doc-library-row .mt-1 { margin-top: 2px; }
-  .board-library { display: block; overflow: hidden; border-radius: 12px; background: var(--card); box-shadow: var(--shadow-raised); }
-  .board-library > li + li { border-top: 1px solid var(--border); }
-  .board-library-row { display: grid; min-height: 72px; grid-template-columns: minmax(0, 1fr) 56px; grid-template-rows: auto auto auto; align-content: center; gap: 2px 8px; border-radius: 0; padding: 8px 12px; box-shadow: none; transform: none; }
-  /* Beside every line (the title, the facts and a folder when it shows), so it is always level with the row's middle. */
-  .board-library-preview { grid-column: 2; grid-row: 1 / 4; align-self: center; width: 56px; height: 48px; margin: 0; }
-  .board-library-title { grid-column: 1; grid-row: 1; padding: 0; }
-  .board-library-meta { grid-column: 1; grid-row: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0; }
-  /* A row with a tick box keeps room for it on the left (KOB-146), with the row's 8px gap between it and what follows.
-     A page's box and icon share one line, a one-line row's middle (32px), so both stay by the title on a taller row
-     and on a page with child pages under it. A board row holds nothing nested, so its box is centred on the row,
-     level with the preview. */
-  .doc-select, .board-select { left: 12px; translate: 0 -50%; }
-  .doc-select { top: 32px; }
-  .board-select { top: 50%; }
-  .doc-library-row > :first-child { align-self: flex-start; height: 48px; margin-top: 0; align-items: center; }
-  li:has(> .doc-select) > .doc-library-row, li:has(> .board-select) > .board-library-row { padding-left: 44px; }
-  .search-result { display: grid; grid-template-columns: 16px minmax(0, 1fr); min-height: 56px; align-content: center; gap: 2px 8px; padding-block: 8px; }
-  .search-result > svg { grid-column: 1; grid-row: 1 / 3; align-self: center; }
-  .search-result-title { grid-column: 2; grid-row: 1; }
-  .search-result-meta { grid-column: 2; grid-row: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .agent-list-row, .member-list-row { min-height: 64px; gap: 8px; padding-block: 8px; }
-  .agent-run-row > div:first-child { min-height: 64px; }
-  .member-list-role { display: none; }
-  .member-role-inline { display: inline; }
-  .history-list-row { min-height: 64px; display: flex; align-items: center; padding-block: 8px; }
-
+/* == owner: S3 knowledge (library rows and the editor) == */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   .bn-container, .bn-block-group, .bn-block-outer, .bn-block, .bn-block-content { min-width: 0; max-width: 100%; }
-  .bn-container .bn-editor { padding-inline: 12px; }
+  .bn-container .bn-editor { padding-inline: 16px; }
   .bn-container [data-content-type='heading'] [contenteditable='true'] { font-size: inherit !important; }
-  .bn-container .tableWrapper { max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border: 1px solid var(--border); border-radius: 8px; }
+  .bn-container .tableWrapper { max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border: 1px solid var(--border); border-radius: var(--radius-lg); }
   .bn-container .tableWrapper::before { content: 'Swipe to view table →'; display: block; position: sticky; left: 0; padding: 8px; font-size: var(--text-xs); color: var(--muted-foreground); }
   .bn-container table { min-width: 640px; }
   .bn-suggestion-menu, .bn-toolbar { max-width: calc(100vw - 24px) !important; max-height: calc(var(--visual-h, 100dvh) * 0.5); overflow: auto; }
@@ -258,25 +350,69 @@
   :root[data-keyboard] .document-editor { padding-bottom: calc(var(--doc-keyboard-space, 0px) + 16px); }
   .bn-suggestion-menu-item[role="option"] { min-height: 44px; }
   .bn-suggestion-menu-item [data-position="right"] { display: none; }
+  .bn-suggestion-menu [role="option"] { min-height: 44px; }
+}
+
+/* == owner: 2f command (the command menu and its search results) == */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  /* The command menu is a full-screen sheet on a phone (spec 4.5): no radius, no footer of keys to press. */
+  [data-slot='command-dialog'] {
+    top: var(--visual-top, 0px);
+    left: 0;
+    translate: none;
+    width: 100vw;
+    max-width: none;
+    height: var(--visual-h, 100dvh);
+    max-height: none;
+    border-radius: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  [data-slot='command-dialog'] [data-slot='command'] { border-radius: 0 !important; }
+  [data-slot='command-dialog'] [data-slot='command-input-wrapper'] { height: 52px; padding: 0 16px; }
+  [data-slot='command-dialog'] [data-slot='command-list'] { flex: 1; max-height: none; }
+  /* Rows grow with their content: a result's title may take two lines over its context (the phone list rule). */
+  [data-slot='command-dialog'] [data-slot='command-item'] { min-height: 44px; height: auto; }
+  [data-slot='command-dialog'] [data-slot='command-item'].search-result { min-height: 60px; column-gap: 12px; }
+  /* No Escape key on a phone, and the sheet covers the overlay: Cancel closes it. */
+  [data-slot='command-close'] { display: inline-flex; margin-right: -4px; }
+  [data-slot='command-dialog'] [data-slot='command-shortcut'], [data-slot='command-dialog'] [data-slot='command-footer'] { display: none; }
+  /* The chip's remove button keeps its 24 px face; a 44 px square takes the touch. */
+  [data-slot='command-chip'] button { position: relative; min-width: 24px; min-height: 24px; }
+  [data-slot='command-chip'] button::after { content: ''; position: absolute; top: 50%; left: 50%; width: 44px; height: 44px; translate: -50% -50%; }
+  .search-result { display: grid; grid-template-columns: 16px minmax(0, 1fr); min-height: 56px; align-content: center; gap: 2px 8px; padding-block: 8px; }
+  .search-result > svg { grid-column: 1; grid-row: 1 / 3; align-self: center; }
+  .search-result-title { grid-column: 2; grid-row: 1; }
+  .search-result-meta { grid-column: 2; grid-row: 2; margin-left: 0; justify-self: start; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+
+/* == owner: S6 agents == */
+/* Agents, Connections and Dev mode are ListRows and dialogs: their phone heights come from the 2b section. */
+
+/* == owner: S7 history == */
+/* History's sessions, hits and messages are ListRows and plain blocks: their phone heights come from the 2b section. */
+
+/* == owner: S10 signed out and first run == */
+/* The frame around the app on a phone: the chrome to the edges, the column clear of the notch and the home bar. A code
+   fills the column, each slot sharing it, so eight slots fit at 360 px. Links under a form (.auth-links) keep a 44 px
+   target; a link inside a sentence is exempt, as WCAG allows. */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   .cn-input-otp { width: 100%; gap: 8px; justify-content: center; }
   [data-slot='input-otp-group'] { min-width: 0; flex: 1; }
-  [data-slot='input-otp-slot'] { width: 25%; min-width: 0; height: 48px; }
+  [data-slot='input-otp-slot'] { flex: 1 1 0; width: auto; min-width: 0; height: 48px; }
   [data-slot='input-otp-separator'] { width: 8px; }
-  .auth-frame { padding: calc(72px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
-  .auth-home { min-height: 44px; top: env(safe-area-inset-top); left: max(20px, env(safe-area-inset-left)); }
-  .auth-frame a { display: inline-flex; min-width: 44px; min-height: 44px; align-items: center; justify-content: center; }
-  .auth-frame p:has(> a) { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 4px; }
+  .auth-frame > main { padding: calc(64px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+  .auth-links { flex-wrap: wrap; column-gap: 8px; }
+  .auth-links > a, .auth-links > button { display: inline-flex; min-width: 44px; min-height: 44px; align-items: center; justify-content: center; }
+}
+
+/* == owner: landing (out of the overhaul's scope) == */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   .landing { padding-inline: env(safe-area-inset-left) env(safe-area-inset-right); padding-bottom: env(safe-area-inset-bottom); }
   .landing header { padding-top: env(safe-area-inset-top); }
   .landing header a, .landing .l-btn, .landing .l-badge { min-width: 44px; min-height: 44px; }
 }
 
-@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
-  [data-slot="dialog-content"] .grid-cols-2 { grid-template-columns: minmax(0, 1fr); }
-  [data-slot="dialog-content"] [data-slot="dialog-footer"] { flex-wrap: wrap; }
-  .bn-suggestion-menu [role="option"] { min-height: 44px; }
-}
-
+/* == owner: W4 databases == */
 /* Database timelines and document embeds keep scrolling inside their view. */
 @media (max-width: 640px) {
   .db-timeline-layout { flex-direction: column; }
@@ -293,7 +429,6 @@
   .db-linked-view .db-timeline-scroll { height: 300px; }
   .db-linked-view .db-grid { min-height: 220px; }
   .db-linked-picker input, .db-linked-picker select { min-height: 44px; }
-  .db-view-tabs button { min-height: 44px; }
   .db-controls fieldset > div > div { flex-wrap: wrap; }
   .db-controls input { min-width: 0; }
 }
