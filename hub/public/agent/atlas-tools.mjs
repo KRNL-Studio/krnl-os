@@ -197,7 +197,7 @@ const tools = [
     icon: { type: 'string', maxLength: 64, description: 'An emoji.' },
     pinned: { type: 'boolean', description: 'Show it in the sidebar. Default false.' },
     project: { type: 'string' }, folder: { type: 'string' },
-    doc: { type: 'string', description: 'A doc ID to embed the page in, instead of a project or folder; it takes the doc\'s place.' },
+    doc: { type: 'string', description: 'A doc ID to put the page in, instead of a project or folder: it takes the doc\'s place, and an appPage block showing it is added at the end of the doc. Needs edit access to the doc.' },
   }, ['spec']),
   T('ui_page_update', 'Change a page: its spec, title, icon, slug or pinned. Give expected_version from ui_page_get; a page changed since is refused with its current version, so read it again.', {
     page: { type: 'string', description: 'Page ID or slug, from ui_page_list.' },
@@ -461,7 +461,7 @@ const tools = [
   }, ['message', 'member']),
   T('docs', 'List docs in a project (or the workspace\'s own with no project), optionally in one folder.', { project: { type: 'string' }, folder: { type: 'string' } }),
   T('doc_read', 'Read live document content and revision/baseVersion for safe editing. Set format blocks to preserve rich block kinds and IDs.', { id: { type: 'string' }, project: { type: 'string' }, format: { type: 'string', enum: ['markdown','blocks'] } }, ['id']),
-  T('doc_write', 'Write live Markdown or exact rich blocks. Keep databaseView blocks or atlas-database-view fences to retain embedded views. Add a databaseView block with props {databaseId,viewId,config:JSON-stringified view settings}; source view access is required. Set create true with title to create a separate new page in any size library; this never edits a matching title and cannot include id or version guards. For updates, read first and use the document ID; replacement requires expectedRevision or baseVersion. mode "append" adds to the live content. Every accepted edit advances revision; same-author edits share one history snapshot within a fixed 10-minute window. Omitted create uses legacy title lookup and refuses incomplete or ambiguous matches.', {
+  T('doc_write', 'Write live Markdown or exact rich blocks. Keep databaseView blocks or atlas-database-view fences to retain embedded views. Add a databaseView block with props {databaseId,viewId,config:JSON-stringified view settings}; source view access is required. Show an App Page with an appPage block, props {pageId} (add blockId for one block the page lets you embed), or a stored widget with props {widgetId,bindings:JSON-stringified bindings keyed by its reads}; each reader sees it as far as they can read the page and its data. Set create true with title to create a separate new page in any size library; this never edits a matching title and cannot include id or version guards. For updates, read first and use the document ID; replacement requires expectedRevision or baseVersion. mode "append" adds to the live content. Every accepted edit advances revision; same-author edits share one history snapshot within a fixed 10-minute window. Omitted create uses legacy title lookup and refuses incomplete or ambiguous matches.', {
     id: { type: 'string', description: 'Doc id, or omit and give title.' },
     title: { type: 'string' },
     create: { type: 'boolean', description: 'Create a separate new page, even when another page has the same title. Requires title; omit id and version guards.' },

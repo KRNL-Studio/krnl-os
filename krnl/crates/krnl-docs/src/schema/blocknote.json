@@ -410,6 +410,32 @@
      "values": null
     }
    }
+  },
+  "appPage": {
+   "type": "appPage",
+   "content": "none",
+   "propSchema": {
+    "pageId": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "blockId": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "widgetId": {
+     "default": "",
+     "type": null,
+     "values": null
+    },
+    "bindings": {
+     "default": "{}",
+     "type": null,
+     "values": null
+    }
+   }
   }
  },
  "inline": {

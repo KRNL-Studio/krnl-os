@@ -3,6 +3,7 @@ import { useMutation, useQuery } from 'convex/react';
 import { matchPath, useLocation, useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import {
+  AppWindow,
   Bot,
   CircleDot,
   FileText,
@@ -38,6 +39,9 @@ import { keyLabel, sequenceOf, type ShortcutId } from '@/lib/shortcuts';
 import { errorText } from '@/lib/errors';
 import { useSidebar } from '@/components/ui/sidebar';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { appPagePlaces } from '@/appPages/places';
+import { useHasAppPages } from '@/appPages/available';
+import { searchHref, type SearchHit } from './searchHref';
 import {
   Command,
   CommandChip,
@@ -64,7 +68,7 @@ import { useRegisteredSuggestions, type CommandSuggestion } from './commandSugge
 const NewIssueDialog = lazy(() => import('@/issues/NewIssue').then((m) => ({ default: m.NewIssueDialog })));
 
 /** A project's pages the menu offers when you type: the ones the sidebar lists under a project. */
-const PROJECT_PAGES = new Set(['chat', 'issues', 'docs', 'boards']);
+const PROJECT_PAGES = new Set(['chat', 'issues', 'docs', 'boards', 'apps']);
 /** Records of one kind shown while typing (spec 4.5). */
 const PER_GROUP = 6;
 const SUGGESTIONS = 4;
@@ -79,6 +83,7 @@ const KINDS = [
   { kind: 'board', heading: 'Boards', icon: Waypoints },
   { kind: 'folder', heading: 'Folders', icon: Folder },
   { kind: 'message', heading: 'Messages', icon: MessageSquare },
+  { kind: 'app', heading: 'App pages', icon: AppWindow },
 ] as const;
 
 const THEMES = [
@@ -142,13 +147,14 @@ type MenuProps = {
   onOpenChange: (o: boolean) => void;
   onNewProject: () => void;
   onInvite: () => void;
+  onNewAppPage: () => void;
 };
 
 /**
  * The command menu (docs/design/kernel-ui-spec.md 4.5), and the keys that work from anywhere in a workspace: G then a
  * letter goes to a page, C makes an issue and N a doc when the page on screen has not taken the key.
  */
-export function CommandMenu({ open, onOpenChange, onNewProject, onInvite }: MenuProps) {
+export function CommandMenu({ open, onOpenChange, onNewProject, onInvite, onNewAppPage }: MenuProps) {
   const w = useWorkspace();
   const navigate = useNavigate();
   const { pathname } = useLocation();
@@ -260,6 +266,7 @@ export function CommandMenu({ open, onOpenChange, onNewProject, onInvite }: Menu
     close: () => onOpenChange(false),
     onNewProject,
     onInvite,
+    onNewAppPage,
   };
 
   return (
@@ -303,6 +310,7 @@ type Menu = {
   close: () => void;
   onNewProject: () => void;
   onInvite: () => void;
+  onNewAppPage: () => void;
 };
 
 function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
@@ -330,7 +338,7 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
   const typing = q.trim().length > 0;
   const searchable = page === 'root' && debounced.trim().length >= 2;
   const found = useQuery(api.search.all, searchable ? { workspaceId: w.workspace._id, q: debounced } : 'skip');
-  const hits = (found ?? []).filter((h) => !scope || h.projectId === scope.project._id);
+  const hits = ((found ?? []) as SearchHit[]).filter((h) => !scope || h.projectId === scope.project._id);
   const searching = page === 'root' && q.trim().length >= 2 && (debounced !== q || found === undefined);
   // Records arrive after cmdk has picked its first row from what was there. When they come, the first record is
   // the current row, so Enter opens what the search found rather than a page that also matched.
@@ -342,16 +350,7 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
     if (first) setSelected(`${first.kind}:${first.id}`);
   }
 
-  const hrefOf = (h: (typeof hits)[number]) => {
-    if (h.url) return h.url;
-    // A workspace-level doc, board or message has no project: its routes sit directly under the workspace.
-    const at = h.projectId ? `${base}/p/${h.projectId}` : base;
-    if (h.kind === 'issue') return `${at}/issues/${h.id}`;
-    if (h.kind === 'doc') return `${at}/docs/${h.id}`;
-    if (h.kind === 'board') return `${at}/boards/${h.id}`;
-    if (h.kind === 'folder') return `${at}/f/${h.id}`;
-    return `${at}/chat/${h.channelId}?m=${h.threadId}`;
-  };
+  const hrefOf = (h: SearchHit) => searchHref(base, h);
 
   const run = (fn: () => unknown) => () => {
     m.close();
@@ -362,7 +361,10 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
     setPage(next);
     setQ('');
   };
-  const { onNewProject, onInvite } = m;
+  const { onNewProject, onInvite, onNewAppPage } = m;
+  // App Pages are offered on a backend that has them, to whoever can make one somewhere.
+  const hasAppPages = useHasAppPages();
+  const canAppPage = hasAppPages && appPagePlaces(w).length > 0;
   const setIssueIn = m.newIssueIn;
   const docHome = m.canDoc;
   const boardHome = m.canBoard;
@@ -373,7 +375,7 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
   const suggestions: CommandSuggestion[] = [...registered];
   if (current) {
     const root = `${base}/p/${current.project._id}`;
-    for (const t of projectPages(root, current.perms)) {
+    for (const t of projectPages(root, current.perms, hasAppPages)) {
       if (!t.show || !PROJECT_PAGES.has(t.key) || pathname.startsWith(t.to)) continue;
       suggestions.push({ id: `here:${t.key}`, label: t.label, meta: current.project.name, icon: t.icon, onSelect: () => navigate(t.to) });
     }
@@ -507,6 +509,12 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
               <CommandLabel>New board</CommandLabel>
             </CommandItem>
           )}
+          {canAppPage && (
+            <CommandItem value="New app page" keywords={['create', 'dashboard', 'tracker']} onSelect={run(onNewAppPage)}>
+              <AppWindow />
+              <CommandLabel>New app page</CommandLabel>
+            </CommandItem>
+          )}
           {w.me.role !== 'guest' && (
             <CommandItem value="New project" keywords={['create']} onSelect={run(onNewProject)}>
               <Plus />
@@ -566,7 +574,7 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
                 </CommandItem>,
                 // A project's own pages only while typing ("launch iss"), so the empty menu lists each project once.
                 ...(typing
-                  ? projectPages(root, perms)
+                  ? projectPages(root, perms, hasAppPages)
                       .filter((t) => t.show && PROJECT_PAGES.has(t.key))
                       .map((t) => (
                         <CommandItem key={`${project._id}:${t.key}`} value={`${project.name} ${t.label}`} onSelect={go(t.to)}>

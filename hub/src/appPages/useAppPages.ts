@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { knowledgePages, listAppPages, type AppPageSummary } from './core';
+import { knowledgePages, listAppPages, listTemplates, type AppPageSummary } from './core';
 import { useOptionalQuery } from './useOptionalQuery';
 
 const NONE: AppPageSummary[] = [];
@@ -21,9 +21,9 @@ export function useAppPages(
 }
 
 /**
- * Whether this backend has App Pages: the core does, the legacy hosted backend does not. False while it is being
- * asked, so nothing that leads to App Pages shows before it can work.
+ * Whether this backend has App Pages: the core does, the legacy hosted backend does not. False while it is
+ * being asked, so nothing that makes an App Page shows before it can work.
  */
 export function useAppPagesAvailable(workspaceId: string | undefined): boolean {
-  return useOptionalQuery(listAppPages, workspaceId ? { workspaceId } : 'skip').status === 'ok';
+  return useOptionalQuery(listTemplates, workspaceId ? { workspaceId } : 'skip').status === 'ok';
 }

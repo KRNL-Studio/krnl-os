@@ -1,5 +1,5 @@
 /* eslint-disable react-refresh/only-export-components -- BlockNote registers the component through the exported schema. */
-import { createContext, useContext, useState } from 'react';
+import { useContext, useState } from 'react';
 import { BlockNoteSchema, BlockNoteEditor, defaultBlockSpecs, defaultInlineContentSpecs } from '@blocknote/core';
 import { createReactBlockSpec, type ReactCustomBlockRenderProps } from '@blocknote/react';
 import { useConvex, useQuery } from 'convex/react';
@@ -9,6 +9,8 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { databaseBlockConfig } from '../../shared/databaseBlock';
 import type { ViewConfig } from '../../shared/databases';
+import { appPage } from './appPageBlock';
+import { DatabaseBlockContext } from './blockContext';
 import { LinkedViewBoundary } from './LinkedViewBoundary';
 import { mention } from './mention';
 import { ViewSkeleton } from '@/databases/ViewSkeleton';
@@ -22,11 +24,7 @@ import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
 import '@/databases/record.css';
 
-export const DatabaseBlockContext = createContext<{
-  docId: Id<'docs'>;
-  workspaceId: Id<'workspaces'>;
-  editable: boolean;
-} | null>(null);
+export { DatabaseBlockContext };
 
 /** The block's props. An empty `databaseId` and `viewId` is the unconfigured placeholder. */
 export type DatabaseBlockProps = {
@@ -360,7 +358,7 @@ const databaseView = createReactBlockSpec(databaseBlockConfig, {
   ),
 })();
 export const atlasDocumentSchema = BlockNoteSchema.create({
-  blockSpecs: { ...defaultBlockSpecs, databaseView },
+  blockSpecs: { ...defaultBlockSpecs, databaseView, appPage },
   inlineContentSpecs: { ...defaultInlineContentSpecs, mention },
 });
 // The sync/view libraries accept arbitrary schemas; avoid propagating the full schema type across their boundary.

@@ -1,18 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { useNavigate, useParams } from 'react-router';
 import { Ellipsis, AppWindow, Pin, PinOff, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
-import {
-  IntelligentUiPage,
-  checkUiPageSpec,
-  repairBinding,
-  type BindingRepair,
-  type UiAction,
-  type UiWidgetDefinitionV1,
-} from '@/components/intelligent-ui';
+import { checkUiPageSpec } from '@/components/intelligent-ui';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -23,7 +14,6 @@ import {
 } from '@/components/ui/dropdown-menu';
 import type { Crumb } from '@/components/ui/breadcrumb';
 import { Empty } from '@/components/ui/empty';
-import { Skeleton } from '@/components/ui/skeleton';
 import { Hint } from '@/components/Hint';
 import { TitleField } from '@/components/TitleField';
 import { composing } from '@/lib/keys';
@@ -32,8 +22,8 @@ import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace, type WorkspaceData } from '@/shell/workspace';
 import { confirmAction } from '@/lib/confirm';
 import { errorText } from '@/lib/errors';
-import { databaseIdsOf, getAppPage, removeAppPage, updateAppPage, type AppPage } from './core';
-import { LiveDatabases } from './liveData';
+import { AppPageBody } from './AppPageBody';
+import { getAppPage, removeAppPage, updateAppPage, type AppPage } from './core';
 import { useOptionalQuery } from './useOptionalQuery';
 
 /** The longest title the core keeps (ui_pages.rs TITLE_MAX). */
@@ -88,48 +78,10 @@ function Loaded({ page }: { page: AppPage }) {
   const navigate = useNavigate();
   const update = useMutation(updateAppPage);
   const remove = useMutation(removeAppPage);
-  const addRows = useMutation(api.databases.rowsAdd);
-  const updateRows = useMutation(api.databases.rowsUpdate);
-  const databaseIds = useMemo(() => databaseIdsOf(page.spec), [page.spec]);
   const checked = useMemo(() => checkUiPageSpec(page.spec), [page.spec]);
   const description = checked.ok ? checked.value.description : undefined;
-  const widgets = useMemo(
-    () => page.widgets.filter((d): d is UiWidgetDefinitionV1 => typeof d.htmlBundle === 'string'),
-    [page.widgets],
-  );
   // The page is read live, so a save names the version it was made against, even after a change elsewhere.
   const version = page.version;
-
-  const execute = useCallback(
-    async (action: UiAction) => {
-      if (action.type === 'open_url') {
-        if (action.url.startsWith('/')) navigate(action.url);
-        else window.open(action.url, '_blank', 'noopener,noreferrer');
-        return;
-      }
-      if (action.type === 'db_row_create')
-        await addRows({ databaseId: action.databaseId as Id<'databases'>, rows: [action.values ?? {}] });
-      else
-        await updateRows({
-          databaseId: action.databaseId as Id<'databases'>,
-          edits: [{ rowId: action.rowId as Id<'databaseRows'>, values: action.values }],
-        });
-    },
-    [addRows, updateRows, navigate],
-  );
-
-  const repair = useCallback(
-    (fix: BindingRepair) => {
-      if (!checked.ok) return;
-      const spec = repairBinding(checked.value, fix);
-      if (!spec) return void toast.error('That property cannot go there.');
-      update({ pageId: page._id, expectedVersion: version, spec }).then(
-        () => toast.success('Binding repaired'),
-        (e) => toast.error(errorText(e)),
-      );
-    },
-    [checked, update, page._id, version],
-  );
 
   const setPinned = (pinned: boolean) =>
     update({ pageId: page._id, expectedVersion: version, pinned }).catch((e) => toast.error(errorText(e)));
@@ -205,43 +157,7 @@ function Loaded({ page }: { page: AppPage }) {
               {description && <p className="mt-1 text-sm text-muted-foreground">{description}</p>}
             </div>
           </div>
-          <LiveDatabases workspaceId={page.workspaceId} databaseIds={databaseIds}>
-            {(data) =>
-              data.loading ? (
-                <div aria-busy aria-label="Reading this page's data" className="space-y-3">
-                  <Skeleton className="h-24 w-full" />
-                  <Skeleton className="h-48 w-full" />
-                </div>
-              ) : (
-                <>
-                  {data.truncated.map((t) => (
-                    <p key={t.name} className="text-sm text-muted-foreground">
-                      {t.name} has {t.total.toLocaleString('en-IN')} rows. This page reads the first 5,000, so its
-                      totals count those only.
-                    </p>
-                  ))}
-                  {/* A database that could not be read may still be there: its blocks would wrongly say it
-                    was deleted and offer to rebind them, so the page waits for it instead. */}
-                  {data.failures.length ? (
-                    data.failures.map((message, i) => (
-                      <p key={i} role="alert" className="text-sm text-destructive">
-                        This page's data could not be read: {message}
-                      </p>
-                    ))
-                  ) : (
-                    <IntelligentUiPage
-                      spec={page.spec}
-                      hideHeader
-                      data={data.source}
-                      widgets={widgets}
-                      onExecuteAction={page.canEdit ? execute : undefined}
-                      onRepairBinding={page.canEdit ? repair : undefined}
-                    />
-                  )}
-                </>
-              )
-            }
-          </LiveDatabases>
+          <AppPageBody page={page} />
         </div>
       </PageBody>
     </>

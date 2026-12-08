@@ -1,5 +1,6 @@
 import { useParams } from 'react-router';
-import { AppWindow, Pin } from 'lucide-react';
+import { AppWindow, Pin, Plus } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { Empty } from '@/components/ui/empty';
 import { List, ListGroup, ListRow } from '@/components/ui/list-row';
 import { ListSkeleton } from '@/components/ui/skeleton';
@@ -8,7 +9,8 @@ import { Updated, LEAD, TRAIL } from '@/knowledge/rows';
 import { errorText } from '@/lib/errors';
 import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
-import { useWorkspace } from '@/shell/workspace';
+import { useShellActions, useWorkspace } from '@/shell/workspace';
+import { appPagePlaces } from './places';
 import { appPageUrl, knowledgePages, listAppPages, type AppPageSummary } from './core';
 import { useAppPages } from './useAppPages';
 import { useOptionalQuery } from './useOptionalQuery';
@@ -23,9 +25,23 @@ export function AppPagesPage() {
   const result = useOptionalQuery(listAppPages, { workspaceId: w.workspace._id, ...(projectId ? { projectId } : {}) });
   const late = useSkeletonDelay(result.status === 'loading');
   const pages = result.status === 'ok' ? knowledgePages(result.value) : [];
+  const { newAppPage } = useShellActions();
+  // Made here, in this project, by whoever may edit its docs.
+  const canMake = result.status === 'ok' && appPagePlaces(w).some((p) => p.value === (projectId ?? ''));
+  const make = () => newAppPage(projectId ? { projectId } : {});
   return (
     <>
-      <PageHeader trail={[homeCrumb(w, projectId), { label: 'Apps' }]} />
+      <PageHeader
+        trail={[homeCrumb(w, projectId), { label: 'Apps' }]}
+        actions={
+          canMake && (
+            <Button size="sm" variant="ghost" onClick={make}>
+              <Plus />
+              New app page
+            </Button>
+          )
+        }
+      />
       <PageBody width="list">
         {result.status === 'loading' ? (
           late ? (
@@ -38,7 +54,11 @@ export function AppPagesPage() {
         ) : pages.length ? (
           <AppPagesList pages={pages} label="App pages" />
         ) : (
-          <Empty line="No app pages yet" hint="An agent makes one when you ask it for a dashboard or tracker here." />
+          <Empty
+            line="No app pages yet"
+            hint="An agent makes one when you ask it for a dashboard or tracker here."
+            action={canMake ? { label: 'New app page', icon: Plus, onClick: make } : undefined}
+          />
         )}
       </PageBody>
     </>

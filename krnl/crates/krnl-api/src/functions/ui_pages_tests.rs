@@ -4553,3 +4553,161 @@ fn choice_labels_keep_their_inner_spacing() {
     let e = f.w.call(&f.key, BOT, "db_rows_update", json!({ "database": db, "edits": [edit] }));
     assert_eq!(code_and_message(e.unwrap_err()).0, "bad_request");
 }
+
+/// A doc in the project with live content, made as the editor makes one.
+fn live_doc(f: &Fixture, title: &str) -> String {
+    let doc = f.w.ui("docs:create", json!({ "workspaceId": f.s.ws, "projectId": f.p, "title": title }));
+    for job in crate::scheduler::run_due(&f.w.app, super::now_ms() + 1.0).unwrap().actions {
+        job.join().unwrap();
+    }
+    doc.as_str().unwrap().to_owned()
+}
+
+/// The doc's live blocks.
+fn doc_blocks(f: &Fixture, doc: &str) -> Vec<Value> {
+    f.w.app
+        .store
+        .read(|r| {
+            let live = super::prosemirror::live_document(r, doc)?;
+            Ok(krnl_docs::document::document_blocks(&live.doc)?)
+        })
+        .unwrap()
+}
+
+// An agent that makes a page for a doc sees it in that doc at once: the page and its block land in one write,
+// the block names the page and nothing else about it, and the doc's Markdown carries it whole.
+#[test]
+fn an_agent_puts_a_page_in_a_doc_and_the_doc_shows_it() {
+    let f = Fixture::new("ui-pages-in-doc");
+    let db = ledger(&f.w, &f.s, Some(&f.p));
+    let doc = live_doc(&f, "Spend notes");
+    let before = doc_blocks(&f, &doc).len();
+    let made = f.agent("ui_page_create", json!({ "spec": spec(&db), "doc": doc, "title": "Spend in notes" }));
+    let page = made["id"].as_str().unwrap();
+    assert_eq!(made["doc"]["id"], json!(doc));
+    assert!(made["doc"]["revision"].as_i64().unwrap() >= 1, "{made}");
+
+    let blocks = doc_blocks(&f, &doc);
+    assert_eq!(blocks.len(), before + 1, "{blocks:?}");
+    let last = blocks.last().unwrap();
+    assert_eq!(last["type"], "appPage");
+    assert_eq!(
+        last["props"],
+        json!({ "pageId": page, "blockId": "", "widgetId": "", "bindings": "{}" }),
+        "the block names the page and nothing else about it"
+    );
+    let got = f.w.ui("uiPages:get", json!({ "pageId": page }));
+    assert_eq!(got["embeddedInDocId"], json!(doc));
+    // Priya reads the doc, so she reads the page in it.
+    assert_eq!(get_as(&f, &f.priya, &json!(page))["title"], "Spend in notes");
+
+    // Markdown keeps the block whole, so a doc written back from it keeps showing the page.
+    let markdown =
+        f.w.app
+            .store
+            .read(|r| {
+                let live = super::prosemirror::live_document(r, &doc)?;
+                Ok(krnl_docs::document::document_markdown(&live.doc)?)
+            })
+            .unwrap();
+    assert!(markdown.contains("```atlas-block") && markdown.contains(page), "{markdown}");
+    let back = krnl_docs::blocknote::markdown_to_blocks(&markdown).unwrap();
+    assert!(back.iter().any(|b| b["type"] == "appPage" && b["props"]["pageId"] == json!(page)), "{back:?}");
+
+    // A doc the agent cannot reach gets neither the page nor a block.
+    let elsewhere = f.w.studio("Elsewhere");
+    let theirs = f.w.put(Table::Docs, json!({ "workspaceId": elsewhere.ws, "title": "Theirs", "archived": false }));
+    let pages = pages_count(&f.w);
+    let Reply::Refused { code, .. } =
+        f.w.dispatch(&f.key, BOT, "ui_page_create", json!({ "spec": spec(&db), "doc": theirs }))
+    else {
+        panic!("a doc in another workspace was written")
+    };
+    assert_eq!(code, "not_found");
+    assert_eq!(pages_count(&f.w), pages, "nothing was made");
+}
+
+fn search(f: &Fixture, who: &Identity, a: Value) -> Vec<String> {
+    let mut a = a;
+    a["workspaceId"] = json!(f.s.ws);
+    let hits = f.w.ui_as(who, "uiPages:search", a).unwrap();
+    assert!(hits.as_array().unwrap().iter().all(|h| h.get("spec").is_none()), "a search never gives a spec");
+    hits.as_array().unwrap().iter().map(|h| h["title"].as_str().unwrap().to_owned()).collect()
+}
+
+// Search finds App Pages by title as Knowledge lists them: not one archived, not one inside a doc (it is found
+// with its doc), not one in a folder or project the reader cannot open. Pages they cannot see never use up the
+// limit, and the command menu's search gives them as their own kind.
+#[test]
+fn search_finds_pages_by_title_as_knowledge_lists_them() {
+    let f = Fixture::new("ui-pages-search");
+    let db = ledger(&f.w, &f.s, Some(&f.p));
+    let open = create(&f.w, &f.s, json!({ "spec": spec(&db), "projectId": f.p, "title": "Monthly Spend" }));
+    create(&f.w, &f.s, json!({ "spec": spec(&db), "projectId": f.p, "title": "Hiring plan" }));
+    let secret = owners_folder(&f, "Board only");
+    create(&f.w, &f.s, json!({ "spec": spec(&db), "projectId": f.p, "folderId": secret, "title": "Spend by person" }));
+    let gone = create(&f.w, &f.s, json!({ "spec": spec(&db), "projectId": f.p, "title": "Old spend" }));
+    f.w.ui("uiPages:remove", json!({ "pageId": gone["id"] }));
+    let doc = live_doc(&f, "Notes");
+    create(&f.w, &f.s, json!({ "spec": spec(&db), "embeddedInDocId": doc, "title": "Spend in notes" }));
+    let hidden = f.w.project(&f.s, "Hidden");
+    let ws = f.s.ws.clone();
+    f.w.app
+        .store
+        .write(|w| {
+            for i in 0..30 {
+                let row = json!({ "workspaceId": ws, "projectId": hidden, "title": format!("Spend hidden {i}"),
+                                  "spec": {}, "version": 1, "archived": false });
+                w.insert(Table::UiPages, super::fields(row))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(search(&f, &f.priya, json!({ "q": "SPEND" })), ["Monthly Spend"]);
+    assert_eq!(search(&f, &f.priya, json!({ "q": "spend", "projectId": f.p })), ["Monthly Spend"]);
+    assert_eq!(search(&f, &f.priya, json!({ "q": "spend", "projectId": hidden })), Vec::<String>::new());
+    assert_eq!(search(&f, &f.priya, json!({ "q": "  " })), Vec::<String>::new());
+    let mine = search(&f, &f.w.app.identity, json!({ "q": "spend", "projectId": f.p }));
+    assert_eq!(mine, ["Spend by person", "Monthly Spend"], "newest first, the folder's page for the owner");
+
+    let hits = f.w.ui_as(&f.priya, "search:all", json!({ "workspaceId": f.s.ws, "q": "spend" })).unwrap();
+    let apps: Vec<&Value> = hits.as_array().unwrap().iter().filter(|h| h["kind"] == "app").collect();
+    assert_eq!(apps.len(), 1, "{hits}");
+    assert_eq!(
+        (&apps[0]["id"], &apps[0]["title"], &apps[0]["projectId"], &apps[0]["sub"]),
+        (&open["id"], &json!("Monthly Spend"), &json!(f.p), &json!("KRNL OS Build"))
+    );
+    // Someone outside the workspace finds nothing.
+    let stranger = Identity { token_identifier: "test|stranger".into(), name: "Stranger".into(), email: String::new() };
+    f.w.ui_as(&stranger, "users:ensure", json!({})).unwrap();
+    assert_eq!(
+        f.w.ui_as(&stranger, "uiPages:search", json!({ "workspaceId": f.s.ws, "q": "spend" })).unwrap(),
+        json!([])
+    );
+}
+
+// The UI lists what it can install: each built-in template once, at its latest version, by the name the install
+// takes.
+#[test]
+fn templates_are_listed_at_their_latest_version_by_the_name_an_install_takes() {
+    let f = Fixture::new("ui-templates-list");
+    let listed = f.w.ui("templates:list", json!({ "workspaceId": f.s.ws }));
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let burn = &listed[0];
+    assert_eq!(
+        (&burn["template"], &burn["key"], &burn["version"], &burn["name"], &burn["pages"], &burn["databases"]),
+        (&json!("burn-tracker@v3"), &json!("burn-tracker"), &json!(3), &json!("Burn tracker"), &json!(1), &json!(3))
+    );
+    assert!(burn["description"].as_str().is_some_and(|d| !d.is_empty()));
+    // Priya can list them, though she cannot install one.
+    assert_eq!(
+        f.w.ui_as(&f.priya, "templates:list", json!({ "workspaceId": f.s.ws })).unwrap().as_array().unwrap().len(),
+        1
+    );
+    let installed =
+        f.w.ui("templates:install", json!({ "workspaceId": f.s.ws, "projectId": f.p, "template": burn["template"] }));
+    assert_eq!(installed["template"], "burn-tracker@v3");
+    assert!(installed["pages"][0]["id"].is_string(), "{installed}");
+}

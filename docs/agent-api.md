@@ -608,7 +608,7 @@ Make a Knowledge App Page from a page spec (specVersion 1: a root stack/grid/sec
 | `pinned` | boolean | no | Show it in the sidebar. Default false. |
 | `project` | string | no |  |
 | `folder` | string | no |  |
-| `doc` | string | no | A doc ID to embed the page in, instead of a project or folder; it takes the doc's place. |
+| `doc` | string | no | A doc ID to put the page in, instead of a project or folder: it takes the doc's place, and an appPage block showing it is added at the end of the doc. Needs edit access to the doc. |
 
 ## ui_page_update
 
@@ -1369,7 +1369,7 @@ Read live document content and revision/baseVersion for safe editing. Set format
 
 ## doc_write
 
-Write live Markdown or exact rich blocks. Keep databaseView blocks or atlas-database-view fences to retain embedded views. Add a databaseView block with props {databaseId,viewId,config:JSON-stringified view settings}; source view access is required. Set create true with title to create a separate new page in any size library; this never edits a matching title and cannot include id or version guards. For updates, read first and use the document ID; replacement requires expectedRevision or baseVersion. mode "append" adds to the live content. Every accepted edit advances revision; same-author edits share one history snapshot within a fixed 10-minute window. Omitted create uses legacy title lookup and refuses incomplete or ambiguous matches.
+Write live Markdown or exact rich blocks. Keep databaseView blocks or atlas-database-view fences to retain embedded views. Add a databaseView block with props {databaseId,viewId,config:JSON-stringified view settings}; source view access is required. Show an App Page with an appPage block, props {pageId} (add blockId for one block the page lets you embed), or a stored widget with props {widgetId,bindings:JSON-stringified bindings keyed by its reads}; each reader sees it as far as they can read the page and its data. Set create true with title to create a separate new page in any size library; this never edits a matching title and cannot include id or version guards. For updates, read first and use the document ID; replacement requires expectedRevision or baseVersion. mode "append" adds to the live content. Every accepted edit advances revision; same-author edits share one history snapshot within a fixed 10-minute window. Omitted create uses legacy title lookup and refuses incomplete or ambiguous matches.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |

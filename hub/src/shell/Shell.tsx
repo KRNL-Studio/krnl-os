@@ -26,6 +26,7 @@ import {
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { PresenceProvider } from './presence';
+import { NewAppPageDialog, type AppPagePlace } from '@/appPages/NewAppPageDialog';
 import { AppPagesAvailableProvider } from '@/appPages/available';
 import {
   Sidebar,
@@ -149,6 +150,9 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+  const [appPage, setAppPage] = useState<AppPagePlace | null>(null);
+  // The palette makes a page in the project being looked at, as the Apps tab's own button does.
+  const here = /\/p\/([^/]+)/.exec(pathname)?.[1];
   useEffect(() => listenForDesktopMenu(
     () => { void navigate(`/w/${workspaceId}/settings`); },
     () => { if (!modalOpen()) setPaletteOpen(true); },
@@ -172,6 +176,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
         if (!local) setInvite(true);
       },
       openShortcuts: () => setShortcuts(true),
+      newAppPage: (place: AppPagePlace = {}) => setAppPage(place),
     }),
     [local],
   );
@@ -207,9 +212,11 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
             onOpenChange={setPaletteOpen}
             onNewProject={() => setNewProject(true)}
             onInvite={actions.invite}
+            onNewAppPage={() => setAppPage(here ? { projectId: here } : {})}
           />
         </SidebarProvider>
         <NewProjectDialog open={newProject} onOpenChange={setNewProject} />
+        <NewAppPageDialog open={!!appPage} onOpenChange={(o) => !o && setAppPage(null)} place={appPage ?? {}} />
         {!local && <InviteDialog open={invite} onOpenChange={setInvite} />}
         <ShortcutSheet open={shortcuts} onOpenChange={setShortcuts} />
         <Suspense fallback={null}>

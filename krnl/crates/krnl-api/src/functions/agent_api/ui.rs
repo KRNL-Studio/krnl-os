@@ -15,8 +15,8 @@ use crate::access::{access, Level};
 use crate::functions::knowledge::agent::knowledge_text;
 use crate::functions::str_of;
 use crate::functions::ui_pages::{
-    create_page, find_page, find_widget_row, list_pages, list_widgets, page_out, page_summary, save_widget,
-    update_page, widget_out, NewPage, PageChange, PageFilter, SaveWidget,
+    create_page, find_page, find_widget_row, list_pages, list_widgets, page_out, page_summary, place_in_doc,
+    save_widget, update_page, widget_out, NewPage, PageChange, PageFilter, SaveWidget,
 };
 use crate::functions::ui_templates::{install, Install};
 use crate::rpc::Ctx;
@@ -66,6 +66,7 @@ fn page_ref(a: &Args) -> AppResult<&str> {
 pub(super) fn ui_page_create(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let (project_id, folder_id) = filed(ctx, w, me, a)?;
     let spec = object(a, "spec", true)?.expect("required");
+    let doc = str(a, "doc", 64)?.map(str::to_owned);
     let page = create_page(
         ctx,
         w,
@@ -77,14 +78,18 @@ pub(super) fn ui_page_create(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verif
             title: str(a, "title", 400)?.map(str::to_owned),
             icon: str(a, "icon", 64)?.map(str::to_owned),
             pinned: flag(a, "pinned")?.unwrap_or(false),
-            embedded_in_doc_id: str(a, "doc", 64)?.map(str::to_owned),
+            embedded_in_doc_id: doc.clone(),
             spec,
             template: None,
         },
     )?;
-    Ok(plain(
-        json!({ "id": page["_id"], "slug": page.get("slug"), "version": page["version"], "title": page["title"] }),
-    ))
+    let mut out =
+        json!({ "id": page["_id"], "slug": page.get("slug"), "version": page["version"], "title": page["title"] });
+    // A page made for a doc is shown in it at once, at its end, in the same write: it lands whole or not at all.
+    if let Some(doc) = doc {
+        out["doc"] = json!({ "id": doc, "revision": place_in_doc(ctx, w, me, &doc, str_of(&page, "_id"))? });
+    }
+    Ok(plain(out))
 }
 
 pub(super) fn ui_page_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
