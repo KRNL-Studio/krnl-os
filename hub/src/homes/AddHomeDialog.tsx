@@ -29,11 +29,15 @@ const AUTHS = [
   { value: 'workos', label: 'WorkOS (not in the desktop app yet)', disabled: true },
 ];
 
+export type AddHost = NewHome['hostType'];
+
 type Props = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   registry: HomeRegistry;
   env: HomeEnv;
+  /** The host the form starts on: a VPS unless the caller asks for KRNL Cloud. */
+  host?: AddHost;
   /** After the home is saved, with it, so the caller can open it. */
   onAdded?: (home: WorkspaceHome) => void;
 };
@@ -42,7 +46,7 @@ type Props = {
 export function AddHomeDialog({ open, onOpenChange, ...rest }: Props) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent size="md">
         {/* Mounted only while open, so every opening starts from an empty form. */}
         {open && <AddHomeForm onOpenChange={onOpenChange} {...rest} />}
       </DialogContent>
@@ -50,9 +54,9 @@ export function AddHomeDialog({ open, onOpenChange, ...rest }: Props) {
   );
 }
 
-function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open'>) {
+function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omit<Props, 'open'>) {
   const [name, setName] = useState('');
-  const [hostType, setHostType] = useState<NewHome['hostType']>('vps');
+  const [hostType, setHostType] = useState<NewHome['hostType']>(host);
   const [endpoint, setEndpoint] = useState('');
   const [authMode, setAuthMode] = useState<NewHome['authMode']>('token');
   const [token, setToken] = useState('');
@@ -135,12 +139,9 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
     <form onSubmit={submit} noValidate>
       <DialogHeader>
         <DialogTitle>Add remote home</DialogTitle>
-        <DialogDescription>
-          A KRNL OS server on your own VPS or on KRNL Cloud. Its workspaces show beside your local ones, and each stays
-          on its own server.
-        </DialogDescription>
+        <DialogDescription>A KRNL OS server on your own VPS or on KRNL Cloud.</DialogDescription>
       </DialogHeader>
-      <div className="my-5 grid gap-4">
+      <div className="my-4 grid gap-4">
         <div className="grid gap-1.5">
           <Label htmlFor="home-name">Name</Label>
           <Input
@@ -201,10 +202,10 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
             spellCheck={false}
             aria-invalid={!!urlError}
             aria-describedby={urlError ? 'home-url-error' : undefined}
-            className="font-mono"
+            className="font-mono placeholder:font-sans"
           />
           {urlError && (
-            <p id="home-url-error" role="alert" className="text-sm text-destructive">
+            <p id="home-url-error" role="alert" className="text-xs text-danger-fg">
               {urlError}
             </p>
           )}
@@ -227,31 +228,31 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
               placeholder="An invite link or code, or a bearer token"
               autoComplete="off"
               spellCheck={false}
-              className="font-mono"
+              className="font-mono placeholder:font-sans"
             />
-            <p className="text-sm text-muted-foreground" data-testid="home-token-hint">
+            <p className="text-xs text-subtle-foreground" data-testid="home-token-hint">
               {invite
                 ? 'An invite works once. This device gets a token of its own, kept in your system keychain.'
                 : 'Kept in your system keychain, never in the app’s storage.'}
             </p>
           </div>
         )}
-        <div className="flex items-start gap-3">
-          <Button type="button" variant="outline" size="sm" onClick={test} disabled={testing || !endpoint.trim()}>
+        <div className="flex items-center gap-3">
+          <Button type="button" variant="secondary" size="sm" onClick={test} disabled={testing || !endpoint.trim()}>
             {testing ? 'Testing…' : 'Test connection'}
           </Button>
           {probe && (
             <p
               role="status"
               data-probe={probe.ok ? 'ok' : probe.kind}
-              className={cn('pt-1 text-sm', probe.ok ? 'text-success-fg' : 'text-destructive')}
+              className={cn('text-sm', probe.ok ? 'text-success-fg' : 'text-danger-fg')}
             >
               {probe.message}
             </p>
           )}
         </div>
         {error && (
-          <p role="alert" className="text-sm text-destructive">
+          <p role="alert" className="text-sm text-danger-fg">
             {error}
           </p>
         )}
@@ -260,7 +261,7 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
         <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
           Cancel
         </Button>
-        <Button type="submit" disabled={busy || !name.trim() || !endpoint.trim()}>
+        <Button type="submit" variant="primary" disabled={busy || !name.trim() || !endpoint.trim()}>
           {busy ? 'Adding…' : 'Add home'}
         </Button>
       </DialogFooter>

@@ -1,0 +1,93 @@
+/*
+ * ListRow states (docs/design/kernel-ui-spec.md 3.1 and 2.2). Unlayered, so the lift rule wins over the text colour
+ * utilities a screen puts on its cells: a screen writes text-3 metadata once and the row lifts it on a fill.
+ */
+
+/* Hover fills at once and fades out over --dur-fast (2.12). */
+[data-slot='list-row'] {
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+[data-slot='list-row']:hover {
+  transition-duration: 0ms;
+}
+[data-slot='list-row']:not([aria-disabled='true']):hover {
+  background: var(--fill-hover);
+}
+[data-slot='list-row']:not([aria-disabled='true']):active:not(:has([data-slot='row-menu'] :active, [data-slot='row-check']:active)) {
+  background: var(--fill-pressed);
+}
+
+/* Current, selected, the active route, an open menu, and keyboard focus: the selected fill. */
+[data-slot='list-row']:is([data-current], [data-active], [aria-selected='true'], [data-menu-open], :has([data-slot='row-menu'] [data-popup-open])),
+:root:not([data-input-modality='pointer']) [data-slot='list-row']:focus-visible {
+  background: var(--fill-selected);
+}
+
+/* The lift rule: inside a filled row, text-3 and text-4 read as text-2. Buttons keep their own colours. */
+[data-slot='list-row']:not([aria-disabled='true']):is(:hover, [data-current], [data-active], [aria-selected='true'], [data-menu-open], :focus-visible)
+  :is(.text-subtle-foreground, .text-faint-foreground):not(button, [data-slot='button']) {
+  color: var(--muted-foreground);
+}
+/* Selected or active, the row's own lead icon lifts to text-1. */
+[data-slot='list-row']:is([data-active], [aria-selected='true']) [data-slot='row-lead'] > .text-faint-foreground {
+  color: var(--foreground);
+}
+
+/* Disabled: text-3, no hover, nothing opens. */
+[data-slot='list-row'][aria-disabled='true'] [data-slot='row-link'] {
+  pointer-events: none;
+}
+
+/* The checkbox shows on hover, on focus, or on every row once any row is selected. */
+[data-slot='row-check'] {
+  opacity: 0;
+}
+[data-slot='list-row']:is(:hover, :focus-visible, :focus-within) [data-slot='row-check'],
+[data-slot='row-check'][data-checked],
+[data-slot='list']:has([data-slot='list-row'][aria-selected='true']) [data-slot='row-check'] {
+  opacity: 1;
+}
+
+/* The attention button shows only on the hovered or current row (2.4, 3). */
+[data-slot='row-attention'] {
+  display: none;
+}
+[data-slot='list-row']:is(:hover, [data-current], :focus-within) [data-slot='row-attention'] {
+  display: inline-flex;
+}
+
+/* The "⋯" keeps its room at rest, so nothing moves when it shows. */
+[data-slot='row-menu'] {
+  opacity: 0;
+}
+[data-slot='list-row']:is(:hover, [data-current], :focus-within, [data-menu-open]) [data-slot='row-menu'],
+[data-slot='row-menu']:has([data-popup-open]) {
+  opacity: 1;
+}
+
+/* A group's "+" shows on hover. */
+[data-slot='group-add'] {
+  opacity: 0;
+}
+[data-slot='list-group']:is(:hover, :focus-within) [data-slot='group-add'] {
+  opacity: 1;
+}
+
+/* Touch has no hover: the hover-only affordances are always there. */
+@media (hover: none) {
+  [data-slot='row-check'],
+  [data-slot='row-menu'],
+  [data-slot='group-add'] {
+    opacity: 1;
+  }
+}
+
+/* A dragged ref over a row that takes it. */
+[data-slot='list-row'][data-drop-over] {
+  background: var(--fill-selected);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+[data-slot='list-row'][draggable='true'] {
+  -webkit-user-drag: element;
+}

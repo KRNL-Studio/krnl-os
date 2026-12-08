@@ -86,6 +86,7 @@ macro_rules! search {
 mod access;
 mod agent_api;
 mod agent_sessions;
+mod agent_wakes;
 pub(crate) mod alert_keys;
 mod board_comments;
 mod boards;
@@ -112,6 +113,7 @@ mod issues;
 mod keys;
 mod live_sessions;
 mod mcp_oauth;
+mod message_media;
 pub(crate) mod normalize_text;
 mod people;
 mod projects;
@@ -201,6 +203,8 @@ pub static SCHEMAS: &[&Schema] = &[
     &release_boundary::SCHEMA,
     &ui_pages::SCHEMA,
     &alert_keys::SCHEMA,
+    &agent_wakes::SCHEMA,
+    &message_media::SCHEMA,
     #[cfg(test)]
     &search_test::SCHEMA,
 ];

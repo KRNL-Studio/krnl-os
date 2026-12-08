@@ -27,7 +27,8 @@ Preconditions: `doctor` is healthy; routes `knowledge` and `doc`.
   search box `Search all knowledge`, region `Pages and databases` with a link starting
   "Launch plan".
 - **Open a page.** `page.goto(url(state.routes.doc))`, `settle()`. Textbox `Title` holds
-  "Launch plan"; group `Page properties` has buttons `Note` (type) and `Draft` (status).
+  "Launch plan". The `Properties` disclosure starts closed while nothing is set; click it to show
+  group `Page properties` with buttons `Note` (type) and `Draft` (status).
 - **Edit the body.** Click `getByRole('textbox', { name: 'Document content' })` and
   `page.keyboard.type('…')`. Wait about 2.5 s for the save.
 - **Confirm.** `rpc('query', 'docs:get', { docId: state.ids.docId })`: `doc` includes the

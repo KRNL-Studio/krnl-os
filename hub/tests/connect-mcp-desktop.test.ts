@@ -244,8 +244,8 @@ test('in the app, approving a request a browser handed over sends the answer bac
 
 test('in the app, cancelling a request a browser handed over tells that browser no', async () => {
   openedInWindow();
-  await show(ConnectMcp, 'Cancel');
-  await press('Cancel');
+  await show(ConnectMcp, 'Deny');
+  await press('Deny');
   await says('You can go back to 127.0.0.1.');
   expect(host.querySelector('h1')?.textContent).toBe('Not connected');
   expect(ui.consent).not.toHaveBeenCalled();
@@ -283,8 +283,8 @@ test('a directly opened request in a signed-in browser and a hosted request retu
   ui.handoff = undefined;
   root.unmount();
   root = createRoot(host);
-  await show(ConnectMcp, 'Cancel');
-  await press('Cancel');
+  await show(ConnectMcp, 'Deny');
+  await press('Deny');
   expect(assign).toHaveBeenLastCalledWith(callback('error=access_denied'));
 });
 

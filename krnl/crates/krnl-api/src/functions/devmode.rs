@@ -136,9 +136,14 @@ pub(crate) fn sites_for(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option
     Ok(json!({"sites":out,"canManage":decider.as_ref().is_some_and(is_admin)}))
 }
 // TS: hub/convex/devmode.ts:110 (signing)
-fn signing(_: &Ctx, _: &Read, a: Value) -> Reply {
+// A local core without ATLAS_DEVMODE_KEYS always signs: the first pass or key set request makes its own set,
+// and replaces a kept one that no longer signs (devmode_http::key_set, pass::local_keys).
+fn signing(ctx: &Ctx, _: &Read, a: Value) -> Reply {
     super::args::no_args(a)?;
-    shown(json!(pass::signs(std::env::var("ATLAS_DEVMODE_KEYS").ok().as_deref())))
+    match pass::configured(std::env::var("ATLAS_DEVMODE_KEYS").ok()) {
+        Some(raw) => shown(json!(pass::signs(Some(&raw)))),
+        None => shown(json!(ctx.app.mode() == "local")),
+    }
 }
 // TS: hub/convex/devmode.ts:119 (manager)
 fn manager(ctx: &Ctx, r: &Read, project_id: &str, as_member: Option<&Doc>) -> AppResult<(Doc, Doc)> {
@@ -576,7 +581,9 @@ fn pins_of(ctx: &Ctx, r: &Read, issue: &Doc) -> AppResult<Value> {
         out.as_object_mut().unwrap().extend(fields(json!({"site":site.as_ref().map(|s|str_of(s,"name")).unwrap_or("A removed site"),"label":element_label(&p["target"]),"browser":browser_of(text(&p["page"],"userAgent")),"by":by.as_ref().map(|m|str_of(m,"name")).unwrap_or("Someone"),"at":p["_creationTime"]})));
         pins.push(out);
     }
-    let media = take(r.scan(Table::IssueMedia, &[("issueId", json!(id(issue)))], Order::Asc, None)?, 40, |_| true);
+    // Files people attach to the issue are its attachments, not a pin's screenshots.
+    let shot = |m: &Doc| m.get("role").and_then(Value::as_str) != Some(super::attached_files::ATTACHMENT_ROLE);
+    let media = take(r.scan(Table::IssueMedia, &[("issueId", json!(id(issue)))], Order::Asc, None)?, 40, shot);
     let mut shots = Vec::new();
     for m in media {
         if let Some(url) = storage::get_url(ctx.app, r, str_of(&m, "storageId"), Some(&storage::context_of(ctx)))? {

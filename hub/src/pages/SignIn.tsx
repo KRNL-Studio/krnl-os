@@ -7,12 +7,11 @@ import { authPost } from '@/auth/api';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { InputOTP, InputOTPGroup, InputOTPSlot } from '@/components/ui/input-otp';
-import { Label } from '@/components/ui/label';
 import { savePendingCode } from '@/lib/pending';
 import { cn } from '@/lib/utils';
 import { composing } from '@/lib/keys';
 import { SSO_RESUME_PATH } from '../../shared/sso';
-import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
+import { AuthFrame, AuthHeading, authCodeSlotClass } from '@/shell/AuthFrame';
 import { Loading } from '@/shell/Loading';
 
 /** Seconds before another code can be sent to the same address. */
@@ -43,6 +42,13 @@ export function AlreadySignedIn() {
   return resume ? <Loading /> : <Navigate to="/" replace />;
 }
 
+/** A provider's button: a link to the server's sign-in, drawn as a secondary lg button the width of the column. */
+const providerClass = cn(buttonVariants({ variant: 'secondary', size: 'lg' }), 'w-full');
+
+/**
+ * Sign in (hosted), in the first-run frame (docs/design/kernel-ui-spec.md 7, Sign-in and join): Google and GitHub,
+ * then an email that gets a six-digit code. The same steps make a new account.
+ */
 export function SignIn({ joining = false, again = false }: { joining?: boolean; again?: boolean }) {
   const { accept, user } = useAuth();
   const { code: roomCode } = useParams();
@@ -62,7 +68,7 @@ export function SignIn({ joining = false, again = false }: { joining?: boolean; 
     return () => clearTimeout(t);
   }, [wait]);
 
-  // A room code survives the trip to Google or GitHub, and the app opens the room afterwards.
+  // An invite code survives the trip to Google or GitHub, and the app opens the workspace afterwards.
   const keepRoom = () => {
     if (joining && roomCode) savePendingCode(roomCode);
   };
@@ -111,40 +117,34 @@ export function SignIn({ joining = false, again = false }: { joining?: boolean; 
     <AuthFrame className="text-center">
       {sentTo === null ? (
         <>
-          <AuthHeading title={again ? 'Sign in again to confirm' : joining ? 'Sign in to enter the room' : 'Sign in to KRNL OS'}>
+          <AuthHeading title={again ? 'Sign in again to confirm' : joining ? 'Sign in to join' : 'Sign in to KRNL OS'}>
             {again
-              ? 'Deleting needs a sign-in from the last 10 minutes. Afterwards you go back to where you were.'
+              ? 'Deleting needs a sign-in from the last 10 minutes.'
               : joining
                 ? 'Someone invited you. Sign in and you go straight in.'
-                : 'Chat, issues, docs and boards for you, your team and your agents, in one place.'}
+                : null}
           </AuthHeading>
-          <div className="mt-7 grid gap-2">
-            <a
-              href={provider('google')}
-              onClick={keepRoom}
-              className={cn(buttonVariants({ variant: 'outline', size: 'lg' }), 'h-10 w-full')}
-            >
+          <div className="mt-8 grid gap-2">
+            <a href={provider('google')} onClick={keepRoom} data-slot="button" className={providerClass}>
               <GoogleIcon /> Continue with Google
             </a>
-            <a
-              href={provider('github')}
-              onClick={keepRoom}
-              className={cn(buttonVariants({ variant: 'outline', size: 'lg' }), 'h-10 w-full')}
-            >
+            <a href={provider('github')} onClick={keepRoom} data-slot="button" className={providerClass}>
               <GitHubIcon /> Continue with GitHub
             </a>
           </div>
-          <div className="my-5 flex items-center gap-3 text-xs text-muted-foreground" role="separator">
+          <div className="my-6 flex items-center gap-3 text-xs text-subtle-foreground" role="separator">
             <span className="h-px flex-1 bg-border" /> or <span className="h-px flex-1 bg-border" />
           </div>
           <form
-            className="grid gap-2 text-left"
+            className="grid gap-2"
             onSubmit={(e) => {
               e.preventDefault();
               void send();
             }}
           >
-            <Label htmlFor="signin-email">Email</Label>
+            <label htmlFor="signin-email" className="sr-only">
+              Email
+            </label>
             <Input
               id="signin-email"
               ref={emailField}
@@ -159,22 +159,22 @@ export function SignIn({ joining = false, again = false }: { joining?: boolean; 
               }}
               aria-invalid={!!error}
               aria-describedby={error ? 'signin-error' : undefined}
-              className="h-10"
+              className="h-9"
               required
             />
-            <Button type="submit" size="lg" className="mt-1 h-10 w-full" disabled={busy || !email.trim()}>
+            <Button type="submit" size="lg" className="w-full" disabled={busy || !email.trim()}>
               {busy ? 'Sending…' : 'Email me a code'}
             </Button>
           </form>
-          <p id="signin-error" role="alert" className="mt-3 mb-2 min-h-5 text-sm text-destructive">
+          <p id="signin-error" role="alert" className="mt-3 min-h-5 text-sm text-danger-fg">
             {error}
           </p>
           {again ? (
-            <a href={back} className={cn(buttonVariants({ variant: 'ghost', size: 'sm' }))}>
+            <a href={back} className={cn(buttonVariants({ variant: 'ghost', size: 'sm' }), 'mt-2')} data-slot="button">
               <ArrowLeft aria-hidden /> Not now
             </a>
           ) : (
-            <p className="text-xs text-muted-foreground">
+            <p className="mt-2 text-xs text-subtle-foreground">
               No password needed. New here? The same steps make your account.
             </p>
           )}
@@ -186,7 +186,7 @@ export function SignIn({ joining = false, again = false }: { joining?: boolean; 
             minutes.
           </AuthHeading>
           <form
-            className="mt-7 flex flex-col items-center gap-4"
+            className="mt-8 flex flex-col items-center gap-3"
             onSubmit={(e) => {
               e.preventDefault();
               void verify();
@@ -214,18 +214,18 @@ export function SignIn({ joining = false, again = false }: { joining?: boolean; 
             >
               <InputOTPGroup>
                 {[0, 1, 2, 3, 4, 5].map((i) => (
-                  <InputOTPSlot key={i} index={i} className="size-11 font-mono text-lg sm:size-12" />
+                  <InputOTPSlot key={i} index={i} className={authCodeSlotClass} />
                 ))}
               </InputOTPGroup>
             </InputOTP>
-            <p id="signin-error" role="alert" className="min-h-5 text-sm text-destructive">
+            <p id="signin-error" role="alert" className="min-h-5 text-sm text-danger-fg">
               {error}
             </p>
-            <Button type="submit" size="lg" className="h-10 w-full" disabled={busy || code.length !== 6}>
+            <Button type="submit" size="lg" className="w-full" disabled={busy || code.length !== 6}>
               {busy ? 'Signing in…' : 'Sign in'}
             </Button>
           </form>
-          <div className="mt-4 flex items-center justify-between gap-2 text-sm">
+          <div className="mt-4 flex items-center justify-between gap-2">
             <Button
               variant="ghost"
               size="sm"

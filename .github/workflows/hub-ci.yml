@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   changes:
-    runs-on: [self-hosted, linux, x64, krnl-linux]
+    runs-on: boat
     outputs:
       app: ${{ steps.tests.outputs.app }}
       legacy: ${{ steps.tests.outputs.legacy }}
@@ -74,12 +74,16 @@ jobs:
 
   check:
     if: github.event_name == 'pull_request'
-    runs-on: [self-hosted, linux, x64, krnl-linux]
+    runs-on: boat
     defaults:
       run:
         working-directory: hub
     steps:
       - uses: actions/checkout@v4
+      # The detector's test reads this workflow with PyYAML. The guests and Boat's image have it.
+      - name: Check for PyYAML
+        working-directory: .
+        run: python3 -c 'import yaml' 2> /dev/null || (sudo apt-get update -q && sudo apt-get install -y -q python3-yaml)
       - name: Test the Hub change detector
         working-directory: .
         run: python3 -B -m unittest discover -s .github/ci -p test_hub_test_groups.py
@@ -102,7 +106,7 @@ jobs:
 
   devmode-package:
     if: github.event_name == 'pull_request'
-    runs-on: [self-hosted, linux, x64, krnl-linux]
+    runs-on: boat
     defaults:
       run:
         working-directory: packages/devmode
@@ -115,11 +119,27 @@ jobs:
       - name: Typecheck, test and build
         run: npm run check
 
+  connectors-package:
+    if: github.event_name == 'pull_request'
+    runs-on: boat
+    defaults:
+      run:
+        working-directory: packages/connectors
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # node:sqlite needs 22.13 or later; '22' resolves to the latest 22.x.
+          node-version: '22'
+      - run: npm ci
+      - name: Typecheck, test and build
+        run: npm run check
+
   test-app:
     name: test app
     needs: changes
     if: needs.changes.outputs.app == 'true'
-    runs-on: [self-hosted, linux, x64, krnl-linux]
+    runs-on: boat
     defaults:
       run:
         working-directory: hub
@@ -132,14 +152,17 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
+      - name: Give the runner's user systemd scopes
+        working-directory: .
+        run: bash .github/ci/user-scopes.sh
       - run: npx vitest run --project=app
 
   test-legacy:
     name: test legacy (${{ matrix.shard }}/2)
     needs: changes
     if: needs.changes.outputs.legacy == 'true'
-    # Ubuntu 24.04 has PostgreSQL 17 and leaves the 26.04 guest free for core tests.
-    runs-on: [self-hosted, linux, x64, krnl-2404]
+    # postgres.sh installs PostgreSQL 17 when the Boat VM lacks it.
+    runs-on: boat
     strategy:
       fail-fast: false
       matrix:
@@ -153,7 +176,7 @@ jobs:
         with:
           node-version: '22'
       - run: npm ci
-      - name: Start the guest's PostgreSQL 17
+      - name: Start a private PostgreSQL 17
         id: postgres
         working-directory: .
         run: bash .github/ci/postgres.sh start

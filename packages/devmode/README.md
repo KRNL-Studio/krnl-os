@@ -93,6 +93,8 @@ export { devmode as GET, devmode as POST };
 
 `scenario.run` and `signInAs` only ever receive a `TestAccount`, which only this package can make, after `isTestAccount` says yes on that request.
 
+`krnl.issuer` is the address KRNL OS runs at. With the KRNL OS app on your own computer, that is its local address, such as `http://127.0.0.1:47107`, and the Dev mode page names it. The app then has to run on the same computer, since its server fetches the key set from there.
+
 ### More than one origin
 
 `origin` takes a list when the same app runs at more than one address (production, staging, a preview address):

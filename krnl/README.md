@@ -70,6 +70,7 @@ Locally, on Linux:
 
 ```bash
 (cd ../hub && npm run build:desktop)
+(cd ../packages/connectors && npm ci && npm run build)
 (cd crates/krnl-desktop && npx --yes @tauri-apps/cli@2.12.4 build --bundles deb,appimage)
 ```
 

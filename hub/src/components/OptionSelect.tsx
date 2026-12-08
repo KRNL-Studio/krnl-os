@@ -19,12 +19,22 @@ type OptionSelectProps = {
  * One choice from a short list, on the system Select: the same menu, keyboard and phone sheet as every other
  * choice in the app (a role, a room, a sort, an import column). Name it with `aria-label`, or with a
  * `<Label htmlFor>` and an `id`. An empty string is a choice like any other ("No total", "Choose a project").
- * A long choice ends in an ellipsis in the closed control and shows in full in the menu.
+ * A long choice ends in an ellipsis in the closed control and shows in full in the menu. The trigger is the input's
+ * look (docs/design/kernel-ui-spec.md 3.9): the --card ground and the --input edge, in every place it stands.
  */
-export function OptionSelect({ value, onChange, options, size = 'default', className, id, disabled, ...aria }: OptionSelectProps) {
+export function OptionSelect({
+  value,
+  onChange,
+  options,
+  size = 'default',
+  className,
+  id,
+  disabled,
+  ...aria
+}: OptionSelectProps) {
   return (
     <Select items={options} value={value} disabled={disabled} onValueChange={(next) => onChange(String(next ?? ''))}>
-      <SelectTrigger id={id} size={size} className={cn('min-w-0 bg-background', className)} {...aria}>
+      <SelectTrigger id={id} size={size} className={cn('min-w-0', className)} {...aria}>
         <SelectValue />
       </SelectTrigger>
       <SelectContent>

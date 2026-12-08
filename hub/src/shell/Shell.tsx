@@ -6,21 +6,20 @@ import { useTheme } from '@/lib/theme';
 import {
   ArrowRightLeft,
   Bot,
+  Check,
   ChevronDown,
   CircleDot,
   FileText,
   Hash,
-  History,
   Inbox as InboxIcon,
+  Keyboard,
   KeyRound,
   Link2,
   LogOut,
-  Monitor,
-  Moon,
   Plus,
   Search,
   Settings as SettingsIcon,
-  Sun,
+  SquarePen,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -32,18 +31,13 @@ import {
   SidebarContent,
   SidebarFooter,
   SidebarGroup,
-  SidebarGroupAction,
   SidebarGroupContent,
   SidebarGroupLabel,
-  SidebarHeader,
   SidebarInset,
   SidebarMenu,
   SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
-  SidebarMenuSub,
-  SidebarMenuSubButton,
-  SidebarMenuSubItem,
   SidebarProvider,
   useSidebar,
 } from '@/components/ui/sidebar';
@@ -56,47 +50,59 @@ import {
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
+  DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
-import { TooltipProvider } from '@/components/ui/tooltip';
-import { Kbd } from '@/components/ui/kbd';
-import { Loading, PageLoading } from './Loading';
-import { WorkspaceContext, isAdmin, type WorkspaceData, ShellActions, useShellActions } from './workspace';
+import { Button } from '@/components/ui/button';
+import { Hint, ShortcutKeys } from '@/components/Hint';
+import { CrumbMark } from '@/components/ui/breadcrumb';
+import { Loading, PageLoading, RouteHeader } from './Loading';
+import { WorkspaceContext, atLeast, isAdmin, NEW_ISSUE_EVENT, type WorkspaceData, ShellActions, useShellActions } from './workspace';
 import { CommandMenu } from './CommandMenu';
 import { NewProjectDialog } from './NewProjectDialog';
 import { InviteDialog } from './InviteDialog';
 import { ClosingBanner } from './ClosingBanner';
 import { Avatar } from './Avatar';
-import { prefetchFor, prefetchRoute } from '@/lib/prefetch';
-import { SidebarFolders } from '@/folders/SidebarFolders';
-import { PageHeader } from './PageHeader';
+import { Logo } from './Logo';
+import { prefetchRoute } from '@/lib/prefetch';
+import { TextureField } from '@/components/texture/TextureField';
 import { PanelBoundary } from './PanelBoundary';
 import { SkipLink } from './SkipLink';
 import { MAIN_ID } from './skipTarget';
-import { listedProjects, offersAgents, offersKnowledge, projectPages } from './projectPages';
+import { listedProjects, navActive, offersAgents, offersKnowledge } from './projectPages';
 import { ProjectsEmpty } from './ProjectsEmpty';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
-import { modalOpen, modifierShortcut } from '@/lib/keys';
-import { listenForDesktopMenu, rememberDesktopPlace, useSidebarBranch } from '@/lib/desktopNavigation';
-import { HomeSwitcher } from '@/homes/HomeSwitcher';
+import { modalOpen, modifierShortcut, pageKey } from '@/lib/keys';
+import { looksLikeId } from '@/lib/ids';
+import { useTexture, type Texture } from '@/lib/texture';
+import { ShortcutSheet } from './ShortcutSheet';
+import { listenForDesktopMenu, rememberDesktopPlace } from '@/lib/desktopNavigation';
 import { canMove } from '@/homes/move';
 import { useDockSwitcher, useHomesContext } from '@/homes/context';
+import { homeLabel, OtherHomeItems, useHomeChoices } from '@/homes/HomeSwitcher';
+import { useLocality } from './locality';
+import { useTitleBar, useWindowGround } from './desktopWindow';
+import { LostPage, notFoundLine } from './NotFound';
+import { OfflineBar } from './OfflineBar';
+import { routeTrail } from './routeTrail';
 
 const KnowledgeWebMcp = lazy(() => import('@/knowledge/KnowledgeWebMcp').then((m) => ({ default: m.KnowledgeWebMcp })));
 
 export function Shell() {
   const { workspaceId } = useParams();
-  const data = useQuery(api.workspaces.get, { workspaceId: workspaceId as Id<'workspaces'> });
+  // A link whose id has no workspace's shape is Not found at once, with no call (spec 3.18).
+  const wellFormed = looksLikeId(workspaceId);
+  const data = useQuery(api.workspaces.get, wellFormed ? { workspaceId: workspaceId as Id<'workspaces'> } : 'skip');
   const visit = useMutation(api.workspaces.visit);
   const navigate = useNavigate();
   const { pathname, search, hash } = useLocation();
   const activeWorkspace = data?.workspace._id;
   const homeId = useHomesContext()?.home.id;
-  // A workspace's sidebar holds the switcher, even while a narrow window has the sidebar closed: no second one
-  // floats over the page (src/homes/HomesRoot.tsx).
+  // A workspace's sidebar holds the homes (in its workspace menu), even while a narrow window has the sidebar
+  // closed: no second switcher floats over the page (src/homes/HomesRoot.tsx).
   useDockSwitcher(!!homeId);
+  useWindowGround();
 
   useEffect(() => {
     if (activeWorkspace) rememberDesktopPlace(pathname + search + hash, homeId);
@@ -106,10 +112,12 @@ export function Shell() {
     if (data) void visit({ workspaceId: data.workspace._id }).catch(() => {});
   }, [data?.workspace._id]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // A workspace that went (left, deleted) while open: back to the start, which opens another.
   useEffect(() => {
     if (data === null) navigate('/', { replace: true });
   }, [data, navigate]);
 
+  if (!wellFormed) return <LostPage line={notFoundLine('record', 'workspace')} />;
   if (!data) return <Loading />;
   return (
     <WorkspaceContext.Provider value={data}>
@@ -123,9 +131,22 @@ export function Shell() {
 function ShellFrame({ data }: { data: WorkspaceData }) {
   const navigate = useNavigate();
   const workspaceId = data.workspace._id;
+  const local = useLocality() === 'local';
+  const { pathname } = useLocation();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newProject, setNewProject] = useState(false);
   const [invite, setInvite] = useState(false);
+  const [shortcuts, setShortcuts] = useState(false);
+  useEffect(() => {
+    // `?` outside a field opens the shortcut sheet (spec 4.5). It never stacks on an open dialog.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== '?' || !pageKey(e) || modalOpen()) return;
+      e.preventDefault();
+      setShortcuts(true);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
   useEffect(() => listenForDesktopMenu(
     () => { void navigate(`/w/${workspaceId}/settings`); },
     () => { if (!modalOpen()) setPaletteOpen(true); },
@@ -144,38 +165,49 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
     () => ({
       openPalette: () => setPaletteOpen(true),
       newProject: () => setNewProject(true),
-      invite: () => setInvite(true),
+      // A local workspace is one person's: there is no one to invite (spec 4.2, decision 2).
+      invite: () => {
+        if (!local) setInvite(true);
+      },
+      openShortcuts: () => setShortcuts(true),
     }),
-    [],
+    [local],
   );
   return (
     <ShellActions.Provider value={actions}>
       <PresenceProvider>
         <SkipLink />
-        <TooltipProvider>
-          <SidebarProvider>
-            <PanelBoundary label="sidebar">
-              <AppSidebar data={data} />
+        <SidebarProvider>
+          <PanelBoundary label="sidebar">
+            <AppSidebar data={data} />
+          </PanelBoundary>
+          {/* The skip link's target. It takes focus from the link only, so it draws no ring of its own. */}
+          <SidebarInset id={MAIN_ID} tabIndex={-1} className="min-w-0 outline-none">
+            <PhoneDragStrip />
+            <OfflineBar />
+            <ClosingBanner />
+            <PanelBoundary
+              label="page"
+              header={<RouteHeader />}
+              notFoundParent={routeTrail(pathname, data)}
+              notFoundBack={{ label: 'Go to Inbox', href: `/w/${workspaceId}/inbox` }}
+            >
+              <Suspense fallback={<PageLoading />}>
+                <Outlet />
+              </Suspense>
             </PanelBoundary>
-            {/* The skip link's target. It takes focus from the link only, so it draws no ring of its own. */}
-            <SidebarInset id={MAIN_ID} tabIndex={-1} className="min-w-0 outline-none">
-              <ClosingBanner />
-              <PanelBoundary label="page" header={<PageHeader title="Page unavailable" />}>
-                <Suspense fallback={<PageLoading />}>
-                  <Outlet />
-                </Suspense>
-              </PanelBoundary>
-            </SidebarInset>
-          </SidebarProvider>
-        </TooltipProvider>
-        <CommandMenu
-          open={paletteOpen}
-          onOpenChange={setPaletteOpen}
-          onNewProject={() => setNewProject(true)}
-          onInvite={() => setInvite(true)}
-        />
+          </SidebarInset>
+          {/* Inside the sidebar's provider, so the menu's Toggle sidebar works. */}
+          <CommandMenu
+            open={paletteOpen}
+            onOpenChange={setPaletteOpen}
+            onNewProject={() => setNewProject(true)}
+            onInvite={actions.invite}
+          />
+        </SidebarProvider>
         <NewProjectDialog open={newProject} onOpenChange={setNewProject} />
-        <InviteDialog open={invite} onOpenChange={setInvite} />
+        {!local && <InviteDialog open={invite} onOpenChange={setInvite} />}
+        <ShortcutSheet open={shortcuts} onOpenChange={setShortcuts} />
         <Suspense fallback={null}>
           <KnowledgeWebMcp key={data.workspace._id} />
         </Suspense>
@@ -184,14 +216,23 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
   );
 }
 
-function AppSidebar({ data }: { data: WorkspaceData }) {
+/** On a Mac below 768 px the sidebar is a sheet, so the lights sit over the panel: a 28 px strip of chrome above the
+ *  header keeps them clear and moves the window (spec 4.1). */
+function PhoneDragStrip() {
+  const { isMobile } = useSidebar();
+  const { lights } = useTitleBar();
+  if (!isMobile || !lights) return null;
+  return <div data-tauri-drag-region="deep" data-slot="phone-drag-strip" aria-hidden className="h-7 shrink-0 bg-sidebar" />;
+}
+
+export function AppSidebar({ data }: { data: WorkspaceData }) {
   const { pathname } = useLocation();
-  const { setOpenMobile, isMobile } = useSidebar();
+  const { setOpenMobile } = useSidebar();
   useEffect(() => {
     setOpenMobile(false);
   }, [pathname, setOpenMobile]);
   const base = `/w/${data.workspace._id}`;
-  const { openPalette, newProject: openNewProject, invite: openInvite } = useShellActions();
+  const { newProject: openNewProject } = useShellActions();
   const inboxCount = useQuery(api.inbox.unreadCount, { workspaceId: data.workspace._id }) ?? 0;
   const general = data.channels.find((c) => !c.projectId);
   const canCreateProject = data.me.role !== 'guest';
@@ -199,68 +240,46 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
 
   return (
     <Sidebar variant="inset" collapsible="offcanvas" aria-label="Workspace navigation">
-      <SidebarHeader className="max-md:gap-1.5 max-md:px-2 max-md:pt-2 max-md:pb-1">
-        <HomeSwitcher />
-        <div className="flex items-center gap-1">
-          <WorkspaceSwitcher data={data} />
-          {isMobile && (
-            <button
-              type="button"
-              aria-label="Close navigation"
-              onClick={() => setOpenMobile(false)}
-              className="-mr-1 ml-auto flex size-11 shrink-0 items-center justify-center rounded-full text-muted-foreground active:bg-sidebar-accent"
-            >
-              <X className="size-5" aria-hidden />
-            </button>
-          )}
-        </div>
-        <button
-          type="button"
-          aria-haspopup="dialog"
-          onClick={(e) => {
-            e.currentTarget.focus({ preventScroll: true });
-            openPalette();
-          }}
-          className="mt-1 mb-1 flex h-7.5 w-full items-center gap-2 rounded-md border border-border bg-background px-2 text-sm text-muted-foreground transition-colors hover:border-input hover:text-foreground max-md:mt-0 max-md:h-11 max-md:gap-3 max-md:rounded-lg max-md:px-2.5 max-md:text-md"
-        >
-          <Search className="size-3.5 max-md:size-[18px]" aria-hidden />
-          <span className="flex-1 text-left">Search or jump to…</span>
-          <Kbd className="max-md:hidden">⌘K</Kbd>
-        </button>
-      </SidebarHeader>
+      <TitleRow data={data} />
+      <div className="px-2 pb-3">
+        <WorkspaceSwitcher data={data} />
+      </div>
 
       <SidebarContent>
-        <SidebarGroup>
+        <SidebarGroup className="px-2 pt-0 pb-3">
           <SidebarGroupContent>
             <SidebarMenu>
+              {/* Unread updates give a grey count; orange is kept for what waits on you (spec 2.4, 3.15). */}
               <NavItem to={`${base}/inbox`} icon={InboxIcon} label="Inbox" badge={inboxCount || undefined} />
               <NavItem to={`${base}/my-issues`} icon={CircleDot} label="My issues" />
-              {general && <NavItem to={`${base}/chat/${general._id}`} icon={Hash} label="general" />}
+              {general && <NavItem to={`${base}/chat/${general._id}`} icon={Hash} label="Chat" />}
               {offersKnowledge(data) && <NavItem to={`${base}/docs`} icon={FileText} label="Knowledge" />}
               {offersAgents(data) && <NavItem to={`${base}/agents`} icon={Bot} label="Agents" />}
-              <NavItem to={`${base}/history`} icon={History} label="History" />
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
 
-        <SidebarGroup>
-          <div className="flex items-center justify-between">
-            <SidebarGroupLabel>Projects</SidebarGroupLabel>
+        <SidebarGroup className="group/projects px-2 py-0">
+          <div className="flex h-7 items-center justify-between pr-0.5 max-md:h-11">
+            <SidebarGroupLabel className="px-2">Projects</SidebarGroupLabel>
             {canCreateProject && (
-              <SidebarGroupAction
-                className="static mr-1 after:hidden max-md:-my-1.5 max-md:-mr-1 max-md:size-11 max-md:rounded-full max-md:[&>svg]:size-5"
-                title="New project"
-                aria-label="New project"
-                onClick={openNewProject}
-              >
-                <Plus />
-              </SidebarGroupAction>
+              <Hint label="New project">
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="New project"
+                  onClick={openNewProject}
+                  className="opacity-0 group-hover/projects:opacity-100 focus-visible:opacity-100 max-md:opacity-100 [@media(pointer:coarse)]:opacity-100"
+                >
+                  <Plus />
+                </Button>
+              </Hint>
             )}
           </div>
           <SidebarGroupContent>
             <SidebarMenu>
-              {projects.map(({ project, perms }) => (
-                <ProjectItem key={project._id} base={base} project={project} perms={perms} />
+              {projects.map(({ project }) => (
+                <ProjectItem key={project._id} base={base} project={project} />
               ))}
               <ProjectsEmpty w={data} />
             </SidebarMenu>
@@ -268,31 +287,74 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         </SidebarGroup>
       </SidebarContent>
 
-      <SidebarFooter className="max-md:gap-0 max-md:border-t max-md:border-sidebar-border max-md:px-2 max-md:py-1.5">
-        <SidebarMenu>
-          {isAdmin(data) && (
-            <SidebarMenuItem>
-              <SidebarMenuButton onClick={openInvite}>
-                <UserPlus aria-hidden /> Invite people or agents
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-          )}
-          <SidebarMenuItem>
-            <UserMenu data={data} />
-          </SidebarMenuItem>
-        </SidebarMenu>
+      {/* The print at the sidebar's foot (spec 5.2): under everything, rising from the account row's corner. */}
+      <TextureField surface="foot" className="absolute inset-x-0 bottom-0 h-56" style={{ zIndex: -1 }} />
+      <SidebarFooter className="px-2 pt-2 pb-2">
+        <UserRow data={data} />
       </SidebarFooter>
     </Sidebar>
   );
 }
 
+/**
+ * The sidebar's title row (spec 4.1). In the desktop window on a Mac it is 52 px and keeps 80 px clear for the
+ * traffic lights; it is a drag region (empty space and plain text move the window, a double-click zooms) and its
+ * two icons line up with the panel header at y = 30. In full screen, on Linux and in a browser it is 44 px with the
+ * mark at the left. On a phone it heads the sheet, with a close button.
+ */
+function TitleRow({ data }: { data: WorkspaceData }) {
+  const { isMobile, setOpenMobile } = useSidebar();
+  const { openPalette } = useShellActions();
+  const { platform, lights } = useTitleBar();
+  const mac = platform === 'macos';
+  const roomForLights = lights > 0 && !isMobile;
+  const canIssue = data.projects.some((p) => p.project.status !== 'archived' && atLeast(p.perms.issues, 'edit'));
+  return (
+    <div
+      data-slot="sidebar-title-row"
+      data-tauri-drag-region={mac ? 'deep' : undefined}
+      className={cn('flex shrink-0 items-center gap-0.5 px-2 select-none', roomForLights ? 'h-13 pt-2' : 'h-11', isMobile && 'h-13')}
+    >
+      {roomForLights ? <div className="w-18 shrink-0 self-stretch" /> : <Logo className="ml-2 size-4" />}
+      <div className="flex-1 self-stretch" />
+      <Hint label="Search" shortcut="palette.open">
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Search"
+          aria-haspopup="dialog"
+          onClick={(e) => {
+            e.currentTarget.focus({ preventScroll: true });
+            openPalette();
+          }}
+        >
+          <Search />
+        </Button>
+      </Hint>
+      {canIssue && (
+        <Hint label="New issue" shortcut="issue.new">
+          <Button variant="ghost" size="icon-sm" aria-label="New issue" onClick={() => window.dispatchEvent(new Event(NEW_ISSUE_EVENT))}>
+            <SquarePen />
+          </Button>
+        </Hint>
+      )}
+      {isMobile && (
+        <Button variant="ghost" size="icon-sm" aria-label="Close navigation" onClick={() => setOpenMobile(false)}>
+          <X />
+        </Button>
+      )}
+    </div>
+  );
+}
+
 function NavItem({ to, icon: Icon, label, badge }: { to: string; icon: typeof InboxIcon; label: string; badge?: number }) {
   const { pathname } = useLocation();
-  const active = pathname === to || pathname.startsWith(to + '/');
+  const active = navActive(pathname, to);
   return (
     <SidebarMenuItem>
       <SidebarMenuButton
         isActive={active}
+        className={badge ? 'pr-8' : undefined}
         render={<NavLink to={to} onPointerEnter={() => prefetchRoute(to)} onFocus={() => prefetchRoute(to)} />}
       >
         <Icon aria-hidden />
@@ -303,169 +365,201 @@ function NavItem({ to, icon: Icon, label, badge }: { to: string; icon: typeof In
   );
 }
 
-function ProjectItem({
-  base,
-  project,
-  perms,
-}: {
-  base: string;
-  project: WorkspaceData['projects'][number]['project'];
-  perms: WorkspaceData['projects'][number]['perms'];
-}) {
+/**
+ * One project (spec 4.2): a 28 px row with its 8 px mark and name, which opens the Overview and stays lit on every
+ * page of the project. The project's own pages (Overview, Issues, Chat, Knowledge, Boards) are tabs in its page
+ * header (ProjectTabs), so the sidebar keeps one row per project. Set-up tools, folders, rules and the archive live
+ * in project settings, the project's "⋯" menu and the command menu. A doc dropped on the row leaves its folder.
+ */
+function ProjectItem({ base, project }: { base: string; project: WorkspaceData['projects'][number]['project'] }) {
   const { pathname } = useLocation();
   const root = `${base}/p/${project._id}`;
-  const here = pathname.startsWith(root);
-  const [open, setOpen] = useSidebarBranch('project', project._id, here);
-  const tabs = projectPages(root, perms);
-  // Dropping something on the project takes it out of its folder.
+  const here = pathname === root || pathname.startsWith(root + '/');
   const drop = useDropInto(project._id, null);
   return (
-    <Collapsible open={open} onOpenChange={setOpen} render={<SidebarMenuItem />}>
-      {/* The name opens the project's home; the chevron alone expands its pages. */}
-      <div {...drop.props} className="group/project relative flex items-center">
+    <SidebarMenuItem>
+      <div {...drop.props} data-slot="sidebar-project" className="relative flex items-center">
         <SidebarMenuButton
-          isActive={pathname === root}
-          className={cn('pr-9', drop.over && 'bg-primary/10 ring-1 ring-primary/40')}
-          render={<NavLink to={root} end onPointerEnter={() => prefetchRoute(root)} onFocus={() => prefetchRoute(root)} />}
+          isActive={here}
+          className={cn(drop.over && 'bg-fill-selected ring-1 ring-border-strong')}
+          render={<NavLink to={root} onPointerEnter={() => prefetchRoute(root)} onFocus={() => prefetchRoute(root)} />}
         >
-          <span
-            className="size-2.5 shrink-0 rounded-[3px]"
-            style={{ background: project.color }}
-            aria-hidden
-          />
+          <span className="grid size-4 shrink-0 place-items-center max-md:size-5" aria-hidden>
+            <CrumbMark colour={project.color} />
+          </span>
           <span className="truncate">{project.name}</span>
         </SidebarMenuButton>
-        <CollapsibleTrigger
-          aria-label={`${open ? 'Hide' : 'Show'} ${project.name} pages`}
-          className="absolute top-1/2 right-1 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground max-md:size-11"
-        >
-          <ChevronDown className="size-3.5 transition-transform group-data-[panel-open]/collapsible:rotate-180" aria-hidden />
-        </CollapsibleTrigger>
       </div>
-      <CollapsibleContent>
-        <SidebarMenuSub>
-          {tabs
-            .filter((t) => t.show)
-            .map((t) => (
-              <SidebarMenuSubItem key={t.key}>
-                <SidebarMenuSubButton
-                  isActive={t.key === 'overview' ? pathname === root : pathname.startsWith(t.to)}
-                  render={
-                    <NavLink
-                      to={t.to}
-                      end={t.key === 'overview'}
-                      onPointerEnter={() => (prefetchFor[t.key] ?? prefetchRoute)(t.to)}
-                      onFocus={() => (prefetchFor[t.key] ?? prefetchRoute)(t.to)}
-                    />
-                  }
-                >
-                  <t.icon aria-hidden />
-                  <span>{t.label}</span>
-                </SidebarMenuSubButton>
-              </SidebarMenuSubItem>
-            ))}
-          {open && <SidebarFolders projectId={project._id} root={root} />}
-        </SidebarMenuSub>
-      </CollapsibleContent>
-    </Collapsible>
+    </SidebarMenuItem>
   );
 }
 
+/** The workspace tile (spec 2.5): 20 px, its initial in text-1 on the selected fill. The workspace colour stays out
+ *  of the chrome. */
+function WorkspaceTile({ name, className }: { name: string; className?: string }) {
+  return (
+    <span
+      aria-hidden
+      className={cn('flex size-5 shrink-0 items-center justify-center rounded-xs bg-fill-selected text-2xs font-semibold text-foreground', className)}
+    >
+      {name.slice(0, 1).toUpperCase()}
+    </span>
+  );
+}
+
+/**
+ * The workspace menu (spec 4.2): the workspaces, with a check on this one; in the desktop window, the homes (this
+ * machine's, then each remote home with its host icon), in place of a separate home switcher; "Create a
+ * workspace"; and, hosted only, "Join with a code" and "Invite people".
+ */
 function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
   const mine = useQuery(api.workspaces.mine) ?? [];
   const navigate = useNavigate();
+  const local = useLocality() === 'local';
+  const homes = useHomeChoices();
+  const { invite } = useShellActions();
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger
-        render={
-          <button
-            type="button"
-            className="flex h-9 w-full min-w-0 items-center gap-2 rounded-md px-1.5 text-left transition-colors hover:bg-sidebar-accent max-md:h-11 max-md:w-auto max-md:max-w-full max-md:gap-2.5"
-            aria-label={`Workspace: ${data.workspace.name}. Switch workspace`}
-          />
-        }
-      >
-        <span
-          className="flex size-5.5 shrink-0 items-center justify-center rounded-sm text-2xs font-semibold text-white max-md:size-7 max-md:text-xs"
-          style={{ background: data.workspace.color }}
-          aria-hidden
+    <>
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={
+            <Button
+              variant="ghost"
+              data-slot="workspace-switcher"
+              className="h-7 w-full min-w-0 justify-start gap-2 border-0 px-1.5 text-left font-normal data-popup-open:bg-fill-selected max-md:h-11"
+              aria-label={`Workspace: ${data.workspace.name}. Switch workspace`}
+            />
+          }
         >
-          {data.workspace.name.slice(0, 1).toUpperCase()}
-        </span>
-        <span className="flex-1 truncate text-sm font-semibold tracking-[-0.01em] text-sidebar-accent-foreground max-md:flex-none max-md:text-md">
-          {data.workspace.name}
-        </span>
-        <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-64">
-        <DropdownMenuGroup>
-          <DropdownMenuLabel>Workspaces</DropdownMenuLabel>
-          {mine.map((w) => (
-            <DropdownMenuItem key={w._id} onClick={() => navigate(`/w/${w._id}/inbox`)}>
-              <span className="size-4 rounded" style={{ background: w.color }} aria-hidden />
-              <span className="flex-1 truncate">{w.name}</span>
-              {w._id === data.workspace._id && <span className="text-xs text-muted-foreground">current</span>}
+          <WorkspaceTile name={data.workspace.name} />
+          <span className="min-w-0 truncate text-sm font-medium text-foreground">{data.workspace.name}</span>
+          <ChevronDown className="size-3.5 shrink-0 text-faint-foreground" aria-hidden />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" width="md">
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>{homes ? homeLabel(homes.current) : 'Workspaces'}</DropdownMenuLabel>
+            {mine.map((w) => (
+              <DropdownMenuItem key={w._id} onClick={() => navigate(`/w/${w._id}/inbox`)}>
+                <WorkspaceTile name={w.name} className="size-4 text-3xs" />
+                <span className="min-w-0 flex-1 truncate">{w.name}</span>
+                {w._id === data.workspace._id && <Check className="ml-auto" aria-label="Open now" />}
+              </DropdownMenuItem>
+            ))}
+            <DropdownMenuItem onClick={() => navigate('/welcome')}>
+              <Plus aria-hidden /> Create a workspace
             </DropdownMenuItem>
-          ))}
-        </DropdownMenuGroup>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={() => navigate('/join')}>
-          <KeyRound aria-hidden /> Enter a room code
-        </DropdownMenuItem>
-        <DropdownMenuItem onClick={() => navigate('/welcome')}>
-          <Plus aria-hidden /> Create a workspace
-        </DropdownMenuItem>
-        {isAdmin(data) && canMove() && (
-          <DropdownMenuItem onClick={() => navigate(`/w/${data.workspace._id}/settings#move`)}>
-            <ArrowRightLeft aria-hidden /> Move this workspace to…
-          </DropdownMenuItem>
-        )}
-      </DropdownMenuContent>
-    </DropdownMenu>
+            {isAdmin(data) && canMove() && (
+              <DropdownMenuItem onClick={() => navigate(`/w/${data.workspace._id}/settings#move`)}>
+                <ArrowRightLeft aria-hidden /> Move this workspace to…
+              </DropdownMenuItem>
+            )}
+          </DropdownMenuGroup>
+          {homes && (
+            <>
+              <DropdownMenuSeparator />
+              <OtherHomeItems choices={homes} />
+            </>
+          )}
+          {!local && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={() => navigate('/join')}>
+                <KeyRound aria-hidden /> Join with a code
+              </DropdownMenuItem>
+              {isAdmin(data) && (
+                <DropdownMenuItem onClick={invite}>
+                  <UserPlus aria-hidden /> Invite people
+                </DropdownMenuItem>
+              )}
+            </>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      {homes?.dialogs}
+    </>
   );
 }
 
-function UserMenu({ data }: { data: WorkspaceData }) {
+/**
+ * The footer (spec 4.2): one 32 px row, your avatar and name opening the account menu, and Settings beside it. The
+ * menu holds Settings, Connections, Keyboard shortcuts, Theme and Texture, and Sign out only when hosted: a local
+ * workspace has no one to sign out to.
+ */
+function UserRow({ data }: { data: WorkspaceData }) {
   const { signOut, user } = useAuth();
   const { theme, setTheme } = useTheme();
+  const [texture, setTexture] = useTexture();
+  const { openShortcuts } = useShellActions();
+  const local = useLocality() === 'local';
   const navigate = useNavigate();
   const base = `/w/${data.workspace._id}`;
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger render={<SidebarMenuButton size="lg" aria-label="Your account and settings" />}>
-        <Avatar name={data.me.name} url={user?.profilePictureUrl ?? undefined} size={28} />
-        <span className="flex min-w-0 flex-1 flex-col text-left leading-tight">
-          <span className="truncate text-base font-medium">{data.me.name}</span>
-          <span className="truncate text-xs text-muted-foreground capitalize">{data.me.role}</span>
-        </span>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent side="top" align="start" className="w-60">
-        <DropdownMenuItem onClick={() => navigate(`${base}/settings`)}>
-          <SettingsIcon aria-hidden /> Settings
-        </DropdownMenuItem>
-        <DropdownMenuItem onClick={() => navigate('/connections')}>
-          <Link2 aria-hidden /> MCP connections
-        </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuGroup>
-          <DropdownMenuLabel>Appearance</DropdownMenuLabel>
-          <DropdownMenuRadioGroup value={theme ?? 'system'} onValueChange={(v) => setTheme(String(v))}>
-            <DropdownMenuRadioItem value="system">
-              <Monitor aria-hidden /> System
-            </DropdownMenuRadioItem>
-            <DropdownMenuRadioItem value="light">
-              <Sun aria-hidden /> Light
-            </DropdownMenuRadioItem>
-            <DropdownMenuRadioItem value="dark">
-              <Moon aria-hidden /> Dark
-            </DropdownMenuRadioItem>
-          </DropdownMenuRadioGroup>
-        </DropdownMenuGroup>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={() => signOut()}>
-          <LogOut aria-hidden /> Sign out
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <div data-slot="sidebar-user-row" className="flex h-8 items-center gap-0.5 max-md:h-11">
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={
+            <Button
+              variant="ghost"
+              aria-label="Your account and settings"
+              className="h-8 min-w-0 flex-1 justify-start gap-2 border-0 px-1.5 text-left font-normal data-popup-open:bg-fill-selected max-md:h-11"
+            />
+          }
+        >
+          <Avatar name={data.me.name} url={user?.profilePictureUrl ?? undefined} size="sm" />
+          <span className="min-w-0 truncate text-sm font-medium text-muted-foreground">{data.me.name}</span>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent side="top" align="start" width="md">
+          <DropdownMenuItem onClick={() => navigate(`${base}/settings`)}>
+            <SettingsIcon aria-hidden /> Settings
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={() => navigate(`${base}/connections`)}>
+            <Link2 aria-hidden /> Connections
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={openShortcuts}>
+            <Keyboard aria-hidden /> Keyboard shortcuts
+            <DropdownMenuShortcut>
+              <ShortcutKeys id="shortcuts.open" />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>Theme</DropdownMenuLabel>
+            <DropdownMenuRadioGroup value={theme ?? 'system'} onValueChange={(v) => setTheme(String(v))}>
+              <DropdownMenuRadioItem value="system">
+                System
+              </DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="light">
+                Light
+              </DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="dark">
+                Dark
+              </DropdownMenuRadioItem>
+            </DropdownMenuRadioGroup>
+          </DropdownMenuGroup>
+          <DropdownMenuSeparator />
+          <DropdownMenuGroup>
+            <DropdownMenuLabel>Texture</DropdownMenuLabel>
+            <DropdownMenuRadioGroup value={texture} onValueChange={(v) => setTexture(v as Texture)}>
+              <DropdownMenuRadioItem value="none">None</DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="dither">Dither</DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="grain">Grain</DropdownMenuRadioItem>
+            </DropdownMenuRadioGroup>
+          </DropdownMenuGroup>
+          {!local && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={() => signOut()}>
+                <LogOut aria-hidden /> Sign out
+              </DropdownMenuItem>
+            </>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <Hint label="Settings" shortcut="go.settings">
+        <Button variant="ghost" size="icon-sm" aria-label="Settings" render={<NavLink to={`${base}/settings`} />}>
+          <SettingsIcon />
+        </Button>
+      </Hint>
+    </div>
   );
 }

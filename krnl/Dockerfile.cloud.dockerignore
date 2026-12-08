@@ -1,0 +1,27 @@
+# The build context of krnl/Dockerfile.cloud (the repository's root): only what the build reads.
+# That is krnl/ and one hub/ file the core library compiles in. Docker reads the patterns in
+# order, so the last line lets that one file back in.
+**/node_modules
+**/target
+**/dist
+**/dist-desktop
+.git
+.claude
+handoff
+legacy
+whatstrue
+docs
+packages
+hub
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/.env*
+**/*.krnl
+**/*.krnl-db
+**/*.krnl-db.zenc
+**/*.fence
+**/*.krnl-lock
+fly.toml
+fly.cloud.toml
+!hub/src/pages/localProfileConfirm.txt

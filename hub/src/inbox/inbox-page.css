@@ -1,0 +1,26 @@
+/* The Inbox (docs/design/kernel-ui-spec.md 7). Owner: S1. Phone rules are in mobile.css, under S1 inbox. */
+
+/* Read rows step back to text-2; unread ones stay text-1 and 500, so what is new reads at a glance without colour. */
+.inbox-read [data-slot='row-title'] > span:first-child > span:first-child {
+  color: var(--muted-foreground);
+}
+
+/* A long title gives way to its meta (the group's count and the project), so a group can always be opened. */
+.inbox-row [data-slot='row-title'] > span:first-child > span:first-child {
+  flex-shrink: 1;
+}
+.inbox-row [data-slot='row-meta'] {
+  flex-shrink: 0;
+  max-width: 45%;
+}
+
+/* The rest of an open group sit under the first row's title: past its tick box (16 + 12) and avatar (24 + 12). */
+.inbox-nested [data-slot='row-lead']:first-of-type {
+  margin-left: 64px;
+}
+
+/* The selection dock sits straight in the panel's column, so on a short list it drops to the panel's foot and the
+   bar floats 16 px above the panel edge (spec 3.2); on a long one it stays sticky at the bottom. */
+.inbox-dock {
+  margin-top: auto;
+}

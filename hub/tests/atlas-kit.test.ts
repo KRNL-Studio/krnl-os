@@ -9,7 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { generateKeyPairSync, sign } from 'node:crypto';
 // @ts-expect-error plain JS module served to users
-import { applyUpdate, checkForUpdate, exitWhenKitChanges, localKitVersion, recordInstalledKit, recoverKit } from '../public/agent/atlas-kit.mjs';
+import { applyUpdate, checkForUpdate, exitWhenKitChanges, isLoopbackUrl, kitTrust, localKitVersion, recordInstalledKit, recoverKit } from '../public/agent/atlas-kit.mjs';
 // @ts-expect-error plain JS script
 import { KIT_FILES, manifestFor } from '../scripts/kit-sign.mjs';
 
@@ -288,7 +288,7 @@ test('every relative module dependency is covered by the signed kit and every se
 
 const bootstrapSource = () => /<<'ATLAS_BOOTSTRAP'\n([\s\S]*?)\nATLAS_BOOTSTRAP/.exec(fs.readFileSync(path.join(AGENT, 'setup.sh'), 'utf8'))![1];
 
-async function manualBootstrap(dir: string, pub: ReturnType<typeof publish>) {
+async function manualBootstrap(dir: string, pub: { served: Record<string, Buffer> }, extra: string[] = [], host = '127.0.0.1') {
   const server = createServer((req, res) => {
     const name = req.url?.replace(/^\/agent\//, '') || '';
     const body = pub.served[name]; res.writeHead(body ? 200 : 404); res.end(body || 'Not found');
@@ -300,7 +300,7 @@ async function manualBootstrap(dir: string, pub: ReturnType<typeof publish>) {
   const source = bootstrapSource().replace(/const PINNED_KEY = '[^']+'/u, `const PINNED_KEY = '${publicKey}'`);
   try {
     return await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-      const child = spawn(process.execPath, ['--input-type=module', '-', url, dir], { stdio: ['pipe', 'pipe', 'pipe'], timeout: 20_000 });
+      const child = spawn(process.execPath, ['--input-type=module', '-', url.replace('127.0.0.1', host), dir, ...extra], { stdio: ['pipe', 'pipe', 'pipe'], timeout: 20_000 });
       let stdout = '', stderr = '';
       child.stdout.on('data', data => { stdout += data.toString(); }); child.stderr.on('data', data => { stderr += data.toString(); });
       child.once('error', reject); child.once('close', code => resolve({ code, stdout, stderr })); child.stdin.end(source);
@@ -387,4 +387,102 @@ test('a long-running process exits for new code only when the version changes an
   await new Promise((r) => setTimeout(r, 30));
   expect(exit).toHaveBeenCalledWith(75);
   stop();
+});
+
+// A KRNL OS on this computer signs the kit it ships with a key of its own (krnl-api agent_kit.rs), whose
+// public half the setup command carries (docs/agent-api.md, "How a device trusts its kit").
+const LOCAL = 'http://127.0.0.1:47105';
+const own = keypair();
+
+/** A kit as a core on this computer serves it: kit-local.json and kit-local.sig, signed with `key`. */
+function publishLocal(version: string, opts: { key?: typeof privateKey; real?: boolean; signedAt?: string } = {}) {
+  const pub = publish(version, { real: opts.real, signedAt: opts.signedAt });
+  const json = pub.served['kit.json'];
+  const served: Record<string, Buffer> = { ...pub.served, 'kit-local.json': json, 'kit-local.sig': Buffer.from(sign(null, json, opts.key ?? own.privateKey).toString('base64')) };
+  delete served['kit.json'];
+  delete served['kit.sig'];
+  const fetch = vi.fn(async (url: string) => {
+    const name = url.slice(`${LOCAL}/agent/`.length);
+    return url.startsWith(LOCAL) && served[name] ? new Response(new Uint8Array(served[name])) : new Response('not found', { status: 404 });
+  });
+  return { ...pub, served, fetch };
+}
+
+test("a device set up with its own computer's KRNL OS checks that core's key, and updates from it", async () => {
+  const dir = installed();
+  const pub = publishLocal('2');
+  const cfg = { url: LOCAL, kitKey: own.publicKey };
+  const r = await checkForUpdate(cfg, { dir, fetch: pub.fetch });
+  expect(r.manifest.signedBy).toBe(own.publicKey);
+  const applied = await applyUpdate(cfg, r.manifest, { dir, fetch: pub.fetch });
+  expect(applied.version).toBe(pub.manifest.version);
+  expect(pub.fetch).toHaveBeenCalledWith(`${LOCAL}/agent/kit-local.json`, expect.anything());
+  expect(pub.fetch).not.toHaveBeenCalledWith(`${LOCAL}/agent/kit.json`, expect.anything());
+});
+
+test('another program on the port, or another KRNL OS, cannot vouch for a kit: only the key from the setup command can', async () => {
+  const dir = installed();
+  const before = snapshot(dir);
+  // Signed, but by a key that is not the one this device was set up with.
+  const impostor = publishLocal('2', { key: keypair().privateKey });
+  await expect(checkForUpdate({ url: LOCAL, kitKey: own.publicKey }, { dir, fetch: impostor.fetch })).rejects.toThrow(/kit-local.json is not signed by the KRNL OS on this computer/);
+  // The right signature, with a file changed after signing.
+  const tampered = publishLocal('3');
+  const { manifest } = await checkForUpdate({ url: LOCAL, kitKey: own.publicKey }, { dir, fetch: tampered.fetch });
+  tampered.served['atlas-runner.mjs'] = Buffer.from('process.exit(0)\n');
+  await expect(applyUpdate({ url: LOCAL, kitKey: own.publicKey }, manifest, { dir, fetch: tampered.fetch })).rejects.toThrow(/atlas-runner.mjs does not match kit.json/);
+  expect(snapshot(dir)).toEqual(before);
+});
+
+test("a kit key counts only for an address on this computer: a hosted kit still needs KRNL OS's signature", async () => {
+  expect(kitTrust({ url: 'https://os.krnl.studio', kitKey: own.publicKey })).toMatchObject({ manifest: 'kit.json', signer: 'KRNL OS' });
+  expect(kitTrust({ url: 'http://192.168.1.5:47105', kitKey: own.publicKey }).manifest).toBe('kit.json');
+  expect(kitTrust({ url: LOCAL, kitKey: 'not a key' }).manifest).toBe('kit.json');
+  expect(kitTrust({ url: LOCAL }).manifest).toBe('kit.json');
+  expect(kitTrust({ url: 'http://localhost:5173', kitKey: own.publicKey }).manifest).toBe('kit-local.json');
+  for (const [url, ok] of [['http://127.0.0.1:1', true], ['http://[::1]:1', true], ['https://127.0.0.1.evil.test', false], ['file:///tmp', false]] as const) expect(isLoopbackUrl(url), url).toBe(ok);
+  // So a hosted kit signed with a device's local key is refused, wherever the key came from.
+  const dir = installed();
+  const before = snapshot(dir);
+  const signedLocally = publish('2', { key: own.privateKey });
+  await expect(checkForUpdate({ url: URL_, kitKey: own.publicKey }, { dir, fetch: signedLocally.fetch })).rejects.toThrow(/kit.json is not signed by KRNL OS/);
+  expect(snapshot(dir)).toEqual(before);
+});
+
+test('moving a device between homes is not taken for going back to an older kit', async () => {
+  const dir = installed();
+  const local = publishLocal('local', { signedAt: '2026-12-04T12:00:00.000Z' });
+  const cfg = { url: LOCAL, kitKey: own.publicKey };
+  await applyUpdate(cfg, (await checkForUpdate(cfg, { dir, fetch: local.fetch })).manifest, { dir, fetch: local.fetch });
+  // The hosted kit was signed before this core started; it is another signer, so that is not a rollback.
+  const hosted = publish('hosted', { signedAt: '2026-11-23T12:00:00.000Z' });
+  expect((await checkForUpdate({ url: URL_ }, { dir, fetch: hosted.fetch, publicKey })).available).toBe(true);
+  // But the same signer's older kit still is.
+  const older = publishLocal('older', { signedAt: '2026-12-01T12:00:00.000Z' });
+  await expect(checkForUpdate(cfg, { dir, fetch: older.fetch })).rejects.toThrow(/not going back/);
+});
+
+test('the setup bootstrap installs a kit vouched for by the key in the command, and refuses any other', async () => {
+  const dir = installed();
+  const before = snapshot(dir);
+  const pub = publishLocal('bootstrap', { real: true });
+  // The same served kit, checked against another key: what a wrong port or another program would give.
+  const wrong = await manualBootstrap(dir, pub, [keypair().publicKey]);
+  expect(wrong.code).not.toBe(0);
+  expect(wrong.stderr).toContain('kit-local.json is not signed by the KRNL OS that showed you this command');
+  expect(snapshot(dir)).toEqual(before);
+  // No key at all: it wants KRNL OS's own kit.json, which a core on this computer does not serve.
+  const none = await manualBootstrap(dir, pub);
+  expect(none.code).not.toBe(0);
+  expect(none.stderr).toContain('kit.json: HTTP 404');
+  // A key for an address that is not this computer's is refused before anything is fetched.
+  const remote = await manualBootstrap(dir, pub, [own.publicKey], 'krnl.test');
+  expect(remote.code).not.toBe(0);
+  expect(remote.stderr).toContain('accepted only from KRNL OS on this computer');
+  expect(snapshot(dir)).toEqual(before);
+  const ok = await manualBootstrap(dir, pub, [own.publicKey]);
+  expect(ok.code, ok.stderr).toBe(0);
+  expect(ok.stdout).toContain(`verified kit ${pub.manifest.version}`);
+  for (const file of KIT_FILES as string[]) expect(fs.readFileSync(path.join(dir, file))).toEqual(pub.served[file]);
+  expect(JSON.parse(fs.readFileSync(path.join(dir, 'kit.json'), 'utf8')).signedBy).toBe(own.publicKey);
 });

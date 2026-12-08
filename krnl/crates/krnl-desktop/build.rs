@@ -5,9 +5,22 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_SMOKE").is_some() && std::env::var("PROFILE").as_deref() == Ok("release") {
         panic!("the `smoke` feature prints the launch token: it is for the smoke test's debug builds, never a release");
     }
-    // The app's own commands (src/remote_homes.rs COMMANDS, and src/save_file.rs). With an app manifest every
-    // app command needs a capability, and only the main windows on the core's loopback origin are given one
-    // (remote_homes::install, save_file::install).
+    // The connectors sidecar is bundled from packages/connectors/dist (tauri.conf.json resources, and
+    // src/connectors). Checking or testing the code does not need it built, only there, so a missing
+    // folder is made empty and the app says the runtime is not in this build. A release must carry it.
+    let manifest = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
+    let sidecar = manifest.join("../../../packages/connectors/dist");
+    println!("cargo:rerun-if-changed={}", sidecar.join("host.js").display());
+    if std::env::var("PROFILE").as_deref() == Ok("release") && !sidecar.join("host.js").is_file() {
+        panic!("the connectors sidecar is not built: run `npm ci && npm run build` in packages/connectors first");
+    }
+    // Written in the source tree, not OUT_DIR, because Tauri checks the resource path in tauri.conf.json
+    // exists. The folder is ignored by git. Run from source without `npm run build`, the Connectors tab
+    // says the runtime is not in this build, so the empty folder never hides a missing build silently.
+    std::fs::create_dir_all(&sidecar).expect("making packages/connectors/dist");
+    // The app's own commands (src/remote_homes.rs COMMANDS, src/save_file.rs, src/local_runner.rs COMMANDS).
+    // With an app manifest every app command needs a capability, and only the main windows on the core's
+    // loopback origin are given one (remote_homes::install, save_file::install, local_runner::install).
     const COMMANDS: &[&str] = &[
         "remote_home_save",
         "remote_home_redeem",
@@ -28,6 +41,9 @@ fn main() {
         "remote_home_move_interrupted",
         "remote_home_move_resume",
         "save_core_file",
+        "local_runner_status",
+        "local_runner_start",
+        "local_runner_stop",
     ];
     tauri_build::try_build(
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),

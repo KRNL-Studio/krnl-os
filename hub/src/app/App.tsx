@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from 'react';
 import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
 import { profileHint } from '@/homes/localOnly';
 import { LocalHomeOnly } from '@/homes/LocalHomeOnly';
@@ -7,8 +7,10 @@ import { useAuth } from '@/auth';
 import { api } from '../../convex/_generated/api';
 import { AlreadySignedIn, SignIn } from '@/pages/SignIn';
 import { Loading } from '@/shell/Loading';
+import { welcomeHold } from '@/export/importer';
 import { prefetchData, prefetchRoute } from '@/lib/prefetch';
 import { PanelBoundary } from '@/shell/PanelBoundary';
+import { RouteNotFound } from '@/shell/NotFound';
 import { hasSession, markSession } from '@/lib/session';
 import { takePendingCode } from '@/lib/pending';
 import { takePendingMcpRequest } from '@/agents/mcpRequest';
@@ -188,12 +190,15 @@ function SignedIn() {
             <Route path="boards" element={<BoardsPage />} />
             <Route path="boards/:boardId" element={<BoardRoute />} />
             <Route path="agents" element={<AgentsPage />} />
+            <Route path="connections" element={<McpConnectionsPage />} />
             <Route path="history/map" element={<HistoryMap />} />
             <Route path="history/:sessionId?" element={<HistoryPage />} />
             <Route path="p/:projectId/*" element={<ProjectPage />} />
             <Route path="settings/:tab?" element={<Settings />} />
+            {/* A path inside a workspace that names nothing: Not found, never the Inbox (spec 3.18). */}
+            <Route path="*" element={<RouteNotFound />} />
           </Route>
-          <Route path="*" element={<Navigate to="/" replace />} />
+          <Route path="*" element={<RouteNotFound />} />
         </Routes>
       </Suspense>
     </PanelBoundary>
@@ -207,12 +212,14 @@ function Home() {
   const [pendingMcp] = useState(takePendingMcpRequest);
   const [pendingDevmode] = useState(() => (pendingMcp ? null : takePendingDevmode()));
   const [pending] = useState(() => (pendingMcp || pendingDevmode ? null : takePendingCode()));
+  // An import from the welcome screen makes the first workspace; the screen stays until its report is read.
+  const importing = useSyncExternalStore(welcomeHold.subscribe, welcomeHold.get);
   if (pendingMcp) return <Navigate to={pendingMcp} replace />;
   if (pendingDevmode) return <Navigate to={pendingDevmode} replace />;
   if (pending) return <Navigate to={`/join/${pending}`} replace />;
   if (me === undefined || mine === undefined) return <Loading />;
   // Stay subscribed while the welcome screen is open. Another window may create the first workspace.
-  if (!mine.length) return <Welcome />;
+  if (!mine.length || importing) return <Welcome />;
   const last = mine.find((w) => w._id === me?.lastWorkspaceId) ?? mine[0];
   return <Navigate to={`/w/${last._id}/inbox`} replace />;
 }

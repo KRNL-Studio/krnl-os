@@ -45,7 +45,7 @@ export function DeleteManyDialog({
   const cancel = useRef<HTMLButtonElement>(null);
   return (
     <AlertDialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
-      <AlertDialogContent className="sm:max-w-md" initialFocus={cancel}>
+      <AlertDialogContent initialFocus={cancel}>
         {open && (
           <Confirm
             workspaceId={workspaceId}
@@ -185,7 +185,7 @@ function Confirm({
           {going.length || preview === undefined ? 'Cancel' : 'Close'}
         </AlertDialogCancel>
         {going.length > 0 && (
-          <Button type="submit" variant="destructive" disabled={!matches || busy}>
+          <Button type="submit" variant="danger" disabled={!matches || busy}>
             {busy ? 'Deleting…' : 'Delete forever'}
           </Button>
         )}

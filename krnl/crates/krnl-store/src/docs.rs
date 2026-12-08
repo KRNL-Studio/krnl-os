@@ -925,20 +925,42 @@ impl<'c> Write<'c> {
 
     /// A new row in `table` with these fields. Returns its id.
     pub fn insert(&self, table: Table, fields: Doc) -> Result<String> {
+        let id = new_id(table);
+        self.insert_new(table, &id, None, fields)?;
+        Ok(id)
+    }
+
+    /// A new row whose id the caller made with `new_id` beforehand, so rows that point at each other
+    /// can be written in one go, and with the creation time it had elsewhere (no later than now). An
+    /// import of a workspace export writes its rows so (krnl-api's workspace_import.rs). Unlike
+    /// `insert_moved`, the row is new: it moves in from nowhere, and sync sends it on as any new row.
+    /// Refused when the id is not one of the table's, or a row with it is or was here.
+    pub fn insert_fresh(&self, table: Table, id: &str, created: f64, fields: Doc) -> Result<()> {
+        if table_number_of(id) != Some(table.number()) {
+            bail!("{id} is not an id of {}", table.name());
+        }
+        ensure!(created.is_finite() && created >= 0.0, "invalid creation time");
+        if self.moved_in_already(id)? || self.read_untracked(table, id)?.is_some() {
+            bail!("{} {id} is here already", table.name());
+        }
+        self.insert_new(table, id, Some(created), fields)
+    }
+
+    fn insert_new(&self, table: Table, id: &str, created: Option<f64>, fields: Doc) -> Result<()> {
         self.sync_row_write(table, || {
             fields.keys().try_for_each(|k| own_field(table, k))?;
-            let id = new_id(table);
-            let created = self.created();
+            let now = self.created();
+            let created = created.map_or(now, |c| c.min(now));
             let mut body = body_of(&fields);
             clean_fields(&mut body)?;
             let text = Value::Object(body.clone()).to_string();
             self.conn
                 .prepare_cached(&format!("insert into {} (id, created, doc) values (?1, ?2, ?3)", table.name()))?
                 .execute(rusqlite::params![id, created, text])?;
-            self.log_new_row(table, &id, created, &body)?;
-            let doc = row_to_doc(id.clone(), created, &text)?;
-            self.note_row_change(table, &id, None, Some(&doc), None)?;
-            Ok(id)
+            self.log_new_row(table, id, created, &body)?;
+            let doc = row_to_doc(id.to_owned(), created, &text)?;
+            self.note_row_change(table, id, None, Some(&doc), None)?;
+            Ok(())
         })
     }
 

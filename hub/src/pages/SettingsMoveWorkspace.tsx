@@ -31,7 +31,7 @@ import {
   type MoveState,
 } from '@/homes/move';
 import { isRemote, LOCAL_HOME_ID, type WorkspaceHome } from '@/homes/types';
-import { SettingsSection } from '@/pages/SettingsSection';
+import { SettingsList } from '@/pages/SettingsSection';
 import { useAuth } from '@/auth';
 import { activeHomeClient, fetchOn } from '@/homes/active';
 import { HOME_BEARER } from '@/homes/transport';
@@ -106,12 +106,10 @@ function MoveCard() {
 
   if (interrupted)
     return (
-      <SettingsSection
-        title="A move did not finish"
-        desc="Changes stay paused until it is sorted out, so the workspace is never written in two places."
-      >
+      <SettingsList title="A move did not finish">
+        <p className="mb-3 text-xs text-subtle-foreground">Changes stay paused until it is sorted out, so the workspace is never written in two places.</p>
         <InterruptedNotice move={interrupted} onSorted={() => setLoads((n) => n + 1)} />
-      </SettingsSection>
+      </SettingsList>
     );
   if (!state) return null;
   // Asked for from the workspace menu.
@@ -122,14 +120,12 @@ function MoveCard() {
   const there = movedTo ? homeAt(list, movedTo.url) : undefined;
 
   return (
-    <SettingsSection
-      title={remote ? 'Bring this home back' : 'Move this home'}
-      desc={
+    <SettingsList title={remote ? 'Bring this home back' : 'Move this home'}>
+      <p className="mb-3 text-xs text-subtle-foreground">{
         remote
           ? `Move every workspace on ${ctx.home.name} back to ${THIS_COMPUTER}. ${ctx.home.name} keeps a read-only copy.`
           : `Move every workspace on ${THIS_COMPUTER} to a server you are signed in to. Changes pause while it moves, and ${THIS_COMPUTER} keeps a read-only copy.`
-      }
-    >
+      }</p>
       <Card variant="padded" className="flex flex-wrap items-center gap-3" data-testid="move-card">
         {movedTo ? (
           <>
@@ -138,13 +134,13 @@ function MoveCard() {
               here.
             </p>
             {there && (
-              <Button variant="outline" size="sm" onClick={() => switchHome(ctx.registry, there.id)}>
+              <Button variant="secondary" size="sm" onClick={() => switchHome(ctx.registry, there.id)}>
                 Open it there
               </Button>
             )}
           </>
         ) : remote ? (
-          <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
+          <Button variant="secondary" size="sm" onClick={() => setOpen(true)}>
             Bring it back to {THIS_COMPUTER}
           </Button>
         ) : servers.length === 0 ? (
@@ -152,7 +148,7 @@ function MoveCard() {
             Add a server in the sidebar first. Then you can move here to it.
           </p>
         ) : (
-          <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
+          <Button variant="secondary" size="sm" onClick={() => setOpen(true)}>
             Move this workspace to…
           </Button>
         )}
@@ -170,7 +166,7 @@ function MoveCard() {
           onOpen={(home) => switchHome(ctx.registry, home?.id ?? LOCAL_HOME_ID)}
         />
       )}
-    </SettingsSection>
+    </SettingsList>
   );
 }
 
@@ -226,7 +222,7 @@ export function InterruptedNotice({ move, onSorted }: { move: InterruptedMove; o
           Resume
         </Button>
         {error && (
-          <Button variant="outline" size="sm" onClick={() => void resume(true)} disabled={busy}>
+          <Button variant="secondary" size="sm" onClick={() => void resume(true)} disabled={busy}>
             Resume {move.source} anyway
           </Button>
         )}
@@ -396,7 +392,7 @@ export function MoveDialog({
             </>
           )}
           {running && (
-            <Button variant="outline" disabled={!progress.cancellable} onClick={() => void cancelMove()}>
+            <Button variant="secondary" disabled={!progress.cancellable} onClick={() => void cancelMove()}>
               {progress.cancellable ? 'Cancel' : 'Too late to cancel'}
             </Button>
           )}
@@ -406,7 +402,7 @@ export function MoveDialog({
             </Button>
           )}
           {progress && !running && (
-            <Button variant={progress.standing === 'done' ? 'outline' : 'default'} onClick={onClose}>
+            <Button variant={progress.standing === 'done' ? 'secondary' : 'primary'} onClick={onClose}>
               Close
             </Button>
           )}
