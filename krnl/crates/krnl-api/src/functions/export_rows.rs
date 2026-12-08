@@ -340,6 +340,17 @@ pub(crate) fn without(mut row: Doc, never: &[&str]) -> Doc {
     }
     row
 }
+/// The files a chat message carries, as an export's attachments: `{storageId, name}` each.
+pub(crate) fn message_files(d: &Doc) -> Vec<Value> {
+    let files = d.get("files").and_then(Value::as_array).into_iter().flatten();
+    files
+        .filter_map(|f| {
+            let storage_id = f.get("storageId")?.as_str()?;
+            Some(serde_json::json!({ "storageId": storage_id, "name": f.get("name").cloned().unwrap_or(Value::Null) }))
+        })
+        .collect()
+}
+
 pub(crate) fn attachment(table: &str, d: &Doc) -> Option<Value> {
     ["issueMedia", "docMedia", "boardMedia"].contains(&table).then(|| {
         let mut out = Doc::new();

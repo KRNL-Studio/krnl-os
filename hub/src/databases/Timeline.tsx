@@ -21,6 +21,7 @@ import { dayNumber, shiftDay, timelineDates, timelineEdit, timelineWindow } from
 import { displayValue, type DatabaseRow, type ViewRequest } from '../../shared/databases';
 import { glideTo } from '@/lib/motion';
 import { Hint } from '@/components/Hint';
+import { NoDateProperty } from './NoDateProperty';
 
 const ReadOnlyCell = memo(function ReadOnlyCell({
   row,
@@ -340,8 +341,7 @@ export function Timeline(props: ViewProps) {
     },
     onKeyDown: (e: KeyboardEvent<HTMLButtonElement>) => keyboard(e, row, mode),
   });
-  if (!property)
-    return <p className="p-6 text-base text-muted-foreground">Add a date property to place rows on a timeline.</p>;
+  if (!property) return <NoDateProperty view="timeline" onAdd={props.addProperty} />;
   return (
     <div className="db-timeline">
       <div className="db-timeline-toolbar db-controls">

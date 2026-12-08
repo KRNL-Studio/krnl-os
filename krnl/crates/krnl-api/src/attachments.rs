@@ -19,7 +19,8 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::functions::files_access::{attach_file, attachment_name, can_upload, upload_target};
+use crate::functions::attached_files::{upload_place, Target};
+use crate::functions::files_access::{attach_file, attachment_name, can_upload};
 use crate::functions::{bearer_token, str_of};
 use crate::rpc::Ctx;
 use crate::storage::{
@@ -97,7 +98,20 @@ fn parse_start(bytes: &[u8]) -> Result<Start> {
     let a: Value = serde_json::from_str(&String::from_utf8_lossy(bytes))
         .map_err(|_| error("Invalid upload request", StatusCode::BAD_REQUEST))?;
     let text = |k| a.get(k).and_then(Value::as_str).ok_or_else(invalid);
-    let (doc, name, content_type, hash) = (text("docId")?, text("name")?, text("contentType")?, text("sha256")?);
+    // A page's upload names its page. The core also takes one for an issue or a channel, claimed later by
+    // the comment, attach or message that carries it: exactly one of the three.
+    let named: Vec<&str> = ["docId", "issueId", "channelId"].into_iter().filter(|k| a.get(*k).is_some()).collect();
+    let (key, table) = match named.as_slice() {
+        ["docId"] => ("docId", None),
+        ["issueId"] => ("issueId", Some(Table::Issues)),
+        ["channelId"] => ("channelId", Some(Table::Channels)),
+        _ => return Err(invalid()),
+    };
+    let doc = text(key)?;
+    if table.is_some_and(|t| !is_id_of(doc, t)) {
+        return Err(error("Upload a file for an issue or a channel by its id", StatusCode::BAD_REQUEST));
+    }
+    let (name, content_type, hash) = (text("name")?, text("contentType")?, text("sha256")?);
     let size = a
         .get("size")
         .and_then(Value::as_f64)
@@ -123,7 +137,7 @@ fn parse_start(bytes: &[u8]) -> Result<Start> {
 
 // TS: hub/server/files.ts:298-309. SQLite's single write transaction replaces both advisory locks.
 fn start(app: &App, trusted: &StorageContext, owner_hash: &str, a: Start) -> Result<Value> {
-    if !is_id_of(&a.doc, Table::Docs) {
+    if Target::of(&a.doc).is_none() {
         bail!("docId is not an id of docs");
     }
     let who = identity(trusted);
@@ -135,7 +149,13 @@ fn start(app: &App, trusted: &StorageContext, owner_hash: &str, a: Start) -> Res
     let name = attachment_name(&a.name);
     app.store.write(|w| {
         // The access check, the count and the reservation in one write: nothing changes between them.
-        let (workspace, member) = can_upload(&ctx, w, &a.doc, trusted.credential.as_ref())?;
+        let (workspace, member) = match Target::of(&a.doc) {
+            Some(Target::Doc) => can_upload(&ctx, w, &a.doc, trusted.credential.as_ref())?,
+            _ => {
+                let (workspace, me) = upload_place(&ctx, w, &a.doc, trusted.credential.as_ref())?;
+                (workspace, str_of(&me, "_id").to_owned())
+            }
+        };
         let content_type = storage::valid_content_type(&a.content_type)?;
         let count: u64 = w.conn().query_row(
             "select count(*) from fileUploads where owner_hash=?1 and storage_id is null and expires_at>?2",
@@ -234,8 +254,8 @@ fn session(
                 && s.expires > now()
         })
         .ok_or_else(|| error("Upload expired or unavailable", StatusCode::FORBIDDEN))?;
-    let (doc, me) = upload_target(ctx, r, &session.doc, trusted.credential.as_ref())?;
-    if str_of(&me, "_id") != session.member || str_of(&doc, "workspaceId") != session.workspace {
+    let (workspace, me) = upload_place(ctx, r, &session.doc, trusted.credential.as_ref())?;
+    if str_of(&me, "_id") != session.member || workspace != session.workspace {
         return Err(error("Upload owner changed", StatusCode::FORBIDDEN));
     }
     Ok((session, me))
@@ -296,6 +316,21 @@ fn advance(
     })
 }
 
+/// What a finished upload answers. A page's file is attached to the page at once. An issue's or a
+/// channel's waits, claimed by nothing and so readable by nobody, for the post that carries it: the
+/// answer names it, with no link.
+fn finished(ctx: &Ctx, w: &Write, me: &Doc, session: &Upload, storage_id: &str) -> Result<Value> {
+    if matches!(Target::of(&session.doc), Some(Target::Doc)) {
+        return Ok(attach_file(ctx, w, me, &session.doc, storage_id, &session.name)?.into_inner());
+    }
+    Ok(json!({
+        "storageId": storage_id,
+        "name": session.name,
+        "size": session.size,
+        "contentType": session.content_type,
+    }))
+}
+
 // TS: hub/server/files.ts:339-351, with the same checks and refusals in the same order. Today's
 // backend does all of it in one transaction that blocks no other writer. Here the store has one
 // writer, so the digest is checked in a read and the bytes copied one chunk per write before the
@@ -337,7 +372,7 @@ fn finish(app: &App, ctx: &Ctx, trusted: &StorageContext, owner_hash: &str, id: 
         app.store.write_tracked(|w| {
             let (session, me) = session(ctx, w, trusted, owner_hash, id, key)?;
             if let Some(storage_id) = &session.storage_id {
-                return Ok(attach_file(ctx, w, &me, &session.doc, storage_id, &session.name)?.into_inner());
+                return finished(ctx, w, &me, &session, storage_id);
             }
             // A session's storage_id is never cleared, so the read above found this one unfinished.
             let (hash, _) = checked.as_ref().expect("an unfinished session was checked");
@@ -355,7 +390,7 @@ fn finish(app: &App, ctx: &Ctx, trusted: &StorageContext, owner_hash: &str, id: 
                 session.size,
                 Limits::default(),
             )?;
-            let attachment = attach_file(ctx, w, &me, &session.doc, &storage_id, &session.name)?.into_inner();
+            let attachment = finished(ctx, w, &me, &session, &storage_id)?;
             w.conn().execute("update fileUploads set storage_id=?2 where id=?1", params![id, storage_id])?;
             Ok(attachment)
         })

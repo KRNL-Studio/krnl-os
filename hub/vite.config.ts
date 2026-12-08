@@ -3,13 +3,14 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import path from 'path';
 import { atlasApi, canvasVersions, devmodeScripts } from './server/vite';
+import { agentKitManifest } from './scripts/kit-build.ts';
 
 // https://vite.dev/config/
 export default defineConfig(({ mode, command }) => {
   // `npm run dev` serves /api too: give it the server's settings from .env.local.
   if (command === 'serve') Object.assign(process.env, loadEnv(mode, process.cwd(), ''));
   return {
-    plugins: [react(), tailwindcss(), atlasApi(), devmodeScripts(), canvasVersions()],
+    plugins: [react(), tailwindcss(), atlasApi(), devmodeScripts(), canvasVersions(), agentKitManifest()],
     resolve: {
       alias: [
         { find: '@', replacement: path.resolve(import.meta.dirname, './src') },

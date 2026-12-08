@@ -52,6 +52,9 @@ aes-gcm = { version = "0.11", features = ["zeroize"] }
 # Compress hosted database backups in bounded frames.
 zstd = { version = "0.13", default-features = false }
 zeroize = "1"
+# Reading a workspace export (functions/workspace_import.rs): the version the updater already locks,
+# with deflate on the zlib-rs backend flate2 uses above.
+zip = { version = "=9.4.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 uuid = { workspace = true, features = ["serde"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
@@ -67,6 +70,10 @@ test-identities = []
 workos-testkit = []
 # In-process export fixtures have no separate filesystem.
 export-testkit = []
+# `krnl-serve --github-stub URL`: the desktop's GitHub, with a keychain in memory, speaking to a local
+# stand-in for github.com and api.github.com, to check the GitHub dialog in a browser. Off by default;
+# krnl-desktop refuses to compile with it.
+github-stub = []
 
 [dev-dependencies]
 ctor = { version = "1.0.13", default-features = false }

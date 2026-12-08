@@ -27,6 +27,8 @@ import { useAuth } from '@/auth';
 import localProfile from './localProfileConfirm.txt?raw';
 import { useDeletionGrace } from '../lib/useDeletionGrace';
 import { SettingsRow } from './SettingsSection';
+import { useHomesContext } from '@/homes/context';
+import { whereDeleted } from '@/homes/cloud';
 
 /** The nightly database backups are kept 30 days (docs/go-live.md, Backups). Files are not in them. */
 const BACKUPS = 'Nightly backups of our database keep its records for up to 30 days more; then they are gone for good.';
@@ -66,11 +68,20 @@ function useReopen(which: string) {
 
 export function DeleteWorkspace() {
   const native = !!useAuth().reauthenticate;
+  const hostType = useHomesContext()?.home.hostType;
   const w = useWorkspace();
   const schedule = useMutation(api.workspaceDeletion.schedule);
   const [asking, setAsking] = useReopen('delete-workspace');
   const { name, _id: workspaceId, deletion } = w.workspace;
   const canCancel = useDeletionGrace(deletion?.at);
+  // In the desktop app, where the open home runs says what a delete reaches (the dialog has the whole story).
+  const where = !native
+    ? null
+    : hostType === 'cloud'
+      ? 'Deletes it on KRNL Cloud'
+      : hostType && hostType !== 'local'
+        ? 'Deletes it on the server this home runs on'
+        : 'Deletes it from this computer only';
   if (w.me.kind !== 'human' || w.me.role !== 'owner') return null;
   if (deletion)
     return (
@@ -84,7 +95,7 @@ export function DeleteWorkspace() {
   return (
     <SettingsRow
       title="Delete workspace"
-      description={native ? 'Deletes it from this computer only. Export it first to keep a copy' : 'Everything in it goes, for everyone. Export it first to keep a copy'}
+      description={where ? `${where}. Export it first to keep a copy` : 'Everything in it goes, for everyone. Export it first to keep a copy'}
     >
       <Button variant="danger" size="sm" aria-haspopup="dialog" onClick={() => setAsking(true)}>
         Delete workspace
@@ -98,6 +109,7 @@ export function DeleteWorkspace() {
           <>
             For 14 days it stays read-only: nothing new is written, device keys and invite codes stop, and any owner can
             cancel. Then every message, issue, page, board, file and run in it is deleted.{!native && ` ${BACKUPS}`}
+            {native && whereDeleted(hostType)}
           </>
         }
         label={`Type ${name} to confirm`}

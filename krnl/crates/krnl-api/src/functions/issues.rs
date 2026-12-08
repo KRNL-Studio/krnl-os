@@ -2696,14 +2696,40 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 struct CommentArgs {
     issue_id: String,
     body: String,
+    /// Uploads the comment carries (the core's own: today's backend takes no files on issues).
+    #[serde(default, deserialize_with = "optional")]
+    files: Option<Vec<super::attached_files::FileArg>>,
 }
 
 pub fn comment(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let CommentArgs { issue_id, body } = args(a)?;
+    let CommentArgs { issue_id, body, files } = args(a)?;
     id_arg(&issue_id, Table::Issues, "issueId")?;
     let issue = w.get(Table::Issues, &issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
     let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
-    comment_on(ctx, w, &me, &issue_id, &body)?;
+    let files = files.unwrap_or_default();
+    if files.is_empty() {
+        comment_on(ctx, w, &me, &issue_id, &body)?;
+        return Ok(Value::Null);
+    }
+    super::attached_files::check_files(&files)?;
+    if js_trim(&body).is_empty() {
+        // Files alone are a comment too: nobody is mentioned, so nobody is told.
+        if str_of(&issue, "workspaceId") != str_of(&me, "workspaceId") {
+            return Err(AppError::app("not_found", "No such issue"));
+        }
+        need_at(ctx, w, &me, &issue, Level::Comment, "issue")?;
+        add_activity(w, &issue_id, str_of(&me, "_id"), "comment", "")?;
+    } else {
+        comment_on(ctx, w, &me, &issue_id, &body)?;
+    }
+    // The comment just written: the newest of mine on this issue.
+    let range = Index::get(Table::IssueActivity, "by_issueId")?.eq("issueId", issue_id.as_str());
+    let mine = |_: &Viewer, d: &Doc| str_of(d, "kind") == "comment" && d.get("authorId") == me.get("_id");
+    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
+    let written = w.walk(&range, Order::Desc, None)?.visible_take(&anyone, &mine, 1);
+    let activity = written.into_iter().next().map(Visible::into_inner);
+    let activity = activity.ok_or_else(|| AppError::Internal(anyhow::anyhow!("the comment was not written")))?;
+    super::attached_files::attach_to_issue_as(w, &me, &issue, Some(str_of(&activity, "_id")), &files)?;
     Ok(Value::Null)
 }
 

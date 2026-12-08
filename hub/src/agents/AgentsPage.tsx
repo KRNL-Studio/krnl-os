@@ -24,6 +24,7 @@ import { askAgainFor, useSkippedAgents } from '@/chat/confirmAgents';
 import { foldIdle } from '../../shared/agents';
 import { SummonDialog } from './SummonDialog';
 import { ConnectDevice } from './ConnectDevice';
+import { LocalRunner } from './LocalRunner';
 import { NewAgent } from './NewAgent';
 import { HeldRuns } from './DeviceRunLimits';
 import { DevicesSection } from './Devices';
@@ -303,6 +304,9 @@ export function AgentsPage() {
               </PageSection>
               <DevicesSection devices={devices} policies={policies} members={members ?? []} now={now} />
               <HeldRuns key={w.workspace._id} workspaceId={w.workspace._id} />
+              <div className="mt-8 empty:hidden">
+                <LocalRunner />
+              </div>
             </>
           )}
         </PageBody>

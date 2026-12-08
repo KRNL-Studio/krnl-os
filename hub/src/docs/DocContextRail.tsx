@@ -9,6 +9,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { DocumentLinks, RevisionHistory, type DocDetails } from '@/knowledge/DocumentDetails';
+import { revisionNames } from '@/knowledge/document';
 import type { OutlineItem } from './DocEditor';
 import { Hint } from '@/components/Hint';
 
@@ -204,9 +205,10 @@ function ActivityList({ docId, createdAt }: { docId: Id<'docs'>; createdAt: numb
       </div>
     ) : null;
   if (revisions === null) return <p className="text-sm text-subtle-foreground">Activity is unavailable</p>;
+  const names = revisionNames(revisions.page, revisions.isDone);
   return (
     <ol className="relative space-y-4 pl-4 before:absolute before:inset-y-1 before:left-1.25 before:w-px before:bg-border">
-      {revisions.page.map((revision) => (
+      {revisions.page.map((revision, i) => (
         <li key={revision._id} className="relative min-w-0">
           <span
             aria-hidden
@@ -214,7 +216,7 @@ function ActivityList({ docId, createdAt }: { docId: Id<'docs'>; createdAt: numb
           />
           <p className="text-sm break-words">
             <span className="font-medium">{revision.createdByLabel || 'Someone'}</span>{' '}
-            <span className="text-muted-foreground">saved revision {revision.revision}</span>
+            <span className="text-muted-foreground">saved {names[i].toLowerCase()}</span>
           </p>
           {revision.reason && <p className="text-xs break-words text-muted-foreground">{revision.reason}</p>}
           <time className="text-xs text-muted-foreground" dateTime={new Date(revision.createdAt).toISOString()}>

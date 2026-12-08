@@ -6,7 +6,11 @@
 //! waits for the runs (`Daemon::work`); an Update press the hub reports is handed to it (`set_updates`).
 //!
 //! Nothing starts the runner on its own: a config in `~/.atlas/agent.json` is not enough. It
-//! would claim runs beside the atlas-runner already on the device, so it is started explicitly.
+//! would claim runs beside the atlas-runner already on the device, so it is started explicitly,
+//! with `--config FILE` or for the homes `krnld pair` paired (`crate::homes`).
+//!
+//! Every part of atlas-runner.mjs the runner needs is ported. `NoLaunch` is a launcher that starts
+//! nothing, for tests of the loop and its claims.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,15 +19,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde::Deserialize;
-
-/// Stops a function at a part of atlas-runner.mjs not ported yet, with an error naming the TS
-/// function (`unported!("atlas-runner.mjs launch")`), so `grep -r 'unported!(' krnl/` lists what
-/// is left.
-macro_rules! unported {
-    ($what:literal) => {
-        return Err(anyhow::anyhow!(concat!($what, " is not ported to krnld yet")))
-    };
-}
 
 mod api;
 mod boxes;
@@ -36,6 +31,7 @@ mod js;
 mod launch;
 mod launches;
 mod live;
+pub mod mcp;
 mod outbox;
 mod plan;
 mod resume;
@@ -43,9 +39,10 @@ mod tools;
 
 pub use api::{ApiError, Hub};
 pub use boxes::scopes_work;
+pub(crate) use config::resolve_command;
 pub use config::{config_path, load_config, Config, Preset};
 pub use exec::exec_target;
-pub use launch::{Active, Launch, Launcher, PtyLauncher, Report, Started, Stop, Unported};
+pub use launch::{Active, Launch, Launcher, NoLaunch, PtyLauncher, Report, Started, Stop};
 pub use live::Live;
 
 use cwd::sweep_scratch;
@@ -175,6 +172,24 @@ pub struct Runner {
     /// the loop ends at once. A wake while a cycle is going is kept for the next wait, where the TS
     /// runner's is lost until the next heartbeat.
     wake: tokio::sync::Notify,
+    /// How the last cycle went, for `health`: None before the first ends, then Ok or the error.
+    last_cycle: Mutex<Option<Result<(), String>>>,
+}
+
+/// What a runner is doing, as `krnld homes` and the desktop app show it (`Runner::health`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase", tag = "state")]
+pub enum Health {
+    /// No cycle has ended yet: it has not reached its home.
+    Starting,
+    /// It reached its home last time and has no run going.
+    Idle,
+    /// Runs going.
+    Running { runs: usize },
+    /// The last cycle failed (the home did not answer), or the runner stopped on an error.
+    Error { error: String },
+    /// It stopped as asked.
+    Stopped,
 }
 
 impl Runner {
@@ -196,6 +211,7 @@ impl Runner {
             shutdown_by: std::sync::OnceLock::new(),
             updates: std::sync::OnceLock::new(),
             wake: tokio::sync::Notify::new(),
+            last_cycle: Mutex::new(None),
         };
         runner.forget_leftover_claim()?;
         Ok(runner)
@@ -255,14 +271,51 @@ impl Runner {
     pub fn busy(&self) -> usize {
         self.lock().busy()
     }
+
+    /// Notes how a cycle went, for `health`.
+    fn cycle_went(&self, went: Result<(), String>) {
+        *self.last_cycle.lock().unwrap_or_else(|e| e.into_inner()) = Some(went);
+    }
+
+    /// What the runner is doing now. A run going counts as running even while its home does not
+    /// answer, since it is still going here.
+    pub fn health(&self) -> Health {
+        let runs = self.active();
+        if self.stopping() {
+            return Health::Stopped;
+        }
+        if runs > 0 {
+            return Health::Running { runs };
+        }
+        match &*self.last_cycle.lock().unwrap_or_else(|e| e.into_inner()) {
+            None => Health::Starting,
+            Some(Ok(())) => Health::Idle,
+            Some(Err(error)) => Health::Error { error: error.clone() },
+        }
+    }
+
+    /// Where `krnld serve` keeps what `health` says for this runner, in its state folder, for the
+    /// desktop app and `krnld homes` to read.
+    pub fn status_path(&self) -> PathBuf {
+        status_path(&self.hub.cfg.path)
+    }
+}
+
+/// The status file of the runner for the config at `config` (`Runner::status_path`).
+pub fn status_path(config: &Path) -> PathBuf {
+    state_path_of(config).join("status.json")
 }
 
 /// Where the runner keeps its own state for one config: `.<config's name>.krnld/` beside it, so
 /// two configs in one folder (one for each of two hubs) keep theirs apart, and no file can be
 /// both the config and the runner's state. It holds claims, scratch records, reports and launches.
 fn state_path(cfg: &Config) -> PathBuf {
-    let kit = cfg.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = cfg.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    state_path_of(&cfg.path)
+}
+
+pub(crate) fn state_path_of(config: &Path) -> PathBuf {
+    let kit = config.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = config.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     kit.join(format!(".{name}.krnld"))
 }
 

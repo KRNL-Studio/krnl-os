@@ -211,3 +211,9 @@ test('a settings page starts its first group at the top of the content, with no 
   expect(group.parentElement!.firstElementChild).toBe(group);
   expect(group.parentElement!.querySelector('h1')).toBeNull();
 });
+
+test('Connectors shows only to an admin of a core that runs connectors', () => {
+  expect(keys(settingsTabs(as('owner'), true, true))).toEqual(['general', 'sharing', 'rules', 'agents', 'archive', 'export', 'connectors']);
+  expect(keys(settingsTabs(as('owner'), true, false))).not.toContain('connectors');
+  expect(keys(settingsTabs(as('member'), true, true))).not.toContain('connectors');
+});

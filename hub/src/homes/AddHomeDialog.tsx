@@ -12,6 +12,8 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { OptionSelect } from '@/components/OptionSelect';
 import { cn } from '@/lib/utils';
+import { cloudHomeOf, openable } from './cloud';
+import { CloudSignIn } from './CloudSignIn';
 import type { HomeEnv } from './connection';
 import { normalizeEndpoint } from './endpoint';
 import { deviceName, parseInvite } from './invite';
@@ -23,7 +25,8 @@ const HOSTS = [
   { value: 'vps', label: 'VPS (self-hosted)' },
   { value: 'cloud', label: 'KRNL Cloud' },
 ];
-// WorkOS sign-in needs a browser session the desktop app cannot hold yet, so every home connects with a token.
+// A home added by address connects with a token. KRNL Cloud workspaces are added by signing in to KRNL Cloud
+// (above the form), which keeps no token on the page.
 const AUTHS = [
   { value: 'token', label: 'Bearer token' },
   { value: 'workos', label: 'WorkOS (not in the desktop app yet)', disabled: true },
@@ -142,6 +145,23 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
         <DialogDescription>A KRNL OS server on your own VPS or on KRNL Cloud.</DialogDescription>
       </DialogHeader>
       <div className="my-4 grid gap-4">
+        <CloudSignIn
+          registry={registry}
+          env={env}
+          className="grid gap-1 border-b border-border pb-4"
+          onSignedIn={(account, added) => {
+            // Open what the sign-in added, or the account's first workspace already listed.
+            const first =
+              added[0] ??
+              account.workspaces
+                .filter(openable)
+                .map((w) => cloudHomeOf(registry, w.id))
+                .find((h) => !!h);
+            if (!first) return;
+            onOpenChange(false);
+            onAdded?.(first);
+          }}
+        />
         <div className="grid gap-1.5">
           <Label htmlFor="home-name">Name</Label>
           <Input
