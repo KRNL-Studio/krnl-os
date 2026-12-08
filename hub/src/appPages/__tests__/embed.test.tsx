@@ -7,6 +7,7 @@ import { ConvexError } from 'convex/values';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { WorkspaceContext, type WorkspaceData } from '@/shell/workspace';
 import { checkUiPageSpec } from '@/components/intelligent-ui';
+import { Button } from '@/components/ui/button';
 import type { Id } from '../../../convex/_generated/dataModel';
 
 /* The backend as route.test.tsx stands it in: answers a test sets and announces, and every question nobody
@@ -237,7 +238,7 @@ describe('an App Page in a doc', () => {
   test('focusing the doc never moves a block under the pointer: its tool row keeps its place while hidden', async () => {
     const row = (shown: boolean) => (
       <DocumentToolRow shown={shown}>
-        <button type="button">Page link</button>
+        <Button type="button">Page link</Button>
       </DocumentToolRow>
     );
     await act(async () => root.render(row(false)));

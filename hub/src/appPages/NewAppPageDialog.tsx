@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
+import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { OptionSelect } from '@/components/OptionSelect';
 import { useCopy } from '@/lib/clipboard';
@@ -48,7 +49,7 @@ export function NewAppPageDialog({
   const start = places.some((p) => p.value === (place.projectId ?? '')) ? (place.projectId ?? '') : places[0]?.value;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>New app page</DialogTitle>
           <DialogDescription>A live page of your databases, in Knowledge.</DialogDescription>
@@ -221,7 +222,13 @@ function FromDatabase({
   });
   const [chosen, setChosen] = useState('');
   const database = databases?.find((d) => d._id === chosen);
-  if (!databases) return <p className="text-sm text-muted-foreground">Loading databases…</p>;
+  if (!databases)
+    return (
+      <div aria-busy aria-label="Reading databases" className="space-y-2">
+        <Skeleton className="h-9 w-full" />
+        <Skeleton className="h-4 w-2/3" />
+      </div>
+    );
   if (!databases.length) return <p className="text-sm text-muted-foreground">There are no databases here yet.</p>;
   return (
     <div className="flex flex-col gap-3">
@@ -258,7 +265,7 @@ function AskAgent({ placeName }: { placeName: string }) {
         {prompt}
       </pre>
       <div>
-        <Button size="sm" variant="outline" onClick={() => void copy(prompt)}>
+        <Button size="sm" variant="secondary" onClick={() => void copy(prompt)}>
           {copied ? <Check /> : <Copy />}
           {copied ? 'Copied' : 'Copy prompt'}
         </Button>

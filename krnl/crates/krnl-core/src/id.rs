@@ -36,6 +36,9 @@ tables! {
     Storage = 540 => "_storage",
     AgentSessions = 10102 => "agentSessions",
     AgentStatus = 10001 => "agentStatus",
+    // The doorbell a cloud agent gave (agent_wakes.rs): where to send a signed call when something waits for
+    // it, and how the last one went. The core's own, and it stays on its device: it holds a secret.
+    AgentWakes = 40013 => "agentWakes",
     // The dedupe keys `post` has seen (Phase 3A): one per workspace and key, naming the message it made,
     // so a connector's retried alert never posts twice. The core's own.
     AlertKeys = 40012 => "alertKeys",
@@ -160,7 +163,8 @@ impl Table {
     /// a copy on a second device would run each of them twice. Who this device signs in as is its
     /// own choice too: a row from another device must never change it. So are the dedupe keys `post`
     /// has seen: they belong to the krnl-serve a connector posts to, and the messages they made travel
-    /// as messages.
+    /// as messages. So is a cloud agent's doorbell: it holds a secret, sealed with this device's key, and
+    /// rings from the device where it was set.
     pub fn is_local(self) -> bool {
         matches!(
             self,
@@ -169,6 +173,7 @@ impl Table {
                 | Table::DatabaseImports
                 | Table::DeviceSignIns
                 | Table::AlertKeys
+                | Table::AgentWakes
         )
     }
 

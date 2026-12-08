@@ -5,8 +5,9 @@ KRNL OS screens: every read and write goes through the `whatChanged.command` act
 linked product's `/api/integration/krnl` with the encrypted product credential and the member's role.
 Nothing is framed from what changed?.
 
-An owner or admin uses **Enable releases** where this server can provision (see below), else **Link product**
-(**Manage products** once linked). The HTTPS service origin must be
+Before a product is linked the page is one line, "Releases are not set up", and an owner or admin gets
+**Set up releases**: the enable dialog where this server can provision (see below), else the link form. Once linked,
+**Manage products** sits in the header's "⋯" menu (`button "More actions"`). The HTTPS service origin must be
 in `WHAT_CHANGED_ORIGINS`; set server-only `WHAT_CHANGED_ENCRYPTION_KEY` before linking. Use a
 product-scoped what changed? token with the permissions the team should receive.
 
@@ -16,13 +17,16 @@ viewer/editor/publisher ceilings, live membership removal and blocked administra
 
 ## Screens and handles
 
-- **Log** (default tab): the catch-up card (`region "Catch up"`, **Mark as caught up**), finished issues
-  not yet captured (`region "Finished issues"`, **Capture** per row, **Capture all**), the record form
-  (`textbox "What changed?"`, `combobox "Type of change"`, **Record**), the filter and type chips, and
-  day groups of entries. Each entry row has a checkbox; choosing any shows `region "Chosen changes"`
-  with **Draft a release**, which opens `releases/new?entries=…` with a list of them as the body.
-- **Several products** (KOB-43): a project links up to 20. With two or more, the tab bar gains
-  `combobox "Product"`, the address carries `?product=<id>` (every tab, release page and the trail back keep it,
+- **The header** (spec 7): Filter (Type, on the log only), the view switch (`radiogroup "View"`: **Log**,
+  **Releases N**, **Deliveries N**; on a phone it moves into Display), **New release**, and "⋯" with **Public
+  changelog**, **From GitHub**, the products when there are several, and **Manage products**.
+- **Log** (default view): the catch-up line (`region "Catch up"`, **Mark as caught up**), the record form
+  (`textbox "Record a change"`, `combobox "Type of change"`, **Record**), finished issues not yet captured
+  (`region "Finished, not in <log> yet"`, **Capture** per row, **Capture all**), and the entries in day groups
+  (`list "Log"`). Each entry row has a checkbox; choosing any shows the selection dock with **Draft a release**,
+  which opens `releases/new?entries=…` with a list of them as the body.
+- **Several products** (KOB-43): a project links up to 20. With two or more, the "⋯" menu gains a **Product**
+  group with the one on screen ticked, the address carries `?product=<id>` (every tab, release page and the trail back keep it,
   and an id that is not linked opens the first product), the finished-issues region asks `combobox "Capture to"`
   (each row's button reads **Capture LAU-n to <name>**), and a release page's trail reads **<name> releases**.
   **Manage products** opens **Add a product**; its footer unlinks only the product on screen
@@ -30,8 +34,8 @@ viewer/editor/publisher ceilings, live membership removal and blocked administra
   **Unlink** (Cancel has the focus; Escape keeps the product). One product shows none of this.
 - **The GitHub dialog** (KOB-21): `journeys/github-dialog.mjs` (also `--phone`) gives a project nine
   repositories, in the browser only, and checks the dialog stays on screen, scrolls and Connect can be pressed.
-- **From GitHub** (KOB-44), on the Log tab: `region "From GitHub"` with a summary ("2 of 2 repositories send to
-  the log") and **Choose** (**Show** for someone who is not an owner or admin, with the choices disabled). Each of
+- **From GitHub** (KOB-44), from the "⋯" menu: `dialog "From GitHub"` with a summary ("2 of 2 repositories send to
+  the log") as its description (the choices are disabled for someone who is not an owner or admin). Each of
   the project's GitHub repositories has `combobox "What <owner/repo> sends"`: Nothing, Merged pull requests, or
   Pushes to <its default branch>. Under it: what was last sent ("Last sent …") or not ("Not sent …"), or what goes
   next; "N changes on the way." while what changed? is being tried again; "N changes weren't sent." once it stopped
@@ -44,13 +48,15 @@ viewer/editor/publisher ceilings, live membership removal and blocked administra
   `convex/releaseFeeds.test.ts`; `features/releases/github-feeds.mjs` drives the panel (certificate setup as in
   **Link errors**). Connecting a repository needs GitHub, so that journey writes two repositories into the
   instance's own schema.
-- **Releases** (`?tab=releases`): Drafts, Approved, On the way, Sent columns of release cards.
+- **Releases** (`?tab=releases`): `list "Releases"` grouped Drafts, Approved, On the way, Sent; a row has the
+  version, the title, its type and one fact (revision, when it went or goes). An approved release shows the waiting
+  dot to a publisher only.
 - **Deliveries** (`?tab=deliveries`): receipts grouped Needs a look / On the way / Delivered, with
-  **Retry**, **It was posted** and **It never arrived** for publishers.
-- **Release** (`releases/<id>`): title, summary and Markdown body with **Write**/**Preview**; side
-  regions `Steps`, `Details`, `Behind this release`, `Send it` (destination checkboxes, schedule,
-  **Send now**/**Schedule**), `Receipts`, `Correct it`, `History`. **Save draft**/**Save** and
-  **Approve revision N** sit in the sticky bar. A sent release reads as the published page.
+  **Retry** and **It was posted** on the row and **It never arrived** in its menu, for publishers.
+- **Release** (`releases/<id>`): a record page. The title is the heading and can be edited; summary and Markdown
+  body with **Write**/**Preview**. The header holds the state, **Save**, `button "Approve revision N"` and "⋯" with
+  **History** (a dialog) and **Create a correction**. The side column holds the properties, `Behind this release`,
+  `Send it` (destination checkboxes, schedule, **Send now**/**Schedule**) and `Receipts`.
 
 ## Local journey
 
@@ -104,8 +110,8 @@ The unapproved-origin case uses the next port up, which is never in `WHAT_CHANGE
 ## Enable releases
 
 Where `WHAT_CHANGED_ORIGIN`, `WHAT_CHANGED_SECRET`, `WORKOS_API_KEY` and `ATLAS_PUBLIC_URL` are all set, the Releases
-page offers **Enable releases** (a dialog with the tabs **New changelog**, **Use an existing product** and
-**Self-hosted what changed?**). `whatChanged:status` carries `provisioning`: the what changed? address it would use,
+page offers **Set up releases** (a dialog with the tabs **New changelog**, **Use an existing product** and
+**Self-hosted**). `whatChanged:status` carries `provisioning`: the what changed? address it would use,
 or null. The server signs an assertion for the person, calls the what changed? provisioning route, and saves the
 sealed token it returns. **Unlink** revokes that token first.
 
@@ -131,7 +137,7 @@ and an unlink whose revoke fails (the link is still dropped and the person is to
 `features/releases/agent.mjs` (KOB-142) does the same as an agent over `/api/agent`, with the same fixture:
 `release_status`, `release_products` and `release_enable` as the device's owner (the stand-in's record shows what
 changed? was asked in the owner's name), the Releases page showing the new product, `release_drafts`, and
-`release_unlink`, after which the page offers **Enable releases** again.
+`release_unlink`, after which the page offers **Set up releases** again.
 
 An enable records itself on the project (`whatChangedOpen`, never shown or exported) and sends its id as `enableId`
 before what changed? makes a token (KOB-119). A lost or unreadable answer, or a link that cannot be saved, ends it with

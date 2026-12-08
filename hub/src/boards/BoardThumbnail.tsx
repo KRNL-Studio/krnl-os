@@ -1,20 +1,15 @@
-import { Waypoints } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import './boards.css';
 
-/** A board drawn small: its first cards as boxes with their first words. */
+/** A board drawn small, on its dot grid: its first cards as boxes with their first words. An empty board is the grid. */
 export function BoardThumbnail({
   cards,
-  className = 'mb-3 h-32',
+  className = 'h-35',
 }: {
   cards: { x: number; y: number; w: number; h: number; label: string }[];
   className?: string;
 }) {
-  if (!cards.length)
-    return (
-      <div className={cn('thumb-dots flex items-center justify-center rounded-lg', className)}>
-        <Waypoints className="size-8 text-muted-foreground/60" aria-hidden />
-      </div>
-    );
+  if (!cards.length) return <div data-slot="board-thumb" className={cn('board-thumb', className)} />;
   const minX = Math.min(...cards.map((c) => c.x));
   const minY = Math.min(...cards.map((c) => c.y));
   const maxX = Math.max(...cards.map((c) => c.x + c.w));
@@ -23,7 +18,8 @@ export function BoardThumbnail({
   const height = Math.max(240, maxY - minY + 100);
   return (
     <svg
-      className={cn('thumb-dots w-full rounded-lg', className)}
+      data-slot="board-thumb"
+      className={cn('board-thumb block w-full', className)}
       viewBox={`${minX - 60} ${minY - 50} ${width} ${height}`}
       preserveAspectRatio="xMidYMid meet"
       role="img"
@@ -36,12 +32,12 @@ export function BoardThumbnail({
             y={card.y}
             width={card.w}
             height={card.h}
-            rx="14"
+            rx="12"
             fill="var(--card)"
-            stroke="var(--border)"
+            stroke="var(--border-strong)"
             strokeWidth="3"
           />
-          <text x={card.x + 18} y={card.y + 36} fill="var(--foreground)" fontSize="20" fontWeight="600">
+          <text x={card.x + 18} y={card.y + 36} fill="var(--muted-foreground)" fontSize="20" fontWeight="500">
             {card.label}
           </text>
         </g>

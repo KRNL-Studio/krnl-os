@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Card } from '@/components/ui/card';
 import { errorText } from '@/lib/errors';
 import { openFile, savedMessage } from '@/lib/openFile';
@@ -71,7 +72,7 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
                   </span>
                 </span>
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   size="sm"
                   onClick={async () => {
                     try {
@@ -111,7 +112,7 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
         {canEdit && currentFiles !== null && (
           <>
             <div className="mt-3 flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => input.current?.click()}>
+              <Button size="sm" variant="secondary" disabled={busy} onClick={() => input.current?.click()}>
                 <Paperclip />
                 Attach file
               </Button>
@@ -122,9 +123,10 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
               )}
               <span className="text-xs text-muted-foreground">Up to 100 MB per file.</span>
             </div>
-            <input
+            <Input
               ref={input}
               type="file"
+              tabIndex={-1}
               className="hidden"
               aria-label="Attach a file to this document"
               onChange={async (event) => {

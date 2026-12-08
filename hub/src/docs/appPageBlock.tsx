@@ -25,6 +25,7 @@ import {
   type UiWidgetBinding,
 } from '@/components/intelligent-ui';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { OptionSelect } from '@/components/OptionSelect';
 import { ViewSkeleton } from '@/databases/ViewSkeleton';
 import { errorText } from '@/lib/errors';
@@ -195,8 +196,8 @@ function Picker({ workspaceId, onPick }: { workspaceId: string; onPick: (props: 
   return (
     <div className="db-linked-picker" contentEditable={false} data-app-page-picker>
       <p className="text-sm font-medium">Add an app page</p>
-      <input
-        className="db-cell-input max-md:min-h-11"
+      <Input
+        className="max-md:min-h-11"
         aria-label="Find an app page"
         placeholder="Find an app page"
         autoFocus

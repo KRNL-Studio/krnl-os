@@ -497,6 +497,8 @@ impl Sessions {
 
 /// Whether a browser says this request came from this core's own pages: `Sec-Fetch-Site` same-origin
 /// (or `none`, typed by the person), and an `Origin`, if any, naming this host or the public origin.
+/// `Origin: null` (a sandboxed frame, or a page whose policy hides its origin) is never this core's: its
+/// sign-in page sends `Referrer-Policy: same-origin` (`page`) so its own form names its origin.
 fn same_origin(app: &App, headers: &HeaderMap) -> bool {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let public = app.public_origin.get().map(|o| o.origin().ascii_serialization());
@@ -593,7 +595,8 @@ const PAGE_CSP: &str =
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 pub(crate) fn page(status: StatusCode, app: &App, note: &str) -> Response {
-    let form = if app.remote_auth.mode() == super::AuthMode::Token {
+    let token_form = app.remote_auth.mode() == super::AuthMode::Token;
+    let form = if token_form {
         r#"<form method="post" action="/auth/sign-in">
   <label for="token">Access token</label>
   <input id="token" name="token" type="password" autocomplete="current-password" required minlength="32" autofocus>
@@ -622,7 +625,12 @@ label,input,button{{display:block;width:100%;box-sizing:border-box}} input,butto
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(PAGE_CSP));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // The form's page is `same-origin`, not `no-referrer`: under `no-referrer` a browser sends the form's
+    // POST with `Origin: null`, which `same_origin` refuses, so no one could sign in. `same-origin` names
+    // this origin to this core alone and sends no referrer to any other site. A page with no form (an
+    // AuthKit core's, which may be at `/auth/callback?code=...`) keeps `no-referrer`.
+    let referrer = if token_form { "same-origin" } else { "no-referrer" };
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static(referrer));
     res
 }
 

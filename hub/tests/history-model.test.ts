@@ -1,0 +1,86 @@
+import { expect, test } from 'vitest';
+import type { ActiveFilter } from '../src/lib/filters';
+import {
+  facetArgs,
+  filtersFromParams,
+  filtersToParams,
+  keeps,
+  markParts,
+  narrows,
+  searchText,
+  sessionLine,
+  watcherLine,
+  when,
+} from '../src/history/model';
+
+const is = (field: string, v: string): ActiveFilter => ({ field, op: 'is', values: [v] });
+const not = (field: string, v: string): ActiveFilter => ({ field, op: 'is not', values: [v] });
+const text = (v: string): ActiveFilter => ({ field: 'text', op: 'contains', values: [v] });
+
+test('the server is asked for each facet set with "is"; "is not" and the text stay out', () => {
+  expect(facetArgs([is('project', 'web'), not('kind', 'debug'), text('stripe'), is('topic', 'Pricing')])).toEqual({
+    project: 'web',
+    topic: 'Pricing',
+  });
+});
+
+test('"is not" is applied on the rows the server returns', () => {
+  const f = [is('project', 'web'), not('kind', 'debug')];
+  expect(keeps(f, { project: 'web', kind: 'build' })).toBe(true);
+  expect(keeps(f, { project: 'web', kind: 'debug' })).toBe(false);
+  expect(keeps(f, { project: 'app', kind: 'build' })).toBe(false);
+  // A row with no kind is not "debug".
+  expect(keeps([not('kind', 'debug')], { project: 'web' })).toBe(true);
+  // The text filter is the server's search, not a row test.
+  expect(keeps([text('zzz')], { project: 'web' })).toBe(true);
+});
+
+test('the search runs from two characters, as the server needs', () => {
+  expect(searchText([text(' a ')])).toBeUndefined();
+  expect(searchText([text(' ab ')])).toBe('ab');
+  expect(searchText([is('project', 'web')])).toBeUndefined();
+});
+
+test('a filter that is set narrows the list; none does not', () => {
+  expect(narrows([])).toBe(false);
+  expect(narrows([is('kind', 'debug')])).toBe(true);
+});
+
+test('filters round-trip through the address, keeping the map’s selected session', () => {
+  const filters = [is('project', 'web app'), not('outcome', 'shipped'), text('rounding')];
+  const params = filtersToParams(new URLSearchParams('s=abc'), filters);
+  expect(params.get('s')).toBe('abc');
+  expect(params.get('project')).toBe('web app');
+  expect(params.get('outcome!')).toBe('shipped');
+  expect(params.get('q')).toBe('rounding');
+  expect(filtersFromParams(params)).toEqual(filters);
+  // Clearing removes every filter key and leaves the rest.
+  expect(filtersToParams(params, []).toString()).toBe('s=abc');
+});
+
+test('a session row says project, source and length; the date is its trailing cell', () => {
+  expect(sessionLine({ project: 'krnl-os', source: 'claude', messageCount: 12 })).toBe('krnl-os · Claude Code · 12 messages');
+  expect(sessionLine({ project: 'General', source: 'chatgpt', messageCount: 1, automated: true })).toBe(
+    'General · ChatGPT · 1 message · agent run',
+  );
+});
+
+test('dates read as a list says them', () => {
+  const now = new Date(2026, 11, 5, 12).getTime();
+  expect(when(now - 3 * 3_600_000, now)).toMatch(/3 hours ago/);
+  expect(when(new Date(2026, 10, 12).getTime(), now)).toBe('12 Nov');
+  expect(when(new Date(2025, 10, 12).getTime(), now)).toBe('12 Nov 2025');
+});
+
+test('search words are split out of a snippet, odd parts being the matches', () => {
+  expect(markParts('Stripe webhooks retry twice', 'webhook')).toEqual(['Stripe ', 'webhooks', ' retry twice']);
+  // One-letter words and regex characters are not special.
+  expect(markParts('a (b) c', 'a (')).toEqual(['a (b) c']);
+});
+
+test('the watcher’s state is one line, and nothing before it has reported', () => {
+  expect(watcherLine(null)).toBeUndefined();
+  expect(watcherLine({ claude: false, jev: false })).toMatch(/found no Claude Code/);
+  expect(watcherLine({ claude: true, jev: false })).toMatch(/Your Claude labels/);
+  expect(watcherLine({ claude: true, jev: true })).toMatch(/Jev checks/);
+});

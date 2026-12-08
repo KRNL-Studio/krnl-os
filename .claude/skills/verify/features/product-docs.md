@@ -8,24 +8,27 @@ what's true?, and the page says so. The backend is `hub/convex/whatsTrue.ts`; th
 
 ## Screens and handles
 
-- **Not linked**: `Keep your product docs true`, with what linking does. An owner or admin gets **Enable docs** (only
-  when `whatsTrue:status` has `provisioning`) and **Link with a token**. Anyone else reads who can link it, by name.
-- **Enable docs** (dialog): "Checking your what's true? workspaces…", then `combobox "what's true? workspace"` when
-  there are two or more, and the tabs **New product** (`Product name`, prefilled with the project's name, and
-  `Address (optional)`, which says what it takes when it is wrong) and **Existing product** (a radio per product; one
-  another KRNL OS project holds reads "Taken: linked to another KRNL OS project" and is disabled). **Enable docs** or
-  **Use this product**. A person with no what's true? workspace gets **Make a workspace** and **Check again**.
-- **Link with a token** (dialog): `what's true? address` and `Product token`, then **Link docs**. The server's message
+- **Not linked**: one line, `Product docs are not set up`. An owner or admin gets **Set up product docs**: the enable
+  dialog when `whatsTrue:status` has `provisioning`, else **Link with a token**. Anyone else reads who can set it up,
+  by name. Where this server cannot hold a token, the line has no action.
+- **Set up product docs** (dialog): skeleton rows while it checks, then `combobox "Docs workspace"` when there are two
+  or more, and the tabs **New product** (`Product name`, prefilled with the project's name, and `Address (optional)`,
+  which says what it takes when it is wrong) and **Existing product** (a radio per product; one another KRNL OS
+  project holds reads "Taken: linked to another KRNL OS project" and is disabled). **Set up docs** or **Use this
+  product**, and **Use a token instead**, which opens the token dialog. A person with no docs workspace gets **Make a
+  workspace** and **Check again**.
+- **Link with a token** (dialog): `Service address` and `Product token`, then **Link docs**. The server's message
   is shown as it is ("what's true? did not accept this token…", "Use an approved what's true? HTTPS origin…").
-- **Linked**: `region "Linked product"` (the name as a heading, the repository, a link **Review in what's true?** to
-  the product, whether branch protection requires the check: yes, no or not checked yet, when the docs were last read,
-  and the index error in red when there is one); `region "Health by tier"` (published, stale and overdue per tier);
-  `region "May no longer be true"` (each record's title, tier, status, a line per reason, when it opened, the KRNL OS
-  issue key as a link, and `link "Review <doc> in what's true?"`); `region "Due for review in the next 30 days"`. Both
-  lists have an empty state. **Unlink docs** sits at the foot for owners and admins and asks first (`alertdialog "Unlink
-  <name>?"`); an unlink that could not revoke the token leaves a warning bar with **Dismiss**.
-- **what's true? refuses or cannot be reached**: `what's true? did not answer` with the server's message and **Try
-  again**. A refresh that fails after a good read keeps the old figures under "This may be out of date."
+- **Linked**: the header has `link "Review docs"` (the product in the docs service) and, for owners and admins, "⋯"
+  with **Unlink docs**, which asks first (`alertdialog "Unlink <name>?"`). `region "Linked product"` is one line: the
+  repository, **Protected** / **Not protected** / **Protection not checked** (the sentence is its hint), and when the
+  docs were last read, with the index error under it when there is one. Then `region "Health by tier"` (a compact row
+  per tier: published, stale, overdue), `region "May no longer be true"` (a row per record: status glyph, title,
+  reasons, the KRNL OS issue key, tier and when it opened; the row opens the issue, its menu has **Review <doc>**) and
+  `region "Due for review"`. Each shows only with items; with neither stale nor due docs the page says "Every doc is
+  true and none is due". An unlink that could not revoke the token leaves a bar with **Dismiss**.
+- **The docs service refuses or cannot be reached**: `The docs service did not answer` with the server's message and
+  **Try again**. A refresh that fails after a good read keeps the figures and says "May be out of date".
 - **An issue what's true? opened or moved**: its activity lines read `what's true? opened it: …` and
   `what's true? moved it from Todo to Done: …`, the name linking to the stale record (`entry.source`).
 

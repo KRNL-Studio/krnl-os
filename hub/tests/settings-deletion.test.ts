@@ -393,5 +393,5 @@ test('workspace settings hide cancellation once the deadline has passed', async 
   ui.setWorkspace({ ...ui.workspace(), deletion: { at: Date.now() - 1 } });
   await act(() => root.render(createElement(DeleteWorkspace)));
   expect(button('Cancel deletion')).toBeUndefined();
-  expect(host.textContent).toContain('The cancellation period has ended.');
+  expect(host.textContent).toContain('It can no longer be cancelled');
 });

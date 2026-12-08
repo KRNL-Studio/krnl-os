@@ -4,15 +4,15 @@ import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Check, Plus, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
-import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from '@/components/ui/command';
-import { Card } from '@/components/ui/card';
+import { Hint } from '@/components/Hint';
+import { List, ListRow } from '@/components/ui/list-row';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Avatar } from '@/shell/Avatar';
@@ -30,35 +30,6 @@ export function checklistProgress(issue: Doc<'issues'>) {
   if (!items.length) return undefined;
   const ticked = new Set((issue.ticks ?? []).map((t) => t.text));
   return { done: items.filter((i) => ticked.has(i.text)).length, total: items.length };
-}
-
-/** "3 of 7 done" for a parent and "2/5" for a checklist, on a list row or a card. */
-export function ProgressChip({ issue, className }: { issue: Doc<'issues'>; className?: string }) {
-  const list = checklistProgress(issue);
-  const kids = issue.children;
-  return (
-    <>
-      {kids && kids.total > 0 && (
-        <Badge
-          tone={kids.done === kids.total ? 'done' : 'neutral'}
-          className={cn('font-normal tabular-nums', className)}
-          aria-label={`Sub-issues: ${kids.done} of ${kids.total} done`}
-        >
-          {kids.done} of {kids.total} done
-        </Badge>
-      )}
-      {list && (
-        <Badge
-          variant="outline"
-          className={cn('gap-1 font-normal tabular-nums text-muted-foreground', className)}
-          aria-label={`Done when: ${list.done} of ${list.total} ticked`}
-        >
-          <Check aria-hidden className="size-3" />
-          {list.done}/{list.total}
-        </Badge>
-      )}
-    </>
-  );
 }
 
 export function IssueChecklist({
@@ -90,31 +61,35 @@ export function IssueChecklist({
 
   return (
     <section className="mt-8" aria-label="Done when">
-      <div className="mb-3 flex items-center gap-3">
-        <h2 className="text-base font-semibold">Done when</h2>
-        <p className="text-sm text-muted-foreground tabular-nums">
-          {done} of {items.length} ticked
-        </p>
+      <div className="mb-2 flex h-7 items-center gap-2">
+        <h2 className="type-section">Done when</h2>
+        <span className="text-sm text-subtle-foreground tabular-nums">
+          {done}/{items.length}
+        </span>
       </div>
-      <ul className="space-y-1.5">
+      <ul className="flex flex-col gap-1">
         {items.map((item, n) => {
           const tick = ticks.get(item.text);
           const words = plainItem(item.text);
           return (
-            <li key={n} className="flex items-start gap-2.5" style={{ paddingLeft: `${item.depth * 1.25}rem` }}>
+            <li
+              key={n}
+              className="flex min-h-7 items-start gap-3 py-1"
+              style={{ paddingLeft: `${item.depth * 1.25}rem` }}
+            >
               <Checkbox
-                className="mt-0.5 max-md:size-6"
+                className="mt-0.5"
                 checked={!!tick}
                 disabled={!canEdit || busy !== null}
                 aria-label={`Done: ${words}`}
                 onCheckedChange={(on) => void toggle(n, item.text, on === true)}
               />
-              <div className="min-w-0 text-base">
-                <span className={cn(tick && 'text-muted-foreground line-through decoration-muted-foreground/50')}>
+              <div className="min-w-0 text-sm">
+                <span className={cn(tick && 'text-subtle-foreground line-through decoration-subtle-foreground/50')}>
                   {words}
                 </span>
                 {tick && (
-                  <span className="block text-xs text-muted-foreground">
+                  <span className="block text-xs text-subtle-foreground">
                     {tickers[tick.by] ?? 'Someone'} · {formatDistanceToNowStrict(tick.at, { addSuffix: true })}
                     {tick.ref && <> · {tick.ref}</>}
                   </span>
@@ -128,70 +103,70 @@ export function IssueChecklist({
   );
 }
 
+/**
+ * The issue's sub-issues as rows (spec 7: rendered only with items). Adding one is in the header's "⋯", which opens
+ * the dialog held here through `adding`.
+ */
 export function SubIssues({
   issue,
   issueKey,
-  canEdit,
   issuesPath,
+  adding,
+  onAdding,
 }: {
   issue: Doc<'issues'>;
   issueKey: string;
-  canEdit: boolean;
   issuesPath: string;
+  adding: boolean;
+  onAdding: (open: boolean) => void;
 }) {
   const kids = useQuery(api.issues.children, issue.children ? { issueId: issue._id } : 'skip');
-  const [adding, setAdding] = useState(false);
-  // A sub-issue has no sub-issues of its own.
-  if (issue.parentId || (!issue.children && !canEdit)) return null;
   const counts = issue.children;
   return (
-    <section className="mt-8" aria-label="Sub-issues">
-      <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1">
-        <h2 className="text-base font-semibold">Sub-issues</h2>
-        <p className="text-sm text-muted-foreground tabular-nums">
-          {counts ? `${counts.done} of ${counts.total} done` : 'None yet. Split long work into issues of its own here.'}
-        </p>
-        {canEdit && (
-          <Button variant="ghost" size="xs" className="ml-auto" aria-haspopup="dialog" onClick={() => setAdding(true)}>
-            <Plus /> Add sub-issue
-          </Button>
-        )}
-      </div>
-      {kids && kids.length > 0 && (
-        <Card variant="list" render={<ul />}>
-          {kids.map((c) => (
-            <li key={c._id}>
-              <Link
-                to={`${issuesPath}/${c._id}`}
-                className="flex min-w-0 items-center gap-2.5 px-3 py-2 hover:bg-muted"
-              >
-                <StatusIcon status={c.status} />
-                <span className="shrink-0 font-mono text-xs whitespace-nowrap text-muted-foreground tabular-nums">
-                  {c.key}
-                </span>
-                <span className={cn('min-w-0 flex-1 truncate text-base', closed(c.status) && 'text-muted-foreground')}>
-                  {c.title}
-                </span>
-                {c.assignee && (
-                  <Avatar
-                    name={c.assignee.name}
-                    url={c.assignee.avatarUrl}
-                    agent={c.assignee.kind === 'agent'}
-                    size={18}
-                  />
-                )}
-              </Link>
-            </li>
-          ))}
-        </Card>
+    <>
+      {counts && counts.total > 0 && kids && kids.length > 0 && (
+        <section className="mt-8" aria-label="Sub-issues">
+          <div className="mb-2 flex h-7 items-center gap-2">
+            <h2 className="type-section">Sub-issues</h2>
+            <span className="text-sm text-subtle-foreground tabular-nums">
+              {counts.done}/{counts.total}
+            </span>
+          </div>
+          <List aria-label={`Sub-issues of ${issueKey}`} columns={['14px', '56px']} trailingColumns={['20px']}>
+            {kids.map((c) => (
+              <ListRow
+                key={c._id}
+                href={`${issuesPath}/${c._id}`}
+                title={<span className={cn(closed(c.status) && 'text-subtle-foreground')}>{c.title}</span>}
+                lead={[
+                  <StatusIcon key="s" status={c.status} />,
+                  <span key="k" className="font-mono text-xs text-subtle-foreground tabular-nums">
+                    {c.key}
+                  </span>,
+                ]}
+                trailing={[
+                  c.assignee ? (
+                    <Avatar
+                      key="a"
+                      name={c.assignee.name}
+                      url={c.assignee.avatarUrl}
+                      agent={c.assignee.kind === 'agent'}
+                      size="sm"
+                    />
+                  ) : null,
+                ]}
+              />
+            ))}
+          </List>
+        </section>
       )}
       <NewIssueDialog
         projectId={issue.projectId}
         open={adding}
-        onOpenChange={setAdding}
+        onOpenChange={onAdding}
         defaults={{ folderId: issue.folderId, parent: { _id: issue._id, key: issueKey } }}
       />
-    </section>
+    </>
   );
 }
 
@@ -216,27 +191,28 @@ export function ParentField({
       <span className="flex min-w-0 items-center gap-1">
         <Link
           to={`${issuesPath}/${parent._id}`}
-          className="flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-base hover:bg-muted"
-          title={`${parent.key} ${parent.title}`}
+          aria-label={`Parent: ${parent.key} ${parent.title}`}
+          className="flex h-7 min-w-0 items-center gap-2 rounded-md px-2 text-sm transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:duration-0"
         >
           <StatusIcon status={parent.status} />
-          <span className="shrink-0 font-mono text-xs whitespace-nowrap text-muted-foreground">{parent.key}</span>
+          <span className="shrink-0 font-mono text-xs whitespace-nowrap text-subtle-foreground">{parent.key}</span>
           <span className="truncate">{parent.title}</span>
         </Link>
         {canEdit && (
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            aria-label={`Take it out of ${parent.key}`}
-            title={`Take it out of ${parent.key}`}
-            onClick={() => onChange(null)}
-          >
-            <X />
-          </Button>
+          <Hint label={`Take it out of ${parent.key}`}>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label={`Take it out of ${parent.key}`}
+              onClick={() => onChange(null)}
+            >
+              <X />
+            </Button>
+          </Hint>
         )}
       </span>
     );
-  if (!canEdit) return <span className="px-1.5 text-base text-muted-foreground">None</span>;
+  if (!canEdit) return <span className="px-2 text-sm text-subtle-foreground">None</span>;
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
@@ -244,7 +220,7 @@ export function ParentField({
           <Button
             variant="ghost"
             size="sm"
-            className="h-7 px-1.5 font-normal text-muted-foreground"
+            className="font-normal text-subtle-foreground"
             aria-label="Set parent issue"
           />
         }
@@ -255,7 +231,7 @@ export function ParentField({
         <Command>
           <CommandInput placeholder="Find an issue…" aria-label="Find a parent issue" />
           <CommandList>
-            <CommandEmpty>{choices ? 'No open issue matches' : 'Loading…'}</CommandEmpty>
+            <CommandEmpty>{choices ? 'No open issue matches' : 'Finding issues'}</CommandEmpty>
             {choices?.map((c) => (
               <CommandItem
                 key={c._id}
@@ -266,7 +242,7 @@ export function ParentField({
                 }}
               >
                 <StatusIcon status={c.status} />
-                <span className="shrink-0 font-mono text-xs whitespace-nowrap text-muted-foreground">{c.key}</span>
+                <span className="shrink-0 font-mono text-xs whitespace-nowrap text-subtle-foreground">{c.key}</span>
                 <span className="truncate">{c.title}</span>
               </CommandItem>
             ))}

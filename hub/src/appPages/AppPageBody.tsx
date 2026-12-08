@@ -11,6 +11,7 @@ import {
   type UiDataSource,
   type UiWidgetDefinitionV1,
 } from '@/components/intelligent-ui';
+import { Skeleton } from '@/components/ui/skeleton';
 import { errorText } from '@/lib/errors';
 import { databaseIdsOf, updateAppPage, type AppPage } from './core';
 import { LiveDatabases } from './liveData';
@@ -37,9 +38,10 @@ export function LiveSpec({
     <LiveDatabases workspaceId={workspaceId} databaseIds={databaseIds}>
       {(data) =>
         data.loading ? (
-          <p className="text-sm text-muted-foreground" aria-busy>
-            Loading data…
-          </p>
+          <div aria-busy aria-label="Reading this page's data" className="space-y-3">
+            <Skeleton className="h-24 w-full" />
+            <Skeleton className="h-48 w-full" />
+          </div>
         ) : (
           <>
             {data.truncated.map((t) => (

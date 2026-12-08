@@ -47,16 +47,19 @@ vi.mock('convex/react', () => ({
   },
 }));
 vi.mock('@/shell/PageHeader', () => ({
-  PageHeader: ({ children, title }: { children?: ReactNode; title?: ReactNode }) => (
+  PageHeader: ({ actions, title }: { actions?: ReactNode; title?: ReactNode }) => (
     <header>
       {title}
-      {children}
+      {actions}
     </header>
   ),
-  Empty: ({ title, children }: { title: string; children?: ReactNode }) => (
+  PageBody: ({ children }: { children?: ReactNode }) => <main>{children}</main>,
+}));
+vi.mock('@/components/ui/empty', () => ({
+  Empty: ({ line, hint }: { line: string; hint?: ReactNode }) => (
     <div data-empty>
-      <p>{title}</p>
-      {children}
+      <p>{line}</p>
+      {hint}
     </div>
   ),
 }));
@@ -171,7 +174,7 @@ describe('the App Page route', () => {
     answer('uiPages:get', { pageId: 'page1' }, { value: page() });
     setDatabase(true);
     await open(`/w/${WS}/apps/page1`);
-    expect((q('input[aria-label="App page name"]') as HTMLInputElement).value).toBe('Monthly spend');
+    expect((q('[aria-label="App page name"]') as HTMLTextAreaElement).value).toBe('Monthly spend');
     expect(host.textContent).toContain('What went out this month');
     expect(text('[data-kpi-value]')).toBe('1,500');
 
@@ -260,7 +263,7 @@ describe('the App Page route', () => {
     answer('uiPages:get', { pageId: 'page1' }, { value: page({ canEdit: false }) });
     setDatabase(false);
     await open(`/w/${WS}/apps/page1`);
-    expect((q('input[aria-label="App page name"]') as HTMLInputElement).readOnly).toBe(true);
+    expect((q('[aria-label="App page name"]') as HTMLTextAreaElement).readOnly).toBe(true);
     expect(q('button[aria-label="App page actions"]')).toBeNull();
     expect([...host.querySelectorAll('button')].some((b) => b.textContent === 'Use this property')).toBe(false);
   });

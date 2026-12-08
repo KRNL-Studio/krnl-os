@@ -21,17 +21,27 @@
   --font-mono: 'Geist Mono Variable', ui-monospace, 'SF Mono', Menlo, monospace;
 
   /* Type scale: 11, 12, 13, 15, 17, 20, 28. Use these names, never text-[Npx] (atlas/type-scale, eslint/atlas.js).
-     sm and base are both 13: sm is a dense row, base is body text with more leading. */
-  --text-3xs: 0.625rem; --text-3xs--line-height: 0.75rem;    /* 10: initials inside 16 to 26 px avatars, never words */
-  --text-2xs: 0.6875rem; --text-2xs--line-height: 1rem;      /* 11: kbd, counts, metadata */
-  --text-xs: 0.75rem; --text-xs--line-height: 1rem;          /* 12: captions, timestamps, badges, mono facts */
-  --text-sm: 0.8125rem; --text-sm--line-height: 1.125rem;    /* 13: dense rows, toolbars */
-  --text-base: 0.8125rem; --text-base--line-height: 1.25rem; /* 13: sidebar, forms, body UI */
-  --text-md: 0.9375rem; --text-md--line-height: 1.375rem;    /* 15: section titles, phone body, chat prose */
-  --text-lg: 1.0625rem; --text-lg--line-height: 1.625rem;    /* 17: doc prose, phone titles */
-  --text-xl: 1.25rem; --text-xl--line-height: 1.75rem;       /* 20: page titles */
-  --text-2xl: 1.75rem; --text-2xl--line-height: 2.125rem;    /* 28: project and doc display */
-  --tracking-display: -0.03em;
+     sm and base are both 13: text-sm (13/18) is for rows and controls, text-base (13/20) for prose and form text.
+     Each step carries its own letter-spacing, so nobody writes tracking-[...] (docs/design/kernel-ui-spec.md 2.8). */
+  --text-3xs: 0.625rem; --text-3xs--line-height: 0.75rem; --text-3xs--letter-spacing: 0em;         /* 10: initials in 16 to 20 px avatars, never words */
+  --text-2xs: 0.6875rem; --text-2xs--line-height: 1rem; --text-2xs--letter-spacing: 0.01em;        /* 11: kbd, count badges, the workspace tile initial */
+  --text-xs: 0.75rem; --text-xs--line-height: 1rem; --text-xs--letter-spacing: 0em;                /* 12: metadata, captions, badges, group labels, mono facts */
+  --text-sm: 0.8125rem; --text-sm--line-height: 1.125rem; --text-sm--letter-spacing: -0.01em;      /* 13: rows and controls */
+  --text-base: 0.8125rem; --text-base--line-height: 1.25rem; --text-base--letter-spacing: -0.01em; /* 13: prose and form text */
+  --text-md: 0.9375rem; --text-md--line-height: 1.375rem; --text-md--letter-spacing: -0.01em;      /* 15: section and dialog titles, doc body */
+  --text-lg: 1.0625rem; --text-lg--line-height: 1.625rem; --text-lg--letter-spacing: -0.012em;     /* 17: serif doc prose, phone titles */
+  --text-xl: 1.25rem; --text-xl--line-height: 1.75rem; --text-xl--letter-spacing: -0.018em;        /* 20: page and record titles */
+  --text-2xl: 1.75rem; --text-2xl--line-height: 2.125rem; --text-2xl--letter-spacing: -0.024em;    /* 28: doc title, first-run heading */
+  --tracking-display: -0.024em;
+
+  /* Weights 400, 500 and 600 only. Bold and extrabold draw at 600 until the last of them is gone (wave 5 lints them). */
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 600;
+  --font-weight-extrabold: 600;
+  /* Machine facts line up in columns. */
+  --font-mono--font-feature-settings: 'tnum';
 
   /* Neutrals: a graphite ramp, 900 the darkest text. Dark mode inverts it in .dark. */
   --color-paper: var(--paper);
@@ -46,9 +56,22 @@
   --color-ink-100: var(--ink-100);
   --color-ink-50: var(--ink-50);
 
-  /* One accent: orange means it is your move (the main button, unread counts, what waits for you). Links,
-     menus, selection, checked controls and focus are ink. --brand is the mark's orange, for dots and rings,
-     never text. */
+  /* Text levels: foreground (text-1), muted-foreground (text-2), subtle-foreground (text-3: metadata, keys, times,
+     group labels) and faint-foreground (text-4: icons at rest, placeholders, disabled). Inside a filled row, text-3
+     and text-4 lift to text-2; the primitives do that, never a screen. */
+  --color-subtle-foreground: var(--subtle-foreground);
+  --color-faint-foreground: var(--faint-foreground);
+  /* One hover, one selection, one press: bg-fill-hover, bg-fill-selected, bg-fill-pressed. */
+  --color-fill-hover: var(--fill-hover);
+  --color-fill-selected: var(--fill-selected);
+  --color-fill-pressed: var(--fill-pressed);
+  --color-border-strong: var(--border-strong);
+  /* Behind dialogs, the palette and sheets. No blur. */
+  --color-overlay: var(--overlay);
+
+  /* One accent: orange means it is your move (the waiting dot, the Inbox count, an attention button). Buttons,
+     links, menus, selection, checked controls and focus are ink. --brand is the mark's orange, for dots and
+     rings, never text. */
   --color-brand: var(--brand);
   --color-accent-50: var(--accent-50);
   --color-accent-100: var(--accent-100);
@@ -141,20 +164,57 @@
   /* A surface beyond shadcn's: the raised fill inside a panel (dialog and card footers). */
   --color-raised: var(--raised);
 
-  /* Radii: 5 for chips, 7 for controls and rows, 8 for fields, menus, popovers and selects, 10 for the panel
-     and cards, 12 for dialogs. Nothing here uses rounded-xs (4). */
+  /* Radii: 4 for kbd, checkboxes, tiles and skeleton bars; 6 for controls, rows and menu items; 8 for menus,
+     popovers, cards and toasts; 12 for the panel, dialogs, the palette and sheets. sm and xl only keep old class
+     names working: sm draws 4, xl draws 8. CSS uses var(--radius-*), 9999px, 50% or 0 only. */
   --radius-xs: 4px;
-  --radius-sm: 5px;
-  --radius-md: 7px;
+  --radius-sm: var(--radius-xs);
+  --radius-md: 6px;
   --radius-lg: 8px;
-  --radius-xl: 10px;
+  --radius-xl: 8px;
   --radius-2xl: 12px;
   --radius-3xl: 12px;
   --radius-4xl: 12px;
 
+  /* Motion (spec 2.12). Hover fills arrive at once and leave over 100 ms; menus enter over 150 ms, dialogs and
+     sheets over 200 ms. Nothing but the skeleton, the texture and the agent glyph runs longer. */
+  --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --default-transition-duration: var(--dur-fast);
+  --default-transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+
   --shadow-panel: var(--elev-2);
   --shadow-raised: var(--elev-1);
   --shadow-float: var(--elev-float);
+}
+
+/* Geometry and motion that CSS files read as variables, so they are always emitted. */
+@theme static {
+  /* The height grid (spec 2.7). TSX uses the h-* step of the same value; CSS uses these. */
+  --h-16: 16px; /* count badge, checkbox, switch track */
+  --h-20: 20px; /* kbd, badges, small avatar */
+  --h-24: 24px; /* control xs: chips, inline buttons, a segment */
+  --h-28: 28px; /* control sm: header buttons, menu rows, sidebar rows, tabs */
+  --h-32: 32px; /* control default: inputs, selects, dialog buttons, compact rows, group headers */
+  --h-36: 36px; /* control lg (first run and auth), default rows, the chips row */
+  --h-40: 40px; /* command menu row, canvas toolbar, bulk selection bar */
+  --h-44: 44px; /* page header, the phone touch floor */
+  --h-48: 48px; /* command menu input row */
+  --h-52: 52px; /* two-line rows, the sidebar title row in a Mac window */
+  --h-56: 56px; /* a settings row with a description */
+
+  --dur-fast: 100ms;
+  --dur-base: 150ms;
+  --dur-slow: 200ms;
+  --dur-pulse: 2000ms;
+
+  /* Layers: everything that floats shares one level and stacks by portal order, so a Select in a dialog sits above it. */
+  --z-header: 10;
+  --z-sidebar: 20;
+  --z-layer: 50;
+  --z-toast: 80;
+  --z-tooltip: 90;
 }
 
 :root {
@@ -163,9 +223,9 @@
   --ink-900: #1c1c1b;
   --ink-800: #2e2e2c;
   --ink-700: #474744;
-  --ink-600: #5e5e59;
-  --ink-500: #8f8f89;
-  --ink-400: #b0b0aa;
+  --ink-600: #5a5a55;
+  --ink-500: #6b6b65;
+  --ink-400: #868680;
   --ink-300: #d4d4cf;
   --ink-200: #e5e5e1;
   --ink-100: #eeeeeb;
@@ -230,7 +290,7 @@
   /* Identity: every person and agent keeps one hue (--h), drawn as oklch(L C h): text (--idt-l) on a tint
      (--tint-l) with a ring (--id-l). Avatars only for now. */
   --id-l: 0.6;
-  --id-c: 0.15;
+  --id-c: 0.1;
   --idt-l: 0.5;
   --tint-l: 0.955;
   --tint-c: 0.035;
@@ -250,12 +310,21 @@
   --secondary-foreground: var(--ink-900);
   --muted: var(--ink-50);
   --muted-foreground: var(--ink-600);
-  /* Hover and selection in lists and menus: neutral. Orange is kept for what waits on you. */
-  --accent: #f0f0ee;
+  --subtle-foreground: var(--ink-500);
+  --faint-foreground: var(--ink-400);
+  /* shadcn's and BlockNote's solid highlight: one step off the popover, so their menus show it. */
+  --accent: #ededeb;
   --accent-foreground: var(--ink-900);
   --destructive: var(--danger-fg);
   --border: rgb(28 28 27 / 0.08);
+  --border-strong: rgb(28 28 27 / 0.12);
   --input: rgb(28 28 27 / 0.14);
+  /* Hover, selected and pressed fills on rows, ghost buttons and menu items. Neutral: orange is for what waits on you. */
+  --fill-hover: rgb(28 28 27 / 0.04);
+  --fill-selected: rgb(28 28 27 / 0.065);
+  --fill-pressed: rgb(28 28 27 / 0.09);
+  --overlay: rgb(28 28 27 / 0.24);
+  --selection: rgb(28 28 27 / 0.12);
   /* Focus is ink: a ring is not your move. */
   --ring: var(--ink-700);
   --chart-1: #d4420e;
@@ -263,41 +332,52 @@
   --chart-3: #3f8f72;
   --chart-4: #c9a03a;
   --chart-5: #b8596f;
-  --radius: 0.625rem;
+  --radius: 0.5rem;
   --sidebar: var(--ink-50);
   --sidebar-foreground: var(--ink-600);
   --sidebar-primary: var(--primary-fill);
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: rgb(28 28 27 / 0.06);
+  --sidebar-accent: var(--fill-selected);
   --sidebar-accent-foreground: var(--ink-900);
-  --sidebar-border: rgb(28 28 27 / 0.08);
+  --sidebar-border: var(--border);
   --sidebar-ring: var(--ring);
 
-  /* Raised things (cards, lists) and the work panel: a hairline, never a drop shadow. */
-  --elev-1: 0 0 0 1px rgb(28 28 27 / 0.08);
-  --elev-2: 0 0 0 1px rgb(28 28 27 / 0.08);
+  /* A selected segment and a secondary button: a ring with a breath of shadow. The work panel: a hairline.
+     Cards take a 1px border and no shadow. */
+  --elev-1: 0 0 0 1px rgb(28 28 27 / 0.1), 0 1px 2px rgb(28 28 27 / 0.06);
+  --elev-2: 0 0 0 1px rgb(28 28 27 / 0.07);
   --elev-raised: var(--elev-1);
   --elev-panel: var(--elev-2);
-  /* Menus, popovers and dialogs float over the work, so they keep one soft shadow to read as on top. */
-  --elev-float: 0 0 0 1px rgb(28 28 27 / 0.1), 0 12px 32px -12px rgb(28 28 27 / 0.22);
+  /* Only what floats (menus, popovers, tooltips, the palette, dialogs, sheets, toasts) keeps a soft shadow. */
+  --elev-float: 0 0 0 1px rgb(28 28 27 / 0.08), 0 2px 6px rgb(28 28 27 / 0.05), 0 12px 32px -8px rgb(28 28 27 / 0.16);
   --glow: rgb(234 71 17 / 0.16);
+
+  /* The texture (spec 5.3): ink cells, at one opacity on the panel and another on the chrome. */
+  --texture-ink: #6f6b62;
+  /* The amber of the signature surfaces (Inbox band, empties, sidebar foot): ink in the print only, never a fill or
+     text, so orange still marks only what waits on you everywhere else (spec 2.4). */
+  --texture-ink-accent: #d9661c;
+  --texture-opacity: 0.14;
+  --texture-opacity-chrome: 0.12;
+  --texture-opacity-foot: 0.16;
+  --grain-opacity: 0.05;
 }
 
 .dark {
-  /* KRNL dark: near-black chrome, a lifted panel, the same orange a little lighter for text. */
+  /* KRNL dark, the hero: near-black chrome, the panel one lift above it, the same orange a little lighter for text. */
   --ink-900: #ededeb;
   --ink-800: #dcdcd8;
   --ink-700: #c4c4bf;
-  --ink-600: #a4a49f;
-  --ink-500: #85857f;
-  --ink-400: #6f6f6a;
-  --ink-300: #3d3d3a;
-  --ink-200: #2c2c2a;
-  --ink-100: #232322;
-  --ink-50: #1c1c1b;
-  --paper: #161615;
-  --white: #1a1a19;
-  --raised: #1c1c1b;
+  --ink-600: #a3a39e;
+  --ink-500: #8e8e88;
+  --ink-400: #6e6e69;
+  --ink-300: #3a3a37;
+  --ink-200: #2a2a28;
+  --ink-100: #222221;
+  --ink-50: #1a1a19;
+  --paper: #141413;
+  --white: #181817;
+  --raised: var(--ink-50);
 
   --accent-50: #2b1b14;
   --accent-100: #3d2318;
@@ -307,11 +387,11 @@
   --accent-600: #ff9466;
   --accent-ink: #ffc8ae;
 
-  --success-fg: #86c99f;
+  --success-fg: #7fbf96;
   --success-bg: #15291d;
-  --warning-fg: #e8bd5f;
+  --warning-fg: #dcb460;
   --warning-bg: #33280f;
-  --danger-fg: #f2675f;
+  --danger-fg: #ec6a62;
   --danger-bg: #3a1715;
   --info-fg: #8db4ec;
   --info-bg: #17253a;
@@ -322,7 +402,7 @@
   --status-todo-bg: var(--ink-200);
   --status-progress-fg: var(--warning-fg);
   --status-progress-bg: var(--warning-bg);
-  --status-review-fg: #b7a8f0;
+  --status-review-fg: #a99be6;
   --status-review-bg: #262040;
   --status-done-fg: var(--success-fg);
   --status-done-bg: var(--success-bg);
@@ -346,16 +426,16 @@
   --area-inbox: #e59a70;
 
   --id-l: 0.74;
-  --id-c: 0.13;
+  --id-c: 0.08;
   --idt-l: 0.82;
   --tint-l: 0.29;
-  --tint-c: 0.045;
+  --tint-c: 0.03;
 
   --background: var(--paper);
   --foreground: var(--ink-900);
   --card: var(--white);
   --card-foreground: var(--ink-900);
-  --popover: #1e1e1d;
+  --popover: #1d1d1c;
   --popover-foreground: var(--ink-900);
   --primary: var(--ink-900);
   /* The dark accent is light enough for text on dark grounds, too light under white text: fills use this. */
@@ -365,48 +445,60 @@
   --secondary-foreground: var(--ink-900);
   --muted: var(--ink-100);
   --muted-foreground: var(--ink-600);
-  --accent: #252524;
+  --subtle-foreground: var(--ink-500);
+  --faint-foreground: var(--ink-400);
+  --accent: #2a2a29;
   --accent-foreground: var(--ink-900);
   --destructive: var(--danger-fg);
-  --border: rgb(237 237 235 / 0.075);
-  --input: rgb(237 237 235 / 0.13);
+  --border: rgb(237 237 235 / 0.08);
+  --border-strong: rgb(237 237 235 / 0.12);
+  --input: rgb(237 237 235 / 0.12);
+  --fill-hover: rgb(237 237 235 / 0.045);
+  --fill-selected: rgb(237 237 235 / 0.075);
+  --fill-pressed: rgb(237 237 235 / 0.1);
+  --overlay: rgb(0 0 0 / 0.55);
+  --selection: rgb(237 237 235 / 0.18);
   --ring: var(--ink-700);
   --chart-1: #ff7d4a;
   --chart-2: #7ea6dc;
   --chart-3: #74bea0;
   --chart-4: #d6b264;
   --chart-5: #d98a9c;
-  --sidebar: #0d0d0c;
+  --sidebar: #0b0b0a;
   --sidebar-foreground: var(--ink-600);
   --sidebar-primary: var(--primary-fill);
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: rgb(237 237 235 / 0.07);
+  --sidebar-accent: var(--fill-selected);
   --sidebar-accent-foreground: var(--ink-900);
-  --sidebar-border: rgb(237 237 235 / 0.075);
+  --sidebar-border: var(--border);
   --sidebar-ring: var(--ring);
 
-  --elev-1: 0 0 0 1px rgb(237 237 235 / 0.075);
-  --elev-2: 0 0 0 1px rgb(237 237 235 / 0.075);
+  --elev-1: 0 0 0 1px rgb(237 237 235 / 0.12);
+  --elev-2: 0 0 0 1px rgb(237 237 235 / 0.05);
   --elev-raised: var(--elev-1);
   --elev-panel: var(--elev-2);
-  --elev-float: 0 0 0 1px rgb(237 237 235 / 0.1), 0 12px 32px -12px rgb(0 0 0 / 0.6);
+  --elev-float: 0 0 0 1px rgb(237 237 235 / 0.08), 0 2px 6px rgb(0 0 0 / 0.3), 0 12px 32px rgb(0 0 0 / 0.45);
   --glow: rgb(255 125 74 / 0.2);
+
+  --texture-ink: #b8b4aa;
+  --texture-ink-accent: #ff7a2f;
+  --texture-opacity: 0.2;
+  --texture-opacity-chrome: 0.08;
+  --texture-opacity-foot: 0.22;
+  --grain-opacity: 0.06;
 }
 
-/* BlockNote's own shadcn Button (the file panel's Embed) fills with ink and sets white on it, unreadable in dark mode. */
-.bn-button.bg-primary { color: var(--background); }
-/* BlockNote's own shadcn parts (the slash and @ menus, the formatting toolbar, and the menus, selects and popovers it
-   opens) come with Tailwind's stock shadows, a ring and sometimes a border too. What floats stands on the popover
-   ground with the one float shadow, whose hairline is its only edge; the controls inside have no shadow. Isolated, a
-   scrolled menu keeps its items inside its rounded edge: in Safari they showed through past the top. */
-.bn-shadcn .shadow-md, .bn-shadcn .shadow-lg,
+/* The menus, selects and popovers BlockNote opens through the app's own parts come with Tailwind's stock shadows, a
+   ring and sometimes a border too. What floats stands on the popover ground with the one float shadow, whose hairline
+   is its only edge; the controls inside have no shadow. Isolated, a scrolled menu keeps its items inside its rounded
+   edge: in Safari they showed through past the top. BlockNote's own parts are styled in docs/blocknote.css. */
 [data-slot$='content'].shadow-md, [data-slot$='content'].shadow-lg {
   background-color: var(--popover);
   border-color: transparent;
   box-shadow: var(--elev-float);
   isolation: isolate;
 }
-.bn-shadcn .shadow-xs, .bn-shadcn .shadow-sm, [data-slot$='content'] .shadow-xs { box-shadow: none; }
+[data-slot$='content'] .shadow-xs { box-shadow: none; }
 
 @layer base {
   * {
@@ -414,22 +506,42 @@
   }
   body {
     @apply bg-background text-foreground;
+    overscroll-behavior: none;
   }
+  /* The window ground is the chrome, so a late paint or a resize never flashes white. */
   html {
     @apply font-sans;
+    background-color: var(--sidebar);
+    overscroll-behavior: none;
+    text-rendering: optimizeLegibility;
+    font-feature-settings: 'ss01';
+  }
+  /* Light text on a dark ground reads heavier with subpixel smoothing. */
+  .dark body {
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    text-rendering: optimizeLegibility;
-    font-feature-settings: 'ss01', 'cv11';
   }
+  /* Grey, never blue, never orange. */
   ::selection {
-    background: color-mix(in oklch, var(--foreground) 18%, transparent);
+    background: var(--selection);
+    color: inherit;
+  }
+  /* One stroke for every icon (spec 2.9). */
+  .lucide { stroke-width: 1.75; }
+  /* A desktop app: controls take the arrow and are not selected by a drag. Titles, bodies, messages and code stay selectable. */
+  button, [role='button'], [role='tab'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox'], [role='option'], kbd {
+    cursor: default;
+    user-select: none;
   }
 }
 @layer base {
+  /* One focus ring, for the keyboard only: 2px of --ring, 2px off the control. Rows and menu items draw it inside. */
   :root:not([data-input-modality='pointer']) :focus-visible {
     outline: 2px solid var(--ring);
     outline-offset: 2px;
+  }
+  :root:not([data-input-modality='pointer']) :is([role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox'], [role='option'], [role='row'], [role='treeitem']):focus-visible {
+    outline-offset: -2px;
   }
   :root[data-input-modality='pointer'] :focus-visible { outline: none; }
   @media (prefers-reduced-motion: reduce) {
@@ -446,8 +558,8 @@
 .prose-chat ul { list-style: disc; padding-left: 1.25rem; }
 .prose-chat ol { list-style: decimal; padding-left: 1.25rem; }
 .prose-chat li + li { margin-top: 0.15em; }
-.prose-chat code { font-family: var(--font-mono); font-size: 0.875em; background: var(--muted); border-radius: 4px; padding: 0.1em 0.3em; }
-.prose-chat pre { background: var(--muted); border-radius: 8px; padding: 0.75rem; overflow-x: auto; }
+.prose-chat code { font-family: var(--font-mono); font-size: 0.875em; background: var(--muted); border-radius: var(--radius-xs); padding: 0.1em 0.3em; }
+.prose-chat pre { background: var(--muted); border-radius: var(--radius-lg); padding: 0.75rem; overflow-x: auto; }
 .prose-chat pre code { background: none; padding: 0; }
 .prose-chat blockquote { border-left: 3px solid var(--border); padding-left: 0.75rem; color: var(--muted-foreground); }
 .prose-chat h1, .prose-chat h2, .prose-chat h3 { font-weight: 600; line-height: 1.3; }
@@ -456,27 +568,7 @@
 .prose-chat th, .prose-chat td { border: 1px solid var(--border); padding: 0.25rem 0.5rem; }
 .prose-chat input[type='checkbox'] { margin-right: 0.35rem; vertical-align: middle; }
 
-/* The doc editor sits on the page, not in a box. */
-.bn-container .bn-editor { background: transparent; }
-/* A page's typeface (Default, Sans or Serif): the title, body and headings follow it. */
-[data-doc-font] { --doc-font: var(--font-sans); --doc-heading-font: var(--font-display); --doc-heading-tracking: -0.02em; }
-[data-doc-font='sans'] { --doc-heading-font: var(--font-sans); --doc-heading-tracking: -0.025em; }
-[data-doc-font='serif'] {
-  --doc-font: 'Source Serif 4 Variable', Charter, Georgia, 'Times New Roman', serif;
-  --doc-heading-font: 'Source Serif 4 Variable', Charter, Georgia, serif;
-  --doc-heading-tracking: -0.01em;
-}
-.bn-container .bn-editor.bn-default-styles,
-.bn-container .bn-editor { font-family: var(--doc-font, var(--font-sans)); }
-.bn-container [data-content-type='heading'] {
-  font-family: var(--doc-heading-font, var(--font-display));
-  letter-spacing: var(--doc-heading-tracking, -0.02em);
-  line-height: 1.2;
-}
-[data-doc-font='serif'] .bn-container .bn-editor { font-size: var(--text-lg); }
-.bn-container { --bn-colors-editor-background: transparent; }
-/* BlockNote leaves 54px for its drag handle; on a phone there is none, so give the room to the text. */
-@media (max-width: 639px) { .bn-container .bn-editor { padding-inline: 12px; } }
+/* The doc editor (BlockNote) is styled in docs/blocknote.css and docs/editor.css. */
 
 /* The work panel: full screen on a phone, one inset panel with a hairline beside the sidebar
    from md up. Pages size themselves to it with --shell-h. */
@@ -503,13 +595,34 @@
 
 /* Thin, quiet scrollbars. */
 @layer base {
-  /* In the base layer so a utility such as .no-scrollbar can still switch it off. */
-  * { scrollbar-width: thin; scrollbar-color: color-mix(in oklch, var(--foreground) 16%, transparent) transparent; }
+  /* In the base layer so a utility such as .no-scrollbar can still switch it off. Overlay style (spec 4.6): the
+     thumb shows while the pointer is over its container, with no track. Chrome and Firefox read the standard
+     properties; WebKit (Safari and the Mac app's window) reads the pseudo-elements. Chrome ignores those once
+     scrollbar-color is set, and the @supports keeps a WebKit that knows scrollbar-width but not scrollbar-color
+     on the pseudo-elements. */
+  @supports (scrollbar-color: auto) {
+    * { scrollbar-width: thin; scrollbar-color: transparent transparent; }
+    *:hover { scrollbar-color: var(--fill-pressed) transparent; }
+  }
+  ::-webkit-scrollbar { width: 8px; height: 8px; background: transparent; }
+  ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: transparent; border-radius: 9999px; }
+  :hover::-webkit-scrollbar-thumb { background: var(--fill-pressed); }
+  /* Scroll containers keep their scroll to themselves. */
+  [data-slot='sidebar-inset'], [data-slot='sidebar-content'] { overscroll-behavior: contain; }
 }
 
-/* Content arriving: a short rise and fade, used by pages inside the app. */
+/* Content arriving: a 200 ms fade and 4 px rise, once per route visit. src/lib/rise.ts marks the root for a moment
+   after the path changes; a container that mounts later (a tab switch, a refetch) appears at once. */
 @keyframes atlas-rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
-.animate-rise { animation: atlas-rise 0.32s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+:root[data-rise] .animate-rise { animation: atlas-rise var(--dur-slow) var(--ease-out) both; }
+
+/* Type roles (spec 2.8): page and record titles, the doc and first-run display, section titles, group labels and doc body. */
+@utility type-title { @apply text-xl font-semibold; }
+@utility type-display { @apply text-2xl font-semibold; }
+@utility type-section { @apply text-md font-medium; }
+@utility type-label { @apply text-xs font-medium text-subtle-foreground; }
+@utility type-doc { @apply font-sans text-md leading-6 font-normal; }
 
 /* A board thumbnail's canvas. */
 .thumb-dots {

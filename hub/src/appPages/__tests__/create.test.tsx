@@ -5,7 +5,7 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { getFunctionName } from 'convex/server';
 import { ConvexError } from 'convex/values';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { WorkspaceContext, type WorkspaceData } from '@/shell/workspace';
+import { ShellActions, WorkspaceContext, type WorkspaceData } from '@/shell/workspace';
 import type { Perms } from '@/shell/access';
 
 /* The backend as route.test.tsx stands it in; every question nobody answered is a function it lacks. */
@@ -43,6 +43,9 @@ const { ThemeProvider } = await import('@/lib/theme');
 const { NewAppPageDialog } = await import('../NewAppPageDialog');
 const { appPagePlaces } = await import('../places');
 const { searchHref } = await import('@/shell/searchHref');
+const { AppPagesAvailableProvider } = await import('../available');
+const { SidebarProvider } = await import('@/components/ui/sidebar');
+const { AppPagesPage } = await import('../AppPagesPage');
 
 const WS = 'w1';
 const EDIT: Perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
@@ -92,16 +95,18 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function render(w: WorkspaceData, children: ReactNode) {
+async function render(w: WorkspaceData, children: ReactNode, path = '/w/w1/p/project1/docs') {
   await act(async () =>
     root.render(
       <ThemeProvider>
-        <MemoryRouter initialEntries={['/w/w1/p/project1/docs']}>
+        <MemoryRouter initialEntries={[path]}>
           <WorkspaceContext value={w}>
             <Routes>
               <Route path="*" element={<Where />} />
             </Routes>
-            {children}
+            <SidebarProvider>
+              <AppPagesAvailableProvider workspaceId={WS}>{children}</AppPagesAvailableProvider>
+            </SidebarProvider>
           </WorkspaceContext>
         </MemoryRouter>
       </ThemeProvider>,
@@ -134,6 +139,28 @@ describe('making an App Page from the UI', () => {
 
     await render(workspace(VIEW), menu);
     expect(items()).not.toContain('New app page');
+  });
+
+  test('the Apps tab offers New app page in its project to whoever may edit its docs', async () => {
+    const newAppPage = vi.fn();
+    const actions = { openPalette() {}, newProject() {}, invite() {}, openShortcuts() {}, newAppPage };
+    const tab = (
+      <ShellActions value={actions}>
+        <Routes>
+          <Route path="/w/:workspaceId/p/:projectId/apps" element={<AppPagesPage />} />
+        </Routes>
+      </ShellActions>
+    );
+    answer('uiPages:list', { workspaceId: WS, projectId: 'project1' }, { value: [] });
+    await render(workspace(VIEW), tab, '/w/w1/p/project1/apps');
+    expect(document.body.textContent).toContain('No app pages yet');
+    expect(button('New app page')).toBeUndefined();
+
+    await render(workspace(VIEW, EDIT), tab, '/w/w1/p/project1/apps');
+    const offered = [...document.querySelectorAll('button')].filter((b) => b.textContent?.trim() === 'New app page');
+    expect(offered.length).toBeGreaterThan(0);
+    await act(async () => offered[0].click());
+    expect(newAppPage).toHaveBeenCalledWith({ projectId: 'project1' });
   });
 
   test('a search hit for an App Page opens its route', () => {
