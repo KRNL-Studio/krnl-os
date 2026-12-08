@@ -127,7 +127,7 @@ jobs:
           done
           test "$held" = yes || { sudo docker logs "$CONTAINER"; echo "the entrypoint never held"; exit 1; }
           running=$(sudo docker exec "$CONTAINER" sh -c 'cat /proc/[0-9]*/comm 2>/dev/null || true')
-          if printf '%s\n' "$running" | grep -qx krnl-cloud; then
+          if printf '%s\n' "$running" | grep -x krnl-cloud >/dev/null; then
             echo "krnl-cloud runs while held"; exit 1
           fi
           if curl -fsS -H 'Host: app.krnlcloud.test' http://127.0.0.1:18080/healthz; then
