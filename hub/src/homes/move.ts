@@ -71,6 +71,13 @@ export function canMove(bridge: NativeBridge | null = nativeBridge()): boolean {
   return bridge !== null;
 }
 
+/** The servers this home can move to: remote homes it is signed in to. A KRNL Cloud workspace signed in through
+ *  the KRNL Cloud account is left out: its core has no move routes yet, so a move would pause this home only to
+ *  be refused there. */
+export function moveTargets(homes: readonly WorkspaceHome[]): WorkspaceHome[] {
+  return homes.filter((h) => h.hostType !== 'local' && !!h.authRef && h.authMode !== 'cloud');
+}
+
 /** The home the copy moved to, from the homes this device knows: matched by address. */
 export function homeAt(homes: readonly WorkspaceHome[], url: string): WorkspaceHome | undefined {
   const origin = (u: string) => {

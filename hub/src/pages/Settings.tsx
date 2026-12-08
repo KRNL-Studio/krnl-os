@@ -41,6 +41,7 @@ import { SettingsArchive } from '@/pages/SettingsArchive';
 import { SettingsServerDevices } from '@/pages/SettingsServerDevices';
 import { LocalRunner } from '@/agents/LocalRunner';
 import { SettingsMoveWorkspace } from '@/pages/SettingsMoveWorkspace';
+import { SettingsCloud } from '@/pages/SettingsCloud';
 import { WorkspaceRules } from '@/rules/WorkingRules';
 import { DeleteAccount, DeleteWorkspace } from '@/pages/SettingsDeletion';
 import { ConnectDevice } from '@/agents/ConnectDevice';
@@ -243,6 +244,8 @@ function General({ local }: { local: boolean }) {
       )}
       {/* Moving this computer's home to a server and back: the desktop app's window only. */}
       {admin && <SettingsMoveWorkspace />}
+      {/* KRNL Cloud: this Cloud home's plan and billing, or how to have a workspace there. */}
+      {admin && <SettingsCloud workspaceId={w.workspace._id} />}
       <SettingsGroup title="Danger">
         {!local && <LeaveWorkspace />}
         <DeleteWorkspace />

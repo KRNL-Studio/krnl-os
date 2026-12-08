@@ -78,6 +78,7 @@ import { looksLikeId } from '@/lib/ids';
 import { useTexture, type Texture } from '@/lib/texture';
 import { ShortcutSheet } from './ShortcutSheet';
 import { listenForDesktopMenu, rememberDesktopPlace } from '@/lib/desktopNavigation';
+import { OtherHomesWorkspaces } from '@/homes/OtherHomesWorkspaces';
 import { canMove } from '@/homes/move';
 import { useDockSwitcher, useHomesContext } from '@/homes/context';
 import { homeLabel, OtherHomeItems, useHomeChoices } from '@/homes/HomeSwitcher';
@@ -418,9 +419,10 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
   const local = useLocality() === 'local';
   const homes = useHomeChoices();
   const { invite } = useShellActions();
+  const [open, setOpen] = useState(false);
   return (
     <>
-      <DropdownMenu>
+      <DropdownMenu open={open} onOpenChange={setOpen}>
         <DropdownMenuTrigger
           render={
             <Button
@@ -454,6 +456,8 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
               </DropdownMenuItem>
             )}
           </DropdownMenuGroup>
+          {/* Every other connected home's workspaces, each opening its home at that workspace. */}
+          <OtherHomesWorkspaces open={open} />
           {homes && (
             <>
               <DropdownMenuSeparator />

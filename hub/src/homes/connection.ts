@@ -54,6 +54,8 @@ export type RemoteAuthState =
   | { status: 'ready' }
   /** No token is saved on this device for this home's address. */
   | { status: 'needs-token' }
+  /** A KRNL Cloud home, and this device is not signed in to KRNL Cloud (or the account no longer reaches it). */
+  | { status: 'needs-cloud'; message: string }
   /** A token is saved, and the server refused it: it was revoked or replaced. */
   | { status: 'auth-invalid'; message: string }
   /** The server did not answer, so the token could not be checked. */
@@ -70,6 +72,8 @@ export interface RemoteAuth {
    *  the gate instead of failing every request. */
   fetchAccessToken: (args: { forceRefreshToken: boolean }) => Promise<string | null>;
 }
+
+const SIGN_IN_CLOUD = 'Sign in to KRNL Cloud on this device to open this home.';
 
 export function remoteAuth(home: WorkspaceHome, env: HomeEnv): RemoteAuth {
   let state: RemoteAuthState = { status: 'checking' };
@@ -89,11 +93,18 @@ export function remoteAuth(home: WorkspaceHome, env: HomeEnv): RemoteAuth {
             status: 'unsupported',
             message: `Signing in to a WorkOS home from the desktop app is not available yet. Remove this home and add ${home.endpointUrl} again with a bearer token.`,
           });
-        if (!home.authRef || !(await env.vault.has(home))) return set({ status: 'needs-token' });
+        const cloud = home.authMode === 'cloud';
+        if (!home.authRef || !(await env.vault.has(home)))
+          return set(cloud ? { status: 'needs-cloud', message: SIGN_IN_CLOUD } : { status: 'needs-token' });
         // The token is saved: does the server still take it? Asked with the saved token, on the native side.
         const probe = await testConnection({ endpointUrl: home.endpointUrl, authRef: home.authRef }, env);
         if (probe.ok) return set({ status: 'ready' });
-        if (probe.kind === 'auth') return set({ status: 'auth-invalid', message: probe.message });
+        if (probe.kind === 'auth')
+          return set(
+            cloud
+              ? { status: 'needs-cloud', message: probe.message }
+              : { status: 'auth-invalid', message: probe.message },
+          );
         return set({ status: 'offline', message: probe.message });
       } finally {
         running = null;

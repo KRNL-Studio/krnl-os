@@ -20,6 +20,7 @@ import {
   cancelMove,
   finishMove,
   homeAt,
+  moveTargets,
   interruptedMove,
   moveStatus,
   resumeMove,
@@ -115,7 +116,7 @@ function MoveCard() {
   // Asked for from the workspace menu.
   const showing = open || location.hash === '#move';
   const remote = isRemote(ctx.home);
-  const servers = list.filter((h) => isRemote(h) && h.authRef);
+  const servers = moveTargets(list);
   const movedTo = state.movedTo;
   const there = movedTo ? homeAt(list, movedTo.url) : undefined;
 
