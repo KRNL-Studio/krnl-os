@@ -66,9 +66,29 @@ describe('knowledge document import', () => {
   });
 
   it('keeps Markdown intact and derives a filename title', () => {
-    const text = '# Heading\n\n| A | B |\n| - | - |\n| 1 | 2 |\n';
+    const text = 'Intro\n\n# Later heading\n\n| A | B |\n| - | - |\n| 1 | 2 |\n';
     expect(parseImportedDocument(text, 'Meeting.notes.md')).toEqual({ title: 'Meeting.notes', markdown: text });
+    expect(parseImportedDocument('#hashtag first\n', 'Tags.md')).toEqual({
+      title: 'Tags',
+      markdown: '#hashtag first\n',
+    });
     expect(parseImportedDocument('{"markdown":"Body"}', 'Notes.json')).toEqual({ title: 'Notes', markdown: 'Body' });
+  });
+
+  it('names the page by a heading the file opens with, and leaves it out of the body', () => {
+    // The feature walk imported "import.md" opening with "# Imported note" and got a page called "import".
+    const table = '| A | B |\n| - | - |\n| 1 | 2 |\n';
+    expect(parseImportedDocument(`# Imported note\n\n${table}`, 'import.md')).toEqual({
+      title: 'Imported note',
+      markdown: table,
+    });
+    // What Download Markdown writes comes back with its own title.
+    expect(parseImportedDocument('\r\n## Launch plan ##\r\n\r\nBody', 'Launch plan (1).md')).toEqual({
+      title: 'Launch plan',
+      markdown: 'Body',
+    });
+    expect(parseImportedDocument('# Only a title', 'x.md')).toEqual({ title: 'Only a title', markdown: '' });
+    expect(parseImportedDocument('#   \nBody', 'Blank heading.md').title).toBe('Blank heading');
   });
 
   it.each([

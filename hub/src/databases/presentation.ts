@@ -9,6 +9,7 @@ import {
   type CellValue,
   type Property,
   type Values,
+  type ViewType,
 } from '../../shared/databases';
 
 export function presentValue(value: CellValue | undefined, property?: Property): string {
@@ -233,3 +234,12 @@ export const cellMembers = (list: FunctionReturnType<typeof api.members.list> | 
     url: m.avatarUrl,
     ...(isFormIdentity(m.member) ? { form: true } : {}),
   }));
+
+/**
+ * Whether a view with nothing in it gives way to the empty state. A calendar or a timeline shows one period, so
+ * an empty period is not an empty view: it keeps its frame, to move to another period or reach undated rows, and
+ * says itself when it has no date property. Only an empty database replaces it.
+ */
+export function emptyStateReplacesView(type: ViewType, noRows: boolean): boolean {
+  return noRows || (type !== 'calendar' && type !== 'timeline');
+}
