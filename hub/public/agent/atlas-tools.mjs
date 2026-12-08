@@ -42,7 +42,7 @@ export function unknownArgumentsError(tool, names) {
   return `${tool.name} does not take ${which}. ${takes.length ? `It takes: ${takes.join(', ')}.` : 'It takes no arguments.'}`;
 }
 
-const READ_ACTIONS = new Set(['invites','release_status','release_products','release_drafts','release_feeds','devmode_sites','github_status','github_repos','github_proposals','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments','board_comments','ui_page_get','ui_page_list','ui_widget_get','ui_widget_list']);
+const READ_ACTIONS = new Set(['invites','release_status','release_products','release_drafts','release_feeds','devmode_sites','github_status','github_repos','github_proposals','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments','board_comments','ui_page_get','ui_page_list','ui_widget_get','ui_widget_list','agent_wake']);
 
 export function createTools(DEFAULT_AGENT = "atlas-client") {
 const agentProp = {
@@ -223,6 +223,18 @@ const tools = [
     bundle: { type: 'object', description: 'A template of your own, instead of template.' },
     slug: { type: 'string', maxLength: 64, description: 'Install it again under another name: its pages and widgets get slugs starting with this.' },
     project: { type: 'string' }, folder: { type: 'string' },
+  }),
+  // A cloud agent's doorbell: the core's own (krnl/crates/krnl-api/src/functions/agent_wakes.rs).
+  T('agent_wake', 'Read an agent\'s doorbell: the https address KRNL OS calls when the agent is mentioned or given an issue and nothing here can start it, and how the last call went. Never shows the secret.', {
+    member: { type: 'string', description: 'The agent, by name or ID. Leave it out for yourself.' },
+  }),
+  T('agent_wake_set', 'Set an agent\'s doorbell, for an agent that lives in the cloud (like a Grok routine with a webhook trigger). When it is mentioned or given an issue and nothing here can start it, KRNL OS POSTs a signed Standard Webhooks call (webhook-id, webhook-timestamp, webhook-signature) to url, with ids only; the agent then calls checkin to read its inbox. At most one call a minute and 200 a day. Set your own, or another agent\'s when you may edit agents. Setting it again replaces it.', {
+    member: { type: 'string', description: 'The agent, by name or ID. Leave it out for yourself.' },
+    url: { type: 'string', maxLength: 2000, description: 'The webhook address: https, and public.' },
+    secret: { type: 'string', maxLength: 200, description: 'The webhook\'s signing secret, starting whsec_. Kept sealed and never shown again.' },
+  }, ['url', 'secret']),
+  T('agent_wake_clear', 'Remove an agent\'s doorbell. Mentions still reach its inbox.', {
+    member: { type: 'string', description: 'The agent, by name or ID. Leave it out for yourself.' },
   }),
   T('checkin', 'Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox, assigned issue summaries and the working rules people set for the workspace and your projects (rules), which you follow. In a Claude Code session, each item says whether it is for this session (a mention such as @claude-code@rog#7f3a, an issue you claimed, or a thread you spoke in last) or for every session of your agent. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by an @mention.', {
     doing: { type: 'string', description: 'One short line on what you are working on.' },

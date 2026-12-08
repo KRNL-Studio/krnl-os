@@ -61,6 +61,9 @@ no one's history, and stops on the day it expires, a year at most.
 | [`ui_widget_get`](#ui_widget_get) | reads | no | yes |
 | [`ui_widget_list`](#ui_widget_list) | reads | no | yes |
 | [`template_install`](#template_install) | writes | no | yes |
+| [`agent_wake`](#agent_wake) | reads | no | yes |
+| [`agent_wake_set`](#agent_wake_set) | writes | no | yes |
+| [`agent_wake_clear`](#agent_wake_clear) | writes | no | yes |
 | [`checkin`](#checkin) | writes | no | yes |
 | [`done`](#done) | writes | no | yes |
 | [`post`](#post) | writes | no | yes |
@@ -625,6 +628,32 @@ Install a page template in one step: its databases (with their properties), its 
 | `slug` | string | no | Install it again under another name: its pages and widgets get slugs starting with this. |
 | `project` | string | no |  |
 | `folder` | string | no |  |
+
+## agent_wake
+
+Read an agent's doorbell: the https address KRNL OS calls when the agent is mentioned or given an issue and nothing here can start it, and how the last call went. Never shows the secret.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `member` | string | no | The agent, by name or ID. Leave it out for yourself. |
+
+## agent_wake_set
+
+Set an agent's doorbell, for an agent that lives in the cloud (like a Grok routine with a webhook trigger). When it is mentioned or given an issue and nothing here can start it, KRNL OS POSTs a signed Standard Webhooks call (webhook-id, webhook-timestamp, webhook-signature) to url, with ids only; the agent then calls checkin to read its inbox. At most one call a minute and 200 a day. Set your own, or another agent's when you may edit agents. Setting it again replaces it.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `member` | string | no | The agent, by name or ID. Leave it out for yourself. |
+| `url` | string | yes | The webhook address: https, and public. |
+| `secret` | string | yes | The webhook's signing secret, starting whsec_. Kept sealed and never shown again. |
+
+## agent_wake_clear
+
+Remove an agent's doorbell. Mentions still reach its inbox.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `member` | string | no | The agent, by name or ID. Leave it out for yourself. |
 
 ## checkin
 
