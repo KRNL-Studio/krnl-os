@@ -23,7 +23,7 @@ import { confirmAction } from '@/lib/confirm';
 import { activeHomeClient, activeHomeOrigin, fetchOn } from '@/homes/active';
 import { inviteLink } from '@/homes/invite';
 import { HOME_BEARER } from '@/homes/transport';
-import { SettingsSection } from '@/pages/SettingsSection';
+import { SettingsList } from '@/pages/SettingsSection';
 
 /*
  * Settings, Devices, on a self-hosted server in token mode (krnl-api remote_auth/invites.rs): the devices signed in
@@ -110,16 +110,19 @@ export function SettingsServerDevices() {
 
   return (
     <>
-      <SettingsSection
+      <SettingsList
         title="Devices on this server"
-        desc="Computers signed in to this server with an invite, each with a token of its own. Revoke one to sign it out at once."
         action={
-          <Button variant="outline" size="sm" onClick={() => setInviting(true)}>
+          <Button variant="secondary" size="sm" onClick={() => setInviting(true)}>
             <Plus />
             Invite a device
           </Button>
         }
       >
+        <p className="mb-3 text-xs text-subtle-foreground">
+          Computers signed in to this server with an invite, each with a token of its own. Revoke one to sign it out
+          at once.
+        </p>
         <Card className="overflow-hidden p-0">
           {state.devices.length === 0 ? (
             <p className="p-4 text-base text-muted-foreground">No device has used an invite yet.</p>
@@ -169,9 +172,10 @@ export function SettingsServerDevices() {
             </Table>
           )}
         </Card>
-      </SettingsSection>
+      </SettingsList>
       {state.invites.length > 0 && (
-        <SettingsSection title="Invites not yet used" desc="Each works once, until it runs out.">
+        <SettingsList title="Invites not yet used">
+          <p className="mb-3 text-xs text-subtle-foreground">Each works once, until it runs out.</p>
           <Card className="overflow-hidden p-0">
             <Table data-testid="server-invites">
               <TableHeader>
@@ -208,7 +212,7 @@ export function SettingsServerDevices() {
               </TableBody>
             </Table>
           </Card>
-        </SettingsSection>
+        </SettingsList>
       )}
       <InviteDialog
         open={inviting}
@@ -275,7 +279,7 @@ function InviteForm({
           <Input id="invite-link" readOnly value={link} className="font-mono" onFocus={(e) => e.target.select()} />
           <Button
             type="button"
-            variant="outline"
+            variant="secondary"
             onClick={() =>
               void navigator.clipboard.writeText(link).then(
                 () => toast.success('Invite link copied'),
