@@ -195,11 +195,12 @@ pub const CODEX_REACH: &[&str] = &[
 ];
 
 /// TS: atlas-tools.mjs runPresets. The command line for a built-in agent. The KRNL OS MCP server
-/// (`node mcp_path`) is handed to the CLI for this run only; the run's token reaches it through
-/// the environment, and the run's level as ATLAS_RUN_LEVEL.
+/// (`command args...`) is handed to the CLI for this run only; the run's token reaches it through
+/// the environment, and the run's level as ATLAS_RUN_LEVEL. The kit's is `node atlas-mcp.mjs`;
+/// krnld's is itself, `krnld mcp` (mcp.rs), so a run needs no Node kit.
 pub struct RunPresets {
-    pub mcp_path: String,
-    pub node: String,
+    pub command: String,
+    pub args: Vec<String>,
     pub level: Level,
 }
 
@@ -229,9 +230,9 @@ impl RunPresets {
         out.push("--strict-mcp-config".into());
         out.push("--mcp-config".into());
         out.push(format!(
-            r#"{{"mcpServers":{{"{SERVER}":{{"command":{},"args":[{}],"env":{{"ATLAS_AGENT":"{{agent}}"}}}}}}}}"#,
-            json(&self.node),
-            json(&self.mcp_path)
+            r#"{{"mcpServers":{{"{SERVER}":{{"command":{},"args":{},"env":{{"ATLAS_AGENT":"{{agent}}"}}}}}}}}"#,
+            json(&self.command),
+            serde_json::Value::from(self.args.clone())
         ));
         out
     }
@@ -251,8 +252,8 @@ impl RunPresets {
         }
         let config = [
             format!("mcp_servers.{SERVER}.enabled=true"),
-            format!("mcp_servers.{SERVER}.command={}", json(&self.node)),
-            format!("mcp_servers.{SERVER}.args=[{}]", json(&self.mcp_path)),
+            format!("mcp_servers.{SERVER}.command={}", json(&self.command)),
+            format!("mcp_servers.{SERVER}.args={}", serde_json::Value::from(self.args.clone())),
             format!(
                 r#"mcp_servers.{SERVER}.env_vars=["ATLAS_AGENT","ATLAS_URL","ATLAS_KEY","ATLAS_RUN_ID","ATLAS_RUN_TOKEN","ATLAS_RUN_LEVEL"]"#
             ),
@@ -299,7 +300,7 @@ mod tests {
     fn the_presets_are_atlas_tools_command_lines() {
         let golden: serde_json::Value = serde_json::from_str(include_str!("testdata/presets.json")).unwrap();
         for (level, name) in [(Level::Edit, "edit"), (Level::Chat, "chat")] {
-            let p = RunPresets { mcp_path: "/k/atlas-mcp.mjs".into(), node: "/usr/bin/node".into(), level };
+            let p = RunPresets { command: "/usr/bin/node".into(), args: vec!["/k/atlas-mcp.mjs".into()], level };
             assert_eq!(serde_json::json!(p.get(Preset::Claude, "/usr/bin/claude")), golden[name]["claude"], "{name}");
             assert_eq!(serde_json::json!(p.get(Preset::Codex, "/usr/bin/codex")), golden[name]["codex"], "{name}");
         }

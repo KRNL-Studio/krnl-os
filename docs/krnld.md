@@ -2,8 +2,19 @@
 
 krnld is the helper on each machine (`krnl/crates/krnld`). It runs agents and shells in real terminals, and it
 is the runner: it claims the KRNL OS runs addressed to the machine's agents and runs each in one of its
-terminals, so a person can watch it. The Node runner in the device kit (`hub/public/agent/atlas-runner.mjs`)
-stays as the fallback for machines krnld has no build for (Windows today).
+terminals, so a person can watch it, and it serves a run's KRNL OS tools itself (`krnld mcp`, below).
+
+**The Node device kit is deprecated** (`hub/public/agent/`: `atlas-runner.mjs`, `atlas-mcp.mjs` and the
+hooks). On macOS and Linux, use krnld. The kit is not removed yet, because removing it would break people:
+
+- Windows has no krnld build, so the kit is still the only way to run agents there.
+- krnld has no published release or install script yet (see What the release workflow must do), so a machine
+  without the desktop app or `krnld install --ssh` cannot get krnld.
+- An interactive Claude Code or Codex session that a person starts themselves (not a run) still reaches KRNL
+  OS through the kit's MCP server and hooks that `atlas-setup` wires in.
+
+It gets fixes only. Remove it once krnld ships for Windows, has a published install, and wires interactive
+sessions to `krnld mcp`.
 
 ## Pairing
 
@@ -45,6 +56,21 @@ Each runner writes what it is doing to `status.json` in its state folder beside 
 number of runs, `error` with the reason (the home does not answer, or it refused the key), and `stopped`.
 `krnld homes --json` lists them, with no key. A home that refuses the key stops its runner and its runs, not
 the terminals, nor the runners of other homes.
+
+## A run's KRNL OS tools (`krnld mcp`)
+
+Every Claude Code or Codex run that krnld starts is given krnld itself as its MCP server: `krnld mcp
+--keep-out <the config's folder>`, in the CLI's `--mcp-config` (Claude Code) or `mcp_servers.krnl-os` (Codex),
+as the path of the running krnld. So a run has its KRNL OS tools on a machine with krnld and no device kit.
+
+`krnld mcp` speaks MCP over stdio, as `atlas-mcp.mjs` does: the same tools (`krnl/crates/krnl-mcp/tools.json`),
+the same instructions, and each call sent to the home's `POST /api/agent` as the run, with the run's own token
+(`ATLAS_RUN_TOKEN`) and its agent's name as the default caller. A chat run gets the chat tools, an edit run the
+edit tools, as the home allows. Uploads (`board_image`, `db_row_file`) read the file on this machine and refuse a
+link, anything that is not a file, and anything in a folder that holds a device key (`~/.atlas` and each
+`--keep-out`). Calls run one at a time, in the order they came; everything else is answered at once. It refuses
+to start outside a run (no `ATLAS_RUN_ID` or `ATLAS_RUN_TOKEN`), so it never speaks with the device key by
+itself.
 
 ## In the desktop app
 
@@ -98,6 +124,5 @@ that has it. Once `krnld-release.yml` publishes a release, a signed install scri
 
 ## What is not done
 
-- A krnld run of Claude Code or Codex hands the CLI the kit's stdio MCP server (`~/.atlas/atlas-mcp.mjs`).
-  On a machine with krnld and no device kit that file is missing, so the agent runs without the KRNL OS
-  tools. Pointing the presets at the home's HTTP MCP endpoint with the run's token is the next step.
+- An interactive session that a person starts themselves still uses the kit's MCP server and hooks (see the
+  deprecation note at the top). `krnld mcp` serves runs only.
