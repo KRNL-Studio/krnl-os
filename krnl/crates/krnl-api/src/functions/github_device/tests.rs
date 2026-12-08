@@ -57,16 +57,31 @@ struct Fixture {
     keychain: Arc<Memory>,
     workspace: String,
     project: String,
+    /// The App's Client ID this build was given; None for a build made without it.
+    client_id: Option<&'static str>,
 }
 
-fn open_browser(url: &'static str) -> bool {
+const INSTALL_URL: &str = "https://github.com/apps/atlas-krnl/installations/new";
+
+fn open_browser(url: &str) -> bool {
     matches!(url, VERIFY_URL | INSTALL_URL)
 }
 
 impl Fixture {
     fn new() -> Self {
+        Self::built_with(Some("Iv23TestClient"))
+    }
+
+    fn built_with(client_id: Option<&'static str>) -> Self {
         let dir = test_dir("krnl-github-device-");
-        let mut f = Self { app: None, dir, keychain: Arc::default(), workspace: String::new(), project: String::new() };
+        let mut f = Self {
+            app: None,
+            dir,
+            keychain: Arc::default(),
+            workspace: String::new(),
+            project: String::new(),
+            client_id,
+        };
         f.open();
         f.mutate("users:ensure", json!({}));
         f.workspace = f.mutate("workspaces:create", json!({ "name": "KRNL" })).as_str().unwrap().into();
@@ -88,7 +103,7 @@ impl Fixture {
         };
         let mut app = App::new(store, identity, None);
         app.github_desktop = true;
-        app.github_device = Device::new("Iv23TestClient", self.keychain.clone(), open_browser);
+        app.github_device = Some(Device::new(self.client_id, None, self.keychain.clone(), open_browser));
         app.outbound.set_env(&[]);
         // A fixture never falls through to the live outbound client.
         app.outbound.route(Routes::new().on("", |_| panic!("unexpected GitHub request")));
@@ -148,7 +163,7 @@ impl Fixture {
 
     fn needs_refresh(&self) {
         let mut record = self.device().record().unwrap().unwrap();
-        record.pair.as_mut().unwrap().access_until = now() - 1;
+        record.pair().unwrap().access_until = now() - 1;
         self.device().save(&record).unwrap();
     }
 }
@@ -316,10 +331,13 @@ fn restart_reopens_only_the_confirmed_pair_and_disconnect_removes_it() {
     f.app().outbound.route(successful(47));
     let _ = f.flow_id();
     f.open();
-    assert_eq!(f.cmd(Command::Status).unwrap(), json!({ "state": "connected", "login": "user-name" }));
+    assert_eq!(
+        f.cmd(Command::Status).unwrap(),
+        json!({ "state": "connected", "login": "user-name", "via": "app", "appSignIn": true })
+    );
     f.device()
-        .with_token(&f.ctx(), &f.project, |token, _| {
-            assert_eq!(token, ACCESS);
+        .with_credential(&f.ctx(), &f.project, |credential, _| {
+            assert_eq!((credential.token, credential.kind), (ACCESS, Kind::App));
             Ok(())
         })
         .unwrap();
@@ -351,15 +369,16 @@ fn rotates_pair_once_and_disconnect_wins_over_an_in_flight_refresh() {
     );
     std::thread::scope(|threads| {
         let rotate = threads.spawn(|| {
-            f.device().with_token(&f.ctx(), &f.project, |token, _| {
-                assert_eq!(token, "ghu_rotated");
-                let saved = f.device().record()?.unwrap().pair.unwrap();
+            f.device().with_credential(&f.ctx(), &f.project, |credential, _| {
+                assert_eq!(credential.token, "ghu_rotated");
+                let mut record = f.device().record()?.unwrap();
+                let saved = record.pair().unwrap();
                 assert_eq!((saved.access.as_str(), saved.refresh.as_str()), ("ghu_rotated", "ghr_rotated"));
                 Ok(())
             })
         });
         started.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(f.device().record().unwrap().unwrap().pair.is_none());
+        assert!(f.device().record().unwrap().unwrap().pair().is_none());
         let disconnect = threads.spawn(|| f.cmd(Command::Disconnect));
         resume.send(()).unwrap();
         rotate.join().unwrap().unwrap();
@@ -382,7 +401,7 @@ fn ambiguous_revoked_expired_and_wrong_owner_refresh_require_reauthorization() {
         } else {
             Routes::new().on(TOKEN, |_| Err(Failure::Timeout))
         });
-        let use_token = || f.device().with_token::<()>(&f.ctx(), &f.project, |_, _| panic!("used a stale token"));
+        let use_token = || f.device().with_credential::<()>(&f.ctx(), &f.project, |_, _| panic!("used a stale token"));
         assert_eq!(error_code(use_token().unwrap_err()), "github_reconnect");
         assert_eq!(error_code(use_token().unwrap_err()), "github_reconnect");
         assert_eq!(routes.keys().iter().filter(|key| *key == TOKEN).count(), 1);
@@ -391,16 +410,16 @@ fn ambiguous_revoked_expired_and_wrong_owner_refresh_require_reauthorization() {
     }
 
     f.connect();
-    let revoked = f.device().with_token(&f.ctx(), &f.project, |_, _| Err::<(), _>(reconnect()));
+    let revoked = f.device().with_credential(&f.ctx(), &f.project, |_, _| Err::<(), _>(reconnect()));
     assert_eq!(error_code(revoked.unwrap_err()), "github_reconnect");
-    assert!(f.device().record().unwrap().unwrap().pair.is_none());
+    assert!(f.device().record().unwrap().unwrap().pair().is_none());
 
     f.connect();
     let mut record = f.device().record().unwrap().unwrap();
-    record.pair.as_mut().unwrap().refresh_until = now() - 1;
+    record.pair().unwrap().refresh_until = now() - 1;
     f.device().save(&record).unwrap();
     let routes = f.app().outbound.route(Routes::new());
-    let refused = f.device().with_token(&f.ctx(), &f.project, |_, _| Ok(()));
+    let refused = f.device().with_credential(&f.ctx(), &f.project, |_, _| Ok(()));
     assert_eq!(error_code(refused.unwrap_err()), "github_reconnect");
     assert!(routes.keys().is_empty());
 }
@@ -709,4 +728,204 @@ fn a_member_who_loses_manager_access_cannot_confirm() {
     assert_eq!(error_code(f.cmd(Command::Confirm { id }).unwrap_err()), "forbidden");
     assert_eq!(error_code(f.available(&f.project).unwrap_err()), "forbidden");
     assert!(f.device().record().unwrap().is_none());
+}
+
+/* ------------------------------------------------------------ a personal access token */
+
+const PAT: &str = "github_pat_11AAAAAAA0secretTokenValue_0123456789abcdefghij";
+const USER_REPOS: &str = "GET https://api.github.com/user/repos?per_page=100&page=";
+const ISSUES_SOLO: &str = "GET https://api.github.com/repos/solo/notes/issues?";
+const PULLS_SOLO: &str = "GET https://api.github.com/repos/solo/notes/pulls?";
+
+fn owned_repo(id: u32, name: &str, owner: u64) -> Value {
+    let login = name.split('/').next().unwrap();
+    json!({
+        "id": id, "full_name": name, "default_branch": "main", "private": true,
+        "owner": { "id": owner, "login": login, "type": "User" },
+    })
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+impl Fixture {
+    fn use_token(&self, token: &str) -> AppResult<Value> {
+        self.cmd(Command::UseToken { token: token.into() })
+    }
+
+    fn token_account(&self, account: u64) -> Arc<Routes> {
+        self.app().outbound.route(Routes::new().json(ACCOUNT, json!({ "id": account, "login": "solo" })))
+    }
+
+    fn link_owned(&self, owner: i64, repo: u32) -> AppResult<Value> {
+        self.action("github:linkRepo", json!({ "projectId": self.project, "installationId": owner, "repoId": repo }))
+    }
+}
+
+#[test]
+fn a_build_without_the_client_id_says_why_and_still_takes_a_token() {
+    let f = Fixture::built_with(None);
+    let status = f.cmd(Command::Status).unwrap();
+    assert_eq!(status["state"], "disconnected");
+    assert_eq!(status["appSignIn"], false);
+    assert!(status["appSignInUnavailable"].as_str().unwrap().contains("KRNL_GITHUB_APP_CLIENT_ID"));
+    let routes = f.app().outbound.route(Routes::new());
+    for refused in [Command::Start, Command::Install, Command::Poll { id: "x".into() }] {
+        assert_eq!(error_code(f.cmd(refused).unwrap_err()), "github_app_unavailable");
+    }
+    assert!(routes.keys().is_empty());
+
+    f.token_account(47);
+    let connected = f.use_token(PAT).unwrap();
+    assert_eq!(connected["state"], "connected");
+    assert_eq!(connected["via"], "token");
+    assert_eq!(connected["login"], "solo");
+    assert_eq!(f.cmd(Command::Status).unwrap()["via"], "token");
+    f.device()
+        .with_credential(&f.ctx(), &f.project, |credential, _| {
+            assert_eq!((credential.token, credential.kind), (PAT, Kind::Token));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_malformed_app_slug_keeps_one_click_sign_in_with_the_default_install_link() {
+    let default = format!("https://github.com/apps/{DEFAULT_APP_SLUG}/installations/new");
+    for slug in [None, Some(""), Some("Not A Slug"), Some("../evil")] {
+        let app = AppSignIn::new(Some("Iv23liClientId"), slug).expect("the Client ID still signs in");
+        assert_eq!(app.install_url, default, "{slug:?}");
+    }
+    let own = AppSignIn::new(Some("Iv23liClientId"), Some("my-krnl")).unwrap();
+    assert_eq!(own.install_url, "https://github.com/apps/my-krnl/installations/new");
+    assert!(AppSignIn::new(None, Some("my-krnl")).is_none());
+}
+
+#[test]
+fn a_token_is_checked_before_saving_and_never_leaves_the_core() {
+    let f = Fixture::new();
+    let routes = f.app().outbound.route(Routes::new());
+    for wrong in
+        ["", "hunter2", "ghu_userToken0123456789abcdef", "github_pat_short", "github_pat_has spaces 0123456789"]
+    {
+        assert_eq!(error_code(f.use_token(wrong).unwrap_err()), "github_token_invalid");
+    }
+    assert!(routes.keys().is_empty());
+
+    f.app().outbound.route(Routes::new().on(ACCOUNT, |_| Ok(Upstream::new(401, "Bad credentials"))));
+    assert_eq!(error_code(f.use_token(PAT).unwrap_err()), "github_token_refused");
+    assert!(f.keychain.record.lock().unwrap().is_none());
+
+    let routes = f.token_account(47);
+    let (reply, log) = crate::rpc::logged(|| f.use_token(&format!("  {PAT}\n")).unwrap());
+    assert!(!reply.to_string().contains(PAT));
+    assert!(!log.contains(PAT));
+    assert_eq!(routes.seen()[0].header_value("Authorization"), Some(bearer(PAT).as_str()));
+    assert!(f.keychain.record.lock().unwrap().as_deref().unwrap().contains(PAT));
+    assert!(!f.cmd(Command::Status).unwrap().to_string().contains(PAT));
+
+    // Another account's token waits until this one is disconnected.
+    f.token_account(99);
+    assert_eq!(error_code(f.use_token(PAT).unwrap_err()), "github_wrong_account");
+    assert_eq!(f.cmd(Command::Disconnect).unwrap()["state"], "disconnected");
+    assert_eq!(f.use_token(PAT).unwrap()["state"], "connected");
+}
+
+#[test]
+fn a_token_lists_connects_and_imports_its_own_repositories() {
+    use krnl_core::Table;
+    let f = Fixture::built_with(None);
+    f.token_account(47);
+    f.use_token(PAT).unwrap();
+    let routes = f.app().outbound.route(
+        Routes::new()
+            .json(&format!("{USER_REPOS}1"), json!([owned_repo(601, "solo/notes", 47), owned_repo(602, "krnl/..", 9)]))
+            .json(PULLS_SOLO, json!([]))
+            .json(ISSUES_SOLO, json!([issue()])),
+    );
+    let got = f.available(&f.project).unwrap();
+    assert_eq!(
+        got,
+        json!([{
+            "installationId": -47, "account": "solo", "repoId": 601, "fullName": "solo/notes", "private": true,
+            "linked": false,
+        }])
+    );
+    assert_eq!(error_code(f.link_owned(0, 601).unwrap_err()), "bad_request");
+    let id = f.link_owned(-47, 601).unwrap();
+    let installation = f.read_row(Table::GithubInstallations, &[("installationId", json!(-47))]).unwrap();
+    assert_eq!((installation["account"].as_str(), installation["accountType"].as_str()), (Some("solo"), Some("User")));
+    assert_eq!(f.read_row(Table::GithubRepos, &[("repoId", json!(601))]).unwrap()["automation"], false);
+    assert_eq!(
+        f.action("github:importIssues", json!({ "id": id })).unwrap(),
+        json!({ "created": 1, "skipped": 0, "more": false })
+    );
+    assert!(routes.seen().iter().all(|r| r.header_value("Authorization") == Some(bearer(PAT).as_str())));
+    assert!(routes.keys().iter().all(|k| !k.contains("/user/installations")));
+
+    // A repository taken off the token is refused, not imported.
+    f.app().outbound.route(Routes::new().json(&format!("{USER_REPOS}1"), json!([])).json(ISSUES_SOLO, json!([])));
+    assert_eq!(error_code(f.action("github:importIssues", json!({ "id": id })).unwrap_err()), "github_access");
+    assert_eq!(error_code(f.available(&f.project).unwrap_err()), "github_no_repositories");
+
+    // GitHub refusing the token leaves a reconnect state that asks for a new one, and forgets it.
+    f.app().outbound.route(Routes::new().on(USER_REPOS, |_| Ok(Upstream::new(401, "Bad credentials"))));
+    assert_eq!(error_code(f.available(&f.project).unwrap_err()), "github_reconnect");
+    let status = f.cmd(Command::Status).unwrap();
+    assert_eq!((status["state"].as_str(), status["via"].as_str()), (Some("reconnect"), Some("token")));
+    assert!(!f.keychain.record.lock().unwrap().as_deref().unwrap().contains(PAT));
+}
+
+#[test]
+fn a_repository_connected_one_way_is_not_reached_the_other() {
+    let f = Fixture::new();
+    f.token_account(47);
+    f.use_token(PAT).unwrap();
+    f.app().outbound.route(
+        Routes::new()
+            .json(&format!("{USER_REPOS}1"), json!([owned_repo(601, "solo/notes", 47)]))
+            .json(PULLS_SOLO, json!([])),
+    );
+    let id = f.link_owned(-47, 601).unwrap();
+    f.cmd(Command::Disconnect).unwrap();
+    f.connect();
+    let routes = f.app().outbound.route(Routes::new());
+    assert_eq!(
+        error_code(f.action("github:importIssues", json!({ "id": id })).unwrap_err()),
+        "github_other_credential"
+    );
+    assert_eq!(error_code(f.link_owned(-47, 601).unwrap_err()), "github_other_credential");
+    assert!(routes.keys().is_empty());
+    // The token's row is not an App installation: with none on GitHub, the App path says so.
+    f.app().outbound.route(Routes::new().json(INSTALLATIONS, json!({ "total_count": 0, "installations": [] })));
+    assert_eq!(error_code(f.available(&f.project).unwrap_err()), "github_app_not_installed");
+}
+
+#[test]
+fn a_record_saved_before_tokens_existed_still_reads_as_an_app_sign_in() {
+    let mut f = Fixture::new();
+    f.connect();
+    let saved: Value = serde_json::from_str(f.keychain.record.lock().unwrap().as_deref().unwrap()).unwrap();
+    let mut old = serde_json::Map::new();
+    for key in ["owner", "client_id", "account", "pair"] {
+        old.insert(key.into(), saved[key].clone());
+    }
+    assert_eq!(saved.as_object().unwrap().len(), old.len(), "an App record keeps its old shape");
+    *f.keychain.record.lock().unwrap() = Some(Value::Object(old).to_string());
+    assert_eq!(f.cmd(Command::Status).unwrap()["via"], "app");
+    f.device()
+        .with_credential(&f.ctx(), &f.project, |credential, _| {
+            assert_eq!((credential.token, credential.kind), (ACCESS, Kind::App));
+            Ok(())
+        })
+        .unwrap();
+
+    // The same record in a build without the Client ID asks for a new sign-in instead of failing.
+    f.client_id = None;
+    f.open();
+    let status = f.cmd(Command::Status).unwrap();
+    assert_eq!((status["state"].as_str(), status["appSignIn"].as_bool()), (Some("reconnect"), Some(false)));
+    let refused = f.device().with_credential(&f.ctx(), &f.project, |_, _| Ok(()));
+    assert_eq!(error_code(refused.unwrap_err()), "github_reconnect");
 }

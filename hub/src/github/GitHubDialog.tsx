@@ -8,11 +8,18 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Hint } from '@/components/Hint';
 import { errorText } from '@/lib/errors';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
-import { githubDevice, nativeGitHubToken, type GitHubDeviceCommand, type GitHubDeviceState } from './nativeGitHub';
+import {
+  githubDevice,
+  nativeGitHubToken,
+  NEW_TOKEN_URL,
+  type GitHubDeviceCommand,
+  type GitHubDeviceState,
+} from './nativeGitHub';
 
 type Repo = { _id: Id<'githubRepos'>; fullName: string; defaultBranch: string; private: boolean; automation: boolean };
 
@@ -79,8 +86,9 @@ function Manage({ projectId, nativeToken }: { projectId: Id<'projects'>; nativeT
   if (!nativeToken && !data.configured)
     return (
       <p className="py-4 text-sm text-muted-foreground">
-        GitHub is not set up here yet. Whoever runs this workspace needs to create the KRNL OS GitHub App first
-        (docs/github.md).
+        This server cannot connect GitHub: it does not have the KRNL OS GitHub App's settings, so it cannot read
+        repositories or hear about pull requests. Whoever runs it adds them (docs/github.md). In the KRNL OS desktop app
+        you can connect GitHub with your own sign-in or a personal access token instead.
       </p>
     );
 
@@ -179,8 +187,17 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [disconnect, setDisconnect] = useState(false);
+  const [pasting, setPasting] = useState(false);
+  const [installing, setInstalling] = useState(false);
   const flowId = state && 'flowId' in state ? state.flowId : undefined;
   const waiting = state?.state === 'waiting' || state?.state === 'starting';
+  // A core from before tokens says nothing about the ways in, and always had the App's sign-in.
+  const ways = state && 'appSignIn' in state ? state : undefined;
+  const appSignIn = ways?.appSignIn !== false;
+  const via = state && 'via' in state ? state.via : undefined;
+  const idle = state && ['disconnected', 'cancelled', 'failed', 'reconnect'].includes(state.state);
+  // Without the App, or when the saved token stopped working, the token form is the way back in.
+  const showToken = idle && (pasting || !appSignIn || via === 'token');
 
   useEffect(() => {
     if (busy || (state !== undefined && !waiting)) return;
@@ -238,7 +255,7 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
           </p>
         ))}
       {state?.state === 'disabled' && (
-        <p className="text-sm text-muted-foreground">This build does not have GitHub sign-in configured.</p>
+        <p className="text-sm text-muted-foreground">GitHub sign-in is not available in this copy of KRNL OS.</p>
       )}
       {waiting && error && flowId && (
         <Button size="sm" variant="secondary" disabled={busy} onClick={() => void run({ operation: 'poll', id: flowId })}>
@@ -291,24 +308,57 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
       {state?.state === 'connected' && (
         <>
           <p role="status" className="text-sm">
-            Signed in as <span className="font-medium">@{state.login}</span> on this device.
+            Signed in as <strong>@{state.login}</strong> on this device
+            {via === 'token' ? ' with a personal access token.' : '.'}
           </p>
-          <Button size="sm" variant="secondary" disabled={busy} onClick={() => void run({ operation: 'install' })}>
-            <ExternalLink /> Install or manage the app on GitHub
-          </Button>
-          <AddRepo projectId={projectId} native onReconnect={() => void run({ operation: 'status' })} />
+          {via !== 'token' && appSignIn && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => {
+                setInstalling(true);
+                void run({ operation: 'install' });
+              }}
+            >
+              <ExternalLink /> Install or manage the app on GitHub
+            </Button>
+          )}
+          {installing && (
+            <p role="status" className="text-sm text-muted-foreground">
+              Choose the repositories on GitHub, then come back here: KRNL OS looks for them again when you return.
+              GitHub may then show the KRNL OS website, and you can close that tab.
+            </p>
+          )}
+          <AddRepo
+            projectId={projectId}
+            native
+            refreshOnReturn={installing}
+            onReconnect={() => void run({ operation: 'status' })}
+          />
         </>
       )}
       {state?.state === 'reconnect' && (
         <p role="status" className="text-sm">
-          Reconnect your GitHub account on this device.
+          {via === 'token'
+            ? 'GitHub no longer accepts the saved token. It may have expired. Paste a new one.'
+            : 'Reconnect your GitHub account on this device.'}
         </p>
       )}
-      {state && ['disconnected', 'cancelled', 'failed', 'reconnect'].includes(state.state) && (
+      {idle && !appSignIn && ways?.appSignInUnavailable && (
+        <p className="text-sm text-muted-foreground">{ways.appSignInUnavailable}</p>
+      )}
+      {idle && appSignIn && (
         <Button size="sm" variant="primary" disabled={busy} onClick={() => void run({ operation: 'start' })}>
-          {state.state === 'reconnect' ? 'Reconnect GitHub' : 'Sign in to GitHub'}
+          {state?.state === 'reconnect' && via !== 'token' ? 'Reconnect GitHub' : 'Sign in to GitHub'}
         </Button>
       )}
+      {idle && !showToken && (
+        <Button size="sm" variant="secondary" disabled={busy} onClick={() => setPasting(true)}>
+          Use a personal access token
+        </Button>
+      )}
+      {showToken && <TokenForm busy={busy} onSave={(value) => run({ operation: 'useToken', token: value })} />}
       {(state?.state === 'connected' || state?.state === 'reconnect') && (
         <Button size="sm" variant="secondary" disabled={busy} onClick={() => setDisconnect(true)}>
           Disconnect account
@@ -328,6 +378,48 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
         />
       )}
     </section>
+  );
+}
+
+/** A personal access token, pasted once. It goes straight to the core, which keeps it in this computer's keychain;
+ *  the field is emptied as it is sent, and nothing here keeps it. */
+function TokenForm({ busy, onSave }: { busy: boolean; onSave: (token: string) => Promise<void> }) {
+  const [value, setValue] = useState('');
+  const id = 'github-token';
+  return (
+    <form
+      className="space-y-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        const token = value.trim();
+        setValue('');
+        if (token) void onSave(token);
+      }}
+    >
+      <label htmlFor={id} className="block text-sm font-medium">
+        Personal access token
+      </label>
+      <Input
+        id={id}
+        type="password"
+        autoComplete="off"
+        spellCheck={false}
+        placeholder="github_pat_…"
+        value={value}
+        onChange={(e) => setValue(e.target.value)}
+      />
+      <p className="text-xs text-muted-foreground">
+        Works without the KRNL OS GitHub App.{' '}
+        <a className="underline hover:text-foreground" href={NEW_TOKEN_URL} target="_blank" rel="noreferrer">
+          Create a fine-grained token on GitHub
+        </a>{' '}
+        with read access to the repositories this project uses. KRNL OS keeps it in this computer's keychain and only
+        reads from GitHub.
+      </p>
+      <Button type="submit" size="sm" disabled={busy || !value.trim()}>
+        Save token
+      </Button>
+    </form>
   );
 }
 
@@ -378,7 +470,12 @@ function ConnectedRepo({
       </div>
       {canManage && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pb-1">
-          {!native && (
+          {native ? (
+            <p className="text-xs text-muted-foreground">
+              Moving issues on merge needs live updates from GitHub, which the desktop app does not get yet. Set the
+              status after a merge.
+            </p>
+          ) : (
             <label htmlFor={switchId} className="flex items-center gap-2 text-xs text-muted-foreground">
               <Switch
                 id={switchId}
@@ -423,10 +520,13 @@ function reconnectNeeded(error: unknown) {
 function AddRepo({
   projectId,
   native = false,
+  refreshOnReturn = false,
   onReconnect,
 }: {
   projectId: Id<'projects'>;
   native?: boolean;
+  /** After the person went to GitHub to install the App: ask again when they come back to this window. */
+  refreshOnReturn?: boolean;
   onReconnect?: () => void;
 }) {
   const available = useAction(api.github.availableRepos);
@@ -439,6 +539,16 @@ function AddRepo({
   useEffect(() => {
     onReconnectRef.current = onReconnect;
   }, [onReconnect]);
+  useEffect(() => {
+    if (!refreshOnReturn) return;
+    const back = () => {
+      setError(null);
+      setRepos(null);
+      setReload((n) => n + 1);
+    };
+    window.addEventListener('focus', back);
+    return () => window.removeEventListener('focus', back);
+  }, [refreshOnReturn]);
   useEffect(() => {
     let live = true;
     available({ projectId })

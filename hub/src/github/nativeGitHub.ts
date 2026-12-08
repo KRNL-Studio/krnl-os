@@ -4,16 +4,35 @@ import { activeHomeIsRemote } from '@/homes/active';
 
 export type GitHubDeviceCommand =
   | { operation: 'status' | 'start' | 'disconnect' | 'install' }
-  | { operation: 'poll' | 'open' | 'confirm' | 'cancel'; id: string };
+  | { operation: 'poll' | 'open' | 'confirm' | 'cancel'; id: string }
+  | { operation: 'useToken'; token: string };
+
+/** What the core says about the ways in when no sign-in is open. A core from before tokens leaves both out. */
+type Ways = { appSignIn?: boolean; appSignInUnavailable?: string };
 
 export type GitHubDeviceState =
-  | { state: 'disabled' | 'disconnected' | 'cancelled' }
-  | { state: 'reconnect'; login?: string }
-  | { state: 'connected'; login: string }
+  | { state: 'disabled' | 'cancelled' }
+  | ({ state: 'disconnected' } & Ways)
+  | ({ state: 'reconnect'; login?: string; via?: 'app' | 'token' } & Ways)
+  | ({ state: 'connected'; login: string; via?: 'app' | 'token' } & Ways)
   | { state: 'starting'; flowId: string }
   | { state: 'waiting'; flowId: string; userCode: string; verificationUri: string }
   | { state: 'confirm'; flowId: string; login: string }
   | { state: 'failed'; flowId: string; message: string };
+
+/** GitHub's form for a new fine-grained token, filled in with what KRNL OS reads (docs/github.md). The person
+ *  still picks the repositories and can change anything before creating it. */
+export const NEW_TOKEN_URL =
+  'https://github.com/settings/personal-access-tokens/new?' +
+  new URLSearchParams({
+    name: 'KRNL OS',
+    description: 'Lets KRNL OS on this computer read repositories, issues and pull requests.',
+    expires_in: '90',
+    contents: 'read',
+    issues: 'read',
+    pull_requests: 'read',
+    metadata: 'read',
+  }).toString();
 
 /** The desktop app's launch token, for the Local core's GitHub device flow. None while a remote home is open:
  *  that home's projects are not the Local core's, and the launch token is for this machine's core alone. */

@@ -56,6 +56,9 @@ pub use rpc::Identity;
 /// Only for the side-by-side check: krnl-serve built with `--features test-identities`. The desktop
 /// app never is: krnl-desktop fails to compile if it is on. Nothing at run time can turn it on.
 pub const SERVES_TEST_PEOPLE: bool = cfg!(feature = "test-identities");
+/// Whether this build can send GitHub's requests to a local stand-in (the `github-stub` feature). The
+/// desktop app refuses to compile with it.
+pub const GITHUB_STUB: bool = cfg!(feature = "github-stub");
 
 const PERSON: &str = "x-krnl-person";
 
@@ -426,16 +429,31 @@ impl App {
         self.native_auth = native_auth::NativeAuth::with_verifier(verifier);
     }
 
-    /// Enable native GitHub sign-in for this locked local profile. Only the desktop shell calls this.
+    /// Enable native GitHub for this locked local profile. Only the desktop shell calls this. A personal
+    /// access token always works; Device Flow on KRNL OS's App also needs the App's public Client ID
+    /// (and its slug, when it is not `atlas-krnl`), which a release build is given at compile time.
     pub fn install_github_device(
         &mut self,
         public_client_id: Option<&str>,
+        app_slug: Option<&str>,
         entry: krnl_keys::GitHubEntry,
-        open_browser: fn(&'static str) -> bool,
+        open_browser: fn(&str) -> bool,
     ) {
         self.github_desktop = true;
         self.github_device =
-            public_client_id.and_then(|id| functions::github_device::Device::new(id, entry, open_browser));
+            Some(functions::github_device::Device::new(public_client_id, app_slug, entry, open_browser));
+    }
+
+    /// The desktop's GitHub against a local stand-in at `base`, with its credential kept in memory: for
+    /// checking the GitHub dialog in a browser (`krnl-serve --github-stub`). `client_id` None checks a build
+    /// made without the App's Client ID.
+    #[cfg(feature = "github-stub")]
+    pub fn install_github_stub(&mut self, base: &str, client_id: Option<&str>) -> anyhow::Result<()> {
+        self.outbound.stub_github(base)?;
+        self.github_desktop = true;
+        let keychain = functions::github_device::MemoryKeychain::default();
+        self.github_device = Some(functions::github_device::Device::new(client_id, None, keychain, |_| true));
+        Ok(())
     }
 
     /// Install the shell's way to show one of this core's pages, named by its relative URL, in the app's

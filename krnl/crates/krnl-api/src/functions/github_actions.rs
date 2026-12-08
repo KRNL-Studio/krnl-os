@@ -54,6 +54,14 @@ fn field<'v>(v: &'v Value, k: &str) -> Option<&'v Value> {
     v.as_object().and_then(|o| o.get(k))
 }
 
+/// A repository a desktop connected with a personal access token, reached here with an App installation.
+fn other_credential() -> AppError {
+    fail(
+        "github_other_credential",
+        "This repository was connected with the other kind of GitHub sign-in. Disconnect it here and connect it again.",
+    )
+}
+
 /// What a value of GitHub's answer must be for today's code to go on: a `TypeError` there, a validator's refusal in
 /// the step it is passed to, and either way a server error to the caller.
 fn shape(what: &str) -> AppError {
@@ -78,6 +86,9 @@ fn managed_installations(ctx: &ActionCtx, project_id: &str, by: Option<&Caller>)
                 let id = i.get("installationId").and_then(Value::as_f64).unwrap_or(f64::NAN);
                 (id, i.get("account").cloned().unwrap_or(Value::Null))
             })
+            // A desktop that connected with a personal access token stores the owner's account id, negated
+            // (github_actions/native.rs). It is not an installation, so a workspace moved here skips it.
+            .filter(|(id, _)| id.is_nan() || *id >= 0.0)
             .collect();
         let linked =
             project_repos(r, project_id)?.iter().filter_map(|x| x.get("repoId").and_then(Value::as_f64)).collect();
@@ -301,6 +312,9 @@ fn import_issues_for(ctx: &ActionCtx, id: &str, by: Option<&Caller>) -> AppResul
             str_of(&repo, "fullName").to_owned(),
         ))
     })?;
+    if installation_id < 0.0 {
+        return Err(other_credential());
+    }
     let out = &ctx.app.outbound;
     let token = installation_token(out, &c, installation_id)?;
     import_open_issues(

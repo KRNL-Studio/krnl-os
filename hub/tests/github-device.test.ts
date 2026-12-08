@@ -160,3 +160,135 @@ test('the desktop shows the code, verifies the account and connects a listed rep
     backend.link.mockReset();
   }
 });
+
+const PAT = 'github_pat_11AAAAAAA0exampleOnlyNotReal_0123456789';
+
+function type(input: HTMLInputElement, value: string) {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+/** Waits until the dialog shows `text`, instead of sleeping. */
+const shows = (host: HTMLDivElement, text: string) =>
+  vi.waitFor(async () => {
+    await act(async () => {});
+    expect(host.textContent).toContain(text);
+  });
+
+test('a build without the App says why and connects with a personal access token', async () => {
+  Object.defineProperty(window, '__KRNL_LOCAL__', { value: { token: 'local-launch' }, configurable: true });
+  const why = "One-click GitHub sign-in is not in this build: it was built without the KRNL OS GitHub App's Client ID";
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ state: 'disconnected', appSignIn: false, appSignInUnavailable: why }))
+    .mockResolvedValueOnce(Response.json({ state: 'connected', login: 'solo', via: 'token', appSignIn: false }));
+  vi.stubGlobal('fetch', fetcher);
+  backend.available.mockResolvedValue([
+    { installationId: -47, repoId: 601, fullName: 'solo/notes', private: true, linked: false },
+  ]);
+  try {
+    await withDialog(async (host) => {
+      await shows(host, why);
+      expect(host.textContent).not.toContain('GitHub is not set up here yet');
+      expect(button(host, 'Sign in to GitHub')).toBeUndefined();
+      const link = [...host.querySelectorAll('a')].find((a) => a.textContent?.includes('Create a fine-grained token'));
+      expect(link?.getAttribute('href')).toMatch(
+        /^https:\/\/github\.com\/settings\/personal-access-tokens\/new\?.*issues=read&pull_requests=read/,
+      );
+      const input = host.querySelector<HTMLInputElement>('input[type="password"]');
+      if (!input) throw new Error('no token field');
+      await act(async () => type(input, PAT));
+      await act(async () => button(host, 'Save token')?.click());
+      await shows(host, 'Signed in as @solo');
+      const sent = (fetcher.mock.calls[1] as [string, RequestInit])[1].body as string;
+      expect(JSON.parse(sent)).toEqual({ projectId, command: { operation: 'useToken', token: PAT } });
+      expect(host.textContent).toContain('Signed in as @solo on this device with a personal access token.');
+      expect(button(host, 'Install or manage the app on GitHub')).toBeUndefined();
+      expect(host.textContent).toContain('solo/notes');
+      expect(host.innerHTML).not.toContain(PAT);
+      expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain(PAT);
+    });
+  } finally {
+    backend.available.mockReset();
+  }
+});
+
+test('a refused token asks for a new one and the field never keeps it', async () => {
+  Object.defineProperty(window, '__KRNL_LOCAL__', { value: { token: 'local-launch' }, configurable: true });
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ state: 'reconnect', login: 'solo', via: 'token', appSignIn: true }))
+    .mockResolvedValueOnce(
+      Response.json(
+        { error: { code: 'github_token_refused', message: 'GitHub did not accept that token.' } },
+        { status: 400 },
+      ),
+    );
+  vi.stubGlobal('fetch', fetcher);
+  await withDialog(async (host) => {
+    await shows(host, 'GitHub no longer accepts the saved token');
+    expect(button(host, 'Sign in to GitHub')).toBeDefined();
+    const input = host.querySelector<HTMLInputElement>('input[type="password"]');
+    if (!input) throw new Error('no token field');
+    await act(async () => type(input, PAT));
+    await act(async () => button(host, 'Save token')?.click());
+    await shows(host, 'GitHub did not accept that token.');
+    expect(input.value).toBe('');
+  });
+});
+
+const quietRepo = { _id: 'repo-1', fullName: 'solo/notes', defaultBranch: 'main', private: false, automation: false };
+
+test('on the desktop a connected repository explains why merges do not move issues', async () => {
+  Object.defineProperty(window, '__KRNL_LOCAL__', { value: { token: 'local-launch' }, configurable: true });
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ state: 'connected', login: 'solo', via: 'app' })));
+  backend.available.mockResolvedValue([]);
+  Object.assign(backend.project, { repos: [quietRepo] });
+  try {
+    await withDialog(async (host) => {
+      await shows(host, 'Moving issues on merge needs live updates from GitHub');
+      expect(host.querySelector('[role="switch"]')).toBeNull();
+    });
+  } finally {
+    Object.assign(backend.project, { repos: [] });
+    backend.available.mockReset();
+  }
+});
+
+test('the desktop banner says why merges do not move issues and offers no settings without a switch', async () => {
+  const { MergeBanner } = await import('../src/github/MergeBanner');
+  Object.assign(backend.project, { repos: [quietRepo], installed: true, noRepository: false, strays: [] });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const render = async () => {
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    await act(async () => root.render(createElement(MergeBanner, { projectId, projectName: 'Atlas' })));
+    const text = host.textContent ?? '';
+    const settings = button(host, 'GitHub settings');
+    await act(async () => root.unmount());
+    host.remove();
+    return { text, settings };
+  };
+  try {
+    const hosted = await render();
+    expect(hosted.text).toContain('moving issues is off for every repository');
+    expect(hosted.settings).toBeDefined();
+    Object.defineProperty(window, '__KRNL_LOCAL__', { value: { token: 'local-launch' }, configurable: true });
+    const desktop = await render();
+    expect(desktop.text).toContain('the desktop app does not get pull request updates from GitHub');
+    expect(desktop.settings).toBeUndefined();
+
+    // The notice has nothing to act on, so the person can put it away for this project, and it stays away.
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    await act(async () => root.render(createElement(MergeBanner, { projectId, projectName: 'Atlas' })));
+    await act(async () => button(host, 'Dismiss')?.click());
+    expect(host.textContent).not.toContain('pull request updates');
+    await act(async () => root.unmount());
+    host.remove();
+    expect((await render()).text).toBe('');
+  } finally {
+    localStorage.clear();
+    Object.assign(backend.project, { repos: [], installed: undefined, noRepository: undefined, strays: undefined });
+  }
+});
