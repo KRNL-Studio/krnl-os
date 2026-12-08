@@ -682,6 +682,57 @@ fn outside_refs(spec: &Value) -> Vec<(Option<String>, Option<String>)> {
 /// Checks a spec in full for this member: its size, its shape and caps before anything is read, then the
 /// stored widgets it embeds (by manifest, within the page's budget), then every binding.
 pub(crate) fn check_spec(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value) -> AppResult<()> {
+    check_spec_keeping(ctx, r, me, spec, &Broken::default())
+}
+
+/// What a stored page's bindings already lack, read for the member changing it.
+#[derive(Default)]
+struct Broken {
+    spec: Value,
+    issues: Vec<Issue>,
+}
+
+impl Broken {
+    fn of(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value) -> AppResult<Broken> {
+        let issues = check_bindings(ctx, r, me, &page_bindings(spec))?;
+        Ok(Broken { spec: spec.clone(), issues })
+    }
+
+    /// Whether a problem in the changed spec was already there: the same message at the same path. A missing
+    /// property is matched by its own path. A database or row that is missing, or that the member cannot
+    /// edit, is matched only while the block or action that names it is exactly as stored, so no new read or
+    /// write rides on it.
+    fn keeps(&self, issue: &Issue, now: &Value) -> bool {
+        if !self.issues.contains(issue) {
+            return false;
+        }
+        match issue.path.strip_suffix(".databaseId").or_else(|| issue.path.strip_suffix(".rowId")) {
+            Some(owner) => at(&self.spec, owner).is_some_and(|was| at(now, owner) == Some(was)),
+            None => true,
+        }
+    }
+}
+
+/// The value at an issue's path in a spec (`root.children[2].action`), if there is one.
+fn at<'v>(spec: &'v Value, path: &str) -> Option<&'v Value> {
+    let mut v = spec;
+    for part in path.split('.') {
+        let (key, rest) = part.split_once('[').unwrap_or((part, ""));
+        v = v.get(key)?;
+        if !rest.is_empty() {
+            for i in rest.trim_end_matches(']').split("][") {
+                v = v.get(i.parse::<usize>().ok()?)?;
+            }
+        }
+    }
+    Some(v)
+}
+
+/// `check_spec` for a change to a stored page: a binding that already failed in the stored spec, for the same
+/// reason and at the same place, may stay as it is. A property or database deleted under a page breaks
+/// several blocks at once, and the "Repair binding" card mends them one at a time, so each save must be let
+/// through with the others still broken. Anything a change newly breaks is refused as before.
+fn check_spec_keeping(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value, broken: &Broken) -> AppResult<()> {
     let bytes = serde_json::to_string(spec).map_or(usize::MAX, |s| s.len());
     if bytes > MAX_SPEC_BYTES {
         return Err(bad(format!(
@@ -712,7 +763,8 @@ pub(crate) fn check_spec(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value) -> AppResu
     if !stored.defs.is_empty() {
         validate_page_spec(spec, &stored.defs).map_err(|e| invalid("The page spec", e))?;
     }
-    let issues = check_bindings(ctx, r, me, &page_bindings(spec))?;
+    let mut issues = check_bindings(ctx, r, me, &page_bindings(spec))?;
+    issues.retain(|i| !broken.keeps(i, spec));
     if !issues.is_empty() {
         return Err(invalid("The page spec", issues));
     }
@@ -816,7 +868,9 @@ pub(crate) fn update_page(ctx: &Ctx, w: &Write, me: &Doc, id: &str, expected: f6
         patch["pinned"] = json!(p);
     }
     if let Some(spec) = c.spec {
-        check_spec(ctx, w, me, &spec)?;
+        // What the stored spec already lacks, so it may stay as it is while the rest is mended.
+        let broken = Broken::of(ctx, w, me, &page["spec"])?;
+        check_spec_keeping(ctx, w, me, &spec, &broken)?;
         patch["spec"] = spec;
     }
     if patch.as_object().is_some_and(serde_json::Map::is_empty) {

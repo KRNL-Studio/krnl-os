@@ -1,19 +1,21 @@
 import { useContext } from 'react';
 import { Link, matchPath, useLocation } from 'react-router';
 import { cn } from '@/lib/utils';
+import { useHasAppPages } from '@/appPages/available';
 import { prefetchFor, prefetchRoute } from '@/lib/prefetch';
 import { projectNav, projectPages } from './projectPages';
 import { WorkspaceContext, type WorkspaceData } from './workspace';
 
 export type ProjectTab = { key: string; label: string; to: string };
 
-/** The paths that are one of a project's tab pages: its Overview, Issues, Chat (any channel), Knowledge and Boards. */
+/** The paths that are one of a project's tab pages: its Overview, Issues, Chat (any channel), Knowledge, Boards and Apps. */
 const TAB_PATHS = [
   ['overview', '/w/:workspaceId/p/:projectId'],
   ['issues', '/w/:workspaceId/p/:projectId/issues'],
   ['chat', '/w/:workspaceId/p/:projectId/chat/:channelId?'],
   ['docs', '/w/:workspaceId/p/:projectId/docs'],
   ['boards', '/w/:workspaceId/p/:projectId/boards'],
+  ['apps', '/w/:workspaceId/p/:projectId/apps'],
 ] as const;
 
 /** Which tab page of which project a path is, or null for any other page (an issue, a doc, settings). */
@@ -26,10 +28,15 @@ export function projectTabAt(pathname: string): { projectId: string; key: string
 }
 
 /**
- * A project's tabs (spec 4.2): Overview, then Issues, Chat, Knowledge and Boards as far as the person may see them.
- * Set-up tools are never tabs. Null when the page is not a project's tab page or the project is not in the workspace.
+ * A project's tabs (spec 4.2): Overview, then Issues, Chat, Knowledge, Boards and Apps as far as the person may see
+ * them, Apps only where the backend has App Pages. Set-up tools are never tabs. Null when the page is not a project's
+ * tab page or the project is not in the workspace.
  */
-export function projectTabs(w: WorkspaceData | null, pathname: string): { tabs: ProjectTab[]; current: string } | null {
+export function projectTabs(
+  w: WorkspaceData | null,
+  pathname: string,
+  appPages = false,
+): { tabs: ProjectTab[]; current: string } | null {
   const at = projectTabAt(pathname);
   if (!w || !at) return null;
   const entry = w.projects.find((p) => p.project._id === at.projectId);
@@ -37,7 +44,7 @@ export function projectTabs(w: WorkspaceData | null, pathname: string): { tabs: 
   const root = `/w/${w.workspace._id}/p/${entry.project._id}`;
   const tabs = projectPages(root, entry.perms)
     .filter((p) => p.place === 'home')
-    .concat(projectNav(root, entry.perms))
+    .concat(projectNav(root, entry.perms, appPages))
     .map(({ key, label, to }) => ({ key, label, to }));
   return { tabs, current: at.key };
 }
@@ -45,7 +52,7 @@ export function projectTabs(w: WorkspaceData | null, pathname: string): { tabs: 
 /** The tabs for the page on screen, read from the route and the workspace. */
 export function useProjectTabs() {
   const { pathname } = useLocation();
-  return projectTabs(useContext(WorkspaceContext), pathname);
+  return projectTabs(useContext(WorkspaceContext), pathname, useHasAppPages());
 }
 
 /**

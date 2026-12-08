@@ -42,6 +42,8 @@ import { useProjectTools } from './projectTools';
 const RowPage = lazy(() => import('@/databases/RowPage').then((m) => ({ default: m.RowPage })));
 const DatabasePage = lazy(() => import('@/databases/DatabasePage').then((m) => ({ default: m.DatabasePage })));
 const DocPage = lazy(() => import('@/docs/DocPage').then((m) => ({ default: m.DocPage })));
+const AppPagesPage = lazy(() => import('@/appPages/AppPagesPage').then((m) => ({ default: m.AppPagesPage })));
+const AppPageRoute = lazy(() => import('@/appPages/AppPageRoute').then((m) => ({ default: m.AppPageRoute })));
 const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ default: m.BoardRoute })));
 const DevmodePage = lazy(() => import('@/devmode/DevmodePage').then((m) => ({ default: m.DevmodePage })));
 
@@ -67,6 +69,8 @@ export function ProjectPage() {
       <Route path="databases/:databaseId/rows/:rowId" element={<Suspense fallback={wait('Knowledge', 'record')}><RowPage /></Suspense>} />
       <Route path="databases/:databaseId" element={<Suspense fallback={wait('Knowledge', 'list')}><DatabasePage /></Suspense>} />
       <Route path="docs/:docId" element={<Suspense fallback={wait('Knowledge', 'doc')}><DocPage /></Suspense>} />
+      <Route path="apps" element={<Suspense fallback={wait('Apps', 'list')}><AppPagesPage /></Suspense>} />
+      <Route path="apps/:pageId" element={<Suspense fallback={wait('Apps', 'doc')}><AppPageRoute /></Suspense>} />
       <Route path="boards" element={<BoardsPage />} />
       <Route path="settings/:tab?" element={<ProjectSettings />} />
       {/* The archive and the rules moved into project settings: the old addresses still lead there. */}

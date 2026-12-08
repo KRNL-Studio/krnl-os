@@ -49,6 +49,7 @@ import { ItemIcon, type ItemKind, KEEP_STATUS, LEAD, Meta, TRAIL, Updated, copyL
 import { FolderLock, FolderNameDialog, folderMoveItems, useFolderActions } from '@/folders/FolderUI';
 import { dragRef, folderTree, parseRef, useCanOrganise, useDropItem, useFileItem, useFolders, type Folder, type FolderTree } from '@/folders/model';
 import { KnowledgeCollections } from './KnowledgeCollections';
+import { WorkspaceAppPages } from '@/appPages/AppPagesPage';
 
 export type LibraryDocument = Doc<'docs'> & { effectiveFolderId?: Id<'folders'>; excerpt?: string };
 type DatabaseDoc = Doc<'databases'>;
@@ -231,21 +232,25 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
             }}
           />
         ) : (
-          <Library
-            key={`${w.workspace._id}:${projectId ?? ''}:${JSON.stringify(args)}`}
-            workspaceId={w.workspace._id}
-            projectId={pid}
-            base={base}
-            tree={tree}
-            everyFolder={everyFolder}
-            databases={databases}
-            args={args}
-            keep={keep}
-            filtered={filtered}
-            canEdit={canEdit}
-            projectNameOf={projectId ? () => undefined : projectNameOf}
-            onNewDoc={() => void newDoc()}
-          />
+          <>
+            {/* App Pages that belong to no project have no Apps tab, so the workspace's Knowledge lists them. */}
+            {!projectId && !filtered && <WorkspaceAppPages workspaceId={w.workspace._id} />}
+            <Library
+              key={`${w.workspace._id}:${projectId ?? ''}:${JSON.stringify(args)}`}
+              workspaceId={w.workspace._id}
+              projectId={pid}
+              base={base}
+              tree={tree}
+              everyFolder={everyFolder}
+              databases={databases}
+              args={args}
+              keep={keep}
+              filtered={filtered}
+              canEdit={canEdit}
+              projectNameOf={projectId ? () => undefined : projectNameOf}
+              onNewDoc={() => void newDoc()}
+            />
+          </>
         )}
       </PageBody>
       {importer.element}

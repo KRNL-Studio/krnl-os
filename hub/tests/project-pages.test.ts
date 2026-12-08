@@ -57,3 +57,13 @@ test('Knowledge stays lit on its folders and databases, and no other link lights
   expect(navActive(`${ROOT}/f/folder1`, `${ROOT}/issues`)).toBe(false);
   expect(navActive(`${ROOT}/issues-archive`, `${ROOT}/issues`)).toBe(false);
 });
+
+test('Apps follows Boards only where the backend has App Pages, for those who can read the knowledge', () => {
+  const withApps = (perms: Perms) => projectNav(ROOT, perms, true).map((p) => p.label);
+  expect(withApps(ALL_EDIT)).toEqual(['Issues', 'Chat', 'Knowledge', 'Boards', 'Apps']);
+  expect(projectNav(ROOT, ALL_EDIT, true).find((p) => p.key === 'apps')?.to).toBe(`${ROOT}/apps`);
+  // The legacy hosted backend has no App Pages, so it offers no tab that cannot work.
+  expect(nav(ALL_EDIT)).not.toContain('Apps');
+  expect(withApps({ ...ALL_EDIT, docs: 'none' })).not.toContain('Apps');
+  expect(withApps({ ...NONE, docs: 'view' })).toEqual(['Knowledge', 'Apps']);
+});

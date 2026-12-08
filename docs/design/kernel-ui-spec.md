@@ -696,9 +696,11 @@ with a "+" on hover (always on touch). From top:
 4. **Projects**: each project is one 28 px row: gutter, 8 px mark, name, with no chevron and no sub-links. The
    row opens Overview and stays active on every page of the project. A project's own pages are **tabs in its
    page header** (`shell/ProjectTabs.tsx`), after the project's name: Overview, Issues, Chat, Knowledge, Boards,
-   as far as the person may see them; 13/400 text-3, the current one 13/500 text-1 with a 2 px ink line on the
-   header's foot. They show on those five pages only (any chat channel counts as Chat); an issue, a doc or
-   settings keep the trail alone. A last crumb that only repeats the tab's name is kept for screen readers and
+   Apps, as far as the person may see them; 13/400 text-3, the current one 13/500 text-1 with a 2 px ink line on
+   the header's foot. Apps lists the project's App Pages and shows only where the backend has them (the core, not
+   the legacy hosted backend), to whoever can read the project's knowledge (decision 16). The tabs show on those
+   pages only (any chat channel counts as Chat); an issue, a doc, an open App Page or settings keep the trail
+   alone. A last crumb that only repeats the tab's name is kept for screen readers and
    phones, and hidden from 768 px. Below 768 px there are no tabs: the trail's back arrow and the command menu
    reach every page. Folders, Product docs, Releases, Dev mode, Changelog, Rules and Archive are not tabs: set-up
    tools live in project settings > Tools, the project "⋯" menu and the command menu. Dropping a doc on a
@@ -1227,7 +1229,8 @@ Against after-pictures (1440 light and dark, 1024, 390) and the code on `ui/over
 13. Dragging empty title row or header space moves the window; double-click zooms; buttons do not drag.
 14. Linux, browser and full screen show no empty reservation; Linux and browser show the mark.
 15. A project in the sidebar is one row with no sub-links; its page header shows the tabs Overview, Issues, Chat,
-    Knowledge and Boards, as far as the person may see them (decision 15).
+    Knowledge and Boards, and Apps on a backend with App Pages, as far as the person may see them (decisions 15
+    and 16).
 16. No working screen links to a "not set up" page; Releases and Changelog have different icons.
 17. In a local workspace the words Invite, Members, room, guest and Sign out appear nowhere, and Devices >
     Connect a device pairs an agent.
@@ -1325,3 +1328,7 @@ Against after-pictures (1440 light and dark, 1024, 390) and the code on `ui/over
     leave the sidebar and become tabs in the project's page header (4.2), so the sidebar holds five workspace
     links and one row per project. History moves into the Agents header. Local workspaces swap Members for a
     Sharing tab that points to KRNL Cloud (4.2, option B of the single-user choice).
+16. **App Pages as a tab (8 Dec 2026).** Rohit agreed that App Pages go in as a project tab, Apps, after Boards,
+    not as a sidebar link. The tab lists the project's App Pages, pinned first, and each opens on its own route
+    with the trail Project, Apps, page. App Pages that belong to no project are listed at the top of the
+    workspace's Knowledge, since they have no tab.

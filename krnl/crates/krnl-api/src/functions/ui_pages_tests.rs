@@ -108,6 +108,57 @@ fn a_page_is_made_read_changed_against_its_version_and_archived() {
 }
 
 #[test]
+fn a_deleted_property_is_repaired_one_binding_at_a_time() {
+    let w = World::new("ui-pages-repair");
+    let s = w.studio("KRNL");
+    let db = ledger(&w, &s, None);
+    let id = create(&w, &s, json!({ "spec": spec(&db) }))["id"].as_str().unwrap().to_owned();
+    // The date goes: the card's filter and the table's sort and column all name it now.
+    w.ui(
+        "databases:properties",
+        json!({ "databaseId": db, "properties": [
+            { "id": "p_item", "name": "Item", "type": "title" },
+            { "id": "p_amount", "name": "Amount", "type": "number" },
+        ] }),
+    );
+    let got = w.ui("uiPages:get", json!({ "pageId": id }));
+    assert!(
+        got["bindings"].as_array().unwrap().iter().any(|b| b["status"] == "missing_property"),
+        "{}",
+        got["bindings"]
+    );
+
+    // The Repair binding card mends the table's sort alone: the others are still broken, as they were.
+    let mut mended = spec(&db);
+    mended["root"]["children"][1]["sort"][0]["propertyId"] = json!("p_item");
+    let changed = w.ui("uiPages:update", json!({ "pageId": id, "expectedVersion": 1, "spec": mended }));
+    assert_eq!(changed["version"], 2);
+    assert_eq!(w.ui("uiPages:get", json!({ "pageId": id }))["spec"], mended);
+
+    // A change that breaks something new is still refused, and says what.
+    let mut worse = mended.clone();
+    worse["root"]["children"][0]["propertyId"] = json!("p_gone");
+    let (code, message) = refused(&w, "uiPages:update", json!({ "pageId": id, "expectedVersion": 2, "spec": worse }));
+    assert_eq!(code, "bad_request");
+    assert!(message.contains("p_gone"), "{message}");
+    // So is a new block bound to the property already gone: the leave is for where it was, not for its name.
+    let mut more = mended.clone();
+    more["root"]["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "type": "data_table", "id": "dates", "databaseId": db, "propertyIds": ["p_item", "p_date"] }));
+    let (code, message) = refused(&w, "uiPages:update", json!({ "pageId": id, "expectedVersion": 2, "spec": more }));
+    assert_eq!(code, "bad_request");
+    assert!(
+        message.contains("root.children[2].propertyIds[1]: The database Ledger has no property p_date"),
+        "{message}"
+    );
+    // And a new page gets no such leave: every binding must hold.
+    let (code, _) = refused(&w, "uiPages:create", json!({ "workspaceId": s.ws, "spec": mended }));
+    assert_eq!(code, "bad_request");
+}
+
+#[test]
 fn specs_are_checked_in_full_before_anything_is_stored() {
     let w = World::new("ui-pages-valid");
     let s = w.studio("KRNL");
@@ -1010,6 +1061,44 @@ fn what_a_page_writes_needs_edit_access_and_a_real_row() {
         format!("The page spec is not valid: root.action.rowId: The database Ledger has no row {theirs}")
     );
     f.w.ui("uiPages:create", page(change(&mine), json!([])));
+}
+
+// A page editor who cannot edit a database may keep a write to it that is already on the page, untouched, and
+// add no other.
+#[test]
+fn a_write_already_on_a_page_is_kept_but_never_copied_or_changed() {
+    let f = Fixture::new("ui-pages-kept-write");
+    let q = f.w.project(&f.s, "Finance");
+    let db = ledger(&f.w, &f.s, Some(&q));
+    let perms =
+        |docs: &str| json!({ "chat": "view", "issues": "view", "docs": docs, "boards": "view", "agents": "none" });
+    f.w.set_access(&f.pm, Some(&f.p), perms("edit"));
+    f.w.set_access(&f.pm, Some(&q), perms("view"));
+    let button = |id: &str, item: &str| {
+        json!({ "type": "action_button", "id": id, "label": "Add", "action":
+                { "type": "db_row_create", "databaseId": db, "values": { "p_item": item } } })
+    };
+    let spec = |title: &str, children: Vec<Value>| json!({ "specVersion": 1, "id": "w", "title": title, "root": { "type": "stack", "id": "root", "children": children } });
+    let page = create(&f.w, &f.s, json!({ "projectId": f.p, "spec": spec("W", vec![button("b", "x")]) }));
+    let update = |version: i64, spec: Value| {
+        f.w.ui_as(&f.priya, "uiPages:update", json!({ "pageId": page["id"], "expectedVersion": version, "spec": spec }))
+    };
+
+    // A second write to the same database is refused, though the first one fails the same way.
+    let (code, message) = code_and_message(update(1, spec("W", vec![button("b", "x"), button("c", "x")])).unwrap_err());
+    assert_eq!(code, "bad_request");
+    assert_eq!(
+        message,
+        format!(
+            "The page spec is not valid: root.children[1].action.databaseId: No database {db} in this workspace that you can edit"
+        )
+    );
+    // So is a change to what the stored write writes.
+    let (code, _) = code_and_message(update(1, spec("W", vec![button("b", "y")])).unwrap_err());
+    assert_eq!(code, "bad_request");
+    // Left as it was, it does not stop a change to the rest of the page.
+    let changed = update(1, spec("Renamed", vec![button("b", "x")])).unwrap();
+    assert_eq!(changed["version"], 2);
 }
 
 // P2: rows a reader may not see never use up a listing's limit, so an older visible page or widget is still listed.

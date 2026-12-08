@@ -239,6 +239,9 @@ describe('project tabs', () => {
       expect(host.querySelector('[data-slot="project-tabs"]')).toBeNull();
     }
     expect(projectTabAt('/w/w1/p/p1/boards')).toEqual({ projectId: 'p1', key: 'boards' });
+    // The Apps tab lists a project's App Pages; one page open is a page of its own, like a doc.
+    expect(projectTabAt('/w/w1/p/p1/apps')).toEqual({ projectId: 'p1', key: 'apps' });
+    expect(projectTabAt('/w/w1/p/p1/apps/a1')).toBeNull();
   });
 });
 

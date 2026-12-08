@@ -26,6 +26,7 @@ import {
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { PresenceProvider } from './presence';
+import { AppPagesAvailableProvider } from '@/appPages/available';
 import {
   Sidebar,
   SidebarContent,
@@ -187,16 +188,18 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
             <PhoneDragStrip />
             <OfflineBar />
             <ClosingBanner />
-            <PanelBoundary
-              label="page"
-              header={<RouteHeader />}
-              notFoundParent={routeTrail(pathname, data)}
-              notFoundBack={{ label: 'Go to Inbox', href: `/w/${workspaceId}/inbox` }}
-            >
-              <Suspense fallback={<PageLoading />}>
-                <Outlet />
-              </Suspense>
-            </PanelBoundary>
+            <AppPagesAvailableProvider workspaceId={data.workspace._id}>
+              <PanelBoundary
+                label="page"
+                header={<RouteHeader />}
+                notFoundParent={routeTrail(pathname, data)}
+                notFoundBack={{ label: 'Go to Inbox', href: `/w/${workspaceId}/inbox` }}
+              >
+                <Suspense fallback={<PageLoading />}>
+                  <Outlet />
+                </Suspense>
+              </PanelBoundary>
+            </AppPagesAvailableProvider>
           </SidebarInset>
           {/* Inside the sidebar's provider, so the menu's Toggle sidebar works. */}
           <CommandMenu
