@@ -64,15 +64,17 @@ export function checkReleaseVersion(read, tag) {
   return version;
 }
 
-/** A desktop release (an app-v tag) must carry the KRNL OS GitHub App's public Client ID. Without it the app is
- *  built with one-click GitHub sign-in quietly missing (krnl-desktop reads it at compile time). Pull requests, manual
- *  runs and local builds go on without it: they offer only a personal access token, and say so (docs/github.md). */
+/** A desktop release (an app-v tag) signs in to GitHub with KRNL OS's own OAuth App, whose public Client ID is built
+ *  in (krnl-api's DEFAULT_CLIENT_ID). The repository variable KRNL_GITHUB_APP_CLIENT_ID, when set, replaces it at
+ *  compile time, so a set value must be a Client ID: a malformed one would build an app with one-click sign-in
+ *  quietly missing (docs/github.md). Pull requests, manual runs and local builds are not checked. */
 export function checkGitHubApp(tag, clientId, slug) {
   if (!tag?.startsWith('app-v')) return;
-  if (!/^[A-Za-z0-9.]+$/.test(clientId?.trim() ?? '')) {
+  const set = clientId?.trim() ?? '';
+  if (set && !/^[A-Za-z0-9.]+$/.test(set)) {
     throw new Error(
-      'the repository variable KRNL_GITHUB_APP_CLIENT_ID is empty or malformed: a desktop release needs the ' +
-        "KRNL OS GitHub App's public Client ID (GitHub App settings, General)",
+      'the repository variable KRNL_GITHUB_APP_CLIENT_ID is malformed: leave it unset to use KRNL OS\'s own OAuth ' +
+        "App, or set it to a GitHub App's or OAuth App's public Client ID (its settings page, General)",
     );
   }
   if (slug?.trim() && !/^[a-z0-9-]+$/.test(slug.trim())) {

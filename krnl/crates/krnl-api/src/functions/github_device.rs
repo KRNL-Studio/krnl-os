@@ -36,7 +36,12 @@ pub(crate) const PATH: &str = "/api/native/github";
 const VERIFY_URL: &str = "https://github.com/login/device";
 /// The App KRNL OS's own builds sign in with, when a build names no other (`KRNL_GITHUB_APP_SLUG`).
 pub const DEFAULT_APP_SLUG: &str = "atlas-krnl";
-const APP_UNAVAILABLE: &str = "One-click GitHub sign-in is not in this build: it was built without the KRNL OS GitHub App's Client ID (KRNL_GITHUB_APP_CLIENT_ID). Use a personal access token instead.";
+/// KRNL OS's own OAuth App, registered on the KRNL-Studio organisation with Device Flow on and
+/// expiring user tokens. A Client ID is public: Device Flow needs no secret, and neither does
+/// refreshing a token that Device Flow issued. A build given `KRNL_GITHUB_APP_CLIENT_ID` uses that
+/// instead.
+pub const DEFAULT_CLIENT_ID: &str = "Ov23lir7k88ivS78wafV";
+const APP_UNAVAILABLE: &str = "One-click GitHub sign-in is not in this build: the Client ID it was built with (KRNL_GITHUB_APP_CLIENT_ID) is not a GitHub Client ID. Use a personal access token instead.";
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 const REFRESH_MARGIN: u64 = 60;
 const MAX_FLOW_SECONDS: u64 = 900;
@@ -95,7 +100,7 @@ enum Problem {
 impl Problem {
     fn error(self) -> AppError {
         let (code, message) = match self {
-            Self::Disabled => ("github_device_disabled", "Device Flow is disabled for the KRNL OS GitHub App."),
+            Self::Disabled => ("github_device_disabled", "Device Flow is turned off for KRNL OS's GitHub app."),
             Self::Denied => ("github_device_denied", "You declined the GitHub sign-in request."),
             Self::Expired => ("github_device_expired", "The GitHub code expired. Start a new sign-in."),
             Self::Failed => ("github_device_failed", "GitHub sign-in could not finish. Start a new sign-in."),
@@ -207,8 +212,9 @@ enum TokenTag {
     Token,
 }
 
-/// Which kind of credential an action was given: an App user token reaches repositories through
-/// the App's installations, a personal access token through the repositories it was given.
+/// How the credential an action was given reaches repositories: a GitHub App user token through the
+/// App's installations, a personal access token or an OAuth App token through the repositories the
+/// account can reach (`/user/repos`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     App,
@@ -302,10 +308,34 @@ impl Flow {
     }
 }
 
-/// KRNL OS's own GitHub App, when this build was given its public Client ID.
+/// The App this build signs in with by Device Flow: KRNL OS's own OAuth App, or a GitHub App when
+/// the build was given one's Client ID.
 struct AppSignIn {
     client_id: String,
-    install_url: String,
+    /// Where a GitHub App is installed. An OAuth App has no installations, so it has none.
+    install_url: Option<String>,
+}
+
+/// Whether `client_id` belongs to a GitHub App (`Iv23…`, or `Iv1.…` for an older one) rather than an
+/// OAuth App (`Ov23…`, or 20 hex digits for an older one). The two reach repositories differently. A
+/// GitHub App user token reaches only the App's installations. An OAuth App token, granted the
+/// `repo` scope, reaches what the account can, through `/user/repos`, as a personal access token does.
+fn is_github_app(client_id: &str) -> bool {
+    client_id.starts_with("Iv")
+}
+
+/// The Client ID the desktop signs in with: the one the build was given, or KRNL OS's own.
+pub(crate) fn client_id_for(built: Option<&str>) -> &str {
+    built.map(str::trim).filter(|id| !id.is_empty()).unwrap_or(DEFAULT_CLIENT_ID)
+}
+
+/// How a token issued for `client_id` reaches repositories.
+fn kind_of(client_id: &str) -> Kind {
+    if is_github_app(client_id) {
+        Kind::App
+    } else {
+        Kind::Token
+    }
 }
 
 impl AppSignIn {
@@ -323,8 +353,19 @@ impl AppSignIn {
                 DEFAULT_APP_SLUG
             }
         };
-        let install_url = format!("https://github.com/apps/{slug}/installations/new");
+        let install_url = is_github_app(client_id).then(|| format!("https://github.com/apps/{slug}/installations/new"));
         Some(Self { client_id: client_id.to_owned(), install_url })
+    }
+
+    /// What Device Flow asks for. A GitHub App's permissions are set on the App, so it asks only for
+    /// a refresh token. An OAuth App asks for `repo` (read pull requests, checks and issues, and merge
+    /// in private repositories too) and a refresh token, even if the app's own expiry setting is off.
+    fn scope(&self) -> &'static str {
+        if is_github_app(&self.client_id) {
+            "offline_access"
+        } else {
+            "repo offline_access"
+        }
     }
 }
 
@@ -402,6 +443,7 @@ impl Device {
     /// Says which ways in this build offers, and exactly why one is missing.
     fn describe(&self, view: &mut Value) {
         view["appSignIn"] = json!(self.app.is_some());
+        view["appInstall"] = json!(self.app.as_ref().is_some_and(|app| app.install_url.is_some()));
         if self.app.is_none() {
             view["appSignInUnavailable"] = json!(APP_UNAVAILABLE);
         }
@@ -420,7 +462,8 @@ impl Device {
     }
 
     fn start(&self, ctx: &ActionCtx, owner: Target) -> AppResult<Value> {
-        let client_id = self.app()?.client_id.as_str();
+        let app = self.app()?;
+        let client_id = app.client_id.as_str();
         let project = owner.project.clone();
         let id = hex::encode(rand::random::<[u8; 16]>());
         {
@@ -436,7 +479,7 @@ impl Device {
         let step = match oauth(
             &ctx.app.outbound,
             "https://github.com/login/device/code",
-            &[("client_id", client_id), ("scope", "offline_access")],
+            &[("client_id", client_id), ("scope", app.scope())],
             TIMEOUT,
         ) {
             Ok(reply) => Code::from_reply(reply).map_or(Step::Failed(Problem::Failed), Step::Waiting),
@@ -577,7 +620,15 @@ impl Device {
                 }
                 return Ok(flow.view());
             }
-            Command::Install => self.open(&self.app()?.install_url)?,
+            Command::Install => {
+                let install = self.app()?.install_url.as_deref().ok_or_else(|| {
+                    AppError::app(
+                        "github_no_install",
+                        "KRNL OS signs in with an OAuth App, which has nothing to install.",
+                    )
+                })?;
+                self.open(install)?
+            }
             Command::Confirm { id } => {
                 let Some(flow) = slot.as_mut().filter(|f| f.id == id && f.target == owner) else {
                     return Ok(json!({ "state": "cancelled" }));
@@ -762,15 +813,20 @@ impl Device {
         self.flow.try_lock().is_err()
     }
 
-    /// Runs `action` with an App access token. The record passed in has no pair: it is what is saved
-    /// if GitHub refuses the token, so the next call asks for a new sign-in.
+    /// Runs `action` with an App access token, which reaches repositories as its App does. The record
+    /// passed in has no pair: it is what is saved if GitHub refuses the token, so the next call asks
+    /// for a new sign-in.
     fn act_with_pair<T>(
         &self,
         spent: Record,
         pair: Pair,
         action: impl FnOnce(Credential<'_>, &Owner) -> AppResult<T>,
     ) -> AppResult<T> {
-        let result = action(Credential { token: &pair.access, kind: Kind::App }, &spent.owner);
+        let kind = match &spent.via {
+            Via::App { client_id, .. } => kind_of(client_id),
+            Via::Token { .. } => Kind::Token,
+        };
+        let result = action(Credential { token: &pair.access, kind }, &spent.owner);
         if matches!(&result, Err(AppError::App { code: "github_reconnect", .. })) {
             self.save(&spent)?;
         }

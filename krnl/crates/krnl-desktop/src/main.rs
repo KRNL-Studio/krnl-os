@@ -344,14 +344,10 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     // make is bound to this address (D7).
     app.set_mcp_origin(&origin);
     native_auth::install(&mut app);
-    // A release build always has the Client ID (the release workflow refuses a tag without it). A
-    // build made here may not: then the dialog offers only a personal access token, and says why.
-    let client_id = option_env!("KRNL_GITHUB_APP_CLIENT_ID").filter(|id| !id.trim().is_empty());
-    if client_id.is_none() {
-        tracing::warn!("built without KRNL_GITHUB_APP_CLIENT_ID: GitHub sign-in offers a personal access token only");
-    }
+    // Device Flow signs in with KRNL OS's own OAuth App, unless the build was given another App's
+    // Client ID (docs/github.md).
     app.install_github_device(
-        client_id,
+        option_env!("KRNL_GITHUB_APP_CLIENT_ID"),
         option_env!("KRNL_GITHUB_APP_SLUG"),
         krnl_keys::GitHubEntry::new(&profile, &db),
         open_github_browser,

@@ -13,15 +13,18 @@ test('the checkout agrees, with or without either release tag', () => {
   assert.equal(checkReleaseVersion(read, `krnld-v${version}`), version);
 });
 
-test('a desktop release tag needs the GitHub App Client ID, and nothing else does', () => {
-  for (const missing of [undefined, '', '  ', 'Iv23 li', 'Iv23li"']) {
-    assert.throws(() => checkGitHubApp('app-v1.2.3', missing), /KRNL_GITHUB_APP_CLIENT_ID/);
+test('a desktop release takes the built-in Client ID, or a well-formed one from the variable', () => {
+  for (const malformed of ['Iv23 li', 'Iv23li"', 'Ov23li/x']) {
+    assert.throws(() => checkGitHubApp('app-v1.2.3', malformed), /KRNL_GITHUB_APP_CLIENT_ID/);
   }
   assert.throws(() => checkGitHubApp('app-v1.2.3', 'Iv23liAbC', 'Atlas KRNL'), /KRNL_GITHUB_APP_SLUG/);
+  // Unset: the build uses KRNL OS's own OAuth App.
+  for (const unset of [undefined, '', '  ']) checkGitHubApp('app-v1.2.3', unset);
+  checkGitHubApp('app-v1.2.3', 'Ov23lir7k88ivS78wafV');
   checkGitHubApp('app-v1.2.3', 'Iv23liAbC');
   checkGitHubApp('app-v1.2.3', 'Iv1.0a1b2c', 'atlas-krnl');
-  // Pull requests, manual runs and the runner's own tags build without it.
-  for (const tag of [undefined, '', 'krnld-v1.2.3']) checkGitHubApp(tag, '');
+  // Pull requests, manual runs and the runner's own tags are not checked.
+  for (const tag of [undefined, '', 'krnld-v1.2.3']) checkGitHubApp(tag, 'not a client id');
 });
 
 test('wrong, prefixed and prerelease tag versions fail', () => {

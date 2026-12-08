@@ -22,7 +22,7 @@ node krnl/tools/check-release-version.mjs "$runner_tag"
 gh run list --repo "$source_repo" --commit "$release_sha" --limit 30
 ```
 
-Expect a clean checkout, two prints of `0.1.0` and green required checks for that SHA. The app tag's check fails when the repository variable `KRNL_GITHUB_APP_CLIENT_ID` is unset, as the release workflow does: set it first ([GitHub](github.md)). In **Actions**, check Core CI and Desktop smoke on the chosen SHA, including the Mac jobs. Core CI runs Mac and Windows on demand. If those jobs or Desktop smoke's Mac job have yet to pass on that SHA, use **Run workflow → main** on the relevant workflows and confirm the run SHA. Check Hub CI, side-by-side and the owner's release gates for the same candidate. If a required job was skipped or the SHA moved, stop and establish a green candidate.
+Expect a clean checkout, two prints of `0.1.0` and green required checks for that SHA. The app tag's check fails when the repository variable `KRNL_GITHUB_APP_CLIENT_ID` is set but is not a Client ID, as the release workflow does. Leave it unset to build with KRNL OS's own OAuth App ([GitHub](github.md)). In **Actions**, check Core CI and Desktop smoke on the chosen SHA, including the Mac jobs. Core CI runs Mac and Windows on demand. If those jobs or Desktop smoke's Mac job have yet to pass on that SHA, use **Run workflow → main** on the relevant workflows and confirm the run SHA. Check Hub CI, side-by-side and the owner's release gates for the same candidate. If a required job was skipped or the SHA moved, stop and establish a green candidate.
 
 ## 2. Check credentials by name and the hosted site
 
@@ -38,7 +38,7 @@ node --input-type=module -e 'import { manifestFor } from "./hub/scripts/kit-sign
 curl -fsSL https://os.krnl.studio/agent/kit.json | jq -r .version
 ```
 
-Expect the token name, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Restore or renew any missing or expired item in the owner console. Check that the public `KRNL_GITHUB_APP_CLIENT_ID` variable names the right GitHub App and that **GitHub App settings → General → Device Flow** is enabled. Keep these build inputs fixed from rehearsal through publication.
+Expect the token name, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Restore or renew any missing or expired item in the owner console. Check that the public `KRNL_GITHUB_APP_CLIENT_ID` variable is unset (KRNL OS's own OAuth App) or names the app you mean, and that **Enable Device Flow** is ticked in that app's settings. Keep these build inputs fixed from rehearsal through publication.
 
 The health commit must match the chosen hosted deployment. The kit signature and all file hashes must pass. Compare the two kit versions when deploying the same checkout. The kit version is a content hash and the web version is a Git commit. The GitHub releases and their manifests carry the desktop and krnld version. If the web rollout needs a new deploy, use `npm run deploy` in `hub/` with the owner's approved credentials as described in [Go live](go-live.md), then repeat the checks. If the hosted kit stays on an earlier deploy by design, record its SHA and kit hash.
 

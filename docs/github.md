@@ -10,13 +10,18 @@ ways in, and both end in the same place: one credential in this computer's keych
 uses to list, connect and import repositories.
 
 **Sign in to GitHub** (release builds). Choose **Open GitHub** to open the default browser at
-`https://github.com/login/device`, enter the code shown in KRNL OS and approve the KRNL OS GitHub
-App. Back in KRNL OS, check the GitHub username and choose **Use this account** to finish.
-Choose **Cancel sign-in** to discard the pending approval. A code expires after up to 15 minutes.
-Then select **Install or manage the app on GitHub** if the App is missing or needs access to more
-repositories. Choose **Only select repositories**. When GitHub is done it may show the KRNL OS
-website: close that tab and come back. KRNL OS asks GitHub for the repositories again as soon as its
-window is in front, and **Refresh repositories** does the same at any time.
+`https://github.com/login/device`, enter the code shown in KRNL OS and approve KRNL OS, the
+KRNL-Studio organisation's OAuth App. Back in KRNL OS, check the GitHub username and choose **Use
+this account** to finish. Choose **Cancel sign-in** to discard the pending approval. A code expires
+after up to 15 minutes. KRNL OS asks for the `repo` scope, so it can read (and, for a merge, write)
+every repository the account can, private ones included. An organisation that restricts OAuth Apps
+hides its repositories until an owner approves KRNL OS: request access on the approval page, or ask
+an owner to approve it in the organisation's settings, under third-party (OAuth app) access. KRNL OS asks GitHub for the repositories again as soon as its window is in front, and
+**Refresh repositories** does the same at any time.
+
+A build given a GitHub App's Client ID instead (see Build settings) reaches only that App's
+installations. Its dialog adds **Install or manage the app on GitHub**: choose **Only select
+repositories**, and when GitHub is done and shows the KRNL OS website, close that tab and come back.
 
 **Use a personal access token** (every build, no KRNL OS infrastructure). Choose **Create a
 fine-grained token on GitHub**: it opens GitHub's form already filled in with a name, a 90-day expiry
@@ -35,15 +40,21 @@ GitHub revokes access before the app can save a link or an imported page, that w
 repository connected with one kind of sign-in is read with the same kind: after switching, disconnect
 it and connect it again.
 
-The desktop keeps one account's credential (an expiring App token pair, or the token you pasted) in
+The desktop keeps one account's credential (an expiring token pair from the sign-in, or the token you pasted) in
 the system keychain for this local profile, tied to the database's canonical path. A database opened
 at a new path needs a new sign-in. You may be prompted to unlock the keychain or allow access. On
 Linux this requires Secret Service. The credential never reaches the page's storage, the logs, MCP or
 an export: the window sends it to the core once, and from then on only the core speaks to GitHub.
 **Disconnect account** removes it for every project in this profile. The connected repositories and
-imported issues stay. To change accounts, disconnect the current one first. You can also revoke the
-App's authorisation under **Settings → Applications → Authorized GitHub Apps**, or delete the token
-under **Settings → Developer settings → Personal access tokens**.
+imported issues stay. To change accounts, disconnect the current one first. You can also revoke
+KRNL OS under **Settings → Applications → Authorized OAuth Apps**, or delete the token under
+**Settings → Developer settings → Personal access tokens**.
+
+The sign-in's access token lasts 8 hours. The core renews it with the refresh token a minute before
+it runs out, and keeps the new pair in the keychain in place of the old (GitHub accepts a refresh
+token once). No client secret is involved: GitHub does not ask for one to refresh a token that
+Device Flow issued ([OAuth Apps](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps)).
+The refresh token lapses after 6 months unused; then the dialog asks for a new sign-in.
 
 ### Live updates on the desktop
 
@@ -91,7 +102,8 @@ connected before the poller existed keeps it off until someone turns it on.
 Multi-device GitHub writes are pending: on a device that syncs through a workspace authority, the
 poller's writes are refused and the dialog says so.
 
-**Known gap: the browser after installing the App.** The App asks for user authorisation during
+**Known gap: the browser after installing a GitHub App** (a build given a GitHub App's Client ID
+only; KRNL OS's own OAuth App installs nothing). The App asks for user authorisation during
 installation, so GitHub always sends the browser on to the App's callback URL,
 `https://os.krnl.studio/api/github/setup`. A desktop install carries no hosted setup cookie, so that
 page sends the browser to the KRNL OS website. GitHub has no per-request redirect, and changing what
@@ -104,18 +116,24 @@ meets this.
 
 ### Build settings
 
-The desktop build takes the App's public **Client ID** from `KRNL_GITHUB_APP_CLIENT_ID`, and its slug
-from `KRNL_GITHUB_APP_SLUG` (default `atlas-krnl`), at compile time. Set both as GitHub Actions
-repository variables. A release tag (`app-v…`) fails at **Check the release versions** when the Client
-ID is empty. Pull requests, manual runs and a `cargo build` or `tauri dev` on your own computer build
-without it; their GitHub dialog says one-click sign-in is not in this build, names the variable, and
-offers the token. The App owner must enable **Device Flow** in **GitHub App settings → General**, and
-the App must be public (**Advanced → Make public**) for anyone outside its owner account to authorise
-or install it.
+Every desktop build signs in with KRNL OS's own OAuth App, whose public Client ID is built in
+(`DEFAULT_CLIENT_ID` in `krnl/crates/krnl-api/src/functions/github_device.rs`). The app is
+registered on the KRNL-Studio organisation with **Enable Device Flow** ticked and **Expire user
+access tokens** on. Its homepage and callback URL are `https://os.krnl.studio/`; Device Flow uses
+neither. It has no client secret in use anywhere.
+
+To sign in with another app, set `KRNL_GITHUB_APP_CLIENT_ID` at compile time (as a GitHub Actions
+repository variable for releases). A GitHub App's Client ID (`Iv…`) reaches only that App's
+installations, and `KRNL_GITHUB_APP_SLUG` (default `atlas-krnl`) names its install page. An OAuth
+App's (`Ov…`) reaches what the account can, as KRNL OS's own does. A release tag (`app-v…`) fails at
+**Check the release versions** when the variable is set but is not a Client ID. Leave it unset to use
+KRNL OS's own app. Whichever app it is, its owner must tick **Enable Device Flow**, or every sign-in
+fails with "Device Flow is turned off". A GitHub App must also be public (**Advanced → Make
+public**) for anyone outside its owner account to authorise or install it.
 
 To check the dialog against a stand-in for GitHub, build `krnl-serve` with
 `--features github-stub` and start it with `--github-stub http://127.0.0.1:PORT` (and
-`--github-stub-client-id ID` to offer the App's sign-in). It keeps the credential in memory and sends
+`--github-stub-client-id ID` to offer the app's sign-in: an `Iv…` ID behaves as a GitHub App, any other as an OAuth App). It keeps the credential in memory and sends
 GitHub's requests to `PORT/web` and `PORT/api`. The desktop app refuses to compile with that feature.
 
 ### Why these two ways (decided 2026-12-04)
@@ -138,6 +156,14 @@ GitHub's documentation on that date:
   ([public or private](https://docs.github.com/en/apps/creating-github-apps/setting-up-a-github-app/making-a-github-app-public-or-private)).
   `github.com/apps/atlas-krnl` answered 404 to an anonymous visitor on 2026-12-04, which is what a
   private App does. A build without the Client ID cannot offer it at all.
+
+**Update 2026-12-08: KRNL OS's own OAuth App.** Rohit registered an OAuth App on the KRNL-Studio
+organisation for Device Flow, with expiring user tokens, and its Client ID is now built in, so every
+build offers one-click sign-in with nothing to set. The trade-off against the GitHub App above: an
+OAuth App cannot be limited to chosen repositories. Its `repo` scope reaches every repository the
+account can, as a classic token does, and an organisation that restricts OAuth Apps must approve it.
+Expiry and refresh work as for the App (8 hours, then 6 months), with no secret. A build can still
+be given a GitHub App's Client ID to get per-repository installs.
 - **A fine-grained token is the path that always works.** It needs nothing from KRNL OS, so a copy
   built on any computer can connect today. (A server core without the hosted App settings below still
   cannot: only the desktop has a keychain for one person's token.) It is scoped to one owner and the
