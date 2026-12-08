@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import { useAction } from 'convex/react';
 import { ConvexError } from 'convex/values';
 import { toast } from 'sonner';
-import { Loader2 } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { Skeleton } from '@/components/ui/skeleton';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -80,7 +80,7 @@ export function EnableDialog({
       const home = found.find((w) => w.products.some((p) => here.has(p.id))) ?? found[0];
       setWorkspaceId(home?.id ?? '');
     } catch (e) {
-      setLoadError(problem(e, 'what changed? could not be reached. Try again in a moment.').message);
+      setLoadError(problem(e, 'The changelog service could not be reached. Try again in a moment.').message);
     }
   }
   useEffect(() => {
@@ -125,7 +125,7 @@ export function EnableDialog({
 
   const picker = choices && choices.length > 1 && (
     <div className="space-y-1.5">
-      <Label htmlFor="enable-workspace">what changed? workspace</Label>
+      <Label htmlFor="enable-workspace">Changelog workspace</Label>
       <OptionSelect
         id="enable-workspace"
         className="w-full"
@@ -145,11 +145,11 @@ export function EnableDialog({
 
   return (
     <Dialog open onOpenChange={(open) => !open && !busy && done()}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-xl">
+      <DialogContent size="md" className="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>{adding ? 'Add a product' : 'Enable releases'}</DialogTitle>
+          <DialogTitle>{adding ? 'Add a product' : 'Set up releases'}</DialogTitle>
           <DialogDescription>
-            KRNL OS sets up the changelog in what changed? and links it for you, so there is nothing to copy or paste.{adding && ' Each product keeps its own changelog, and the Releases page switches between them.'} People in this project read and write through their own project access, never more.
+            {adding ? 'Each product keeps its own changelog.' : 'KRNL OS makes the changelog and links it, with nothing to paste.'}
           </DialogDescription>
         </DialogHeader>
 
@@ -157,16 +157,20 @@ export function EnableDialog({
           <TabsList className="w-full max-sm:h-auto! max-sm:flex-col">
             <TabsTrigger value="new" className={TAB}>New changelog</TabsTrigger>
             <TabsTrigger value="existing" className={TAB}>Use an existing product</TabsTrigger>
-            <TabsTrigger value="manual" className={TAB}>Self-hosted what changed?</TabsTrigger>
+            <TabsTrigger value="manual" className={TAB}>Self-hosted</TabsTrigger>
           </TabsList>
 
           {mode !== 'manual' && waiting && (
-            <p className="mt-4 flex items-center gap-2 text-sm text-muted-foreground" role="status"><Loader2 className="size-4 animate-spin" aria-hidden /> Checking your what changed? workspaces…</p>
+            <div className="mt-4 space-y-2" role="status" aria-label="Checking your workspaces">
+              <Skeleton className="h-2.5 w-1/3" />
+              <Skeleton className="h-8 w-full" />
+              <Skeleton className="h-8 w-full" />
+            </div>
           )}
           {mode !== 'manual' && loadError && (
             <div className="mt-4 space-y-2">
-              <p role="alert" className="text-sm text-destructive">{loadError}</p>
-              <Button variant="outline" size="sm" onClick={() => void load()}>Try again</Button>
+              <p role="alert" className="text-sm text-danger-fg">{loadError}</p>
+              <Button variant="secondary" size="sm" onClick={() => void load()}>Try again</Button>
             </div>
           )}
 
@@ -245,22 +249,22 @@ export function EnableDialog({
         </Tabs>
 
         {error && mode !== 'manual' && (
-          <div role="alert" className="space-y-2 text-sm text-destructive">
+          <div role="alert" className="space-y-2 text-sm text-danger-fg">
             <p>{error.message}</p>
             {error.suggestion && mode === 'new' && (
-              <Button variant="outline" size="sm" onClick={() => { setAddress(error.suggestion ?? ''); setAddressTyped(true); setError(null); }}>Use {error.suggestion}</Button>
+              <Button variant="secondary" size="sm" onClick={() => { setAddress(error.suggestion ?? ''); setAddressTyped(true); setError(null); }}>Use {error.suggestion}</Button>
             )}
           </div>
         )}
 
         <DialogFooter>
-          {current && <Button variant="outline" className="sm:mr-auto" aria-haspopup="dialog" disabled={busy} onClick={() => setAsking(true)}>Unlink {productLabel(current)}</Button>}
+          {current && <Button variant="ghost" className="sm:mr-auto" aria-haspopup="dialog" disabled={busy} onClick={() => setAsking(true)}>Unlink {productLabel(current)}</Button>}
           <Button variant="ghost" disabled={busy} onClick={() => done()}>Cancel</Button>
           {mode === 'new' && (
-            <Button disabled={busy || !choices || !workspaceId || !addressOk || !nameOk} onClick={() => void run({ slug: address, name: name.trim() })}>{busy ? 'Enabling…' : adding ? 'Add' : 'Enable'}</Button>
+            <Button variant="primary" disabled={busy || !choices || !workspaceId || !addressOk || !nameOk} onClick={() => void run({ slug: address, name: name.trim() })}>{busy ? 'Enabling' : adding ? 'Add' : 'Enable'}</Button>
           )}
           {mode === 'existing' && (
-            <Button disabled={busy || !choices || !workspaceId || !productId} onClick={() => void run({ productId })}>{busy ? 'Saving…' : 'Use this product'}</Button>
+            <Button variant="primary" disabled={busy || !choices || !workspaceId || !productId} onClick={() => void run({ productId })}>{busy ? 'Saving' : 'Use this product'}</Button>
           )}
         </DialogFooter>
         {/* Nested in this dialog, so Escape closes only the question. It draws nothing here: it opens over the dialog. */}

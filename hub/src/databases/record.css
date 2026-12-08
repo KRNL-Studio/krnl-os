@@ -1,64 +1,39 @@
-/* The record (row) page, its side peek, option pickers and the inline database block.
- * Table styles live in databases.css; rules here are scoped to the record page, the peek and
- * the document block, or are small shared pieces (checkbox, option picker rows). */
-
+/* The record (row) page, its side peek and the option pickers. Table styles live in databases.css. */
 .record-page,
-.record-peek,
-.db-linked-view {
-  font-family: var(--font-sans, 'Geist', system-ui, sans-serif);
-}
+.record-peek { font-family: var(--font-sans); }
 
 /* The header's last crumb is a link on the record page (headless), so let it take the free width. */
-.record-page > header [aria-label='Breadcrumb'] li:last-child {
-  flex: 1 1 0;
-  min-width: 0;
-}
-.record-page > header [data-header-actions] {
-  flex: none;
-}
+.record-page > header [aria-label='Breadcrumb'] li:last-child { flex: 1 1 0; min-width: 0; }
+.record-page > header [data-header-actions] { flex: none; }
 
-/* Title: the display face, shown once, in the body. */
+/* Title: the record's own name, 20/600, shown once in the body. */
 .record-title {
   display: block;
   height: auto;
   min-height: 0;
   margin: 0;
   padding: 0;
-  font-family: var(--font-display, 'Geist', system-ui, sans-serif);
-  font-size: var(--text-2xl);
-  line-height: 34px;
-  font-weight: 700;
-  letter-spacing: -0.03em;
-  color: var(--ink-900);
+  font-size: var(--text-xl);
+  line-height: 28px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--foreground);
   field-sizing: content;
   overflow-wrap: anywhere;
 }
-.record-title::placeholder {
-  color: var(--muted-foreground);
-}
-.record-peek .record-title {
-  font-size: var(--text-xl);
-  line-height: 28px;
-}
+.record-title::placeholder { color: var(--faint-foreground); }
 
-/* Full page: the title on top, the page body on the left and the properties in a rail on the right.
- * Below 1024px the properties sit between the title and the body. */
+/* Full page: the title on top, the body on the left and the properties in a rail on the right. Below 1024 px the
+   properties sit between the title and the body. */
 .record-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 360px;
-  grid-template-areas:
-    'head rail'
-    'main rail';
-  column-gap: 48px;
-  row-gap: 20px;
+  grid-template-areas: 'head rail' 'main rail';
+  gap: 20px 48px;
   padding: 32px 24px 64px;
 }
-.record-head {
-  grid-area: head;
-}
-.record-main {
-  grid-area: main;
-}
+.record-head { grid-area: head; }
+.record-main { grid-area: main; }
 .record-rail {
   grid-area: rail;
   align-self: start;
@@ -70,23 +45,11 @@
   border-left: 1px solid var(--border);
 }
 @media (max-width: 1023px) {
-  .record-layout {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: 'head' 'rail' 'main';
-    row-gap: 20px;
-    padding: 20px 16px 48px;
-  }
-  .record-rail {
-    position: static;
-    max-height: none;
-    overflow: visible;
-    padding: 0 0 16px;
-    border-left: 0;
-    border-bottom: 1px solid var(--border);
-  }
+  .record-layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'head' 'rail' 'main'; padding: 20px 16px 48px; }
+  .record-rail { position: static; max-height: none; overflow: visible; padding: 0 0 16px; border: 0; border-bottom: 1px solid var(--border); }
 }
 
-/* Side peek: one column. A bar with the trail, prev and next, Open full page and Close. */
+/* Side peek: one column under a bar with the trail, previous and next, Open full page and Close. */
 .record-peek-bar {
   position: sticky;
   top: 0;
@@ -94,515 +57,133 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 48px;
+  height: var(--h-44);
   padding: 0 8px 0 16px;
   border-bottom: 1px solid var(--border);
   background: var(--background);
 }
-.record-peek-content {
-  display: grid;
-  gap: 24px;
-  padding: 24px 24px 48px;
-}
-@media (max-width: 639px) {
-  .record-peek-content {
-    padding: 20px 16px 40px;
-  }
-}
-
-.record-lead {
-  display: flex;
-  align-items: center;
-  min-height: 24px;
-}
-.record-lead > div {
-  width: auto;
-}
-
-.record-section-title {
-  font-size: var(--text-md);
-  line-height: 22px;
-  font-weight: 600;
-  color: var(--foreground);
-}
+.record-peek-content { display: grid; gap: 24px; padding: 24px 24px 48px; }
+.record-lead { display: flex; align-items: center; min-height: var(--h-24); }
+.record-lead > div { width: auto; }
+.record-section-title { font-size: var(--text-md); font-weight: 600; color: var(--foreground); }
 
 /* Properties: a label column that never wraps, the value, and a pin that shows on hover. */
-.record-block {
-  display: grid;
-  gap: 2px;
-}
-.record-props {
-  display: grid;
-  gap: 1px;
-  margin: 0;
-}
-.record-props-pinned {
-  padding-bottom: 6px;
-  margin-bottom: 4px;
-  border-bottom: 1px solid var(--border);
-}
+.record-block { display: grid; gap: 2px; }
+.record-props { display: grid; gap: 1px; margin: 0; }
+.record-props-pinned { padding-bottom: 4px; margin-bottom: 4px; border-bottom: 1px solid var(--border); }
 .record-prop {
   position: relative;
   display: grid;
-  grid-template-columns: 140px minmax(0, 1fr) 24px;
-  gap: 8px;
+  grid-template-columns: 140px minmax(0, 1fr) var(--h-24);
   align-items: start;
-  min-height: 32px;
-  padding: 4px 4px 4px 6px;
-  margin: 0 -6px;
-  border-radius: 6px;
+  gap: 8px;
+  min-height: var(--h-32);
+  padding: 4px 4px 4px 8px;
+  margin: 0 -8px;
+  border-radius: var(--radius-md);
 }
 .record-prop:hover,
-.record-prop:focus-within {
-  background: var(--muted);
-}
-.record-rail .record-prop {
-  grid-template-columns: 124px minmax(0, 1fr) 24px;
-}
+.record-prop:focus-within { background: var(--fill-hover); }
+.record-rail .record-prop { grid-template-columns: 124px minmax(0, 1fr) var(--h-24); }
 .record-prop-label {
   display: flex;
-  min-width: 0;
   align-items: center;
   gap: 6px;
-  height: 24px;
+  min-width: 0;
+  height: var(--h-24);
   font-size: var(--text-base);
-  color: var(--muted-foreground);
+  color: var(--subtle-foreground);
   white-space: nowrap;
 }
-.record-prop-label > svg {
-  width: 14px;
-  height: 14px;
-  flex: none;
-  opacity: 0.8;
-}
+.record-prop-label > svg { width: 14px; height: 14px; flex: none; color: var(--faint-foreground); }
 .record-prop-value {
-  min-width: 0;
-  min-height: 24px;
   display: flex;
   align-items: center;
+  min-width: 0;
+  min-height: var(--h-24);
   font-size: var(--text-base);
-  line-height: 20px;
   color: var(--foreground);
   overflow-wrap: break-word;
 }
-.record-prop-value > * {
-  max-width: 100%;
-}
-.record-prop-value > div {
-  min-height: 24px;
-  align-items: center;
-}
-.record-pin {
-  display: inline-grid;
-  width: 24px;
-  height: 24px;
-  place-items: center;
-  border-radius: 6px;
-  color: var(--muted-foreground);
-  opacity: 0;
-}
-.record-pin svg {
-  width: 13px;
-  height: 13px;
-}
+.record-prop-value > * { max-width: 100%; }
+.record-prop-value > div { min-height: var(--h-24); align-items: center; }
+.record-prop-value [data-cell-text] { cursor: text; }
+.record-pin { opacity: 0; }
 .record-prop:hover .record-pin,
 .record-pin:focus-visible,
-.record-pin[data-pinned] {
-  opacity: 1;
-}
-.record-pin:hover {
-  background: var(--background);
-  color: var(--foreground);
-}
+.record-pin[data-pinned] { opacity: 1; }
+/* The pencil sits right after the value, quiet until the property is hovered. */
+.record-page .db-cell-edit,
+.record-peek .db-cell-edit { margin-left: 0; opacity: 0; }
+.record-prop:hover .db-cell-edit,
+.record-prop .db-cell-edit:focus-visible { opacity: 1; }
 @media (hover: none) {
-  .record-pin {
-    opacity: 0.4;
-  }
+  .record-pin,
+  .record-page .db-cell-edit,
+  .record-peek .db-cell-edit { opacity: 0.6; }
 }
-/* Phones make every button 44px tall (src/mobile.css), so the label takes the same 44px band and the
- * value is centred in it. A long value grows downwards and its label stays at the top. */
+/* Phones make every button 44 px tall (src/mobile.css), so the label takes the same band and the value is centred
+   in it. A long value grows downwards and its label stays at the top. */
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   .record-prop,
-  .record-rail .record-prop {
-    grid-template-columns: 108px minmax(0, 1fr) auto;
-    gap: 4px;
-    min-height: 44px;
-    padding-block: 0;
-  }
-  .record-prop-label {
-    height: 44px;
-  }
+  .record-rail .record-prop { grid-template-columns: 108px minmax(0, 1fr) auto; gap: 4px; min-height: var(--h-44); padding-block: 0; }
+  .record-prop-label { height: var(--h-44); }
   .record-prop-value,
-  .record-prop-value > div {
-    min-height: 44px;
-  }
-  .record-pin {
-    width: 44px;
-    height: 44px;
-  }
+  .record-prop-value > div { min-height: var(--h-44); }
+  .record-pin { width: var(--h-44); height: var(--h-44); }
 }
+.record-folds { display: flex; flex-wrap: wrap; gap: 2px 4px; margin: 4px -8px 0; }
+.record-fold svg { transition: transform var(--dur-base) var(--ease-out); }
 
-.record-folds {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 4px;
-  margin: 4px -8px 0;
-}
-.record-fold {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 0 8px;
-  border-radius: 6px;
-  font-size: var(--text-base);
-  font-weight: 500;
-  line-height: 18px;
-  color: var(--muted-foreground);
-  text-align: left;
-}
-.record-fold:hover {
-  background: var(--muted);
-  color: var(--foreground);
-}
-.record-fold svg {
-  width: 14px;
-  height: 14px;
-  flex: none;
-  transition: transform 150ms ease;
-}
+/* The body: the row's written content, edited like a document. BlockNote pads its blocks, so the editor is pulled
+   back to the column edge; on a phone the editor keeps 12 px each side (index.css). */
+.record-body { min-height: 120px; margin-inline: -48px; }
+.record-peek .record-body { min-height: 160px; }
 @media (max-width: 767px) {
-  .record-fold {
-    min-height: 44px;
-  }
-}
-
-/* The page body: the row's written content, edited like a document. BlockNote pads its blocks, so
- * pull the editor back to the column edge. */
-.record-body {
-  min-height: 120px;
-  margin-inline: -48px;
-}
-@media (max-width: 767px) {
-  .record-body {
-    margin-inline: -16px;
-  }
-}
-.record-peek .record-body {
-  margin-inline: -48px;
-  min-height: 160px;
-}
-/* On a phone the editor keeps 12 pixels each side (index.css), so the notes start where the
-   properties do, in the peek as on the page. */
-@media (max-width: 767px) {
-  .record-peek .record-body {
-    margin-inline: -16px;
-  }
+  .record-body { margin-inline: -16px; }
+  .record-peek-content { padding: 20px 16px 40px; }
 }
 @media (max-width: 639px) {
-  .record-body,
-  .record-peek .record-body {
-    margin-inline: -12px;
-  }
+  .record-body { margin-inline: -12px; }
 }
 
-.record-activity-item {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-}
-.record-activity-dot {
-  width: 8px;
-  height: 8px;
-  margin-top: 7px;
-  flex: none;
-  border-radius: 999px;
-  background: var(--ink-300);
-}
-
+/* Activity and comments. */
+.record-activity-item,
+.record-comment { display: flex; align-items: flex-start; gap: 8px; }
+.record-activity-dot { flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 9999px; background: var(--border-strong); }
 .record-composer {
   display: grid;
   gap: 8px;
-  padding: 10px 12px 8px;
+  padding: 8px 12px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: var(--card);
 }
-.record-composer:focus-within {
-  border-color: var(--ring);
-}
+.record-composer:focus-within { border-color: var(--ring); }
 .record-textarea {
   width: 100%;
-  min-height: 24px;
+  min-height: var(--h-24);
   resize: vertical;
   border: 0;
   background: transparent;
   font-size: var(--text-base);
-  line-height: 20px;
   outline: none;
 }
 
-.record-comment {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-}
-/* Long text on a row page wraps; the grid's one-line text style does not apply. */
-.db-wrap-text {
-  font-size: inherit;
-  overflow-wrap: break-word;
-}
-.db-wrap-text p {
-  margin: 0;
-}
-
-/* The pencil sits right after the value, quiet until the row is hovered (always visible on touch). */
-.record-page .db-cell-edit,
-.record-peek .db-cell-edit,
-.db-linked-view .db-cell-edit {
-  display: inline-grid;
-  width: 24px;
-  height: 24px;
-  margin-left: 0;
-  padding: 0;
-  place-items: center;
-  border-radius: 6px;
-  color: var(--muted-foreground);
-  opacity: 0;
-  transition: opacity 120ms ease;
-}
-.record-page .db-cell-edit svg,
-.record-peek .db-cell-edit svg,
-.db-linked-view .db-cell-edit svg {
-  width: 13px;
-  height: 13px;
-}
-.record-prop:hover .db-cell-edit,
-.record-page .db-cell-edit:focus-visible,
-.record-peek .db-cell-edit:focus-visible,
-.db-linked-view :hover > .db-cell-edit,
-.db-linked-view .db-cell-edit:focus-visible {
-  opacity: 1;
-}
-.record-page .db-cell-edit:hover,
-.record-peek .db-cell-edit:hover {
-  background: var(--background);
-  color: var(--foreground);
-}
-.record-prop-value [data-cell-text] {
-  cursor: text;
-}
-@media (hover: none) {
-  .record-page .db-cell-edit,
-  .record-peek .db-cell-edit,
-  .db-linked-view .db-cell-edit {
-    opacity: 0.6;
-  }
-}
-
-/* Checkboxes, drawn as the table's canvas draws them: a hairline box that fills with ink and shows a tick
-   in the page colour when on. The same in both themes, and never the browser's own box. */
-.db-check {
-  appearance: none;
-  display: inline-grid;
-  flex: none;
-  place-content: center;
-  width: 16px;
-  height: 16px;
-  margin: 0;
-  border: 1px solid var(--muted-foreground);
-  border-radius: 4px;
-  background: transparent;
-  cursor: pointer;
-}
-.db-check::before {
-  content: '';
-  width: 12px;
-  height: 12px;
-  background: var(--background);
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 6.2 5 8.6 9.6 3.6' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
-    center / contain no-repeat;
-  visibility: hidden;
-}
-.db-check:indeterminate::before {
-  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 6h6' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round'/%3E%3C/svg%3E");
-}
-.db-check:checked,
-.db-check:indeterminate {
-  border-color: var(--primary);
-  background: var(--primary);
-}
-.db-check:checked::before,
-.db-check:indeterminate::before {
-  visibility: visible;
-}
-.db-check:disabled {
-  cursor: default;
-  opacity: 0.6;
-}
-
-/* Option picker (select, status, multi-select, person). Rows are 32px, 44px on touch. */
+/* Option picker rows (select, status, multi-select, person, Set property): 32 px, 44 on a phone. */
 .db-option-row {
-  display: flex;
   width: 100%;
-  min-height: 32px;
-  align-items: center;
+  height: auto;
+  min-height: var(--h-32);
+  justify-content: flex-start;
   gap: 8px;
   padding: 4px 8px;
-  border-radius: 6px;
+  font-weight: 400;
+  color: var(--foreground);
   text-align: left;
-  font-size: var(--text-base);
-  line-height: 18px;
-}
-.db-option-row:hover,
-.db-option-row:focus-visible {
-  background: var(--ink-100);
-  outline: none;
 }
 .db-option-row[aria-selected='true'],
-.db-option-row[aria-checked='true'] {
-  font-weight: 500;
-}
-.db-option-row > svg {
-  width: 14px;
-  height: 14px;
-  color: var(--ink-700);
-}
+.db-option-row[aria-checked='true'] { font-weight: 500; }
 @media (max-width: 767px) {
-  .db-option-row {
-    min-height: 44px;
-  }
-}
-
-/* Inline database block inside a document. */
-.db-linked-view {
-  margin: 4px 0 12px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--card);
-  overflow: hidden;
-}
-.db-linked-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-  padding: 10px 12px 0;
-}
-.db-linked-title {
-  display: inline-flex;
-  min-width: 0;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-base);
-  font-weight: 600;
-  color: var(--ink-900);
-}
-.db-linked-title > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.db-linked-title svg {
-  width: 13px;
-  height: 13px;
-  flex: none;
-  color: var(--ink-500);
-}
-.db-linked-tabs {
-  display: flex;
-  min-width: 0;
-  flex: 1 1 auto;
-  align-items: center;
-  gap: 2px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.db-linked-tab {
-  display: inline-flex;
-  min-height: 28px;
-  flex: none;
-  align-items: center;
-  gap: 6px;
-  padding: 0 8px;
-  border-radius: 6px;
-  font-size: var(--text-base);
-  color: var(--ink-600);
-}
-.db-linked-tab[aria-selected='true'] {
-  background: var(--ink-100);
-  color: var(--ink-900);
-  font-weight: 500;
-}
-.db-linked-tab:hover {
-  color: var(--ink-900);
-}
-.db-linked-actions {
-  display: flex;
-  margin-left: auto;
-  align-items: center;
-  gap: 4px;
-}
-.db-linked-note {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 10px;
-  margin: 8px 12px 0;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: var(--ink-50);
-  font-size: var(--text-xs);
-  line-height: 16px;
-  color: var(--ink-700);
-}
-.db-linked-note button {
-  font-weight: 500;
-  color: var(--primary);
-  text-decoration: underline;
-  text-underline-offset: 0.2em;
-}
-.db-linked-picker {
-  display: grid;
-  gap: 12px;
-  padding: 14px;
-}
-.db-linked-picker-choices {
-  display: grid;
-  gap: 8px;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-@media (max-width: 639px) {
-  .db-linked-picker-choices {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-.db-linked-choice {
-  display: grid;
-  gap: 2px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  text-align: left;
-  background: var(--card);
-}
-.db-linked-choice:hover {
-  background: var(--ink-50);
-}
-.db-linked-choice strong {
-  font-size: var(--text-base);
-  font-weight: 600;
-}
-.db-linked-choice span {
-  font-size: var(--text-xs);
-  line-height: 16px;
-  color: var(--ink-600);
-}
-.db-linked-placeholder {
-  margin: 4px 0 12px;
-  padding: 12px 14px;
-  border: 1px dashed var(--border);
-  border-radius: 12px;
-  font-size: var(--text-base);
-  color: var(--ink-600);
+  .db-option-row { min-height: var(--h-44); }
 }

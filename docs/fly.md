@@ -12,6 +12,9 @@ What is in the repository:
   runs the core as the `krnl` user (uid 10001), never root. Fly mounts its volumes owned by root,
   so the entrypoint gives `/data` to `krnl` before it drops to that user.
 
+`fly.cloud.toml` and `krnl/Dockerfile.cloud` are not this. They are the KRNL Cloud control plane,
+a separate app ([docs/cloud-deploy.md](cloud-deploy.md)).
+
 The pilot is deployed as `krnl-os-next` in the `krnl-studio` Fly org. The first-deploy steps below
 describe how to set up another instance from scratch.
 

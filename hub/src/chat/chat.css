@@ -1,0 +1,18 @@
+/* Chat's own rules (docs/design/kernel-ui-spec.md 7, Chat). Phone rules are in mobile.css, section S4 chat. */
+
+/* The channel menu is the trail's last crumb. Its trigger pulls its padding out over the crumb's, so the name lines
+   up with the other trails; the crumb must not clip that padding. The trigger truncates the name itself. */
+[data-slot='breadcrumb'] h1 > span:has(> [data-channel-switcher]) {
+  overflow: visible;
+}
+
+/* The composer is one field: the one focus ring (spec 2.10) goes round all of it, for keyboard focus only. */
+:root:not([data-input-modality='pointer']) [data-composer]:has(textarea:focus-visible) {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* The crumb's width plus the 8 px each side the trigger pulls out, so a long name truncates inside it. */
+[data-channel-switcher] {
+  max-width: calc(100% + 16px);
+}

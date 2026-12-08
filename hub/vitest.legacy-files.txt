@@ -7,6 +7,7 @@ tests/branch-name.test.ts
 tests/build-commit.test.ts
 tests/canvas-versions.test.ts
 tests/chat-edited-marker.test.ts
+tests/chat-page.test.ts
 tests/connect-mcp-desktop.test.ts
 tests/devmode-bundle.test.ts
 tests/devmode-loader.test.ts

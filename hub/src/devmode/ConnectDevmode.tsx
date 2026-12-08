@@ -1,37 +1,26 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { Link, useLocation } from 'react-router';
-import { Loader2 } from 'lucide-react';
+import { useLocation } from 'react-router';
+import { Clock, EyeOff, Lock } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
-import { Logo } from '@/shell/Logo';
+import { Skeleton } from '@/components/ui/skeleton';
+import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
 import { errorText } from '@/lib/errors';
 import { TAG, type Approval } from './embed/protocol';
 import { openerFrame, parseDevmodeRequest, savePendingDevmode, type DevmodeRequest } from './connectRequest';
 
-function Frame({ children }: { children: ReactNode }) {
-  return (
-    <main className="min-h-dvh px-5 py-6 sm:px-8">
-      <Link to="/" className="inline-flex items-center gap-2 text-md font-semibold tracking-[-0.02em]">
-        <Logo className="size-6" />
-        KRNL OS
-      </Link>
-      <div className="mx-auto w-full max-w-md py-8 sm:py-12">{children}</div>
-    </main>
-  );
-}
-
+/** A request that cannot go on: what happened in one line, and Close (the popup was opened for this alone). */
 function Stop({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <Frame>
-      <h1 className="text-xl font-semibold">{title}</h1>
-      <p className="mt-3 text-base text-muted-foreground">{children}</p>
-      <Button className="mt-5" variant="outline" onClick={() => window.close()}>
+    <AuthFrame className="max-w-100 text-center">
+      <AuthHeading title={title}>{children}</AuthHeading>
+      <Button className="mt-7" variant="ghost" onClick={() => window.close()}>
         Close
       </Button>
-    </Frame>
+    </AuthFrame>
   );
 }
 
@@ -42,11 +31,12 @@ export function DevmodeSignIn() {
   if (!parseDevmodeRequest(search))
     return <Stop title="This request is not valid">Open dev mode on the site again and press Connect.</Stop>;
   return (
-    <Frame>
-      <h1 className="text-xl font-semibold">Connect dev mode</h1>
-      <p className="mt-3 text-base text-muted-foreground">Sign in to KRNL OS to pin issues on this site.</p>
+    <AuthFrame className="max-w-100 text-center">
+      <AuthHeading title="Connect dev mode">Sign in to pin issues on this site.</AuthHeading>
       <Button
-        className="mt-6 w-full"
+        variant="primary"
+        size="lg"
+        className="mt-7 w-full"
         onClick={() => {
           if (!savePendingDevmode(search)) {
             toast.error('This browser could not keep the request through sign-in. Allow site data and try again.');
@@ -57,7 +47,7 @@ export function DevmodeSignIn() {
       >
         Sign in
       </Button>
-    </Frame>
+    </AuthFrame>
   );
 }
 
@@ -70,6 +60,13 @@ export function ConnectDevmode() {
   return <Approve key={search} request={request} />;
 }
 
+/** What connecting allows, as three compact rows (spec 7, Connect MCP): each one fact with its 16 px icon. */
+const TERMS = [
+  { icon: Clock, text: 'Only this browser, on this address, for 30 days' },
+  { icon: Lock, text: 'The site never sees your KRNL OS sign-in' },
+  { icon: EyeOff, text: 'Form fields are blanked out of screenshots' },
+];
+
 function Approve({ request }: { request: DevmodeRequest }) {
   const info = useQuery(api.devmode.connectInfo, { siteId: request.site, origin: request.origin });
   const connect = useMutation(api.devmode.connect);
@@ -78,11 +75,17 @@ function Approve({ request }: { request: DevmodeRequest }) {
   const frame = openerFrame();
   if (info === undefined)
     return (
-      <Frame>
-        <p className="flex items-center gap-2 text-base" role="status">
-          <Loader2 className="size-4 animate-spin" aria-hidden /> Loading…
-        </p>
-      </Frame>
+      <AuthFrame className="max-w-100">
+        <div role="status" aria-label="Reading the request" className="grid gap-4">
+          <Skeleton className="h-5 w-3/4" />
+          <Skeleton className="h-2.5 w-5/6" />
+          <div className="grid gap-3 pt-3">
+            {[70, 55, 85].map((w) => (
+              <Skeleton key={w} className="h-2.5" style={{ width: `${w}%` }} />
+            ))}
+          </div>
+        </div>
+      </AuthFrame>
     );
   if (info === null)
     return (
@@ -93,7 +96,7 @@ function Approve({ request }: { request: DevmodeRequest }) {
   if (!info.allowed)
     return (
       <Stop title="You cannot pin on this site">
-        You need edit access to {info.project}'s issues. Ask an owner or admin of the workspace.
+        You need edit access to {info.project}'s issues. Ask an owner or admin.
       </Stop>
     );
   if (done) return <Stop title="Connected">Dev mode is on for {info.site}. You can close this window.</Stop>;
@@ -120,27 +123,27 @@ function Approve({ request }: { request: DevmodeRequest }) {
   };
 
   return (
-    <Frame>
-      <h1 className="text-xl font-semibold">Connect dev mode on {info.site}?</h1>
-      <p className="mt-3 text-base text-muted-foreground">
-        As {info.member}, you will be able to pin anything on{' '}
-        <span className="font-medium text-foreground">{info.origin}</span>. Each pin becomes an issue in {info.project},
-        with screenshots of the page.
-      </p>
-      <ul className="mt-4 list-disc space-y-1 pl-5 text-base text-muted-foreground">
-        <li>Only this browser, on this address, for 30 days.</li>
-        <li>The site never sees your KRNL OS sign-in.</li>
-        <li>Form fields are blanked out of screenshots.</li>
+    <AuthFrame className="max-w-100">
+      <AuthHeading mark={false} title={`Connect dev mode on ${info.site}?`}>
+        As {info.member}, you can pin anything on <span className="font-mono text-foreground">{info.origin}</span>. Each
+        pin becomes an issue in {info.project}.
+      </AuthHeading>
+      <ul className="mt-6 grid gap-1">
+        {TERMS.map(({ icon: Icon, text }) => (
+          <li key={text} className="flex min-h-8 items-center gap-3 text-base text-muted-foreground">
+            <Icon className="size-4 shrink-0 text-faint-foreground" aria-hidden />
+            {text}
+          </li>
+        ))}
       </ul>
-      <div className="mt-6 flex gap-2">
-        <Button className="flex-1" disabled={busy} onClick={() => void approve()}>
-          {busy && <Loader2 className="size-4 animate-spin" aria-hidden />}
-          Connect
-        </Button>
-        <Button variant="outline" disabled={busy} onClick={() => window.close()}>
+      <div className="mt-7 flex justify-end gap-2">
+        <Button variant="ghost" disabled={busy} onClick={() => window.close()}>
           Cancel
         </Button>
+        <Button variant="primary" disabled={busy} onClick={() => void approve()}>
+          Connect
+        </Button>
       </div>
-    </Frame>
+    </AuthFrame>
   );
 }

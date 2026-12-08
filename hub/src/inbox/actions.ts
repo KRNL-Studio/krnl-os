@@ -42,6 +42,28 @@ export function when(at: number, now = Date.now()): string {
   return `${day}, ${time}`;
 }
 
+/** How long ago, as a row's trailing cell shows it: "now", "5m", "3h", "2d", then the date ("3 Dec"). */
+export function shortAgo(at: number, now = Date.now()): string {
+  const s = Math.max(0, Math.floor((now - at) / 1000));
+  if (s < 60) return 'now';
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h`;
+  const d = Math.floor(h / 24);
+  if (d < 7) return `${d}d`;
+  const sameYear = new Date(at).getFullYear() === new Date(now).getFullYear();
+  return new Intl.DateTimeFormat('en-GB', sameYear ? { day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short', year: 'numeric' }).format(at);
+}
+
+/** The greeting for the hour of the day where the person is. */
+export function greeting(hour = new Date().getHours()): string {
+  return hour < 5 ? 'Up late' : hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+}
+
+/** Whether an item waits on the viewer (spec, words: a question asked of them). Only these get the orange dot. */
+export const isWaiting = (item: Item) => item.n.kind === 'question';
+
 /** Move items back to open after a bulk move to Done. Each stamp is one call's worth of items. */
 function useUndoDone() {
   const w = useWorkspace();

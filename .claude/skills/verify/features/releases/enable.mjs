@@ -72,6 +72,17 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const say = (text) => console.error(text);
   // Let the dialog and page finish fading in, so a screenshot shows the state and not the animation.
   const look = async (name) => { await page.waitForTimeout(400); return shot(name); };
+  // Manage products, the products and the public changelog sit in the header's "⋯" menu.
+  const openMore = async () => { await page.getByRole('button', { name: 'More actions' }).click(); await page.getByRole('menu').waitFor(); };
+  const more = async (name) => { await openMore(); await page.getByRole('menuitem', { name, exact: true }).click(); };
+  /** The product the "⋯" menu has ticked, or null with only one product (no Product group then). */
+  const productInMenu = async () => {
+    await openMore();
+    const ticked = await page.getByRole('menuitem').evaluateAll((items) => items.filter((i) => i.querySelector('svg.lucide-check')).map((i) => i.textContent.trim()));
+    await page.keyboard.press('Escape');
+    await page.getByRole('menu').waitFor({ state: 'detached' });
+    return ticked[0] ?? null;
+  };
   const noOverflow = async (label) => {
     const wide = await page.evaluate(() => {
       const d = document.querySelector('[role="dialog"]');
@@ -95,11 +106,11 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await page.goto(url(`${state.routes.project}/releases`));
     await settle();
     await look('1-releases-not-enabled');
-    await page.getByRole('button', { name: 'Enable releases' }).first().click();
+    await page.getByRole('button', { name: 'Set up releases' }).first().click();
     await dialog.getByLabel('Changelog address').waitFor();
     check((await dialog.getByLabel('Changelog address').inputValue()) === 'launch', 'the address was not made from the project name');
     // The system Select shows the chosen workspace by name.
-    check((await dialog.getByRole('combobox', { name: 'what changed? workspace' }).textContent()).includes('Verify workspace (yours)'), 'the workspace did not default to their own');
+    check((await dialog.getByRole('combobox', { name: 'Changelog workspace' }).textContent()).includes('Verify workspace (yours)'), 'the workspace did not default to their own');
     await noOverflow('dialog');
     await look('2-enable-dialog');
 
@@ -137,7 +148,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
 
     // 4. Back again: it enables, the dialog closes and the Releases screens open.
     await dialog.getByRole('button', { name: 'Enable', exact: true }).click();
-    await page.getByRole('tab', { name: /Log/ }).waitFor({ timeout: 20_000 });
+    await page.getByRole('radio', { name: /Log/ }).waitFor({ timeout: 20_000 });
     await look('5-enabled');
     const enabled = await status();
     check(enabled.linked && enabled.products.length === 1 && enabled.products[0].origin === ORIGIN, 'enable did not save the link');
@@ -146,13 +157,14 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     const token = standin.liveTokens()[0];
     check(!JSON.stringify(enabled).includes(token.token), 'the token came back to the browser');
     check(enabled.products[0].productId === token.productId, 'the saved product is not the one the token is for');
-    check((await page.getByRole('combobox', { name: 'Product' }).count()) === 0, 'one product showed a switcher');
+    check((await productInMenu()) === null, 'one product showed a switcher');
     check(lastEnable().args.slug === 'launch-2' && lastEnable().args.workspaceId === personal, 'enable asked for the wrong address or workspace');
-    const link = page.getByRole('link', { name: /Public changelog/ });
-    if (await link.count()) check((await link.getAttribute('href')) === `${ORIGIN}/launch-2`, 'the public changelog link is wrong');
+    const [popup] = await Promise.all([page.waitForEvent('popup'), more('Public changelog')]);
+    check(popup.url().startsWith(`${ORIGIN}/launch-2`), `the public changelog opened ${popup.url()}`);
+    await popup.close();
 
     // 5. Add a second product: an existing one, in another workspace. The first keeps its link and token.
-    await page.getByRole('button', { name: 'Manage products' }).click();
+    await more('Manage products');
     await dialog.getByLabel('Product name').waitFor();
     check(/Add a product/.test(await dialog.getByRole('heading').first().innerText()), 'the linked dialog has the wrong title');
     check((await dialog.getByLabel('Product name').inputValue()) === '', 'a second changelog was named after the project');
@@ -162,14 +174,14 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     check((await here.count()) === 1 && (await here.getByRole('radio').isDisabled()), 'the product linked here was offered again');
     await noOverflow('existing');
     await look('6-use-existing-product');
-    await dialog.getByRole('combobox', { name: 'what changed? workspace' }).click();
+    await dialog.getByRole('combobox', { name: 'Changelog workspace' }).click();
     await page.getByRole('option', { name: 'Studio', exact: true }).click();
     await dialog.locator('label', { hasText: 'Mobile app' }).click();
     await noOverflow('existing in Studio');
     await look('7-existing-in-another-workspace');
 
     // 6. The manual form is still there for a self-hosted what changed?.
-    await dialog.getByRole('tab', { name: 'Self-hosted what changed?' }).click();
+    await dialog.getByRole('tab', { name: 'Self-hosted' }).click();
     for (const label of ['Service address', 'Product ID', 'Product token']) await dialog.getByLabel(label).waitFor();
     await dialog.getByRole('button', { name: 'Save link' }).waitFor();
     await noOverflow('self-hosted');
@@ -185,11 +197,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     const mobile = both.products[1].productId;
 
     // 7. The switcher: it opens Mobile app, the address keeps it, and a capture asks which product.
-    const switcher = page.getByRole('combobox', { name: 'Product' });
-    await switcher.waitFor();
-    check((await switcher.textContent()).includes(enabled.products[0].name), 'the switcher did not start on the first product');
-    await switcher.click();
-    await page.getByRole('option', { name: 'Mobile app', exact: true }).click();
+    check((await productInMenu()) === enabled.products[0].name, 'the switcher did not start on the first product');
+    await more('Mobile app');
     await page.waitForURL((u) => u.searchParams.get('product') === mobile);
     await settle();
     await page.getByText('Finished, not in Mobile app’s log yet').waitFor();
@@ -205,10 +214,10 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     check(captured?.authorization === `Bearer ${mobileToken.token}` && captured.args.productId === mobile, 'the capture did not go to Mobile app with its token');
     await page.reload();
     await settle();
-    check((await page.getByRole('combobox', { name: 'Product' }).textContent()).includes('Mobile app'), 'a reload lost the product');
+    check((await productInMenu()) === 'Mobile app', 'a reload lost the product');
     // A new release is written for Mobile app, says so, and its trail leads back to Mobile app's board.
-    await page.getByRole('tab', { name: /Releases/ }).click();
-    await page.getByRole('button', { name: 'Write a release' }).click();
+    await page.getByRole('radio', { name: /Releases/ }).click();
+    await page.getByRole('button', { name: 'New release' }).click();
     await page.waitForURL((u) => u.pathname.endsWith('/releases/new') && u.searchParams.get('product') === mobile);
     await settle();
     const back = page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Mobile app releases' });
@@ -217,10 +226,10 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await back.click();
     await page.waitForURL((u) => u.searchParams.get('tab') === 'releases');
     await settle();
-    check((await page.getByRole('combobox', { name: 'Product' }).textContent()).includes('Mobile app'), 'back on the board, the product changed');
+    check((await productInMenu()) === 'Mobile app', 'back on the board, the product changed');
 
     // 8. Unlink asks first. Escape keeps the product, and the focus goes back to Unlink.
-    await page.getByRole('button', { name: 'Manage products' }).click();
+    await more('Manage products');
     const opener = dialog.getByRole('button', { name: 'Unlink Mobile app' });
     await opener.click();
     await ask.getByRole('heading', { name: 'Unlink Mobile app?' }).waitFor();
@@ -239,28 +248,28 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     check(standin.liveTokens().length === 1 && standin.liveTokens()[0].productId === enabled.products[0].productId, 'unlink revoked the wrong token');
     check(calls('token.revoke').length === 1, 'unlink did not call revoke');
     await look('10-unlinked-one-product');
-    await page.getByRole('button', { name: 'Manage products' }).click();
+    await more('Manage products');
     await unlinkConfirmed('Launch');
     await dialog.waitFor({ state: 'detached', timeout: 20_000 });
-    await page.getByRole('button', { name: 'Enable releases' }).first().waitFor();
+    await page.getByRole('button', { name: 'Set up releases' }).first().waitFor();
     check(!(await status()).linked, 'unlink left the link');
     check(standin.liveTokens().length === 0, 'unlink left a live token in what changed?');
     check(calls('token.revoke').length === 2, 'unlink did not call revoke');
 
     // 9. Enabling again gives back the same product with a new token.
     const product = standin.products.find((p) => p.krnlProject?.id === projectId && p.workspaceId === personal);
-    await page.getByRole('button', { name: 'Enable releases' }).first().click();
+    await page.getByRole('button', { name: 'Set up releases' }).first().click();
     await dialog.getByLabel('Changelog address').waitFor();
     await dialog.getByLabel('Changelog address').fill('launch-2');
     await dialog.getByRole('button', { name: 'Enable', exact: true }).click();
-    await page.getByRole('tab', { name: /Log/ }).waitFor({ timeout: 20_000 });
+    await page.getByRole('radio', { name: /Log/ }).waitFor({ timeout: 20_000 });
     const again = await status();
     check(again.products.length === 1 && again.products[0].productId === product.id, 'enabling again made another product');
     check(standin.liveTokens().length === 1 && standin.liveTokens()[0].id !== token.id, 'enabling again did not give a new token');
 
     // 10. An unlink whose revoke fails still drops the link and tells the person what to do.
     standin.override = (call) => (call.command === 'token.revoke' ? 'drop' : undefined);
-    await page.getByRole('button', { name: 'Manage products' }).click();
+    await more('Manage products');
     await unlinkConfirmed('Launch');
     await dialog.waitFor({ state: 'detached', timeout: 20_000 });
     const notice = page.getByRole('status').filter({ hasText: 'could not be revoked' });

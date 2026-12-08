@@ -33,12 +33,16 @@ const Toaster = ({ ...props }: ToasterProps) => {
           "--normal-bg": "var(--popover)",
           "--normal-text": "var(--popover-foreground)",
           "--normal-border": "var(--border)",
-          "--border-radius": "var(--radius)",
+          "--border-radius": "var(--radius-lg)",
+          "--width": "360px",
+          // Above dialogs and menus, under tooltips (spec 2.11).
+          zIndex: "var(--z-toast)",
         } as React.CSSProperties
       }
       toastOptions={{
         classNames: {
-          toast: "cn-toast",
+          // Popover ground, radius 8, the float shadow, 12 px in, 13/400 (spec 3.17).
+          toast: "cn-toast shadow-float! p-3! text-sm! font-normal",
         },
       }}
       {...props}

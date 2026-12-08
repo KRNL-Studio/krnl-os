@@ -130,7 +130,7 @@ function StandaloneDocEditor(props: DocEditorProps) {
             {new Date(backup.savedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} that did
             not save.
           </span>
-          <Button size="sm" variant="outline" onClick={restore}>
+          <Button size="sm" variant="secondary" onClick={restore}>
             Restore them
           </Button>
           <Button size="sm" variant="ghost" onClick={discard}>
@@ -230,7 +230,7 @@ function NativeSharedEditor({ snapshot, updateToken, ...props }: NativeEditorPro
         <Card role="status" className="mx-3 mb-3 flex flex-wrap items-center gap-2 px-3 py-2 text-sm sm:mx-[54px]">
           <span>This profile has saved edits for this page.</span>
           {sessions.map((session) => (
-            <Button key={session} size="sm" variant="outline" disabled={pending} onClick={() => void recover(session)}>
+            <Button key={session} size="sm" variant="secondary" disabled={pending} onClick={() => void recover(session)}>
               {session === LEGACY_DRAFT
                 ? 'Recover previous browser draft'
                 : sessions.length === 1 ? 'Recover draft' : `Recover draft ${session.slice(0, 6)}`}
@@ -478,7 +478,7 @@ function NativeDocEditor({
           {memoryOnly && (
             <span className="min-w-0 flex-1">This draft could not be saved on this device. Download it before closing the page.</span>
           )}
-          <Button size="sm" variant="outline" onClick={download}>Download draft</Button>
+          <Button size="sm" variant="secondary" onClick={download}>Download draft</Button>
           {conflict && canDiscard && editable && <Button size="sm" variant="ghost" onClick={discard}>Discard edits</Button>}
         </Card>
       )}
