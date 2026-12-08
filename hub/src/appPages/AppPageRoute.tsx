@@ -22,12 +22,16 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import type { Crumb } from '@/components/ui/breadcrumb';
-import { Empty, PageHeader } from '@/shell/PageHeader';
+import { Empty } from '@/components/ui/empty';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Hint } from '@/components/Hint';
+import { TitleField } from '@/components/TitleField';
+import { composing } from '@/lib/keys';
+import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace, type WorkspaceData } from '@/shell/workspace';
 import { confirmAction } from '@/lib/confirm';
 import { errorText } from '@/lib/errors';
-import { composing } from '@/lib/keys';
 import { databaseIdsOf, getAppPage, removeAppPage, updateAppPage, type AppPage } from './core';
 import { LiveDatabases } from './liveData';
 import { useOptionalQuery } from './useOptionalQuery';
@@ -41,22 +45,16 @@ export function AppPageRoute() {
   return <AppPageView key={pageId} pageId={pageId ?? ''} />;
 }
 
-function knowledgeUrl(workspaceId: string, projectId?: string) {
-  return `/w/${workspaceId}${projectId ? `/p/${projectId}` : ''}/docs`;
+/** Where a page is listed: its project's Apps tab, or the workspace's Knowledge for one in no project. */
+function listUrl(workspaceId: string, projectId?: string) {
+  return projectId ? `/w/${workspaceId}/p/${projectId}/apps` : `/w/${workspaceId}/docs`;
 }
 
-function trail(
-  w: WorkspaceData,
-  page: Pick<AppPage, 'projectId' | 'folderId' | 'title'> | null,
-  projectId?: string,
-): Crumb[] {
+function trail(w: WorkspaceData, page: Pick<AppPage, 'projectId' | 'title'> | null, projectId?: string): Crumb[] {
   const project = page?.projectId ?? projectId;
-  const knowledge = knowledgeUrl(w.workspace._id, project);
-  const folder = page?.folderId ? w.folders.find((f) => f._id === page.folderId) : undefined;
   return [
     homeCrumb(w, project),
-    { label: project ? 'Knowledge' : 'All knowledge', to: knowledge },
-    ...(folder && project ? [{ label: folder.name, to: `/w/${w.workspace._id}/p/${project}/f/${folder._id}` }] : []),
+    { label: project ? 'Apps' : 'Knowledge', to: listUrl(w.workspace._id, project) },
     { label: page?.title ?? 'App page' },
   ];
 }
@@ -65,18 +63,21 @@ export function AppPageView({ pageId }: { pageId: string }) {
   const w = useWorkspace();
   const { projectId } = useParams();
   const result = useOptionalQuery(getAppPage, { pageId });
-  if (result.status === 'loading') return <PageHeader title="Opening app page…" />;
+  if (result.status === 'loading') return <PageHeader trail={trail(w, null, projectId)} />;
   if (result.status !== 'ok' || !result.value)
     return (
       <>
         <PageHeader trail={trail(w, null, projectId)} />
-        <Empty title="This app page is not here">
-          {result.status === 'missing'
-            ? 'App pages need the KRNL OS core, and this copy does not have it.'
-            : result.status === 'error'
-              ? errorText(result.error)
-              : 'It may have been deleted, or it is in a folder you cannot see.'}
-        </Empty>
+        <Empty
+          line="This app page is not here"
+          hint={
+            result.status === 'missing'
+              ? 'App pages need the KRNL OS core, and this copy does not have it.'
+              : result.status === 'error'
+                ? errorText(result.error)
+                : 'It may have been deleted, or it is in a folder you cannot see.'
+          }
+        />
       </>
     );
   return <Loaded page={result.value} />;
@@ -133,7 +134,7 @@ function Loaded({ page }: { page: AppPage }) {
   const setPinned = (pinned: boolean) =>
     update({ pageId: page._id, expectedVersion: version, pinned }).catch((e) => toast.error(errorText(e)));
 
-  const leaveTo = knowledgeUrl(page.workspaceId, page.projectId);
+  const leaveTo = listUrl(page.workspaceId, page.projectId);
   const onDelete = async () => {
     const yes = await confirmAction({
       title: `Delete “${page.title}”?`,
@@ -154,88 +155,95 @@ function Loaded({ page }: { page: AppPage }) {
 
   return (
     <>
-      <PageHeader trail={trail(w, page)}>
-        {page.canEdit && (
-          <>
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-pressed={!!page.pinned}
-              onClick={() => void setPinned(!page.pinned)}
-              title={page.pinned ? 'Unpin from the top of Knowledge' : 'Pin to the top of Knowledge'}
-            >
-              {page.pinned ? <PinOff /> : <Pin />}
-              {page.pinned ? 'Unpin' : 'Pin'}
-            </Button>
-            <DropdownMenu>
-              <DropdownMenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label="App page actions" />}>
-                <Ellipsis />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-48">
-                <DropdownMenuItem onClick={() => document.getElementById('app-page-title')?.focus()}>
-                  Rename
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem variant="destructive" onClick={() => void onDelete()}>
-                  <Trash2 />
-                  Delete
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </>
-        )}
-      </PageHeader>
-      <div className="mx-auto w-full max-w-6xl space-y-5 px-4 py-6 sm:px-6" data-app-page={page._id}>
-        <div className="flex items-start gap-3">
-          <span className="mt-1 flex w-7 shrink-0 justify-center text-xl leading-none" aria-hidden>
-            {page.icon ?? <AppWindow className="size-6 text-muted-foreground" />}
-          </span>
-          <div className="min-w-0 flex-1">
-            <PageTitle
-              title={page.title}
-              readOnly={!page.canEdit}
-              onRename={(title) => update({ pageId: page._id, expectedVersion: version, title })}
-            />
-            {description && <p className="mt-1 text-sm text-muted-foreground">{description}</p>}
+      <PageHeader
+        trail={trail(w, page)}
+        actions={
+          page.canEdit && (
+            <>
+              <Hint label={page.pinned ? 'Unpin from the top of Apps' : 'Pin to the top of Apps'}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-pressed={!!page.pinned}
+                  onClick={() => void setPinned(!page.pinned)}
+                >
+                  {page.pinned ? <PinOff /> : <Pin />}
+                  {page.pinned ? 'Unpin' : 'Pin'}
+                </Button>
+              </Hint>
+              <DropdownMenu>
+                <DropdownMenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label="App page actions" />}>
+                  <Ellipsis />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-48">
+                  <DropdownMenuItem onClick={() => document.getElementById('app-page-title')?.focus()}>
+                    Rename
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem variant="destructive" onClick={() => void onDelete()}>
+                    <Trash2 />
+                    Delete
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </>
+          )
+        }
+      />
+      <PageBody width="full">
+        <div className="mx-auto w-full max-w-6xl space-y-5" data-app-page={page._id}>
+          <div className="flex items-start gap-3">
+            <span className="mt-1 flex w-7 shrink-0 justify-center text-xl leading-none" aria-hidden>
+              {page.icon ?? <AppWindow className="size-6 text-muted-foreground" />}
+            </span>
+            <div className="min-w-0 flex-1">
+              <PageTitle
+                title={page.title}
+                readOnly={!page.canEdit}
+                onRename={(title) => update({ pageId: page._id, expectedVersion: version, title })}
+              />
+              {description && <p className="mt-1 text-sm text-muted-foreground">{description}</p>}
+            </div>
           </div>
-        </div>
-        <LiveDatabases workspaceId={page.workspaceId} databaseIds={databaseIds}>
-          {(data) =>
-            data.loading ? (
-              <p className="text-sm text-muted-foreground" aria-busy>
-                Loading data…
-              </p>
-            ) : (
-              <>
-                {data.truncated.map((t) => (
-                  <p key={t.name} className="text-sm text-muted-foreground">
-                    {t.name} has {t.total.toLocaleString('en-IN')} rows. This page reads the first 5,000, so its totals
-                    count those only.
-                  </p>
-                ))}
-                {/* A database that could not be read may still be there: its blocks would wrongly say it
-                    was deleted and offer to rebind them, so the page waits for it instead. */}
-                {data.failures.length ? (
-                  data.failures.map((message, i) => (
-                    <p key={i} role="alert" className="text-sm text-destructive">
-                      This page's data could not be read: {message}
+          <LiveDatabases workspaceId={page.workspaceId} databaseIds={databaseIds}>
+            {(data) =>
+              data.loading ? (
+                <div aria-busy aria-label="Reading this page's data" className="space-y-3">
+                  <Skeleton className="h-24 w-full" />
+                  <Skeleton className="h-48 w-full" />
+                </div>
+              ) : (
+                <>
+                  {data.truncated.map((t) => (
+                    <p key={t.name} className="text-sm text-muted-foreground">
+                      {t.name} has {t.total.toLocaleString('en-IN')} rows. This page reads the first 5,000, so its
+                      totals count those only.
                     </p>
-                  ))
-                ) : (
-                  <IntelligentUiPage
-                    spec={page.spec}
-                    hideHeader
-                    data={data.source}
-                    widgets={widgets}
-                    onExecuteAction={page.canEdit ? execute : undefined}
-                    onRepairBinding={page.canEdit ? repair : undefined}
-                  />
-                )}
-              </>
-            )
-          }
-        </LiveDatabases>
-      </div>
+                  ))}
+                  {/* A database that could not be read may still be there: its blocks would wrongly say it
+                    was deleted and offer to rebind them, so the page waits for it instead. */}
+                  {data.failures.length ? (
+                    data.failures.map((message, i) => (
+                      <p key={i} role="alert" className="text-sm text-destructive">
+                        This page's data could not be read: {message}
+                      </p>
+                    ))
+                  ) : (
+                    <IntelligentUiPage
+                      spec={page.spec}
+                      hideHeader
+                      data={data.source}
+                      widgets={widgets}
+                      onExecuteAction={page.canEdit ? execute : undefined}
+                      onRepairBinding={page.canEdit ? repair : undefined}
+                    />
+                  )}
+                </>
+              )
+            }
+          </LiveDatabases>
+        </div>
+      </PageBody>
     </>
   );
 }
@@ -255,10 +263,10 @@ function PageTitle({
     if (!editing.current) setDraft(title);
   }, [title]);
   return (
-    <input
+    <TitleField
       id="app-page-title"
       aria-label="App page name"
-      className="w-full min-w-0 truncate bg-transparent text-xl font-semibold tracking-display text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring read-only:cursor-default"
+      className="w-full min-w-0 bg-transparent text-xl font-semibold tracking-display text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring read-only:cursor-default"
       value={draft}
       maxLength={TITLE_MAX}
       readOnly={readOnly}

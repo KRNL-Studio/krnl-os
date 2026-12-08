@@ -1,26 +1,32 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useAuth, type McpDecision, type McpHandoff } from '@/auth';
-import { Link, useLocation } from 'react-router';
-import { ArrowLeft, BadgeCheck, ChevronDown, Copy, Loader2, Unplug, TriangleAlert } from 'lucide-react';
+import { Link, Navigate, useLocation, useParams } from 'react-router';
+import { formatDistanceToNowStrict } from 'date-fns';
+import { ArrowLeft, BadgeCheck, ChevronDown, Copy, Plug, Unplug, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
+import { Empty } from '@/components/ui/empty';
+import { List, ListRow } from '@/components/ui/list-row';
+import { ListSkeleton, Skeleton } from '@/components/ui/skeleton';
+import { AgentGlyph } from '@/components/texture/AgentGlyph';
+import { Hint } from '@/components/Hint';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { OptionSelect } from '@/components/OptionSelect';
 import { AuthFrame, AuthHeading, authTitleClass } from '@/shell/AuthFrame';
+import { PageBody, PageHeader } from '@/shell/PageHeader';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { PRESETS, presetOf, type Perms } from '@/shell/access';
-import { cn } from '@/lib/utils';
 import { errorText } from '@/lib/errors';
 import { copyText } from '@/lib/clipboard';
 import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
 import { useGoBack } from '@/lib/back';
 import { rowAction } from '@/lib/labels';
-import { SelectCheck, SelectCheckSpace, SelectionDock } from '@/components/SelectionBar';
+import { SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 
@@ -33,8 +39,10 @@ const widens = (from: Perms, to: Perms) =>
 function InvalidRequest({ action }: { action?: ReactNode }) {
   return (
     <AuthFrame className="text-center">
-      <AuthHeading title="This connection request is invalid">Start the connection again from your MCP client.</AuthHeading>
-      <Button className="mt-7" variant="outline" render={<Link to="/" />}>
+      <AuthHeading title="This connection request is invalid">
+        Start the connection again from your MCP client.
+      </AuthHeading>
+      <Button className="mt-7" variant="ghost" render={<Link to="/" />}>
         Back to KRNL OS
       </Button>
       {action}
@@ -53,12 +61,12 @@ export function McpSignIn() {
     <AuthFrame className="text-center">
       <AuthHeading title="Connect your MCP client">Sign in to choose a workspace and review access.</AuthHeading>
       <Button
+        variant="primary"
+        size="lg"
         className="mt-7 w-full"
         onClick={() => {
           if (!savePendingMcpRequest(search)) {
-            toast.error(
-              'The browser could not preserve this request. Please allow session storage and restart the connection.',
-            );
+            toast.error('This browser could not keep the request. Allow site data and start again.');
             return;
           }
           void signIn();
@@ -91,19 +99,30 @@ function EndedRequest() {
   return (
     <AuthFrame className="text-center">
       <AuthHeading title="This request has ended">Start the connection again from your MCP client.</AuthHeading>
-      <Button className="mt-7" variant="outline" render={<Link to="/" />}>
+      <Button className="mt-7" variant="ghost" render={<Link to="/" />}>
         Back to KRNL OS
       </Button>
     </AuthFrame>
   );
 }
 
+/** The review's own layout in skeleton bars while the request is read: a title, three rows and the two buttons. */
 function LoadingRequest({ action }: { action?: ReactNode }) {
   return (
-    <AuthFrame className="max-w-lg">
-      <p className="flex items-center gap-2 text-base" role="status">
-        <Loader2 className="size-4 animate-spin" aria-hidden /> Loading connection request…
-      </p>
+    <AuthFrame className="max-w-100">
+      <div role="status" aria-label="Reading the connection request" className="grid gap-4">
+        <Skeleton className="h-5 w-3/4" />
+        <Skeleton className="h-2.5 w-1/2" />
+        <div className="grid gap-3 pt-2">
+          {[70, 55, 85].map((w) => (
+            <Skeleton key={w} className="h-2.5" style={{ width: `${w}%` }} />
+          ))}
+        </div>
+        <div className="flex justify-end gap-2 pt-4">
+          <Skeleton className="h-8 w-16 rounded-md" />
+          <Skeleton className="h-8 w-32 rounded-md" />
+        </div>
+      </div>
       {action}
     </AuthFrame>
   );
@@ -152,7 +171,7 @@ function ReviewInApp({ search, redirectUri, handoff }: { search: string; redirec
         <AuthHeading title={<span role="alert">KRNL OS is not answering</span>}>
           Open the KRNL OS app, then start again.
         </AuthHeading>
-        <Button className="mt-7" onClick={() => void start()}>
+        <Button variant="primary" size="lg" className="mt-7" onClick={() => void start()}>
           Start again
         </Button>
       </AuthFrame>
@@ -162,8 +181,8 @@ function ReviewInApp({ search, redirectUri, handoff }: { search: string; redirec
       <AuthFrame className="text-center">
         <AuthHeading
           title={
-            <span className="inline-flex items-center justify-center gap-2" role="status">
-              <Loader2 className="size-5 shrink-0 animate-spin" aria-hidden />
+            <span className="inline-flex items-center justify-center gap-3" role="status">
+              <AgentGlyph state="running" />
               {step === 'waiting' ? 'Waiting for you in KRNL OS…' : 'Returning to your MCP client…'}
             </span>
           }
@@ -179,11 +198,17 @@ function ReviewInApp({ search, redirectUri, handoff }: { search: string; redirec
         This request is reviewed in the KRNL OS app on this computer, where you choose a workspace and access.
       </AuthHeading>
       {message && (
-        <p className="mt-3 text-base text-destructive" role="alert">
+        <p className="mt-3 text-base text-danger-fg" role="alert">
           {message}
         </p>
       )}
-      <Button className="mt-7 w-full" disabled={step === 'opening'} onClick={() => void start()}>
+      <Button
+        variant="primary"
+        size="lg"
+        className="mt-7 w-full"
+        disabled={step === 'opening'}
+        onClick={() => void start()}
+      >
         Review in KRNL OS
       </Button>
     </AuthFrame>
@@ -210,7 +235,11 @@ export function ConnectMcp() {
 
 type Review = { id: string; handoff: McpHandoff; onDiscard: () => void };
 
-function DiscardRequest({ review, disabled, onBusyChange }: {
+function DiscardRequest({
+  review,
+  disabled,
+  onBusyChange,
+}: {
   review: Review;
   disabled?: boolean;
   onBusyChange?: (busy: boolean) => void;
@@ -221,6 +250,7 @@ function DiscardRequest({ review, disabled, onBusyChange }: {
     <>
       <Button
         variant="ghost"
+        className="mt-2 w-full"
         disabled={busy || disabled}
         onClick={async () => {
           setBusy(true);
@@ -238,7 +268,11 @@ function DiscardRequest({ review, disabled, onBusyChange }: {
       >
         Discard this request
       </Button>
-      {error && <p className="mt-3 text-base text-destructive" role="alert">{error}</p>}
+      {error && (
+        <p className="mt-3 text-base text-danger-fg" role="alert">
+          {error}
+        </p>
+      )}
     </>
   );
 }
@@ -282,7 +316,7 @@ function ReviewAnswered({ approved, host, review }: { approved: boolean; host: s
       <AuthHeading title={connected ? 'Connected' : approved ? 'Approved' : 'Not connected'}>
         <span className="break-words">You can go back to {host}.</span>
       </AuthHeading>
-      <Button className="mt-7" variant="outline" render={<Link to="/" />}>
+      <Button className="mt-7" variant="ghost" render={<Link to="/" />}>
         Back to KRNL OS
       </Button>
     </AuthFrame>
@@ -351,37 +385,74 @@ function ConsentRequest({
   const name = (agentName ?? client.name).trim();
   const choice = preset ?? (existing ? 'current' : PRESETS[0].key);
   const chosenPerms = choice === 'current' ? undefined : PRESETS.find((p) => p.key === choice)!.perms;
+  const deny = () => {
+    if (!review)
+      return window.location.assign(
+        mcpCallback(client.redirectUri, state, { error: 'access_denied' }, new URL(client.resource).origin),
+      );
+    if (!stillHere()) return;
+    setBusy(true);
+    setError('');
+    void answerBrowser(review, { decision: 'deny' }, client.host).finally(() => live.current && setBusy(false));
+  };
+  const allow = async () => {
+    if (!selected || !stillHere()) return;
+    setBusy(true);
+    setError('');
+    try {
+      const selection = asAgent
+        ? {
+            workspaceId: selected._id,
+            scope: 'write' as const,
+            as: 'agent' as const,
+            agentName: name,
+            agentPerms: chosenPerms,
+          }
+        : { workspaceId: selected._id, scope };
+      if (review) {
+        await answerBrowser(review, { decision: 'approve', selection }, client.host);
+        return;
+      }
+      const response = await consent({ ...args, ...selection });
+      if (!stillHere()) return;
+      window.location.assign(
+        mcpCallback(response.redirectUri, state, { code: response.code }, new URL(client.resource).origin),
+      );
+    } catch (failure) {
+      if (live.current) setError(errorText(failure));
+    } finally {
+      if (live.current) setBusy(false);
+    }
+  };
   return (
-    <AuthFrame className="max-w-lg">
+    <AuthFrame className="max-w-100">
       <AuthHeading
         mark={false}
         title={
           <>
-            Give
-            <span className="block py-1 break-all">{client.host}</span>
-            access to {selected?.name ?? 'a workspace'}?
+            Give <span className="break-all">{client.host}</span> access to {selected?.name ?? 'a workspace'}?
           </>
         }
       />
       {client.verifiedAs ? (
-        <p className="mt-4 flex items-start gap-2 rounded-lg bg-success-bg px-3 py-2 text-base text-success-fg">
-          <BadgeCheck className="mt-0.5 size-4 shrink-0" aria-hidden />
-          <span>Verified. KRNL OS recognises this as {client.verifiedAs}.</span>
+        <p className="mt-3 flex items-start gap-2 text-base text-muted-foreground">
+          <BadgeCheck className="mt-0.5 size-4 shrink-0 text-faint-foreground" aria-hidden />
+          <span>
+            Verified as {client.verifiedAs}. It calls itself &ldquo;{client.name}&rdquo;.
+          </span>
         </p>
       ) : (
         <p
-          className="mt-4 flex items-start gap-2 rounded-lg bg-warning-bg px-3 py-2 text-base text-warning-fg"
+          className="mt-3 flex items-start gap-2 rounded-lg bg-warning-bg px-3 py-2 text-base text-warning-fg"
           role="note"
         >
           <TriangleAlert className="mt-0.5 size-4 shrink-0" aria-hidden />
-          <span>KRNL OS hasn&apos;t verified this app. Only continue if you just asked it to connect.</span>
+          <span>
+            Not verified. It calls itself &ldquo;{client.name}&rdquo;. Only continue if you just asked it to connect.
+          </span>
         </p>
       )}
-      <p className="mt-3 break-words text-base text-muted-foreground">It calls itself &ldquo;{client.name}&rdquo;.</p>
-      <p className="mt-1 text-base text-muted-foreground">
-        Access is limited to your permissions in the workspace you choose.
-      </p>
-      <div className="mt-5 space-y-2">
+      <div className="mt-6 grid gap-1.5">
         <Label htmlFor="mcp-workspace">Workspace</Label>
         <OptionSelect
           id="mcp-workspace"
@@ -391,44 +462,25 @@ function ConsentRequest({
           onChange={setWorkspaceId}
           options={workspaces.map((workspace) => ({ value: workspace._id, label: workspace.name }))}
         />
-        {!workspaces.length && (
-          <p className="text-base text-muted-foreground">Join or create a workspace before connecting.</p>
-        )}
+        {!workspaces.length && <p className="text-xs text-subtle-foreground">Join or create a workspace first</p>}
       </div>
       {canAgent && (
         <fieldset className="mt-5" disabled={busy}>
-          <legend className="mb-2 text-base font-medium">Connect as</legend>
+          <legend className="mb-2 type-label">Connect as</legend>
           <RadioGroup
-            className="gap-3"
+            className="gap-1"
             value={as}
             disabled={busy}
             onValueChange={(value) => setAs(value as 'me' | 'agent')}
           >
-            <label className="flex items-start gap-2.5 text-base">
-              <RadioGroupItem value="me" className="mt-0.5" />
-              <span>
-                Me
-                <span className="block text-xs text-muted-foreground">
-                  It reads and edits as you, with your access.
-                </span>
-              </span>
-            </label>
-            <label className="flex items-start gap-2.5 text-base">
-              <RadioGroupItem value="agent" className="mt-0.5" />
-              <span>
-                An agent
-                <span className="block text-xs text-muted-foreground">
-                  It joins as its own member: checks in, posts in chat, takes and updates issues, and edits docs and
-                  boards.
-                </span>
-              </span>
-            </label>
+            <Choice value="me" label="Me" hint="Reads and edits as you, with your access" />
+            <Choice value="agent" label="An agent" hint="Joins as its own member: checks in, chats, takes issues" />
           </RadioGroup>
         </fieldset>
       )}
       {asAgent ? (
-        <div className="mt-5 grid gap-4 sm:grid-cols-2">
-          <div className="space-y-2">
+        <div className="mt-5 grid gap-3">
+          <div className="grid gap-1.5">
             <Label htmlFor="mcp-agent-name">Agent name</Label>
             <Input
               id="mcp-agent-name"
@@ -438,7 +490,7 @@ function ConsentRequest({
               onChange={(event) => setAgentName(event.target.value)}
             />
           </div>
-          <div className="space-y-2">
+          <div className="grid gap-1.5">
             <Label htmlFor="mcp-agent-access">Its access</Label>
             <OptionSelect
               id="mcp-agent-access"
@@ -460,304 +512,255 @@ function ConsentRequest({
             />
           </div>
           {existing && chosenPerms && widens(existing.perms, chosenPerms) && (
-            <p className="text-xs font-medium text-warning-fg sm:col-span-2" role="note">
+            <p className="text-xs font-medium text-warning-fg" role="note">
               This gives {name} more access than it has now.
             </p>
           )}
-          <p className="text-xs text-muted-foreground sm:col-span-2">
+          <p className="text-xs text-subtle-foreground">
             {existing
-              ? `${name} is already an agent here. Continuing connects ${client.host} to it. `
-              : 'Connecting again with the same name keeps the same agent. '}
-            Remove it any time from Settings → Devices.
+              ? `${name} is already an agent here: this connects ${client.host} to it.`
+              : 'The same name later keeps the same agent.'}
           </p>
         </div>
       ) : (
         <fieldset className="mt-5" disabled={busy}>
-          <legend className="mb-2 text-base font-medium">Access</legend>
+          <legend className="mb-2 type-label">Access</legend>
           <RadioGroup
-            className="gap-3"
+            className="gap-1"
             value={scope}
             disabled={busy}
             onValueChange={(value) => setScope(value as 'read' | 'write')}
           >
-            <label className="flex items-start gap-2.5 text-base">
-              <RadioGroupItem value="read" className="mt-0.5" />
-              <span>
-                Read only
-                <span className="block text-xs text-muted-foreground">
-                  Search and read documents, messages, files, projects, issues and boards you can view.
-                </span>
-              </span>
-            </label>
+            <Choice value="read" label="Read only" hint="Search and read what you can view" />
             {client.canWrite && (
-              <label className="flex items-start gap-2.5 text-base">
-                <RadioGroupItem value="write" className="mt-0.5" />
-                <span>
-                  Read and edit documents
-                  <span className="block text-xs text-muted-foreground">
-                    Also edit document details, move, import and restore documents where you have edit access.
-                  </span>
-                </span>
-              </label>
+              <Choice
+                value="write"
+                label="Read and edit documents"
+                hint="Also edit, move, import and restore documents"
+              />
             )}
           </RadioGroup>
         </fieldset>
       )}
-      <details className="group mt-6 border-t pt-4 text-base">
-        <summary className="flex cursor-pointer items-center justify-between gap-3 text-muted-foreground">
-          Full return address
-          <ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180" aria-hidden />
+      <details className="group mt-5 text-xs text-subtle-foreground">
+        <summary className="flex cursor-default items-center gap-1 select-none">
+          Return address
+          <ChevronDown
+            className="size-3.5 shrink-0 transition-transform duration-(--dur-fast) group-open:rotate-180"
+            aria-hidden
+          />
         </summary>
-        <p className="mt-2 break-all text-xs text-muted-foreground">{client.redirectUri}</p>
-        {callback.protocol === 'http:' && (
-          <p className="mt-2 text-xs text-muted-foreground">This is an app running on your device.</p>
-        )}
+        <p className="mt-1 font-mono break-all">{client.redirectUri}</p>
+        {callback.protocol === 'http:' && <p className="mt-1">An app running on your device</p>}
       </details>
-      <p className="mt-5 text-xs text-muted-foreground">
-        Revoke access at any time from MCP connections in your account menu.
-      </p>
       {error && (
-        <p className="mt-3 text-base text-destructive" role="alert">
+        <p className="mt-4 text-base text-danger-fg" role="alert">
           {error}
         </p>
       )}
       <div className="mt-6 flex justify-end gap-2">
-        <Button
-          variant="outline"
-          disabled={busy}
-          onClick={() => {
-            if (!review)
-              return window.location.assign(
-                mcpCallback(client.redirectUri, state, { error: 'access_denied' }, new URL(client.resource).origin),
-              );
-            if (!stillHere()) return;
-            setBusy(true);
-            setError('');
-            void answerBrowser(review, { decision: 'deny' }, client.host).finally(() => live.current && setBusy(false));
-          }}
-        >
-          Cancel
+        <Button variant="ghost" disabled={busy} onClick={deny}>
+          Deny
         </Button>
         <Button
+          variant="primary"
           disabled={busy || !selected || (asAgent && (!name || existing === undefined))}
-          onClick={async () => {
-            if (!selected || !stillHere()) return;
-            setBusy(true);
-            setError('');
-            try {
-              const selection = asAgent
-                ? {
-                    workspaceId: selected._id,
-                    scope: 'write' as const,
-                    as: 'agent' as const,
-                    agentName: name,
-                    agentPerms: chosenPerms,
-                  }
-                : { workspaceId: selected._id, scope };
-              if (review) {
-                await answerBrowser(review, { decision: 'approve', selection }, client.host);
-                return;
-              }
-              const response = await consent({ ...args, ...selection });
-              if (!stillHere()) return;
-              window.location.assign(
-                mcpCallback(response.redirectUri, state, { code: response.code }, new URL(client.resource).origin),
-              );
-            } catch (failure) {
-              if (live.current) setError(errorText(failure));
-            } finally {
-              if (live.current) setBusy(false);
-            }
-          }}
+          onClick={() => void allow()}
         >
-          {busy
-            ? 'Connecting…'
-            : asAgent
-              ? `Allow as ${name || 'agent'}`
-              : scope === 'write'
-                ? 'Allow edit access'
-                : 'Allow read access'}
+          {asAgent ? `Allow as ${name || 'agent'}` : scope === 'write' ? 'Allow edit access' : 'Allow read access'}
         </Button>
       </div>
+      <p className="mt-4 text-xs text-subtle-foreground">Revoke it any time in Connections.</p>
       {discard}
     </AuthFrame>
   );
 }
 
-export function McpConnectionsPage() {
-  // Reached from the account menu, outside the shell: back to the page the person was on, not to the Inbox.
-  const back = useGoBack();
+/** One access choice: a radio, its label, and one muted line under it. */
+function Choice({ value, label, hint }: { value: string; label: string; hint: string }) {
   return (
-    <AuthFrame className="max-w-lg">
-      <button
-        type="button"
-        onClick={back}
-        className="mb-5 inline-flex items-center gap-2 text-base text-muted-foreground hover:text-foreground"
-      >
-        <ArrowLeft className="size-4" aria-hidden /> Back to KRNL OS
-      </button>
-      <McpConnections standalone />
+    <label className="flex min-h-11 items-start gap-2.5 rounded-md py-1.5 text-base">
+      <RadioGroupItem value={value} className="mt-0.5" />
+      <span>
+        {label}
+        <span className="block text-xs text-subtle-foreground">{hint}</span>
+      </span>
+    </label>
+  );
+}
+
+const when = (at: number) => formatDistanceToNowStrict(at, { addSuffix: true });
+
+/**
+ * Connections (spec 7, Connect MCP and Connections): the MCP clients you have let in. Inside a workspace it is a page
+ * of the shell at list width; reached at /connections it goes to your last workspace's, and with no workspace yet
+ * it stands on its own.
+ */
+export function McpConnectionsPage() {
+  const { workspaceId } = useParams();
+  if (!workspaceId) return <ConnectionsRedirect />;
+  return (
+    <>
+      <PageHeader trail={[{ label: 'Connections' }]} actions={<CopyServerUrl />} />
+      <PageBody width="list">
+        <McpConnections />
+      </PageBody>
+    </>
+  );
+}
+
+/** /connections from outside a workspace: your last workspace's page, or, with none, the list on its own. */
+function ConnectionsRedirect() {
+  const me = useQuery(api.users.me);
+  const mine = useQuery(api.workspaces.mine);
+  // Reached with no workspace yet (Welcome links here): back to the page the person was on, not to the Inbox.
+  const back = useGoBack();
+  if (me === undefined || mine === undefined) return <AuthFrame className="max-w-100">{null}</AuthFrame>;
+  const last = mine.find((w) => w._id === me?.lastWorkspaceId) ?? mine[0];
+  if (last) return <Navigate to={`/w/${last._id}/connections`} replace />;
+  return (
+    <AuthFrame className="max-w-100">
+      <Button variant="ghost" size="sm" className="mb-5 -ml-2" onClick={back}>
+        <ArrowLeft aria-hidden /> Back
+      </Button>
+      <h1 className={authTitleClass}>Connections</h1>
+      <div className="mt-4 flex items-center gap-2">
+        <ServerUrl />
+      </div>
+      <div className="mt-6">
+        <McpConnections />
+      </div>
     </AuthFrame>
   );
 }
 
-export function McpConnections({
-  workspaceId,
-  standalone = false,
-}: {
-  workspaceId?: Id<'workspaces'>;
-  standalone?: boolean;
-}) {
+const serverUrl = () => `${(import.meta.env.VITE_ATLAS_API_URL || window.location.origin).replace(/\/+$/, '')}/api/mcp`;
+
+/** The address an MCP client connects to, with a copy button. */
+function ServerUrl() {
+  return (
+    <>
+      <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground select-all">{serverUrl()}</span>
+      <CopyServerUrl icon />
+    </>
+  );
+}
+
+/** Copies the server URL. In the header it is labelled; beside the address it is an icon with a Hint. */
+function CopyServerUrl({ icon }: { icon?: boolean }) {
+  const copy = async () => {
+    if (await copyText(serverUrl())) toast.success('Server URL copied');
+  };
+  return (
+    <Hint label={icon ? 'Copy server URL' : serverUrl()}>
+      <Button variant="ghost" size={icon ? 'icon-sm' : 'sm'} aria-label="Copy server URL" onClick={() => void copy()}>
+        <Copy />
+        {!icon && <span className="max-md:sr-only">Copy server URL</span>}
+      </Button>
+    </Hint>
+  );
+}
+
+/** The MCP clients connected with your account, one row each; Revoke is in each row's menu, and ticked rows revoke
+ *  together (KOB-147). Pass `workspaceId` to list only that workspace's. */
+export function McpConnections({ workspaceId }: { workspaceId?: Id<'workspaces'> }) {
   const { results: connections, status, loadMore } = usePaginatedQuery(api.mcpOAuth.list, {}, { initialNumItems: 20 });
   const revoke = useMutation(api.mcpOAuth.revoke);
   const revokeMany = useMutation(api.mcpOAuth.revokeMany);
-  const [busy, setBusy] = useState<string | null>(null);
-  // Several connections are ticked to disconnect together (KOB-147); the dialog's are fixed when Disconnect is pressed.
+  const late = useSkeletonDelay(status === 'LoadingFirstPage');
   const { checked, toggle, clear } = useChecked();
   useEscapeClears(checked.size > 0, clear);
+  // Which connections the dialog is about, fixed when Revoke is pressed.
   const [revoking, setRevoking] = useState<{ ids: Id<'mcpGrants'>[]; open: boolean } | null>(null);
-  const endpoint = `${(import.meta.env.VITE_ATLAS_API_URL || window.location.origin).replace(/\/+$/, '')}/api/mcp`;
   const shown = connections.filter((connection) => !workspaceId || connection.workspaceId === workspaceId);
   const live = shown.filter((c) => !c.revoked).map((c) => c.id as string);
   const chosen = shown.filter((c) => !c.revoked && checked.has(c.id));
   const nameOf = (id: string) => connections.find((c) => c.id === id)?.name ?? 'one';
-  const Heading = standalone ? 'h1' : 'h2';
+  const many = new Set(shown.map((c) => c.workspaceId)).size > 1;
+  const revokeOne = async (id: Id<'mcpGrants'>) => {
+    try {
+      await revoke({ grantId: id });
+      toast.success('Connection revoked');
+    } catch (failure) {
+      toast.error(errorText(failure));
+    }
+  };
+  if (status === 'LoadingFirstPage')
+    return late ? <ListSkeleton density="default" rows={4} columns={['16px']} trailingColumns={['112px']} /> : null;
+  if (!shown.length && status === 'Exhausted')
+    return <Empty line="No connections yet" hint="Add the server URL to your MCP client" texture={false} />;
   return (
-    <section aria-labelledby="mcp-connections-title" className="space-y-4">
-      <div>
-        <Heading id="mcp-connections-title" className={standalone ? authTitleClass : 'text-md font-semibold'}>
-          MCP connections
-        </Heading>
-        <p className={cn(standalone ? 'mt-2' : 'mt-1', 'text-base text-muted-foreground')}>
-          Use this server URL in your MCP client, then choose a workspace and review access.
-        </p>
-        <label className="mt-4 block text-xs text-muted-foreground" htmlFor="mcp-server-url">
-          Server URL
-        </label>
-        <div className="mt-1 flex min-w-0 gap-2">
-          <Input
-            id="mcp-server-url"
-            readOnly
-            value={endpoint}
-            onFocus={(event) => event.currentTarget.select()}
-            className="min-w-0 flex-1 font-mono text-xs"
-          />
-          <Button
-            variant="outline"
-            aria-label="Copy server URL"
-            onClick={async () => {
-              if (await copyText(endpoint)) toast.success('Server URL copied');
-            }}
-          >
-            <Copy />
-            <span className="max-sm:sr-only">Copy</span>
-          </Button>
-        </div>
-      </div>
-      {status === 'LoadingFirstPage' ? (
-        <p className="text-base text-muted-foreground" role="status">
-          Loading connections…
-        </p>
-      ) : !shown.length ? (
-        <p className="text-base text-muted-foreground">
-          {status === 'Exhausted'
-            ? 'No MCP clients connected yet.'
-            : 'No connections on this page. Load older connections to continue.'}
-        </p>
-      ) : (
-        <Card render={<ul />} variant="list" data-selecting={checked.size > 0 || undefined}>
-          {shown.map((connection) => (
-            <li
-              key={connection.id}
-              data-select-row
-              className={cn(
-                'flex items-start justify-between gap-3 px-4 py-3',
-                checked.has(connection.id) && 'bg-accent',
-              )}
-            >
-              {connection.revoked ? (
-                <SelectCheckSpace />
-              ) : (
-                <SelectCheck
-                  className="mt-1"
-                  label={rowAction(
-                    'Select',
-                    `${connection.name} in ${connection.workspaceName}, connected ${new Date(connection.createdAt).toLocaleString()}`,
-                    120,
-                  )}
-                  checked={checked.has(connection.id)}
-                  onCheck={(range) => toggle(live, live.indexOf(connection.id), range)}
-                />
-              )}
-              <div className="min-w-0 flex-1">
-                <p className="break-words text-base font-medium">{connection.name}</p>
-                <p className="mt-1 break-words text-xs text-muted-foreground">{connection.workspaceName}</p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {connection.agent
-                    ? `As the agent ${connection.agent}`
-                    : connection.scope === 'write'
-                      ? 'Read and edit documents'
-                      : 'Read only'}
-                </p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Connected {new Date(connection.createdAt).toLocaleString()}
-                </p>
-              </div>
-              {connection.revoked ? (
-                <span className="py-2 text-xs text-muted-foreground">Revoked</span>
-              ) : (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  aria-label={rowAction(
-                    'Revoke',
-                    `${connection.name} in ${connection.workspaceName}, connected ${new Date(connection.createdAt).toLocaleString()}`,
-                    120,
-                  )}
-                  disabled={connection.revoked || busy !== null}
-                  onClick={async () => {
-                    setBusy(connection.id);
-                    try {
-                      await revoke({ grantId: connection.id });
-                      toast.success('Connection revoked');
-                    } catch (failure) {
-                      toast.error(errorText(failure));
-                    } finally {
-                      setBusy(null);
-                    }
-                  }}
-                >
-                  {busy === connection.id ? 'Revoking…' : 'Revoke'}
-                </Button>
-              )}
-            </li>
-          ))}
-        </Card>
+    <>
+      {shown.length > 0 && (
+        <List aria-label="Connections" density="default" columns={['16px']} trailingColumns={['112px']}>
+          {shown.map((c) => {
+            const access = c.agent ? `As the agent ${c.agent}` : c.scope === 'write' ? 'Read and edit' : 'Read only';
+            const subject = `${c.name} in ${c.workspaceName}, connected ${new Date(c.createdAt).toLocaleString()}`;
+            return (
+              <ListRow
+                key={c.id}
+                title={c.name}
+                meta={[access, many && c.workspaceName, c.revoked && 'Revoked'].filter(Boolean).join(' · ')}
+                lead={[<Plug key="i" className="size-4 text-faint-foreground" aria-hidden />]}
+                trailing={[
+                  <span key="t" className="whitespace-nowrap">
+                    {when(c.createdAt)}
+                  </span>,
+                ]}
+                disabled={c.revoked}
+                selected={checked.has(c.id)}
+                onSelectedChange={c.revoked ? undefined : (_v, range) => toggle(live, live.indexOf(c.id), range)}
+                menu={
+                  c.revoked
+                    ? undefined
+                    : [
+                        {
+                          id: 'revoke',
+                          label: 'Revoke',
+                          icon: Unplug,
+                          danger: true,
+                          onSelect: () => void revokeOne(c.id),
+                        },
+                      ]
+                }
+                menuLabel={rowAction('Actions', subject, 120)}
+              />
+            );
+          })}
+        </List>
       )}
       {(status === 'CanLoadMore' || status === 'LoadingMore') && (
-        <Button variant="outline" size="sm" disabled={status === 'LoadingMore'} onClick={() => loadMore(20)}>
-          {status === 'LoadingMore' ? 'Loading…' : 'Load older connections'}
+        <Button
+          variant="ghost"
+          size="sm"
+          className="mt-2"
+          disabled={status === 'LoadingMore'}
+          onClick={() => loadMore(20)}
+        >
+          Show older
         </Button>
       )}
       {chosen.length > 0 && (
-        <SelectionDock count={chosen.length} label="Selected connections" onClear={clear}>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="text-destructive"
-            aria-haspopup="dialog"
-            onClick={() => setRevoking({ ids: chosen.map((c) => c.id), open: true })}
-          >
-            <Unplug />
-            Revoke
-          </Button>
-        </SelectionDock>
+        <SelectionDock
+          count={chosen.length}
+          label="Selected connections"
+          onClear={clear}
+          actions={[
+            {
+              id: 'revoke',
+              label: 'Revoke',
+              icon: Unplug,
+              danger: true,
+              onSelect: () => setRevoking({ ids: chosen.map((c) => c.id), open: true }),
+            },
+          ]}
+        />
       )}
       <ConfirmDialog
         open={!!revoking?.open}
         onOpenChange={(open) => !open && setRevoking((r) => r && { ...r, open: false })}
         title={`Revoke ${plural(revoking?.ids.length ?? 0, 'connection')}?`}
-        description="Those MCP clients lose their access to KRNL OS at once. Each comes back only when you connect it again."
+        description="Those clients lose their access at once, until you connect them again."
         confirmLabel="Revoke"
         destructive
         onConfirm={async () => {
@@ -771,6 +774,6 @@ export function McpConnections({
           }
         }}
       />
-    </section>
+    </>
   );
 }

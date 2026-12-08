@@ -1,19 +1,56 @@
-import { Link } from 'react-router';
+import type { ReactNode } from 'react';
+import { TextureField } from '@/components/texture/TextureField';
 import { cn } from '@/lib/utils';
-import { Logo } from './Logo';
-import { LegalLinks } from './LegalLinks';
+import { inDesktopWindow } from './locality';
+import { MARK } from './mark';
 
-/** The title on every screen around the app, as on Sign in: 28 px, its lines balanced so no word is left alone. */
-export const authTitleClass = 'text-2xl leading-tight font-semibold tracking-[-0.035em] text-balance';
+/** The title on every screen around the app: 28/600, its lines balanced so no word is left alone. */
+export const authTitleClass = 'type-display text-balance text-foreground';
 
 /**
- * How a screen around the app opens: the mark, the title, and a line under it. What the screen asks follows with mt-7.
- * The screen's own alignment applies; a long form (an MCP client's access review) leaves the mark out.
+ * The mark with no tile (spec 7, Terms gate): the ridges in text-1, so it reads on the light and the dark chrome alike,
+ * and the one orange ridge the brand mark keeps (spec 2.4.4). Same art as the Logo (./mark.ts).
  */
-export function AuthHeading({ title, children, mark = true }: { title: React.ReactNode; children?: React.ReactNode; mark?: boolean }) {
+export function AuthMark({ className }: { className?: string }) {
+  return (
+    // data-krnl-mark: scripts/hue-budget.mjs leaves the mark's orange out of its count.
+    <svg
+      data-krnl-mark
+      data-slot="auth-mark"
+      viewBox="12 12 76 76"
+      className={cn('shrink-0 text-foreground', className)}
+      aria-hidden
+    >
+      <g transform={MARK.place} fill="none" strokeWidth={MARK.stroke} strokeLinecap="round" strokeLinejoin="round">
+        <g stroke="currentColor">
+          {MARK.ridges.map((d) => (
+            <path key={d} d={d} />
+          ))}
+        </g>
+        <path d={MARK.accentRidge} stroke={MARK.accent} />
+        <circle {...MARK.dot} fill={MARK.accent} stroke="none" />
+      </g>
+    </svg>
+  );
+}
+
+/**
+ * How a screen around the app opens: the 32 px mark, the title, and at most one muted line under it
+ * (docs/design/kernel-ui-spec.md 7, Welcome and first run). What the screen asks follows with mt-8.
+ * A long form (an MCP client's access review) leaves the mark out.
+ */
+export function AuthHeading({
+  title,
+  children,
+  mark = true,
+}: {
+  title: ReactNode;
+  children?: ReactNode;
+  mark?: boolean;
+}) {
   return (
     <>
-      {mark && <Logo className="mx-auto mb-6 size-11" />}
+      {mark && <AuthMark className="mx-auto mb-6 size-8" />}
       <h1 className={authTitleClass}>{title}</h1>
       {children && <p className="mt-2 text-base text-balance text-muted-foreground">{children}</p>}
     </>
@@ -21,20 +58,26 @@ export function AuthHeading({ title, children, mark = true }: { title: React.Rea
 }
 
 /**
- * The screens around the app (sign in, welcome, join): the app's one inset panel on its chrome, with what the
- * screen asks in the middle of it, like a lock screen. No card inside: the panel is the box. A phone has no chrome,
- * as in the app.
+ * The screens around the app (first run, sign in, join, the terms, an account being deleted, an MCP review): the
+ * chrome ground of the whole window with the texture round the edges, and what the screen asks in a 400 px column
+ * at the centre, where the texture is clear. No panel, no card, no footer: it is the app starting, not a web page.
+ * In the desktop window the top strip drags the window, as the title row does in the shell.
  */
-export function AuthFrame({ children, className }: { children: React.ReactNode; className?: string }) {
+export function AuthFrame({ children, className }: { children: ReactNode; className?: string }) {
   return (
-    <div className="flex min-h-dvh flex-col bg-sidebar md:p-2">
-      <main className="auth-frame relative flex flex-1 flex-col items-center justify-center bg-background px-4 py-16 md:rounded-xl md:shadow-panel">
-        <Link to="/" className="auth-home absolute top-5 left-5 flex items-center gap-2 text-md font-semibold tracking-[-0.02em] sm:top-6 sm:left-6">
-          <Logo className="size-6" /> KRNL OS
-        </Link>
-        <div className={cn('animate-rise w-full max-w-sm', className)}>{children}</div>
-        <LegalLinks className="mt-10 text-sm text-muted-foreground" />
+    <div data-slot="auth-frame" className="auth-frame relative flex min-h-dvh flex-col bg-sidebar">
+      <TextureField surface="chrome" className="fixed inset-0" />
+      {inDesktopWindow() && <div data-tauri-drag-region aria-hidden className="absolute inset-x-0 top-0 z-1 h-13" />}
+      <main className="relative z-1 flex flex-1 flex-col items-center justify-center px-4 py-16">
+        <div className={cn('animate-rise w-full max-w-100', className)}>{children}</div>
       </main>
     </div>
   );
 }
+
+/** A quiet text link or text button under a form: 13 px text-3, text-1 on hover. */
+export const authLinkClass =
+  'text-base text-subtle-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline hover:duration-0';
+
+/** One slot of a code (sign-in, invite): 44 px and mono. The slot itself draws the one focus ring (spec 2.10). */
+export const authCodeSlotClass = 'size-11 font-mono text-lg';

@@ -45,7 +45,7 @@ const Selbar = (() => {
   }
 
   const button = (attrs, label, inner, pressed) =>
-    `<button type="button" ${attrs} aria-label="${attrEsc(label)}" title="${attrEsc(label)}"${
+    `<button type="button" ${attrs} aria-label="${attrEsc(label)}" data-tip="${attrEsc(label)}"${
       pressed === undefined ? '' : ` aria-pressed="${pressed}"`}>${inner}</button>`;
 
   const commentButton = () => button('class="ico" data-comment', 'Comment on this card', ICON.comment);

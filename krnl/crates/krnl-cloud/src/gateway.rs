@@ -137,6 +137,10 @@ impl Gateway {
         });
     }
 
+    pub(crate) fn dashboard_host(&self) -> &str {
+        &self.config.dashboard_host
+    }
+
     fn slug(&self, host: &str) -> Option<String> {
         let label = host.strip_suffix(&self.config.base_domain)?.strip_suffix('.')?;
         if !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
@@ -246,8 +250,9 @@ fn restricted(uri: &Uri) -> bool {
                 },
             );
         billing_page
-            || matches!(path.trim_end_matches('/'), "/webhooks/dodo" | "/reauth")
-            || ["/api/admin", "/api/internal", "/api/maintenance", "/api/test"]
+            || matches!(path.trim_end_matches('/'), "/webhooks/dodo" | "/reauth" | "/auth/invite")
+            // A provisioned core's invites: none can be made through the gateway, so none is used there.
+            || ["/api/admin", "/api/internal", "/api/maintenance", "/api/test", "/api/invites"]
                 .iter()
                 .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
     };

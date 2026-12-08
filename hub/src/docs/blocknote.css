@@ -1,0 +1,71 @@
+/*
+ * BlockNote's own chrome, moved out of index.css (docs/design/kernel-ui-spec.md 7, Doc page): its container, the
+ * page's typeface, and its shadcn menus and toolbars. The page body's type is in editor.css. BlockNote's menus take
+ * their hover and highlight from `--accent` (spec 2.1), one step above the popover in both themes.
+ */
+
+/* The editor sits on the page, not in a box. */
+.bn-container {
+  --bn-colors-editor-background: transparent;
+}
+.bn-container .bn-editor {
+  background: transparent;
+}
+
+/* A page's typeface (Default, Sans or Serif): the title, body and headings follow it. */
+[data-doc-font] {
+  --doc-font: var(--font-sans);
+  --doc-heading-font: var(--font-sans);
+}
+[data-doc-font='serif'] {
+  --doc-font: 'Source Serif 4 Variable', Charter, Georgia, 'Times New Roman', serif;
+  --doc-heading-font: 'Source Serif 4 Variable', Charter, Georgia, serif;
+}
+.bn-container .bn-editor.bn-default-styles,
+.bn-container .bn-editor {
+  font-family: var(--doc-font, var(--font-sans));
+}
+
+/* BlockNote leaves 54px for its drag handle; on a phone there is none, so the text sits on the 16 px gutter (mobile.css too). */
+@media (max-width: 639px) {
+  .bn-container .bn-editor {
+    padding-inline: 16px;
+  }
+}
+
+/* BlockNote's own shadcn Button (the file panel's Embed) fills with ink and sets white on it, unreadable in dark mode. */
+.bn-button.bg-primary {
+  color: var(--background);
+}
+
+/* BlockNote's own shadcn parts (the slash and @ menus, the formatting toolbar) come with Tailwind's stock shadows, a
+   ring and sometimes a border too. What floats stands on the popover ground with the one float shadow, whose hairline
+   is its only edge; the controls inside have no shadow. Isolated, a scrolled menu keeps its items inside its rounded
+   edge: in Safari they showed through past the top. */
+.bn-shadcn .shadow-md,
+.bn-shadcn .shadow-lg {
+  background-color: var(--popover);
+  border-color: transparent;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--elev-float);
+  isolation: isolate;
+}
+.bn-shadcn .shadow-xs,
+.bn-shadcn .shadow-sm {
+  box-shadow: none;
+}
+
+/* The slash menu's shortcuts are key caps (spec 3.12, Kbd): 20 px, radius 4, the selected fill under text-2. */
+.bn-shadcn .bn-suggestion-menu-item [data-position='right'] > * {
+  height: 1.25rem;
+  min-width: 1.25rem;
+  padding: 0 0.25rem;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: var(--fill-selected);
+  color: var(--muted-foreground);
+  font-family: var(--font-sans);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}

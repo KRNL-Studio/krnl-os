@@ -1,6 +1,6 @@
-// The pages in a project's own navigation (the sidebar), and who is offered each one.
+// The pages of a project, which of them are its header tabs, and who is offered each one.
 import { expect, test } from 'vitest';
-import { projectPages } from '../src/shell/projectPages';
+import { navActive, projectNav, projectPages, projectTools } from '../src/shell/projectPages';
 import { ALL_EDIT, NONE, type Perms } from '../convex/lib/access';
 
 const ROOT = '/w/w1/p/p1';
@@ -8,20 +8,25 @@ const labels = (perms: Perms) =>
   projectPages(ROOT, perms)
     .filter((p) => p.show)
     .map((p) => p.label);
+const nav = (perms: Perms) => projectNav(ROOT, perms).map((p) => p.label);
+const tools = (perms: Perms) => projectTools(ROOT, perms).map((p) => p.label);
 
-test('Dev mode is in the project navigation, right under Releases', () => {
-  expect(labels(ALL_EDIT)).toEqual([
-    'Overview',
-    'Chat',
-    'Issues',
-    'Product docs',
-    'Releases',
-    'Dev mode',
-    'Changelog',
-    'Knowledge',
-    'Boards',
-  ]);
+test('after Overview, the header tabs are exactly Issues, Chat, Knowledge, Boards', () => {
+  expect(nav(ALL_EDIT)).toEqual(['Issues', 'Chat', 'Knowledge', 'Boards']);
+  // Overview is its own first tab; set-up tools never are tabs.
+  expect(nav(ALL_EDIT)).not.toContain('Overview');
+  for (const tool of ['Product docs', 'Releases', 'Dev mode', 'Changelog']) expect(nav(ALL_EDIT)).not.toContain(tool);
+});
+
+test('the set-up tools stay reachable for the command menu and settings', () => {
+  expect(tools(ALL_EDIT)).toEqual(['Product docs', 'Releases', 'Dev mode', 'Changelog']);
   expect(projectPages(ROOT, ALL_EDIT).find((p) => p.key === 'devmode')?.to).toBe(`${ROOT}/devmode`);
+});
+
+test('Releases and Changelog no longer share an icon', () => {
+  const pages = projectPages(ROOT, ALL_EDIT);
+  const icon = (key: string) => pages.find((p) => p.key === key)?.icon;
+  expect(icon('releases')).not.toBe(icon('changelog'));
 });
 
 test('everyone who can see the issues is offered Dev mode, whatever else they can see', () => {
@@ -33,13 +38,32 @@ test('everyone who can see the issues is offered Dev mode, whatever else they ca
 });
 
 test('Product docs is offered to everyone who can see the knowledge, and to no one else', () => {
-  // whatsTrue.status needs docs view, whatever else the person can see.
   expect(labels({ ...NONE, docs: 'view' })).toContain('Product docs');
   expect(labels({ ...ALL_EDIT, docs: 'none' })).not.toContain('Product docs');
-  expect(projectPages(ROOT, ALL_EDIT).find((p) => p.key === 'product-docs')?.to).toBe(`${ROOT}/product-docs`);
 });
 
-test('without issues there is no Dev mode entry', () => {
-  expect(labels({ ...ALL_EDIT, issues: 'none' })).not.toContain('Dev mode');
+test('a sub-link the person may not see is not listed', () => {
+  expect(nav({ ...ALL_EDIT, chat: 'none', boards: 'none' })).toEqual(['Issues', 'Knowledge']);
   expect(labels(NONE)).toEqual(['Overview']);
+  expect(nav(NONE)).toEqual([]);
+});
+
+test('Knowledge stays lit on its folders and databases, and no other link lights for them', () => {
+  expect(navActive(`${ROOT}/f/folder1`, `${ROOT}/docs`)).toBe(true);
+  expect(navActive(`${ROOT}/databases/db1`, `${ROOT}/docs`)).toBe(true);
+  expect(navActive(`${ROOT}/docs/d1`, `${ROOT}/docs`)).toBe(true);
+  expect(navActive('/w/w1/databases/db1', '/w/w1/docs')).toBe(true);
+  expect(navActive(`${ROOT}/f/folder1`, '/w/w1/docs')).toBe(false);
+  expect(navActive(`${ROOT}/f/folder1`, `${ROOT}/issues`)).toBe(false);
+  expect(navActive(`${ROOT}/issues-archive`, `${ROOT}/issues`)).toBe(false);
+});
+
+test('Apps follows Boards only where the backend has App Pages, for those who can read the knowledge', () => {
+  const withApps = (perms: Perms) => projectNav(ROOT, perms, true).map((p) => p.label);
+  expect(withApps(ALL_EDIT)).toEqual(['Issues', 'Chat', 'Knowledge', 'Boards', 'Apps']);
+  expect(projectNav(ROOT, ALL_EDIT, true).find((p) => p.key === 'apps')?.to).toBe(`${ROOT}/apps`);
+  // The legacy hosted backend has no App Pages, so it offers no tab that cannot work.
+  expect(nav(ALL_EDIT)).not.toContain('Apps');
+  expect(withApps({ ...ALL_EDIT, docs: 'none' })).not.toContain('Apps');
+  expect(withApps({ ...NONE, docs: 'view' })).toEqual(['Knowledge', 'Apps']);
 });

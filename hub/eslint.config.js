@@ -7,6 +7,20 @@ import tseslint from 'typescript-eslint';
 import convexPlugin from '@convex-dev/eslint-plugin';
 import atlas from './eslint/atlas.js';
 
+/*
+ * The overhaul's rules (docs/design/kernel-ui-spec.md 8). Wave 2.0 turned them on folder by folder as each screen
+ * moved to the primitives; since wave 5 they hold for the whole app. An exception below names the file and why.
+ */
+const OVERHAUL_RULES = {
+  'atlas/class-discipline': 'error',
+  'atlas/no-primary-fill': 'error',
+  'atlas/no-interactive-title': 'error',
+  'atlas/no-raw-controls': 'error',
+  'atlas/no-loading-text': 'error',
+  'atlas/attention-variant': 'error',
+  'atlas/no-old-names': 'error',
+};
+
 export default defineConfig([
   {
     ignores: [
@@ -121,4 +135,19 @@ export default defineConfig([
   { files: ['src/lib/motion.ts'], rules: { 'atlas/no-smooth-scroll': 'off' } },
   // Tests may read a fixed window and pick from it: they are not listings anyone sees.
   { files: ['convex/**/*.test.ts'], rules: { 'atlas/filter-after-limit': 'off' } },
+  // The overhaul's rules, everywhere in the app (spec 8, wave 5). The landing page is out of the overhaul's scope.
+  {
+    files: ['src/**/*.{ts,tsx}', 'desktop/**/*.{ts,tsx}', 'preview/**/*.{ts,tsx}'],
+    ignores: ['src/pages/Landing.tsx', 'src/pages/landing/**'],
+    plugins: { atlas },
+    rules: OVERHAUL_RULES,
+  },
+  // The primitives are where the raw controls live: everything else builds from them.
+  { files: ['src/components/**/*.{ts,tsx}'], rules: { 'atlas/no-raw-controls': 'off' } },
+  // The two orange fills: the attention button and the Inbox count in the sidebar (spec 2.4).
+  { files: ['src/components/ui/button.tsx', 'src/components/ui/sidebar.tsx'], rules: { 'atlas/no-primary-fill': 'off' } },
+  // Screens where something waits on the viewer may show the one orange answer button (spec 2.4).
+  { files: ['src/inbox/Rows.tsx', 'src/agents/AgentsPage.tsx'], rules: { 'atlas/attention-variant': 'off' } },
+  // The primitives gallery shows the primitives' own parts, the attention button among them.
+  { files: ['preview/gallery/**/*.{ts,tsx}'], rules: { 'atlas/no-raw-controls': 'off', 'atlas/attention-variant': 'off' } },
 ]);

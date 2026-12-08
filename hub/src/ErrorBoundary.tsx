@@ -1,6 +1,5 @@
 import { Component, type ReactNode } from 'react';
 import { isChunkError, reloadForUpdate } from '@/lib/chunkReload';
-import { errorText } from '@/lib/errors';
 import { reportClientError } from '@/lib/reportError';
 import { Button } from '@/components/ui/button';
 
@@ -25,35 +24,35 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
   render() {
     const { error, chunk, reloading } = this.state;
     if (error === null) return this.props.children;
+    // One quiet panel on the chrome (docs/design/kernel-ui-spec.md 3.18): what happened in one line and what to do.
+    // The detail goes to the report, never on screen.
     return (
       <div className="flex min-h-dvh flex-col bg-sidebar md:p-2">
         <main
           role="alert"
-          className="flex flex-1 flex-col items-center justify-center bg-background px-4 py-16 text-center md:rounded-xl"
+          className="flex flex-1 flex-col items-center justify-center bg-background px-4 py-16 text-center shadow-panel md:rounded-2xl"
         >
-          <div className="w-full max-w-sm">
-            <h1 className="text-xl font-semibold">
-              {chunk ? (reloading ? 'KRNL OS was updated. Reloading…' : 'KRNL OS was updated.') : 'KRNL OS stopped working'}
-            </h1>
-            {!reloading && (
-              <p className="mt-2 text-base text-muted-foreground">
-                {chunk ? 'Reload to get the new version.' : errorText(error)}
-              </p>
-            )}
-            {!reloading && (
-              <div className="mt-6 flex flex-wrap justify-center gap-2">
-                {/* Without a way back, one render error would need a hard reload to clear. */}
-                {!chunk && (
-                  <Button variant="outline" onClick={() => this.setState({ error: null })}>
-                    Try again
-                  </Button>
-                )}
-                <Button variant={chunk ? 'outline' : 'ghost'} onClick={() => window.location.reload()}>
-                  Reload the page
+          <h1 className="text-md font-medium">
+            {chunk ? (reloading ? 'KRNL OS was updated. Reloading' : 'KRNL OS was updated') : 'KRNL OS stopped working'}
+          </h1>
+          {!reloading && (
+            <p className="mt-1 text-sm text-muted-foreground">
+              {chunk ? 'Reload to get the new version' : 'Try again, or reload the page'}
+            </p>
+          )}
+          {!reloading && (
+            <div className="mt-4 flex flex-wrap justify-center gap-1">
+              {/* Without a way back, one render error would need a hard reload to clear. */}
+              {!chunk && (
+                <Button variant="ghost" size="sm" onClick={() => this.setState({ error: null })}>
+                  Try again
                 </Button>
-              </div>
-            )}
-          </div>
+              )}
+              <Button variant="ghost" size="sm" onClick={() => window.location.reload()}>
+                Reload the page
+              </Button>
+            </div>
+          )}
         </main>
       </div>
     );

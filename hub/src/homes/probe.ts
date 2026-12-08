@@ -1,7 +1,8 @@
 /* "Test connection": is there a KRNL OS core at this address, and does it take this token? The desktop app's
    native side asks `<home>/healthz` (no sign-in), checks the answer is a core's (its fields and their types,
-   at most 64 KiB, no redirect followed), then, with a token, asks `/api/realtime-token`, which a hosted core
-   answers 401 for a token it does not accept. The whole test has one deadline (remote_homes.rs `probe`), and
+   at most 64 KiB, no redirect followed), then, with a token, calls `users:me` on `/api/rpc`, which a hosted
+   core answers 401 for a token it does not accept and null for a good token with no account yet (a fresh
+   server: the app makes the account once it opens). The whole test has one deadline (remote_homes.rs `probe`), and
    TLS and connection failures are told apart. Remote homes are a desktop feature: a page without the native
    side has nothing to test with. */
 import { normalizeEndpoint } from './endpoint';

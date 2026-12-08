@@ -19,3 +19,11 @@ export function useAppPages(
   const listed = result.status === 'ok' ? result.value : undefined;
   return useMemo(() => (listed ? knowledgePages(listed, { folderId }) : NONE), [listed, folderId]);
 }
+
+/**
+ * Whether this backend has App Pages: the core does, the legacy hosted backend does not. False while it is being
+ * asked, so nothing that leads to App Pages shows before it can work.
+ */
+export function useAppPagesAvailable(workspaceId: string | undefined): boolean {
+  return useOptionalQuery(listAppPages, workspaceId ? { workspaceId } : 'skip').status === 'ok';
+}

@@ -18,7 +18,7 @@ export const screens = [
  ['issue-description', `${p}/issues/i30`, async page => { await page.getByRole('button',{name:'Edit description',exact:true}).click(); }],
  ['docs', `${p}/docs`], ['doc', `${p}/docs/d1`],
  ['doc-blocks', `${p}/docs/d1`, async page => { const button=page.getByRole('button', { name: 'Add block', exact: true }); if (await button.isVisible()) await button.click(); }],
- ['doc-actions', `${p}/docs/d1`, async page => { await page.getByRole('button', { name: 'Doc actions' }).click(); }],
+ ['doc-actions', `${p}/docs/d1`, async page => { await page.getByRole('button', { name: 'Page actions' }).click(); }],
  ['boards', `${p}/boards`], ['board', `${p}/boards/b1`],
  ['board-present', `${p}/boards/b1`, async page => { await page.getByRole('button', { name: 'Present', exact: true }).click(); }],
  ['agents', `${w}/agents`],

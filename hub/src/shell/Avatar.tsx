@@ -2,25 +2,35 @@ import type { CSSProperties } from 'react';
 import { cn } from '@/lib/utils';
 import { hueOf } from '@/lib/identity';
 
+/** The four avatar sizes (docs/design/kernel-ui-spec.md 3.16). */
+export const AVATAR_PX = { xs: 16, sm: 20, md: 24, lg: 32 } as const;
+export type AvatarSize = keyof typeof AVATAR_PX;
+
+/** An avatar's side in pixels. Sizes are names only, so rows never drift between 18, 22, 26 and 30 px again. */
+export function avatarPx(size: AvatarSize): number {
+  return AVATAR_PX[size];
+}
+
 /**
  * A person's picture or initials. Initials sit on the person's identity tint (src/lib/identity.ts).
- * People are round, agents are rounded squares with their initials in mono: the shape says which.
+ * People are round, agents are squares with a 4 px radius: the shape says which.
  */
 export function Avatar({
   name,
   url,
   agent = false,
-  size = 24,
+  size = 'md',
   className,
 }: {
   name: string;
   url?: string;
   agent?: boolean;
-  size?: number;
+  size?: AvatarSize;
   className?: string;
 }) {
+  const px = avatarPx(size);
   if (url && !agent) {
-    return <img src={url} alt="" className={cn('shrink-0 rounded-full object-cover', className)} style={{ width: size, height: size }} />;
+    return <img data-slot="avatar" src={url} alt="" className={cn('shrink-0 rounded-full object-cover', className)} style={{ width: px, height: px }} />;
   }
   const initials = name
     .split(/[\s@._-]+/)
@@ -28,16 +38,17 @@ export function Avatar({
     .slice(0, 2)
     .map((w) => w[0].toUpperCase())
     .join('');
-  const style = { width: size, height: size, '--h': hueOf(name) } as CSSProperties;
+  const style = { width: px, height: px, '--h': hueOf(name) } as CSSProperties;
   return (
     <span
+      data-slot="avatar"
       aria-hidden
       className={cn(
-        // On the type scale: 10 up to 26 px (text-3xs is for these only), then 11, then 12. Before leading-none,
+        // Initials are 10 px in the 16 and 20 px avatars and 12 px in the 24 and 32 px ones. Before leading-none,
         // which a size class after it would replace.
-        size <= 26 ? 'text-3xs' : size <= 30 ? 'text-2xs' : 'text-xs',
-        'id-tint inline-flex shrink-0 items-center justify-center leading-none font-semibold tracking-[0.01em]',
-        agent ? 'rounded-[30%] font-mono font-medium' : 'rounded-full',
+        px <= 20 ? 'text-3xs' : 'text-xs',
+        'id-tint inline-flex shrink-0 items-center justify-center leading-none font-semibold',
+        agent ? 'rounded-xs' : 'rounded-full',
         className,
       )}
       style={style}
