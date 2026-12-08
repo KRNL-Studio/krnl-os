@@ -40,12 +40,13 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     const b = await rpc('action', 'whatChanged:enable', { projectId, workspaceId: personal, slug: 'usage-meter', name: 'Usage Meter' });
     await page.goto(url(`${state.routes.project}/releases?product=${a.productId}`));
     await settle();
-    const box = page.getByRole('textbox', { name: 'What changed?' });
+    const box = page.getByRole('textbox', { name: 'Record a change' });
     await box.fill('Delayed Update pls change');
     await page.getByRole('button', { name: 'Record' }).click();
     // what changed? has saved it; its answer is held. Switch to Usage Meter and let its log load.
-    await page.getByRole('combobox', { name: 'Product' }).click();
-    await page.getByRole('option', { name: 'Usage Meter', exact: true }).click();
+    // The product is picked in the header's "⋯" menu.
+    await page.getByRole('button', { name: 'More actions' }).click();
+    await page.getByRole('menuitem', { name: 'Usage Meter', exact: true }).click();
     await page.waitForURL((u) => u.searchParams.get('product') === b.productId);
     await settle();
     await box.waitFor();
@@ -54,7 +55,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await page.waitForTimeout(4000);
     await shot('stale-reload-after-release');
     check(new URL(page.url()).searchParams.get('product') === b.productId, 'the address left Usage Meter');
-    check((await page.getByText('Opening the log…').count()) === 0, 'Usage Meter went back to Opening the log');
+    check(await box.isVisible(), 'Usage Meter went back to loading its log');
     check((await box.inputValue()) === 'Unsent Usage Meter note', 'the unsent note was lost');
     check(standin.calls.filter((c) => c.command === 'entry.create').length === 1, 'the delayed write was not sent once');
     console.error('stale reload journey ok');

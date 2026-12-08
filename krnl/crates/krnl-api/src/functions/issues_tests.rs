@@ -298,3 +298,70 @@ fn hidden_relationships_are_absent_from_reads_activity_and_close_checks() {
     w.ok(&priya, "issues:update", json!({ "issueId": parent["id"], "status": "done" }));
     assert_eq!(w.ok(&w.owner, "issues:get", json!({ "issueId": hidden["id"] }))["issue"]["status"], "todo");
 }
+
+/// The keys a reader asked about that came back, each with the title they may see.
+fn found(w: &World, who: &Identity, keys: &[&str]) -> Vec<(String, String)> {
+    let rows = w.ok(who, "issues:keys", json!({ "workspaceId": w.ws, "keys": keys }));
+    rows.as_array().unwrap().iter().map(|r| (text(&r["key"]), text(&r["title"]))).collect()
+}
+
+fn text(v: &Value) -> String {
+    v.as_str().unwrap_or_else(|| panic!("not a string: {v}")).to_owned()
+}
+
+#[test]
+fn keys_name_the_issues_a_reader_may_see_and_nothing_else() {
+    let (w, vale, priya, priya_id) = vale("issue-keys");
+    let open = w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Write the brief" }));
+    let folder = w.ok(&w.owner, "folders:create", json!({ "projectId": vale, "name": "Restricted" }));
+    w.ok(&w.owner, "folders:setAccess", json!({ "folderId": folder, "members": [] }));
+    w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "folderId": folder, "title": "Salary review" }));
+
+    let rows = w.ok(&w.owner, "issues:keys", json!({ "workspaceId": w.ws, "keys": ["VAL-1"] }));
+    assert_eq!(
+        rows,
+        json!([{ "key": "VAL-1", "current": "VAL-1", "issueId": open["id"], "projectId": vale,
+                 "title": "Write the brief", "status": "todo" }])
+    );
+    // Lower case, repeats, unknown numbers, unknown projects and text that is not a key are passed over.
+    let asked = ["val-1", "VAL-1", "VAL-2", "VAL-99", "NOPE-1", "UTF-8", "-1", "VAL-", "VAL-1-2", "VAL-01", "VAL-0"];
+    assert_eq!(
+        found(&w, &w.owner, &asked),
+        [("VAL-1".to_owned(), "Write the brief".to_owned()), ("VAL-2".to_owned(), "Salary review".to_owned())]
+    );
+
+    // Priya is shut out of the folder: VAL-2 comes back as if it did not exist.
+    assert_eq!(found(&w, &priya, &["VAL-1", "VAL-2"]), [("VAL-1".to_owned(), "Write the brief".to_owned())]);
+
+    // No issue access: nothing at all, as the issue's own page shows nothing.
+    let none = json!({ "chat": "edit", "issues": "none", "docs": "edit", "boards": "edit", "agents": "none" });
+    w.ok(&w.owner, "members:setAccess", json!({ "memberId": priya_id, "perms": none }));
+    assert_eq!(w.ok(&priya, "issues:get", json!({ "issueId": open["id"] })), Value::Null);
+    assert!(found(&w, &priya, &["VAL-1"]).is_empty());
+
+    // Someone outside the workspace learns nothing either.
+    let stranger = super::world::person("stella");
+    w.ok(&stranger, "users:ensure", json!({}));
+    assert!(found(&w, &stranger, &["VAL-1"]).is_empty());
+}
+
+#[test]
+fn a_key_the_project_used_to_have_still_finds_its_issue() {
+    let (w, vale, _, _) = vale("issue-keys-renamed");
+    w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Write the brief" }));
+    w.ok(&w.owner, "projects:update", json!({ "projectId": vale, "key": "VLE" }));
+    let rows = w.ok(&w.owner, "issues:keys", json!({ "workspaceId": w.ws, "keys": ["VAL-1", "VLE-1"] }));
+    let pairs: Vec<(String, String)> =
+        rows.as_array().unwrap().iter().map(|r| (text(&r["key"]), text(&r["current"]))).collect();
+    assert_eq!(pairs, [("VAL-1".to_owned(), "VLE-1".to_owned()), ("VLE-1".to_owned(), "VLE-1".to_owned())]);
+}
+
+#[test]
+fn keys_are_capped_per_call() {
+    let (w, vale, _, _) = vale("issue-keys-cap");
+    w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Write the brief" }));
+    let mut keys: Vec<String> = (100..150).map(|n| format!("VAL-{n}")).collect();
+    keys.push("VAL-1".into());
+    assert_eq!(w.ok(&w.owner, "issues:keys", json!({ "workspaceId": w.ws, "keys": keys })), json!([]));
+    assert_eq!(found(&w, &w.owner, &["VAL-1"]).len(), 1);
+}

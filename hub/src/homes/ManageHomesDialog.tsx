@@ -59,17 +59,19 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="sm:max-w-lg">
+        <DialogContent size="md">
           <DialogHeader>
             <DialogTitle>Homes</DialogTitle>
-            <DialogDescription>
-              Where your workspaces live. Removing a remote home forgets its address and token here; its server and data
-              are not touched.
-            </DialogDescription>
+            <DialogDescription>Removing a home forgets it here. Its server and data stay.</DialogDescription>
           </DialogHeader>
-          <ul className="my-4 divide-y divide-border rounded-lg border border-border" aria-label="Homes">
+          {/* Rows straight on the dialog, no card round them (spec 1.2): a hover fill, and the actions on hover. */}
+          <ul className="-mx-2 my-2 grid" aria-label="Homes">
             {homes.map((home) => (
-              <li key={home.id} className="flex items-center gap-3 px-3 py-2.5" data-home={home.id}>
+              <li
+                key={home.id}
+                data-home={home.id}
+                className="group/home flex min-h-13 items-center gap-3 rounded-md px-2 py-2 transition-colors hover:bg-fill-hover hover:duration-0 max-md:flex-wrap max-md:gap-y-0"
+              >
                 <StatusDot status={statuses[home.id] ?? 'checking'} />
                 <div className="min-w-0 flex-1">
                   {editing?.id === home.id ? (
@@ -86,9 +88,14 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
                         maxLength={60}
                         autoFocus
                         onChange={(e) => setEditing({ id: home.id, name: e.target.value })}
-                        className="h-7"
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.stopPropagation();
+                            setEditing(null);
+                          }
+                        }}
                       />
-                      <Button type="submit" size="sm" disabled={!editing.name.trim()}>
+                      <Button type="submit" size="sm" variant="primary" disabled={!editing.name.trim()}>
                         Save
                       </Button>
                       <Button type="button" size="sm" variant="ghost" onClick={() => setEditing(null)}>
@@ -98,17 +105,23 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
                   ) : (
                     <>
                       <div className="flex items-center gap-2">
-                        <span className="truncate text-base font-medium">{home.name}</span>
+                        <span className="truncate text-sm font-medium text-foreground">{home.name}</span>
                         <HostBadge hostType={home.hostType} />
                       </div>
-                      <div className="truncate font-mono text-xs text-muted-foreground">
-                        {isRemote(home) ? `${home.endpointUrl} · ${AUTH_LABEL[home.authMode]}` : 'This device'}
+                      <div className="truncate text-xs text-subtle-foreground group-hover/home:text-muted-foreground">
+                        {isRemote(home) ? (
+                          <>
+                            <span className="font-mono">{home.endpointUrl}</span> · {AUTH_LABEL[home.authMode]}
+                          </>
+                        ) : (
+                          'This device'
+                        )}
                       </div>
                     </>
                   )}
                 </div>
                 {isRemote(home) && editing?.id !== home.id && (
-                  <div className="flex shrink-0 gap-1">
+                  <div className="flex shrink-0 gap-1 opacity-0 transition-opacity group-focus-within/home:opacity-100 group-hover/home:opacity-100 group-hover/home:duration-0 pointer-coarse:opacity-100 max-md:basis-full max-md:pl-3 max-md:opacity-100">
                     <Button
                       type="button"
                       size="sm"
@@ -126,7 +139,7 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
             ))}
           </ul>
           {error && (
-            <p role="alert" className="text-sm text-destructive">
+            <p role="alert" className="text-sm text-danger-fg">
               {error}
             </p>
           )}
@@ -141,7 +154,7 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
         open={!!removing}
         onOpenChange={(o) => !o && setRemoving(null)}
         title={removing ? `Remove ${removing.name}?` : 'Remove home?'}
-        description="This forgets the server's address and its saved token on this device. The server and its workspaces stay as they are, and you can add it again."
+        description="This forgets its address and token on this device. The server and its workspaces stay, and you can add it again."
         confirmLabel="Remove"
         destructive
         onConfirm={() => (removing ? remove(removing) : undefined)}

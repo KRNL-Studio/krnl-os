@@ -1,50 +1,70 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useUpdateIssue } from './optimistic';
-import { Link, useNavigate, useParams } from 'react-router';
-import { format, formatDistanceStrict, formatDistanceToNowStrict } from 'date-fns';
-import { Bot, GitBranch, History, Link2, Pencil, SlidersHorizontal, Trash2, X } from 'lucide-react';
+import { useNavigate, useParams } from 'react-router';
+import { format, formatDistanceToNowStrict } from 'date-fns';
+import {
+  ArrowRightLeft,
+  Bot,
+  ChevronDown,
+  ChevronUp,
+  Ellipsis,
+  GitBranch,
+  GitPullRequest,
+  History,
+  Link2,
+  ListPlus,
+  Pencil,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
-import type { Doc, Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
+import { Hint } from '@/components/Hint';
 import { TitleField } from '@/components/TitleField';
 import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
+import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { MenuPopup, MenuSheet, useMenuAsSheet, type MenuItemSpec } from '@/components/ui/context-menu';
+import { PageSkeleton } from '@/components/ui/skeleton';
 import { mayDeleteForever } from '@/lib/deleteForever';
-import { Badge } from '@/components/ui/badge';
-import { Empty, PageHeader } from '@/shell/PageHeader';
+import { copyText } from '@/lib/clipboard';
+import { PageHeader } from '@/shell/PageHeader';
+import { NotFound } from '@/shell/NotFound';
 import { homeCrumb } from '@/shell/crumbs';
 import { Avatar } from '@/shell/Avatar';
-import { useProject, useWorkspace } from '@/shell/workspace';
+import { atLeast, useProject, useWorkspace } from '@/shell/workspace';
+import { useSkeletonDelay } from '@/shell/QueryState';
 import { Markdown } from '@/chat/Markdown';
 import { Composer } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
+import { isIdOf } from '@/lib/ids';
 import { branchName } from '../../shared/branchName';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { SummonDialog } from '@/agents/SummonDialog';
 import { useRunAvailability } from '@/agents/useRunAvailability';
-import { atLeast } from '@/shell/workspace';
 import { FolderPicker } from '@/folders/FolderUI';
 import { useFileItem, useFolders } from '@/folders/model';
 import { IssuePins } from '@/devmode/IssuePins';
 import { DescriptionHistory } from './DescriptionHistory';
-import { LABEL_MAX, LABELS_MAX, STATUS } from './meta';
-import { staleSince, statusSince } from '../../shared/issueView';
-import { IssueReviews } from './IssueReviews';
+import { LABEL_MAX, LABELS_MAX, STATUSES } from './meta';
+import { IssueReviews, useReviewState } from './IssueReviews';
 import { CloseParentDialog, IssueChecklist, ParentField, SubIssues } from './IssueFamily';
 import { IssueTriage } from './IssueTriage';
 import { titleToSave, withLabel } from './edit';
 import type { Status } from './meta';
 import { composing, modalOpen, pageKey } from '@/lib/keys';
+import { useListKeys } from '@/lib/useKeys';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { IssueGitHub } from '@/github/IssueGitHub';
 import { MergeBanner } from '@/github/MergeBanner';
 import { PanelBoundary } from '@/shell/PanelBoundary';
-import { Card } from '@/components/ui/card';
 import { DateField } from '@/components/DateField';
+import { cn } from '@/lib/utils';
+import type { Crumb } from '@/components/ui/breadcrumb';
 
 /** The agent working on the issue, and whether its claim has lapsed (KOB-14). Ticks, so a claim lapses on screen too. */
 function ClaimState({ claim }: { claim: { by: string; session?: string; lapsesAt: number } }) {
@@ -55,33 +75,11 @@ function ClaimState({ claim }: { claim: { by: string; session?: string; lapsesAt
   }, []);
   // The holder is the assignee, shown just above, so the session is what this adds.
   const who = claim.session ? `Session ${claim.session}` : claim.by;
-  if (now >= claim.lapsesAt) return <span className="text-muted-foreground" title={`Was held by ${claim.by}`}>Claim lapsed</span>;
+  if (now >= claim.lapsesAt) return <span className="px-2 text-sm text-subtle-foreground">Lapsed, was {claim.by}</span>;
   return (
-    <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+    <span className="flex min-w-0 items-baseline gap-1.5 px-2 text-sm">
       <span className="truncate">{who}</span>
-      <span className="text-sm text-muted-foreground">lapses in {formatDistanceToNowStrict(claim.lapsesAt)}</span>
-    </span>
-  );
-}
-
-/** How long the issue has been In progress or In review, where waiting matters, and whether it has gone stale (KOB-129).
- *  Render it keyed by statusSince(issue), so a status change starts a fresh clock: the clock read when the page
- *  opened would put the change after "now", and the age shown would be the time from opening the page to the change. */
-function StatusAge({ issue }: { issue: Doc<'issues'> }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const tick = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(tick);
-  }, []);
-  if (issue.status !== 'in_progress' && issue.status !== 'in_review') return null;
-  const stale = staleSince(issue, now) !== null;
-  return (
-    <span
-      className="text-sm text-muted-foreground"
-      title={stale ? 'Stale: in review, or in progress with no activity, for more than 3 days' : undefined}
-    >
-      {STATUS[issue.status].label} for {formatDistanceStrict(statusSince(issue), now)}
-      {stale && ' · stale'}
+      <span className="shrink-0 text-xs text-subtle-foreground">{formatDistanceToNowStrict(claim.lapsesAt)} left</span>
     </span>
   );
 }
@@ -92,18 +90,77 @@ export function IssueDetail() {
   return <IssueDetailView key={issueId} />;
 }
 
+/** A property row (spec 7): 32 px, a 12 text-3 label in 88 px, the value as a ghost trigger in text-1. */
+function Property({ label, children, top }: { label: string; children: ReactNode; top?: boolean }) {
+  return (
+    <div className={cn('flex min-h-8 gap-2', top ? 'items-start' : 'items-center')}>
+      <dt className={cn('w-22 shrink-0 text-xs text-subtle-foreground', top && 'pt-2')}>{label}</dt>
+      <dd className="flex min-w-0 flex-1 flex-wrap items-center gap-1">{children}</dd>
+    </div>
+  );
+}
+
+/** The issues of the project in list order (by status, then rank), for the header's "3 / 9" stepper. */
+function useSiblings(projectId: Id<'projects'> | undefined) {
+  const list = useQuery(api.issues.list, projectId ? { projectId } : 'skip');
+  return useMemo(
+    () =>
+      list ? STATUSES.flatMap((s) => list.rows.filter((r) => r.issue.status === s)).map((r) => r.issue._id) : undefined,
+    [list],
+  );
+}
+
 function IssueDetailView() {
   const { projectId, issueId } = useParams();
   const w = useWorkspace();
-  const entry = useProject(projectId)!;
-  const data = useQuery(api.issues.get, { issueId: issueId as Id<'issues'> });
+  const entry = useProject(projectId);
+  // A mistyped or cut-off link, or an id of another table, is Not found with no call.
+  const valid = isIdOf(issueId, 'issues');
+  const data = useQuery(api.issues.get, valid ? { issueId: issueId as Id<'issues'> } : 'skip');
+  const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
+  const parent = [homeCrumb(w, projectId), { label: 'Issues', to: back }];
+  const late = useSkeletonDelay(valid && data === undefined);
+
+  if (!valid || data === null || !entry)
+    return (
+      <div className="flex min-h-(--shell-h) flex-col">
+        <NotFound kind="record" noun="issue" parent={parent} back={{ label: 'Back to issues', href: back }} />
+      </div>
+    );
+  if (data === undefined)
+    return (
+      <div className="flex min-h-(--shell-h) flex-col">
+        <PageHeader headless trail={parent} />
+        {late && <PageSkeleton kind="record" />}
+      </div>
+    );
+  return <Loaded data={data} back={back} parent={parent} entry={entry} />;
+}
+
+type IssueData = NonNullable<ReturnType<typeof useQuery<typeof api.issues.get>>>;
+
+function Loaded({
+  data,
+  back,
+  parent,
+  entry,
+}: {
+  data: IssueData;
+  back: string;
+  parent: Crumb[];
+  entry: NonNullable<ReturnType<typeof useProject>>;
+}) {
+  const w = useWorkspace();
+  const { issue, canEdit, canComment } = data;
   // Newest first, a page at a time; the page on screen is the latest activity.
-  const activity = usePaginatedQuery(api.issues.activity, { issueId: issueId as Id<'issues'> }, { initialNumItems: 50 });
+  const activity = usePaginatedQuery(api.issues.activity, { issueId: issue._id }, { initialNumItems: 50 });
   const runAvailability = useRunAvailability();
   const update = useUpdateIssue();
   const comment = useMutation(api.issues.comment);
+  const moveIssue = useMutation(api.issueBulk.move);
   const navigate = useNavigate();
-  const [title, setTitle] = useState('');
+  const mobile = useIsMobile();
+  const [title, setTitle] = useState(issue.title);
   const [editingDesc, setEditingDesc] = useState(false);
   const [desc, setDesc] = useState('');
   // The description revision the editor started from, so a save over someone else's newer text is refused.
@@ -111,18 +168,24 @@ function IssueDetailView() {
   const [history, setHistory] = useState(false);
   const [label, setLabel] = useState('');
   const [running, setRunning] = useState(false);
-  const [propertiesOpen, setPropertiesOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const [recording, setRecording] = useState(false);
   // A close of a parent whose sub-issues are open, waiting to be confirmed (KOB-127).
   const [closing, setClosing] = useState<Status | null>(null);
-  const folders = useFolders(projectId);
+  const folders = useFolders(entry.project._id);
   const fileItem = useFileItem();
-  const mobile = useIsMobile();
-  const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
+  const review = useReviewState(issue._id);
+  const siblings = useSiblings(entry.project._id);
+  const at = siblings?.indexOf(issue._id) ?? -1;
+  const prev = at > 0 ? siblings![at - 1] : undefined;
+  const next = at >= 0 && siblings && at < siblings.length - 1 ? siblings[at + 1] : undefined;
 
-  useEffect(() => {
-    if (data) setTitle(data.issue.title);
-  }, [data?.issue.title]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [seenTitle, setSeenTitle] = useState(issue.title);
+  if (issue.title !== seenTitle) {
+    setSeenTitle(issue.title);
+    setTitle(issue.title);
+  }
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -132,18 +195,17 @@ function IssueDetailView() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [navigate, back, editingDesc]);
+  useListKeys({
+    down: () => {
+      if (next) void navigate(`${back}/${next}`);
+    },
+    up: () => {
+      if (prev) void navigate(`${back}/${prev}`);
+    },
+  });
 
-  if (data === undefined) return <PageHeader title="Loading…" />;
-  if (data === null)
-    return (
-      <>
-        <PageHeader title="Not found" />
-        <Empty title="This issue is gone, or you cannot see it" action={{ label: 'Back to issues', render: <Link to={back} /> }} />
-      </>
-    );
-
-  const { issue, canEdit, canComment } = data;
-  const set = (patch: Omit<Parameters<typeof update>[0], 'issueId'>) => update({ issueId: issue._id, ...patch }).catch((e) => toast.error(errorText(e)));
+  const set = (patch: Omit<Parameters<typeof update>[0], 'issueId'>) =>
+    update({ issueId: issue._id, ...patch }).catch((e) => toast.error(errorText(e)));
   const canDelete = mayDeleteForever(w, issue.creatorId);
   const openChildren = issue.children ? issue.children.total - issue.children.done : 0;
   const setStatus = (status: Status) => {
@@ -153,14 +215,7 @@ function IssueDetailView() {
   };
   // The key at the front of the branch is what lets GitHub link the pull request to this issue.
   const branch = branchName(data.key, issue.title);
-  const copyBranch = async () => {
-    try {
-      await navigator.clipboard.writeText(branch);
-      toast.success('Branch name copied');
-    } catch {
-      toast.error(`Could not copy. The branch name is ${branch}`);
-    }
-  };
+  const copyBranch = () => void copyText(branch).then((ok) => ok && toast.success('Branch name copied'));
   const editDescription = (text: string) => {
     setDesc(text);
     setDescFrom(issue.descriptionRevision ?? 0);
@@ -175,133 +230,238 @@ function IssueDetailView() {
       toast.error(errorText(e));
     }
   };
+  const moveTo = async (target: Id<'projects'>, name: string) => {
+    try {
+      const { moved, skipped } = await moveIssue({ issueIds: [issue._id], projectId: target });
+      if (moved[0]) {
+        toast.success(`Moved to ${name} as ${moved[0].key}`);
+        navigate(`/w/${w.workspace._id}/p/${target}/issues/${moved[0].issueId}`);
+      } else if (skipped[0]) toast.error(`Not moved: ${skipped[0].reason}`);
+    } catch (e) {
+      toast.error(errorText(e));
+    }
+  };
 
-  const properties = (<>
-          <dl className="grid grid-cols-[88px_1fr] items-center gap-y-2 text-base">
-            <dt className="text-muted-foreground">Status</dt>
-            <dd className="flex min-w-0 flex-wrap items-center gap-x-2"><StatusPicker value={issue.status} disabled={!canEdit} onChange={setStatus} /><StatusAge key={statusSince(issue)} issue={issue} /></dd>
-            <dt className="text-muted-foreground">Priority</dt>
-            <dd><PriorityPicker value={issue.priority} disabled={!canEdit} onChange={(priority) => void set({ priority })} /></dd>
-            <dt className="text-muted-foreground">Assignee</dt>
-            <dd><AssigneePicker projectId={issue.projectId} folderId={issue.folderId} value={data.assignee} disabled={!canEdit} onChange={(assigneeId) => void set({ assigneeId })} /></dd>
-            {(data.parent || (canEdit && !issue.children)) && (
-              <>
-                <dt className="text-muted-foreground">Parent</dt>
-                <dd className="min-w-0">
-                  <ParentField issue={issue} parent={data.parent} canEdit={canEdit} issuesPath={back} onChange={(parentId) => void set({ parentId })} />
-                </dd>
-              </>
-            )}
-            {data.claim && (
-              <>
-                <dt className="text-muted-foreground">Claim</dt>
-                <dd className="min-w-0"><ClaimState claim={data.claim} /></dd>
-              </>
-            )}
-            {(folders.folders.length > 0 || issue.folderId) && (
-              <>
-                <dt className="text-muted-foreground">Folder</dt>
-                <dd className="min-w-0"><FolderPicker projectId={issue.projectId} value={issue.folderId} disabled={!canEdit} onChange={(to) => void fileItem('issue', issue._id, to)} className="max-w-full" /></dd>
-              </>
-            )}
-            <dt className="text-muted-foreground">Due</dt>
-            <dd className="min-w-0">
-              <DateField look="picker" value={issue.dueDate ?? ''} disabled={!canEdit} onChange={(due) => void set({ dueDate: due || null })} placeholder="No due date" aria-label="Due date" />
-            </dd>
-            <dt className="self-start pt-1 text-muted-foreground">Labels</dt>
-            <dd className="flex flex-wrap items-center gap-1">
-              {issue.labels.map((l) => (
-                <Badge key={l} variant="outline" className="gap-1 font-normal">
-                  {l}
-                  {canEdit && (
-                    <button type="button" aria-label={`Remove label ${l}`} onClick={() => void set({ labels: issue.labels.filter((x) => x !== l) })}>
-                      <X className="size-3" />
-                    </button>
-                  )}
-                </Badge>
-              ))}
-              {canEdit && issue.labels.length >= LABELS_MAX && (
-                <span className="text-xs text-muted-foreground">{LABELS_MAX} labels at most</span>
-              )}
-              {canEdit && issue.labels.length < LABELS_MAX && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const labels = withLabel(issue.labels, label);
-                    if (labels) void set({ labels });
-                    setLabel('');
-                  }}
+  const canRun = atLeast(entry.perms.agents, 'edit');
+  const runAllowed = !!runAvailability?.some((a) => a.access.allowed);
+  const others = w.projects.filter((p) => p.project._id !== entry.project._id && p.project.status !== 'archived');
+  const more: MenuItemSpec[] = [
+    {
+      id: 'copy-link',
+      label: 'Copy link',
+      icon: Link2,
+      onSelect: () =>
+        void copyText(window.location.href.split('?')[0]).then((ok) => ok && toast.success('Link copied')),
+    },
+    ...(canEdit && !issue.parentId
+      ? [{ id: 'sub-issue', label: 'Add sub-issue', icon: ListPlus, onSelect: () => setAdding(true) }]
+      : []),
+    ...(review?.canRecord
+      ? [{ id: 'review', label: 'Record a review round', icon: GitPullRequest, onSelect: () => setRecording(true) }]
+      : []),
+    ...(canEdit && others.length
+      ? [
+          {
+            id: 'move',
+            label: 'Move to project',
+            icon: ArrowRightLeft,
+            items: others.map((p) => ({
+              id: `move-${p.project._id}`,
+              label: p.project.name,
+              onSelect: () => void moveTo(p.project._id, p.project.name),
+            })),
+          },
+        ]
+      : []),
+    ...(canDelete
+      ? [
+          { separator: true } as const,
+          { id: 'delete', label: 'Delete…', icon: Trash2, danger: true, onSelect: () => setDeleting(true) },
+        ]
+      : []),
+  ];
+
+  const lastTouched = Math.max(issue._creationTime, ...activity.results.map((a) => a.entry._creationTime));
+  const properties = (
+    <dl className="flex flex-col">
+      <Property label="Status">
+        <StatusPicker value={issue.status} disabled={!canEdit} onChange={setStatus} />
+      </Property>
+      <Property label="Priority">
+        <PriorityPicker value={issue.priority} disabled={!canEdit} onChange={(priority) => void set({ priority })} />
+      </Property>
+      <Property label="Assignee">
+        <AssigneePicker
+          projectId={issue.projectId}
+          folderId={issue.folderId}
+          value={data.assignee}
+          disabled={!canEdit}
+          onChange={(assigneeId) => void set({ assigneeId })}
+        />
+      </Property>
+      {(data.parent || (canEdit && !issue.children)) && (
+        <Property label="Parent">
+          <ParentField
+            issue={issue}
+            parent={data.parent}
+            canEdit={canEdit}
+            issuesPath={back}
+            onChange={(parentId) => void set({ parentId })}
+          />
+        </Property>
+      )}
+      {data.claim && (
+        <Property label="Claim">
+          <ClaimState claim={data.claim} />
+        </Property>
+      )}
+      {(folders.folders.length > 0 || issue.folderId) && (
+        <Property label="Folder">
+          <FolderPicker
+            projectId={issue.projectId}
+            value={issue.folderId}
+            disabled={!canEdit}
+            onChange={(to) => void fileItem('issue', issue._id, to)}
+            className="max-w-full"
+          />
+        </Property>
+      )}
+      <Property label="Due">
+        <DateField
+          look="picker"
+          value={issue.dueDate ?? ''}
+          disabled={!canEdit}
+          onChange={(due) => void set({ dueDate: due || null })}
+          placeholder="No due date"
+          aria-label="Due date"
+        />
+      </Property>
+      <Property label="Labels" top={issue.labels.length > 0}>
+        {issue.labels.map((l) => (
+          <span
+            key={l}
+            className="inline-flex h-6 items-center gap-0.5 rounded-xs border border-border-strong pr-0.5 pl-2 text-xs text-muted-foreground"
+          >
+            {l}
+            {canEdit && (
+              <Hint label={`Remove label ${l}`}>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  className="size-5"
+                  aria-label={`Remove label ${l}`}
+                  onClick={() => void set({ labels: issue.labels.filter((x) => x !== l) })}
                 >
-                  <Input value={label} onChange={(e) => setLabel(e.target.value)} maxLength={LABEL_MAX} placeholder="Add label" aria-label={`Add label, up to ${LABEL_MAX} characters`} className="h-7 w-28 text-xs" />
-                </form>
-              )}
-            </dd>
-          </dl>
-          <p className="mt-6 text-xs text-muted-foreground">
-            Updated {formatDistanceToNowStrict(Math.max(issue._creationTime, ...activity.results.map((a) => a.entry._creationTime)), { addSuffix: true })}
-            {issue.completedAt && <> · done {format(issue.completedAt, 'd MMM')}</>}
-          </p>
-          <PanelBoundary label="GitHub section"><IssueGitHub issueId={issue._id} /></PanelBoundary>
-  </>);
-
-  const notices = (
-    <PanelBoundary label="GitHub banner">
-      <MergeBanner projectId={entry.project._id} projectName={entry.project.name} issueId={issue._id} />
-    </PanelBoundary>
+                  <X className="size-3" />
+                </Button>
+              </Hint>
+            )}
+          </span>
+        ))}
+        {canEdit && issue.labels.length >= LABELS_MAX && (
+          <span className="text-xs text-subtle-foreground">{LABELS_MAX} at most</span>
+        )}
+        {canEdit && issue.labels.length < LABELS_MAX && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const labels = withLabel(issue.labels, label);
+              if (labels) void set({ labels });
+              setLabel('');
+            }}
+          >
+            <Input
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              maxLength={LABEL_MAX}
+              placeholder="Add label"
+              aria-label={`Add label, up to ${LABEL_MAX} characters`}
+              className="h-7 w-28 border-transparent bg-transparent px-2 text-sm hover:border-border-strong"
+            />
+          </form>
+        )}
+      </Property>
+      <p className="mt-4 text-xs text-subtle-foreground">
+        Updated {formatDistanceToNowStrict(lastTouched, { addSuffix: true })}
+        {issue.completedAt && <> · done {format(issue.completedAt, 'd MMM')}</>}
+      </p>
+      <PanelBoundary label="GitHub section">
+        <IssueGitHub issueId={issue._id} />
+      </PanelBoundary>
+    </dl>
   );
 
   return (
-    <div className="flex h-(--shell-h) flex-col">
-      <PageHeader headless trail={[homeCrumb(w, entry.project._id), { label: 'Issues', to: back }, { label: data.key, whole: true }]}>
-        <Button data-mobile-only className="md:hidden" variant="ghost" size="icon-sm" aria-label="Issue properties" title="Issue properties" aria-haspopup="dialog" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /></Button>
-        <Button variant="ghost" size="sm" aria-label="Copy branch name" title={`Copy branch name: ${branch}`} onClick={() => void copyBranch()}>
-          <GitBranch /> <span data-mobile-hide>Copy branch name</span>
-        </Button>
-        {atLeast(entry.perms.agents, 'edit') && (
-          <Button variant="outline" size="sm" aria-label="Hand to an agent" aria-haspopup="dialog" onClick={() => setRunning(true)} disabled={!runAvailability?.some((a) => a.access.allowed)} title={runAvailability?.some((a) => a.access.allowed) ? 'Hand to an agent' : runAvailability?.[0]?.access.reason ?? 'Checking run access'}>
-            <Bot /> <span data-mobile-hide>Hand to an agent</span>
-          </Button>
-        )}
-        {canDelete && (
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label="Delete issue"
-            title="Delete issue"
-            aria-haspopup="dialog"
-            onClick={() => setDeleting(true)}
-          >
-            <Trash2 />
-          </Button>
-        )}
-        <CloseParentDialog
-          issueKey={data.key}
-          closing={closing}
-          open={openChildren}
-          onCancel={() => setClosing(null)}
-          onConfirm={(status) => {
-            setClosing(null);
-            void set({ status, closeWithOpenChildren: true });
-          }}
-        />
-        <DeleteForeverDialog
-          target={{ kind: 'issue', id: issue._id }}
-          open={deleting}
-          onOpenChange={setDeleting}
-          onDeleted={() => navigate(back)}
-        />
-        <Button data-mobile-hide variant="ghost" size="icon-sm" aria-label="Close" title="Close (Esc)" render={<Link to={back} />}>
-          <X />
-        </Button>
-      </PageHeader>
-      {!mobile && notices}
+    <div className="flex min-h-(--shell-h) flex-col">
+      <PageHeader
+        headless
+        trail={[...parent, { label: data.key, whole: true }]}
+        actions={
+          <div className="flex items-center gap-1">
+            {siblings && at >= 0 && !mobile && (
+              <div className="mr-1 flex items-center gap-1">
+                <span className="text-xs text-subtle-foreground tabular-nums">
+                  {at + 1} / {siblings.length}
+                </span>
+                <Hint label="Previous issue" shortcut="list.up">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label="Previous issue"
+                    disabled={!prev}
+                    onClick={() => prev && navigate(`${back}/${prev}`)}
+                  >
+                    <ChevronUp />
+                  </Button>
+                </Hint>
+                <Hint label="Next issue" shortcut="list.down">
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label="Next issue"
+                    disabled={!next}
+                    onClick={() => next && navigate(`${back}/${next}`)}
+                  >
+                    <ChevronDown />
+                  </Button>
+                </Hint>
+              </div>
+            )}
+            <Hint label={`Copy branch name: ${branch}`}>
+              <Button variant="ghost" size="icon-sm" aria-label="Copy branch name" onClick={copyBranch}>
+                <GitBranch />
+              </Button>
+            </Hint>
+            {canRun && (
+              <Hint
+                label={runAllowed ? 'Assign agent' : (runAvailability?.[0]?.access.reason ?? 'Checking run access')}
+              >
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Assign agent"
+                  aria-haspopup="dialog"
+                  onClick={() => setRunning(true)}
+                  disabled={!runAllowed}
+                >
+                  <Bot />
+                </Button>
+              </Hint>
+            )}
+            <MoreMenu items={more} />
+          </div>
+        }
+      />
+      <PanelBoundary label="GitHub banner">
+        <MergeBanner projectId={entry.project._id} projectName={entry.project.name} issueId={issue._id} />
+      </PanelBoundary>
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
-        {/* On a phone the notices scroll away with the issue, so they never hold half the screen. */}
-        {mobile && notices}
-        <div className="min-w-0 flex-1 px-4 py-6 lg:overflow-y-auto lg:px-10">
-          <div className="mx-auto max-w-3xl">
-            <label htmlFor="issue-title-edit" className="sr-only">Title</label>
+      <div className="flex flex-1 max-lg:flex-col">
+        <div className="min-w-0 flex-1 px-6 pt-6 pb-16 max-md:px-4 max-lg:pb-6">
+          <div className="mx-auto max-w-180">
+            <label htmlFor="issue-title-edit" className="sr-only">
+              Title
+            </label>
             {/* The title is the page's heading and stays editable: the field sits inside the h1, so a screen reader's
                 heading list names the issue, and the crumb above holds only the key. */}
             <h1>
@@ -311,33 +471,48 @@ function IssueDetailView() {
                 readOnly={!canEdit}
                 onChange={(e) => setTitle(e.target.value)}
                 onBlur={() => {
-                  const next = titleToSave(title, issue.title);
-                  if (next) void set({ title: next });
+                  const nextTitle = titleToSave(title, issue.title);
+                  if (nextTitle) void set({ title: nextTitle });
                   else setTitle(issue.title);
                 }}
                 onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
-                className="w-full rounded-md bg-transparent font-display text-xl leading-tight font-bold tracking-[-0.03em] sm:text-2xl"
+                className="-mx-1 w-[calc(100%+0.5rem)] bg-transparent px-1 type-title outline-none focus-visible:bg-fill-hover"
               />
             </h1>
 
             <IssueTriage issue={issue} issueKey={data.key} filedBy={data.creator?.name} canEdit={canEdit} />
 
-            <div className="mt-4">
+            <div className="mt-3">
               {editingDesc ? (
-                <div className="space-y-2">
-                  <Textarea value={desc} onChange={(e) => setDesc(e.target.value)} rows={10} autoFocus aria-label="Description (Markdown)" />
+                <div className="flex flex-col gap-2">
+                  <Textarea
+                    value={desc}
+                    onChange={(e) => setDesc(e.target.value)}
+                    rows={10}
+                    autoFocus
+                    aria-label="Description (Markdown)"
+                  />
                   <div className="flex justify-end gap-2">
-                    <Button variant="ghost" size="sm" className="touch-face" onClick={() => setEditingDesc(false)}>Cancel</Button>
-                    <Button size="sm" className="touch-face" onClick={() => void saveDescription()}>Save</Button>
+                    <Button variant="ghost" size="sm" className="touch-face" onClick={() => setEditingDesc(false)}>
+                      Cancel
+                    </Button>
+                    <Button size="sm" className="touch-face" onClick={() => void saveDescription()}>
+                      Save
+                    </Button>
                   </div>
                 </div>
               ) : issue.description ? (
-                <div className="group relative">
-                  <Markdown body={issue.description} className="text-md" />
-                  <div className="mt-2 flex flex-wrap gap-1">
+                <div className="group/desc">
+                  <Markdown body={issue.description} className="text-sm leading-5 text-foreground" />
+                  <div className="mt-1 flex gap-1 opacity-0 transition-opacity duration-(--dur-fast) group-hover/desc:opacity-100 focus-within:opacity-100 max-md:opacity-100">
                     {canEdit && (
-                      <Button variant="ghost" size="xs" onClick={() => editDescription(issue.description ?? '')}>
-                        <Pencil /> Edit description
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        className="-ml-2"
+                        onClick={() => editDescription(issue.description ?? '')}
+                      >
+                        <Pencil /> Edit
                       </Button>
                     )}
                     {(issue.descriptionRevision ?? 0) > 0 && (
@@ -348,71 +523,115 @@ function IssueDetailView() {
                   </div>
                 </div>
               ) : canEdit ? (
-                <button type="button" onClick={() => editDescription('')} className="text-base text-muted-foreground hover:text-foreground">
-                  Add a description…
-                </button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="-ml-2 font-normal text-faint-foreground"
+                  onClick={() => editDescription('')}
+                >
+                  Add description…
+                </Button>
               ) : null}
             </div>
 
+            {mobile && <div className="mt-4 border-y border-border py-2">{properties}</div>}
+
             <IssueChecklist issue={issue} tickers={data.tickers} canEdit={canEdit} />
 
-            <SubIssues issue={issue} issueKey={data.key} canEdit={canEdit} issuesPath={back} />
+            <SubIssues issue={issue} issueKey={data.key} issuesPath={back} adding={adding} onAdding={setAdding} />
 
             <IssuePins issueId={issue._id} />
 
-            <IssueReviews issueId={issue._id} issuesPath={back} />
+            <IssueReviews issueId={issue._id} issuesPath={back} recording={recording} onRecording={setRecording} />
 
             <section className="mt-10" aria-label="Activity">
-              <h2 className="mb-3 text-base font-semibold">Activity</h2>
-              <ol className="space-y-3">
-                <li className="flex items-center gap-2 text-base text-muted-foreground">
-                  <Avatar name={data.creator?.name ?? '?'} url={data.creator?.avatarUrl} agent={data.creator?.kind === 'agent'} size={18} />
-                  <span><b className="font-medium text-foreground">{data.creator?.name}</b> created the issue · {formatDistanceToNowStrict(issue.createdAt ?? issue._creationTime, { addSuffix: true })}</span>
-                </li>
+              <h2 className="mb-3 type-section">Activity</h2>
+              <ol className="flex flex-col gap-2">
+                <ActivityLine
+                  avatar={
+                    <Avatar
+                      name={data.creator?.name ?? '?'}
+                      url={data.creator?.avatarUrl}
+                      agent={data.creator?.kind === 'agent'}
+                      size="xs"
+                    />
+                  }
+                >
+                  <b className="font-medium text-foreground">{data.creator?.name}</b> created the issue ·{' '}
+                  {formatDistanceToNowStrict(issue.createdAt ?? issue._creationTime, { addSuffix: true })}
+                </ActivityLine>
                 {activity.status === 'CanLoadMore' && (
                   <li>
-                    <Button variant="ghost" size="sm" onClick={() => activity.loadMore(50)}>Load earlier activity</Button>
+                    <Button variant="ghost" size="xs" className="-ml-2" onClick={() => activity.loadMore(50)}>
+                      Show earlier activity
+                    </Button>
                   </li>
                 )}
                 {[...activity.results].reverse().map(({ entry, author, names }) =>
                   entry.kind === 'change' ? (
-                    <li key={entry._id} className="flex items-center gap-2 text-base text-muted-foreground">
-                      {entry.github ? (
-                        <>
-                          <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-muted" aria-hidden><GitBranch className="size-3" /></span>
-                          <span>
-                            <a href={entry.github.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:underline">{entry.github.login ? `${entry.github.login} on GitHub` : 'GitHub'}</a>{' '}
-                            {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
-                          </span>
-                        </>
-                      ) : entry.source ? (
-                        // A linked service, such as what's true?, opened or moved the issue. It links to its own record.
-                        <>
-                          <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-muted" aria-hidden><Link2 className="size-3" /></span>
-                          <span>
-                            <a href={entry.source.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:underline">{entry.source.name}</a>{' '}
-                            {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          <Avatar name={author?.name ?? '?'} url={author?.avatarUrl} agent={author?.kind === 'agent'} size={18} />
-                          <span><b className="font-medium text-foreground">{author?.name}</b> {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}</span>
-                        </>
-                      )}
-                    </li>
+                    entry.github ? (
+                      <ActivityLine key={entry._id} avatar={<ServiceMark icon={<GitBranch className="size-2.5" />} />}>
+                        <a
+                          href={entry.github.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="font-medium text-foreground hover:underline"
+                        >
+                          {entry.github.login ? `${entry.github.login} on GitHub` : 'GitHub'}
+                        </a>{' '}
+                        {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
+                      </ActivityLine>
+                    ) : entry.source ? (
+                      // A linked service opened or moved the issue. It links to its own record.
+                      <ActivityLine key={entry._id} avatar={<ServiceMark icon={<Link2 className="size-2.5" />} />}>
+                        <a
+                          href={entry.source.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="font-medium text-foreground hover:underline"
+                        >
+                          {entry.source.name}
+                        </a>{' '}
+                        {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
+                      </ActivityLine>
+                    ) : (
+                      <ActivityLine
+                        key={entry._id}
+                        avatar={
+                          <Avatar
+                            name={author?.name ?? '?'}
+                            url={author?.avatarUrl}
+                            agent={author?.kind === 'agent'}
+                            size="xs"
+                          />
+                        }
+                      >
+                        <b className="font-medium text-foreground">{author?.name}</b> {entry.body} ·{' '}
+                        {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
+                      </ActivityLine>
+                    )
                   ) : (
-                    <Card render={<li />} key={entry._id} className="p-3">
-                      <div className="issue-activity-heading mb-1 flex items-center gap-2 text-base">
-                        <Avatar name={author?.name ?? '?'} url={author?.avatarUrl} agent={author?.kind === 'agent'} size={20} />
-                        <b className="font-medium">{author?.name}</b>
-                        {author?.kind === 'agent' && <Badge className="h-4 px-1 text-2xs">agent</Badge>}
-                        <time className="text-xs text-muted-foreground" title={format(entry._creationTime, 'PPpp')}>
-                          {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
-                        </time>
+                    <li key={entry._id} className="flex gap-3 py-2">
+                      <Avatar
+                        name={author?.name ?? '?'}
+                        url={author?.avatarUrl}
+                        agent={author?.kind === 'agent'}
+                        size="sm"
+                        className="mt-0.5"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="issue-activity-heading flex items-baseline gap-2">
+                          <span className="text-sm font-medium">{author?.name}</span>
+                          {author?.kind === 'agent' && <span className="text-xs text-subtle-foreground">agent</span>}
+                          <Hint label={format(entry._creationTime, 'PPpp')}>
+                            <time className="text-xs text-subtle-foreground">
+                              {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
+                            </time>
+                          </Hint>
+                        </div>
+                        <Markdown body={entry.body} names={names} className="text-sm" />
                       </div>
-                      <Markdown body={entry.body} names={names} className="text-base" />
-                    </Card>
+                    </li>
                   ),
                 )}
               </ol>
@@ -421,7 +640,7 @@ function IssueDetailView() {
                   <Composer
                     allowQuestion={false}
                     projectId={issue.projectId}
-                    placeholder="Leave a comment. @mention a person or an agent"
+                    placeholder="Leave a comment"
                     onSend={async (body) => {
                       try {
                         await comment({ issueId: issue._id, body });
@@ -437,16 +656,31 @@ function IssueDetailView() {
           </div>
         </div>
 
-        <aside data-mobile-hide className="shrink-0 border-t px-4 py-4 lg:w-72 lg:border-t-0 lg:border-l" aria-label="Properties">
-          {properties}
-        </aside>
+        {!mobile && (
+          <aside
+            className="w-70 shrink-0 border-l border-border px-4 pt-6 pb-16 max-lg:w-full max-lg:border-t max-lg:border-l-0"
+            aria-label="Properties"
+          >
+            {properties}
+          </aside>
+        )}
       </div>
-      <Sheet open={propertiesOpen} onOpenChange={setPropertiesOpen}>
-        <SheetContent side="bottom" className="properties-sheet">
-          <SheetHeader className="p-0 pr-10 pb-3"><SheetTitle>Issue properties</SheetTitle></SheetHeader>
-          {properties}
-        </SheetContent>
-      </Sheet>
+      <CloseParentDialog
+        issueKey={data.key}
+        closing={closing}
+        open={openChildren}
+        onCancel={() => setClosing(null)}
+        onConfirm={(status) => {
+          setClosing(null);
+          void set({ status, closeWithOpenChildren: true });
+        }}
+      />
+      <DeleteForeverDialog
+        target={{ kind: 'issue', id: issue._id }}
+        open={deleting}
+        onOpenChange={setDeleting}
+        onDeleted={() => navigate(back)}
+      />
       {running && (
         <SummonDialog
           issueId={issue._id}
@@ -469,5 +703,59 @@ function IssueDetailView() {
         }
       />
     </div>
+  );
+}
+
+/** One line of activity (spec 7): 13 text-2 with an Avatar xs. */
+function ActivityLine({ avatar, children }: { avatar: ReactNode; children: ReactNode }) {
+  return (
+    <li className="flex min-h-6 items-start gap-2 text-sm text-muted-foreground">
+      <span className="mt-0.5 flex shrink-0">{avatar}</span>
+      <span className="min-w-0">{children}</span>
+    </li>
+  );
+}
+
+/** A linked service in place of an avatar: a 16 px round with its icon. */
+function ServiceMark({ icon }: { icon: ReactNode }) {
+  return (
+    <span
+      aria-hidden
+      className="flex size-4 items-center justify-center rounded-full bg-fill-selected text-faint-foreground"
+    >
+      {icon}
+    </span>
+  );
+}
+
+/** The record page's "⋯" (spec 3.5): one menu, a sheet on a phone when it runs long. */
+function MoreMenu({ items }: { items: MenuItemSpec[] }) {
+  const asSheet = useMenuAsSheet(items);
+  const [sheet, setSheet] = useState(false);
+  // Not wrapped in a Hint here: the trigger is also DropdownMenuTrigger's render, and a Hint inside it eats the menu.
+  const trigger = (
+    <Button
+      variant="ghost"
+      size="icon-sm"
+      aria-label="More actions"
+      onClick={asSheet ? () => setSheet(true) : undefined}
+    >
+      <Ellipsis aria-hidden />
+    </Button>
+  );
+  if (asSheet)
+    return (
+      <>
+        <Hint label="More actions">{trigger}</Hint>
+        <MenuSheet items={items} open={sheet} onOpenChange={setSheet} />
+      </>
+    );
+  return (
+    <DropdownMenu>
+      <Hint label="More actions">
+        <DropdownMenuTrigger render={trigger} />
+      </Hint>
+      <MenuPopup items={items} width="md" />
+    </DropdownMenu>
   );
 }

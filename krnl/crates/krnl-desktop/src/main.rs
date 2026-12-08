@@ -40,12 +40,15 @@ mod remote_homes;
 mod save_file;
 mod startup;
 mod update;
+mod window_drag;
 mod window_theme;
 
 // The window serves exactly one person, the one whose profile this is: a core that signs others in
 // is for the side-by-side check only (krnl-api's `test-identities` feature).
 const _: () =
     assert!(!krnl_api::SERVES_TEST_PEOPLE, "krnl-desktop must not be built with krnl-api's test-identities feature");
+// GitHub's requests go to github.com, never to a local stand-in.
+const _: () = assert!(!krnl_api::GITHUB_STUB, "krnl-desktop must not be built with krnl-api's github-stub feature");
 
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -142,9 +145,10 @@ fn os_name() -> String {
     user
 }
 
-/// The launch token and window label, injected before any page script on this origin.
+/// The launch token, window label and platform, injected before any page script on this origin. The platform
+/// tells the page whether it draws under a Mac's traffic lights (window_drag.rs).
 fn token_script(origin: &str, token: &str, name: &str, window_label: &str) -> String {
-    let local = serde_json::json!({ "token": token, "name": name, "windowLabel": window_label });
+    let local = serde_json::json!({ "token": token, "name": name, "windowLabel": window_label, "platform": window_drag::PLATFORM });
     format!("if (window.location.origin === {}) {{ Object.defineProperty(window, '__KRNL_LOCAL__', {{ value: Object.freeze({local}), configurable: false }}); }}", serde_json::to_string(origin).unwrap())
 }
 
@@ -168,10 +172,23 @@ impl Windows {
         let (windows, opener) = (self.clone(), app.clone());
         let allowed = self.origin.clone();
         let started = self.started;
-        WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+        let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
             .title("KRNL OS")
             .inner_size(1280.0, 820.0)
             .min_inner_size(380.0, 560.0)
+            // The chrome colour, so the native strip and a resize never flash white before the page paints. The
+            // page keeps it in step with its own theme (hub/src/shell/desktopWindow.ts).
+            .background_color(window_drag::chrome(system_is_dark()));
+        // On a Mac the page draws its own title bar under the traffic lights (spec 4.1).
+        #[cfg(target_os = "macos")]
+        let builder = {
+            let (x, y) = window_drag::TRAFFIC_LIGHTS;
+            builder
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true)
+                .traffic_light_position(tauri::LogicalPosition::new(x, y))
+        };
+        builder
             .initialization_script(&script)
             .initialization_script(navigation::link_script(&self.origin))
             // The window stays on the core. A link elsewhere is not followed inside it, so no other
@@ -236,6 +253,15 @@ impl Windows {
             Err(error) => tracing::warn!(%error, "could not open another window"),
         }
     }
+}
+
+/// Whether the system is in dark mode now, for the window's first ground. The page's own theme takes over once it
+/// loads. Elsewhere than a Mac the window keeps its decorations, so dark is the safer guess.
+fn system_is_dark() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::prefers_dark();
+    #[cfg(not(target_os = "macos"))]
+    return true;
 }
 
 fn window_url(origin: &str, path: &str) -> Option<tauri::Url> {
@@ -342,7 +368,7 @@ async fn listen(db: &Path) -> Result<(tokio::net::TcpListener, u16), Failure> {
 }
 
 /// Open a fixed GitHub destination in the system browser.
-fn open_github_browser(url: &'static str) -> bool {
+fn open_github_browser(url: &str) -> bool {
     open_in_browser(url)
 }
 
@@ -396,6 +422,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     if let Err(error) = window_theme::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable the native window theme");
     }
+    if let Err(error) = window_drag::allow(&handle, &origin) {
+        tracing::warn!(%error, "could not enable moving the window by its title row");
+    }
     if let Err(error) = save_file::install(&handle, &origin) {
         tracing::warn!(%error, "could not enable saving files");
     }
@@ -408,8 +437,15 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     // make is bound to this address (D7).
     app.set_mcp_origin(&origin);
     native_auth::install(&mut app);
+    // A release build always has the Client ID (the release workflow refuses a tag without it). A
+    // build made here may not: then the dialog offers only a personal access token, and says why.
+    let client_id = option_env!("KRNL_GITHUB_APP_CLIENT_ID").filter(|id| !id.trim().is_empty());
+    if client_id.is_none() {
+        tracing::warn!("built without KRNL_GITHUB_APP_CLIENT_ID: GitHub sign-in offers a personal access token only");
+    }
     app.install_github_device(
-        option_env!("KRNL_GITHUB_APP_CLIENT_ID"),
+        client_id,
+        option_env!("KRNL_GITHUB_APP_SLUG"),
         krnl_keys::GitHubEntry::new(&profile, &db),
         open_github_browser,
     );
@@ -451,6 +487,7 @@ fn main() -> Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             remote_homes::remote_home_save,
+            remote_homes::remote_home_redeem,
             remote_homes::remote_home_forget,
             remote_homes::remote_home_status,
             remote_homes::remote_home_probe,
@@ -463,10 +500,21 @@ fn main() -> Result<()> {
             remote_homes::remote_home_socket_close,
             save_file::save_core_file,
         ])
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                remote_homes::page_gone(window.app_handle(), window.label());
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Destroyed => {
+                if let Some(app) = window.app_handle().try_state::<Arc<App>>() {
+                    app.github_window_focus(window.label(), false);
+                }
+                remote_homes::page_gone(window.app_handle(), window.label())
             }
+            // The GitHub poller pauses while no window of the app has been in front for long. Each window says
+            // so for itself, so the order the system sends focus and blur in does not matter.
+            tauri::WindowEvent::Focused(focused) => {
+                if let Some(app) = window.app_handle().try_state::<Arc<App>>() {
+                    app.github_window_focus(window.label(), *focused);
+                }
+            }
+            _ => {}
         })
         .setup(move |tauri_app| {
             // Never an error back to Tauri: it would panic, and the app would vanish without a word.
@@ -485,6 +533,14 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use startup::notice;
+
+    #[test]
+    fn the_launch_script_names_the_platform_and_runs_only_on_the_core() {
+        let script = token_script("http://127.0.0.1:4321", "tok", "Maya", "main-0");
+        assert!(script.starts_with(r#"if (window.location.origin === "http://127.0.0.1:4321")"#));
+        assert!(script.contains(&format!(r#""platform":"{}""#, window_drag::PLATFORM)));
+        assert!(script.contains(r#""windowLabel":"main-0""#));
+    }
 
     #[test]
     fn mcp_handoff_window_navigation_stays_on_the_core() {

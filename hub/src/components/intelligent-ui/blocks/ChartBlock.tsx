@@ -62,13 +62,10 @@ function Line({ data }: { data: ChartData }) {
           <path d={d} fill="none" style={{ stroke: SERIES[0] }} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
         </svg>
         {data.series.map((p, i) => (
-          <button
+          <div
             key={p.key}
-            type="button"
-            tabIndex={-1}
-            aria-label={`${p.label}: ${p.formatted}`}
+            data-chart-point
             onMouseEnter={() => setHover(i)}
-            onFocus={() => setHover(i)}
             className="absolute top-0 flex h-full -translate-x-1/2 justify-center"
             style={{ left: `${x(i)}%`, width: `${Math.max(8, 100 / Math.max(n, 1))}%` }}
           >
@@ -76,7 +73,7 @@ function Line({ data }: { data: ChartData }) {
               className={cn('absolute size-2 -translate-y-1/2 rounded-full ring-2 ring-card transition-opacity', i === shown ? 'opacity-100' : 'opacity-0')}
               style={{ top: `${y(p.value)}%`, background: SERIES[0] }}
             />
-          </button>
+          </div>
         ))}
       </div>
       <div className="flex justify-between gap-1 font-mono text-2xs text-muted-foreground">

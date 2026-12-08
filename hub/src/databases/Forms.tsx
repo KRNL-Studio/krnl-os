@@ -7,6 +7,7 @@ import type { FormField } from '../../convex/databaseForms';
 import { automatic, type Values } from '../../shared/databases';
 import { FORM_DAILY_DEFAULT, FORM_DAILY_MAX } from '../../shared/databaseFormHtml';
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -53,7 +54,7 @@ export function Forms({
   return (
     <>
       {controlledOpen === undefined && (
-        <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+        <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>
           Forms
         </Button>
       )}
@@ -155,12 +156,10 @@ function FormBuilder({
                   />
                   <div className="flex flex-wrap items-center gap-2">
                     <label className="mr-auto flex min-h-8 items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        className="db-check"
+                      <Checkbox
                         checked={f.required}
-                        onChange={(e) =>
-                          setFields(fields.map((x, j) => (j === i ? { ...x, required: e.target.checked } : x)))
+                        onCheckedChange={(checked) =>
+                          setFields(fields.map((x, j) => (j === i ? { ...x, required: checked } : x)))
                         }
                       />
                       Required
@@ -299,7 +298,7 @@ function FormBuilder({
             <Button
               disabled={busy}
               size="sm"
-              variant="outline"
+              variant="secondary"
               onClick={() =>
                 void run(() => publish({ databaseId: database._id, formId: form._id, enabled: !form.enabled }))
               }

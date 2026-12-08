@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { checkReleaseVersion } from './check-release-version.mjs';
+import { checkGitHubApp, checkReleaseVersion } from './check-release-version.mjs';
 
 const repo = new URL('../../', import.meta.url);
 const read = (path) => readFileSync(new URL(path, repo), 'utf8');
@@ -11,6 +11,17 @@ test('the checkout agrees, with or without either release tag', () => {
   const version = checkReleaseVersion(read);
   assert.equal(checkReleaseVersion(read, `app-v${version}`), version);
   assert.equal(checkReleaseVersion(read, `krnld-v${version}`), version);
+});
+
+test('a desktop release tag needs the GitHub App Client ID, and nothing else does', () => {
+  for (const missing of [undefined, '', '  ', 'Iv23 li', 'Iv23li"']) {
+    assert.throws(() => checkGitHubApp('app-v1.2.3', missing), /KRNL_GITHUB_APP_CLIENT_ID/);
+  }
+  assert.throws(() => checkGitHubApp('app-v1.2.3', 'Iv23liAbC', 'Atlas KRNL'), /KRNL_GITHUB_APP_SLUG/);
+  checkGitHubApp('app-v1.2.3', 'Iv23liAbC');
+  checkGitHubApp('app-v1.2.3', 'Iv1.0a1b2c', 'atlas-krnl');
+  // Pull requests, manual runs and the runner's own tags build without it.
+  for (const tag of [undefined, '', 'krnld-v1.2.3']) checkGitHubApp(tag, '');
 });
 
 test('wrong, prefixed and prerelease tag versions fail', () => {

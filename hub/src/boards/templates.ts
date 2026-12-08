@@ -86,7 +86,7 @@ export const BOARD_TEMPLATES: BoardTemplate[] = [
   {
     id: 'retrospective',
     name: 'Retrospective',
-    description: 'What went well, what to improve and what to try next, with the actions it ends in.',
+    description: 'Went well, to improve, to try next',
     make: (name) => {
       const columns = [
         ['Went well', 'sage', ['What helped us most?', 'Who should we thank?']],
@@ -107,7 +107,7 @@ export const BOARD_TEMPLATES: BoardTemplate[] = [
   {
     id: 'plan',
     name: 'Project plan',
-    description: 'A goal, the milestones that reach it with their tasks, the launch they lead to, and the risks.',
+    description: 'A goal, its milestones, launch and risks',
     make: (name) => {
       const goal = card(440, 0, 300, [text('headline', 'Goal'), text('text', 'What does done look like?')], 'butter');
       const milestones = [1, 2, 3].map((n, i) =>
@@ -128,7 +128,7 @@ export const BOARD_TEMPLATES: BoardTemplate[] = [
   {
     id: 'decision',
     name: 'Decision flow',
-    description: 'A question, the answers it can take, and where each one leads.',
+    description: 'A question and where each answer leads',
     make: (name) => {
       const start = shape('ellipse', 10, 0, 'Start');
       const question = shape('diamond', 0, 220, 'Is it ready?', 'butter');

@@ -1,6 +1,20 @@
-import { Circle, CircleCheck, CircleDashed, CircleDot, CircleSlash, CircleEllipsis, Inbox, SignalHigh, SignalLow, SignalMedium, AlertOctagon, Minus } from 'lucide-react';
+import {
+  Circle,
+  CircleCheck,
+  CircleDashed,
+  CircleDot,
+  CircleSlash,
+  CircleEllipsis,
+  Inbox,
+  SignalHigh,
+  SignalLow,
+  SignalMedium,
+  AlertOctagon,
+  Minus,
+} from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
+import { PriorityGlyph, StatusGlyph } from '@/components/StatusGlyph';
 
 export const STATUSES = ['triage', 'backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 export type Status = (typeof STATUSES)[number];
@@ -33,9 +47,9 @@ export function StatusPill({ status, className }: { status: Status; className?: 
   );
 }
 
+/** A status as its 14 px glyph (spec 3.15): the hue lives only inside the glyph. */
 export function StatusIcon({ status, className }: { status: Status; className?: string }) {
-  const s = STATUS[status];
-  return <s.icon className={cn('size-4 shrink-0', s.className, className)} aria-label={s.label} role="img" />;
+  return <StatusGlyph s={status} label={STATUS[status].label} className={className} />;
 }
 
 /** A stored priority as a known level. Anything else (written before the server refused bad values) shows as none. */
@@ -43,23 +57,33 @@ export function priorityOf(priority: number): number {
   return Number.isInteger(priority) && priority >= 0 && priority < PRIORITIES.length ? priority : 0;
 }
 
+/** A priority as its 14 px glyph: three bars, or the urgent square. */
 export function PriorityIcon({ priority, className }: { priority: number; className?: string }) {
-  const p = PRIORITIES[priorityOf(priority)];
-  return <p.icon className={cn('size-4 shrink-0', p.className, className)} aria-label={p.label} role="img" />;
+  return <PriorityGlyph p={priorityOf(priority)} className={className} />;
 }
 
 /** A calendar day as YYYY-MM-DD in the viewer's own zone (toISOString would give the UTC day). */
-const localDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const localDay = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
-/** "Today", "Tomorrow", "Mon 22 Sep" and overdue in red. */
+/** "Today", "Tomorrow", "22 Sep" in the viewer's own order, and overdue in red. */
 export function DueLabel({ date, done }: { date: string; done?: boolean }) {
   const now = new Date();
   const t = localDay(now);
   const tomorrow = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1));
   const overdue = !done && date < t;
   const d = new Date(date + 'T00:00:00');
-  const label = date === t ? 'Today' : date === tomorrow ? 'Tomorrow' : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
-  return <span className={cn('text-xs', overdue ? 'font-medium text-danger-fg' : 'text-muted-foreground')}>{overdue ? `Overdue · ${label}` : label}</span>;
+  const label =
+    date === t
+      ? 'Today'
+      : date === tomorrow
+        ? 'Tomorrow'
+        : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  return (
+    <span className={cn('text-xs whitespace-nowrap', overdue ? 'text-danger-fg' : 'text-subtle-foreground')}>
+      {overdue ? `Overdue · ${label}` : label}
+    </span>
+  );
 }
 
 /** The server refuses longer labels, or more of them (convex/issues.ts). */

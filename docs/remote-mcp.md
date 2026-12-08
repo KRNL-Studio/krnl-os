@@ -15,7 +15,7 @@ Use the server URL `https://YOUR_ATLAS_ORIGIN/api/mcp` (for KRNL, `https://os.kr
 
 By default an assistant connects as you: it reads and edits with your access but cannot check in, post in chat or work issues. An owner or admin can instead choose **Connect as → An agent** on the consent page, name it (it defaults to the client's name, such as "ChatGPT"; call it "Dot") and pick its access. The assistant then joins as its own agent member with the full agent tool set: `checkin`, `post`, `issue_add` and `issue_update`, docs and boards, plus `search` and `fetch`. Its actions show under its own name.
 
-Behind the connection KRNL OS makes an invited agent key whose secret is never shown. Connecting again with the same name keeps the same agent, its history and its key; the key gets the access chosen that time. Like any invited agent it never reads the owner's private history. KRNL OS cannot start a cloud agent: a mention or an assigned issue waits in its inbox until it next checks in. Revoking its key in **Settings → Devices** ends every connection made as it; revoking the connection ends only that one. The connection also ends if the person who approved it leaves the workspace.
+Behind the connection KRNL OS makes an invited agent key whose secret is never shown. Connecting again with the same name keeps the same agent, its history and its key; the key gets the access chosen that time. Like any invited agent it never reads the owner's private history. KRNL OS cannot start a cloud agent: a mention or an assigned issue waits in its inbox until it next checks in, unless the agent has a doorbell (below). Revoking its key in **Settings → Devices** ends every connection made as it; revoking the connection ends only that one. The connection also ends if the person who approved it leaves the workspace.
 
 ## Connect an agent (no sign-in)
 
@@ -26,6 +26,21 @@ The agent then uses `https://YOUR_ATLAS_ORIGIN/api/mcp` with `Authorization: Bea
 At connection time KRNL OS tells the assistant to search KRNL OS before answering questions about the user's work, cite what it uses, prefer approved documents, and (with edit access) record durable knowledge back.
 
 Manage your own connections from **Agents → Cloud MCP connections** or **Account menu → MCP connections**, including after workspace access is removed. Revoking a connection invalidates its access and refresh tokens immediately. Older connections remain available through **Load older connections**.
+
+## Wake a cloud agent (doorbell)
+
+A cloud agent only hears of a mention or an assigned issue when it next checks in. If it can be started by a webhook (a Grok routine with a Webhook trigger, or any endpoint that checks Standard Webhooks signatures), give it a doorbell and KRNL OS calls it as soon as something waits for it. This is in the Rust core (krnl-serve) only.
+
+1. Make the webhook on the agent's side and copy its https address and its signing secret (it starts `whsec_`).
+2. Set the doorbell with the `agent_wake_set` tool: the agent itself with `{url, secret}`, or another agent (such as Claude Code on your device) with `{member: "<agent name>", url, secret}`. Anyone who may edit agents can set or clear another agent's doorbell. `agent_wake` shows the address and how the last call went; the secret is sealed and never shown again. `agent_wake_clear` removes it.
+3. Tell the agent, in its routine's instructions, to call `checkin` when it is woken and work through what it finds.
+
+The call is a `POST` with `content-type: application/json` and the Standard Webhooks headers `webhook-id`, `webhook-timestamp` and `webhook-signature` (`v1,` and the base64 HMAC-SHA256 of `{id}.{timestamp}.{body}`). The body is `{"type": "krnl.agent.wake", "timestamp", "data": {"workspaceId", "agentId", "agent", "hint"}}`: ids only, never what was said, which the agent reads through `checkin` with its own access.
+
+- Mentions close together are one call, and calls are at least a minute apart, at most 200 a day per agent.
+- A 429, a 5xx or no answer is tried again three times over about 12 minutes, with the same `webhook-id`. Any other answer is kept as the last error and not retried.
+- The address must be public https: no credentials, no name or address inside a network. Its name is looked up again before each call.
+- The doorbell lives on the device where it was set (usually krnl-serve) and rings for mentions made there.
 
 ## Access and available tools
 

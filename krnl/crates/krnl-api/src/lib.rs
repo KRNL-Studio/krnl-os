@@ -56,6 +56,9 @@ pub use rpc::Identity;
 /// Only for the side-by-side check: krnl-serve built with `--features test-identities`. The desktop
 /// app never is: krnl-desktop fails to compile if it is on. Nothing at run time can turn it on.
 pub const SERVES_TEST_PEOPLE: bool = cfg!(feature = "test-identities");
+/// Whether this build can send GitHub's requests to a local stand-in (the `github-stub` feature). The
+/// desktop app refuses to compile with it.
+pub const GITHUB_STUB: bool = cfg!(feature = "github-stub");
 
 const PERSON: &str = "x-krnl-person";
 
@@ -373,6 +376,12 @@ impl App {
                 tracing::error!("[auth] browser sessions could not be read back, so none is kept: {e:#}");
             }
         }
+        // A token core's device tokens (remote_auth/invites.rs): read back, or none signs in.
+        if self.remote_auth.mode() == remote_auth::AuthMode::Token {
+            if let Err(e) = self.remote_auth.invites.attach(&self.store, !self.read_only()) {
+                tracing::error!("[auth] device tokens could not be read back, so none signs in: {e:#}");
+            }
+        }
     }
 
     /// Answer browsers at `cors`'s origins. Install before sharing or serving this App.
@@ -420,16 +429,39 @@ impl App {
         self.native_auth = native_auth::NativeAuth::with_verifier(verifier);
     }
 
-    /// Enable native GitHub sign-in for this locked local profile. Only the desktop shell calls this.
+    /// Enable native GitHub for this locked local profile. Only the desktop shell calls this. A personal
+    /// access token always works; Device Flow on KRNL OS's App also needs the App's public Client ID
+    /// (and its slug, when it is not `atlas-krnl`), which a release build is given at compile time.
     pub fn install_github_device(
         &mut self,
         public_client_id: Option<&str>,
+        app_slug: Option<&str>,
         entry: krnl_keys::GitHubEntry,
-        open_browser: fn(&'static str) -> bool,
+        open_browser: fn(&str) -> bool,
     ) {
         self.github_desktop = true;
         self.github_device =
-            public_client_id.and_then(|id| functions::github_device::Device::new(id, entry, open_browser));
+            Some(functions::github_device::Device::new(public_client_id, app_slug, entry, open_browser));
+    }
+
+    /// The desktop's GitHub against a local stand-in at `base`, with its credential kept in memory: for
+    /// checking the GitHub dialog in a browser (`krnl-serve --github-stub`). `client_id` None checks a build
+    /// made without the App's Client ID.
+    #[cfg(feature = "github-stub")]
+    pub fn install_github_stub(&mut self, base: &str, client_id: Option<&str>) -> anyhow::Result<()> {
+        self.outbound.stub_github(base)?;
+        self.github_desktop = true;
+        let keychain = functions::github_device::MemoryKeychain::default();
+        self.github_device = Some(functions::github_device::Device::new(client_id, None, keychain, |_| true));
+        Ok(())
+    }
+
+    /// A desktop window (`label`) gained focus (`true`), or lost it or closed. The GitHub poller stops after a
+    /// while with no window in front and catches up when one is back (`functions::github_poll`).
+    pub fn github_window_focus(&self, label: &str, focused: bool) {
+        if let Some(device) = &self.github_device {
+            device.poll.focus(label, focused, functions::now_ms());
+        }
     }
 
     /// Install the shell's way to show one of this core's pages, named by its relative URL, in the app's
@@ -1213,6 +1245,16 @@ pub fn router(app: Arc<App>) -> Router {
             .route(session::SESSION, any(session::session))
             .route(session::TOKEN, post(session::token))
             .route(session::SIGN_OUT, post(session::sign_out));
+        if app.remote_auth.mode() == remote_auth::AuthMode::Token {
+            use remote_auth::invites;
+            routes = routes
+                .route(invites::PAGE, get(invites::page))
+                .route(invites::REDEEM, any(invites::redeem))
+                .route(invites::ADMIN_INVITES, any(invites::admin_invites))
+                .route(&format!("{}/{{id}}", invites::ADMIN_INVITES), any(invites::admin_invite))
+                .route(invites::ADMIN_DEVICES, any(invites::admin_devices))
+                .route(&format!("{}/{{id}}", invites::ADMIN_DEVICES), any(invites::admin_device));
+        }
     }
     // Outermost last: request ids, CORS (so a preflight is answered as it is), the host check, the hosted
     // sign-in, the writer fence, then the path normalization the routes see.
@@ -1271,6 +1313,7 @@ pub fn serve_on_until(
     app.port.set(port).ok();
     scheduler::start(&app);
     storage::start_offloader(&app);
+    functions::github_poll::start(&app);
     let router = router(app.clone());
     let stopping = async move {
         tokio::select! {
