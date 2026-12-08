@@ -14,6 +14,7 @@ import { OptionSelect } from '@/components/OptionSelect';
 import { cn } from '@/lib/utils';
 import type { HomeEnv } from './connection';
 import { normalizeEndpoint } from './endpoint';
+import { deviceName, parseInvite } from './invite';
 import { testConnection, type ProbeResult } from './probe';
 import type { HomeRegistry, NewHome } from './registry';
 import type { WorkspaceHome } from './types';
@@ -69,6 +70,8 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
   };
 
   const needsToken = authMode === 'token';
+  // The token field also takes an invite, as a link or a code: it is traded for this device's own token.
+  const invite = needsToken ? parseInvite(token) : null;
   const checkUrl = () => {
     const r = normalizeEndpoint(endpoint);
     setUrlError(r.ok ? null : r.error);
@@ -82,11 +85,16 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
     setTesting(true);
     setProbe(null);
     const result = await testConnection(
-      { endpointUrl: r.url, token: needsToken ? token : undefined },
+      { endpointUrl: r.url, token: needsToken && !invite ? token : undefined },
       { bridge: env.bridge },
     );
     if (run !== probeRun.current) return;
-    setProbe(result);
+    // An invite works once, so the test does not spend it: it is used when the home is added.
+    setProbe(
+      result.ok && invite
+        ? { ok: true, message: 'Connected. The server is up. The invite is used when you add the home.' }
+        : result,
+    );
     setTesting(false);
   };
 
@@ -94,14 +102,20 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
     e.preventDefault();
     setError(null);
     if (!checkUrl().ok) return;
-    if (needsToken && !token.trim()) return setError('Paste the bearer token for this server.');
+    if (needsToken && !token.trim()) return setError('Paste an invite or the bearer token for this server.');
+    const url = normalizeEndpoint(endpoint);
+    if (invite?.origin && url.ok && invite.origin !== url.url)
+      return setError(`This invite is for ${invite.origin}, not this server.`);
     setBusy(true);
     // The token is kept before the home is listed, so no window ever opens a home with no token behind it,
     // and a token whose home could not be listed is forgotten again.
     let saved: WorkspaceHome | null = null;
     try {
       const home = registry.draft({ name, hostType, endpointUrl: endpoint, authMode });
-      if (needsToken) {
+      if (invite) {
+        await env.vault.redeem(home, invite.code, deviceName());
+        saved = home;
+      } else if (needsToken) {
         await env.vault.save(home, token);
         saved = home;
       }
@@ -168,7 +182,12 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
             id="home-url"
             value={endpoint}
             onChange={(e) => {
-              setEndpoint(e.target.value);
+              // An invite link pasted here: its server goes here, and the link to the invite field.
+              const pasted = parseInvite(e.target.value);
+              if (pasted?.origin && needsToken) {
+                setEndpoint(pasted.origin);
+                setToken(e.target.value.trim());
+              } else setEndpoint(e.target.value);
               setUrlError(null);
               forgetProbe();
             }}
@@ -189,21 +208,29 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded }: Omit<Props, 'open
         </div>
         {needsToken && (
           <div className="grid gap-1.5">
-            <Label htmlFor="home-token">Token</Label>
+            <Label htmlFor="home-token">Invite or token</Label>
             <Input
               id="home-token"
               type="password"
               value={token}
               onChange={(e) => {
-                setToken(e.target.value);
+                const next = e.target.value;
+                setToken(next);
+                // An invite link names its server: fill the address in if it is empty.
+                const pasted = parseInvite(next);
+                if (pasted?.origin && !endpoint.trim()) setEndpoint(pasted.origin);
                 forgetProbe();
               }}
-              placeholder="The server's bearer token"
+              placeholder="An invite link or code, or a bearer token"
               autoComplete="off"
               spellCheck={false}
               className="font-mono placeholder:font-sans"
             />
-            <p className="text-xs text-subtle-foreground">Kept in your system keychain, never in the app’s storage.</p>
+            <p className="text-xs text-subtle-foreground" data-testid="home-token-hint">
+              {invite
+                ? 'An invite works once. This device gets a token of its own, kept in your system keychain.'
+                : 'Kept in your system keychain, never in the app’s storage.'}
+            </p>
           </div>
         )}
         <div className="flex items-center gap-3">

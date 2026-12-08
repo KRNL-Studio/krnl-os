@@ -2415,6 +2415,16 @@ async fn a_snapshot_leaves_the_browser_sessions_behind() {
     let app = core_at(&dir, RemoteAuth::tokens(&tokens_json(), None).unwrap());
     let (_, got, _) = raw(&app, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
     assert!(cookie_pair(&got, "__Host-krnl_session").is_some());
+    // Nor the invites and device tokens of a token core (invites.rs): they let devices in to this server.
+    let alice = bearer(ALICE);
+    let invite =
+        ask(&app, Method::POST, "/api/admin/invites", &[("authorization", &alice)], json!({ "id": "cy" })).await;
+    assert_eq!(invite.status, StatusCode::OK, "{}", invite.body);
+    let redeemed =
+        ask(&app, Method::POST, "/api/invites/redeem", &[], json!({ "code": invite.body["code"], "device": "d" }))
+            .await;
+    assert_eq!(redeemed.status, StatusCode::OK, "{}", redeemed.body);
+    ask(&app, Method::POST, "/api/admin/invites", &[("authorization", &alice)], json!({ "id": "dee" })).await;
     let out = dir.join("out.krnl");
     crate::snapshot::export(&dir.join("krnl.db"), &[4u8; 32], &out, Default::default()).unwrap();
     let into = new_dir("snapshot-sessions-into").join("krnl.db");
@@ -2423,7 +2433,8 @@ async fn a_snapshot_leaves_the_browser_sessions_behind() {
     let tables: i64 = store
         .read(|r| {
             Ok(r.conn().query_row(
-                "select count(*) from sqlite_master where name in ('browserSessions', 'browserSessionKey')",
+                "select count(*) from sqlite_master
+                 where name in ('browserSessions', 'browserSessionKey', 'remoteInvites', 'deviceTokens')",
                 [],
                 |r| r.get(0),
             )?)
