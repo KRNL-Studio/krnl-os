@@ -58,9 +58,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Releases sign in to GitHub with KRNL OS's own OAuth App, whose Client ID is built in
-  # (krnl-api's DEFAULT_CLIENT_ID). They never read a KRNL_GITHUB_APP_CLIENT_ID variable, so a
-  # leftover one cannot swap the app (krnl/tools/check-release-version.test.mjs, docs/github.md).
+  # Public Client ID from the KRNL OS GitHub App registration (a repository variable). An app-v tag
+  # fails at "Check the release versions" without it (krnl/tools/check-release-version.mjs); other
+  # runs build without it, and their app offers only a personal access token (docs/github.md).
+  KRNL_GITHUB_APP_CLIENT_ID: ${{ vars.KRNL_GITHUB_APP_CLIENT_ID }}
   # The App's slug, from its github.com/apps/ URL. Unset means atlas-krnl.
   KRNL_GITHUB_APP_SLUG: ${{ vars.KRNL_GITHUB_APP_SLUG }}
   # Tauri's bundler, at the version matching the tauri crate's 2.12 line in krnl/Cargo.lock.

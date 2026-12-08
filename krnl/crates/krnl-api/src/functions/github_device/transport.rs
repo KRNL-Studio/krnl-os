@@ -26,9 +26,7 @@ impl OAuth {
     pub(super) fn pair(self) -> AppResult<Pair> {
         let response = self.0;
         let read = || {
-            // `ghu_` from a GitHub App, `gho_` from an OAuth App (KRNL OS's own).
-            let full = response["access_token"].as_str()?;
-            let (prefix, access) = ["ghu_", "gho_"].into_iter().find_map(|p| Some((p, full.strip_prefix(p)?)))?;
+            let access = response["access_token"].as_str()?.strip_prefix("ghu_")?;
             let refresh = response["refresh_token"].as_str()?.strip_prefix("ghr_")?;
             let valid =
                 |s: &str| !s.is_empty() && s.len() <= 512 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
@@ -42,7 +40,7 @@ impl OAuth {
                 return None;
             }
             Some(Pair {
-                access: format!("{prefix}{access}"),
+                access: format!("ghu_{access}"),
                 access_until: at + access_for,
                 refresh: format!("ghr_{refresh}"),
                 refresh_until: at + refresh_for,

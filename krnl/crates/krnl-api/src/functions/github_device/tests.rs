@@ -333,7 +333,7 @@ fn restart_reopens_only_the_confirmed_pair_and_disconnect_removes_it() {
     f.open();
     assert_eq!(
         f.cmd(Command::Status).unwrap(),
-        json!({ "state": "connected", "login": "user-name", "via": "app", "appSignIn": true, "appInstall": true })
+        json!({ "state": "connected", "login": "user-name", "via": "app", "appSignIn": true })
     );
     f.device()
         .with_credential(&f.ctx(), &f.project, |credential, _| {
@@ -796,10 +796,10 @@ fn a_malformed_app_slug_keeps_one_click_sign_in_with_the_default_install_link() 
     let default = format!("https://github.com/apps/{DEFAULT_APP_SLUG}/installations/new");
     for slug in [None, Some(""), Some("Not A Slug"), Some("../evil")] {
         let app = AppSignIn::new(Some("Iv23liClientId"), slug).expect("the Client ID still signs in");
-        assert_eq!(app.install_url.as_deref(), Some(default.as_str()), "{slug:?}");
+        assert_eq!(app.install_url, default, "{slug:?}");
     }
     let own = AppSignIn::new(Some("Iv23liClientId"), Some("my-krnl")).unwrap();
-    assert_eq!(own.install_url.as_deref(), Some("https://github.com/apps/my-krnl/installations/new"));
+    assert_eq!(own.install_url, "https://github.com/apps/my-krnl/installations/new");
     assert!(AppSignIn::new(None, Some("my-krnl")).is_none());
 }
 
@@ -929,91 +929,4 @@ fn a_record_saved_before_tokens_existed_still_reads_as_an_app_sign_in() {
     assert_eq!((status["state"].as_str(), status["appSignIn"].as_bool()), (Some("reconnect"), Some(false)));
     let refused = f.device().with_credential(&f.ctx(), &f.project, |_, _| Ok(()));
     assert_eq!(error_code(refused.unwrap_err()), "github_reconnect");
-}
-
-/* ------------------------------------------------------------ KRNL OS's own OAuth App */
-
-const OAUTH_CLIENT: &str = "Ov23TestClient";
-
-#[test]
-fn the_desktop_signs_in_with_krnl_os_oauth_app_unless_built_with_another() {
-    for unset in [None, Some(""), Some("  ")] {
-        assert_eq!(client_id_for(unset), DEFAULT_CLIENT_ID);
-    }
-    assert_eq!(client_id_for(Some(" Iv23liOwnApp ")), "Iv23liOwnApp");
-    let ours = AppSignIn::new(Some(DEFAULT_CLIENT_ID), None).expect("KRNL OS's own Client ID is well formed");
-    assert_eq!((ours.install_url.as_deref(), ours.scope()), (None, "repo offline_access"));
-    let older_oauth = AppSignIn::new(Some("0123456789abcdef0123"), None).unwrap();
-    assert_eq!((older_oauth.install_url.as_deref(), older_oauth.scope()), (None, "repo offline_access"));
-    for github_app in ["Iv23liClientId", "Iv1.0123456789abcdef"] {
-        let app = AppSignIn::new(Some(github_app), None).unwrap();
-        assert_eq!(app.scope(), "offline_access", "{github_app}");
-        assert!(app.install_url.is_some(), "{github_app}");
-    }
-}
-
-#[test]
-fn an_oauth_app_asks_for_repo_offers_no_install_and_reaches_repositories_as_a_token_does() {
-    let f = Fixture::built_with(Some(OAUTH_CLIENT));
-    let status = f.cmd(Command::Status).unwrap();
-    assert_eq!((&status["appSignIn"], &status["appInstall"]), (&json!(true), &json!(false)));
-    let sign_in = f.app().outbound.route(
-        Routes::new()
-            .json(CODE, code())
-            .json(TOKEN, pair("gho_secret_access", "ghr_secret_refresh"))
-            .json(ACCOUNT, json!({ "id": 47, "login": "solo" })),
-    );
-    let id = f.flow_id();
-    f.due();
-    assert_eq!(f.poll(&id)["state"], "confirm");
-    assert_eq!(f.cmd(Command::Confirm { id }).unwrap()["state"], "connected");
-    let status = f.cmd(Command::Status).unwrap();
-    assert_eq!((&status["via"], &status["appInstall"]), (&json!("app"), &json!(false)));
-    assert_eq!(sign_in.seen()[0].text(), "client_id=Ov23TestClient&scope=repo+offline_access");
-    assert!(sign_in.seen().iter().all(|req| !req.text().contains("client_secret")));
-    assert_eq!(error_code(f.cmd(Command::Install).unwrap_err()), "github_no_install");
-
-    // An OAuth App token has no installations to go through: it lists and links the account's own
-    // repositories, under the owner's negated account id, as a personal access token does.
-    let routes = f.app().outbound.route(
-        Routes::new()
-            .json(&format!("{USER_REPOS}1"), json!([owned_repo(601, "solo/notes", 47)]))
-            .json(PULLS_SOLO, json!([]))
-            .json(ISSUES_SOLO, json!([])),
-    );
-    assert_eq!(f.available(&f.project).unwrap()[0]["installationId"], -47);
-    f.link_owned(-47, 601).unwrap();
-    assert!(routes.seen().iter().all(|r| r.header_value("Authorization") == Some("Bearer gho_secret_access")));
-    assert!(routes.keys().iter().all(|k| !k.contains("/user/installations")));
-
-    // The expiring token is renewed without a client secret, and still reaches repositories as before.
-    f.needs_refresh();
-    let refresh = f.app().outbound.route(
-        Routes::new()
-            .json(TOKEN, pair("gho_rotated", "ghr_rotated"))
-            .json(ACCOUNT, json!({ "id": 47, "login": "solo" })),
-    );
-    f.device()
-        .with_credential(&f.ctx(), &f.project, |credential, _| {
-            assert_eq!((credential.token, credential.kind), ("gho_rotated", Kind::Token));
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(
-        refresh.seen()[0].text(),
-        "client_id=Ov23TestClient&grant_type=refresh_token&refresh_token=ghr_secret_refresh"
-    );
-}
-
-#[test]
-fn a_github_app_token_still_reaches_repositories_through_its_installations() {
-    let f = Fixture::new();
-    assert_eq!(f.cmd(Command::Status).unwrap()["appInstall"], true);
-    f.connect();
-    f.device()
-        .with_credential(&f.ctx(), &f.project, |credential, _| {
-            assert_eq!((credential.token, credential.kind), (ACCESS, Kind::App));
-            Ok(())
-        })
-        .unwrap();
 }

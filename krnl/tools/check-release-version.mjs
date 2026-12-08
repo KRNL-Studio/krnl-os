@@ -64,12 +64,17 @@ export function checkReleaseVersion(read, tag) {
   return version;
 }
 
-/** A desktop release (an app-v tag) signs in to GitHub with KRNL OS's own OAuth App, whose public Client ID is built
- *  in (krnl-api's DEFAULT_CLIENT_ID). The release workflow does not pass KRNL_GITHUB_APP_CLIENT_ID, so a repository
- *  variable of that name cannot replace it. Only the App slug is read from a variable, and it must be well formed.
- *  Pull requests, manual runs and local builds are not checked. */
-export function checkGitHubApp(tag, slug) {
+/** A desktop release (an app-v tag) must carry the KRNL OS GitHub App's public Client ID. Without it the app is
+ *  built with one-click GitHub sign-in quietly missing (krnl-desktop reads it at compile time). Pull requests, manual
+ *  runs and local builds go on without it: they offer only a personal access token, and say so (docs/github.md). */
+export function checkGitHubApp(tag, clientId, slug) {
   if (!tag?.startsWith('app-v')) return;
+  if (!/^[A-Za-z0-9.]+$/.test(clientId?.trim() ?? '')) {
+    throw new Error(
+      'the repository variable KRNL_GITHUB_APP_CLIENT_ID is empty or malformed: a desktop release needs the ' +
+        "KRNL OS GitHub App's public Client ID (GitHub App settings, General)",
+    );
+  }
   if (slug?.trim() && !/^[a-z0-9-]+$/.test(slug.trim())) {
     throw new Error('the repository variable KRNL_GITHUB_APP_SLUG must be the App slug from its github.com/apps/ URL');
   }
@@ -77,7 +82,7 @@ export function checkGitHubApp(tag, slug) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    checkGitHubApp(process.argv[2], process.env.KRNL_GITHUB_APP_SLUG);
+    checkGitHubApp(process.argv[2], process.env.KRNL_GITHUB_APP_CLIENT_ID, process.env.KRNL_GITHUB_APP_SLUG);
     console.log(checkReleaseVersion((path) => readFileSync(new URL(path, repo), 'utf8'), process.argv[2]));
   } catch (error) {
     console.error(`release version: ${error.message}`);

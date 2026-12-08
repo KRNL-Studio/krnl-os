@@ -255,34 +255,6 @@ function nativeCore(answers: Record<string, () => unknown>) {
   return fetcher;
 }
 
-test("a sign-in with KRNL OS's OAuth App offers nothing to install", async () => {
-  Object.defineProperty(window, '__KRNL_LOCAL__', { value: { token: 'local-launch' }, configurable: true });
-  nativeCore({ status: () => ({ state: 'connected', login: 'solo', via: 'app', appSignIn: true, appInstall: false }) });
-  backend.available.mockResolvedValue([]);
-  try {
-    await withDialog(async (host) => {
-      await shows(host, 'Signed in as @solo on this device.');
-      expect(button(host, 'Install or manage the app on GitHub')).toBeUndefined();
-    });
-  } finally {
-    backend.available.mockReset();
-  }
-});
-
-test('a sign-in with a GitHub App still offers to install it', async () => {
-  Object.defineProperty(window, '__KRNL_LOCAL__', { value: { token: 'local-launch' }, configurable: true });
-  nativeCore({ status: () => ({ state: 'connected', login: 'solo', via: 'app', appSignIn: true, appInstall: true }) });
-  backend.available.mockResolvedValue([]);
-  try {
-    await withDialog(async (host) => {
-      await shows(host, 'Signed in as @solo on this device.');
-      expect(button(host, 'Install or manage the app on GitHub')).toBeDefined();
-    });
-  } finally {
-    backend.available.mockReset();
-  }
-});
-
 const operations = (fetcher: ReturnType<typeof nativeCore>) =>
   fetcher.mock.calls.map(
     ([, init]) => (JSON.parse(init.body as string) as { command: { operation: string } }).command.operation,

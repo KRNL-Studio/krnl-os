@@ -32,7 +32,6 @@ import { MenuPopup, MenuSheet, useMenuAsSheet, type MenuItemSpec } from '@/compo
 import { PageSkeleton } from '@/components/ui/skeleton';
 import { mayDeleteForever } from '@/lib/deleteForever';
 import { copyText } from '@/lib/clipboard';
-import { looksLikeId } from '@/lib/ids';
 import { PageHeader } from '@/shell/PageHeader';
 import { NotFound } from '@/shell/NotFound';
 import { homeCrumb } from '@/shell/crumbs';
@@ -42,6 +41,7 @@ import { useSkeletonDelay } from '@/shell/QueryState';
 import { Markdown } from '@/chat/Markdown';
 import { Composer } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
+import { isIdOf } from '@/lib/ids';
 import { branchName } from '../../shared/branchName';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { SummonDialog } from '@/agents/SummonDialog';
@@ -114,7 +114,8 @@ function IssueDetailView() {
   const { projectId, issueId } = useParams();
   const w = useWorkspace();
   const entry = useProject(projectId);
-  const valid = looksLikeId(issueId);
+  // A mistyped or cut-off link, or an id of another table, is Not found with no call.
+  const valid = isIdOf(issueId, 'issues');
   const data = useQuery(api.issues.get, valid ? { issueId: issueId as Id<'issues'> } : 'skip');
   const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
   const parent = [homeCrumb(w, projectId), { label: 'Issues', to: back }];
