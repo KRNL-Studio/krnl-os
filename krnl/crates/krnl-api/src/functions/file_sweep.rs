@@ -8,7 +8,7 @@ use krnl_core::AppResult;
 use krnl_store::{kept_field, rusqlite::params, Read};
 use serde_json::{json, Value};
 
-use super::files_access::MEDIA_TABLES;
+use super::files_access::{CLAIM_TABLES, MEDIA_TABLES};
 use super::{now_ms, Job, Jobs};
 use crate::rpc::ActionCtx;
 use crate::storage::{self, ORPHAN_AFTER_MS};
@@ -22,7 +22,7 @@ const NONCE_KEPT_MS: f64 = 2.0 * 60.0 * 60_000.0;
 
 /// TS: hub/server/files.ts:236 unclaimed. On a device, also check kept claims, local arrival and bytes.
 pub(super) fn unclaimed() -> String {
-    let live = MEDIA_TABLES
+    let live = CLAIM_TABLES
         .map(|t| format!("not exists (select 1 from {t} m where m.ix_storageId_t = 4 and m.ix_storageId_v = d.id)"))
         .join(" and ");
     let [a, b, c] = MEDIA_TABLES;

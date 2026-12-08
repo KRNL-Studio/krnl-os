@@ -1,22 +1,22 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { Link, useParams } from 'react-router';
+import { useNavigate } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { FileText, Hash, LayoutDashboard, RotateCcw, Trash2, type LucideIcon } from 'lucide-react';
+import { FileText, Hash, LayoutDashboard, RotateCcw, SquareArrowOutUpRight, Trash2, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
-import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
+import { List, ListRow } from '@/components/ui/list-row';
+import { ListSkeleton } from '@/components/ui/skeleton';
+import { Empty } from '@/components/ui/empty';
+import type { MenuItemSpec } from '@/components/ui/context-menu';
 import { DeleteForeverDialog, type DeleteTarget } from '@/components/DeleteForeverDialog';
 import { mayDeleteForever } from '@/lib/deleteForever';
-import { PageHeader } from '@/shell/PageHeader';
-import { homeCrumb } from '@/shell/crumbs';
 import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { useChecked, useEscapeClears } from '@/lib/selection';
-import { SelectCheck } from '@/components/SelectionBar';
 import { ItemsBar, type Picked } from '@/components/ItemsBar';
+import { SettingsList } from '@/pages/SettingsSection';
 
 type Item = {
   target: DeleteTarget;
@@ -29,22 +29,17 @@ type Item = {
   mayDelete: boolean;
 };
 
-/** What is archived in a project (KOB-35): pages, boards and, for owners and admins, channels. Each can be restored, or deleted for good. */
-export function ProjectArchive() {
-  const { projectId } = useParams();
+/**
+ * Project settings > Archive (KOB-35): archived pages, boards and, for owners and admins, channels, as rows. Restore and
+ * Delete forever are in each row's menu, or several are ticked at once.
+ */
+export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
   const w = useWorkspace();
   const entry = useProject(projectId)!;
-  const pid = projectId as Id<'projects'>;
   const ws = w.workspace._id;
-  const base = `/w/${ws}/p/${pid}`;
-  const docs = useQuery(
-    api.docs.list,
-    entry.perms.docs !== 'none' ? { workspaceId: ws, projectId: pid, archived: true } : 'skip',
-  );
-  const boards = useQuery(
-    api.boards.archived,
-    entry.perms.boards !== 'none' ? { workspaceId: ws, projectId: pid } : 'skip',
-  );
+  const base = `/w/${ws}/p/${projectId}`;
+  const docs = useQuery(api.docs.list, entry.perms.docs !== 'none' ? { workspaceId: ws, projectId, archived: true } : 'skip');
+  const boards = useQuery(api.boards.archived, entry.perms.boards !== 'none' ? { workspaceId: ws, projectId } : 'skip');
   const channels = useQuery(api.channels.archived, isAdmin(w) ? { workspaceId: ws } : 'skip');
   const updateDoc = useMutation(api.docs.update);
   const updateBoard = useMutation(api.boards.update);
@@ -71,7 +66,7 @@ export function ProjectArchive() {
     mayDelete: b.canEdit && mayDeleteForever(w, b.createdBy),
   }));
   const channelItems: Item[] = (channels ?? [])
-    .filter((c) => c.projectId === pid)
+    .filter((c) => c.projectId === projectId)
     .map((c) => ({
       target: { kind: 'channel', id: c._id },
       name: `#${c.name}`,
@@ -79,51 +74,34 @@ export function ProjectArchive() {
       restore: () => setChannelArchived({ channelId: c._id, archived: false }),
       mayDelete: true,
     }));
-  const loading =
-    (entry.perms.docs !== 'none' && docs === undefined) || (entry.perms.boards !== 'none' && boards === undefined);
-  const nothing = !loading && !pages.length && !boardItems.length && !channelItems.length;
+  const loading = (entry.perms.docs !== 'none' && docs === undefined) || (entry.perms.boards !== 'none' && boards === undefined);
   // Ticking several, across the sections, to restore or delete them together (KOB-146).
   const all = [...pages, ...boardItems, ...channelItems].filter((i) => i.restore || i.mayDelete);
   const ids = all.map((i) => i.target.id as string);
   const { checked, toggle, clear, all: tickAll } = useChecked();
   useEscapeClears(checked.size > 0, clear);
-  const picked: Picked[] = all
-    .filter((i) => checked.has(i.target.id))
-    .map((i) => ({ kind: i.target.kind as Picked['kind'], id: i.target.id, name: i.name }));
+  const picked: Picked[] = all.filter((i) => checked.has(i.target.id)).map((i) => ({ kind: i.target.kind as Picked['kind'], id: i.target.id, name: i.name }));
   const ticks = { checked, onCheck: (id: string, range: boolean) => toggle(ids, ids.indexOf(id), range) };
 
+  if (loading) return <ListSkeleton density="default" rows={4} trailingColumns={['120px']} />;
+  if (!pages.length && !boardItems.length && !channelItems.length) return <Empty line="Nothing archived" texture={false} />;
   return (
-    <>
-      <PageHeader trail={[homeCrumb(w, pid), { label: 'Archive' }]} />
-      <div className="animate-rise mx-auto w-full max-w-3xl px-4 py-6 sm:px-6">
-        <p className="text-base text-muted-foreground">
-          What is archived in {entry.project.name}. Restore anything to put it back where it was. Deleting it forever
-          cannot be undone.
-        </p>
-        {loading && <p className="mt-8 text-base text-muted-foreground">Loading…</p>}
-        {nothing && (
-          <Card variant="padded" className="mt-6 text-base text-muted-foreground">
-            Nothing in {entry.project.name} is archived.
-          </Card>
-        )}
-        <div data-selecting={checked.size ? '' : undefined}>
-          <Section title="Pages" icon={FileText} items={pages} onDelete={setDeleting} ticks={ticks} />
-          <Section title="Boards" icon={LayoutDashboard} items={boardItems} onDelete={setDeleting} ticks={ticks} />
-          <Section title="Channels" icon={Hash} items={channelItems} onDelete={setDeleting} ticks={ticks} />
-        </div>
-        {picked.length > 0 && (
-          <ItemsBar
-            workspaceId={ws}
-            label="Selected archived things"
-            picked={picked}
-            shown={ids.length}
-            onSelectAll={() => tickAll(ids)}
-            restore={all.some((i) => checked.has(i.target.id) && i.restore)}
-            remove={all.some((i) => checked.has(i.target.id) && i.mayDelete)}
-            onClear={clear}
-          />
-        )}
-      </div>
+    <div data-selecting={checked.size ? '' : undefined}>
+      <Section title="Pages" icon={FileText} items={pages} onDelete={setDeleting} ticks={ticks} />
+      <Section title="Boards" icon={LayoutDashboard} items={boardItems} onDelete={setDeleting} ticks={ticks} />
+      <Section title="Channels" icon={Hash} items={channelItems} onDelete={setDeleting} ticks={ticks} />
+      {picked.length > 0 && (
+        <ItemsBar
+          workspaceId={ws}
+          label="Selected archived things"
+          picked={picked}
+          shown={ids.length}
+          onSelectAll={() => tickAll(ids)}
+          restore={all.some((i) => checked.has(i.target.id) && i.restore)}
+          remove={all.some((i) => checked.has(i.target.id) && i.mayDelete)}
+          onClear={clear}
+        />
+      )}
       {deleting && (
         <DeleteForeverDialog
           target={deleting.target}
@@ -133,7 +111,7 @@ export function ProjectArchive() {
           }}
         />
       )}
-    </>
+    </div>
   );
 }
 
@@ -150,8 +128,8 @@ function Section({
   onDelete: (item: Item) => void;
   ticks: { checked: ReadonlySet<string>; onCheck: (id: string, range: boolean) => void };
 }) {
+  const navigate = useNavigate();
   const [busy, setBusy] = useState<string | null>(null);
-  if (!items.length) return null;
   const restore = async (item: Item) => {
     setBusy(item.target.id);
     try {
@@ -164,61 +142,30 @@ function Section({
     }
   };
   return (
-    <section aria-label={title} className="mt-8">
-      <h2 className="flex items-center gap-2 text-md font-semibold">
-        <Icon className="size-4 text-muted-foreground" aria-hidden /> {title}
-      </h2>
-      <Card render={<ul />} variant="list" className="mt-3">
-        {items.map((item) => (
-          <li key={item.target.id} data-select-row className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
-            {(item.restore || item.mayDelete) && (
-              <SelectCheck
-                name={item.name}
-                checked={ticks.checked.has(item.target.id)}
-                onCheck={(range) => ticks.onCheck(item.target.id, range)}
-              />
-            )}
-            {/* At least 160px for the name: on a phone the actions go under it rather than squeezing it. */}
-            <div className="min-w-0 flex-1 basis-40 text-base">
-              {item.to ? (
-                <Link to={item.to} className="block truncate font-medium hover:underline">
-                  {item.name}
-                </Link>
-              ) : (
-                <p className="truncate font-medium">{item.name}</p>
-              )}
-              <p className="text-xs text-muted-foreground">
-                {formatDistanceToNowStrict(item.when, { addSuffix: true })}
-              </p>
-            </div>
-            <div className="ml-auto flex shrink-0 gap-1">
-              {item.restore && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  disabled={busy === item.target.id}
-                  onClick={() => void restore(item)}
-                  aria-label={`Restore ${item.name}`}
-                >
-                  <RotateCcw /> Restore
-                </Button>
-              )}
-              {item.mayDelete && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="text-destructive"
-                  aria-haspopup="dialog"
-                  aria-label={`Delete ${item.name} forever`}
-                  onClick={() => onDelete(item)}
-                >
-                  <Trash2 /> Delete forever
-                </Button>
-              )}
-            </div>
-          </li>
-        ))}
-      </Card>
-    </section>
+    <SettingsList title={title} count={items.length} empty={!items.length}>
+      <List aria-label={`Archived ${title.toLowerCase()}`} density="default" columns={['16px']} trailingColumns={['120px']}>
+        {items.map((item) => {
+          const menu: MenuItemSpec[] = [
+            ...(item.to ? [{ id: 'open', label: 'Open', icon: SquareArrowOutUpRight, onSelect: () => void navigate(item.to!) }] : []),
+            ...(item.restore ? [{ id: 'restore', label: 'Restore', icon: RotateCcw, disabled: busy === item.target.id, onSelect: () => void restore(item) }] : []),
+            ...(item.mayDelete ? [{ id: 'delete', label: 'Delete forever', icon: Trash2, danger: true, onSelect: () => onDelete(item) }] : []),
+          ];
+          const tickable = !!(item.restore || item.mayDelete);
+          return (
+            <ListRow
+              key={item.target.id}
+              title={item.name}
+              lead={[<Icon key="i" className="size-4 text-faint-foreground" aria-hidden />]}
+              trailing={[<span key="t">{formatDistanceToNowStrict(item.when, { addSuffix: true })}</span>]}
+              href={item.to}
+              selected={ticks.checked.has(item.target.id)}
+              onSelectedChange={tickable ? (_, range) => ticks.onCheck(item.target.id, range) : undefined}
+              menuLabel={`Actions for ${item.name}`}
+              menu={menu.length ? menu : undefined}
+            />
+          );
+        })}
+      </List>
+    </SettingsList>
   );
 }

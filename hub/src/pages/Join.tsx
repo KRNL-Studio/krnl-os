@@ -1,23 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
+import { REGEXP_ONLY_DIGITS_AND_CHARS } from 'input-otp';
 import { ArrowLeft } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
+import { InputOTP, InputOTPGroup, InputOTPSeparator, InputOTPSlot } from '@/components/ui/input-otp';
 import { errorText } from '@/lib/errors';
-import { composing } from '@/lib/keys';
 import { useEscapeGoesBack, useGoBack } from '@/lib/back';
-import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
+import { AuthFrame, AuthHeading, authCodeSlotClass, authLinkClass } from '@/shell/AuthFrame';
 import { ROOM_CODE_LENGTH, normaliseRoomCode } from '../../shared/roomCode';
 
-/** Enter a room code, like an old game lobby: eight characters and you're in. The field keeps what
- *  was typed or pasted, dash and spaces included; the code is cleaned only to join, by the same
- *  function the server uses. */
+const HALF = ROOM_CODE_LENGTH / 2;
+
+/**
+ * Join with a code (docs/design/kernel-ui-spec.md 7, Sign-in and join): one mono code field, slot by slot, read as
+ * XXXX-XXXX. Whatever is pasted (with the dash, spaces, lower case, a typographic dash) is cleaned by the same function
+ * the server uses, so a code that joins from one client joins from every client. A whole code joins at once.
+ */
 export function Join({ embedded = false }: { embedded?: boolean }) {
   const params = useParams();
-  const [text, setText] = useState(params.code ?? '');
-  const code = normaliseRoomCode(text);
+  const [code, setCode] = useState(() => normaliseRoomCode(params.code ?? '').slice(0, ROOM_CODE_LENGTH));
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const enter = useMutation(api.rooms.enter);
@@ -30,7 +33,7 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
   const submit = async (value = code) => {
     if (busy) return;
     if (value.length !== ROOM_CODE_LENGTH) {
-      setError(`A room code has ${ROOM_CODE_LENGTH} letters and numbers.`);
+      setError(`An invite code has ${ROOM_CODE_LENGTH} letters and numbers.`);
       return;
     }
     tried.current = value;
@@ -57,65 +60,73 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
   }, []);
 
   const body = (
-    <div className="w-full max-w-md text-center">
-      {!embedded && (
-        <button
-          type="button"
-          onClick={back}
-          className="-mt-2 mb-4 flex items-center gap-2 text-base text-muted-foreground hover:text-foreground"
-        >
-          <ArrowLeft className="size-4" aria-hidden /> Back
-        </button>
-      )}
-      <AuthHeading title="Enter a room code" mark={!embedded}>
-        Eight letters and numbers, from whoever invited you. Paste it with or without the dash.
+    <div className="w-full text-center">
+      <AuthHeading title="Join with a code" mark={!embedded}>
+        Paste or type the code you were sent.
       </AuthHeading>
       <form
-        className="mt-7 flex flex-col items-center gap-6"
+        className="mt-8 flex flex-col items-center gap-3"
         onSubmit={(e) => {
           e.preventDefault();
           void submit();
         }}
       >
-        <label htmlFor="room-code" className="sr-only">Room code</label>
-        <Input
+        <label htmlFor="room-code" className="sr-only">
+          Invite code
+        </label>
+        <InputOTP
           id="room-code"
-          value={text}
-          onChange={(e) => {
-            setText(e.target.value);
+          maxLength={ROOM_CODE_LENGTH}
+          value={code}
+          onChange={(v) => {
+            setCode(normaliseRoomCode(v));
             setError(null);
           }}
-          onKeyDown={(e) => {
-            if (e.key !== 'Enter') return;
-            // Enter joins, like the button. While an input method is composing it accepts the word instead.
-            e.preventDefault();
-            if (!composing(e)) void submit();
+          onComplete={(v: string) => {
+            const whole = normaliseRoomCode(v);
+            if (tried.current !== whole) void submit(whole);
           }}
-          placeholder="XXXX-XXXX"
+          pattern={REGEXP_ONLY_DIGITS_AND_CHARS}
+          pasteTransformer={(pasted) => normaliseRoomCode(pasted).slice(0, ROOM_CODE_LENGTH)}
           autoFocus
           autoComplete="off"
           autoCapitalize="characters"
           autoCorrect="off"
-          spellCheck={false}
           aria-invalid={!!error}
           aria-describedby={error ? 'room-code-error' : undefined}
-          readOnly={busy}
-          className="h-14 max-w-xs text-center font-mono text-2xl tracking-[0.2em] uppercase placeholder:tracking-[0.2em] md:text-2xl"
-        />
-        <p id="room-code-error" role="alert" className="min-h-5 text-base text-destructive">
+          disabled={busy}
+        >
+          <InputOTPGroup>
+            {Array.from({ length: HALF }, (_, i) => (
+              <InputOTPSlot key={i} index={i} className={authCodeSlotClass} />
+            ))}
+          </InputOTPGroup>
+          <InputOTPSeparator className="px-1 text-faint-foreground" />
+          <InputOTPGroup>
+            {Array.from({ length: HALF }, (_, i) => (
+              <InputOTPSlot key={i} index={HALF + i} className={authCodeSlotClass} />
+            ))}
+          </InputOTPGroup>
+        </InputOTP>
+        <p id="room-code-error" role="alert" className="min-h-5 text-sm text-danger-fg">
           {error}
         </p>
-        <Button type="submit" size="lg" className="w-full max-w-xs" disabled={code.length !== ROOM_CODE_LENGTH || busy}>
-          {busy ? 'Opening…' : 'Enter'}
+        <Button type="submit" size="lg" className="w-full" disabled={code.length !== ROOM_CODE_LENGTH || busy}>
+          {busy ? 'Joining…' : 'Join'}
         </Button>
       </form>
       {!embedded && (
-        <p className="mt-8 text-base text-muted-foreground">
-          No code? <Link className="text-primary underline-offset-4 hover:underline" to="/welcome">Start your own workspace</Link>
+        <p className="auth-links mt-6 flex items-center justify-center gap-4">
+          <Button variant="link" size="sm" className={authLinkClass} onClick={back}>
+            <ArrowLeft aria-hidden /> Back
+          </Button>
+          <Link className={authLinkClass} to="/welcome">
+            Start your own workspace
+          </Link>
         </p>
       )}
     </div>
   );
   if (embedded) return body;
-  return <AuthFrame className="max-w-md">{body}</AuthFrame>;
+  return <AuthFrame>{body}</AuthFrame>;
 }

@@ -16,7 +16,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { OptionSelect } from '@/components/OptionSelect';
-import { SettingsSection as Section } from '@/pages/SettingsSection';
+import { SettingsList } from '@/pages/SettingsSection';
 import { confirmAction } from '@/lib/confirm';
 import { errorText } from '@/lib/errors';
 import { useWorkspace } from '@/shell/workspace';
@@ -127,7 +127,7 @@ function RuntimeNotice({
         <Button size="sm" onClick={onRetry}>
           Try again
         </Button>
-        <Button variant="outline" size="sm" onClick={onCheck}>
+        <Button variant="secondary" size="sm" onClick={onCheck}>
           Check again
         </Button>
       </Card>
@@ -151,7 +151,7 @@ function RuntimeNotice({
           )}
         </p>
       </div>
-      <Button variant="outline" size="sm" onClick={onCheck}>
+      <Button variant="secondary" size="sm" onClick={onCheck}>
         Check again
       </Button>
     </Card>
@@ -296,7 +296,7 @@ function SetupDialog({
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>Set up {NAMES[c.id].name}</DialogTitle>
           <DialogDescription>
@@ -365,7 +365,7 @@ function SetupDialog({
             </p>
           )}
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>
+            <Button type="button" variant="secondary" onClick={onClose}>
               Cancel
             </Button>
             <Button type="submit" disabled={busy || !project}>
@@ -413,10 +413,10 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
   const editingState = status.connectors.find((c) => c.id === editing);
 
   return (
-    <Section
-      title="Connectors"
-      desc="Bring spend from other services into this workspace's burn tracker. They run on this computer while KRNL OS is open, and their keys stay in its keychain."
-    >
+    <SettingsList>
+      <p className="mb-3 text-xs text-subtle-foreground">
+        Bring spend from other services into this workspace's burn tracker. They run on this computer while KRNL OS is open, and their keys stay in its keychain.
+      </p>
       <RuntimeNotice
         status={status}
         onCheck={() => void refresh()}
@@ -475,7 +475,7 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
                   )}
                   {c.configured && c.enabled && (
                     <Button
-                      variant="outline"
+                      variant="secondary"
                       size="sm"
                       disabled={!running || c.syncing}
                       onClick={() => void run({ operation: 'sync', connector: c.id }, `${name} is syncing`)}
@@ -485,7 +485,7 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
                   )}
                   {owner && (
                     <Button
-                      variant={c.configured ? 'ghost' : 'outline'}
+                      variant={c.configured ? 'ghost' : 'secondary'}
                       size="sm"
                       aria-haspopup="dialog"
                       onClick={() => setEditing(c.id)}
@@ -529,6 +529,6 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
           onSaved={setStatus}
         />
       )}
-    </Section>
+    </SettingsList>
   );
 }

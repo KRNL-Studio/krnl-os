@@ -4,7 +4,8 @@ import { MARK } from './mark';
 /** The KRNL fingerprint on its dark tile: the same art as the favicon and app icons (./mark.ts). */
 export function Logo({ className }: { className?: string }) {
   return (
-    <svg viewBox="0 0 100 100" className={cn('shrink-0', className)} aria-hidden>
+    // data-krnl-mark: scripts/hue-budget.mjs leaves the mark's orange out of its count.
+    <svg data-krnl-mark viewBox="0 0 100 100" className={cn('shrink-0', className)} aria-hidden>
       <rect width="100" height="100" rx={MARK.radius} fill={MARK.tile} />
       <rect
         x="0.75"

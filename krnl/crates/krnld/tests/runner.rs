@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use krnld::runner::{
-    load_config, Active, ApiError, Claim, Hub, Launch, Launcher, Report, Run, Runner, Started, Stop, Unported,
+    load_config, Active, ApiError, Claim, Health, Hub, Launch, Launcher, NoLaunch, Report, Run, Runner, Started, Stop,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -226,7 +226,7 @@ async fn a_claim_never_removes_a_config_named_claims_json() {
     device.config = renamed;
     let original = std::fs::read(&device.config).unwrap();
 
-    let runner = device.runner(Arc::new(Unported));
+    let runner = device.runner(Arc::new(NoLaunch));
     assert!(device.config.exists(), "startup must leave the config in place");
     assert!(runner.claim_run("r1").await.unwrap().won);
     assert_eq!(std::fs::read(&device.config).unwrap(), original);
@@ -255,12 +255,12 @@ async fn a_claim_whose_answer_is_lost_is_asked_again_with_the_same_nonce() {
     let leftover = r#"{"id":"old","nonce":"x","at":1}"#;
     // The runner leaves a legacy claim to the hub's sweep when it has no new journal.
     std::fs::write(&legacy, leftover).unwrap();
-    device.runner(Arc::new(Unported));
+    device.runner(Arc::new(NoLaunch));
     assert!(!legacy.exists());
     // With both journals present, startup handles only this config's own journal.
     std::fs::write(device.claims(), leftover).unwrap();
     std::fs::write(&legacy, leftover).unwrap();
-    let runner = device.runner(Arc::new(Unported));
+    let runner = device.runner(Arc::new(NoLaunch));
     assert!(!device.claims().exists());
     assert!(legacy.exists());
 
@@ -294,7 +294,7 @@ async fn a_launch_record_left_by_a_reused_runner_pid_is_reported() {
     })
     .await;
     let device = Device::new(&hub.url, 1);
-    let runner = device.runner_once(Arc::new(Unported), true);
+    let runner = device.runner_once(Arc::new(NoLaunch), true);
     let folder = device.claims().parent().unwrap().join("launches");
     std::fs::create_dir(&folder).unwrap();
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -332,7 +332,7 @@ async fn a_temporary_recovery_failure_is_retried_without_stopping_polls() {
     })
     .await;
     let device = Device::new(&hub.url, 1);
-    let mut runner = device.runner_once(Arc::new(Unported), false);
+    let mut runner = device.runner_once(Arc::new(NoLaunch), false);
     Arc::get_mut(&mut runner).unwrap().timing.idle_poll = Duration::from_millis(50);
     let folder = device.claims().parent().unwrap().join("launches");
     std::fs::create_dir(&folder).unwrap();
@@ -366,7 +366,7 @@ async fn launch_recovery_retries_during_poll_backoff() {
     })
     .await;
     let device = Device::new(&hub.url, 1);
-    let mut runner = device.runner_once(Arc::new(Unported), false);
+    let mut runner = device.runner_once(Arc::new(NoLaunch), false);
     Arc::get_mut(&mut runner).unwrap().timing.idle_poll = Duration::from_millis(50);
     let folder = device.claims().parent().unwrap().join("launches");
     std::fs::create_dir(&folder).unwrap();
@@ -394,7 +394,7 @@ async fn a_one_shot_runner_recovers_only_one_batch_of_saved_launch_records() {
     })
     .await;
     let device = Device::new(&hub.url, 1);
-    let runner = device.runner_once(Arc::new(Unported), true);
+    let runner = device.runner_once(Arc::new(NoLaunch), true);
     let folder = device.claims().parent().unwrap().join("launches");
     std::fs::create_dir(&folder).unwrap();
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -419,7 +419,7 @@ async fn recovery_keeps_a_saved_pty_hold_when_only_the_leading_group_is_gone() {
     })
     .await;
     let device = Device::new(&hub.url, 1);
-    let runner = device.runner_once(Arc::new(Unported), true);
+    let runner = device.runner_once(Arc::new(NoLaunch), true);
     let folder = device.claims().parent().unwrap().join("launches");
     std::fs::create_dir(&folder).unwrap();
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -451,7 +451,7 @@ async fn a_refused_claim_is_not_asked_again() {
     })
     .await;
     let device = Device::new(&hub.url, 1);
-    let runner = device.runner(Arc::new(Unported));
+    let runner = device.runner(Arc::new(NoLaunch));
     let e = runner.claim_run("r1").await.unwrap_err();
     let e = e.downcast_ref::<ApiError>().unwrap();
     assert_eq!((e.status, e.message.as_str()), (Some(403), "This run is not yours"));
@@ -520,12 +520,12 @@ async fn a_run_that_cannot_start_is_reported_failed_and_let_go_of() {
     })
     .await;
     let device = Device::new(&hub.url, 1);
-    let runner = device.runner(Arc::new(Unported));
+    let runner = device.runner(Arc::new(NoLaunch));
     runner.cycle().await.unwrap();
     eventually("the run is reported", || !hub.args("run_update").is_empty()).await;
     let expected = json!({
         "id": "r9", "nonce": hub.args("run_claim")[0]["nonce"], "status": "failed",
-        "tail": "[atlas-runner] atlas-runner.mjs launch is not ported to krnld yet", "release": "atlasrel_s",
+        "tail": "[atlas-runner] this krnld starts no runs", "release": "atlasrel_s",
     });
     assert_eq!(hub.args("run_update"), [expected]);
     assert_eq!(runner.active(), 0);
@@ -537,10 +537,46 @@ async fn a_rejected_key_stops_the_loop() {
         FakeHub::start(|_, _| Answer::Reply(401, json!({ "error": { "code": "unauthorized", "message": "Bad key" } })))
             .await;
     let device = Device::new(&hub.url, 1);
-    let runner = device.runner(Arc::new(Unported));
+    let runner = device.runner(Arc::new(NoLaunch));
     let ended = tokio::time::timeout(Duration::from_secs(10), runner.run_loop()).await.expect("the loop went on");
     assert_eq!(ended.unwrap_err().to_string(), "the key was rejected; make a new one in Settings → Agents");
     assert_eq!(hub.args("runner_poll").len(), 1);
+}
+
+#[tokio::test]
+async fn health_says_starting_then_idle_or_the_error_honestly() {
+    let hub = FakeHub::start(|body, _| match body["action"].as_str().unwrap() {
+        "runner_poll" => Answer::Reply(200, json!({ "result": { "runs": [], "cancelled": [], "update": null } })),
+        other => panic!("unexpected {other}"),
+    })
+    .await;
+    let device = Device::new(&hub.url, 1);
+    let runner = device.runner_once(Arc::new(NoLaunch), true);
+    assert_eq!(runner.health(), Health::Starting);
+    tokio::time::timeout(Duration::from_secs(10), runner.run_loop()).await.unwrap().unwrap();
+    assert_eq!(runner.health(), Health::Idle);
+    runner.stop();
+    assert_eq!(runner.health(), Health::Stopped);
+
+    let refused =
+        FakeHub::start(|_, _| Answer::Reply(401, json!({ "error": { "code": "unauthorized", "message": "Bad key" } })))
+            .await;
+    let device = Device::new(&refused.url, 1);
+    let runner = device.runner(Arc::new(NoLaunch));
+    tokio::time::timeout(Duration::from_secs(10), runner.run_loop()).await.unwrap().unwrap_err();
+    assert_eq!(
+        runner.health(),
+        Health::Error { error: "the key was rejected; make a new one in Settings → Agents".into() }
+    );
+    let said = serde_json::to_value(runner.health()).unwrap();
+    assert_eq!(said["state"], "error", "{said}");
+
+    let down = FakeHub::start(|_, _| Answer::Reply(503, json!({ "error": { "message": "down" } }))).await;
+    let device = Device::new(&down.url, 1);
+    let runner = device.runner_once(Arc::new(NoLaunch), true);
+    tokio::time::timeout(Duration::from_secs(10), runner.run_loop()).await.unwrap().unwrap();
+    let Health::Error { error } = runner.health() else { panic!("{:?}", runner.health()) };
+    assert!(error.starts_with(&format!("{} does not answer", down.url)), "{error}");
 }
 
 #[tokio::test]
@@ -708,7 +744,7 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
     std::fs::write(reports.join("r4.json"), legacy.to_string()).unwrap();
 
     up.store(true, Ordering::SeqCst);
-    let runner = device.runner_once(Arc::new(Unported), true);
+    let runner = device.runner_once(Arc::new(NoLaunch), true);
     tokio::time::timeout(Duration::from_secs(10), runner.run_loop()).await.unwrap().unwrap();
     let sent = hub.args("run_update");
     assert_eq!(sent.len(), 2);
@@ -723,7 +759,7 @@ async fn a_last_report_the_hub_never_answered_is_sent_when_the_runner_next_start
         assert!(reports.join(left).exists(), "{left}");
     }
     // Nothing is sent twice by a runner after that.
-    let again = device.runner_once(Arc::new(Unported), true);
+    let again = device.runner_once(Arc::new(NoLaunch), true);
     again.run_loop().await.unwrap();
     assert_eq!(hub.args("run_update").len(), 2);
 }
@@ -738,7 +774,7 @@ async fn a_failed_saved_report_does_not_block_polling_or_update_presses() {
     })
     .await;
     let device = Device::new(&hub.url, 1);
-    let mut runner = device.runner_once(Arc::new(Unported), false);
+    let mut runner = device.runner_once(Arc::new(NoLaunch), false);
     Arc::get_mut(&mut runner).unwrap().timing.idle_poll = Duration::from_millis(75);
     let reports = device.claims().parent().unwrap().join("reports");
     std::fs::create_dir(&reports).unwrap();
@@ -776,7 +812,7 @@ async fn saved_report_replay_retries_during_poll_backoff() {
     })
     .await;
     let device = Device::new(&hub.url, 1);
-    let mut runner = device.runner_once(Arc::new(Unported), false);
+    let mut runner = device.runner_once(Arc::new(NoLaunch), false);
     Arc::get_mut(&mut runner).unwrap().timing.idle_poll = Duration::from_millis(50);
     let reports = device.claims().parent().unwrap().join("reports");
     std::fs::create_dir(&reports).unwrap();

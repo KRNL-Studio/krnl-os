@@ -60,6 +60,7 @@ impl BlobManifest {
             Table::DocMedia => Feature::Docs,
             Table::IssueMedia => Feature::Issues,
             Table::BoardMedia => Feature::Boards,
+            Table::MessageMedia => Feature::Chat,
             _ => anyhow::bail!("invalid attachment claim type"),
         };
         ensure!(feature == self.scope.feature, "attachment feature differs from claim");

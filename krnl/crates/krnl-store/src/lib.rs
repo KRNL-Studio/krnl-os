@@ -830,6 +830,18 @@ impl Store {
         &self.path
     }
 
+    /// A secret of this install's own, for `label`: HMAC-SHA256 of the label under the database key.
+    /// Only a process holding that key (the OS keychain's, or krnl-serve's `--key-hex`) can make it,
+    /// it is the same after every restart, and no label's secret tells anything of the key or of
+    /// another label's.
+    pub fn derive_secret(&self, label: &str) -> [u8; 32] {
+        use hmac::Mac;
+        let mut mac =
+            <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(&self.key).expect("HMAC takes a key of any length");
+        mac.update(label.as_bytes());
+        mac.finalize().into_bytes().into()
+    }
+
     /// Take no more writes, after the one in progress (if any) has committed or rolled back: it takes
     /// the writer's lock, so it waits for that write, and every write after it is refused
     /// (`WRITES_CLOSED`). Blocks. A process calls it right before its final checkpoint, so nothing
@@ -1214,6 +1226,20 @@ pub(crate) fn temp_db(name: &str) -> (test_support::TempDir, PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_derived_secret_belongs_to_the_key_and_the_label() {
+        let (_a_dir, a) = temp_db("derive-a");
+        let (_b_dir, b) = temp_db("derive-b");
+        let (first, other) = (Store::open(&a, &[3u8; 32]).unwrap(), Store::open(&b, &[4u8; 32]).unwrap());
+        let kit = first.derive_secret("kit");
+        drop(first);
+        // The same key gives the same secret after a restart; another key or another label does not.
+        assert_eq!(Store::open(&a, &[3u8; 32]).unwrap().derive_secret("kit"), kit);
+        assert_ne!(other.derive_secret("kit"), kit);
+        assert_ne!(other.derive_secret("other"), other.derive_secret("kit"));
+        assert_ne!(kit, [3u8; 32]);
+    }
 
     #[test]
     fn closing_writes_waits_for_the_write_in_progress_and_refuses_every_later_one() {

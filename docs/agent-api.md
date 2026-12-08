@@ -18,6 +18,63 @@ call gives, it acts as that agent, only in its key's projects. A read-only key m
 that read; anything else is refused. It makes no owner's or admin's decisions, starts and runs no work, reads
 no one's history, and stops on the day it expires, a year at most.
 
+## How a device trusts its kit
+
+The device kit (the scripts in `~/.atlas`: the runner, the stdio MCP server, the history import) is code that
+runs as the person, keeps running, and updates itself. A device runs a kit only when it is signed by a key it
+already trusts, and every file matches the signed manifest. Which key depends on where the device is paired.
+
+**A hosted KRNL OS (os.krnl.studio).** `npm run deploy` signs `/agent/kit.json` with KRNL OS's own key
+(`hub/scripts/kit-sign.mjs`). Its public half is pinned in `atlas-kit.mjs` and in the setup scripts. A kit
+from any address that is not on this computer must carry that signature, with or without a kit key. Nothing
+below changes this.
+
+That deploy is the Vercel one. A hosted `krnl-serve` (`krnl/Dockerfile.serve`, KRNL Cloud workspaces) is
+built with `npm run build:desktop`, and nothing signs the kit before that build, so it ships no `kit.json`
+and Connect a device on it stops at "kit.json: HTTP 404". A build keeps a `kit.json` that matches its kit
+and drops a stale one (`hub/scripts/kit-build.ts`), so signing the kit before the image is built is enough
+to fix it. That is still to do before the Fly.io cutover.
+
+**KRNL OS on this computer (the desktop app, at 127.0.0.1).** The app cannot hold KRNL OS's signing key:
+anyone who unpacks the app would then hold it. Being served from 127.0.0.1 proves nothing either. Another
+program, or another account on this computer, can listen on the port once the app is closed, and a device
+keeps fetching updates from that address for as long as it is paired. So the core vouches for the kit it
+ships with a key of its own:
+
+- The key is an ed25519 key derived from the database key (`Store::derive_secret`), which the OS keychain
+  holds. Only this install can make it. It is the same after every restart and on any port, and another
+  install, or another profile, has another key.
+- The core serves the manifest of the kit files in its own UI folder (`/agent/kit-local.json`, the files named
+  in `agent/kit-files.json`), its signature (`/agent/kit-local.sig`) and the public half
+  (`/agent/kit-local.pub`). A hosted core serves none of these.
+- Connect a device fetches the public half from the core that is showing the page and puts it in the setup
+  command: `--kit-key <key>` (`-KitKey` on Windows). The trust comes from the person, who copied the command
+  out of their own app, not from whatever answers on the port.
+- The setup bootstrap checks `kit-local.json` against that key, and each file against the manifest, before it
+  runs anything it downloaded. The runner saves the key in `agent.json` as `kitKey`, and every later update
+  (the runner's own, `update.sh`, `setup.ps1 -Update`) checks against it.
+- A kit key counts only for 127.0.0.1, localhost or [::1]. The scripts refuse one for any other address, and
+  a device paired with a hosted KRNL OS keeps checking KRNL OS's signature, whatever `agent.json` says.
+- Moving a device to another home is not a rollback: the "no older kit" rule compares kits signed by the
+  same key only.
+
+What this does not cover. The first `curl ... | sh` trusts whatever answers on the port at that moment. While
+the app is open it holds the port, so that is the core that showed the command. Updating a device by hand (the
+command on its card) is the same: `update.sh` comes from the port unchecked, then checks the kit against the
+saved key, but not itself. A program that already runs as the same person can change `~/.atlas` directly,
+and no signature stops that. A wrong port, or another program on the port later, cannot get a kit run: it
+cannot sign with this install's key. A device still sends its device key to the address it is paired with,
+so pair only with a port your own app shows.
+
+The core signs whatever kit files are in the UI folder it serves, at the moment it is asked. Its signature
+says which install served the kit, not that KRNL OS made those files. So the app's folder must not be
+writable by another account. A program that can write it as the same person is already outside what any
+signature can stop.
+
+A missing file under `/agent/` is a 404 on every KRNL OS, never the app's page in its place.
+
+## Tools
+
 | Tool | Reads or writes | Remote MCP, as a person | In a run |
 | --- | --- | --- | --- |
 | [`db_list`](#db_list) | reads | read | yes |
@@ -61,6 +118,9 @@ no one's history, and stops on the day it expires, a year at most.
 | [`ui_widget_get`](#ui_widget_get) | reads | no | yes |
 | [`ui_widget_list`](#ui_widget_list) | reads | no | yes |
 | [`template_install`](#template_install) | writes | no | yes |
+| [`agent_wake`](#agent_wake) | reads | no | yes |
+| [`agent_wake_set`](#agent_wake_set) | writes | no | yes |
+| [`agent_wake_clear`](#agent_wake_clear) | writes | no | yes |
 | [`checkin`](#checkin) | writes | no | yes |
 | [`done`](#done) | writes | no | yes |
 | [`post`](#post) | writes | no | yes |
@@ -616,15 +676,41 @@ List the saved widgets you can see: id, slug, title, version (without their html
 
 ## template_install
 
-Install a page template in one step: its databases (with their properties), its widgets and its pages, bound to each other, all or nothing. Installing the same template again returns what is there (installed false); a later built-in version over an earlier install upgrades it in place, keeping every id, row and rename (installed true, upgradedFrom). Built in: burn-tracker@v1, burn-tracker@v2 (burn-tracker is the latest). Or give a bundle of your own: {key, version, name, databases: [{ref, name, properties}], widgets: [{manifest, htmlBundle}], pages: [{slug, title, spec}]}, where specs name databases by ref. Needs edit access to docs where it lands.
+Install a page template in one step: its databases (with their properties), its widgets and its pages, bound to each other, all or nothing. Installing the same template again returns what is there (installed false); a later built-in version over an earlier install upgrades it in place, keeping every id, row and rename (installed true, upgradedFrom). Built in: burn-tracker@v1, burn-tracker@v2, burn-tracker@v3 (burn-tracker is the latest). Or give a bundle of your own: {key, version, name, databases: [{ref, name, properties}], widgets: [{manifest, htmlBundle}], pages: [{slug, title, spec}]}, where specs name databases by ref. Needs edit access to docs where it lands.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `template` | string | no | A built-in template, e.g. burn-tracker@v2. |
+| `template` | string | no | A built-in template, e.g. burn-tracker@v3. |
 | `bundle` | object | no | A template of your own, instead of template. |
 | `slug` | string | no | Install it again under another name: its pages and widgets get slugs starting with this. |
 | `project` | string | no |  |
 | `folder` | string | no |  |
+
+## agent_wake
+
+Read an agent's doorbell: the https address KRNL OS calls when the agent is mentioned or given an issue and nothing here can start it, and how the last call went. Never shows the secret.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `member` | string | no | The agent, by name or ID. Leave it out for yourself. |
+
+## agent_wake_set
+
+Set an agent's doorbell, for an agent that lives in the cloud (like a Grok routine with a webhook trigger). When it is mentioned or given an issue and nothing here can start it, KRNL OS POSTs a signed Standard Webhooks call (webhook-id, webhook-timestamp, webhook-signature) to url, with ids only; the agent then calls checkin to read its inbox. At most one call a minute and 200 a day. Set your own, or another agent's when you may edit agents. Setting it again replaces it.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `member` | string | no | The agent, by name or ID. Leave it out for yourself. |
+| `url` | string | yes | The webhook address: https, and public. |
+| `secret` | string | yes | The webhook's signing secret, starting whsec_. Kept sealed and never shown again. |
+
+## agent_wake_clear
+
+Remove an agent's doorbell. Mentions still reach its inbox.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `member` | string | no | The agent, by name or ID. Leave it out for yourself. |
 
 ## checkin
 

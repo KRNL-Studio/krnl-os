@@ -3408,6 +3408,7 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "zeroize",
+ "zip",
  "zstd",
 ]
 
@@ -3586,6 +3587,7 @@ dependencies = [
  "anyhow",
  "ctor",
  "hex",
+ "hmac 0.12.1",
  "krnl-core",
  "krnl-keys",
  "libc",
@@ -3593,6 +3595,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tracing",
  "windows-sys 0.61.2",
@@ -3625,12 +3628,15 @@ name = "krnld"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.22.1",
  "data-encoding",
  "flate2",
  "futures-util",
+ "hex",
  "hmac 0.13.0",
  "krnl-api",
+ "krnl-mcp",
  "krnl-store",
  "libc",
  "minisign",
@@ -3644,6 +3650,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
+ "sha2 0.10.9",
  "sysinfo",
  "tar",
  "thiserror 2.0.21",
@@ -9246,6 +9253,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3cec733c9820347a592f6375c3c0089b479ba0a0b1cbf3dd1958b02959b7c033"
 dependencies = [
  "crc32fast",
+ "flate2",
  "getrandom 0.4.3",
  "indexmap 2.14.2",
  "libc",

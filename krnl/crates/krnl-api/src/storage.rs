@@ -710,6 +710,22 @@ fn store_new(w: &Write, app: &App, f: NewFile<'_>, bytes: &[u8], limits: Limits)
     record_new(w, f, path, bytes.len() as u64)
 }
 
+/// A file of a workspace export, stored again for the workspace it moves into, as an upload is
+/// stored: counted against the workspace's quota and the storage ceiling. `owner` is a member id.
+pub(crate) fn store_imported(
+    w: &Write,
+    app: &App,
+    workspace_id: &str,
+    owner: &str,
+    content_type: &str,
+    bytes: &[u8],
+) -> Result<String> {
+    let content_type = valid_content_type(content_type).unwrap_or_else(|_| "application/octet-stream".into());
+    let sha256 = digest(bytes);
+    let f = NewFile { workspace_id, owner, sha256: &sha256, content_type: &content_type, upload_id: "", grant: None };
+    store_new(w, app, f, bytes, Limits::default())
+}
+
 fn record_new(w: &Write, f: NewFile<'_>, path: String, size: u64) -> Result<String> {
     record_upload(
         w,

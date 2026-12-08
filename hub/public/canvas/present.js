@@ -396,16 +396,16 @@ const Present = {
     const total = this.stops.length;
     const branches = s?.fork ? (s.branchStarts || []).length : 0;
     bar.innerHTML = `
-      <button class="b ico" data-p="prev" aria-label="Previous card" title="Back (←)">‹</button>
+      <button class="b ico" data-p="prev" aria-label="Previous card" data-tip="Back (←)">‹</button>
       <span class="pcount">${this.i + 1} / ${total}</span>
-      <button class="b ico" data-p="next" aria-label="Next card" title="Forward (→)">›</button>
+      <button class="b ico" data-p="next" aria-label="Next card" data-tip="Forward (→)">›</button>
       ${s?.frame ? `<span class="pdot pframe">${esc(s.name)}</span>` : ''}
       ${s?.reveals ? `<span class="pdot">${this.revealed}/${s.reveals} revealed</span>` : ''}
       ${branches ? `<span class="sep"></span><span class="pdot">${s.back ? 'Back at the fork' : 'A fork'}: press ${
         Array.from({ length: branches }, (_, n) => n + 1).join(' or ')} to choose</span>` : ''}
       ${branches ? s.branchStarts.map((_, i) => `<button class="b" data-branch="${i}">Branch ${i + 1}</button>`).join('') : ''}
       <span class="sep"></span>
-      <button class="b" data-p="stop" title="Stop presenting (Esc)">Stop</button>`;
+      <button class="b" data-p="stop" data-tip="Stop presenting (Esc)">Stop</button>`;
     bar.querySelectorAll('[data-branch]').forEach(b => b.onclick = () => this.branch(Number(b.dataset.branch)));
     bar.querySelectorAll('[data-p]').forEach(b => b.onclick = () => {
       const a = b.dataset.p;

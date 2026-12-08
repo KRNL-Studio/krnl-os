@@ -1,0 +1,19 @@
+[
+  "atlas-runner.mjs",
+  "atlas-live.mjs",
+  "atlas-push.mjs",
+  "atlas-hook.mjs",
+  "atlas-feed.mjs",
+  "atlas-watch.mjs",
+  "atlas-mcp.mjs",
+  "atlas-mcp-register.mjs",
+  "atlas-tools.mjs",
+  "atlas-knowledge.mjs",
+  "atlas-history.mjs",
+  "atlas-redact.mjs",
+  "atlas-history-label.mjs",
+  "atlas-kit.mjs",
+  "atlas-kit-recover.mjs",
+  "install.sh",
+  "update.sh"
+]

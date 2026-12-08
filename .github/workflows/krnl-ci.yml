@@ -54,12 +54,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
-# The Linux guests share a persistent build cache per Ubuntu release.
+# The Linux jobs run on fresh Boat VMs, with no build cache of their own: the jobs with
+# Swatinem/rust-cache restore main's from GitHub, and the others build cold.
 jobs:
   core-checks:
     name: core checks (fmt, clippy)
     if: github.event_name != 'schedule' && github.event.action != 'labeled'
-    runs-on: [self-hosted, linux, x64, krnl-linux]
+    runs-on: boat
     outputs:
       sync: ${{ steps.scope.outputs.sync }}
     defaults:
@@ -90,6 +91,8 @@ jobs:
         run: |
           node tools/check-release-version.mjs
           node --test tools/check-release-version.test.mjs tools/gates.test.mjs
+      - name: Check the VPS setup script
+        run: node --test tools/vps-setup.test.mjs
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -114,7 +117,7 @@ jobs:
   core-tests:
     name: core tests
     if: github.event_name != 'schedule' && (github.event.action != 'labeled' || github.event.label.name == 'ci-mold-benchmark')
-    runs-on: [self-hosted, linux, x64, krnl-2604] # The workspace tests need this guest's larger memory allocation.
+    runs-on: boat
     env:
       # The workspace tests can outlast the compiler cache server's idle timeout.
       SCCACHE_IDLE_TIMEOUT: '0'
@@ -182,7 +185,7 @@ jobs:
     if: >-
       !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       needs.core-checks.outputs.sync == 'true')
-    runs-on: [self-hosted, linux, x64, krnl-2204]
+    runs-on: boat
     defaults:
       run:
         working-directory: krnl
@@ -207,7 +210,7 @@ jobs:
   desktop:
     name: desktop shell (clippy)
     if: github.event_name != 'schedule' && github.event.action != 'labeled'
-    runs-on: [self-hosted, linux, x64, krnl-linux]
+    runs-on: boat
     defaults:
       run:
         working-directory: krnl

@@ -1,46 +1,106 @@
+import { useState } from 'react';
 import { useQuery } from 'convex/react';
-import { Link } from 'react-router';
+import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
-import { Empty, PageHeader } from '@/shell/PageHeader';
+import { CrumbMark } from '@/components/ui/breadcrumb';
+import { Empty } from '@/components/ui/empty';
+import { List, ListGroup, ListRow } from '@/components/ui/list-row';
+import { ListSkeleton } from '@/components/ui/skeleton';
+import { PageBody, PageHeader } from '@/shell/PageHeader';
+import { QueryState } from '@/shell/QueryState';
+import { markColour } from '@/shell/projectColour';
 import { useWorkspace } from '@/shell/workspace';
-import { DueLabel, PriorityIcon, StatusIcon, STATUSES } from './meta';
-import { Card } from '@/components/ui/card';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { DueLabel, PriorityIcon, STATUS, STATUSES, StatusIcon, type Status } from './meta';
 
+type Row = FunctionReturnType<typeof api.issues.mine>[number];
+
+/** Rows grouped by status, open work first; inside a group, the nearest due date, then the highest priority. */
+export function groupMine(rows: Row[]): { status: Status; rows: Row[] }[] {
+  const order = [...STATUSES].reverse();
+  return order
+    .map((status) => ({
+      status,
+      rows: rows
+        .filter((r) => r.issue.status === status)
+        .sort(
+          (a, b) =>
+            (a.issue.dueDate ?? '9999').localeCompare(b.issue.dueDate ?? '9999') ||
+            (a.issue.priority || 9) - (b.issue.priority || 9),
+        ),
+    }))
+    .filter((g) => g.rows.length > 0);
+}
+
+const COLUMNS = ['24px', '56px', '24px'];
+const PHONE_COLUMNS = ['56px'];
+/** Wide enough for "Overdue · 12 Dec". */
+const TRAIL = ['112px'];
+
+/** Every issue assigned to the viewer, across projects (spec 7, My issues): a `list` column, grouped by status. */
 export function MyIssues() {
   const w = useWorkspace();
+  const mobile = useIsMobile();
   const rows = useQuery(api.issues.mine, { workspaceId: w.workspace._id });
-  const sorted = (rows ?? []).slice().sort(
-    (a, b) =>
-      STATUSES.indexOf(b.issue.status) - STATUSES.indexOf(a.issue.status) ||
-      (a.issue.dueDate ?? '9999').localeCompare(b.issue.dueDate ?? '9999') ||
-      (a.issue.priority || 9) - (b.issue.priority || 9),
-  );
+  const [collapsed, setCollapsed] = useState<Partial<Record<Status, boolean>>>({ done: true, canceled: true });
   return (
-    <>
-      <PageHeader title="My issues" />
-      <div className="mx-auto w-full max-w-4xl px-4 py-6 sm:px-6">
-        {rows && !rows.length ? (
-          <Empty title="Nothing assigned to you">Issues you own, in every project, show up here.</Empty>
-        ) : (
-          <Card render={<ul />} variant="list" className="animate-rise">
-            {sorted.map((r) => (
-              <li key={r.issue._id}>
-                <Link to={`/w/${w.workspace._id}/p/${r.project._id}/issues/${r.issue._id}`} className="my-issue-row flex h-11 items-center gap-2 px-3 text-base hover:bg-muted/50">
-                  <PriorityIcon className="my-issue-priority" priority={r.issue.priority} />
-                  <StatusIcon className="my-issue-status" status={r.issue.status} />
-                  <span className="my-issue-key w-16 shrink-0 text-xs text-muted-foreground tabular-nums">{r.key}</span>
-                  <span className="issue-title min-w-0 flex-1 truncate">{r.issue.title}</span>
-                  {r.issue.dueDate && <span className="my-issue-due"><DueLabel date={r.issue.dueDate} /></span>}
-                  <span className="hidden items-center gap-1.5 text-xs text-muted-foreground sm:flex">
-                    <span className="size-2 rounded-sm" style={{ background: r.project.color }} aria-hidden />
-                    {r.project.name}
-                  </span>
-                </Link>
-              </li>
-            ))}
-          </Card>
+    <div className="flex min-h-(--shell-h) flex-col">
+      <PageHeader trail={[{ label: 'My issues' }]} />
+      <QueryState
+        data={rows}
+        skeleton={
+          <PageBody width="list">
+            <ListSkeleton group columns={mobile ? PHONE_COLUMNS : COLUMNS} trailingColumns={TRAIL} rows={10} />
+          </PageBody>
+        }
+        empty={<Empty line="Nothing assigned to you" />}
+      >
+        {(data) => (
+          <PageBody width="list">
+            <List aria-label="My issues" columns={mobile ? PHONE_COLUMNS : COLUMNS} trailingColumns={TRAIL}>
+              {groupMine(data).flatMap((g) => [
+                <ListGroup
+                  key={`g-${g.status}`}
+                  label={STATUS[g.status].label}
+                  count={g.rows.length}
+                  icon={<StatusIcon status={g.status} />}
+                  collapsible
+                  collapsed={!!collapsed[g.status]}
+                  onCollapsedChange={(v) => setCollapsed((c) => ({ ...c, [g.status]: v }))}
+                />,
+                ...(collapsed[g.status]
+                  ? []
+                  : g.rows.map((r) => (
+                      <ListRow
+                        key={r.issue._id}
+                        href={`/w/${w.workspace._id}/p/${r.project._id}/issues/${r.issue._id}`}
+                        title={r.issue.title}
+                        lead={
+                          mobile
+                            ? [<span className="font-mono text-xs text-subtle-foreground">{r.key}</span>]
+                            : [
+                                <PriorityIcon priority={r.issue.priority} />,
+                                <span className="font-mono text-xs text-subtle-foreground">{r.key}</span>,
+                                <StatusIcon status={r.issue.status} />,
+                              ]
+                        }
+                        meta={
+                          // On a phone the key already says which project: the title keeps the width.
+                          !mobile && (
+                            <span className="inline-flex min-w-0 items-center gap-1.5">
+                              <CrumbMark colour={markColour(r.project.color)} />
+                              <span className="truncate">{r.project.name}</span>
+                            </span>
+                          )
+                        }
+                        trailing={[r.issue.dueDate ? <DueLabel date={r.issue.dueDate} /> : null]}
+                      />
+                    ))),
+              ])}
+            </List>
+          </PageBody>
         )}
-      </div>
-    </>
+      </QueryState>
+    </div>
   );
 }

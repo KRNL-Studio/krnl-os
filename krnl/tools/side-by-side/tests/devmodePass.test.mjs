@@ -69,7 +69,7 @@ async function pass(core, bearer) {
   return { status: res.status, ...(await res.json()) };
 }
 
-test('the core signs passes @krnl/devmode accepts, through a key rotation, and none once its keys are gone', { skip: !SERVE && 'KRNL_SERVE names no krnl-serve' }, async () => {
+test('the core signs passes @krnl/devmode accepts, through a key rotation, and its own key once none are set', { skip: !SERVE && 'KRNL_SERVE names no krnl-serve' }, async () => {
   const { passVerifier } = await import('../../../../packages/devmode/src/pass.ts');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krnl-devmode-pass-'));
   const A = keyNamed('a-2026-10');
@@ -113,14 +113,26 @@ test('the core signs passes @krnl/devmode accepts, through a key rotation, and n
     assert.equal(await accepted(first.token), null);
     assert.deepEqual(await accepted(next.token), expected(next));
 
-    // No keys: nothing is signed or served, and the Dev mode page is told so.
+    // No keys set: a local core, as here, signs with its own key, made once and kept in the profile. B's passes
+    // are refused, since B is no longer served. (A hosted core makes none: krnl-api's devmode_http tests.)
     await core.stop();
     core = await serve(dir, null);
-    assert.equal(await rpc(core, 'query', 'devmode:signing', {}), false);
-    assert.deepEqual(await (await fetch(`${core.url}/.well-known/devmode-jwks.json`)).json(), { keys: [] });
-    const off = await pass(core, bearer);
-    assert.equal(off.status, 503);
-    assert.equal(off.error.code, 'not_configured');
+    assert.equal(await rpc(core, 'query', 'devmode:signing', {}), true);
+    const own = await (await fetch(`${core.url}/.well-known/devmode-jwks.json`)).json();
+    assert.equal(own.keys.length, 1);
+    assert.match(own.keys[0].kid, /^local-/);
+    assert.equal(own.keys[0].d, undefined);
+    const local = await pass(core, bearer);
+    assert.equal(local.status, 200);
+    assert.equal(kidOf(local.result.token), own.keys[0].kid);
+    assert.deepEqual(await accepted(local.result.token), expected(local.result));
+    assert.equal(await accepted(next.token), null);
+
+    // The same key after a restart, so its passes keep working.
+    await core.stop();
+    core = await serve(dir, null);
+    assert.deepEqual(await (await fetch(`${core.url}/.well-known/devmode-jwks.json`)).json(), own);
+    assert.deepEqual(await accepted(local.result.token), expected(local.result));
   } finally {
     await core.stop();
     fs.rmSync(dir, { recursive: true, force: true });

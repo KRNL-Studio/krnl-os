@@ -18,8 +18,6 @@ export type Snapshot = { products: Product[]; entries: Entry[]; releases: Releas
 type Result<T> = { ok: boolean; data?: T; error?: { code: string; message: string } };
 
 export const KIND_LABEL: Record<Kind, string> = { feature: 'New', improvement: 'Improved', fix: 'Fixed', security: 'Security', internal: 'Internal' };
-/** Status tones only: orange is for what waits on you, and teal, orange and pink are for database options. */
-export const KIND_TONE: Record<Kind, 'review' | 'done' | 'neutral' | 'blocked' | 'info'> = { feature: 'review', improvement: 'done', fix: 'neutral', security: 'blocked', internal: 'info' };
 export const KINDS = Object.keys(KIND_LABEL) as Kind[];
 
 /** Who recorded an entry. Entries from before authors were recorded fall back to their source. */
@@ -150,6 +148,86 @@ export function useSeen(projectId: string) {
   return { seen, markSeen };
 }
 
+/** The Releases view's groups, in order: each release sits in the one its state belongs to. */
+export const RELEASE_GROUPS: { key: string; label: string; states: ReleaseState[] }[] = [
+  { key: 'draft', label: 'Drafts', states: ['draft'] },
+  { key: 'approved', label: 'Approved', states: ['approved'] },
+  { key: 'scheduled', label: 'On the way', states: ['scheduled', 'publishing'] },
+  { key: 'published', label: 'Sent', states: ['published'] },
+];
+
+/** The releases in their groups, newest first in each. Empty groups are left out. */
+export function groupReleases(releases: Release[]) {
+  const sorted = [...releases].sort((a, b) => (b.publishedAt || b.updatedAt) - (a.publishedAt || a.updatedAt));
+  return RELEASE_GROUPS.map((g) => ({ ...g, items: sorted.filter((r) => g.states.includes(r.state)) })).filter((g) => g.items.length);
+}
+
+/** A release waits on the viewer only when it is approved and they are the one who can send it. */
+export const releaseWaits = (r: Pick<Release, 'state'>, role: string | undefined) => r.state === 'approved' && role === 'publisher';
+
+/** Whether a draft changed after its last approval, so it needs approving again before it can go. */
+export const editedAfterApproval = (r: Pick<Release, 'approvedRevision' | 'revision' | 'state'>) =>
+  r.approvedRevision !== null && r.approvedRevision !== r.revision && r.state === 'draft';
+
+/** The one fact a release row says about where it is: edited after approval, when it went or goes, or its revision. */
+export function releaseFact(r: Release) {
+  if (editedAfterApproval(r)) return 'Edited after approval';
+  if (r.state === 'published') return `Sent ${shortDate(r.publishedAt)}`;
+  if (r.state === 'scheduled') return `Sends ${shortDate(r.scheduledAt)}`;
+  if (r.state === 'publishing') return 'Sending';
+  return `Revision ${r.revision}`;
+}
+
+/** Deliveries that need a person: failed, or timed out with no answer. */
+export const needsLook = (d: Pick<Delivery, 'state'>) => d.state === 'failed' || d.state === 'needs_check';
+
+/** The Deliveries view's groups, newest first in each; empty groups are left out. */
+export function groupDeliveries(deliveries: Delivery[]) {
+  const sorted = [...deliveries].sort((a, b) => b.updatedAt - a.updatedAt);
+  return [
+    { label: 'Needs a look', items: sorted.filter(needsLook) },
+    { label: 'On the way', items: sorted.filter((d) => d.state === 'pending' || d.state === 'processing') },
+    { label: 'Delivered', items: sorted.filter((d) => d.state === 'published') },
+  ].filter((g) => g.items.length);
+}
+
+export const DELIVERY_LABEL: Record<Delivery['state'], string> = {
+  published: 'Delivered',
+  failed: 'Failed',
+  needs_check: 'Needs checking',
+  pending: 'Waiting',
+  processing: 'Sending',
+};
+
+/** The filter fields of the log: the type of change, and text over the title, the body and who recorded it. */
+export type LogFilter = { field: string; op: string; values: string[] };
+export function entryMatches(e: Entry, filters: LogFilter[]) {
+  return filters.every((f) => {
+    if (f.field === 'kind') {
+      const hit = f.values.includes(e.kind);
+      return f.op === 'is not' || f.op === 'is none of' ? !hit : hit;
+    }
+    if (f.field === 'title') {
+      const needle = (f.values[0] ?? '').trim().toLowerCase();
+      return !needle || `${e.title} ${e.body} ${authorOf(e).name}`.toLowerCase().includes(needle);
+    }
+    return true;
+  });
+}
+
+/** Entries newest first, in day groups ("Today", "Yesterday", a weekday, then a date). */
+export function groupByDay(entries: Entry[], now = Date.now()) {
+  const sorted = [...entries].sort((a, b) => b.occurredAt - a.occurredAt || b.createdAt - a.createdAt);
+  const groups: { label: string; items: Entry[] }[] = [];
+  for (const e of sorted) {
+    const label = dayLabel(e.occurredAt, now);
+    const last = groups[groups.length - 1];
+    if (last?.label === label) last.items.push(e);
+    else groups.push({ label, items: [e] });
+  }
+  return groups;
+}
+
 export function ago(value: number, now = Date.now()) {
   const minutes = Math.round((now - value) / 60000);
   if (minutes < 1) return 'just now';
@@ -168,4 +246,21 @@ export function dayLabel(value: number, now = Date.now()) {
   if (diff === 1) return 'Yesterday';
   if (diff < 7) return new Intl.DateTimeFormat('en-GB', { weekday: 'long' }).format(value);
   return new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }).format(value);
+}
+
+/** The word for where a release is, beside its revision in the header. */
+export function releaseState(release: Release | null, approved: boolean) {
+  if (!release) return 'New draft';
+  if (release.state === 'published') return 'Sent';
+  if (release.state === 'publishing') return 'Sending';
+  if (release.state === 'scheduled') return 'Scheduled';
+  return approved ? 'Approved' : 'Draft';
+}
+
+/** One line saying what the project's repositories send to the log, for the GitHub dialog's description. */
+export function feedSummary(repos: { mode: string }[], log: string) {
+  const sending = repos.filter((r) => r.mode !== 'off').length;
+  if (!repos.length) return 'No repository is connected to this project';
+  if (!sending) return `Nothing sent to ${log} yet`;
+  return `${sending} of ${repos.length} ${repos.length === 1 ? 'repository sends' : 'repositories send'} to ${log}`;
 }

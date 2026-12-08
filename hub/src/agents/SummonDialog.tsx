@@ -4,13 +4,20 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { OptionSelect } from '@/components/OptionSelect';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
-import { agentState } from './AgentsPage';
+import { agentState } from './model';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 
 /** Start a local agent on its device with a prompt. Cloud agents are mentioned instead. */
@@ -43,32 +50,41 @@ export function SummonDialog({
   const [project, setProject] = useState<string>(projectId ?? '');
   const [prompt, setPrompt] = useState(defaultPrompt);
   const promptInput = useRef<HTMLTextAreaElement>(null);
-  const chosen = who || startable.find((m) => availability?.find((a) => a.agentId === m.member._id)?.access.allowed)?.member._id || startable[0]?.member._id || '';
+  const chosen =
+    who ||
+    startable.find((m) => availability?.find((a) => a.agentId === m.member._id)?.access.allowed)?.member._id ||
+    startable[0]?.member._id ||
+    '';
   const access = availability?.find((a) => a.agentId === chosen)?.access;
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-lg" initialFocus={promptInput}>
+      <DialogContent size="md" initialFocus={promptInput}>
         <DialogHeader>
           <DialogTitle>Start a run</DialogTitle>
-          <DialogDescription>The agent starts on its device, works, and reports back in chat. You can stop it from the Agents page.</DialogDescription>
+          <DialogDescription>It starts on its device and reports back in chat.</DialogDescription>
         </DialogHeader>
         {members && !startable.length ? (
-          <p className="py-4 text-base text-muted-foreground">No agent can be started right now. Connect a device and turn its runner on (Agents → Connect a device).</p>
+          <p className="py-2 text-base text-muted-foreground">
+            No agent can be started now. Turn on a device's runner first.
+          </p>
         ) : (
-          <div className="space-y-4 py-2">
+          <div className="grid gap-4">
             <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-2">
+              <div className="grid gap-1.5">
                 <Label htmlFor="run-agent">Agent</Label>
                 <OptionSelect
                   id="run-agent"
                   className="w-full"
                   value={chosen}
                   onChange={setWho}
-                  options={startable.map((m) => ({ value: m.member._id, label: `${m.member.name}${agentState(m, now).online ? '' : ' (offline: runs when back)'}` }))}
+                  options={startable.map((m) => ({
+                    value: m.member._id,
+                    label: `${m.member.name}${agentState(m, now).online ? '' : ' (offline, runs when back)'}`,
+                  }))}
                 />
               </div>
-              <div className="space-y-2">
+              <div className="grid gap-1.5">
                 <Label htmlFor="run-project">Project</Label>
                 <OptionSelect
                   id="run-project"
@@ -76,28 +92,49 @@ export function SummonDialog({
                   value={project}
                   onChange={setProject}
                   disabled={!!issueId}
-                  options={[{ value: '', label: 'None' }, ...w.projects.map((p) => ({ value: p.project._id, label: p.project.name }))]}
+                  options={[
+                    { value: '', label: 'None' },
+                    ...w.projects.map((p) => ({ value: p.project._id, label: p.project.name })),
+                  ]}
                 />
               </div>
             </div>
-            {access?.reason && <p role="status" className="text-base text-muted-foreground">{access.reason}</p>}
-            <div className="space-y-2">
+            {access?.reason && (
+              <p role="status" className="text-base text-muted-foreground">
+                {access.reason}
+              </p>
+            )}
+            <div className="grid gap-1.5">
               <Label htmlFor="run-prompt">What should it do?</Label>
-              <Textarea ref={promptInput} id="run-prompt" rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="e.g. Read the Vale launch brief and draft the landing page copy as a doc." />
+              <Textarea
+                ref={promptInput}
+                id="run-prompt"
+                rows={6}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                placeholder="Read the launch brief and draft the landing page copy as a doc."
+              />
             </div>
           </div>
         )}
         <DialogFooter>
-          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
           <Button
+            variant="primary"
             disabled={!chosen || !prompt.trim() || !access?.allowed || queuing}
-            title={access?.reason}
             onClick={async () => {
               if (sending.current) return;
               sending.current = true;
               setQueuing(true);
               try {
-                await start({ agentId: chosen as Id<'members'>, prompt, issueId, projectId: (project || undefined) as Id<'projects'> | undefined });
+                await start({
+                  agentId: chosen as Id<'members'>,
+                  prompt,
+                  issueId,
+                  projectId: (project || undefined) as Id<'projects'> | undefined,
+                });
                 toast.success('Run queued');
                 onClose();
               } catch (e) {

@@ -84,13 +84,25 @@ export function ItemsBar({
 
   return (
     <>
-      <SelectionDock count={picked.length} label={label} onClear={onClear}>
+      <SelectionDock
+        count={picked.length}
+        label={label}
+        onClear={onClear}
+        actions={[
+          ...(archive ? [{ id: 'archive', label: 'Archive', icon: Archive, disabled: busy, onSelect: () => void archiving(true) }] : []),
+          ...(restore ? [{ id: 'restore', label: 'Restore', icon: RotateCcw, disabled: busy, onSelect: () => void archiving(false) }] : []),
+          ...(onSelectAll && shown !== undefined && picked.length < shown
+            ? [{ id: 'all', label: `Select all ${shown}`, icon: ListChecks, disabled: busy, onSelect: onSelectAll }]
+            : []),
+          ...(remove ? [{ id: 'delete', label: 'Delete forever', icon: Trash2, danger: true, disabled: busy, onSelect: () => setDeleting(true) }] : []),
+        ]}
+      >
         {move && projectId && tree.folders.length > 0 && (
           <DropdownMenu>
             <DropdownMenuTrigger render={<Button size="sm" variant="ghost" disabled={busy} />}>
               <FolderInput /> Move to
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="max-h-80 w-60 overflow-y-auto">
+            <DropdownMenuContent align="start" side="top" width="md" className="max-h-80 overflow-y-auto">
               <DropdownMenuGroup>
                 <DropdownMenuLabel>Move {what} to</DropdownMenuLabel>
                 <FolderItems
@@ -105,26 +117,6 @@ export function ItemsBar({
               </DropdownMenuGroup>
             </DropdownMenuContent>
           </DropdownMenu>
-        )}
-        {archive && (
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void archiving(true)}>
-            <Archive /> Archive
-          </Button>
-        )}
-        {restore && (
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => void archiving(false)}>
-            <RotateCcw /> Restore
-          </Button>
-        )}
-        {remove && (
-          <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} aria-haspopup="dialog" onClick={() => setDeleting(true)}>
-            <Trash2 /> Delete forever
-          </Button>
-        )}
-        {onSelectAll && shown !== undefined && picked.length < shown && (
-          <Button size="sm" variant="ghost" disabled={busy} onClick={onSelectAll}>
-            <ListChecks /> Select all {shown}
-          </Button>
         )}
       </SelectionDock>
       <DeleteManyDialog

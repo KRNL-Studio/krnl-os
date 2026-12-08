@@ -19,6 +19,8 @@ export default defineConfig((env) => {
     // The shell's own presence hook calls the real client, so it needs the same stand-in.
     { find: /^@\/backend\/presence$/, replacement: p('presence.ts') },
     { find: /^@convex-dev\/prosemirror-sync\/blocknote$/, replacement: p('prosemirror-sync.ts') },
+    // The sample data's ids are short and readable, not the 32 characters a real id has (preview/ids.ts).
+    { find: /^@\/lib\/ids$/, replacement: p('ids.ts') },
   ];
   const rest = ((b.resolve?.alias ?? []) as Alias[]).filter((a) => !mocks.some((m) => String(m.find) === String(a.find)));
   // Worktrees often link node_modules to the main checkout's: its fonts must still be served.

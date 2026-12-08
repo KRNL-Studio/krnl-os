@@ -20,10 +20,21 @@ export const AuthLoading = (_: { children: ReactNode }) => null;
 
 type Any = any;
 
+/* The real client hands every render the same object until the data changes. fixtures.ts builds a new one per
+   call, so a component that keeps the last answer it saw (`value !== kept` sets state) rendered forever: the
+   issue list failed with "Too many re-renders". Answers are kept until the next `atlas-preview-update`. */
+const answers = new Map<string, Any>();
+const stableAnswer = (name: string, args: Any) => {
+  const key = `${name}|${JSON.stringify(args)}`;
+  if (!answers.has(key)) answers.set(key, answer(name, args));
+  return answers.get(key);
+};
+
 let revision = 0;
 const listeners = new Set<() => void>();
 window.addEventListener('atlas-preview-update', () => {
   revision++;
+  answers.clear();
   listeners.forEach((fn) => fn());
 });
 const subscribe = (fn: () => void) => {
@@ -40,12 +51,14 @@ export function useQuery(ref: Any, args?: Any): Any {
   if (args === 'skip') return undefined;
   const name = getFunctionName(ref);
   if (failing.has(name)) throw new Error(`Preview: ${name} failed`);
-  return answer(name, args ?? {});
+  return stableAnswer(name, args ?? {});
 }
+
+const NO_RESULTS: Any[] = [];
 
 export function usePaginatedQuery(ref: Any, args: Any): Any {
   useSyncExternalStore(subscribe, snapshot);
-  const results = args === 'skip' ? [] : (answer(getFunctionName(ref), args)?.page ?? []);
+  const results = args === 'skip' ? NO_RESULTS : (stableAnswer(getFunctionName(ref), args)?.page ?? NO_RESULTS);
   return { results, status: 'Exhausted', isLoading: false, loadMore: () => {} };
 }
 
