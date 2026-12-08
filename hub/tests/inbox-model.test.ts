@@ -109,10 +109,10 @@ test('the greeting band names the person, and says nothing needs them when the l
   const host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
   const now = new Date(2026, 11, 8, 10);
-  act(() => root!.render(createElement(Greeting, { name: 'Ada', empty: false, open: 6, now })));
+  act(() => root!.render(createElement(Greeting, { name: 'Ada', empty: false, now })));
   const band = host.querySelector('[data-slot=inbox-greeting]')!;
-  // The day and the open count in the mono label, then the greeting as the title (spec 10.12).
-  expect(band.querySelector('[data-slot=inbox-date]')?.textContent).toBe('Tue 8 Dec · 6 open');
+  // The day in the mono label, then the greeting as the title (spec 10.12).
+  expect(band.querySelector('[data-slot=inbox-date]')?.textContent).toBe('Tue 8 Dec');
   expect(band.querySelector('[data-slot=inbox-date]')?.className).toContain('font-mono');
   expect(band.querySelector('[data-slot=inbox-date]')?.className).not.toMatch(/accent|brand|primary/);
   expect(band.querySelector('.type-title')?.textContent).toMatch(/^(Up late|Good (morning|afternoon|evening)), Ada$/);

@@ -158,7 +158,7 @@ export function Inbox() {
           </>
         }
       />
-      {tab === 'open' && <Greeting name={w.me.name.split(' ')[0]} empty={openEmpty} open={listed ? current.length : undefined} />}
+      {tab === 'open' && <Greeting name={w.me.name.split(' ')[0]} empty={openEmpty} />}
       <PageBody width="list" className={cn(tab === 'open' && 'pt-0')}>
         {loading ? (
           // The rows' tick box keeps its room at rest, and their "⋯" too, so the skeleton's avatars and times sit
@@ -217,19 +217,18 @@ export function Inbox() {
 
 /**
  * The greeting band (spec 7, 5.2 and 10.12), the one place the amber print sits on a working screen. 144 px over the
- * list while items are open: the day and the open count in mono, then the greeting as a 20/600 title, 16 px above
+ * list while items are open: the day in mono, then the greeting as a 20/600 title, 16 px above
  * the first row. 200 px when nothing is open, where it is the empty state. It spans the panel, so its field composes
  * with every other one; its text lines up with the list's column.
  */
-export function Greeting({ name, empty, open, now = new Date() }: { name: string; empty: boolean; open?: number; now?: Date }) {
+export function Greeting({ name, empty, now = new Date() }: { name: string; empty: boolean; now?: Date }) {
   return (
     <div data-slot="inbox-greeting" data-empty={empty ? '' : undefined} className={cn('relative w-full shrink-0', empty ? 'h-50' : 'h-36')}>
       <TextureField surface="band" className="absolute inset-0" />
       <div className="relative z-1 mx-auto flex h-full w-full max-w-240 flex-col justify-end px-6 pb-4 max-md:px-4">
-        {/* The day, and how many are open, in the mono label face (spec 10.12). Grey: the count is not a wait. */}
+        {/* The day in the mono label face (spec 10.12). Grey: it is not a wait. */}
         <p data-slot="inbox-date" className="font-mono text-2xs font-medium tracking-wider text-subtle-foreground uppercase tabular-nums">
           {format(now, 'EEE d MMM')}
-          {open ? ` · ${open} open` : ''}
         </p>
         <p className="mt-1 type-title text-foreground">
           {greeting()}, {name}

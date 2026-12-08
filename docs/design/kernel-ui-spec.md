@@ -1313,7 +1313,7 @@ Against after-pictures (1440 light and dark, 1024, 390) and the code on `ui/over
 11. **Wave order.** A contracts PR (2.0) and two steps in wave 2 remove the hidden dependencies; lint rules start
     in 2.0 on an allow-list; databases run alongside screens.
 12. **Inbox greeting.** Kept as the named exception to 4.4. Revised by decision 14: 144 px while there is work,
-    with the day and the open count in an 11/500 mono label (text-3, never orange) over the greeting as a 20/600
+    with the day in an 11/500 mono label (text-3, never orange) over the greeting as a 20/600
     title; 200 px as the empty state, adding "Nothing needs you".
 13. **Weights in dark.** Not decided from words: wave 1 renders both and the coordinator picks from the picture.
 14. **Dither signature (8 Dec 2026).** From the design options, Rohit picked look B: the print becomes the brand
