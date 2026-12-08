@@ -581,7 +581,9 @@ fn pins_of(ctx: &Ctx, r: &Read, issue: &Doc) -> AppResult<Value> {
         out.as_object_mut().unwrap().extend(fields(json!({"site":site.as_ref().map(|s|str_of(s,"name")).unwrap_or("A removed site"),"label":element_label(&p["target"]),"browser":browser_of(text(&p["page"],"userAgent")),"by":by.as_ref().map(|m|str_of(m,"name")).unwrap_or("Someone"),"at":p["_creationTime"]})));
         pins.push(out);
     }
-    let media = take(r.scan(Table::IssueMedia, &[("issueId", json!(id(issue)))], Order::Asc, None)?, 40, |_| true);
+    // Files people attach to the issue are its attachments, not a pin's screenshots.
+    let shot = |m: &Doc| m.get("role").and_then(Value::as_str) != Some(super::attached_files::ATTACHMENT_ROLE);
+    let media = take(r.scan(Table::IssueMedia, &[("issueId", json!(id(issue)))], Order::Asc, None)?, 40, shot);
     let mut shots = Vec::new();
     for m in media {
         if let Some(url) = storage::get_url(ctx.app, r, str_of(&m, "storageId"), Some(&storage::context_of(ctx)))? {

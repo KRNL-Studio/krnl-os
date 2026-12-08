@@ -204,6 +204,12 @@ fn serve<'a>(
             }
         }
     }
+    // The files a chat message carries (the core's own) go in the export with the message.
+    if !personal && table == "messages" {
+        for (step, _) in &page.rows {
+            attachments.extend(super::export_rows::message_files(&step.row));
+        }
+    }
     let cursor = page.cursor.as_ref().map(|p| export_walk::encode(&scope, p));
     let mut response = json!({
         "rows": page.rows.into_iter().map(|(_, value)| value).collect::<Vec<_>>(),

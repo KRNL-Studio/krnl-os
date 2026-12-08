@@ -8,7 +8,6 @@
 //! krnld homes [--json]                list the KRNL OS homes this machine is paired with
 //! krnld unpair <home URL>
 //! krnld rehome <old URL> <new URL>    the same home at a new port keeps its key
-//! krnld mcp [--keep-out DIR]...       the KRNL OS tools for a run krnld started, over stdio
 //! krnld pipe                          join stdin and stdout to the local daemon (for SSH)
 //! krnld ls                            list sessions
 //! krnld new <claude|codex|shell> [--cwd D] [--title T] [-- ARGS...]
@@ -41,9 +40,6 @@
 //! in a `status.json` beside its config (starting, idle, running, error), which `homes` shows and
 //! the desktop app reads. `service install --runner` makes a service that runs the runner too.
 //! `serve --with-parent` stops, as a TERM stops it, once the program that started it has gone.
-//! `mcp` is the MCP server the runner hands Claude Code or Codex for one run, in place of the Node
-//! kit's `atlas-mcp.mjs`: the run's tools, its token from the environment, and no upload from a
-//! `--keep-out` folder (the runner names the one that holds the home's key).
 //! Every command takes `--dir D` to use one folder for the socket and state instead of the
 //! platform's defaults. `ls`, `new`, `attach` and `end` take `--ssh HOST` to reach the krnld on
 //! another machine instead, as `ssh HOST` would reach it; a host never seen before is refused with
@@ -165,15 +161,6 @@ mod unix {
     use tokio::io::AsyncWriteExt;
 
     pub async fn run(word: &str, a: &Args) -> anyhow::Result<()> {
-        if word == "mcp" {
-            // Started by a run's CLI, with the run's environment; it needs none of krnld's folders.
-            // A variable that is not UTF-8 is none of the run's, so it is left out rather than a panic.
-            let env: std::collections::HashMap<String, String> =
-                std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
-            let keep_out = a.flag_all("--keep-out").into_iter().map(PathBuf::from).collect();
-            let settings = krnld::runner::mcp::Settings::from_env(&env, keep_out)?;
-            return krnld::runner::mcp::serve(krnld::runner::mcp::Server::new(settings)?).await;
-        }
         let dirs = a.dirs()?;
         match word {
             "serve" => {

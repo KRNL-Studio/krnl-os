@@ -28,6 +28,7 @@ mod agent_live;
 mod agent_wakes;
 mod agents;
 mod archive;
+pub(crate) mod attached_files;
 mod board_comments;
 mod board_ops;
 mod boards;
@@ -233,6 +234,7 @@ const MODULES: &[Functions] = &[
     agent_live::FUNCTIONS,
     agents::FUNCTIONS,
     archive::FUNCTIONS,
+    attached_files::FUNCTIONS,
     board_comments::FUNCTIONS,
     boards::FUNCTIONS,
     channels::FUNCTIONS,

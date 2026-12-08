@@ -134,12 +134,12 @@ pub fn load_config(path: &Path) -> anyhow::Result<Config> {
     if device.is_none() {
         bad.push("device must be a short name with no spaces or \"@\"".into());
     }
-    // TS: MCP_PATH, the kit's atlas-mcp.mjs under Node. krnld serves a run's KRNL OS tools itself
-    // (`krnld mcp`, mcp.rs), so a machine with krnld needs no Node kit. The folder that holds this
-    // config holds its key, so a run never uploads a file from it.
-    let (command, args) = mcp_command(path);
-    let presets_for = RunPresets { command: command.clone(), args: args.clone(), level: Level::Edit };
-    let chat_presets = RunPresets { command, args, level: Level::Chat };
+    // TS: MCP_PATH, beside atlas-runner.mjs. krnld has no kit folder of its own, so it is the
+    // installed kit's, ~/.atlas, wherever the config is.
+    let mcp = join(&[homedir().as_str(), ".atlas", "atlas-mcp.mjs"]);
+    let node = resolve_command("node").unwrap_or_else(|| "node".into());
+    let presets_for = RunPresets { mcp_path: mcp.clone(), node: node.clone(), level: Level::Edit };
+    let chat_presets = RunPresets { mcp_path: mcp, node, level: Level::Chat };
     let named = |a: &Js| a.get("preset").filter(|p| p.truthy()).map(|p| p.as_str().and_then(Preset::named));
     let mut agents = Vec::new();
     // The command line for a chat run: presets only (atlas-tools.mjs runPresets).
@@ -249,25 +249,13 @@ pub fn project_dirs(cfg: &Config) -> Vec<(String, String)> {
     dirs.into_iter().filter_map(|(n, d)| d.as_str().filter(|d| !d.is_empty()).map(|d| (n, d.to_owned()))).collect()
 }
 
-/// The command a run's CLI starts for the KRNL OS tools: this krnld, as `krnld mcp`, kept out of
-/// the folder that holds `config`.
-fn mcp_command(config: &Path) -> (String, Vec<String>) {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "krnld".into());
-    // Linux names a binary that was replaced while it ran "<path> (deleted)"; the path is where its
-    // update now is.
-    let exe = exe.strip_suffix(" (deleted)").map(str::to_owned).unwrap_or(exe);
-    let folder = config.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-    (exe, vec!["mcp".into(), "--keep-out".into(), folder.to_string_lossy().into_owned()])
-}
-
 /// TS: os.homedir()
-pub(super) fn homedir() -> String {
+fn homedir() -> String {
     std::env::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// TS: os.hostname()
-pub(super) fn hostname() -> String {
+fn hostname() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: gethostname(2) writes at most `buf.len()` bytes into `buf`.
     if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
@@ -458,22 +446,9 @@ mod tests {
         assert_eq!(c.presets.get("claude-code"), Some(&Preset::Claude));
         assert!(c.dirs.is_empty());
         assert_eq!((c.max_concurrent, c.timeout_minutes, c.auto_update), (1, 60.0, true));
-        // The MCP server a preset hands its CLI is this krnld, kept out of the config's folder, never
-        // the Node kit's.
-        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
-        let folder = fs::canonicalize(path.parent().unwrap()).unwrap().to_string_lossy().into_owned();
-        let server = serde_json::json!({"command": exe, "args": ["mcp", "--keep-out", folder]});
-        for (name, cmd) in [("claude-code", &c.agents[2].1), ("chat claude-code", &c.chat["claude-code"])] {
-            let config = &cmd[cmd.iter().position(|a| a == "--mcp-config").unwrap() + 1];
-            let config: serde_json::Value = serde_json::from_str(config).unwrap();
-            let mut got = config["mcpServers"]["krnl-os"].clone();
-            got.as_object_mut().unwrap().remove("env");
-            assert_eq!(got, server, "{name}");
-        }
-        let codex = &c.agents[0].1;
-        assert!(codex.contains(&format!("mcp_servers.krnl-os.command={}", serde_json::json!(exe))));
-        assert!(codex.contains(&format!("mcp_servers.krnl-os.args={}", server["args"])));
-        assert!(!codex.iter().chain(&c.agents[2].1).any(|a| a.contains("atlas-mcp.mjs")));
+        // The MCP server a preset hands its CLI is the installed kit's, not one beside the config.
+        let mcp = format!("{}/.atlas/atlas-mcp.mjs", homedir());
+        assert!(c.agents[2].1.iter().any(|a| a.contains(&serde_json::to_string(&[&mcp]).unwrap())));
     }
 
     #[test]

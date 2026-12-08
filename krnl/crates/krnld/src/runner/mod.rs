@@ -31,7 +31,6 @@ mod js;
 mod launch;
 mod launches;
 mod live;
-pub mod mcp;
 mod outbox;
 mod plan;
 mod resume;
