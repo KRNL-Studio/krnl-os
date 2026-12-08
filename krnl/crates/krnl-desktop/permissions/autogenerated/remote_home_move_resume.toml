@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remote-home-move-resume"
+description = "Enables the remote_home_move_resume command without any pre-configured scope."
+commands.allow = ["remote_home_move_resume"]
+
+[[permission]]
+identifier = "deny-remote-home-move-resume"
+description = "Denies the remote_home_move_resume command without any pre-configured scope."
+commands.deny = ["remote_home_move_resume"]

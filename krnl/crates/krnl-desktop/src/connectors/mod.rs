@@ -678,10 +678,10 @@ pub(crate) fn data_dir(db: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Installs Settings, Connectors in `app`, and starts the sidecar on `runtime` if a connector is set
-/// up. The returned host is stopped when the app exits (main.rs).
-pub(crate) fn install(
-    app: &mut krnl_api::App,
+/// Makes the connectors' host, and starts the sidecar on `runtime` if a connector is set up. Each core
+/// made is given it (`App::install_connectors`), so a moved workspace's core keeps the same sidecar. The
+/// host is stopped when the app exits (main.rs).
+pub(crate) fn host(
     runtime: &tokio::runtime::Handle,
     profile: &str,
     db: &Path,
@@ -697,7 +697,6 @@ pub(crate) fn install(
         Arc::new(node::find),
         Backoff::default(),
     ));
-    app.install_connectors(host.clone());
     let resumed = host.clone();
     runtime.spawn(async move { resumed.resume().await });
     host

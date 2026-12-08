@@ -4,6 +4,7 @@ import { NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-rout
 import { useAuth } from '@/auth';
 import { useTheme } from '@/lib/theme';
 import {
+  ArrowRightLeft,
   Bot,
   Check,
   ChevronDown,
@@ -77,6 +78,7 @@ import { looksLikeId } from '@/lib/ids';
 import { useTexture, type Texture } from '@/lib/texture';
 import { ShortcutSheet } from './ShortcutSheet';
 import { listenForDesktopMenu, rememberDesktopPlace } from '@/lib/desktopNavigation';
+import { canMove } from '@/homes/move';
 import { useDockSwitcher, useHomesContext } from '@/homes/context';
 import { homeLabel, OtherHomeItems, useHomeChoices } from '@/homes/HomeSwitcher';
 import { useLocality } from './locality';
@@ -446,6 +448,11 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
             <DropdownMenuItem onClick={() => navigate('/welcome')}>
               <Plus aria-hidden /> Create a workspace
             </DropdownMenuItem>
+            {isAdmin(data) && canMove() && (
+              <DropdownMenuItem onClick={() => navigate(`/w/${data.workspace._id}/settings#move`)}>
+                <ArrowRightLeft aria-hidden /> Move this workspace to…
+              </DropdownMenuItem>
+            )}
           </DropdownMenuGroup>
           {homes && (
             <>

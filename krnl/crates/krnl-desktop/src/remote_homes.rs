@@ -26,6 +26,10 @@
 //!
 //! The commands are granted only to the main windows on the core's loopback origin (`allow`), like the
 //! appearance command (window_theme.rs), and every other app command stays refused (build.rs's app manifest).
+//!
+//! This computer's home can be moved to a remote home and back (`remote_home_move`, remote_homes/moving.rs).
+
+mod moving;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -45,7 +49,7 @@ use tokio_tungstenite::tungstenite::Message;
 use url::{Host, Url};
 
 /// The commands the page may call, as build.rs's app manifest names them (a test keeps the two the same).
-pub const COMMANDS: [&str; 12] = [
+pub const COMMANDS: [&str; 18] = [
     "remote_home_save",
     "remote_home_redeem",
     "remote_home_forget",
@@ -58,6 +62,12 @@ pub const COMMANDS: [&str; 12] = [
     "remote_home_socket_next",
     "remote_home_socket_send",
     "remote_home_socket_close",
+    "remote_home_move",
+    "remote_home_move_status",
+    "remote_home_move_cancel",
+    "remote_home_move_finish",
+    "remote_home_move_interrupted",
+    "remote_home_move_resume",
 ];
 
 /// The whole connection test, every request in it included.
@@ -1416,6 +1426,64 @@ pub async fn remote_home_socket_close(
     Ok(())
 }
 
+#[tauri::command]
+pub async fn remote_home_move(
+    homes: State<'_, RemoteHomes>,
+    moving: State<'_, Arc<moving::Moving>>,
+    direction: moving::Direction,
+    auth_ref: String,
+    endpoint: String,
+    name: String,
+) -> Result<krnl_api::moves::client::Progress, String> {
+    let remote = moving::remote(&homes, &auth_ref, &endpoint, &name).await?;
+    let journal = moving::Journal { direction, auth_ref, endpoint, name: remote.name.clone() };
+    moving.start(journal, remote)
+}
+
+#[tauri::command]
+pub async fn remote_home_move_status(
+    moving: State<'_, Arc<moving::Moving>>,
+) -> Result<Option<krnl_api::moves::client::Progress>, String> {
+    Ok(moving.status())
+}
+
+#[tauri::command]
+pub async fn remote_home_move_cancel(moving: State<'_, Arc<moving::Moving>>) -> Result<bool, String> {
+    Ok(moving.cancel())
+}
+
+#[tauri::command]
+pub async fn remote_home_move_finish(
+    homes: State<'_, RemoteHomes>,
+    moving: State<'_, Arc<moving::Moving>>,
+    direction: moving::Direction,
+    auth_ref: String,
+    endpoint: String,
+    name: String,
+) -> Result<(), String> {
+    let remote = moving::remote(&homes, &auth_ref, &endpoint, &name).await?;
+    moving.finish(direction, remote).await
+}
+
+/// A move that did not end (the app quit in the middle, or putting things back could not reach a home).
+#[tauri::command]
+pub async fn remote_home_move_interrupted(
+    moving: State<'_, Arc<moving::Moving>>,
+) -> Result<Option<moving::Interrupted>, String> {
+    Ok(moving.interrupted())
+}
+
+/// Sort out the move that did not end: finish it, or put both homes back. `anyway` lets the source take
+/// changes again without checking the other home, for one that is gone for good.
+#[tauri::command]
+pub async fn remote_home_move_resume(
+    homes: State<'_, RemoteHomes>,
+    moving: State<'_, Arc<moving::Moving>>,
+    anyway: bool,
+) -> Result<krnl_api::moves::client::Recovered, String> {
+    moving.resume(&homes, anyway).await
+}
+
 fn capability(origin: &str) -> CapabilityBuilder {
     COMMANDS.iter().fold(
         CapabilityBuilder::new("remote-homes").local(false).remote(format!("{origin}/*")).window("main-*"),
@@ -1424,8 +1492,15 @@ fn capability(origin: &str) -> CapabilityBuilder {
 }
 
 /// Keep the remote homes' state, and grant their commands to the main windows on this launch's loopback origin.
-pub fn install(app: &AppHandle, profile: &str, origin: &str) -> tauri::Result<()> {
+/// `token` is the core's launch token and `db` its database, for moving this computer's home.
+pub fn install(app: &AppHandle, profile: &str, origin: &str, token: &str, db: &std::path::Path) -> tauri::Result<()> {
     app.manage(RemoteHomes::new(profile));
+    match moving::Moving::new(origin, token, db) {
+        Ok(moving) => {
+            app.manage(Arc::new(moving));
+        }
+        Err(error) => tracing::warn!(%error, "moving a home is not available"),
+    }
     app.add_capability(capability(origin))
 }
 
