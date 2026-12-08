@@ -10,6 +10,7 @@ fn main() {
     // (remote_homes::install, save_file::install).
     const COMMANDS: &[&str] = &[
         "remote_home_save",
+        "remote_home_redeem",
         "remote_home_forget",
         "remote_home_status",
         "remote_home_probe",

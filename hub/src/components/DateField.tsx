@@ -37,7 +37,9 @@ function dateLabel(value: string): string {
  */
 function readTime(text: string, whole: boolean): string | null {
   const t = text.trim();
-  const m = whole ? /^(\d{1,2})[:.](\d{2})$|^(\d{2})(\d{2})$/.exec(t) : /^(\d{1,2})(?:[:.](\d{2}))?$|^(\d{1,2})(\d{2})$/.exec(t);
+  const m = whole
+    ? /^(\d{1,2})[:.](\d{2})$|^(\d{2})(\d{2})$/.exec(t)
+    : /^(\d{1,2})(?:[:.](\d{2}))?$|^(\d{1,2})(\d{2})$/.exec(t);
   if (!m) return null;
   const hour = Number(m[1] ?? m[3]);
   const minute = Number(m[2] ?? m[4] ?? 0);
@@ -51,7 +53,15 @@ function readTime(text: string, whole: boolean): string | null {
  * one (9) is written out (09:00) on Enter or on leaving, and anything else, an empty field too, goes back to the
  * time before.
  */
-function TimeInput({ value, disabled, onChange }: { value: string; disabled: boolean; onChange: (time: string) => void }) {
+function TimeInput({
+  value,
+  disabled,
+  onChange,
+}: {
+  value: string;
+  disabled: boolean;
+  onChange: (time: string) => void;
+}) {
   const [draft, setDraft] = useState(value);
   // A new time from outside (a day picked, Today) replaces what is typed, during render rather than in an effect.
   const [held, setHeld] = useState(value);
@@ -97,7 +107,17 @@ function TimeInput({ value, disabled, onChange }: { value: string; disabled: boo
  * A month of days to pick one from. Arrow keys move a day or a week, Page Up and Page Down a month (a year with
  * Shift), Home and End go to the start and end of the week, and Enter or Space picks.
  */
-export function Calendar({ value, onSelect, id, className }: { value: string; onSelect: (day: string) => void; id?: string; className?: string }) {
+export function Calendar({
+  value,
+  onSelect,
+  id,
+  className,
+}: {
+  value: string;
+  onSelect: (day: string) => void;
+  id?: string;
+  className?: string;
+}) {
   const chosen = dayOf(value);
   const picked = chosen ? format(chosen, DAY) : '';
   const [focus, setFocus] = useState<Date>(() => chosen ?? new Date());
@@ -144,20 +164,32 @@ export function Calendar({ value, onSelect, id, className }: { value: string; on
   return (
     <div className={cn('w-62 select-none max-md:w-80', className)}>
       <div className="mb-1 flex items-center justify-between gap-1">
-        <Button type="button" variant="ghost" size="icon-sm" aria-label="Previous month" onClick={() => setFocus(addMonths(focus, -1))}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Previous month"
+          onClick={() => setFocus(addMonths(focus, -1))}
+        >
           <ChevronLeft />
         </Button>
         <p className="text-sm font-medium" aria-live="polite">
           {format(focus, 'MMMM yyyy')}
         </p>
-        <Button type="button" variant="ghost" size="icon-sm" aria-label="Next month" onClick={() => setFocus(addMonths(focus, 1))}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Next month"
+          onClick={() => setFocus(addMonths(focus, 1))}
+        >
           <ChevronRight />
         </Button>
       </div>
       <div ref={grid} id={id} role="grid" aria-label={format(focus, 'MMMM yyyy')} onKeyDown={onKeyDown}>
         <div role="row" className="grid grid-cols-7">
           {WEEKDAYS.map((d) => (
-            <span key={d} role="columnheader" className="grid h-7 place-items-center text-2xs text-muted-foreground">
+            <span key={d} role="columnheader" className="grid h-7 place-items-center text-2xs text-subtle-foreground">
               {d}
             </span>
           ))}
@@ -177,10 +209,10 @@ export function Calendar({ value, onSelect, id, className }: { value: string; on
                     aria-current={key === today ? 'date' : undefined}
                     onClick={() => onSelect(key)}
                     onFocus={() => key !== focused && setFocus(day)}
-                    // The ring stands 2px off the day, on the popover: on the picked day's ink fill it would not show.
+                    // The one focus ring stands 2px off the day, so it shows on the picked day's ink fill too.
                     className={cn(
-                      'relative mx-auto grid size-8 place-items-center rounded-md text-sm tabular-nums outline-none hover:bg-muted focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-popover max-md:size-11',
-                      key === today && 'font-semibold underline decoration-1 underline-offset-4',
+                      'relative mx-auto grid size-8 place-items-center rounded-md text-sm tabular-nums transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:duration-0 focus-visible:z-10 max-md:size-11',
+                      key === today && 'font-medium underline decoration-1 underline-offset-4',
                       key === picked && 'bg-foreground text-background hover:bg-foreground',
                     )}
                   >
@@ -212,15 +244,15 @@ export function DateField({
   'aria-label': label,
   'aria-invalid': invalid,
 }: {
-  value: string;
-  onChange: (value: string) => void;
-  withTime?: boolean;
-  placeholder?: string;
-  disabled?: boolean;
+  'value': string;
+  'onChange': (value: string) => void;
+  'withTime'?: boolean;
+  'placeholder'?: string;
+  'disabled'?: boolean;
   /** `field` stands with inputs, in their outline; `picker` stands with the issue pickers, a quiet button. */
-  look?: 'field' | 'picker';
-  autoFocus?: boolean;
-  className?: string;
+  'look'?: 'field' | 'picker';
+  'autoFocus'?: boolean;
+  'className'?: string;
   'aria-label'?: string;
   'aria-invalid'?: boolean;
 }) {
@@ -245,17 +277,18 @@ export function DateField({
         autoFocus={autoFocus}
         aria-label={label ? `${label}: ${shown || placeholder}` : undefined}
         aria-invalid={invalid || undefined}
-        // Its own ink and weight, whatever the label round it uses: only the placeholder is muted.
+        // Its own ink and weight, whatever the label round it uses: only the placeholder is muted. Spec 3.9: an
+        // input's 32 px, radius 6, --card ground and --input edge; focus is the one global ring.
         className={cn(
-          'inline-flex min-w-0 items-center gap-1.5 text-left font-normal whitespace-nowrap text-foreground outline-none disabled:pointer-events-none disabled:opacity-50 aria-expanded:bg-muted [&>svg]:size-3.5 [&>svg]:shrink-0 [&>svg]:text-muted-foreground',
+          'inline-flex min-w-0 items-center gap-1.5 text-left font-normal whitespace-nowrap text-foreground transition-colors duration-(--dur-fast) hover:duration-0 disabled:pointer-events-none disabled:opacity-45 [&>svg]:size-3.5 [&>svg]:shrink-0 [&>svg]:text-faint-foreground',
           look === 'field'
-            ? 'h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-md hover:bg-muted/50 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-invalid:border-destructive aria-invalid:focus-visible:ring-destructive md:text-base dark:bg-input/30'
-            : 'h-7 rounded-md px-1.5 text-base hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring',
+            ? 'h-8 w-full rounded-md border border-input bg-card px-3 text-base hover:border-border-strong aria-expanded:border-border-strong aria-invalid:border-danger-fg'
+            : 'h-7 rounded-md px-2 text-sm hover:bg-fill-hover aria-expanded:bg-fill-selected',
           className,
         )}
       >
         <CalendarDays aria-hidden />
-        <span className={cn('min-w-0 truncate', !shown && 'text-muted-foreground')}>{shown || placeholder}</span>
+        <span className={cn('min-w-0 truncate', !shown && 'text-faint-foreground')}>{shown || placeholder}</span>
       </PopoverTrigger>
       <PopoverContent
         align="start"
@@ -277,7 +310,7 @@ export function DateField({
             <TimeInput value={time} disabled={!day} onChange={(next) => onChange(`${day}T${next}`)} />
           </label>
         )}
-        <div className="flex items-center justify-between gap-2 border-t pt-2">
+        <div className="flex items-center justify-between gap-2 border-t border-border pt-2">
           <Button type="button" variant="ghost" size="sm" onClick={() => pick(format(new Date(), DAY))}>
             Today
           </Button>

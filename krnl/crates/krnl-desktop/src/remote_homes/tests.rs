@@ -68,6 +68,10 @@ fn only_the_apps_own_paths_are_asked_for() {
         ("/api/storage/abc?storageId=x&token=y%2Bz", Route::StorageFile),
         ("/api/storage/upload?token=abc", Route::StorageUpload),
         ("/healthz", Route::Health),
+        ("/api/admin/invites", Route::AdminInvites),
+        ("/api/admin/invites/inv_0123456789abcdef", Route::AdminInvite),
+        ("/api/admin/devices", Route::AdminDevices),
+        ("/api/admin/devices/dev_0123456789abcdef", Route::AdminDevice),
     ] {
         let (url, got) = api_url(&origin, ok).unwrap();
         assert_eq!(origin_of(&url), "https://krnl.example.com", "{ok}");
@@ -135,6 +139,10 @@ fn each_route_takes_only_its_own_methods() {
     assert_eq!(Route::StorageFile.methods(), ["GET", "HEAD"]);
     assert_eq!(Route::Health.methods(), ["GET", "HEAD"]);
     assert_eq!(Route::Attachments.methods(), ["POST", "PUT"]);
+    assert_eq!(Route::AdminInvites.methods(), ["GET", "POST"]);
+    assert_eq!(Route::AdminDevices.methods(), ["GET"]);
+    assert_eq!(Route::AdminInvite.methods(), ["DELETE"]);
+    assert_eq!(Route::AdminDevice.methods(), ["DELETE"]);
 }
 
 const HOME: &str = "https://krnl.example.com";
@@ -232,35 +240,36 @@ async fn serve_once(status: &str, body: &str) -> (String, tokio::task::JoinHandl
 async fn serve_raw(answer: String) -> (String, tokio::task::JoinHandle<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let task = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut seen = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = socket.read(&mut buf).await.unwrap();
-            seen.extend_from_slice(&buf[..n]);
-            let text = String::from_utf8_lossy(&seen);
-            if let Some(end) = text.find("\r\n\r\n") {
-                let length = text[..end]
-                    .lines()
-                    .find_map(|l| {
-                        l.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(|v| v.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if seen.len() >= end + 4 + length {
-                    break;
-                }
-            }
-            if n == 0 {
+    let task = tokio::spawn(async move { answer_one(&listener, &answer).await });
+    (origin, task)
+}
+
+/// Takes one connection on `listener`, reads its request, answers `answer` and hands back what was sent.
+async fn answer_one(listener: &tokio::net::TcpListener, answer: &str) -> String {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = socket.read(&mut buf).await.unwrap();
+        seen.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&seen);
+        if let Some(end) = text.find("\r\n\r\n") {
+            let length = text[..end]
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if seen.len() >= end + 4 + length {
                 break;
             }
         }
-        let _ = socket.write_all(answer.as_bytes()).await;
-        String::from_utf8_lossy(&seen).into_owned()
-    });
-    (origin, task)
+        if n == 0 {
+            break;
+        }
+    }
+    let _ = socket.write_all(answer.as_bytes()).await;
+    String::from_utf8_lossy(&seen).into_owned()
 }
 
 #[tokio::test]
@@ -833,4 +842,239 @@ async fn unmatched_early_cancels_are_bounded_and_never_exhaust_request_slots() {
     // Active request admission still works despite 1,500 unmatched cancels.
     let guard = homes.begin(&caller, "req_fresh_01", REF).expect("early cancels must not block active calls");
     drop(guard);
+}
+
+/// A hosted core in token mode with no one signed in yet, built as `krnl-serve --auth-mode token` builds one
+/// (krnl-api's bin/krnl-serve.rs `serve`) and served on loopback. It stops when the handle is dropped.
+struct TokenCore {
+    origin: String,
+    _stop: tokio::sync::oneshot::Sender<()>,
+    _dir: CoreDir,
+}
+
+struct CoreDir(std::path::PathBuf);
+
+impl Drop for CoreDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn token_core(tokens: &str) -> TokenCore {
+    token_core_with(tokens, None).await
+}
+
+/// `token_core` with an admin token (`KRNL_ADMIN_TOKEN`), which may invite devices.
+async fn token_core_with(tokens: &str, admin: Option<&str>) -> TokenCore {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let dir = CoreDir(std::env::temp_dir().join(format!("krnl-desktop-token-core-{}-{n}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let store = krnl_store::Store::open(&dir.0.join("krnl.db"), &[7u8; 32]).unwrap();
+    let identity = krnl_api::Identity {
+        token_identifier: format!("local|{}", store.device()),
+        name: String::new(),
+        email: String::new(),
+    };
+    let mut app = krnl_api::App::new(store, identity, None);
+    app.install_remote_auth(krnl_api::remote_auth::RemoteAuth::tokens(tokens, admin).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (port, _task) = krnl_api::serve_on_until(Arc::new(app), listener, async {
+        stopped.await.ok();
+    })
+    .unwrap();
+    TokenCore { origin: format!("http://127.0.0.1:{port}"), _stop: stop, _dir: dir }
+}
+
+/// One RPC call through the saved home, as the app makes it.
+async fn call(homes: &RemoteHomes, origin: &str, kind: &str, path: &str) -> serde_json::Value {
+    let body = serde_json::json!({ "calls": [{ "kind": kind, "path": path, "args": {} }] }).to_string();
+    let headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+    let answer = homes.fetch(REF, origin, "POST", "/api/rpc", &headers, Some(&B64.encode(body))).await.unwrap();
+    assert_eq!(answer.status, 200, "{answer:?}");
+    serde_json::from_slice(&B64.decode(&answer.body).unwrap()).unwrap()
+}
+
+/// What a bearer gets from `/api/realtime-token` on `origin`: 401 until the person has an account there.
+async fn realtime_pass(origin: &str, token: &str) -> u16 {
+    let url = format!("{origin}/api/realtime-token");
+    reqwest::Client::new().post(url).bearer_auth(token).send().await.unwrap().status().as_u16()
+}
+
+/// Adding a home on a brand-new server: its good token is taken before anyone has an account there, a
+/// wrong one is still refused, and the test itself makes nothing on the server. The app then makes the
+/// account with `users:ensure`, as it does once the home opens (hub/src/app/App.tsx).
+#[tokio::test]
+async fn a_fresh_token_mode_server_takes_its_good_token_on_the_first_connect() {
+    let core = token_core(&format!(r#"[{{"token":"{TOKEN}","id":"owner","email":"owner@example.com"}}]"#)).await;
+    let origin = core.origin.as_str();
+    let (_, homes) = homes();
+    // Fresh: no account for this token yet, so a realtime pass is refused. The old test asked for one.
+    assert_eq!(realtime_pass(origin, TOKEN).await, 401);
+
+    // A wrong token, and an agent-style key the server does not know, are refused.
+    for wrong in ["vps-wrong-token-0123456789abcdefghij", "atlas_not_a_key_here_0123456789"] {
+        let probe = homes.probe(origin, Some(wrong), None).await;
+        assert_eq!((probe.ok, probe.kind), (false, Some("auth")), "{wrong}: {probe:?}");
+        assert_eq!(probe.message, "The server refused this token.");
+    }
+    let up = homes.probe(origin, None, None).await;
+    assert!(up.ok, "{up:?}");
+
+    // The good token is taken on the first connect.
+    let probe = homes.probe(origin, Some(TOKEN), None).await;
+    assert!(probe.ok, "{probe:?}");
+    assert_eq!(probe.message, "Connected. The server accepted this token.");
+    // The test made nothing: still no account.
+    assert_eq!(realtime_pass(origin, TOKEN).await, 401);
+
+    // Saved, it is checked the same way. The app opens the home and makes the account.
+    homes.save(REF, origin, TOKEN).await.unwrap();
+    let saved = homes.probe(origin, None, Some(REF)).await;
+    assert!(saved.ok, "{saved:?}");
+    let before = call(&homes, origin, "query", "users:me").await;
+    assert_eq!(before["results"][0]["value"], serde_json::Value::Null, "{before}");
+    let ensured = call(&homes, origin, "mutation", "users:ensure").await;
+    assert_eq!(ensured["results"][0]["status"], "success", "{ensured}");
+    let me = call(&homes, origin, "query", "users:me").await;
+    assert_eq!(me["results"][0]["value"]["email"], "owner@example.com", "{me}");
+    assert_eq!(realtime_pass(origin, TOKEN).await, 200);
+    let again = homes.probe(origin, None, Some(REF)).await;
+    assert!(again.ok, "{again:?}");
+
+    // A wrong token is still refused once the account exists.
+    let probe = homes.probe(origin, Some("vps-wrong-token-0123456789abcdefghij"), None).await;
+    assert_eq!(probe.kind, Some("auth"), "{probe:?}");
+}
+
+/// The token check is a core's answer: a 200 that is not one is a server problem, not a good token.
+#[tokio::test]
+async fn a_token_check_answer_that_is_not_a_cores_is_not_taken() {
+    let (_, homes) = homes();
+    let raw =
+        |body: &str| format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+    for body in ["<html>ok</html>", r#"{"results":[]}"#, r#"{"results":[{"status":"error"}]}"#] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (health, check) = (raw(HEALTHY), raw(body));
+        let server = tokio::spawn(async move {
+            answer_one(&listener, &health).await;
+            answer_one(&listener, &check).await
+        });
+        let probe = homes.probe(&origin, Some(TOKEN), None).await;
+        assert_eq!(probe.kind, Some("server"), "{body}: {probe:?}");
+        let seen = server.await.unwrap().to_ascii_lowercase();
+        assert!(seen.starts_with("post /api/rpc http/1.1"), "{seen}");
+        assert!(seen.contains(&format!("authorization: bearer {}", TOKEN.to_ascii_lowercase())), "{seen}");
+        assert!(seen.ends_with(&TOKEN_CHECK.to_ascii_lowercase()), "{seen}");
+    }
+}
+
+const ADMIN: &str = "vps-admin-only-token-0123456789abcdefgh";
+
+/// Only the admin routes for invites and devices, with ids as the server makes them: not the fence, not
+/// any other admin route, and not an id that could be read as something else.
+#[test]
+fn only_the_invite_and_device_admin_routes_are_asked_for() {
+    let origin = endpoint("https://krnl.example.com").unwrap();
+    for refused in [
+        "/api/admin/fence",
+        "/api/admin/invites/",
+        "/api/admin/invites/dev_0123456789abcdef",
+        "/api/admin/devices/inv_0123456789abcdef",
+        "/api/admin/devices/dev_0123456789abcde",
+        "/api/admin/devices/dev_0123456789abcdeg",
+        "/api/admin/devices/dev_0123456789abcdef/x",
+        "/api/invites/redeem",
+    ] {
+        assert!(api_url(&origin, refused).is_err(), "{refused} was accepted");
+    }
+}
+
+/// An invite the server's admin makes on `core`, for the person `make` names: its code.
+async fn invite(core: &TokenCore, make: serde_json::Value) -> String {
+    let answer = reqwest::Client::new()
+        .post(format!("{}/api/admin/invites", core.origin))
+        .bearer_auth(ADMIN)
+        .header("content-type", "application/json")
+        .body(make.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    let made: serde_json::Value = serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap();
+    made["code"].as_str().unwrap().to_owned()
+}
+
+/// Adding a home with an invite: the code is used once for this device's own token, which is kept in the
+/// keychain and never handed to the page, and signs in as the person invited. An admin's device then lists
+/// and revokes devices through the home, and a revoked one is refused.
+#[tokio::test]
+async fn an_invite_is_traded_once_for_a_device_token_kept_in_the_keychain() {
+    let core = token_core_with("[]", Some(ADMIN)).await;
+    let origin = core.origin.as_str();
+    let (fake, homes) = homes();
+    let code = invite(&core, serde_json::json!({ "email": "ana@example.com", "name": "Ana", "admin": true })).await;
+
+    // Not a code: refused before anything is sent. A code for no invite: the server's own words.
+    for bad in ["", "not-an-invite-code", "krnli1.has space", "krnli1.x"] {
+        assert!(homes.redeem(REF, origin, bad, "Mac").await.is_err(), "{bad:?}");
+    }
+    let unknown = format!("krnli1.{}", "A".repeat(43));
+    let refused = homes.redeem(REF, origin, &unknown, "Mac").await.unwrap_err();
+    assert!(refused.contains("not one this server knows"), "{refused}");
+    assert!(fake.0.lock().unwrap().is_empty());
+
+    let redeemed = homes.redeem(REF, origin, &code, "Ana's Mac").await.unwrap();
+    assert_eq!(redeemed, Redeemed { name: "Ana".into(), email: "ana@example.com".into(), admin: true });
+    // What the page is told holds no token; the keychain holds the device's own, for this address.
+    let told = serde_json::to_string(&redeemed).unwrap();
+    assert!(!told.contains("krnld1.") && !told.contains("token"), "{told}");
+    let record: serde_json::Value = serde_json::from_str(&fake.0.lock().unwrap()[REF]).unwrap();
+    assert_eq!(record["endpoint"], origin);
+    let token = record["token"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("krnld1.") && token != code, "{token}");
+
+    // Used once: the same code again is refused, and the saved token is left alone.
+    let again = homes.redeem("ref_another_home_01", origin, &code, "Mac").await.unwrap_err();
+    assert!(again.contains("not one this server knows"), "{again}");
+    // The sign-in name stays with its address.
+    let moved = homes.redeem(REF, "https://other.example.com", &code, "Mac").await.unwrap_err();
+    assert!(moved.contains("another address"), "{moved}");
+
+    // The saved token connects and signs in as Ana.
+    let probe = homes.probe(origin, None, Some(REF)).await;
+    assert!(probe.ok, "{probe:?}");
+    let ensured = call(&homes, origin, "mutation", "users:ensure").await;
+    assert_eq!(ensured["results"][0]["status"], "success", "{ensured}");
+    let me = call(&homes, origin, "query", "users:me").await;
+    assert_eq!(me["results"][0]["value"]["email"], "ana@example.com", "{me}");
+
+    // Ana is an admin: through the home she lists the devices and revokes her own.
+    let listed = homes.fetch(REF, origin, "GET", "/api/admin/devices", &[], None).await.unwrap();
+    assert_eq!(listed.status, 200);
+    let listed: serde_json::Value = serde_json::from_slice(&B64.decode(&listed.body).unwrap()).unwrap();
+    assert_eq!(listed["devices"][0]["device"], "Ana's Mac", "{listed}");
+    let id = listed["devices"][0]["id"].as_str().unwrap();
+    let path = format!("/api/admin/devices/{id}");
+    assert!(homes.fetch(REF, origin, "POST", &path, &[], None).await.is_err());
+    let revoked = homes.fetch(REF, origin, "DELETE", &path, &[], None).await.unwrap();
+    assert_eq!(revoked.status, 200);
+    let probe = homes.probe(origin, None, Some(REF)).await;
+    assert_eq!((probe.ok, probe.kind), (false, Some("auth")), "{probe:?}");
+}
+
+/// A server that takes no invites (an older core, or not a token core) says so in words a person can act on.
+#[tokio::test]
+async fn a_server_without_invites_says_to_use_a_token() {
+    let (fake, homes) = homes();
+    let (origin, seen) = serve_once("404 Not Found", r#"{"error":"not_found"}"#).await;
+    let code = format!("krnli1.{}", "A".repeat(43));
+    let refused = homes.redeem(REF, &origin, &code, "Mac").await.unwrap_err();
+    assert!(refused.contains("does not take invites"), "{refused}");
+    let seen = seen.await.unwrap().to_ascii_lowercase();
+    assert!(seen.starts_with("post /api/invites/redeem http/1.1"), "{seen}");
+    assert!(!seen.contains("authorization:"), "{seen}");
+    assert!(fake.0.lock().unwrap().is_empty());
 }

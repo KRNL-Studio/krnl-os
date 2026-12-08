@@ -1,5 +1,10 @@
-//! Native GitHub App Device Flow. Device codes and unconfirmed tokens are transient.
-//! A confirmed token pair is one OS keychain record, bound to the local user and App.
+//! The desktop's GitHub credential (docs/github.md, "Sign in on the desktop"). Two ways in:
+//! - Device Flow on KRNL OS's own GitHub App, when the build was given its public Client ID.
+//!   Device codes and unconfirmed tokens are transient; a confirmed, expiring token pair is kept.
+//! - A personal access token the person pasted, which needs no KRNL OS infrastructure at all.
+//!
+//! Either is one OS keychain record, bound to the local user. Nothing else reads it: every
+//! request that speaks to GitHub as this person goes through `Device::with_credential`.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,7 +34,9 @@ mod tests;
 
 pub(crate) const PATH: &str = "/api/native/github";
 const VERIFY_URL: &str = "https://github.com/login/device";
-const INSTALL_URL: &str = "https://github.com/apps/atlas-krnl/installations/new";
+/// The App KRNL OS's own builds sign in with, when a build names no other (`KRNL_GITHUB_APP_SLUG`).
+pub const DEFAULT_APP_SLUG: &str = "atlas-krnl";
+const APP_UNAVAILABLE: &str = "One-click GitHub sign-in is not in this build: it was built without the KRNL OS GitHub App's Client ID (KRNL_GITHUB_APP_CLIENT_ID). Use a personal access token instead.";
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 const REFRESH_MARGIN: u64 = 60;
 const MAX_FLOW_SECONDS: u64 = 900;
@@ -51,6 +58,28 @@ impl Keychain for GitHubEntry {
 
     fn remove(&self) -> Result<(), GitHubKeychainError> {
         self.remove()
+    }
+}
+
+/// A keychain that forgets on exit, for `krnl-serve --github-stub` only.
+#[cfg(feature = "github-stub")]
+#[derive(Default)]
+pub(crate) struct MemoryKeychain(Mutex<Option<String>>);
+
+#[cfg(feature = "github-stub")]
+impl Keychain for MemoryKeychain {
+    fn load(&self) -> Result<Option<String>, GitHubKeychainError> {
+        Ok(self.0.lock().expect("stub keychain").clone())
+    }
+
+    fn save(&self, record: &str) -> Result<(), GitHubKeychainError> {
+        *self.0.lock().expect("stub keychain") = Some(record.to_owned());
+        Ok(())
+    }
+
+    fn remove(&self) -> Result<(), GitHubKeychainError> {
+        *self.0.lock().expect("stub keychain") = None;
+        Ok(())
     }
 }
 
@@ -96,8 +125,8 @@ pub(crate) fn reconnect() -> AppError {
     AppError::app("github_reconnect", "Reconnect your GitHub account on this device.")
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Owner {
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Owner {
     device: String,
     user: String,
 }
@@ -112,7 +141,7 @@ impl Owner {
         Ok(Self { device: device.to_owned(), user: str_of(&user, "_id").to_owned() })
     }
 
-    pub(super) fn check(&self, ctx: &Ctx, r: &Read) -> AppResult<()> {
+    pub(crate) fn check(&self, ctx: &Ctx, r: &Read) -> AppResult<()> {
         if *self != Self::current(ctx, r)? {
             return Err(AppError::forbidden());
         }
@@ -151,11 +180,59 @@ struct Pair {
 #[derive(Serialize, Deserialize)]
 struct Record {
     owner: Owner,
-    client_id: String,
     account: Account,
-    // Set to None in the same entry before spending a refresh token. A crash, ambiguous
-    // exchange or failure to save its replacement leaves a durable reconnect state.
-    pair: Option<Pair>,
+    #[serde(flatten)]
+    via: Via,
+}
+
+/// How the record speaks to GitHub. A record written before tokens existed has no `kind` and
+/// reads as an App sign-in, as it was.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Via {
+    /// A personal access token. None once GitHub refused it: the person pastes a new one.
+    Token { kind: TokenTag, token: Option<String> },
+    /// A user token pair from Device Flow on the App with this Client ID.
+    App {
+        client_id: String,
+        // Set to None in the same entry before spending a refresh token. A crash, ambiguous
+        // exchange or failure to save its replacement leaves a durable reconnect state.
+        pair: Option<Pair>,
+    },
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TokenTag {
+    Token,
+}
+
+/// Which kind of credential an action was given: an App user token reaches repositories through
+/// the App's installations, a personal access token through the repositories it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    App,
+    Token,
+}
+
+/// The credential handed to an action for one call. The caller never stores or logs it.
+pub(crate) struct Credential<'a> {
+    pub(crate) token: &'a str,
+    pub(crate) kind: Kind,
+}
+
+impl Record {
+    fn app(owner: Owner, client_id: &str, account: Account, pair: Pair) -> Self {
+        Self { owner, account, via: Via::App { client_id: client_id.to_owned(), pair: Some(pair) } }
+    }
+
+    #[cfg(test)]
+    fn pair(&mut self) -> Option<&mut Pair> {
+        match &mut self.via {
+            Via::App { pair, .. } => pair.as_mut(),
+            Via::Token { .. } => None,
+        }
+    }
 }
 
 struct Code {
@@ -225,25 +302,70 @@ impl Flow {
     }
 }
 
-pub(crate) struct Device {
+/// KRNL OS's own GitHub App, when this build was given its public Client ID.
+struct AppSignIn {
     client_id: String,
-    keychain: Box<dyn Keychain>,
-    open_browser: fn(&'static str) -> bool,
-    // Also serializes refresh, account confirmation, disconnect and credential-backed actions.
-    flow: Mutex<Option<Flow>>,
+    install_url: String,
 }
 
-impl Device {
-    pub(crate) fn new(
-        client_id: &str,
-        keychain: impl Keychain + 'static,
-        open_browser: fn(&'static str) -> bool,
-    ) -> Option<Self> {
-        let client_id = client_id.trim();
+impl AppSignIn {
+    fn new(client_id: Option<&str>, slug: Option<&str>) -> Option<Self> {
+        let client_id = client_id?.trim();
         if client_id.is_empty() || !client_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
             return None;
         }
-        Some(Self { client_id: client_id.into(), keychain: Box::new(keychain), open_browser, flow: Mutex::default() })
+        let slug = match slug.map(str::trim).filter(|s| !s.is_empty()) {
+            None => DEFAULT_APP_SLUG,
+            Some(s) if s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') => s,
+            // The Client ID still signs in. Only the install link needs the slug, so fall back to KRNL OS's own.
+            Some(_) => {
+                tracing::warn!("KRNL_GITHUB_APP_SLUG is not a GitHub App slug; using {DEFAULT_APP_SLUG}");
+                DEFAULT_APP_SLUG
+            }
+        };
+        let install_url = format!("https://github.com/apps/{slug}/installations/new");
+        Some(Self { client_id: client_id.to_owned(), install_url })
+    }
+}
+
+pub(crate) struct Device {
+    app: Option<AppSignIn>,
+    keychain: Box<dyn Keychain>,
+    open_browser: fn(&str) -> bool,
+    // Also serializes refresh, account confirmation, disconnect and credential-backed actions.
+    flow: Mutex<Option<Flow>>,
+    /// Asks GitHub what changed in the connected repositories, with this credential (github_poll.rs).
+    pub(crate) poll: super::github_poll::Poller,
+}
+
+impl Device {
+    /// The desktop's GitHub. Without a valid Client ID only the personal access token path is offered.
+    pub(crate) fn new(
+        client_id: Option<&str>,
+        slug: Option<&str>,
+        keychain: impl Keychain + 'static,
+        open_browser: fn(&str) -> bool,
+    ) -> Self {
+        Self {
+            app: AppSignIn::new(client_id, slug),
+            keychain: Box::new(keychain),
+            open_browser,
+            flow: Mutex::default(),
+            poll: Default::default(),
+        }
+    }
+
+    fn app(&self) -> AppResult<&AppSignIn> {
+        self.app.as_ref().ok_or_else(|| AppError::app("github_app_unavailable", APP_UNAVAILABLE))
+    }
+
+    /// Whether this build can use `record` for `owner`: a token always, an App pair only with this App.
+    fn usable(&self, record: &Record, owner: &Owner) -> bool {
+        record.owner == *owner
+            && match &record.via {
+                Via::Token { .. } => true,
+                Via::App { client_id, .. } => self.app.as_ref().is_some_and(|app| app.client_id == *client_id),
+            }
     }
 
     fn record(&self) -> AppResult<Option<Record>> {
@@ -260,14 +382,28 @@ impl Device {
     }
 
     fn idle(&self, owner: &Owner) -> AppResult<Value> {
-        match self.record() {
-            Ok(Some(record)) if record.owner == *owner && record.client_id == self.client_id => {
-                let connected = record.pair.is_some_and(|pair| pair.refresh_until > now());
-                Ok(json!({ "state": if connected { "connected" } else { "reconnect" }, "login": record.account.login }))
+        let mut view = match self.record() {
+            Ok(Some(record)) if self.usable(&record, owner) => {
+                let (connected, via) = match &record.via {
+                    Via::Token { token, .. } => (token.is_some(), "token"),
+                    Via::App { pair, .. } => (pair.as_ref().is_some_and(|pair| pair.refresh_until > now()), "app"),
+                };
+                let state = if connected { "connected" } else { "reconnect" };
+                json!({ "state": state, "login": record.account.login, "via": via })
             }
-            Ok(Some(_)) | Err(AppError::App { code: "github_reconnect", .. }) => Ok(json!({ "state": "reconnect" })),
-            Ok(None) => Ok(json!({ "state": "disconnected" })),
-            Err(e) => Err(e),
+            Ok(Some(_)) | Err(AppError::App { code: "github_reconnect", .. }) => json!({ "state": "reconnect" }),
+            Ok(None) => json!({ "state": "disconnected" }),
+            Err(e) => return Err(e),
+        };
+        self.describe(&mut view);
+        Ok(view)
+    }
+
+    /// Says which ways in this build offers, and exactly why one is missing.
+    fn describe(&self, view: &mut Value) {
+        view["appSignIn"] = json!(self.app.is_some());
+        if self.app.is_none() {
+            view["appSignInUnavailable"] = json!(APP_UNAVAILABLE);
         }
     }
 
@@ -284,6 +420,7 @@ impl Device {
     }
 
     fn start(&self, ctx: &ActionCtx, owner: Target) -> AppResult<Value> {
+        let client_id = self.app()?.client_id.as_str();
         let project = owner.project.clone();
         let id = hex::encode(rand::random::<[u8; 16]>());
         {
@@ -299,7 +436,7 @@ impl Device {
         let step = match oauth(
             &ctx.app.outbound,
             "https://github.com/login/device/code",
-            &[("client_id", &self.client_id), ("scope", "offline_access")],
+            &[("client_id", client_id), ("scope", "offline_access")],
             TIMEOUT,
         ) {
             Ok(reply) => Code::from_reply(reply).map_or(Step::Failed(Problem::Failed), Step::Waiting),
@@ -328,6 +465,7 @@ impl Device {
     }
 
     fn poll(&self, ctx: &ActionCtx, owner: Target, id: &str) -> AppResult<Value> {
+        let client_id = self.app()?.client_id.as_str();
         let (device_code, user, deadline, interval) = {
             let mut slot = self.flow.lock().expect("GitHub state");
             let Some(flow) = slot.as_mut().filter(|flow| flow.id == id && flow.target == owner) else {
@@ -351,7 +489,7 @@ impl Device {
                 &ctx.app.outbound,
                 ENDPOINT,
                 &[
-                    ("client_id", &self.client_id),
+                    ("client_id", client_id),
                     ("device_code", &device_code),
                     ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                 ],
@@ -375,7 +513,7 @@ impl Device {
                         return Err(Problem::Expired.error());
                     }
                     let account = read_account(&ctx.app.outbound, &pair.access, timeout)?;
-                    Ok(Record { owner: owner.owner, client_id: self.client_id.clone(), account, pair: Some(pair) })
+                    Ok(Record::app(owner.owner, client_id, account, pair))
                 });
                 verified.map_or(Step::Failed(Problem::Failed), |record| Step::Confirm(record, deadline))
             }
@@ -400,6 +538,12 @@ impl Device {
         match cmd {
             Command::Start => return self.start(ctx, owner),
             Command::Poll { id } => return self.poll(ctx, owner, &id),
+            Command::UseToken { token } => return self.use_token(ctx, owner, &token),
+            Command::PollStatus => return self.poll.status(ctx, &owner.project, super::now_ms()),
+            Command::PollNow => {
+                self.poll.kick();
+                return self.poll.status(ctx, &owner.project, super::now_ms());
+            }
             _ => {}
         }
         let mut slot = self.flow.lock().expect("GitHub state");
@@ -433,7 +577,7 @@ impl Device {
                 }
                 return Ok(flow.view());
             }
-            Command::Install => self.open(INSTALL_URL)?,
+            Command::Install => self.open(&self.app()?.install_url)?,
             Command::Confirm { id } => {
                 let Some(flow) = slot.as_mut().filter(|f| f.id == id && f.target == owner) else {
                     return Ok(json!({ "state": "cancelled" }));
@@ -446,9 +590,7 @@ impl Device {
                 }
                 match self.record() {
                     Ok(Some(previous))
-                        if previous.owner == owner.owner
-                            && previous.client_id == self.client_id
-                            && previous.account.id != record.account.id =>
+                        if self.usable(&previous, &owner.owner) && previous.account.id != record.account.id =>
                     {
                         flow.step = Step::Failed(Problem::WrongAccount);
                         return Ok(flow.view());
@@ -460,14 +602,55 @@ impl Device {
                 self.save(record)?;
                 let connected = json!({ "state": "connected", "login": record.account.login });
                 *slot = None;
+                self.poll.kick();
                 return Ok(connected);
             }
-            Command::Start | Command::Poll { .. } => unreachable!(),
+            Command::Start
+            | Command::Poll { .. }
+            | Command::UseToken { .. }
+            | Command::PollStatus
+            | Command::PollNow => unreachable!(),
         }
         self.idle(&owner.owner)
     }
 
-    fn open(&self, url: &'static str) -> AppResult<()> {
+    /// Saves a personal access token once GitHub says whose it is. It replaces a sign-in of the same
+    /// account, and refuses another account's until that one is disconnected.
+    fn use_token(&self, ctx: &ActionCtx, owner: Target, token: &str) -> AppResult<Value> {
+        let token = token.trim();
+        if !valid_token(token) {
+            return Err(AppError::app(
+                "github_token_invalid",
+                "That is not a GitHub personal access token. Paste a fine-grained token: it starts with github_pat_.",
+            ));
+        }
+        let account = read_account(&ctx.app.outbound, token, TIMEOUT).map_err(|e| match e {
+            AppError::App { code: "github_reconnect", .. } => AppError::app(
+                "github_token_refused",
+                "GitHub did not accept that token. Check it was copied whole and has not expired.",
+            ),
+            other => other,
+        })?;
+        let mut slot = self.flow.lock().expect("GitHub state");
+        if target(ctx, &owner.project)? != owner {
+            return Err(AppError::forbidden());
+        }
+        if let Some(previous) = self.record()? {
+            if self.usable(&previous, &owner.owner) && previous.account.id != account.id {
+                return Err(Problem::WrongAccount.error());
+            }
+        }
+        let login = account.login.clone();
+        let via = Via::Token { kind: TokenTag::Token, token: Some(token.to_owned()) };
+        self.save(&Record { owner: owner.owner, account, via })?;
+        *slot = None;
+        self.poll.kick();
+        let mut view = json!({ "state": "connected", "login": login, "via": "token" });
+        self.describe(&mut view);
+        Ok(view)
+    }
+
+    fn open(&self, url: &str) -> AppResult<()> {
         if (self.open_browser)(url) {
             Ok(())
         } else {
@@ -475,17 +658,37 @@ impl Device {
         }
     }
 
-    pub(super) fn with_token<T>(
+    /// The one way to speak to GitHub as the person signed in on this device. It checks that the
+    /// caller still manages `project`, refreshes an App token pair that is about to expire, and hands
+    /// `action` the credential for this call only. When the action answers `github_reconnect` (GitHub
+    /// refused the credential), the record is left needing a new sign-in. Calls are serialised, so a
+    /// refresh token is never spent twice.
+    pub(crate) fn with_credential<T>(
         &self,
         ctx: &ActionCtx,
         project: &str,
-        action: impl FnOnce(&str, &Owner) -> AppResult<T>,
+        action: impl FnOnce(Credential<'_>, &Owner) -> AppResult<T>,
     ) -> AppResult<T> {
         let _serial = self.flow.lock().expect("GitHub state");
         let owner = target(ctx, project)?.owner;
-        let mut record =
-            self.record()?.filter(|r| r.owner == owner && r.client_id == self.client_id).ok_or_else(reconnect)?;
-        let mut pair = record.pair.take().ok_or_else(reconnect)?;
+        let mut record = self.record()?.filter(|r| self.usable(r, &owner)).ok_or_else(reconnect)?;
+        let client_id = match &mut record.via {
+            Via::Token { token, .. } => {
+                let secret = token.clone().ok_or_else(reconnect)?;
+                let result = action(Credential { token: &secret, kind: Kind::Token }, &owner);
+                if matches!(&result, Err(AppError::App { code: "github_reconnect", .. })) {
+                    *token = None;
+                    self.save(&record)?;
+                }
+                return result;
+            }
+            Via::App { client_id, .. } => client_id.clone(),
+        };
+        let taken = match &mut record.via {
+            Via::App { pair, .. } => pair.take(),
+            Via::Token { .. } => None,
+        };
+        let mut pair = taken.ok_or_else(reconnect)?;
         let at = now();
         if pair.refresh_until <= at {
             return Err(reconnect());
@@ -495,7 +698,7 @@ impl Device {
             pair = oauth(
                 &ctx.app.outbound,
                 ENDPOINT,
-                &[("client_id", &self.client_id), ("grant_type", "refresh_token"), ("refresh_token", &pair.refresh)],
+                &[("client_id", &client_id), ("grant_type", "refresh_token"), ("refresh_token", &pair.refresh)],
                 TIMEOUT,
             )
             .map_err(|_| reconnect())?
@@ -505,17 +708,85 @@ impl Device {
             if account.id != record.account.id || target(ctx, project)?.owner != owner {
                 return Err(reconnect());
             }
-            record.account = account;
-            record.pair = Some(pair);
-            self.save(&record)?;
-            pair = record.pair.take().expect("saved pair");
+            let saved = Record::app(owner, &client_id, account, pair);
+            self.save(&saved)?;
+            let Record { owner, account, via: Via::App { pair: Some(fresh), .. } } = saved else { unreachable!() };
+            return self.act_with_pair(record_without_pair(owner, account, client_id), fresh, action);
         }
-        let result = action(&pair.access, &owner);
+        self.act_with_pair(record_without_pair(owner, record.account, client_id), pair, action)
+    }
+
+    /// `with_credential` for long work, such as the poller's many requests: the lock is held only while the
+    /// credential is read (and refreshed), so the GitHub settings never wait on a slow network. When GitHub
+    /// refuses the token, it is forgotten only if the device still holds that same one: a sign-in made while
+    /// the action ran stays.
+    pub(crate) fn with_credential_unlocked<T>(
+        &self,
+        ctx: &ActionCtx,
+        project: &str,
+        action: impl FnOnce(Credential<'_>, &Owner) -> AppResult<T>,
+    ) -> AppResult<T> {
+        let (token, kind, owner) =
+            self.with_credential(ctx, project, |c, owner| Ok((c.token.to_owned(), c.kind, owner.clone())))?;
+        let result = action(Credential { token: &token, kind }, &owner);
         if matches!(&result, Err(AppError::App { code: "github_reconnect", .. })) {
-            self.save(&record)?;
+            self.forget(&owner, &token)?;
         }
         result
     }
+
+    /// Leaves the record needing a new sign-in, if it still holds `refused`.
+    fn forget(&self, owner: &Owner, refused: &str) -> AppResult<()> {
+        let _serial = self.flow.lock().expect("GitHub state");
+        let Some(mut record) = self.record()?.filter(|r| self.usable(r, owner)) else { return Ok(()) };
+        let spent = match &mut record.via {
+            Via::Token { token, .. } if token.as_deref() == Some(refused) => {
+                *token = None;
+                true
+            }
+            Via::App { pair, .. } if pair.as_ref().is_some_and(|p| p.access == refused) => {
+                *pair = None;
+                true
+            }
+            _ => false,
+        };
+        if spent {
+            self.save(&record)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a credential-backed call or a sign-in step holds the lock right now.
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> bool {
+        self.flow.try_lock().is_err()
+    }
+
+    /// Runs `action` with an App access token. The record passed in has no pair: it is what is saved
+    /// if GitHub refuses the token, so the next call asks for a new sign-in.
+    fn act_with_pair<T>(
+        &self,
+        spent: Record,
+        pair: Pair,
+        action: impl FnOnce(Credential<'_>, &Owner) -> AppResult<T>,
+    ) -> AppResult<T> {
+        let result = action(Credential { token: &pair.access, kind: Kind::App }, &spent.owner);
+        if matches!(&result, Err(AppError::App { code: "github_reconnect", .. })) {
+            self.save(&spent)?;
+        }
+        result
+    }
+}
+
+fn record_without_pair(owner: Owner, account: Account, client_id: String) -> Record {
+    Record { owner, account, via: Via::App { client_id, pair: None } }
+}
+
+/// A fine-grained personal access token (`github_pat_`) or a classic one (`ghp_`), as GitHub writes
+/// them. Anything else is refused before it is sent anywhere.
+fn valid_token(token: &str) -> bool {
+    let body = token.strip_prefix("github_pat_").or_else(|| token.strip_prefix("ghp_"));
+    body.is_some_and(|b| (20..=250).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
 }
 
 impl Code {
@@ -569,12 +840,27 @@ fn read_account(out: &Outbound, token: &str, timeout: Duration) -> AppResult<Acc
 enum Command {
     Status,
     Start,
-    Poll { id: String },
-    Open { id: String },
-    Confirm { id: String },
-    Cancel { id: String },
+    Poll {
+        id: String,
+    },
+    Open {
+        id: String,
+    },
+    Confirm {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
     Disconnect,
     Install,
+    UseToken {
+        token: String,
+    },
+    /// When the poller last read each of the project's repositories, and why it is paused (github_poll.rs).
+    PollStatus,
+    /// Read GitHub now, then answer as `PollStatus`.
+    PollNow,
 }
 
 #[derive(Deserialize)]

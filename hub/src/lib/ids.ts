@@ -1,3 +1,14 @@
+/**
+ * The shape of a record id, checked before a call (docs/design/kernel-ui-spec.md 3.18). Convex ids, and the ids
+ * krnl's `new_id` makes, are 32 characters of Convex's base32 (digits and lower-case letters without i, l, o and
+ * u). A link with any other shape is Not found at once, with no call to either backend.
+ */
+const ID = /^[0-9a-hjkmnp-tv-z]{32}$/;
+
+export function looksLikeId(value: string | null | undefined): value is string {
+  return typeof value === 'string' && ID.test(value);
+}
+
 // Document ids are 20 bytes in base32: the table's number as a varint, 16 bytes and a 2-byte footer.
 // Both backends read the table back from the id alone and refuse a call whose id is of another table,
 // or is not an id at all, with a plain "Server Error". A page that takes an id from its address checks

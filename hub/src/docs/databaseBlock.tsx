@@ -2,8 +2,8 @@
 import { createContext, useContext, useState } from 'react';
 import { BlockNoteSchema, BlockNoteEditor, defaultBlockSpecs, defaultInlineContentSpecs } from '@blocknote/core';
 import { createReactBlockSpec, type ReactCustomBlockRenderProps } from '@blocknote/react';
-import { useConvex, useMutation, useQuery } from 'convex/react';
-import { ExternalLink, Link2, Plus, RotateCcw, Table2 } from 'lucide-react';
+import { useConvex, useQuery } from 'convex/react';
+import { ExternalLink, Link2, RotateCcw, Table2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -13,7 +13,11 @@ import { LinkedViewBoundary } from './LinkedViewBoundary';
 import { mention } from './mention';
 import { ViewSkeleton } from '@/databases/ViewSkeleton';
 import { DatabaseView, type DatabaseData } from '@/databases/DatabasePage';
+import { useSelectedTabInView } from '@/databases/tabsInView';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
 import '@/databases/record.css';
@@ -81,7 +85,6 @@ const databaseUrl = (database: { _id: string; workspaceId: string; projectId?: s
 function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof databaseBlockConfig>) {
   const context = useContext(DatabaseBlockContext);
   const convex = useConvex();
-  const add = useMutation(api.databases.rowsAdd);
   const [databaseId, setDatabaseId] = useState('');
   const [search, setSearch] = useState('');
   const [linking, setLinking] = useState(false);
@@ -121,6 +124,7 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
     config: string;
     data: DatabaseData & { status: string };
   }>();
+  const tabStrip = useSelectedTabInView<HTMLDivElement>(block.props.viewId);
   // Preserve the controls while a block-local configuration query refreshes.
   // A denied/deleted result replaces the snapshot immediately; a new source never reuses it.
   if (
@@ -155,12 +159,12 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
           <>
             <p className="text-sm font-medium">Add a database</p>
             <div className="db-linked-picker-choices">
-              <button type="button" className="db-linked-choice" disabled={creating} onClick={() => void create()}>
-                <strong>{creating ? 'Creating…' : 'New inline database'}</strong>
+              <Button variant="ghost" className="db-linked-choice" disabled={creating} onClick={() => void create()}>
+                <strong>New inline database</strong>
                 <span>An empty table in this project, shown here.</span>
-              </button>
-              <button
-                type="button"
+              </Button>
+              <Button
+                variant="ghost"
                 className="db-linked-choice"
                 // Focusing the button on press shows the editor toolbar and moves it before click.
                 onMouseDown={(event) => event.preventDefault()}
@@ -168,7 +172,7 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
               >
                 <strong>Link existing database</strong>
                 <span>Show a view of a database you can already see.</span>
-              </button>
+              </Button>
             </div>
           </>
         ) : (
@@ -179,8 +183,8 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
                 Back
               </Button>
             </div>
-            <input
-              className="db-cell-input max-md:min-h-11"
+            <Input
+              className="max-md:min-h-11"
               aria-label="Find a database"
               placeholder="Find a database"
               autoFocus
@@ -210,7 +214,7 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
                   <Button
                     key={view._id}
                     size="sm"
-                    variant="outline"
+                    variant="secondary"
                     className="max-md:min-h-11"
                     onClick={() =>
                       editor.updateBlock(block, {
@@ -224,15 +228,19 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
                       })
                     }
                   >
-                    {view.name} · {view.type}
+                    {view.name}
+                    {view.name.toLowerCase() !== view.type && (
+                      <span className="font-normal text-subtle-foreground">{view.type}</span>
+                    )}
                   </Button>
                 ))}
               </div>
             )}
             {!picker && (
-              <p role="status" className="text-sm text-muted-foreground">
-                Loading databases…
-              </p>
+              <div className="grid gap-2" aria-hidden>
+                <Skeleton className="h-8" />
+                <Skeleton className="h-8 w-2/3" />
+              </div>
             )}
             {picker?.length === 0 && <p className="text-sm text-muted-foreground">No databases available.</p>}
           </>
@@ -265,58 +273,58 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
     editor.updateBlock(block, {
       props: { viewId: next._id, viewName: next.name, config: JSON.stringify(next.config ?? {}) },
     });
-  const addRow = () => {
-    void add({ databaseId: shown.database._id, rows: [{}] }).catch((error) => toast.error(errorText(error)));
-  };
+  // The view bar starts with the database's name, a link to its page, then the saved views as tabs.
+  const head = (
+    <div className="db-linked-head">
+      <a href={url} className="db-linked-title" aria-label={`Open ${shown.database.name} database`}>
+        <Table2 aria-hidden />
+        <span>{shown.database.name}</span>
+        <ExternalLink aria-hidden />
+      </a>
+      {savedViews.length > 1 ? (
+        <Tabs
+          value={view._id}
+          onValueChange={(next) => {
+            const item = savedViews.find((v) => v._id === next);
+            if (item) switchView(item);
+          }}
+          className="min-w-0"
+        >
+          <TabsList
+            ref={tabStrip}
+            variant="line"
+            aria-label="Database views"
+            className="max-w-full justify-start overflow-x-auto [scrollbar-width:none] group-data-horizontal/tabs:h-9"
+          >
+            {savedViews.map((item) => (
+              <TabsTrigger key={item._id} value={item._id} className="flex-none">
+                {item.name}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
+      ) : (
+        <span className="min-w-0 truncate text-sm text-muted-foreground">{view.name}</span>
+      )}
+    </div>
+  );
   return (
     <div contentEditable={false} className="db-linked-view">
-      <div className="db-linked-head">
-        <a href={url} className="db-linked-title" aria-label={`Open ${shown.database.name} database`}>
-          <Table2 aria-hidden />
-          <span>{shown.database.name}</span>
-          <ExternalLink aria-hidden />
-        </a>
-        {savedViews.length > 1 ? (
-          <div className="db-linked-tabs" role="tablist" aria-label="Database views">
-            {savedViews.map((item) => (
-              <button
-                key={item._id}
-                type="button"
-                role="tab"
-                aria-selected={item._id === view._id}
-                className="db-linked-tab"
-                onClick={() => switchView(item)}
-              >
-                {item.name}
-              </button>
-            ))}
-          </div>
-        ) : (
-          <span className="min-w-0 truncate text-sm text-ink-600">{view.name}</span>
-        )}
-        {context.editable && (
-          <div className="db-linked-actions">
-            <Button size="sm" variant="ghost" onClick={addRow} aria-label={`New row in ${shown.database.name}`}>
-              <Plus />
-              New
-            </Button>
-          </div>
-        )}
-      </div>
       {differs && (
         <div className="db-linked-note" role="status">
           <Link2 className="size-3.5 shrink-0" aria-hidden />
           <span className="min-w-0">
             Filters and sorts here apply only to this block. The database view is unchanged.
           </span>
-          <button
-            type="button"
-            className="ml-auto inline-flex items-center gap-1"
+          <Button
+            variant="ghost"
+            size="xs"
+            className="ml-auto"
             onClick={() => editor.updateBlock(block, { props: { config: JSON.stringify(saved?.config ?? {}) } })}
           >
-            <RotateCcw className="size-3" aria-hidden />
+            <RotateCcw aria-hidden />
             Reset to view
-          </button>
+          </Button>
         </div>
       )}
       <DatabaseView
@@ -324,6 +332,7 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
         data={shown}
         view={view}
         embedded
+        tabs={head}
         initialSource={{
           ref: api.databaseLinked.open,
           args: { docId: context.docId, databaseId: block.props.databaseId, viewId: block.props.viewId, config },
