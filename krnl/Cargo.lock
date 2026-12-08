@@ -3624,12 +3624,15 @@ name = "krnld"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.22.1",
  "data-encoding",
  "flate2",
  "futures-util",
+ "hex",
  "hmac 0.13.0",
  "krnl-api",
+ "krnl-mcp",
  "krnl-store",
  "libc",
  "minisign",
@@ -3643,6 +3646,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
+ "sha2 0.10.9",
  "sysinfo",
  "tar",
  "thiserror 2.0.21",

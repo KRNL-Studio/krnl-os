@@ -213,6 +213,8 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
   // A core from before tokens says nothing about the ways in, and always had the App's sign-in.
   const ways = state && 'appSignIn' in state ? state : undefined;
   const appSignIn = ways?.appSignIn !== false;
+  // KRNL OS's own OAuth App has nothing to install: it reaches what the account can reach.
+  const appInstall = appSignIn && ways?.appInstall !== false;
   const via = state && 'via' in state ? state.via : undefined;
   const idle = state && ['disconnected', 'cancelled', 'failed', 'reconnect'].includes(state.state);
   // Without the App, or when the saved token stopped working, the token form is the way back in.
@@ -330,7 +332,7 @@ function DeviceSignIn({ token, projectId }: { token: string; projectId: Id<'proj
             Signed in as <strong>@{state.login}</strong> on this device
             {via === 'token' ? ' with a personal access token.' : '.'}
           </p>
-          {via !== 'token' && appSignIn && (
+          {via !== 'token' && appInstall && (
             <Button
               size="sm"
               variant="secondary"
