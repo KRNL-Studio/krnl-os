@@ -47,7 +47,7 @@ export default defineConfig({
         test: {
           ...common,
           name: 'app',
-          include: ['tests/**/*.test.ts', 'src/databases/**/*.test.ts', 'src/components/intelligent-ui/**/*.test.{ts,tsx}', 'src/homes/**/*.test.{ts,tsx}'],
+          include: ['tests/**/*.test.ts', 'src/databases/**/*.test.{ts,tsx}', 'src/components/intelligent-ui/**/*.test.{ts,tsx}', 'src/homes/**/*.test.{ts,tsx}'],
           exclude: [...configDefaults.exclude, ...LEGACY_TESTS],
           sequence: { groupOrder: 1 },
         },
