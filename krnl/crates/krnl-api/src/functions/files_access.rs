@@ -126,6 +126,10 @@ const OCTET_STREAM: &str = "application/octet-stream";
 /// Every table whose rows claim a stored file. TS: hub/convex/lib/media.ts:7 MEDIA_TABLES
 pub const MEDIA_TABLES: [&str; 3] = ["docMedia", "boardMedia", "issueMedia"];
 
+/// Every table whose live rows claim a stored file: the media tables, and the core's own claim of a chat
+/// message on a file it carries (`messageMedia`), which no export from today's backend holds.
+pub const CLAIM_TABLES: [&str; 4] = ["docMedia", "boardMedia", "issueMedia", "messageMedia"];
+
 fn fail(code: &'static str, message: impl Into<String>) -> AppError {
     AppError::app(code, message)
 }
@@ -139,20 +143,21 @@ pub(crate) struct Claims {
     pub doc_media: Vec<Doc>,
     pub board_media: Vec<Doc>,
     pub issue_media: Vec<Doc>,
+    pub message_media: Vec<Doc>,
     pub count: usize,
 }
 
-/// TS: hub/convex/lib/media.ts:12 claimsOf
+/// TS: hub/convex/lib/media.ts:12 claimsOf, with the core's own chat claims.
 pub(crate) fn claims_of(r: &Read, storage_id: &str) -> AppResult<Claims> {
-    let [doc_media, board_media, issue_media] = MEDIA_TABLES.map(|name| -> AppResult<Vec<Doc>> {
+    let [doc_media, board_media, issue_media, message_media] = CLAIM_TABLES.map(|name| -> AppResult<Vec<Doc>> {
         // A table the core does not have yet holds no row here.
         let Some(table) = Table::ALL.into_iter().find(|t| t.name() == name) else { return Ok(Vec::new()) };
         let range = Index::get(table, "by_storageId")?.eq("storageId", storage_id);
         Ok(take_rows(r.walk(&range, Order::Asc, None)?, 2))
     });
-    let (doc_media, board_media, issue_media) = (doc_media?, board_media?, issue_media?);
-    let count = doc_media.len() + board_media.len() + issue_media.len();
-    Ok(Claims { doc_media, board_media, issue_media, count })
+    let (doc_media, board_media, issue_media, message_media) = (doc_media?, board_media?, issue_media?, message_media?);
+    let count = doc_media.len() + board_media.len() + issue_media.len() + message_media.len();
+    Ok(Claims { doc_media, board_media, issue_media, message_media, count })
 }
 
 fn archived(d: &Doc) -> bool {
@@ -248,6 +253,22 @@ fn attachment_for(
         };
         Ok(Some(me).filter(|me| !removed(me) && str_of(me, "workspaceId") == workspace_id))
     };
+    // A file a chat message carries is read by whoever may read the message: its channel's readers.
+    if let Some(a) = claims.message_media.into_iter().next() {
+        let Some(message) = r.get(Table::Messages, str_of(&a, "messageId"))? else { return Ok(None) };
+        if message.get("workspaceId") != a.get("workspaceId") || super::chat::is_deleted(&message) {
+            return Ok(None);
+        }
+        let Some(channel) = r.get(Table::Channels, str_of(&message, "channelId"))? else { return Ok(None) };
+        if channel.get("workspaceId") != message.get("workspaceId") {
+            return Ok(None);
+        }
+        let Some(me) = member_in(str_of(&channel, "workspaceId"))? else { return Ok(None) };
+        if !access(ctx, r, &me).can(&Place::of(&channel), Feature::Chat, Level::View)? {
+            return Ok(None);
+        }
+        return Ok(Some(Attachment { name: str_of(&a, "name").to_owned(), claim: a }));
+    }
     if let Some(a) = claims.issue_media.into_iter().next() {
         let Some(issue) = r.get(Table::Issues, str_of(&a, "issueId"))? else { return Ok(None) };
         if issue.get("workspaceId") != a.get("workspaceId") {
@@ -360,8 +381,8 @@ pub fn attachment_name(name: &str) -> String {
 
 /// Bytes an upload may have, and how long after it a file may still be attached.
 /// TS: hub/convex/filesAccess.ts:105
-const ATTACH_MAX_BYTES: f64 = 100.0 * 1024.0 * 1024.0;
-const ATTACH_WITHIN_MS: f64 = 60.0 * 60_000.0;
+pub(crate) const ATTACH_MAX_BYTES: f64 = 100.0 * 1024.0 * 1024.0;
+pub(crate) const ATTACH_WITHIN_MS: f64 = 60.0 * 60_000.0;
 
 /// Claim an upload for a page. TS: hub/convex/filesAccess.ts:99 attachFile
 pub(crate) fn attach_file(
@@ -486,6 +507,7 @@ fn read(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         .first()
         .and_then(|a| a.get("workspaceId"))
         .or_else(|| claims.issue_media.first().and_then(|a| a.get("workspaceId")))
+        .or_else(|| claims.message_media.first().and_then(|a| a.get("workspaceId")))
         .or_else(|| board.as_ref().and_then(|b| b.get("workspaceId")))
         .and_then(Value::as_str)
         .filter(|w| !w.is_empty());
@@ -1078,6 +1100,11 @@ pub(crate) fn claimed_file_workspace(r: &Read, storage_id: &str) -> AppResult<Op
         return Ok(
             (issue.get("workspaceId") == shot.get("workspaceId")).then(|| str_of(&issue, "workspaceId").to_owned())
         );
+    }
+    if let Some(carried) = claims.message_media.first() {
+        let Some(message) = r.get(Table::Messages, str_of(carried, "messageId"))? else { return Ok(None) };
+        return Ok((message.get("workspaceId") == carried.get("workspaceId"))
+            .then(|| str_of(&message, "workspaceId").to_owned()));
     }
     let Some(board) = r.get(Table::Boards, str_of(&claims.board_media[0], "boardId"))? else { return Ok(None) };
     Ok(Some(str_of(&board, "workspaceId").to_owned()))

@@ -81,7 +81,6 @@ const AGENT: Record<string, string> = {
   'folders.setAccess': 'folder_access',
   'folders.rename': 'folder_update',
   'inbox.markManyDone': 'done',
-  'inbox.setDone': 'done',
   'inbox.reopenMany': 'done',
   'issues.comment': 'issue_comment',
   'issues.check': 'issue_check',
@@ -170,8 +169,6 @@ const PEOPLE: Record<string, string> = {
   'historyWeb.ingestMine':
     "A person uploads their own history from their browser. A device uploads its own with the kit's history import.",
   'inbox.markManyRead':
-    'Read and unread are how a person works through their inbox. An agent marks what it handled with done.',
-  'inbox.markRead':
     'Read and unread are how a person works through their inbox. An agent marks what it handled with done.',
   'inbox.restoreDone': "Undoes a person's own “mark all done” from its toast.",
   'inbox.snooze':

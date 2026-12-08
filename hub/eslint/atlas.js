@@ -420,8 +420,259 @@ const systemSelect = {
   },
 };
 
+/*
+ * The overhaul's rules (docs/design/kernel-ui-spec.md 8, wave 5). Wave 2.0 added them for the folders each screen had
+ * moved; since wave 5 eslint.config.js turns them on for the whole app, and the shims they replaced are gone.
+ */
+
+/** `transition-all`, `font-bold`, `rounded-sm`, `tracking-[…]`, `rounded-[…]`, and `h-[…px]` or `w-[…px]`. */
+const CLASS_RULES = [
+  { re: /(?<![\w-])(?:[\w-]+:)*transition-all(?![\w-])/g, why: 'animates layout and colour alike; name what moves (transition-colors, transition-opacity)' },
+  { re: /(?<![\w-])(?:[\w-]+:)*font-(?:bold|extrabold|black)(?![\w-])/g, why: 'is off the weights; use font-medium (500) or font-semibold (600)' },
+  { re: /(?<![\w-])(?:[\w-]+:)*rounded-sm(?![\w-])/g, why: 'is an alias only; use rounded-xs (4) or rounded-md (6)' },
+  { re: /(?<![\w-])(?:[\w-]+:)*(?:tracking|rounded(?:-[trblse]{1,2})?)-\[[^\]]*\]/g, why: 'writes a value the tokens already set; use the type step or a radius token' },
+  { re: /(?<![\w-])(?:[\w-]+:)*(?:h|w|size)-\[[^\]]*\d(?:\.\d+)?px[^\]]*\]/g, why: 'is off the height grid; use the h-* steps (spec 2.7)' },
+  { re: /(?<![\w-])(?:[\w-]+:)*hover:bg-muted\/\d+(?![\w-])/g, why: 'is a one-off hover; use hover:bg-fill-hover (spec 2.3)' },
+  { re: /(?<![\w-])(?:[\w-]+:)*dark:bg-white(?:\/\d+)?(?![\w-])/g, why: 'is a dark-only patch; the fill tokens have a dark value already (spec 2.3)' },
+];
+
+const classDiscipline = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Classes stay on the tokens: no transition-all, heavy weights, rounded-sm, or hand-written tracking, radius or px sizes.' },
+    messages: { found: '{{name}} {{why}} (docs/design/kernel-ui-spec.md 2).' },
+    schema: [],
+  },
+  create(context) {
+    return eachString(context, (node, text) => {
+      for (const { re, why } of CLASS_RULES) for (const m of text.matchAll(re)) context.report({ node, messageId: 'found', data: { name: m[0], why } });
+    });
+  },
+};
+
+const PRIMARY_FILL = /(?<![\w-])(?:[\w-]+:)*bg-primary-fill(?:\/\d+)?(?![\w-])/g;
+
+/** Orange fills belong to the attention button and the Inbox count; button.tsx and sidebar.tsx are exempt in config. */
+const noPrimaryFill = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'bg-primary-fill only in button.tsx and sidebar.tsx.' },
+    messages: { found: '{{name}} paints orange. Orange is only for what waits on you: use <Button variant="attention"> (spec 2.4).' },
+    schema: [],
+  },
+  create(context) {
+    return eachString(context, (node, text) => {
+      for (const m of text.matchAll(PRIMARY_FILL)) context.report({ node, messageId: 'found', data: { name: m[0] } });
+    });
+  },
+};
+
+const elementName = (node) => (node.name.type === 'JSXIdentifier' ? node.name.name : node.name.type === 'JSXMemberExpression' ? node.name.property.name : null);
+const attrOf = (node, name) => node.attributes.find((a) => a.type === 'JSXAttribute' && a.name.type === 'JSXIdentifier' && a.name.name === name);
+const INTERACTIVE = new Set(['button', 'a', 'input', 'select', 'textarea', 'summary', 'Button', 'Link', 'NavLink']);
+const INTERACTIVE_ROLES = /^(?:button|link|menuitem|tab|checkbox|radio|switch|option|row|treeitem)$/;
+
+/** A title tooltip is slow, unstyled and never on touch; a Hint is the system's (spec 3.12). */
+const noInteractiveTitle = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'No title= on an interactive element: wrap it in <Hint>.' },
+    messages: { found: 'title= on <{{name}}> shows a slow, unstyled browser tooltip. Wrap it in <Hint label="…"> (@/components/Hint) and give it an aria-label.' },
+    schema: [],
+  },
+  create(context) {
+    return {
+      JSXOpeningElement(node) {
+        const name = elementName(node);
+        const title = attrOf(node, 'title');
+        if (!name || !title) return;
+        const role = attrOf(node, 'role');
+        const roleText = role?.value?.type === 'Literal' ? String(role.value.value) : '';
+        if (INTERACTIVE.has(name) || attrOf(node, 'onClick') || INTERACTIVE_ROLES.test(roleText))
+          context.report({ node: title, messageId: 'found', data: { name } });
+      },
+    };
+  },
+};
+
+/**
+ * Screens build from the primitives; components/ is exempt in config. A bare `render={<button type="button" />}` with no
+ * class of its own only names the element a primitive renders (SidebarMenuSubButton is a link by default): the
+ * primitive gives it its look, so it is not a raw control.
+ */
+const noRawControls = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'No raw <button> or <input> outside src/components.' },
+    messages: { found: 'A raw <{{name}}> has none of the sizes, focus ring or phone rules. Use Button, Input or a primitive from @/components/ui.' },
+    schema: [],
+  },
+  create(context) {
+    /** `<X render={<button … />}>` with no className or style: the element X renders as, styled by X. */
+    const namesElement = (node) => {
+      const element = node.parent;
+      const container = element?.parent;
+      const attr = container?.parent;
+      return (
+        container?.type === 'JSXExpressionContainer' &&
+        attr?.type === 'JSXAttribute' &&
+        attr.name.name === 'render' &&
+        !attrOf(node, 'className') &&
+        !attrOf(node, 'style')
+      );
+    };
+    return {
+      JSXOpeningElement(node) {
+        const name = elementName(node);
+        if (node.name.type === 'JSXIdentifier' && (name === 'button' || name === 'input') && !namesElement(node))
+          context.report({ node, messageId: 'found', data: { name } });
+      },
+    };
+  },
+};
+
+const LOADING_TEXT = /\b(?:Loading|Opening)(?:…|\.\.\.)/;
+
+/** Loading is a skeleton in the final layout (spec 3.13), never words. */
+const noLoadingText = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'No "Loading…" or "Opening…" in JSX.' },
+    messages: { found: '"{{text}}" in the page. Show the real header and a skeleton (QueryState, ListSkeleton, PageSkeleton) instead.' },
+    schema: [],
+  },
+  create(context) {
+    const inJsx = (node) => {
+      for (let p = node.parent; p; p = p.parent) {
+        if (p.type === 'JSXElement' || p.type === 'JSXFragment' || p.type === 'JSXExpressionContainer') return true;
+        if (p.type === 'Program' || isFunction(p)) return false;
+      }
+      return false;
+    };
+    const check = (node, text) => {
+      if (LOADING_TEXT.test(text)) context.report({ node, messageId: 'found', data: { text: text.trim() } });
+    };
+    return {
+      JSXText(node) {
+        check(node, node.value);
+      },
+      Literal(node) {
+        if (typeof node.value === 'string' && node.parent?.type !== 'JSXAttribute' && inJsx(node)) check(node, node.value);
+      },
+    };
+  },
+};
+
+/** The attention button answers a waiting item; only the screens in config's allow-list show one. */
+const attentionVariant = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'variant="attention" only where something waits on the viewer.' },
+    messages: { found: 'variant="attention" is orange and means "your move" (spec 2.4). Only the allow-listed waiting screens use it; this is ghost or primary.' },
+    schema: [],
+  },
+  create(context) {
+    return {
+      JSXAttribute(attr) {
+        if (attr.name.type !== 'JSXIdentifier' || attr.name.name !== 'variant') return;
+        const value = attr.value?.type === 'JSXExpressionContainer' ? attr.value.expression : attr.value;
+        if (literalTexts(value).some(({ text }) => text === 'attention')) context.report({ node: attr, messageId: 'found' });
+      },
+    };
+  },
+};
+
+const OLD_BUTTON = new Map([
+  ['default', 'primary'],
+  ['destructive', 'danger'],
+  ['outline', 'secondary'],
+]);
+
+/** Dialogs take `size` (sm 400, md 520, lg 640) and menus `width` (sm 192, md 240, lg 320), never a width class. */
+const DIALOGS = new Set(['DialogContent', 'AlertDialogContent']);
+const MENUS = new Set(['DropdownMenuContent', 'DropdownMenuSubContent', 'ContextMenuContent']);
+/** `sm:max-w-md`, `max-w-5xl`, `sm:max-w-130`: a dialog width written as a class. The base `max-w-[calc(…)]` is not one. */
+const DIALOG_WIDTH = /(?<![\w-])(?:[\w-]+:)*(?:max-)?w-(?:\d+|xs|sm|md|lg|\dxl|xl)(?![\w-])/g;
+/** `w-56`, `w-60`: a menu width written as a class. A floor (`min-w-48`) under a menu that follows its field is not one. */
+const MENU_WIDTH = /(?<![\w-])(?:[\w-]+:)*w-\d+(?![\w-])/g;
+
+/** The fixed class texts of a className attribute: a literal, a template, or the strings inside cn(…). */
+function classTexts(attr) {
+  if (!attr?.value) return [];
+  if (attr.value.type === 'Literal') return [String(attr.value.value)];
+  const out = [];
+  const walk = (n) => {
+    if (!n) return;
+    if (n.type === 'Literal' && typeof n.value === 'string') out.push(n.value);
+    else if (n.type === 'TemplateLiteral') out.push(n.quasis.map((q) => q.value.cooked ?? q.value.raw).join(' '));
+    else if (n.type === 'CallExpression') n.arguments.forEach(walk);
+    else if (n.type === 'ConditionalExpression') [n.consequent, n.alternate].forEach(walk);
+    else if (n.type === 'LogicalExpression') [n.left, n.right].forEach(walk);
+  };
+  walk(attr.value.type === 'JSXExpressionContainer' ? attr.value.expression : attr.value);
+  return out;
+}
+
+/**
+ * The shims of spec 8, gone in wave 5: old Button variants, Avatar sizes given in pixels, the old Empty, and dialog and
+ * menu widths written as classes instead of the three named sizes.
+ */
+const noOldNames = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Use the new names: Button primary, danger, secondary; Avatar xs to lg; Empty from @/components/ui/empty; dialog size and menu width.' },
+    messages: {
+      button: 'variant="{{old}}" is an old name. Use variant="{{now}}".',
+      avatar: 'An Avatar size in pixels is an old form. Use size="xs" (16), "sm" (20), "md" (24) or "lg" (32).',
+      empty: 'The title-and-paragraph Empty is LegacyEmpty. Use Empty from @/components/ui/empty: one line and at most one action.',
+      dialog: '{{name}} sets a dialog width by hand. Dialogs are 400, 520 or 640 wide: use size="sm", "md" or "lg" (spec 3.11).',
+      menu: '{{name}} sets a menu width by hand. Menus are 192, 240 or 320 wide: use width="sm", "md" or "lg" (spec 3.10).',
+    },
+    schema: [],
+  },
+  create(context) {
+    return {
+      JSXOpeningElement(node) {
+        const name = elementName(node);
+        if (name === 'Button') {
+          const variant = attrOf(node, 'variant');
+          const value = variant?.value?.type === 'JSXExpressionContainer' ? variant.value.expression : variant?.value;
+          for (const { text } of literalTexts(value))
+            if (OLD_BUTTON.has(text)) context.report({ node: variant, messageId: 'button', data: { old: text, now: OLD_BUTTON.get(text) } });
+        }
+        if (name === 'Avatar') {
+          const size = attrOf(node, 'size');
+          const value = size?.value?.type === 'JSXExpressionContainer' ? size.value.expression : size?.value;
+          if (literalTexts(value).some(({ number }) => number)) context.report({ node: size, messageId: 'avatar' });
+        }
+        const kind = DIALOGS.has(name) ? 'dialog' : MENUS.has(name) ? 'menu' : null;
+        if (kind) {
+          const className = attrOf(node, 'className');
+          for (const text of classTexts(className))
+            for (const m of text.matchAll(kind === 'dialog' ? DIALOG_WIDTH : MENU_WIDTH))
+              context.report({ node: className, messageId: kind, data: { name: m[0] } });
+        }
+      },
+      ImportDeclaration(node) {
+        for (const s of node.specifiers) {
+          if (s.type !== 'ImportSpecifier') continue;
+          if (s.imported.name === 'LegacyEmpty' || (s.imported.name === 'Empty' && /(?:^|\/)shell\/PageHeader$|^\.\/PageHeader$/.test(String(node.source.value))))
+            context.report({ node: s, messageId: 'empty' });
+        }
+      },
+    };
+  },
+};
+
 export default {
   rules: {
+    'class-discipline': classDiscipline,
+    'no-primary-fill': noPrimaryFill,
+    'no-interactive-title': noInteractiveTitle,
+    'no-raw-controls': noRawControls,
+    'no-loading-text': noLoadingText,
+    'attention-variant': attentionVariant,
+    'no-old-names': noOldNames,
     'filter-after-limit': filterAfterLimit,
     'enter-while-composing': enterWhileComposing,
     'no-smooth-scroll': noSmoothScroll,

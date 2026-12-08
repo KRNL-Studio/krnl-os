@@ -68,15 +68,15 @@ export function RunConfirm({
                 <p>
                   This starts{' '}
                   {runsEach === undefined ? 'a run' : each > 1 ? `up to ${each} runs` : 'at most one run'} of{' '}
-                  <b className="font-semibold">{own}</b>
+                  <b className="font-medium text-foreground">{own}</b>
                   {device && (
                     <>
-                      {' '}on <b className="font-semibold">{device}</b>
+                      {' '}on <b className="font-medium text-foreground">{device}</b>
                     </>
                   )}
                   {each > 1 && ', one for each folder the issues are in'}.
                 </p>
-                <label className="flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
+                <label className="flex cursor-default items-center gap-2 text-sm text-muted-foreground">
                   <Checkbox
                     checked={quiet.has(a.id)}
                     onCheckedChange={(on) =>
@@ -97,10 +97,10 @@ export function RunConfirm({
           })}
         </ul>
         <DialogFooter>
-          <Button type="button" variant="outline" data-run-back onClick={onBack}>
+          <Button type="button" variant="ghost" data-run-back onClick={onBack}>
             {backLabel}
           </Button>
-          <Button ref={confirmButton} type="button" onClick={confirm}>
+          <Button ref={confirmButton} type="button" variant="primary" onClick={confirm}>
             {confirmLabel} and start {runs > 1 ? `${upTo}${runs} runs` : 'run'}
           </Button>
         </DialogFooter>

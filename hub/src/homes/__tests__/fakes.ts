@@ -37,6 +37,8 @@ export type FakeNative = NativeBridge & {
   records: Map<string, { endpoint: string; token: string }>;
   /** Tokens the servers accept; any other gets `auth`. */
   accepted: Set<string>;
+  /** Invite codes the servers will trade, once each, for a token they accept. */
+  invites: Set<string>;
   /** Overrides the connection test for an address. */
   health: Map<string, Probe>;
   /** Make a command fail, once or always. */
@@ -71,6 +73,7 @@ export function fakeNative(): FakeNative {
     calls: [],
     records: new Map(),
     accepted: new Set(),
+    invites: new Set(),
     health: new Map(),
     fail: new Map(),
     holdProbes: false,
@@ -98,6 +101,17 @@ export function fakeNative(): FakeNative {
           if (r && r.endpoint !== a.endpoint) refuse('This sign-in name is already used for another address.');
           native.records.set(a.authRef, { endpoint: a.endpoint, token: a.token });
           return null as T;
+        }
+        case 'remote_home_redeem': {
+          const r = native.records.get(a.authRef);
+          if (r && r.endpoint !== a.endpoint) refuse('This sign-in name is already used for another address.');
+          if (!native.invites.has(a.code))
+            refuse('This invite is not one this server knows. It may have been used already.');
+          native.invites.delete(a.code);
+          const token = `krnld1.device-token-for-${a.code.slice(7, 15)}`;
+          native.accepted.add(token);
+          native.records.set(a.authRef, { endpoint: a.endpoint, token });
+          return { name: 'Ana', email: 'ana@example.com', admin: false } as T;
         }
         case 'remote_home_forget': {
           const r = native.records.get(a.authRef);

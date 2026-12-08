@@ -44,6 +44,7 @@ pub const FUNCTIONS: Functions = &[
     ("issues:list", Run::Query(list)),
     ("issues:mine", Run::Query(mine)),
     ("issues:get", Run::Query(get)),
+    ("issues:keys", Run::Query(keys)),
     ("issues:children", Run::Query(children)),
     ("issues:parentChoices", Run::Query(parent_choices)),
     ("issues:duplicateChoices", Run::Query(duplicate_choices)),
@@ -666,6 +667,67 @@ pub fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         o.insert("tickers".into(), json!(tickers));
         Value::Object(o)
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KeysArgs {
+    workspace_id: String,
+    keys: Vec<String>,
+}
+
+/// Keys looked up per call: a chat message or a comment rarely names more.
+const KEYS_MAX: usize = 50;
+
+/// `WR-12` split into its project key and number, as `find_issue` reads one: letters and digits, a dash, digits.
+/// A number with a leading zero (`WR-012`) is not a key as one is shown, so it names nothing.
+fn key_parts(text: &str) -> Option<(&str, f64)> {
+    let (key, number) = text.rsplit_once('-')?;
+    let fits = (1..=10).contains(&key.len())
+        && key.bytes().all(|b| b.is_ascii_alphanumeric())
+        && (1..=9).contains(&number.len())
+        && !number.starts_with('0')
+        && number.bytes().all(|b| b.is_ascii_digit());
+    fits.then(|| (key, number.parse().unwrap_or(f64::NAN)))
+}
+
+/// The issues that keys such as `WR-12` name in a workspace, for the links chat, comments and docs draw on them.
+/// Only issues the caller may read come back; a key that names nothing, an issue they cannot see, or a key two
+/// projects share is left out, so the answer never says whether a hidden issue exists. A key a project used to
+/// have still finds its issue, as the agent API's `find_issue` does. Not in the TypeScript backend: the UI shows
+/// plain text there.
+pub fn keys(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let KeysArgs { workspace_id, keys } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    let Some((_, me)) = seen_member(ctx, r, &workspace_id)? else { return Ok(no_rows()) };
+    let projects = super::project_keys::workspace_projects(r, &workspace_id)?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for asked in keys.iter().take(KEYS_MAX) {
+        let asked = asked.to_uppercase();
+        if !seen.insert(asked.clone()) {
+            continue;
+        }
+        let Some((key, number)) = key_parts(&asked) else { continue };
+        let [project] = super::project_keys::projects_with_key(r, &projects, key)?[..] else { continue };
+        let Some(issue) = super::agent_api::names::issue_at(r, str_of(project, "_id"), number)? else { continue };
+        if str_of(&issue, "workspaceId") != workspace_id {
+            continue;
+        }
+        let Some((p, issue)) = readable_issue(ctx, r, str_of(&issue, "_id"))? else { continue };
+        let current = key_of(p.project.get(), issue.get());
+        out.push(issue.zip(p.project).map(|(i, _)| {
+            json!({
+                "key": asked,
+                "current": current,
+                "issueId": i.get("_id"),
+                "projectId": i.get("projectId"),
+                "title": i.get("title"),
+                "status": i.get("status"),
+            })
+        }));
+    }
+    Ok(Visible::from_rows(out).flatten().zip(me).map(|(rows, _)| Value::Array(rows)))
 }
 
 /// An issue's sub-issues the reader can see, in the order they were made.
@@ -2634,14 +2696,40 @@ pub fn triage(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 struct CommentArgs {
     issue_id: String,
     body: String,
+    /// Uploads the comment carries (the core's own: today's backend takes no files on issues).
+    #[serde(default, deserialize_with = "optional")]
+    files: Option<Vec<super::attached_files::FileArg>>,
 }
 
 pub fn comment(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
-    let CommentArgs { issue_id, body } = args(a)?;
+    let CommentArgs { issue_id, body, files } = args(a)?;
     id_arg(&issue_id, Table::Issues, "issueId")?;
     let issue = w.get(Table::Issues, &issue_id)?.ok_or_else(|| AppError::app("not_found", "No such issue"))?;
     let me = require_member(ctx, w, str_of(&issue, "workspaceId"))?;
-    comment_on(ctx, w, &me, &issue_id, &body)?;
+    let files = files.unwrap_or_default();
+    if files.is_empty() {
+        comment_on(ctx, w, &me, &issue_id, &body)?;
+        return Ok(Value::Null);
+    }
+    super::attached_files::check_files(&files)?;
+    if js_trim(&body).is_empty() {
+        // Files alone are a comment too: nobody is mentioned, so nobody is told.
+        if str_of(&issue, "workspaceId") != str_of(&me, "workspaceId") {
+            return Err(AppError::app("not_found", "No such issue"));
+        }
+        need_at(ctx, w, &me, &issue, Level::Comment, "issue")?;
+        add_activity(w, &issue_id, str_of(&me, "_id"), "comment", "")?;
+    } else {
+        comment_on(ctx, w, &me, &issue_id, &body)?;
+    }
+    // The comment just written: the newest of mine on this issue.
+    let range = Index::get(Table::IssueActivity, "by_issueId")?.eq("issueId", issue_id.as_str());
+    let mine = |_: &Viewer, d: &Doc| str_of(d, "kind") == "comment" && d.get("authorId") == me.get("_id");
+    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
+    let written = w.walk(&range, Order::Desc, None)?.visible_take(&anyone, &mine, 1);
+    let activity = written.into_iter().next().map(Visible::into_inner);
+    let activity = activity.ok_or_else(|| AppError::Internal(anyhow::anyhow!("the comment was not written")))?;
+    super::attached_files::attach_to_issue_as(w, &me, &issue, Some(str_of(&activity, "_id")), &files)?;
     Ok(Value::Null)
 }
 

@@ -517,6 +517,60 @@ impl RemoteHomeEntry {
     }
 }
 
+/// The connectors sidecar's record in the OS keychain (krnl-desktop `connectors`): its vault's master
+/// key, the workspace key it reaches the core with, and the keys people enter for each connector, in
+/// one record. Its account is scoped like `GitHubEntry`'s, to the keychain profile and the canonical
+/// database path, so each local database has its own. Like the other entries, it never falls back to
+/// a file.
+pub struct ConnectorsEntry {
+    account: String,
+}
+
+impl ConnectorsEntry {
+    pub fn new(profile: &str, database: &Path) -> Self {
+        let mut scope = Sha256::new();
+        scope.update((profile.len() as u64).to_be_bytes());
+        scope.update(profile);
+        scope.update(database.as_os_str().as_encoded_bytes());
+        Self { account: format!("connectors:{}", hex::encode(scope.finalize())) }
+    }
+
+    fn entry(&self) -> std::result::Result<keyring::Entry, KeychainEntryError> {
+        if !cfg!(any(target_os = "macos", target_os = "linux", target_os = "windows")) || no_session_bus().is_some() {
+            return Err(GitHubKeychainError::Unavailable);
+        }
+        keyring::Entry::new(SERVICE, &self.account).map_err(github_keychain_error)
+    }
+
+    pub fn load(&self) -> std::result::Result<Option<String>, KeychainEntryError> {
+        match self.entry()?.get_password() {
+            Ok(record) => Ok(Some(record)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(error) => Err(github_keychain_error(error)),
+        }
+    }
+
+    pub fn save(&self, record: &str) -> std::result::Result<(), KeychainEntryError> {
+        self.entry()?.set_password(record).map_err(github_keychain_error)
+    }
+
+    pub fn remove(&self) -> std::result::Result<(), KeychainEntryError> {
+        match self.entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(github_keychain_error(error)),
+        }
+    }
+}
+
+/// 32 random bytes from the OS, as 64 hex digits: a new master key for the connectors sidecar's vault.
+pub fn new_hex_key() -> String {
+    let mut key = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut key);
+    let hex = hex::encode(key);
+    key.fill(0);
+    hex
+}
+
 fn github_keychain_error(error: keyring::Error) -> GitHubKeychainError {
     if no_secret_service(&error) {
         GitHubKeychainError::Unavailable
@@ -548,6 +602,30 @@ fn remote_home_entries_are_scoped_to_profile_and_home() {
     // The profile's length is part of the scope, so moving characters between the two never collides.
     assert_ne!(RemoteHomeEntry::new("ab", "cdefghij").account, RemoteHomeEntry::new("abc", "defghij").account);
     assert_ne!(entry.account, GitHubEntry::new("default", Path::new("ref_0123456789abcdef")).account);
+}
+
+#[cfg(test)]
+#[test]
+fn connectors_entries_are_scoped_and_distinct_from_other_entries() {
+    let database = Path::new("/profiles/work/krnl.db");
+    let entry = ConnectorsEntry::new("Work", database);
+    assert!(entry.account.starts_with("connectors:"));
+    assert_eq!(entry.account, ConnectorsEntry::new("Work", database).account);
+    assert_ne!(entry.account, ConnectorsEntry::new("work", database).account);
+    assert_ne!(entry.account, ConnectorsEntry::new("Work", Path::new("/another/krnl.db")).account);
+    assert_ne!(ConnectorsEntry::new("ab", Path::new("c")).account, ConnectorsEntry::new("a", Path::new("bc")).account);
+    assert_ne!(entry.account, GitHubEntry::new("Work", database).account);
+    assert_ne!(entry.account, Secret::DeviceRoot.account("Work"));
+    assert_ne!(entry.account, Secret::DatabaseKey.account("Work"));
+}
+
+#[cfg(test)]
+#[test]
+fn new_hex_keys_are_32_random_bytes() {
+    let (a, b) = (new_hex_key(), new_hex_key());
+    assert_eq!(a.len(), 64);
+    assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(a, b);
 }
 
 /// Whether a keychain error, from a session bus that was there, means there is no Secret Service on

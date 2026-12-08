@@ -43,7 +43,7 @@ impl Scope {
             | Table::IssueMoves
             | Table::IssueViews
             | Table::RunIssues => Some(Scope::Issues),
-            Table::Channels | Table::Messages => Some(Scope::Chat),
+            Table::Channels | Table::Messages | Table::MessageMedia => Some(Scope::Chat),
             // Pages, their history and content, and databases, which live in pages.
             Table::DatabaseChanges
             | Table::DatabaseComments
@@ -104,6 +104,8 @@ impl Scope {
             // The dedupe keys `post` has seen stay with the device whose krnl-serve the connectors post to;
             // the messages they made travel as messages.
             Table::AlertKeys => None,
+            // A cloud agent's doorbell holds a secret sealed with this device's key, and rings from here.
+            Table::AgentWakes => None,
             // A person's own transcripts, private to the `userId` each row names. Every member's
             // device opens the workspace's scopes, so these stay on the device until a scope of
             // one person's own exists.
@@ -194,6 +196,7 @@ pub fn v2_table(table: Table) -> Option<V2Table> {
         | Table::WorkingRules => (Workspace, Direct),
         Table::Channels => (Chat, Direct),
         Table::Messages => (Chat, Inherit("channelId", Table::Channels)),
+        Table::MessageMedia => (Chat, Inherit("messageId", Table::Messages)),
         Table::Issues | Table::Sites | Table::ChangelogEntries => (Issues, Direct),
         Table::IssueActivity
         | Table::IssueDescriptions
@@ -219,6 +222,7 @@ pub fn v2_table(table: Table) -> Option<V2Table> {
         Table::DocUpdates | Table::DocMedia => (Docs, Inherit("docId", Table::Docs)),
         Table::AgentSessions
         | Table::AgentStatus
+        | Table::AgentWakes
         | Table::AlertKeys
         | Table::ApiKeys
         | Table::ClientErrors
@@ -479,6 +483,7 @@ mod v2_tests {
         let local = [
             AgentSessions,
             AgentStatus,
+            AgentWakes,
             AlertKeys,
             ApiKeys,
             ClientErrors,
@@ -539,7 +544,7 @@ mod v2_tests {
                 ],
                 Feature::Workspace,
             ),
-            (&[Channels, Messages], Feature::Chat),
+            (&[Channels, Messages, MessageMedia], Feature::Chat),
             (
                 &[
                     Issues,

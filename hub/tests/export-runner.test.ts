@@ -153,6 +153,45 @@ test('an expired cursor replaces only the staged table and its Markdown', async 
   expect(text(files, 'issues/new.md')).toBe('Current issue');
 });
 
+test('a restarted media table keeps the files of the messages staged before it', async () => {
+  const staging = memoryStaging();
+  const workspaceId = 'workspace' as Id<'workspaces'>;
+  const message = {
+    _id: 'm1', _creationTime: 1, body: '', kind: 'note',
+    files: [{ storageId: 'kept', name: 'chat.png', size: 3, contentType: 'image/png' }],
+  };
+  await staging.save({
+    key: 'workspace:workspace', scope: 'workspace', workspaceId, startedAt: Date.now(), phase: 'tables', table: 1,
+    plan: { scope: 'workspace', name: 'Test', by: 'Alice', tables: ['messages', 'issueMedia'], skipped: [], removed: [] },
+    cursor: 'expired cursor', counts: { messages: 1, issueMedia: 1 }, warnings: [], moreWarnings: 0, texts: [],
+    attachments: [{ storageId: 'kept', name: 'chat.png' }, { storageId: 'gone', name: 'old.png' }], seq: 2,
+    stagedMessages: true,
+  }, [
+    { kind: 'messages', path: 'tables/messages.json', seq: 0, messages: [{ row: message, thread: { key: 'm1' } }] },
+    { kind: 'text', path: 'tables/issueMedia.json', seq: 1, text: '{"storageId":"gone","name":"old.png"}' },
+  ]);
+  const fetched: string[] = [];
+  const out = await runExport({ scope: 'workspace', workspaceId }, {
+    staging, paceMs: 0,
+    fetchFile: async (url) => {
+      fetched.push(url);
+      return new Blob(['FILE']);
+    },
+    query: async (ref, args) => {
+      if (args.storageIds) {
+        const ids = args.storageIds as string[];
+        return ids.map((id) => ({ storageId: id, url: `https://files/${id}` }));
+      }
+      if (args.cursor) throw new ConvexError({ code: 'export_cursor_expired', message: 'The export must restart this table' });
+      return { rows: [{ storageId: 'new', name: 'new.png' }], files: [], attachments: [{ storageId: 'new', name: 'new.png' }],
+        warnings: [], cursor: null };
+    },
+  }, new AbortController().signal);
+  const files = await unzip(out.blob);
+  expect(fetched.sort()).toEqual(['https://files/kept', 'https://files/new']);
+  expect(Object.keys(files).filter((p) => p.startsWith('files/')).sort()).toEqual(['files/kept-chat.png', 'files/new-new.png']);
+});
+
 test.each([false, true])('a reply uses its staged root after live deletion (legacy first page: %s)', async (legacy) => {
   const { t, alice, W, channelId } = await world();
   const { root, reply } = await t.run(async (ctx) => {

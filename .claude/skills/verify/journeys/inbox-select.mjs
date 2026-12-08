@@ -66,10 +66,18 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await page.goto(url(`/w/${workspaceId}/inbox`));
   await settle();
   const main = page.getByRole('main');
-  const open = main.getByRole('list', { name: 'Open inbox items' });
+  const open = main.getByRole('grid', { name: 'Open inbox items' });
   await open.waitFor();
   const bar = page.getByRole('toolbar', { name: 'Selected inbox items' });
-  const tick = (where, row) => where.getByRole('checkbox', { name: `Select: ${row}`, exact: true });
+  // A row's tick is named after its title, and several mentions share one, so the group and the question are found
+  // by what only their row holds: the group's toggle, and the waiting dot.
+  const rowWith = (where, has) => where.locator('[data-slot=list-row]').filter({ has }).getByRole('checkbox');
+  const tick = (where, row) =>
+    row === group
+      ? rowWith(where, page.getByRole('button', { name: new RegExp(`^(\\+2 more|Show less) from #${general.name}$`) }))
+      : row === question.n.title
+        ? where.locator('[data-slot=list-row][data-waiting]').getByRole('checkbox')
+        : where.getByRole('checkbox', { name: `Select ${row}`, exact: true });
   const press = async (box, range = false) => {
     if (phone) return box.tap();
     if (range) await page.keyboard.down('Shift');
@@ -120,8 +128,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await page.getByRole('menuitem', { name: /^In 1 hour/ }).click();
   await toast('Snoozed 1 item until').waitFor();
   assert.deepEqual(ids(await rpc('query', 'inbox:snoozed', { workspaceId })), ids([assigned]), 'the bar did not snooze the ticked row');
-  await main.getByRole('tab', { name: 'Snoozed (1)' }).click();
-  const snoozed = main.getByRole('list', { name: 'Snoozed inbox items' });
+  await main.getByRole('radio', { name: 'Snoozed' }).click();
+  const snoozed = main.getByRole('grid', { name: 'Snoozed inbox items' });
   await press(tick(snoozed, assigned.n.title));
   await bar.getByText('1 selected').waitFor();
   assert.equal(await bar.getByRole('button', { name: 'Snooze' }).count(), 0, 'a snoozed row offers Snooze again');
@@ -136,8 +144,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   /* ---- on the Done tab, a range of three goes back to open together */
   const done = await list(true);
   assert.ok(done.length >= 4, 'the Done tab is missing items');
-  await main.getByRole('tab', { name: 'Done' }).click();
-  const doneList = main.getByRole('list', { name: 'Done inbox items' });
+  await main.getByRole('radio', { name: 'Done' }).click();
+  const doneList = main.getByRole('grid', { name: 'Done inbox items' });
   await doneList.waitFor();
   const boxes = doneList.getByRole('checkbox');
   await boxes.nth(2).waitFor();
@@ -161,7 +169,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   }
 
   /* ---- Select all on the Open tab, which now has several rows, then a tab change lets go */
-  await main.getByRole('tab', { name: 'Open' }).click();
+  await main.getByRole('radio', { name: 'Open' }).click();
   await open.waitFor();
   await page.waitForTimeout(600);
   const openBoxes = open.getByRole('checkbox');
@@ -172,7 +180,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await bar.getByText(`${shown} selected`).waitFor();
   assert.equal(await open.getByRole('checkbox', { checked: false }).count(), 0, 'Select all left a row unticked');
   await shot(`inbox-select-all${tag}`);
-  await main.getByRole('tab', { name: 'Done' }).click();
+  await main.getByRole('radio', { name: 'Done' }).click();
   await bar.waitFor({ state: 'hidden' });
   await doneList.waitFor();
   assert.equal(await doneList.getByRole('checkbox', { checked: true }).count(), 0, 'ticks carried over to another tab');

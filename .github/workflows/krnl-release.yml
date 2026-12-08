@@ -58,8 +58,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Public Client ID from the KRNL OS GitHub App registration (a repository variable).
+  # Public Client ID from the KRNL OS GitHub App registration (a repository variable). An app-v tag
+  # fails at "Check the release versions" without it (krnl/tools/check-release-version.mjs); other
+  # runs build without it, and their app offers only a personal access token (docs/github.md).
   KRNL_GITHUB_APP_CLIENT_ID: ${{ vars.KRNL_GITHUB_APP_CLIENT_ID }}
+  # The App's slug, from its github.com/apps/ URL. Unset means atlas-krnl.
+  KRNL_GITHUB_APP_SLUG: ${{ vars.KRNL_GITHUB_APP_SLUG }}
   # Tauri's bundler, at the version matching the tauri crate's 2.12 line in krnl/Cargo.lock.
   TAURI_CLI: '@tauri-apps/cli@2.12.4'
   # Each build's update packages, made with a key of that runner's own (see above).
@@ -188,6 +192,11 @@ jobs:
           path: hub/dist-desktop
           key: release-pr-ui-${{ github.run_id }}-${{ env.UI_CACHE_ATTEMPT }}
           fail-on-cache-miss: true
+      # The app bundles the connectors sidecar (packages/connectors/dist) as a resource, and a release
+      # build without it fails (krnl-desktop build.rs).
+      - name: Build the connectors sidecar
+        working-directory: packages/connectors
+        run: npm ci && npm run build
       # The update packages are the .deb and the AppImage themselves. Their signatures, by this
       # runner's own key, are left out: the sign job signs the packages again with the release key.
       - name: Build the .deb and the AppImage
@@ -312,6 +321,9 @@ jobs:
         with:
           path: hub/dist-desktop
           digest: ${{ needs.ui.outputs.files }}
+      - name: Build the connectors sidecar
+        working-directory: packages/connectors
+        run: npm ci && npm run build
       # One app holding both builds, so one download works on any Mac, and its update package (the
       # .app as a .app.tar.gz), made with this runner's own key as on Linux and signed again by the
       # sign job.

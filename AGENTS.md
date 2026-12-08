@@ -39,10 +39,16 @@ and adding one needs the coordinator's OK.
 
 - Work on a branch and open a PR. Never push to `main`, never force-push a branch someone
   else is using, and never commit `handoff/`.
-- CI runs only on the self-hosted runners (`[self-hosted, linux, x64, krnl-2204|2404|2604]`) and
-  costs nothing. Ask before adding a GitHub-hosted or third-party runner to a workflow,
-  dispatching a Mac or Windows workflow, or adding the `mac windows` or `mac smoke` labels.
-  Those runners bill by the minute.
+- Pull request CI runs on Boat (boat.dev) VMs, `runs-on: boat` (Ubuntu 24.04, 4 vCPU, 8 GB), in
+  `hub-ci.yml`, `krnl-ci.yml`, `krnl-smoke.yml`, `repo-policy.yml` and `side-by-side.yml`. Boat is
+  a paid third-party runner, billed per VM second to the owner's Boat plan or wallet. Rohit
+  approved it on 5 December 2026, when the self-hosted queue passed 60 runs.
+- The release workflows and the desktop smoke's keychain job stay on the self-hosted runners
+  (`[self-hosted, linux, x64, krnl-2204|2404|2604]`), which cost nothing.
+- `.github/ci/check-runner-cost.py` holds the runner allowlist. Ask before adding a runner, a
+  larger Boat size (`boat-large` and up), Boat in another workflow, dispatching a Mac or
+  Windows workflow, or adding the `mac windows` or `mac smoke` labels. Those runners bill by
+  the minute.
 - Don't delete or restart the parked sync branches (`kob-merge`, `kob-sync-s3`,
   `kob-sync-enroll`, `kob-verify-2`).
 

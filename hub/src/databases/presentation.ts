@@ -9,6 +9,7 @@ import {
   type CellValue,
   type Property,
   type Values,
+  type ViewType,
 } from '../../shared/databases';
 
 export function presentValue(value: CellValue | undefined, property?: Property): string {
@@ -34,7 +35,9 @@ export function presentValue(value: CellValue | undefined, property?: Property):
 }
 
 /* Option colours. Options store a colour string; the editor offers ten named swatches, and any
- * older colour snaps to the nearest swatch so every select and status pill uses the shared tones. */
+ * older colour snaps to the nearest swatch so every select and status pill uses the shared tones.
+ * The hex is only the stored key. Nothing paints with it: a pill, a swatch or a canvas chip takes its
+ * tone's tokens, which have their own light and dark values in src/index.css. */
 export type OptionTone =
   'neutral' | 'info' | 'review' | 'done' | 'progress' | 'blocked' | 'teal' | 'orange' | 'pink' | 'todo';
 /** Each Badge tone's fill and text, by token, so a pill here matches the Badge drawn over the active cell. */
@@ -68,6 +71,12 @@ function rgb(hex: string): [number, number, number] | null {
   if (!match) return null;
   const n = Number.parseInt(match[1], 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+/** What an option's colour paints with: its swatch's fill and ink, as CSS variables that follow the theme. */
+export function optionColours(color: string | undefined): { fill: string; ink: string } {
+  const [fill, ink] = TONE_TOKENS[optionSwatch(color).tone];
+  return { fill: `var(${fill})`, ink: `var(${ink})` };
 }
 
 /** The swatch a stored option colour belongs to: exact match, else the nearest one by RGB distance. */
@@ -208,7 +217,14 @@ export function undoLabel(change: { batchRows: number; batchMore: boolean }) {
  * A workspace member as a person cell names them. `agent` picks the avatar's shape; `archived` members, and a
  * database form's identity (`form`), name the values they are already in, and are offered only there, to be taken out.
  */
-export type CellMember = { id: string; name: string; agent?: boolean; url?: string; archived?: boolean; form?: boolean };
+export type CellMember = {
+  id: string;
+  name: string;
+  agent?: boolean;
+  url?: string;
+  archived?: boolean;
+  form?: boolean;
+};
 
 export const cellMembers = (list: FunctionReturnType<typeof api.members.list> | undefined): CellMember[] =>
   (list ?? []).map((m) => ({
@@ -218,3 +234,12 @@ export const cellMembers = (list: FunctionReturnType<typeof api.members.list> | 
     url: m.avatarUrl,
     ...(isFormIdentity(m.member) ? { form: true } : {}),
   }));
+
+/**
+ * Whether a view with nothing in it gives way to the empty state. A calendar or a timeline shows one period, so
+ * an empty period is not an empty view: it keeps its frame, to move to another period or reach undated rows, and
+ * says itself when it has no date property. Only an empty database replaces it.
+ */
+export function emptyStateReplacesView(type: ViewType, noRows: boolean): boolean {
+  return noRows || (type !== 'calendar' && type !== 'timeline');
+}

@@ -2,33 +2,24 @@ import { Link } from 'react-router';
 import { listedProjects } from './projectPages';
 import { isAdmin, type WorkspaceData } from './workspace';
 
-/** What the sidebar says under Projects when it lists none: none made yet, none shared, or every one archived. */
+/**
+ * What the sidebar says under Projects when it lists none: one quiet line (spec 3.14, 6.3). None made yet, none
+ * shared, or every one archived; an admin is pointed at the archive, where one comes back.
+ */
 export function ProjectsEmpty({ w }: { w: WorkspaceData }) {
   if (listedProjects(w).length) return null;
-  const note = 'px-2 py-1.5 text-base text-muted-foreground';
-  // Archived projects are kept, and Settings, Archive (owners and admins) brings one back.
+  const line = 'flex min-h-7 items-center px-2 text-sm text-subtle-foreground';
   if (w.projects.length)
     return (
-      <p className={note}>
-        No active projects.
-        {isAdmin(w) && (
-          <>
-            {' '}
-            Restore one in{' '}
-            <Link
-              className="font-medium text-foreground underline underline-offset-2"
-              to={`/w/${w.workspace._id}/settings/archive`}
-            >
-              Settings, Archive
-            </Link>
-            .
-          </>
+      <li className={line}>
+        {isAdmin(w) ? (
+          <Link className="hover:text-foreground" to={`/w/${w.workspace._id}/settings/archive`}>
+            All projects archived
+          </Link>
+        ) : (
+          'No active projects'
         )}
-      </p>
+      </li>
     );
-  return (
-    <p className={note}>
-      {w.me.role === 'guest' ? 'No projects shared with you yet.' : 'No projects yet. Press + to add one.'}
-    </p>
-  );
+  return <li className={line}>{w.me.role === 'guest' ? 'No projects shared with you' : 'No projects yet'}</li>;
 }

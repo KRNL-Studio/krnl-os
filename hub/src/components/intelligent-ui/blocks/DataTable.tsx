@@ -56,7 +56,7 @@ export function DataTable({ block }: { block: DataTableBlock }) {
             {data.groups.map((g) => (
               <Fragment key={g.key}>
                 {data.grouped && (
-                  <TableRow className="bg-muted/40 hover:bg-muted/40">
+                  <TableRow className="bg-fill-hover hover:bg-fill-hover">
                     <TableCell colSpan={data.columns.length} className="text-xs font-medium text-muted-foreground">
                       {g.label} <span className="font-mono">{g.rows.length}</span>
                     </TableCell>

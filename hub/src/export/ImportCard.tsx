@@ -3,6 +3,7 @@ import { Link } from 'react-router';
 import { LoaderCircle, Upload } from 'lucide-react';
 import { useAuth } from '@/auth';
 import { Button, buttonVariants } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { importWorkspaceExport, leftOutLabel, summary, welcomeHold, type ImportReport } from './importer';
 
@@ -40,10 +41,10 @@ export function ImportCard({ onWelcome = false }: { onWelcome?: boolean }) {
           <LoaderCircle className="size-4 animate-spin" aria-hidden /> Importing {busy}. This can take a minute.
         </p>
       ) : (
-        <label className={cn(buttonVariants({ variant: 'outline' }), 'h-9 cursor-pointer')}>
+        <label className={cn(buttonVariants({ variant: 'secondary' }), 'h-9 cursor-pointer')}>
           <Upload className="size-4" aria-hidden />
           {report ? 'Import another export' : 'Choose export ZIP'}
-          <input
+          <Input
             type="file"
             accept=".zip,application/zip"
             aria-label="Workspace export ZIP"

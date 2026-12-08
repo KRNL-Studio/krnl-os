@@ -1,4 +1,5 @@
 import { useId, useState } from 'react';
+import { ArrowRightLeft, CalendarDays, CircleDashed, SignalHigh, Tag } from 'lucide-react';
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
 import type { FunctionArgs, FunctionReturnType } from 'convex/server';
@@ -32,7 +33,8 @@ type Checked = { id: Id<'issues'>; key: string; folderId?: Id<'folders'>; assign
 const issues = (n: number) => `${n.toLocaleString('en-IN')} ${n === 1 ? 'issue' : 'issues'}`;
 
 /** Which issues were skipped and why, by their keys: "LAU-3, LAU-9: you can’t edit it". */
-const skippedIssues = (skipped: Skipped, keys: Map<string, string>) => skippedText(skipped, (s) => keys.get(s.issueId) ?? 'one');
+const skippedIssues = (skipped: Skipped, keys: Map<string, string>) =>
+  skippedText(skipped, (s) => keys.get(s.issueId) ?? 'one');
 
 /** Acts on the checked issues of a list or board at once (KOB-52): status, priority, assignee, due date, labels, or a
  *  move to another project. Each change says what it did and what it skipped, and can be undone, except a move.
@@ -122,9 +124,12 @@ export function IssueBulkBar({
       // selected (moved ones leave this list), to try again.
       if (!moved.length && !skipped.length) toast.error(errorText(e));
       else
-        toast.error(`Moved ${issues(moved.length)} to ${name}${skipped.length ? `, skipped ${skipped.length}` : ''}, then stopped`, {
-          description: [errorText(e), skipped.length ? skippedIssues(skipped, keys) : ''].filter(Boolean).join(' '),
-        });
+        toast.error(
+          `Moved ${issues(moved.length)} to ${name}${skipped.length ? `, skipped ${skipped.length}` : ''}, then stopped`,
+          {
+            description: [errorText(e), skipped.length ? skippedIssues(skipped, keys) : ''].filter(Boolean).join(' '),
+          },
+        );
     } finally {
       setWorking(false);
     }
@@ -133,7 +138,9 @@ export function IssueBulkBar({
   return (
     <SelectionBar count={checked.length} label="Selected issues" onClear={onClear}>
       {tooMany && (
-        <span className="text-xs text-muted-foreground">Select at most {BULK_JOB_MAX.toLocaleString('en-IN')} to change them at once</span>
+        <span className="text-xs text-muted-foreground">
+          Select at most {BULK_JOB_MAX.toLocaleString('en-IN')} to change them at once
+        </span>
       )}
       {matching > checked.length && (
         <Button size="sm" variant="ghost" onClick={onSelectAll}>
@@ -142,9 +149,9 @@ export function IssueBulkBar({
       )}
       <DropdownMenu>
         <DropdownMenuTrigger disabled={busy} render={<Button size="sm" variant="ghost" />}>
-          Status
+          <CircleDashed /> Status
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="w-44">
+        <DropdownMenuContent align="start" width="sm">
           {STATUSES.map((s) => (
             <DropdownMenuItem key={s} onClick={() => void run({ status: s })}>
               <StatusIcon status={s} /> {STATUS[s].label}
@@ -154,9 +161,9 @@ export function IssueBulkBar({
       </DropdownMenu>
       <DropdownMenu>
         <DropdownMenuTrigger disabled={busy} render={<Button size="sm" variant="ghost" />}>
-          Priority
+          <SignalHigh /> Priority
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="start" className="w-44">
+        <DropdownMenuContent align="start" width="sm">
           {PRIORITIES.map((p) => (
             <DropdownMenuItem key={p.value} onClick={() => void run({ priority: p.value })}>
               <PriorityIcon priority={p.value} /> {p.label}
@@ -189,7 +196,9 @@ function DueDate({ disabled, onSet }: { disabled: boolean; onSet: (due: string |
   };
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger render={<Button size="sm" variant="ghost" disabled={disabled} />}>Due date</PopoverTrigger>
+      <PopoverTrigger render={<Button size="sm" variant="ghost" disabled={disabled} />}>
+        <CalendarDays /> Due date
+      </PopoverTrigger>
       {/* Focus starts on the day, as in every date field, so the arrow keys move it at once. */}
       <PopoverContent
         align="start"
@@ -197,7 +206,7 @@ function DueDate({ disabled, onSet }: { disabled: boolean; onSet: (due: string |
         initialFocus={() => document.getElementById(gridId)?.querySelector<HTMLElement>('[tabindex="0"]') ?? true}
       >
         <Calendar id={gridId} value={date} onSelect={setDate} />
-        <div className="flex gap-1 border-t pt-2">
+        <div className="flex gap-1 border-t border-border pt-2">
           <Button size="sm" disabled={!date} onClick={() => void set(date)}>
             Set due date
           </Button>
@@ -229,7 +238,9 @@ function Labels({
   };
   return (
     <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger render={<Button size="sm" variant="ghost" disabled={disabled} />}>Labels</PopoverTrigger>
+      <PopoverTrigger render={<Button size="sm" variant="ghost" disabled={disabled} />}>
+        <Tag /> Labels
+      </PopoverTrigger>
       <PopoverContent align="start" className="grid w-64 gap-2 p-2">
         <Input
           aria-label="Label"
@@ -288,7 +299,7 @@ function MoveTo({
       }}
     >
       <PopoverTrigger render={<Button size="sm" variant="ghost" disabled={disabled || !others.length} />}>
-        Move
+        <ArrowRightLeft /> Move
       </PopoverTrigger>
       <PopoverContent align="start" className="grid w-72 max-w-[calc(100vw-2rem)] gap-2 p-2">
         <OptionSelect
@@ -311,7 +322,7 @@ function MoveTo({
             ]}
           />
         )}
-        <p className="text-xs text-muted-foreground">Each one gets a new key there. Its old key still finds it.</p>
+        <p className="text-xs text-subtle-foreground">Each one gets a new key there. Its old key still finds it.</p>
         <Button size="sm" disabled={!target} onClick={() => void go()}>
           Move them
         </Button>

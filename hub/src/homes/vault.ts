@@ -9,11 +9,17 @@ import type { WorkspaceHome } from './types';
 export interface HomeVault {
   /** Keep `token` for `home` (its authRef and address). Throws an Error whose message can be shown. */
   save: (home: WorkspaceHome, token: string) => Promise<void>;
+  /** Use an invite's `code` on `home`'s server for this device's own token, and keep that token as `save`
+   *  keeps one. Answers who the server signed in. Throws an Error whose message can be shown. */
+  redeem: (home: WorkspaceHome, code: string, device: string) => Promise<Redeemed>;
   /** Forget `home`'s token. The address is checked too: a token kept for another address is left alone. */
   forget: (home: WorkspaceHome) => Promise<void>;
   /** Whether a token is kept for this home at this address. */
   has: (home: WorkspaceHome) => Promise<boolean>;
 }
+
+/** Who an invite signed this device in as (remote_homes.rs `Redeemed`). */
+export type Redeemed = { name: string; email: string; admin: boolean };
 
 const TOKEN = /^[A-Za-z0-9\-._~+/]+=*$/;
 
@@ -38,6 +44,18 @@ export function keychainVault(bridge: NativeBridge): HomeVault {
           authRef: refOf(home),
           endpoint: home.endpointUrl,
           token: checkToken(token),
+        });
+      } catch (e) {
+        throw new Error(nativeError(e));
+      }
+    },
+    redeem: async (home, code, device) => {
+      try {
+        return await bridge.invoke<Redeemed>('remote_home_redeem', {
+          authRef: refOf(home),
+          endpoint: home.endpointUrl,
+          code: code.trim(),
+          device,
         });
       } catch (e) {
         throw new Error(nativeError(e));
@@ -69,5 +87,5 @@ export function keychainVault(bridge: NativeBridge): HomeVault {
 /** For a page without the native side: there is nowhere to keep a token. */
 export function noVault(): HomeVault {
   const refuse = () => Promise.reject(new Error('Remote homes need the KRNL OS desktop app.'));
-  return { save: refuse, forget: () => Promise.resolve(), has: () => Promise.resolve(false) };
+  return { save: refuse, redeem: refuse, forget: () => Promise.resolve(), has: () => Promise.resolve(false) };
 }

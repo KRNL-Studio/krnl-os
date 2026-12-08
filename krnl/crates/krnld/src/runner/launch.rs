@@ -72,15 +72,17 @@ pub trait Launcher: Send + Sync {
     fn stop(&self) {}
 }
 
-/// A launcher that refuses every run, as krnld did before `launch` was ported.
-pub struct Unported;
+/// A launcher that starts nothing: every run it is handed is refused, and reported as failed with
+/// the reason. For tests of the loop and its claims; `krnld serve` always starts runs with
+/// `PtyLauncher`.
+pub struct NoLaunch;
 
-impl Launcher for Unported {
+/// What `NoLaunch` says of a run it refuses.
+pub const NO_LAUNCH: &str = "this krnld starts no runs";
+
+impl Launcher for NoLaunch {
     fn launch(&self, _hub: Arc<Hub>, _run: Run, _claim: Claim) -> Launch {
-        fn launch() -> anyhow::Result<Started> {
-            unported!("atlas-runner.mjs launch");
-        }
-        Box::pin(std::future::ready(launch()))
+        Box::pin(std::future::ready(Err(anyhow::anyhow!(NO_LAUNCH))))
     }
 }
 

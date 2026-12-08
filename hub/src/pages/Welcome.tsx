@@ -1,19 +1,24 @@
 import { useEffect, useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useMutation } from 'convex/react';
 import { Link, useNavigate } from 'react-router';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
 import { takePendingCode } from '@/lib/pending';
-import { AuthFrame, AuthHeading } from '@/shell/AuthFrame';
+import { AuthFrame, AuthHeading, authLinkClass } from '@/shell/AuthFrame';
+import { useLocality } from '@/shell/locality';
 import { ImportCard } from '@/export/ImportCard';
 
+/**
+ * First run: the window's one question, the workspace's name (docs/design/kernel-ui-spec.md 7, Welcome and first run).
+ * A hosted home also takes an invite code, as a quiet link under the form. A local workspace has one person, so it
+ * never offers one.
+ */
 export function Welcome() {
-  const me = useQuery(api.users.me);
   const create = useMutation(api.workspaces.create);
   const navigate = useNavigate();
+  const local = useLocality() === 'local';
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -25,7 +30,9 @@ export function Welcome() {
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!name.trim() || busy) return;
     setBusy(true);
+    setError(null);
     try {
       const id = await create({ name });
       navigate(`/w/${id}/inbox`, { replace: true });
@@ -36,50 +43,50 @@ export function Welcome() {
   };
 
   return (
-    <AuthFrame className="max-w-md text-center">
-      <div>
-        <AuthHeading title={`Welcome${me ? `, ${me.name.split(' ')[0]}` : ''}`}>
-          A workspace is your team's room. Projects are rooms inside it. You can invite people and agents to either.
-        </AuthHeading>
-        <form onSubmit={submit} className="mt-7 space-y-2.5 text-left">
-          <Label htmlFor="ws-name">Name your workspace</Label>
-          <Input
-            id="ws-name"
-            placeholder="e.g. KRNL Studio"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            autoFocus
-            aria-invalid={!!error}
-          />
-          {error && (
-            <p role="alert" className="text-base text-destructive">
-              {error}
-            </p>
-          )}
-          <Button type="submit" className="!mt-4 h-9 w-full" disabled={!name.trim() || busy}>
-            {busy ? 'Creating…' : 'Create workspace'}
-          </Button>
-        </form>
-        <div className="my-6 flex items-center gap-3 text-xs text-muted-foreground">
-          <span className="h-px flex-1 bg-border" /> or <span className="h-px flex-1 bg-border" />
-        </div>
-        <Button variant="outline" className="h-9 w-full" render={<Link to="/join" />}>
-          I have a room code
+    <AuthFrame className="text-center">
+      <AuthHeading title={<span id="ws-name-label">Name your workspace</span>} />
+      <form onSubmit={submit} className="mt-8 grid gap-3">
+        <Input
+          id="ws-name"
+          aria-labelledby="ws-name-label"
+          placeholder="KRNL Studio"
+          value={name}
+          onChange={(e) => {
+            setName(e.target.value);
+            setError(null);
+          }}
+          autoFocus
+          autoComplete="organization"
+          maxLength={60}
+          aria-invalid={!!error}
+          aria-describedby={error ? 'ws-name-error' : undefined}
+          className="h-9"
+        />
+        <Button type="submit" size="lg" className="w-full" disabled={!name.trim() || busy}>
+          {busy ? 'Creating…' : 'Create workspace'}
         </Button>
-        <details className="mt-6 text-left">
-          <summary className="cursor-pointer text-base text-muted-foreground">Import a workspace export</summary>
-          <p className="mt-2 mb-3 text-base text-muted-foreground">
-            Bring in a workspace from the ZIP that Settings › Export workspace made.
+        {error && (
+          <p id="ws-name-error" role="alert" className="text-sm text-danger-fg">
+            {error}
           </p>
-          <ImportCard onWelcome />
-        </details>
-        {/* In a paragraph, so the phone's tap-target rule for links (mobile.css) keeps it centred. */}
-        <p className="mt-6 text-center">
-          <Link to="/connections" className="text-base text-muted-foreground underline underline-offset-4">
-            MCP connections
+        )}
+      </form>
+      <details className="mt-6 text-left">
+        <summary className="cursor-default text-sm text-subtle-foreground select-none">Import a workspace export</summary>
+        <p className="mt-2 mb-3 text-sm text-subtle-foreground">Bring in a workspace from the ZIP that Settings › Export workspace made.</p>
+        <ImportCard onWelcome />
+      </details>
+      {/* .auth-links: on a phone each link keeps a 44 px target (mobile.css). */}
+      <p className="auth-links mt-8 flex items-center justify-center gap-4">
+        {!local && (
+          <Link to="/join" className={authLinkClass}>
+            Have an invite code?
           </Link>
-        </p>
-      </div>
+        )}
+        <Link to="/connections" className={authLinkClass}>
+          MCP connections
+        </Link>
+      </p>
     </AuthFrame>
   );
 }

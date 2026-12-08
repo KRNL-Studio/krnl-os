@@ -16,10 +16,11 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { errorText } from '@/lib/errors';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { cn } from '@/lib/utils';
-import { defaultStatusOptions, nextOptionColour, OPTION_COLOURS, optionSwatch, TONE_TOKENS } from './presentation';
+import { defaultStatusOptions, nextOptionColour, OPTION_COLOURS, optionColours, optionSwatch } from './presentation';
 import { typeLabel, typeMeta } from './propertyTypes';
 import { OptionSelect } from '@/components/OptionSelect';
 import { propertyTypes, rollupOperations, resultType, type Property, type PropertyType } from '../../shared/databases';
+import { Hint } from '@/components/Hint';
 
 const pickable = propertyTypes.filter((t) => t !== 'title');
 /** "Sum", "Percent empty": a setting's name as a menu shows it. */
@@ -161,9 +162,17 @@ export function PropertyEditor({
     setDragging(null);
   };
   const pick = (type: PropertyType) => {
-    const fresh = type === 'status' ? { options: defaultStatusOptions(newOptionId) } : undefined;
+    // A formula starts as Text, as its editor shows, so the draft holds the result type the server asks for.
+    const formula = { expression: '', resultType: 'text' as const };
+    const fresh =
+      type === 'status' ? { options: defaultStatusOptions(newOptionId) } : type === 'formula' ? { formula } : undefined;
     if (draft && isNew) setDraft({ ...draft, type, settings: fresh });
-    else if (draft) setDraft({ ...draft, type });
+    else if (draft)
+      setDraft({
+        ...draft,
+        type,
+        settings: type === 'formula' && !draft.settings?.formula ? { ...draft.settings, formula } : draft.settings,
+      });
     else
       setDraft({
         id: `p_${crypto.randomUUID().replace(/-/g, '')}`,
@@ -203,7 +212,7 @@ export function PropertyEditor({
   return (
     <>
       {controlledOpen === undefined && (
-        <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+        <Button size="sm" variant="secondary" onClick={() => setOpen(true)}>
           Properties
         </Button>
       )}
@@ -225,18 +234,20 @@ export function PropertyEditor({
           <SheetHeader className="pr-12">
             <div className="flex items-center gap-2">
               {view.step !== 'list' && (
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  className="max-md:size-11"
-                  aria-label={backToEdit ? 'Back to property' : 'Back to properties'}
-                  onClick={() => {
-                    if (backToEdit) setView({ step: 'edit' });
-                    else back();
-                  }}
-                >
-                  <ArrowLeft />
-                </Button>
+                <Hint label={backToEdit ? 'Back to property' : 'Back to properties'}>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="max-md:size-11"
+                    aria-label={backToEdit ? 'Back to property' : 'Back to properties'}
+                    onClick={() => {
+                      if (backToEdit) setView({ step: 'edit' });
+                      else back();
+                    }}
+                  >
+                    <ArrowLeft />
+                  </Button>
+                </Hint>
               )}
               <SheetTitle>
                 {view.step === 'list'
@@ -267,7 +278,7 @@ export function PropertyEditor({
                   <Button disabled={busy} onClick={() => void save()}>
                     Resume conversion
                   </Button>
-                  <Button variant="outline" disabled={busy} onClick={() => void cancel()}>
+                  <Button variant="secondary" disabled={busy} onClick={() => void cancel()}>
                     Cancel conversion
                   </Button>
                 </div>
@@ -280,23 +291,23 @@ export function PropertyEditor({
                     const Icon = typeMeta[p.type]?.icon ?? Type;
                     return (
                       <li key={p.id}>
-                        <button
-                          type="button"
-                          className="flex w-full min-h-11 items-center gap-3 px-3 py-2 text-left hover:bg-muted"
+                        <Button
+                          variant="ghost"
+                          className="h-auto min-h-11 w-full justify-start gap-3 rounded-none px-3 py-2 text-left font-normal"
                           onClick={() => beginEdit(p)}
                           aria-label={`Edit ${p.name}, ${typeLabel(p.type)}`}
                         >
-                          <Icon className="size-4 shrink-0 text-ink-600" aria-hidden />
+                          <Icon className="size-4 shrink-0 text-subtle-foreground" aria-hidden />
                           <span className="min-w-0 flex-1 truncate text-sm font-medium">{p.name}</span>
                           <span className="shrink-0 text-xs text-muted-foreground">{typeLabel(p.type)}</span>
-                          <ChevronRight className="size-4 shrink-0 text-ink-400" aria-hidden />
-                        </button>
+                          <ChevronRight className="size-4 shrink-0 text-faint-foreground" aria-hidden />
+                        </Button>
                       </li>
                     );
                   })}
                 </Card>
                 <Button
-                  variant="outline"
+                  variant="secondary"
                   className="w-full max-md:min-h-11"
                   disabled={!!conversion || properties.length >= 100}
                   onClick={beginNew}
@@ -332,13 +343,13 @@ export function PropertyEditor({
                         const Icon = meta.icon;
                         const current = draft?.type === type;
                         return (
-                          <button
-                            type="button"
+                          <Button
+                            variant="ghost"
                             key={type}
                             aria-current={current ? 'true' : undefined}
                             className={cn(
-                              'flex w-full min-h-11 items-center gap-3 rounded-lg px-2 py-1.5 text-left hover:bg-muted',
-                              current && 'bg-accent',
+                              'h-auto min-h-11 w-full justify-start gap-3 px-2 py-1.5 text-left font-normal whitespace-normal',
+                              current && 'bg-fill-selected',
                             )}
                             onClick={() => pick(type)}
                           >
@@ -349,7 +360,7 @@ export function PropertyEditor({
                               <span className="block text-sm font-medium">{meta.label}</span>
                               <span className="block text-xs text-muted-foreground">{meta.hint}</span>
                             </span>
-                          </button>
+                          </Button>
                         );
                       })}
                     </div>
@@ -616,40 +627,43 @@ export function PropertyEditor({
                               />
                             )}
                             <span className="flex shrink-0 items-center">
-                              <button
-                                type="button"
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
                                 aria-label={`Move ${option.name} up`}
                                 disabled={i === 0}
-                                className="grid size-7 place-items-center rounded-md text-ink-600 hover:bg-muted disabled:opacity-30 max-md:size-11"
+                                className="text-subtle-foreground max-md:size-11"
                                 onClick={() => moveOption(i, i - 1)}
                               >
                                 <ChevronRight className="size-4 -rotate-90" aria-hidden />
-                              </button>
-                              <button
-                                type="button"
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
                                 aria-label={`Move ${option.name} down`}
                                 disabled={i === options.length - 1}
-                                className="grid size-7 place-items-center rounded-md text-ink-600 hover:bg-muted disabled:opacity-30 max-md:size-11"
+                                className="text-subtle-foreground max-md:size-11"
                                 onClick={() => moveOption(i, i + 1)}
                               >
                                 <ChevronRight className="size-4 rotate-90" aria-hidden />
-                              </button>
+                              </Button>
                             </span>
-                            <button
-                              type="button"
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
                               aria-label={`Remove option ${option.name}`}
-                              className="grid size-7 shrink-0 place-items-center rounded-md text-ink-600 hover:bg-muted hover:text-destructive max-md:size-11"
+                              className="text-subtle-foreground hover:text-danger-fg max-md:size-11"
                               onClick={() => void removeOption(option)}
                             >
                               <X className="size-4" aria-hidden />
-                            </button>
+                            </Button>
                           </li>
                         );
                       })}
                     </Card>
                     <Button
                       size="sm"
-                      variant="outline"
+                      variant="secondary"
                       className="max-md:min-h-11"
                       onClick={() => {
                         const id = newOptionId();
@@ -682,7 +696,7 @@ export function PropertyEditor({
                   {properties.some((p) => p.id === draft.id) && draft.type !== 'title' ? (
                     <Button
                       variant="ghost"
-                      className="text-destructive max-md:min-h-11"
+                      className="text-danger-fg max-md:min-h-11"
                       onClick={() => setConfirming(true)}
                     >
                       <Trash2 />
@@ -695,7 +709,13 @@ export function PropertyEditor({
                     <Button variant="ghost" className="max-md:min-h-11" onClick={back}>
                       Cancel
                     </Button>
-                    <Button className="max-md:min-h-11" onClick={() => void save()} disabled={!draft.name.trim()}>
+                    <Button
+                      className="max-md:min-h-11"
+                      onClick={() => void save()}
+                      disabled={
+                        !draft.name.trim() || (draft.type === 'formula' && !settings.formula?.expression.trim())
+                      }
+                    >
                       {isNew ? 'Add property' : 'Save property'}
                     </Button>
                   </div>
@@ -771,31 +791,40 @@ function ColourPicker({ name, value, onPick }: { name: string; value: string; on
         aria-expanded={open}
         className="grid size-7 shrink-0 place-items-center rounded-full max-md:size-11"
       >
-        <span className="size-4 rounded-full ring-1 ring-border" style={{ background: `var(${TONE_TOKENS[current.tone][1]})` }} aria-hidden />
+        <span
+          className="size-4 rounded-full ring-1 ring-border"
+          style={{ background: optionColours(current.hex).ink }}
+          aria-hidden
+        />
       </PopoverTrigger>
       <PopoverContent align="start" className="w-auto p-2">
         <div role="radiogroup" aria-label={`Colour for ${name}`} className="grid grid-cols-5 gap-2">
           {OPTION_COLOURS.map((swatch) => {
             const selected = swatch.hex === current.hex;
             return (
-              <button
-                type="button"
-                key={swatch.hex}
-                role="radio"
-                aria-checked={selected}
-                aria-label={swatch.name}
-                title={swatch.name}
-                onClick={() => {
-                  onPick(swatch.hex);
-                  setOpen(false);
-                }}
-                className={cn(
-                  'grid size-11 place-items-center rounded-full md:size-7',
-                  selected && 'ring-2 ring-ink-900 ring-offset-2 ring-offset-popover',
-                )}
-              >
-                <span className="size-6 rounded-full md:size-5" style={{ background: `var(${TONE_TOKENS[swatch.tone][1]})` }} aria-hidden />
-              </button>
+              <Hint key={swatch.hex} label={swatch.name}>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  role="radio"
+                  aria-checked={selected}
+                  aria-label={swatch.name}
+                  onClick={() => {
+                    onPick(swatch.hex);
+                    setOpen(false);
+                  }}
+                  className={cn(
+                    'rounded-full max-md:size-11',
+                    selected && 'ring-2 ring-foreground ring-offset-2 ring-offset-popover',
+                  )}
+                >
+                  <span
+                    className="size-6 rounded-full md:size-5"
+                    style={{ background: optionColours(swatch.hex).ink }}
+                    aria-hidden
+                  />
+                </Button>
+              </Hint>
             );
           })}
         </div>

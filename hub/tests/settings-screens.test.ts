@@ -1,0 +1,219 @@
+// The settings screens of the overhaul (spec 7): which tabs a workspace and a project show, the field that saves
+// itself on blur and Enter, the colour swatches, and the small helpers behind New project, rules and export.
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+
+const dom = await vi.hoisted(async () => {
+  const { Window } = await import('happy-dom');
+  const window = new Window({ url: 'http://localhost/settings' });
+  const names = new Set([...Object.getOwnPropertyNames(window), ...Object.getOwnPropertyNames(Object.getPrototypeOf(window))]);
+  for (const name of names) {
+    if (name in globalThis || name === 'constructor') continue;
+    const value: unknown = Reflect.get(window, name);
+    const own = typeof value === 'function' && !/^[A-Z]/.test(name) ? (value as () => unknown).bind(window) : value;
+    Object.defineProperty(globalThis, name, { value: own, configurable: true, writable: true });
+  }
+  Object.assign(globalThis, { window });
+  return window;
+});
+
+const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
+vi.mock('sonner', () => ({ toast }));
+
+const { settingsTabs } = await import('../src/pages/Settings');
+const { projectSettingsTabs } = await import('../src/pages/ProjectSettings');
+const { AutosaveInput, SAVED_MS, SettingsFrame, SettingsGroup, SettingsRow } = await import('../src/pages/SettingsSection');
+const { MemoryRouter } = await import('react-router');
+const { ColourPicker, cleanKey, COLOUR_NAMES } = await import('../src/shell/ColourPicker');
+const { colourFor } = await import('../src/shell/NewProjectDialog');
+const { PROJECT_COLOURS } = await import('../src/shell/projectColour');
+const { lines, parseRounds, ROUNDS_MAX } = await import('../src/rules/WorkingRules');
+const { describe: describeExport, percent } = await import('../src/export/ExportCard');
+
+type W = Parameters<typeof settingsTabs>[0];
+const as = (role: string) => ({ me: { role } }) as unknown as W;
+const keys = (tabs: { key: string }[]) => tabs.map((t) => t.key);
+
+test('a hosted admin sees every workspace tab, in order', () => {
+  expect(keys(settingsTabs(as('owner'), false))).toEqual(['general', 'members', 'rules', 'codes', 'agents', 'archive', 'export']);
+  expect(settingsTabs(as('owner'), false).find((t) => t.key === 'codes')?.label).toBe('Invite codes');
+});
+
+test('a local workspace has Sharing in place of members and invite codes', () => {
+  expect(keys(settingsTabs(as('owner'), true))).toEqual(['general', 'sharing', 'rules', 'agents', 'archive', 'export']);
+  // Hosted, there is no Sharing tab: Members does that job.
+  expect(keys(settingsTabs(as('owner'), false))).not.toContain('sharing');
+});
+
+test('a member sees no admin tabs', () => {
+  expect(keys(settingsTabs(as('member'), false))).toEqual(['general', 'members', 'rules', 'export']);
+});
+
+test('project settings: Members only when hosted, Danger only for an admin', () => {
+  expect(keys(projectSettingsTabs({ admin: true, local: false }))).toEqual(['general', 'tools', 'rules', 'members', 'archive', 'danger']);
+  expect(keys(projectSettingsTabs({ admin: false, local: true }))).toEqual(['general', 'tools', 'rules', 'archive']);
+});
+
+test('a typed issue key keeps up to five capitals and digits', () => {
+  expect(cleanKey('web-site 2')).toBe('WEBSI');
+  expect(cleanKey('k1')).toBe('K1');
+  expect(cleanKey('--')).toBe('');
+});
+
+test('a new project gets one of the eight colours, the same for the same name', () => {
+  for (const name of ['', 'Website', 'KRNL OS', 'a much longer project name']) {
+    expect(PROJECT_COLOURS).toContain(colourFor(name));
+    expect(colourFor(name)).toBe(colourFor(name));
+  }
+  expect(COLOUR_NAMES).toHaveLength(PROJECT_COLOURS.length);
+});
+
+test('review rules: blocking lines are trimmed and unique, rounds stay in bounds', () => {
+  expect(lines(' high \n\nhigh\ncritical ')).toEqual(['high', 'critical']);
+  expect(parseRounds('3')).toBe(3);
+  expect(() => parseRounds('0')).toThrow();
+  expect(() => parseRounds(String(ROUNDS_MAX + 1))).toThrow();
+  expect(() => parseRounds('2.5')).toThrow();
+});
+
+test('an export says where it is and how far along', () => {
+  const p = { phase: 'tables' as const, tables: 10, tableIndex: 5, table: 'issues', rows: 1200, files: 0, filesDone: 0, waiting: false };
+  expect(percent(p)).toBe(35);
+  expect(describeExport(p)).toBe('Table 6 of 10, 1,200 rows so far');
+  expect(percent({ ...p, phase: 'files', files: 4, filesDone: 2 })).toBe(83);
+  expect(percent({ ...p, phase: 'done' })).toBe(100);
+  expect(describeExport({ ...p, waiting: true })).toMatch(/pause/);
+});
+
+let root: Root;
+let host: HTMLElement;
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  toast.error.mockReset();
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(() => root.unmount());
+  host.remove();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+const field = () => host.querySelector('input')!;
+
+async function type(value: string) {
+  await act(() => {
+    const input = field();
+    input.focus();
+    Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new dom.Event('input', { bubbles: true }));
+  });
+}
+
+async function key(k: string) {
+  await act(async () => {
+    field().dispatchEvent(new dom.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+  });
+}
+
+test('Enter saves the trimmed value and shows Saved for 1.5 s', async () => {
+  vi.useFakeTimers();
+  const onSave = vi.fn(async () => {});
+  await act(() => root.render(createElement(AutosaveInput, { id: 'n', value: 'Old', onSave, 'aria-label': 'Name' })));
+  await type('  New  ');
+  await key('Enter');
+  expect(onSave).toHaveBeenCalledWith('New');
+  expect(field().value).toBe('New');
+  expect(host.textContent).toContain('Saved');
+  await act(() => vi.advanceTimersByTime(SAVED_MS + 1));
+  expect(host.textContent).not.toContain('Saved');
+});
+
+test('Escape puts the saved value back without saving', async () => {
+  const onSave = vi.fn(async () => {});
+  await act(() => root.render(createElement(AutosaveInput, { id: 'n', value: 'Old', onSave, 'aria-label': 'Name' })));
+  await type('Changed');
+  await key('Escape');
+  expect(field().value).toBe('Old');
+  expect(onSave).not.toHaveBeenCalled();
+});
+
+test('a declined save goes back quietly, a refused one goes back with a toast', async () => {
+  const declined = vi.fn(async () => false as const);
+  await act(() => root.render(createElement(AutosaveInput, { id: 'n', value: 'KEY', onSave: declined, 'aria-label': 'Key' })));
+  await type('NEW');
+  await key('Enter');
+  expect(declined).toHaveBeenCalledWith('NEW');
+  expect(field().value).toBe('KEY');
+  expect(toast.error).not.toHaveBeenCalled();
+
+  const refused = vi.fn(async () => {
+    throw new Error('That key is taken');
+  });
+  await act(() => root.render(createElement(AutosaveInput, { id: 'n', value: 'KEY', onSave: refused, 'aria-label': 'Key' })));
+  await type('TAKEN');
+  await key('Enter');
+  expect(field().value).toBe('KEY');
+  expect(toast.error).toHaveBeenCalledTimes(1);
+});
+
+test('an empty required field is not saved', async () => {
+  const onSave = vi.fn(async () => {});
+  await act(() => root.render(createElement(AutosaveInput, { id: 'n', value: 'Old', onSave, 'aria-label': 'Name' })));
+  await type('   ');
+  await key('Enter');
+  expect(onSave).not.toHaveBeenCalled();
+  expect(field().value).toBe('Old');
+});
+
+test('the colour swatches are a radio group that picks one colour', async () => {
+  const onChange = vi.fn();
+  await act(() => root.render(createElement(ColourPicker, { value: PROJECT_COLOURS[0], onChange })));
+  const radios = [...host.querySelectorAll('[role="radio"]')] as HTMLButtonElement[];
+  expect(radios).toHaveLength(8);
+  expect(radios[0].getAttribute('aria-checked')).toBe('true');
+  await act(() => radios[2].click());
+  expect(onChange).toHaveBeenCalledWith(PROJECT_COLOURS[2]);
+  expect(radios[2].getAttribute('aria-checked')).toBe('true');
+  expect(radios[0].getAttribute('aria-checked')).toBe('false');
+  // No promise came back, so this is a form picking, not a setting saving.
+  expect(host.textContent).not.toContain('Saved');
+  // In a form a swatch only picks: it never submits.
+  expect(radios.every((r) => r.type === 'button')).toBe(true);
+});
+
+test('the colour swatches are one Tab stop, and the arrows move and pick', async () => {
+  const onChange = vi.fn();
+  await act(() => root.render(createElement(ColourPicker, { value: PROJECT_COLOURS[7], onChange })));
+  const radios = () => [...host.querySelectorAll('[role="radio"]')] as HTMLButtonElement[];
+  expect(radios().map((r) => r.tabIndex)).toEqual([-1, -1, -1, -1, -1, -1, -1, 0]);
+  const group = host.querySelector('[role="radiogroup"]')!;
+  await act(() => group.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })));
+  // From the last it wraps to the first, picks it and moves focus there.
+  expect(onChange).toHaveBeenLastCalledWith(PROJECT_COLOURS[0]);
+  expect(radios()[0].getAttribute('aria-checked')).toBe('true');
+  expect(radios()[0].tabIndex).toBe(0);
+  expect(document.activeElement).toBe(radios()[0]);
+  await act(() => group.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })));
+  expect(onChange).toHaveBeenLastCalledWith(PROJECT_COLOURS[7]);
+});
+
+test('a settings page starts its first group at the top of the content, with no margin above it', async () => {
+  const row = createElement(SettingsRow, { title: 'Name' });
+  const frame = createElement(SettingsFrame, { title: 'General', nav: null }, createElement(SettingsGroup, null, row));
+  await act(() => root.render(createElement(MemoryRouter, null, frame)));
+  const group = host.querySelector('[data-slot="settings-group"]')!;
+  // `first:mt-0` only holds when the group is its box's first child; the title sits outside that box.
+  expect(group.parentElement!.firstElementChild).toBe(group);
+  expect(group.parentElement!.querySelector('h1')).toBeNull();
+});
+
+test('Connectors shows only to an admin of a core that runs connectors', () => {
+  expect(keys(settingsTabs(as('owner'), true, true))).toEqual(['general', 'sharing', 'rules', 'agents', 'archive', 'export', 'connectors']);
+  expect(keys(settingsTabs(as('owner'), true, false))).not.toContain('connectors');
+  expect(keys(settingsTabs(as('member'), true, true))).not.toContain('connectors');
+});

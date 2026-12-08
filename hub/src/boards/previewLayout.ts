@@ -25,8 +25,6 @@ export const PREVIEW_FILLS: Record<string, string> = {
 };
 const DEFAULT_W = 380;
 const DEFAULT_H = 160;
-/** The tool rail's right edge (#tools: 12px in, 60px wide) and the 12px railInset keeps clear of it. */
-export const PREVIEW_RAIL = 84;
 const SIDE = 320;
 
 type StoredCard = {
@@ -73,9 +71,8 @@ export function previewCards(board: string, sizes: string | null): PreviewCard[]
 /** Where the canvas's Fit puts the board when it opens (camera.fit and railInset in app.js). Null when the canvas would wait for a real viewport. */
 export function fitPreview(cards: PreviewCard[], view: PreviewView): PreviewCamera | null {
   if (!cards.length) return null;
-  // The rail is down the left edge, except when it is hidden (view only) or docked along the bottom (a phone).
-  const rail = view.readonly || view.width <= 640 ? 0 : PREVIEW_RAIL;
-  const availW = view.width - rail - (view.sideOpen ? SIDE + 60 : 80);
+  // The tool bar runs along the bottom (chrome.css), so railInset is 0 and the board has the whole width.
+  const availW = view.width - (view.sideOpen ? SIDE + 60 : 80);
   const availH = Math.max(view.height - (view.coarse ? 160 : 130), 80);
   if (availW < 200 || view.height < 160) return null;
   let x0 = Infinity,
@@ -93,7 +90,7 @@ export function fitPreview(cards: PreviewCard[], view: PreviewView): PreviewCame
   const z = Math.min(availW / w, availH / h, 1);
   return {
     z,
-    x: rail + 40 - x0 * z + Math.max(0, (availW - w * z) / 2),
+    x: 40 - x0 * z + Math.max(0, (availW - w * z) / 2),
     y: 70 - y0 * z + Math.max(0, (availH - h * z) / 2),
   };
 }

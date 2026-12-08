@@ -37,14 +37,43 @@ export interface SidecarConfig {
   allowLoopbackHttp?: boolean;
 }
 
-export function parseConfig(raw: unknown): SidecarConfig {
+/** Every top-level key a config may have. Anything else is refused, never ignored. */
+const CONFIG_KEYS = new Set(['workspaceId', 'krnlUrl', 'agent', 'owner', 'project', 'alertsChannel', 'template', 'targets', 'connectors', 'webhook', 'admin', 'allowLoopbackHttp']);
+
+/**
+ * Refuses a top-level key the config does not know. A connector's settings written at the top level
+ * (`{ "github": { ... } }` instead of `{ "connectors": { "github": { ... } } }`) used to be dropped
+ * without a word, and the connector never ran. `known` names the connector ids, for a clearer message.
+ */
+export function checkConfigKeys(raw: Record<string, unknown>, known: readonly string[] = []): void {
+  for (const key of Object.keys(raw)) {
+    if (CONFIG_KEYS.has(key)) continue;
+    // Only a short, plain key is quoted back: a value pasted as a key is never echoed.
+    const shown = /^[A-Za-z0-9_.-]{1,40}$/.test(key) ? `"${key}"` : 'a key';
+    if (known.includes(key)) {
+      throw new Error(`Config has ${shown} at the top level: connector settings go under "connectors", as { "connectors": { ${shown}: { "config": { ... } } } }`);
+    }
+    throw new Error(`Config has ${shown}, which is not a setting. Settings are: ${[...CONFIG_KEYS].join(', ')}`);
+  }
+}
+
+export function parseConfig(raw: unknown, known: readonly string[] = []): SidecarConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Config must be an object');
   const c = raw as Record<string, unknown>;
+  checkConfigKeys(c, known);
   if (typeof c.workspaceId !== 'string') throw new Error('Config needs a workspaceId');
   if (typeof c.krnlUrl !== 'string') throw new Error('Config needs a krnlUrl');
   const connectors = (c.connectors ?? {}) as Record<string, ConnectorEntry>;
   if (typeof connectors !== 'object' || Array.isArray(connectors)) throw new Error('connectors must be an object');
   if (RESERVED_CONNECTOR_ID in connectors) throw new Error(`"${RESERVED_CONNECTOR_ID}" is not a connector id`);
+  for (const [id, entry] of Object.entries(connectors)) {
+    const shown = /^[A-Za-z0-9_.-]{1,40}$/.test(id) ? `The "${id}" connector` : 'A connector';
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error(`${shown} must be an object, as { "enabled": true, "config": { ... } }`);
+    const extra = Object.keys(entry).filter((k) => k !== 'enabled' && k !== 'config');
+    // The same trap one level down: a connector's settings beside "config" instead of inside it.
+    if (extra.length) throw new Error(`${shown} has settings outside "config": put them in { "enabled": true, "config": { ... } }`);
+    if (entry.enabled !== undefined && typeof entry.enabled !== 'boolean') throw new Error(`${shown} has an "enabled" that is not true or false`);
+  }
   const port = (v: unknown, what: string) => {
     if (v === undefined) return;
     if (!Number.isInteger(v) || (v as number) < 0 || (v as number) > 65535) throw new Error(`${what} must be a port number`);

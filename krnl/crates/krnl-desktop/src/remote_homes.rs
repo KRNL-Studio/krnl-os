@@ -13,12 +13,16 @@
 //! `Cookie` header the page sends is dropped.
 //!
 //! Memory is bounded everywhere a remote server or the page decides a size: bodies are checked before they
-//! are decoded or read, the health answer is read up to 64 KiB, Realtime messages are at most 2 MiB, each
+//! are decoded or read, the health answer and the token check are read up to 64 KiB each, Realtime messages are at most 2 MiB, each
 //! socket's queues are bounded by bytes, and only a few requests run at once.
 //!
 //! A socket belongs to the page that opened it: the window's label and a random id the page makes when it
 //! loads (hub/src/homes/native.ts `PAGE_ID`). Another page cannot read from, send on or close it, and a
 //! window's sockets are closed when it navigates, reloads or closes (main.rs `open_window`).
+//!
+//! A home can also be added with an invite instead of a token (`redeem`): the invite's code goes to the
+//! server's `/api/invites/redeem` once, and the device token it answers is kept in the keychain as a pasted
+//! token is. The page never sees it.
 //!
 //! The commands are granted only to the main windows on the core's loopback origin (`allow`), like the
 //! appearance command (window_theme.rs), and every other app command stays refused (build.rs's app manifest).
@@ -41,8 +45,9 @@ use tokio_tungstenite::tungstenite::Message;
 use url::{Host, Url};
 
 /// The commands the page may call, as build.rs's app manifest names them (a test keeps the two the same).
-pub const COMMANDS: [&str; 11] = [
+pub const COMMANDS: [&str; 12] = [
     "remote_home_save",
+    "remote_home_redeem",
     "remote_home_forget",
     "remote_home_status",
     "remote_home_probe",
@@ -77,6 +82,12 @@ const MAX_FLIGHTS: usize = 1024;
 const CANCELLED: &str = "This request was cancelled.";
 /// The health answer is a small JSON object.
 pub(crate) const MAX_HEALTH: usize = 64 * 1024;
+/// The connection test's token check: one read of the caller's own account (see `probe_now`).
+const TOKEN_CHECK: &str = r#"{"calls":[{"kind":"query","path":"users:me","args":{}}]}"#;
+/// An invite's code, as a token core makes it (krnl-api remote_auth/invites.rs `INVITE_PREFIX`).
+const INVITE_PREFIX: &str = "krnli1.";
+/// What redeeming an invite answers: a small JSON object.
+const MAX_REDEEM: usize = 64 * 1024;
 /// One Realtime message or frame, either way.
 pub(crate) const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 /// What one socket may hold waiting, each way, before it is cut off (incoming) or a send is refused (outgoing).
@@ -191,6 +202,20 @@ pub(crate) enum Route {
     StorageFile,
     Attachments,
     Health,
+    /// A token core's invites and device tokens, for an admin (krnl-api remote_auth/invites.rs).
+    AdminInvites,
+    AdminInvite,
+    AdminDevices,
+    AdminDevice,
+}
+
+/// `/api/admin/{kind}/{id}` with an id as the server makes them (`inv_` or `dev_` and 16 hex digits).
+fn admin_item(path: &str, kind: &str, prefix: &str) -> bool {
+    path.strip_prefix("/api/admin/")
+        .and_then(|rest| rest.strip_prefix(kind))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .and_then(|id| id.strip_prefix(prefix))
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 impl Route {
@@ -200,6 +225,10 @@ impl Route {
             "/api/realtime-token" => Some(Route::RealtimeToken),
             "/api/storage/upload" => Some(Route::StorageUpload),
             "/healthz" => Some(Route::Health),
+            "/api/admin/invites" => Some(Route::AdminInvites),
+            "/api/admin/devices" => Some(Route::AdminDevices),
+            p if admin_item(p, "invites", "inv_") => Some(Route::AdminInvite),
+            p if admin_item(p, "devices", "dev_") => Some(Route::AdminDevice),
             p if p.len() > "/api/storage/".len() && p.starts_with("/api/storage/") => Some(Route::StorageFile),
             p if p.len() > "/api/attachments/".len() && p.starts_with("/api/attachments/") => Some(Route::Attachments),
             _ => None,
@@ -211,6 +240,9 @@ impl Route {
             Route::Rpc | Route::RealtimeToken | Route::StorageUpload => &["POST"],
             Route::StorageFile | Route::Health => &["GET", "HEAD"],
             Route::Attachments => &["POST", "PUT"],
+            Route::AdminInvites => &["GET", "POST"],
+            Route::AdminDevices => &["GET"],
+            Route::AdminInvite | Route::AdminDevice => &["DELETE"],
         }
     }
 }
@@ -327,6 +359,14 @@ impl Probe {
     fn fail(kind: &'static str, message: impl Into<String>) -> Self {
         Probe { ok: false, kind: Some(kind), message: message.into() }
     }
+}
+
+/// Who an invite signed this device in as, for the page. Never the token.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct Redeemed {
+    name: String,
+    email: String,
+    admin: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -611,6 +651,72 @@ impl RemoteHomes {
         self.blocking(move |k| k.save(&key, &record)).await?
     }
 
+    /// Use the invite `code` at `address` for a token of this device's own, and keep that token as `auth_ref`'s,
+    /// as `save` keeps a pasted one. The invite is used up whatever happens next, so a token that cannot be kept
+    /// needs a new invite. The page is told who the server signed in, never the token.
+    pub async fn redeem(&self, auth_ref: &str, address: &str, code: &str, device: &str) -> Result<Redeemed, String> {
+        check_auth_ref(auth_ref)?;
+        let origin = endpoint(address)?;
+        let code = code.trim();
+        if !code.starts_with(INVITE_PREFIX) || !bearer_chars(code, 512) {
+            return Err("This is not an invite code KRNL OS can use.".into());
+        }
+        let device: String = device.trim().chars().filter(|c| !c.is_control()).take(80).collect();
+        let lock = self.record_lock(auth_ref);
+        let _held = lock.lock().await;
+        // A sign-in name is one home's, as in `save`: checked before the invite is spent.
+        if let Ok(Some((saved, _))) = self.saved(auth_ref).await {
+            if origin_of(&saved) != origin_of(&origin) {
+                return Err("This sign-in name is already used for another address.".into());
+            }
+        }
+        let url = origin.join("/api/invites/redeem").expect("a fixed path joins");
+        let body = serde_json::json!({ "code": code, "device": device }).to_string();
+        let send = self.http.post(url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).send();
+        let answer = tokio::time::timeout(CONNECT_TIMEOUT, send)
+            .await
+            .map_err(|_| "The server did not answer in time.".to_owned())?
+            .map_err(|e| failure(&e).message)?;
+        let status = answer.status();
+        let parsed = match read_capped(answer, MAX_REDEEM).await {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+            Err(Capped::TooLarge) => None,
+            Err(Capped::Failed(error)) => return Err(failure(&error).message),
+        };
+        let said = |fallback: &str| {
+            parsed
+                .as_ref()
+                .and_then(|a| a["errorMessage"].as_str())
+                .map(|m| m.chars().take(300).collect::<String>())
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        match status.as_u16() {
+            200 => {}
+            401 | 410 | 409 | 429 => return Err(said("The server refused this invite.")),
+            404 | 405 => return Err("This server does not take invites. Use a token from its admin instead.".into()),
+            other => return Err(said(&format!("The server answered {other} when the invite was used."))),
+        }
+        let parsed = parsed.ok_or("The server did not answer as a KRNL OS server.")?;
+        let token = parsed["token"]
+            .as_str()
+            .and_then(|t| check_token(t).ok())
+            .ok_or("The server did not answer as a KRNL OS server.")?
+            .to_owned();
+        let user = &parsed["user"];
+        let redeemed = Redeemed {
+            name: user["name"].as_str().unwrap_or_default().chars().take(200).collect(),
+            email: user["email"].as_str().unwrap_or_default().chars().take(254).collect(),
+            admin: user["admin"].as_bool().unwrap_or(false),
+        };
+        let record =
+            serde_json::to_string(&Record { endpoint: origin_of(&origin), token }).map_err(|e| e.to_string())?;
+        let key = auth_ref.to_owned();
+        self.blocking(move |k| k.save(&key, &record))
+            .await?
+            .map_err(|e| format!("{e} The invite is used up: ask the server's admin for a new one."))?;
+        Ok(redeemed)
+    }
+
     /// Forget the token saved as `auth_ref` for `expected`, the address the page holds for it. A record for
     /// another address is left alone; a damaged one, which can be used for nothing, is removed.
     pub async fn forget(&self, auth_ref: &str, expected: &str) -> Result<(), String> {
@@ -699,19 +805,44 @@ impl RemoteHomes {
             return Probe::fail("server", format!("The server answered {}.", status.as_u16()));
         }
         let Some(token) = token else { return Probe::ok("Connected. The server is up.") };
-        let check = origin.join("/api/realtime-token").expect("a fixed path joins");
-        match self.http.post(check).bearer_auth(token).send().await {
-            Ok(r)
-                if r.status() == reqwest::StatusCode::UNAUTHORIZED || r.status() == reqwest::StatusCode::FORBIDDEN =>
-            {
-                Probe::fail("auth", "The server refused this token.")
-            }
-            Ok(r) if r.status().is_success() => Probe::ok("Connected. The server accepted this token."),
-            Ok(r) => Probe::fail(
+        // The token is checked with the call the app makes first, `users:me`, a read that answers null for a
+        // person the server has no account for yet. `/api/realtime-token` is no test: it answers 401 until
+        // the app's own `users:ensure` has made that account, so a fresh server's good token looked refused
+        // and the app never got as far as making it. `/api/rpc` refuses any bearer the server does not
+        // verify with 401, as before, and the call reads and writes nothing a signed-in caller could not.
+        let check = origin.join("/api/rpc").expect("a fixed path joins");
+        let answer = match self
+            .http
+            .post(check)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(TOKEN_CHECK)
+            .send()
+            .await
+        {
+            Ok(answer) => answer,
+            Err(error) => return failure(&error),
+        };
+        let status = answer.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Probe::fail("auth", "The server refused this token.");
+        }
+        if !status.is_success() {
+            return Probe::fail(
                 "server",
-                format!("The server answered {} when the token was checked.", r.status().as_u16()),
-            ),
-            Err(error) => failure(&error),
+                format!("The server answered {} when the token was checked.", status.as_u16()),
+            );
+        }
+        let answered = match read_capped(answer, MAX_HEALTH).await {
+            Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+            Err(Capped::TooLarge) => None,
+            Err(Capped::Failed(error)) => return failure(&error),
+        };
+        match answered.as_ref().map(|a| &a["results"][0]["status"]) {
+            Some(serde_json::Value::String(s)) if s == "success" => {
+                Probe::ok("Connected. The server accepted this token.")
+            }
+            _ => Probe::fail("server", "The server did not answer as a KRNL OS server when the token was checked."),
         }
     }
 
@@ -1159,6 +1290,17 @@ pub async fn remote_home_save(
     token: String,
 ) -> Result<(), String> {
     homes.save(&auth_ref, &endpoint, &token).await
+}
+
+#[tauri::command]
+pub async fn remote_home_redeem(
+    homes: State<'_, RemoteHomes>,
+    auth_ref: String,
+    endpoint: String,
+    code: String,
+    device: String,
+) -> Result<Redeemed, String> {
+    homes.redeem(&auth_ref, &endpoint, &code, &device).await
 }
 
 #[tauri::command]

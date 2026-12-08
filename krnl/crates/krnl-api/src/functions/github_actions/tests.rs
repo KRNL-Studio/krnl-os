@@ -143,6 +143,35 @@ fn picking_repositories_and_importing_their_open_issues() {
     );
 }
 
+/// A desktop that connected with a personal access token stores the repository's owner as a negated id. A workspace
+/// exported from it and served here keeps listing its App installations, and never asks GitHub for an installation
+/// token for that row.
+#[test]
+fn a_repository_a_desktop_connected_with_a_token_does_not_break_the_hosted_list() {
+    let g = G::new("github-token-row");
+    g.installed();
+    set_up(&g);
+    g.w.put(
+        Table::GithubInstallations,
+        json!({ "workspaceId": g.s.ws, "installationId": -47, "account": "solo", "accountType": "User",
+                "addedBy": g.s.owner }),
+    );
+    let token_repo = g.w.put(
+        Table::GithubRepos,
+        json!({ "workspaceId": g.s.ws, "projectId": g.project, "installationId": -47, "repoId": 601,
+                "fullName": "solo/notes", "defaultBranch": "main", "private": true, "automation": false,
+                "addedBy": g.s.owner }),
+    );
+    let routes = github(&g, vec![("GET /installation/repositories", json!({ "repositories": [repo()] }))]);
+    let repos = g.w.ui("github:availableRepos", json!({ "projectId": g.project }));
+    assert_eq!(repos.as_array().unwrap().len(), 1);
+    assert_eq!(repos[0]["installationId"], 77);
+    assert_eq!(g.link(-47, 601).unwrap_err(), "That GitHub account is not connected to this workspace");
+    let err = g.w.ui_as(&g.w.app.identity, "github:importIssues", json!({ "id": token_repo })).unwrap_err();
+    assert!(err.to_string().contains("other kind of GitHub sign-in"), "{err}");
+    assert!(routes.keys().iter().all(|k| !k.contains("/app/installations/-")), "{:?}", routes.keys());
+}
+
 // TS: hub/convex/github.ts:764-768, :803 and hub/server/engine/runtime.ts:1471.
 #[test]
 fn an_issue_body_cut_through_an_emoji_rolls_back_only_its_import_page() {

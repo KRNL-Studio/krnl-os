@@ -196,6 +196,61 @@ async fn the_shells_arguments_are_checked_as_the_validators_check_them() {
     );
 }
 
+/// A link to an issue that is gone, and one that is not an issue id at all, answered as today's backend answers them
+/// (hub/server/engine/runtime.ts checks `v.id('issues')` by the id's table number before the function runs). A gone
+/// issue is null and an empty page, which the issue page shows as not found. Text that is not an id of the table is
+/// refused with a plain "Server Error", so the issue page checks the id itself and never asks (hub/src/lib/ids.ts).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_issue_link_is_not_found_or_refused_as_the_engine_refuses_it() {
+    let l = local();
+    let (_, project, _) = l.launch().await;
+    let page = |id: &str| json!({ "issueId": id, "paginationOpts": { "cursor": null, "numItems": 50 } });
+
+    let gone = new_id(Table::Issues);
+    assert_eq!(l.ok("query", "issues:get", json!({ "issueId": gone })).await, Value::Null);
+    let activity = l.ok("query", "issues:activity", page(&gone)).await;
+    assert_eq!(activity["page"], json!([]));
+    assert_eq!(activity["isDone"], json!(true));
+
+    // The visual audit's link: 33 characters, so no table's id. Then a cut-off id, and an id of another table.
+    let made = l.ok("mutation", "issues:create", json!({ "projectId": project, "title": "Real" })).await;
+    let real = made["id"].as_str().unwrap().to_owned();
+    for id in ["k17000000000000000000000000000000", &real[..31], "not-an-id", &project] {
+        l.server_error("query", "issues:get", json!({ "issueId": id })).await;
+        l.server_error("query", "issues:activity", page(id)).await;
+    }
+}
+
+/// `databases:update` takes a name, an icon and a description; properties are set with `databases:properties`. A
+/// properties list sent to `databases:update` is a field its validator does not name, refused as today's backend
+/// refuses it, and nothing changes. The visual audit's seed script made this call.
+#[tokio::test(flavor = "multi_thread")]
+async fn database_properties_go_through_their_own_call() {
+    let l = local();
+    let (ws, _, _) = l.launch().await;
+    let db = l.ok("mutation", "databases:create", json!({ "workspaceId": ws, "name": "Pages" })).await;
+    let properties = json!([
+        { "id": "title", "name": "Name", "type": "title" },
+        { "id": "owner", "name": "Owner", "type": "text" },
+        { "id": "words", "name": "Words", "type": "number" },
+    ]);
+    let before = l.ok("query", "databases:get", json!({ "databaseId": db })).await;
+    l.server_error("mutation", "databases:update", json!({ "databaseId": db, "properties": properties })).await;
+    l.server_error(
+        "mutation",
+        "databases:update",
+        json!({ "databaseId": db, "name": "Renamed", "properties": properties }),
+    )
+    .await;
+    assert_eq!(l.ok("query", "databases:get", json!({ "databaseId": db })).await, before);
+
+    l.ok("mutation", "databases:properties", json!({ "databaseId": db, "properties": properties })).await;
+    let after = l.ok("query", "databases:get", json!({ "databaseId": db })).await;
+    let names: Vec<&str> =
+        after["database"]["properties"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Name", "Owner", "Words"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pagination_options_are_read_as_the_engine_reads_them() {
     let l = local();
