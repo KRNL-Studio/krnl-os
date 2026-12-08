@@ -35,7 +35,9 @@
 //! is copied from the file already opened, never more than the limit.
 //!
 //! Nor does it carry the browser sessions a hosted core keeps (`browserSessions`, remote_auth/session.rs):
-//! they hold WorkOS refresh tokens, and belong to the host whose cookies name them.
+//! they hold WorkOS refresh tokens, and belong to the host whose cookies name them. Nor a token core's
+//! invites and device tokens (`remoteInvites`, `deviceTokens`, remote_auth/invites.rs): they let devices
+//! in to that one server.
 //!
 //! The inventory of stored files is the workspace's own list of them (`_storage`), not only the bytes
 //! found: an export fails when a stored file with bytes has none here and none in the object store (or
@@ -813,7 +815,8 @@ fn self_contained(
         "drop table if exists _snapshotBlobs;
          create table _snapshotBlobs (key text primary key, size integer not null, sha256 text not null);
          drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;
-         drop table if exists browserSessions; drop table if exists browserSessionKey;",
+         drop table if exists browserSessions; drop table if exists browserSessionKey;
+         drop table if exists remoteInvites; drop table if exists deviceTokens;",
     )?;
     if portable {
         strip_host_bindings(&tx)?;
@@ -862,7 +865,9 @@ fn strip_host_bindings(conn: &Connection) -> Result<()> {
          delete from fileUploads;
          delete from fileUploadNonces;
          delete from receipts;
-         delete from meta where key like 'cloud_workspace_%' or key like 'hosted_%';",
+         delete from meta where key like 'cloud_workspace_%' or key like 'hosted_%';
+         -- This profile's own dev mode signing keys (functions::devmode::pass::LOCAL_KEYS).
+         delete from meta where key = 'devmode_keys';",
     )?;
     crate::backup::clear_first_backup_receipts(conn)?;
     Ok(())
@@ -1449,7 +1454,8 @@ fn prepare(
         if matches!(pointers, Pointers::None) {
             conn.execute_batch(
                 "drop table if exists blobObjects; drop table if exists blobDeletes; drop table if exists blobUploads;
-                 drop table if exists browserSessions; drop table if exists browserSessionKey;",
+                 drop table if exists browserSessions; drop table if exists browserSessionKey;
+                 drop table if exists remoteInvites; drop table if exists deviceTokens;",
             )?;
         }
         (count, bytes, checks)

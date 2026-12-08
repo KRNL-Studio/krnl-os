@@ -10,6 +10,7 @@ fn main() {
     // loopback origin are given one (remote_homes::install, save_file::install, local_runner::install).
     const COMMANDS: &[&str] = &[
         "remote_home_save",
+        "remote_home_redeem",
         "remote_home_forget",
         "remote_home_status",
         "remote_home_probe",

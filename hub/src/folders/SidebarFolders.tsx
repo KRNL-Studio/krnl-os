@@ -5,6 +5,7 @@ import { ChevronRight, CircleDot, FileText, Database, Folder as FolderIcon, Fold
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { SidebarMenuSubButton, SidebarMenuSubItem } from '@/components/ui/sidebar';
+import { Button } from '@/components/ui/button';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 import { reveal } from '@/lib/reveal';
@@ -87,18 +88,19 @@ function FolderNode({ folder, tree, items, root }: { folder: Folder; tree: Folde
           drop.over && 'bg-primary/10 ring-1 ring-primary/40',
         )}
       >
-        <button
-          type="button"
+        <Button
+          variant="ghost"
+          size="icon-xs"
           aria-label={open ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
           aria-expanded={open}
           disabled={empty}
           onClick={() => setOpen(!open)}
-          className="flex size-6 shrink-0 items-center justify-center rounded-md text-sidebar-foreground/50 hover:text-foreground disabled:opacity-0 max-md:size-11"
+          className="text-sidebar-foreground/50 hover:bg-transparent hover:text-foreground aria-expanded:bg-transparent aria-expanded:text-sidebar-foreground/50 aria-expanded:hover:text-foreground data-disabled:opacity-0 max-md:size-11"
         >
           <ChevronRight className={cn('size-3.5 transition-transform max-md:size-4', open && 'rotate-90')} aria-hidden />
-        </button>
+        </Button>
         <NavLink to={to} className="flex h-full min-w-0 flex-1 items-center gap-2 pr-1 max-md:min-h-0 max-md:min-w-0 max-md:gap-3">
-          {open && !empty ? <FolderOpen className="size-3.5 shrink-0 text-sidebar-foreground/60 max-md:size-[18px]" aria-hidden /> : <FolderIcon className="size-3.5 shrink-0 text-sidebar-foreground/60 max-md:size-[18px]" aria-hidden />}
+          {open && !empty ? <FolderOpen className="size-3.5 shrink-0 text-sidebar-foreground/60 max-md:size-5" aria-hidden /> : <FolderIcon className="size-3.5 shrink-0 text-sidebar-foreground/60 max-md:size-5" aria-hidden />}
           <span className="truncate">{folder.name}</span>
           {folder.restrictedTo && <FolderLock own />}
         </NavLink>

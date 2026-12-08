@@ -146,7 +146,7 @@ export default async ({ page, url, state, rpc, shot }) => {
   await page.keyboard.press('?');
   await page.waitForTimeout(200);
   const list = await f.evaluate(() => document.getElementById('keysBody').innerText);
-  const tips = await f.evaluate(() => [...document.querySelectorAll('#status [data-act], #tools [data-tool], #toggleSide')].map((b) => b.title));
+  const tips = await f.evaluate(() => [...document.querySelectorAll('#status [data-act], #tools [data-tool], #toggleSide')].map((b) => b.dataset.tip || ""));
   const mod = process.platform === 'darwin' ? '⌘' : 'Ctrl+';
   expect(list.includes(`${mod}${process.platform === 'darwin' ? ' ' : ''}D`) && tips.some((t) => t.includes('(Shift+1)') || t.includes('(⇧ 1)')),
     'the list and tooltips name keys the way this computer writes them', { tips });

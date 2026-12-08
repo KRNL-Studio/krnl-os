@@ -135,7 +135,7 @@ function LocalRunnerCard({ bridge: given }: { bridge?: LocalRunnerBridge | null 
           </Button>
         )}
         {admin && (going || status.state === 'error') && (
-          <Button size="sm" variant={going ? 'outline' : 'ghost'} onClick={() => void stop()} disabled={busy}>
+          <Button size="sm" variant={going ? 'secondary' : 'ghost'} onClick={() => void stop()} disabled={busy}>
             Stop
           </Button>
         )}

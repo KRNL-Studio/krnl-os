@@ -1,77 +1,78 @@
-/* The controls over the board, drawn like the app's: tools on the left, view controls
-   bottom right, the inspector on the right. Floating panels are the app's popover
-   (popover background, raised elevation, 10px corners); buttons are its ghost and
-   outline buttons; tabs are its tabs. */
+/* The controls over the board, drawn like the app's (docs/design/kernel-ui-spec.md 7, Boards): a 40px
+   icon tool bar docked at the bottom (dock.js says where), view controls bottom right, the inspector on
+   the right. Floating bars are the app's floating layer (popover ground, 8px corners, --elev-float);
+   buttons are its ghost and secondary buttons, 6px corners, hover --fill-hover; the inspector's tabs are
+   its segmented control. Hints are tips.js. */
 
 :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 
 /* Where the app's components differ between light and dark. */
 :root {
-  --outline-bg: var(--background); --outline-border: var(--border); --outline-hover: var(--muted);
-  --outline-shadow: 0 1px 2px rgb(23 20 31 / .05);
-  --tab-on-bg: var(--background); --tab-on-border: transparent;
-  --tab-on-shadow: 0 1px 3px rgb(0 0 0 / .1), 0 1px 2px -1px rgb(0 0 0 / .1);
-  --field-bg: transparent;
+  /* The segmented control's chosen segment: the card ground, a step up from the track (spec 3.7). */
+  --tab-on-bg: var(--card);
+  --field-bg: var(--card);
 }
-:root.dark {
-  --outline-bg: rgb(255 255 255 / .03); --outline-border: var(--input); --outline-hover: rgb(255 255 255 / .07);
-  --outline-shadow: none;
-  --tab-on-bg: color-mix(in oklch, var(--input) 30%, transparent); --tab-on-border: var(--input); --tab-on-shadow: none;
-  --field-bg: color-mix(in oklch, var(--input) 30%, transparent);
-}
-.panel, #tools, #status, #toggleSide, #keys, #presentbar, #selbar, #find, #shapeMenu, #overview, .adder, .grip {
+:root.dark { --tab-on-bg: var(--accent); }
+#tools, #status, #toggleSide, #keys, #presentbar, #selbar, #find, #shapeMenu, #overview, .adder, .grip {
   background: var(--popover); color: var(--foreground);
-  border-radius: 10px; box-shadow: var(--elev-1);
+  border-radius: var(--radius-lg); box-shadow: var(--elev-float);
 }
 
 /* ---------------------------------------------------------------- tools */
 
+/* Docked at the bottom: centred under the free canvas, or moved aside or up by dock.js. */
 #tools {
-  position: fixed; left: 12px; top: 50%; transform: translateY(-50%); z-index: 30;
-  display: flex; flex-direction: column; gap: 2px; padding: 4px;
+  position: fixed; left: var(--dock-left, calc(50% - 200px)); bottom: 12px; z-index: 30;
+  display: flex; align-items: center; gap: 2px; height: 40px; padding: 4px;
+  transition: left var(--t-base) var(--ease), bottom var(--t-base) var(--ease);
 }
+body.dock-raised #tools { bottom: 60px; }
 #tools button {
-  display: flex; flex-direction: column; align-items: center; gap: 3px;
-  width: 52px; padding: 7px 2px 6px; border-radius: 8px;
-  color: var(--muted-foreground); font-size: 11px; line-height: 1; font-weight: 500;
+  display: grid; place-items: center; flex: none;
+  width: 32px; height: 32px; border-radius: var(--radius-md);
+  color: var(--muted-foreground);
   transition: background var(--t-fast) linear, color var(--t-fast) linear;
 }
-#tools button:hover { background: var(--muted); color: var(--foreground); }
-#tools svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+#tools button:hover, #tools button[aria-expanded="true"] { background: var(--fill-hover); color: var(--foreground); transition-duration: 0s; }
+#tools button:active { background: var(--fill-pressed); }
+#tools svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 #tools svg circle[r="1"] { fill: currentColor; }
-#tools hr { border: 0; height: 1px; margin: 2px 6px; background: var(--border); }
+#tools hr { flex: none; border: 0; width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
 body.readonly #tools, body.presenting #tools { display: none; }
-#shapeMenu { position: fixed; z-index: 45; display: flex; flex-direction: column; gap: 2px; padding: 4px; min-width: 180px; }
+/* The app's menu: 28px rows, 16px icons in text-4, the highlight --fill-selected (spec 3.10). */
+#shapeMenu { position: fixed; z-index: 45; display: flex; flex-direction: column; padding: 4px; width: 192px; }
 #shapeMenu[hidden] { display: none; }
 #shapeMenu button {
-  display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 10px; border-radius: 8px;
-  font-size: 13px; font-weight: 500; color: var(--foreground); text-align: left;
+  display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: var(--radius-md);
+  font-size: 13px; color: var(--foreground); text-align: left;
 }
-#shapeMenu button:hover, #shapeMenu button:focus-visible { background: var(--muted); }
-#shapeMenu svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linejoin: round; }
+#shapeMenu button:hover, #shapeMenu button:focus-visible { background: var(--fill-selected); outline: none; }
+#shapeMenu svg { flex: none; width: 16px; height: 16px; fill: none; stroke: var(--faint-foreground); stroke-width: 1.75; stroke-linejoin: round; }
+#shapeMenu button:hover svg, #shapeMenu button:focus-visible svg { stroke: var(--muted-foreground); }
 body.readonly #shapeMenu, body.presenting #shapeMenu { display: none; }
 
 /* ---------------------------------------------------------------- ghost buttons
    The status bar, the present bar and the strip under a card: quiet until hovered. */
 
 #status .b, #presentbar .b, #find .b, .adder button, .grip button {
-  height: 28px; padding: 0 8px; border-radius: 8px;
+  height: 32px; padding: 0 8px; border-radius: var(--radius-md);
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   font-size: 13px; font-weight: 500; color: var(--muted-foreground); white-space: nowrap;
   transition: background var(--t-fast) linear, color var(--t-fast) linear;
 }
-#status .b:hover, #presentbar .b:hover, #find .b:hover, .adder button:hover, .grip button:hover { background: var(--muted); color: var(--foreground); }
-#status .b.ico, #presentbar .b.ico, #find .b.ico { width: 28px; padding: 0; font-size: 16px; }
+#status .b:hover, #presentbar .b:hover, #find .b:hover, .adder button:hover, .grip button:hover { background: var(--fill-hover); color: var(--foreground); transition-duration: 0s; }
+#status .b:active, #presentbar .b:active, #find .b:active { background: var(--fill-pressed); }
+#status .b.ico, #presentbar .b.ico, #find .b.ico { width: 32px; padding: 0; font-size: 15px; }
 #status .b.on { color: var(--foreground); }
-#status .b:disabled { opacity: .4; cursor: default; }
+#status .b:disabled { opacity: .45; cursor: default; }
 #status .b:disabled:hover { background: none; color: inherit; }
-#status .b.ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#status .b.ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 body.readonly #status [data-act='undo'], body.readonly #status [data-act='redo'], body.readonly #status .undosep { display: none; }
 .statsep, #presentbar .sep { flex: none; width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
 
 #status {
   position: fixed; right: 12px; bottom: 12px; z-index: 30;
-  display: flex; align-items: center; gap: 2px; padding: 4px;
+  display: flex; align-items: center; gap: 2px; height: 40px; padding: 4px;
   transition: right var(--t-base) var(--ease);
 }
 #zoomLabel { min-width: 50px; font-variant-numeric: tabular-nums; }
@@ -82,7 +83,7 @@ body:not(.sidehidden) #status { right: calc(var(--side-w, 320px) + 12px); }
   width: 32px; height: 32px; display: grid; place-items: center; color: var(--muted-foreground);
   transition: right var(--t-base) var(--ease), color var(--t-fast) linear;
 }
-#toggleSide:hover { color: var(--foreground); }
+#toggleSide:hover { color: var(--foreground); transition-duration: 0s; }
 #toggleSide svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 body:not(.sidehidden) #toggleSide { right: calc(var(--side-w, 320px) + 12px); }
 
@@ -97,35 +98,48 @@ body:not(.sidehidden) #toggleSide { right: calc(var(--side-w, 320px) + 12px); }
 #find .frow > svg { flex: none; width: 16px; height: 16px; fill: none; stroke: var(--muted-foreground); stroke-width: 1.8; stroke-linecap: round; }
 #findInput {
   flex: 1; min-width: 0; height: 32px; border: 0; outline: none; background: none;
-  color: var(--foreground); font: inherit; font-size: 14px;
+  color: var(--foreground); font: inherit; font-size: 13px;
 }
-#findInput::placeholder { color: var(--muted-foreground); }
+#findInput::placeholder { color: var(--faint-foreground); }
 #findCount { flex: none; font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; white-space: nowrap; }
 #findList { max-height: min(50vh, 360px); overflow-y: auto; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); }
 #findList[hidden] { display: none; }
-#findList .fres { padding: 6px 8px; border-radius: 6px; cursor: pointer; font-size: 13px; line-height: 1.35; }
-#findList .fres[aria-selected="true"], #findList .fres:hover { background: var(--muted); }
+#findList .fres { padding: 6px 8px; border-radius: var(--radius-md); cursor: default; font-size: 13px; line-height: 1.35; }
+#findList .fres[aria-selected="true"], #findList .fres:hover { background: var(--fill-selected); }
 #findList .fsnip, #findList .fcard { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #findList .fcard { font-size: 12px; color: var(--muted-foreground); }
-#findList mark { background: color-mix(in oklch, var(--primary) 22%, transparent); color: inherit; border-radius: 2px; }
+#findList mark { background: var(--fill-pressed); color: inherit; border-radius: var(--radius-xs); }
 #findList .fmore { padding: 6px 8px; font-size: 12px; color: var(--muted-foreground); }
 body.readonly #find { top: 44px; }
 
 #readonly {
   position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 30;
-  height: 24px; padding: 0 10px; display: flex; align-items: center; border-radius: 999px;
-  background: var(--muted); color: var(--muted-foreground); font-size: 12px; font-weight: 500;
+  height: 24px; padding: 0 8px; display: flex; align-items: center; border-radius: var(--radius-md);
+  background: var(--fill-selected); color: var(--muted-foreground); font-size: 12px; font-weight: 500;
 }
 #readonly[hidden] { display: none; }
 
-/* A word over the canvas, drawn like the app's tooltip. */
+/* A word over the canvas, drawn like the app's toast: above the tool bar. */
 #hint {
   position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%); z-index: 46;
-  max-width: calc(100vw - 32px); padding: 6px 12px; border-radius: 8px;
-  background: var(--foreground); color: var(--background); font-size: 12px; line-height: 1.33;
+  max-width: calc(100vw - 32px); padding: 8px 12px; border-radius: var(--radius-lg);
+  background: var(--popover); color: var(--foreground); box-shadow: var(--elev-float); font-size: 12px; line-height: 16px;
   opacity: 0; pointer-events: none; transition: opacity var(--t-base) linear;
 }
 #hint.on { opacity: 1; }
+body.dock-raised #hint { bottom: 112px; }
+
+/* A control's hint (tips.js), drawn like the app's Hint: popover ground, 12px text-1, its keys as caps. */
+#tip {
+  position: fixed; left: 0; top: 0; z-index: 90;
+  display: flex; align-items: center; gap: 8px; max-width: 280px; padding: 4px 8px; border-radius: var(--radius-md);
+  background: var(--popover); color: var(--foreground); box-shadow: var(--elev-float);
+  font-size: 12px; line-height: 16px; white-space: nowrap; pointer-events: none;
+  opacity: 0; visibility: hidden; transition: opacity var(--t-fast) linear, visibility 0s linear var(--t-fast);
+}
+#tip.on { opacity: 1; visibility: visible; transition: opacity var(--t-fast) linear; }
+#tip kbd { background: var(--fill-pressed); }
+#tip kbd + kbd { margin-left: -4px; }
 
 /* ---------------------------------------------------------------- on a card */
 
@@ -135,7 +149,7 @@ body.readonly #find { top: 44px; }
   gap: 2px; align-items: center; flex-wrap: wrap; max-width: 420px; padding: 4px;
 }
 .card.sel > .adder { display: flex; z-index: 6; }
-.adder button { height: 26px; padding: 0 8px; font-size: 12px; }
+.adder button { height: 24px; padding: 0 8px; font-size: 12px; font-weight: 400; }
 
 /* Move or remove one part, beside it. */
 .grip {
@@ -143,7 +157,7 @@ body.readonly #find { top: 44px; }
   opacity: 0; pointer-events: none; transition: opacity var(--t-fast) linear;
 }
 .card.sel .cmp:hover > .grip, .card.sel .cmp.selcmp > .grip { opacity: 1; pointer-events: auto; }
-.grip button { width: 24px; height: 24px; padding: 0; font-size: 12px; border-radius: 6px; }
+.grip button { width: 24px; height: 24px; padding: 0; font-size: 12px; border-radius: var(--radius-xs); }
 
 /* ---------------------------------------------------------------- inspector */
 
@@ -156,92 +170,92 @@ body.readonly #find { top: 44px; }
 #side.hidden { transform: translateX(100%); }
 #grab { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: ew-resize; z-index: 41; }
 
-/* The app's tabs: a muted track, the open one lifted onto the background. */
+/* The app's segmented control (spec 3.7): a 28px --fill-hover track, the chosen segment lifted. */
 #tabs {
-  flex: none; display: flex; height: 32px; margin: 12px 16px 0; padding: 3px; gap: 0;
-  border-radius: 10px; background: var(--muted);
+  flex: none; display: flex; height: 28px; margin: 12px 16px 0; padding: 2px; gap: 2px;
+  border-radius: var(--radius-md); background: var(--fill-hover);
 }
 #tabs button {
-  flex: 1; border-radius: 8px; border: 1px solid transparent;
-  font-size: 13px; font-weight: 500; color: color-mix(in oklch, var(--foreground) 60%, transparent);
+  flex: 1; border-radius: var(--radius-xs);
+  font-size: 13px; font-weight: 500; color: var(--muted-foreground);
   transition: color var(--t-fast) linear, background var(--t-fast) linear;
 }
 #tabs button:hover { color: var(--foreground); }
-#tabs button.on { background: var(--tab-on-bg); border-color: var(--tab-on-border); color: var(--foreground); box-shadow: var(--tab-on-shadow); }
+#tabs button.on { background: var(--tab-on-bg); color: var(--foreground); box-shadow: var(--elev-1); }
 
 #body { flex: 1; overflow-y: auto; padding: 16px 16px 24px; -webkit-user-select: none; user-select: none; }
 
 .sec + .sec { margin-top: 20px; }
-.sec > h3 { font-size: 12px; line-height: 16px; font-weight: 500; color: var(--muted-foreground); margin-bottom: 8px; }
-.sec > h3.title { font-size: 14px; line-height: 20px; color: var(--foreground); margin-bottom: 4px; }
+.sec > h3 { font-size: 12px; line-height: 16px; font-weight: 500; color: var(--subtle-foreground); margin-bottom: 8px; }
+.sec > h3.title { font-size: 15px; line-height: 20px; color: var(--foreground); margin-bottom: 4px; }
 .field { display: flex; align-items: center; gap: 8px; min-height: 32px; }
 .field + .field { margin-top: 8px; }
-.field > label { flex: none; width: 72px; font-size: 13px; color: var(--muted-foreground); }
+.field > label { flex: none; width: 72px; font-size: 12px; color: var(--subtle-foreground); }
 .field > label.wide { flex: 1; width: auto; color: var(--foreground); }
 .field > .grow { flex: 1; min-width: 0; display: flex; gap: 6px; align-items: center; }
-.muted { font-size: 12px; line-height: 1.5; color: var(--muted-foreground); }
+.muted { font-size: 12px; line-height: 16px; color: var(--subtle-foreground); }
 .sec > .muted + .b, .sec > .b + .muted, .sec > .field + .muted, .sec:not(.row) > .b + .b, .sec > .muted + .field { margin-top: 8px; }
 .row { display: flex; gap: 8px; }
 .row > * { flex: 1; }
 
-/* The app's outline button. */
+/* The app's secondary button: a --fill-hover face in an --elev-1 ring (spec 3.8). */
 #body .b {
-  height: 32px; padding: 0 10px; border-radius: 10px;
-  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  border: 1px solid var(--outline-border); background: var(--outline-bg); box-shadow: var(--outline-shadow);
+  height: 32px; padding: 0 12px; border-radius: var(--radius-md);
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  border: 0; background: var(--fill-hover); box-shadow: var(--elev-1);
   font-size: 13px; font-weight: 500; white-space: nowrap;
   transition: background var(--t-fast) linear, color var(--t-fast) linear;
 }
-#body .b:hover { background: var(--outline-hover); }
+#body .b:hover { background: var(--fill-selected); transition-duration: 0s; }
+#body .b:active { background: var(--fill-pressed); }
 /* Icons are drawn in lines, as on the bars: the shapes (KOB-104) and the frames' buttons. */
-#body .b.ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-#body .b:disabled { opacity: .5; pointer-events: none; }
+#body .b.ico svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+#body .b:disabled { opacity: .45; pointer-events: none; }
 #body .b.wide { width: 100%; }
-#body .b.primary { background: var(--primary-fill); border-color: transparent; color: var(--primary-foreground); box-shadow: none; }
-#body .b.primary:hover { background: color-mix(in oklch, var(--primary-fill) 90%, transparent); }
-#body .b.danger { background: color-mix(in oklch, var(--destructive) 10%, transparent); border-color: transparent; color: var(--destructive); box-shadow: none; }
+#body .b.danger { background: color-mix(in oklch, var(--destructive) 12%, transparent); color: var(--destructive); box-shadow: none; }
 #body .b.danger:hover { background: color-mix(in oklch, var(--destructive) 20%, transparent); }
 
-/* Pick one of a few: the tabs' track, smaller. */
-.seg { flex: 1; display: flex; height: 32px; padding: 3px; border-radius: 10px; background: var(--muted); }
+/* Pick one of a few: the segmented control. */
+.seg { flex: 1; display: flex; height: 28px; padding: 2px; gap: 2px; border-radius: var(--radius-md); background: var(--fill-hover); }
 #body .seg .b {
-  flex: 1; height: 100%; padding: 0 6px; border-radius: 8px; border: 1px solid transparent;
-  background: none; box-shadow: none; color: color-mix(in oklch, var(--foreground) 60%, transparent);
+  flex: 1; height: 100%; padding: 0 6px; border-radius: var(--radius-xs);
+  background: none; box-shadow: none; color: var(--muted-foreground);
 }
 #body .seg .b:hover { color: var(--foreground); background: none; }
-#body .seg .b.on { background: var(--tab-on-bg); border-color: var(--tab-on-border); color: var(--foreground); box-shadow: var(--tab-on-shadow); }
+#body .seg .b.on { background: var(--tab-on-bg); color: var(--foreground); box-shadow: var(--elev-1); }
 
-/* On or off: the app's switch. */
+/* On or off: the app's switch, 28 by 16 (spec 3.7). */
 .switch {
-  position: relative; flex: none; width: 32px; height: 18px; border-radius: 999px;
-  background: var(--input); transition: background var(--t-fast) linear;
+  position: relative; flex: none; width: 28px; height: 16px; border-radius: 9999px;
+  background: color-mix(in oklch, var(--foreground) 22%, transparent); transition: background var(--t-fast) linear;
 }
 .switch::after {
-  content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%;
-  background: var(--background); transition: transform var(--t-fast) var(--ease);
+  content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%;
+  background: var(--card); transition: transform var(--t-fast) var(--ease);
 }
+:root:not(.dark) .switch::after { background: var(--background); }
 /* On is ink, as the app's Switch: orange is kept for what waits on you. */
 .switch[aria-checked="true"] { background: var(--foreground); }
-.switch[aria-checked="true"]::after { transform: translateX(14px); }
-:root.dark .switch[aria-checked="false"]::after { background: var(--foreground); }
+.switch[aria-checked="true"]::after { transform: translateX(12px); background: var(--background); }
 .field > .switch { margin-left: auto; }
 
 /* Note colours. */
 .swrow { display: flex; gap: 8px; flex-wrap: wrap; }
 .sw {
-  width: 24px; height: 24px; border-radius: 6px; flex: none;
+  width: 24px; height: 24px; border-radius: var(--radius-md); flex: none;
   border: 1px solid var(--input); background: var(--fill);
 }
 .sw:hover { border-color: color-mix(in oklch, var(--foreground) 35%, transparent); }
 .sw[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--ring); }
 
 #body input.num, #body input.url, #body select.b {
-  height: 32px; border-radius: 10px; border: 1px solid var(--input); background: var(--field-bg);
-  padding: 0 10px; font-size: 13px; font-weight: 400; box-shadow: none;
+  height: 32px; border-radius: var(--radius-md); border: 1px solid var(--input); background: var(--field-bg);
+  padding: 0 12px; font-size: 13px; font-weight: 400; box-shadow: none;
 }
+#body input.num:hover, #body input.url:hover { border-color: var(--border-strong); }
 #body input.url { width: 100%; -webkit-user-select: text; user-select: text; }
 #body input.num { width: 64px; font-variant-numeric: tabular-nums; -webkit-user-select: text; user-select: text; }
-#body input.num:focus-visible, #body input.url:focus-visible, #body select.b:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 2px var(--ring); }
+#body input.num:focus-visible, #body input.url:focus-visible, #body select.b:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 #body select.b { justify-content: flex-start; }
 #body select.b:hover { background: var(--field-bg); }
 /* Same box as input.num, so a measured size sits where a typed one would. */
@@ -259,13 +273,14 @@ body.readonly #find { top: 44px; }
 .clist { display: flex; flex-direction: column; gap: 2px; }
 .crow, .hrow {
   display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 4px 0 8px;
-  border-radius: 8px; font-size: 13px; cursor: default;
+  border-radius: var(--radius-md); font-size: 13px; cursor: default;
 }
-.crow:hover, .hrow:hover { background: var(--muted); }
-.crow.on, .hrow.now { background: var(--accent); color: var(--accent-foreground); }
+.crow:hover, .hrow:hover { background: var(--fill-hover); }
+.crow.on, .hrow.now { background: var(--fill-selected); color: var(--foreground); }
 .crow .name, .hrow .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.crow .kind, .hrow .when { flex: none; font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
-.crow.on .kind, .hrow.now .when { color: inherit; opacity: .7; }
+.crow .kind, .hrow .when { flex: none; font-size: 12px; color: var(--subtle-foreground); font-variant-numeric: tabular-nums; }
+/* The lift rule (spec 2.2): metadata on a filled row reads as text-2. */
+.crow:hover .kind, .hrow:hover .when, .crow.on .kind, .hrow.now .when { color: var(--muted-foreground); }
 /* A part's buttons cover its kind while the row is hovered, chosen or focused, so the name keeps the width. */
 .crow { position: relative; }
 .crow .acts {
@@ -275,9 +290,9 @@ body.readonly #find { top: 44px; }
 .crow:hover .acts, .crow.on .acts, .crow:focus-within .acts { opacity: 1; }
 .crow:hover .kind, .crow.on .kind, .crow:focus-within .kind { display: none; }
 .crow button {
-  flex: none; width: 24px; height: 24px; border-radius: 6px; font-size: 12px; color: var(--muted-foreground);
+  flex: none; width: 24px; height: 24px; border-radius: var(--radius-xs); font-size: 12px; color: var(--muted-foreground);
 }
-.crow button:hover { background: color-mix(in oklch, var(--foreground) 8%, transparent); color: var(--foreground); }
+.crow button:hover { background: var(--fill-selected); color: var(--foreground); }
 .crow:hover .name, .crow.on .name, .crow:focus-within .name { margin-right: 76px; }
 .hrow { padding-right: 8px; }
 
@@ -292,25 +307,24 @@ body.readonly #find { top: 44px; }
 #selbar.on { opacity: 1; visibility: visible; pointer-events: auto; transition: opacity var(--t-fast) linear; }
 #selbar:empty { display: none; }
 #selbar .grp { display: flex; align-items: center; gap: 4px; padding: 0 4px; }
-#selbar .sw { width: 20px; height: 20px; border-radius: 6px; }
+#selbar .sw { width: 20px; height: 20px; border-radius: var(--radius-xs); }
 #selbar .sw[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--popover), 0 0 0 3.5px var(--ring); }
 #selbar .sep { flex: none; width: 1px; height: 20px; margin: 0 4px; background: var(--border); }
 #selbar .ico {
-  width: 32px; height: 32px; border-radius: 8px; flex: none;
+  width: 32px; height: 32px; border-radius: var(--radius-md); flex: none;
   display: inline-flex; align-items: center; justify-content: center; color: var(--muted-foreground);
   transition: background var(--t-fast) linear, color var(--t-fast) linear;
 }
-#selbar .ico:hover { background: var(--muted); color: var(--foreground); }
-#selbar .ico[aria-pressed="true"] { background: var(--accent); color: var(--accent-foreground); }
+#selbar .ico:hover { background: var(--fill-hover); color: var(--foreground); }
+#selbar .ico[aria-pressed="true"] { background: var(--fill-selected); color: var(--foreground); }
 #selbar .ico.danger:hover { background: color-mix(in oklch, var(--destructive) 12%, transparent); color: var(--destructive); }
-#selbar svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
-#selbar .seg { flex: none; height: 32px; gap: 2px; margin-left: 2px; }
+#selbar svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+#selbar .seg { flex: none; height: 28px; gap: 2px; margin-left: 2px; }
 #selbar .seg button {
-  width: 28px; height: 26px; border-radius: 7px; font-size: 12px; font-weight: 500; color: var(--muted-foreground);
-  border: 1px solid transparent;
+  width: 28px; height: 24px; border-radius: var(--radius-xs); font-size: 12px; font-weight: 500; color: var(--muted-foreground);
 }
 #selbar .seg button:hover { color: var(--foreground); }
-#selbar .seg button[aria-pressed="true"] { background: var(--tab-on-bg); border-color: var(--tab-on-border); color: var(--foreground); box-shadow: var(--tab-on-shadow); }
+#selbar .seg button[aria-pressed="true"] { background: var(--tab-on-bg); color: var(--foreground); box-shadow: var(--elev-1); }
 #selbar button:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 body.dragging #selbar { opacity: 0; pointer-events: none; }
 
@@ -321,7 +335,7 @@ body.dragging #selbar { opacity: 0; pointer-events: none; }
   transition: right var(--t-base) var(--ease);
 }
 #overview[hidden] { display: none; }
-#overview canvas { display: block; width: 220px; height: 150px; border-radius: 6px; cursor: pointer; touch-action: none; }
+#overview canvas { display: block; width: 220px; height: 150px; border-radius: var(--radius-xs); cursor: default; touch-action: none; }
 body:not(.sidehidden) #overview { right: calc(var(--side-w, 320px) + 12px); }
 body.presenting #overview { display: none; }
 
@@ -341,14 +355,14 @@ body:not(.sidehidden) #keys { right: calc(var(--side-w, 320px) + 12px); }
 #keysHead span:nth-child(2) { flex: 1; text-align: left; }
 #keysHead .kchev { display: none; }
 #keysBody { overflow-y: auto; padding: 4px 12px 12px; }
-#keysBody h4 { font-size: 12px; font-weight: 500; color: var(--muted-foreground); margin: 12px 0 4px; }
-#keysBody .krow { display: flex; align-items: center; gap: 8px; min-height: 26px; font-size: 13px; }
+#keysBody h4 { font-size: 12px; font-weight: 500; color: var(--subtle-foreground); margin: 12px 0 4px; }
+#keysBody .krow { display: flex; align-items: center; gap: 8px; min-height: 28px; font-size: 13px; color: var(--muted-foreground); }
 #keysBody .krow span { flex: 1; }
-/* The app's key cap. */
+/* The app's key cap (spec 3.12). */
 kbd {
   display: inline-flex; align-items: center; justify-content: center; height: 20px; min-width: 20px; padding: 0 4px;
-  border-radius: 6px; background: var(--muted); color: var(--muted-foreground);
-  font: 500 12px/1 var(--font-sans); white-space: nowrap;
+  border-radius: var(--radius-xs); background: var(--fill-selected); color: var(--muted-foreground);
+  font: 500 11px/1 var(--font-sans); letter-spacing: .01em; white-space: nowrap;
 }
 
 /* ---------------------------------------------------------------- present */
@@ -360,20 +374,18 @@ kbd {
 }
 #presentbar.on { display: flex; }
 #presentbar .pcount { min-width: 56px; text-align: center; font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
-#presentbar .pdot { padding: 0 6px; font-size: 12px; color: var(--muted-foreground); white-space: nowrap; }
+#presentbar .pdot { padding: 0 8px; font-size: 12px; color: var(--subtle-foreground); white-space: nowrap; }
 /* The frame being shown (KOB-105), by name: the slide's title. */
-#presentbar .pframe { max-width: 28ch; overflow: hidden; text-overflow: ellipsis; font-weight: 600; color: var(--foreground); }
+#presentbar .pframe { max-width: 28ch; overflow: hidden; text-overflow: ellipsis; font-weight: 500; color: var(--foreground); }
 body.presenting.idle #presentbar { opacity: 0; pointer-events: none; }
 body.presenting #side, body.presenting #status, body.presenting #toggleSide, body.presenting #readonly,
-body.presenting #keys, body.presenting #hint, body.presenting #find { display: none !important; }
+body.presenting #keys, body.presenting #hint, body.presenting #find, body.presenting #tip { display: none !important; }
 
 /* ---------------------------------------------------------------- narrow and touch */
 
 @media (max-width: 640px) {
-  #tools { top: auto; bottom: 64px; left: 50%; transform: translateX(-50%); flex-direction: row; overflow-x: auto; max-width: calc(100vw - 24px); }
-  #tools button { width: 44px; }
-  #tools span { display: none; }
-  #tools hr { width: 1px; height: auto; margin: 6px 2px; }
+  /* Above the view bar, centred, scrolling sideways when it is wider than the phone. */
+  #tools { bottom: 60px; left: 50%; transform: translateX(-50%); overflow-x: auto; max-width: calc(100vw - 24px); transition: none; }
   /* Above the rail, which runs along the bottom of a phone. */
   #overview { bottom: 128px; }
   /* Undo, zoom and Fit fit across a phone; Layout and Tidy stay in the inspector's Board tab. */
@@ -386,6 +398,9 @@ body.presenting #keys, body.presenting #hint, body.presenting #find { display: n
 
 @media (pointer: coarse) {
   #stage { touch-action: none; }
+  /* 44px targets on touch: the bars grow round them. */
+  #tools, #status { height: auto; }
+  #tools button { width: 44px; height: 44px; }
   body.readonly #toggleSide, body.readonly #keysBtn,
   body.readonly #status [data-act='toggleFlow'], body.readonly #status [data-act='tidy'],
   body.readonly #status .statsep { display: none !important; }
@@ -399,6 +414,11 @@ body.presenting #keys, body.presenting #hint, body.presenting #find { display: n
 /* A phone zooms with a pinch, so − and + give their room to the overview map and Find (KOB-110). */
 @media (max-width: 640px) and (pointer: coarse) {
   #status [data-act='zoomOut'], #status [data-act='zoomIn'] { display: none; }
+  /* The view bar is 52px tall on touch, so the tool bar clears it with a gap of 8. */
+  #tools, body.dock-raised #tools { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 60px); }
+  /* Centred under the tool bar, so the two bars read as one stack rather than two loose ends. */
+  #status, body:not(.sidehidden) #status { right: auto; left: 50%; transform: translateX(-50%); }
+  #overview { bottom: calc(max(12px, env(safe-area-inset-bottom)) + 120px); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }

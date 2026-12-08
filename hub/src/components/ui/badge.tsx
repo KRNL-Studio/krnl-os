@@ -24,7 +24,7 @@ export const BADGE_TONES = [
 export type BadgeTone = (typeof BADGE_TONES)[number];
 
 const badgeVariants = cva(
-  'inline-flex h-5 w-fit shrink-0 items-center gap-1.5 rounded-full px-2 text-xs leading-4 font-medium whitespace-nowrap select-none [&>svg]:size-3! [&>svg]:shrink-0',
+  'inline-flex h-5 w-fit shrink-0 items-center gap-1.5 rounded-full px-2 text-xs leading-4 font-medium whitespace-nowrap tabular-nums select-none [&>svg]:size-3! [&>svg]:shrink-0',
   {
     variants: {
       tone: {
@@ -43,7 +43,7 @@ const badgeVariants = cva(
       },
       variant: {
         soft: '',
-        outline: 'rounded-sm border bg-transparent px-1.5 font-normal',
+        outline: 'rounded-xs border bg-transparent px-1.5 font-normal',
       },
     },
     compoundVariants: [
@@ -59,7 +59,7 @@ const badgeVariants = cva(
       { variant: 'soft', tone: 'teal', className: 'bg-hue-teal-bg text-hue-teal-fg' },
       { variant: 'soft', tone: 'orange', className: 'bg-hue-orange-bg text-hue-orange-fg' },
       { variant: 'soft', tone: 'pink', className: 'bg-hue-pink-bg text-hue-pink-fg' },
-      { variant: 'outline', tone: 'neutral', className: 'border-ink-300 text-ink-700' },
+      { variant: 'outline', tone: 'neutral', className: 'border-border-strong text-muted-foreground' },
       { variant: 'outline', tone: 'accent', className: 'border-foreground/30 text-foreground' },
       { variant: 'outline', tone: 'info', className: 'border-info-fg/30 text-info-fg' },
       { variant: 'outline', tone: 'backlog', className: 'border-status-backlog-fg/30 text-status-backlog-fg' },

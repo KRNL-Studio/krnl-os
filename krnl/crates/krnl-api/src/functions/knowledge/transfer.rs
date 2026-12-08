@@ -449,8 +449,10 @@ fn import_source(
                 false,
             )?;
             let doc = w.get(Table::Docs, &id)?.ok_or_else(|| AppError::app("not_found", "No such doc"))?;
-            let result =
-                initialize_document(ctx, w, &id, str_of(me, "_id"), content, "Source import", RevisionKind::Created)?;
+            // New page in the app makes its page from a template through this import, with a `template:`
+            // source of its own. Its first revision says it was created, as docs:create's does, not imported.
+            let reason = if a.source_id.starts_with("template:") { "created" } else { "Source import" };
+            let result = initialize_document(ctx, w, &id, str_of(me, "_id"), content, reason, RevisionKind::Created)?;
             (doc, result)
         }
     };

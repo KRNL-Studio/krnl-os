@@ -87,6 +87,8 @@ use crate::functions::agent_api::args::string_to_number;
 
 pub(crate) mod decoding;
 use decoding::Decoding;
+#[cfg(feature = "github-stub")]
+mod stub;
 
 /// The most body a response may have unless the request says otherwise. Today's `res.json()` and
 /// `res.text()` read any size; this keeps one answer from taking the device's memory.
@@ -135,6 +137,18 @@ impl Outbound {
         let answering = routes.clone();
         *self.fetch.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(move |request| answering.answer(request));
         routes
+    }
+
+    /// Sends every request for github.com to `{base}/web` and for api.github.com to `{base}/api`, over plain
+    /// HTTP on a loopback address, and refuses every other request. Only `krnl-serve --github-stub` calls this.
+    #[cfg(feature = "github-stub")]
+    pub fn stub_github(&self, base: &str) -> anyhow::Result<()> {
+        let url = Url::parse(base)?;
+        let loopback = matches!(url.host(), Some(Host::Ipv4(ip)) if ip.is_loopback());
+        anyhow::ensure!(url.scheme() == "http" && loopback, "--github-stub must be http://127.0.0.1:PORT");
+        let base = base.trim_end_matches('/').to_owned();
+        *self.fetch.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(move |request| stub::send(&base, request));
+        Ok(())
     }
 
     /// Makes the configuration exactly `vars`: every other name is unset.
