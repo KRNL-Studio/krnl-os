@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::watch;
 
 /// What to run. Not `Debug`: the stdin line holds keys.
@@ -140,8 +140,8 @@ fn spawn(spec: &Spec) -> std::io::Result<Child> {
 }
 
 /// Gives the child `grace` to stop once its stdin is closed, then kills it.
-async fn stop_child(child: &mut Child, grace: Duration) {
-    drop(child.stdin.take());
+async fn stop_child(child: &mut Child, stdin: Option<ChildStdin>, grace: Duration) {
+    drop(stdin);
     if tokio::time::timeout(grace, child.wait()).await.is_err() {
         let _ = child.kill().await;
     }
@@ -177,7 +177,8 @@ async fn run_once(
             tracing::warn!(target: "krnl::connectors", "the connectors sidecar did not take its settings");
         }
     }
-    child.stdin = stdin;
+    // Kept here, not put back in `child.stdin`: `Child::wait` closes that first, and the sidecar takes
+    // its stdin closing as the word to stop, so it would stop as soon as it started.
     let stdout = child.stdout.take().map(|out| {
         let states = states.clone();
         tokio::spawn(async move {
@@ -207,7 +208,7 @@ async fn run_once(
     let ended = tokio::select! {
         status = child.wait() => Some((describe(status), started.elapsed())),
         _ = specs.changed() => {
-            stop_child(&mut child, backoff.grace).await;
+            stop_child(&mut child, stdin.take(), backoff.grace).await;
             None
         }
     };
@@ -340,6 +341,36 @@ mod tests {
         assert_eq!(sup.state(), State::Stopped);
         // It stopped on its own when stdin closed, rather than being killed.
         assert!(std::fs::read_to_string(&got).unwrap().ends_with("done\n"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The sidecar takes its stdin closing as the word to stop, so a running child must still have
+    /// it open. The child asks only once the test has seen it running, so the supervisor is waiting on
+    /// it by then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_child_keeps_its_stdin_open() {
+        let sup = Supervisor::start(&tokio::runtime::Handle::current(), quick());
+        let dir = std::env::temp_dir().join(format!("krnl-supervisor-{}-stdin", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let go = dir.join("go");
+        let _ = std::fs::remove_file(&go);
+        // `read -t 0` succeeds at once when stdin has ended, and fails while it is open and empty.
+        let body = format!(
+            "read line; echo '{{\"ready\":true,\"admin\":1}}'; while [ ! -e '{}' ]; do sleep 0.05; done; \
+             if read -t 0; then echo '{{\"ready\":true,\"admin\":3}}'; else echo '{{\"ready\":true,\"admin\":2}}'; fi; \
+             cat > /dev/null",
+            go.display()
+        );
+        let mut spec = script(&body);
+        spec.program = "/bin/bash".into();
+        sup.set(Some(spec));
+        wait_for(&sup, |s| matches!(s, State::Running { admin: 1, .. })).await;
+        std::fs::write(&go, "").unwrap();
+        let answer = wait_for(&sup, |s| matches!(s, State::Running { admin: 2 | 3, .. })).await;
+        assert!(matches!(answer, State::Running { admin: 2, .. }), "stdin was closed while it ran: {answer:?}");
+        sup.stop(Duration::from_secs(10)).await;
+        assert_eq!(sup.state(), State::Stopped);
         let _ = std::fs::remove_dir_all(dir);
     }
 
