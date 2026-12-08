@@ -47,7 +47,12 @@ fn quick() -> Backoff {
     }
 }
 
-fn host(keychain: Arc<Memory>, dir: &Path, node: node::Found, runtime: Option<PathBuf>) -> Host {
+/// Where no Node is ever downloaded from: no release pinned.
+fn no_download() -> node_download::Source {
+    node_download::Source { base: "http://127.0.0.1:9".into(), release: None }
+}
+
+fn host(keychain: Arc<Memory>, dir: &Path, node: node::Found, runtime: Option<PathBuf>) -> Arc<Host> {
     Host::new(
         keychain,
         &tokio::runtime::Handle::current(),
@@ -55,6 +60,7 @@ fn host(keychain: Arc<Memory>, dir: &Path, node: node::Found, runtime: Option<Pa
         dir.join("krnl.db.connectors"),
         runtime,
         Arc::new(move || node.clone()),
+        no_download(),
         quick(),
     )
 }
@@ -408,6 +414,7 @@ async fn a_node_that_has_gone_is_looked_for_again() {
             counted.fetch_add(1, Ordering::SeqCst);
             first.clone()
         }),
+        no_download(),
         quick(),
     );
     h.node(false).await;
@@ -434,4 +441,98 @@ fn the_runtime_is_found_beside_the_resources_only_when_it_is_built() {
 #[test]
 fn the_data_folder_sits_beside_the_database() {
     assert_eq!(data_dir(Path::new("/data/krnl.db")), PathBuf::from("/data/krnl.db.connectors"));
+}
+
+/// A Node release as the stand-in nodejs.org serves it: its program answers `-p` as Node does, with
+/// its version and its own path, and otherwise waits.
+#[cfg(unix)]
+fn fake_release() -> (Vec<u8>, node_download::Release) {
+    let program = b"#!/bin/sh\nif [ \"$1\" = -p ]; then echo \"v22.99.0 $0\"; exit 0; fi\ncat > /dev/null\n";
+    let body = node_download::tests::archive("node-v22.99.0-linux-x64", program);
+    let release = node_download::tests::release_of("node-v22.99.0-linux-x64.tar.gz", &body, node_download::Kind::TarGz);
+    (body, release)
+}
+
+/// A host whose only Node is the one it downloads, from `base`.
+#[cfg(unix)]
+fn downloading_host(dir: &Path, base: String, release: node_download::Release) -> Arc<Host> {
+    let data = dir.join("krnl.db.connectors");
+    let own = node_download::program(&data.join("node"), release.version);
+    Host::new(
+        Arc::new(Memory::default()),
+        &tokio::runtime::Handle::current(),
+        "http://127.0.0.1:9".into(),
+        data,
+        Some(dir.join("bin.js")),
+        Arc::new(move || node::choose(std::slice::from_ref(&own), node::version_of)),
+        node_download::Source { base, release: Some(release) },
+        quick(),
+    )
+}
+
+/// Asks for the status until the download is no longer running, and answers that status.
+async fn settled(h: &Host) -> Value {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = h.handle(HostRequest::Status).await.unwrap().value;
+            if status["runtime"]["download"]["state"] != "downloading" {
+                return status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the download never finished")
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_a_connector_on_without_node_downloads_it_and_starts_the_sidecar() {
+    let dir = Scratch::new("connectors-node-download");
+    let (body, release) = fake_release();
+    let (base, asked) = node_download::tests::serve(200, body).await;
+    let h = downloading_host(dir.path(), base, release);
+    let before = h.handle(HostRequest::Status).await.unwrap().value;
+    assert_eq!(before["runtime"]["node"]["state"], "missing");
+    assert_eq!(before["runtime"]["download"], Value::Null, "nothing is downloaded before a connector is on");
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+    let mut state = h.supervisor.watch();
+    save(&h, setup("github", github(), &[("pat", PAT)], true)).await.unwrap();
+    let status = settled(&h).await;
+    assert_eq!(status["runtime"]["download"], Value::Null);
+    assert_eq!(status["runtime"]["node"], json!({ "state": "ready", "version": "22.99.0" }));
+    tokio::time::timeout(Duration::from_secs(20), state.wait_for(|s| !matches!(s, State::Stopped)))
+        .await
+        .expect("the sidecar was never started with the downloaded Node")
+        .unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    h.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_download_is_shown_and_tried_again_only_when_asked() {
+    let dir = Scratch::new("connectors-node-failed");
+    let (_, release) = fake_release();
+    // The stand-in sends something else: it does not match the pinned checksum.
+    let (base, asked) = node_download::tests::serve(200, b"not node".to_vec()).await;
+    let h = downloading_host(dir.path(), base, release);
+    save(&h, setup("github", github(), &[("pat", PAT)], true)).await.unwrap();
+    let status = settled(&h).await;
+    assert_eq!(status["runtime"]["download"], json!({ "state": "failed", "message": node_download::MISMATCH }));
+    assert_eq!(status["runtime"]["node"]["state"], "missing");
+    assert_eq!(status["runtime"]["downloadVersion"], "22.99.0");
+
+    // Asking for the status, or turning the connector off and on, does not try again by itself.
+    h.handle(HostRequest::Enable { connector: "github".into(), enabled: false }).await.unwrap();
+    h.handle(HostRequest::Enable { connector: "github".into(), enabled: true }).await.unwrap();
+    assert_eq!(settled(&h).await["runtime"]["download"]["state"], "failed");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+    // Try again does.
+    h.handle(HostRequest::InstallNode).await.unwrap();
+    assert_eq!(settled(&h).await["runtime"]["download"]["state"], "failed");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert!(!node_download::program(&dir.path().join("krnl.db.connectors/node"), "22.99.0").exists());
 }

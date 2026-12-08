@@ -67,9 +67,22 @@ function StatusBadge({ c, running }: { c: ConnectorState; running: boolean }) {
   return <Badge tone="done">Running</Badge>;
 }
 
+/** Megabytes, as a person reads a download's size. */
+function mb(bytes: number) {
+  return `${Math.max(0, Math.round(bytes / 1_000_000))} MB`;
+}
+
 /** What stops connectors running on this computer, if anything, in plain words. */
-function RuntimeNotice({ status, onCheck }: { status: ConnectorsStatus; onCheck: () => void }) {
-  const { node, minimumNode, bundled } = status.runtime;
+function RuntimeNotice({
+  status,
+  onCheck,
+  onRetry,
+}: {
+  status: ConnectorsStatus;
+  onCheck: () => void;
+  onRetry: () => void;
+}) {
+  const { node, minimumNode, bundled, download, downloadVersion } = status.runtime;
   if (!bundled) {
     return (
       <Card className="mb-4 p-4 text-base">
@@ -79,6 +92,47 @@ function RuntimeNotice({ status, onCheck }: { status: ConnectorsStatus; onCheck:
     );
   }
   if (node.state === 'ready') return null;
+  if (download?.state === 'downloading') {
+    const { received, total } = download;
+    return (
+      <Card className="mb-4 p-4 text-base" role="status">
+        <p className="font-medium">Downloading Node.js {downloadVersion} for connectors</p>
+        {total ? (
+          <>
+            <progress className="mt-2 w-full" max={total} value={received} aria-label="Node.js download" />
+            <p className="mt-1 text-muted-foreground">
+              {mb(received)} of {mb(total)}. Connectors start once it is in place.
+            </p>
+          </>
+        ) : (
+          <p className="mt-1 text-muted-foreground">{mb(received)} so far. Connectors start once it is in place.</p>
+        )}
+      </Card>
+    );
+  }
+  const install = (lead: string) => (
+    <>
+      {lead} Node.js {minimumNode} or newer from nodejs.org (on a Mac,{' '}
+      <code className="font-mono text-sm">brew install node</code> works too), then check again.
+    </>
+  );
+  if (download?.state === 'failed') {
+    return (
+      <Card className="mb-4 flex flex-wrap items-center gap-3 p-4 text-base" role="status">
+        <div className="min-w-0 flex-1 basis-72">
+          <p className="font-medium">Node.js could not be downloaded</p>
+          <p className="mt-1">{download.message}</p>
+          <p className="mt-1 text-muted-foreground">Connectors need it to run. {install('Or install')}</p>
+        </div>
+        <Button size="sm" onClick={onRetry}>
+          Try again
+        </Button>
+        <Button variant="outline" size="sm" onClick={onCheck}>
+          Check again
+        </Button>
+      </Card>
+    );
+  }
   return (
     <Card className="mb-4 flex flex-wrap items-center gap-3 p-4 text-base" role="status">
       <div className="min-w-0 flex-1 basis-72">
@@ -86,9 +140,15 @@ function RuntimeNotice({ status, onCheck }: { status: ConnectorsStatus; onCheck:
           {node.state === 'missing' ? 'Node.js is not installed' : `Node.js ${node.version} is too old`}
         </p>
         <p className="mt-1 text-muted-foreground">
-          Connectors run on Node.js {minimumNode} or newer on this computer. Install the current LTS release from
-          nodejs.org (on a Mac, <code className="font-mono text-sm">brew install node</code> works too), then check
-          again.
+          Connectors run on Node.js {minimumNode} or newer on this computer.{' '}
+          {downloadVersion ? (
+            <>
+              KRNL OS downloads Node.js {downloadVersion} for them the first time you turn a connector on.{' '}
+              {install('Or install')}
+            </>
+          ) : (
+            install('Install')
+          )}
         </p>
       </div>
       <Button variant="outline" size="sm" onClick={onCheck}>
@@ -357,7 +417,11 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
       title="Connectors"
       desc="Bring spend from other services into this workspace's burn tracker. They run on this computer while KRNL OS is open, and their keys stay in its keychain."
     >
-      <RuntimeNotice status={status} onCheck={() => void refresh()} />
+      <RuntimeNotice
+        status={status}
+        onCheck={() => void refresh()}
+        onRetry={() => void run({ operation: 'installNode' })}
+      />
       <SidecarLine status={status} />
       {status.workspace && (
         <p className="mb-4 text-base text-muted-foreground">
