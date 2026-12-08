@@ -96,6 +96,11 @@
 //! An import that was cut short (`{db}.importing` is there) stops the core from starting: it says where
 //! the database it replaced is kept, and how to keep the import or go back.
 //!
+//! A workspace moved here from another core while this one ran (krnl-api moves.rs) is put in place by
+//! stopping the core and starting it again on the same address with the same token: the database it
+//! replaces is kept beside it, and the copy comes up fenced until the move ends. KRNL_MAX_IMPORT_BYTES
+//! (`--max-import-bytes`) also bounds what a move brings in (8 GiB by default).
+//!
 //! A workspace fenced before it stopped (`POST /api/admin/fence`) comes back fenced: read-only, its
 //! scheduler and offloader held, until an admin takes the fence down. Backups go on: they only read.
 //!
@@ -624,6 +629,25 @@ fn open_workspace(
     let (init, restore) = (init(args), flag(args, "--restore") || env_on("KRNL_RESTORE"));
     ensure!(!(init && restore), "--init makes a new workspace and --restore brings one back: pass one of them");
     let (db, lock) = krnl_api::snapshot::lock_destination(db)?;
+    // A workspace moved here while the core ran waits beside the database: it goes in place first.
+    let lock = if krnl_api::moves::pending(&db) {
+        let key = database_key(args, false)?;
+        let (lock, done) = krnl_api::moves::install_pending(lock, &key, hosted);
+        match done {
+            Ok(true) => tracing::info!(
+                "put the moved workspace in place in {}; it is read-only until the move ends",
+                db.display()
+            ),
+            Ok(false) => {}
+            Err(e) => tracing::error!(
+                "the moved workspace was not put in place, so {} is served as it was: {e:#}",
+                db.display()
+            ),
+        }
+        lock
+    } else {
+        lock
+    };
     let new = krnl_api::hosted::check_new_workspace(&db, hosted, init || restore)?;
     if restore {
         let config = blobs.context("--restore needs KRNL_BLOB_BACKEND=s3 and KRNL_S3_*")?;
@@ -651,9 +675,27 @@ fn open_workspace(
     Ok((store, key, cloud_id))
 }
 
+/// What stays the same when the core starts again to put a moved workspace in place: its address and
+/// its launch token, so the window and the mover reach it as before.
+struct Kept {
+    listen: SocketAddr,
+    token: Option<String>,
+    /// The first start printed its line: a start again prints none, as whoever read it may be gone.
+    announced: bool,
+}
+
 async fn serve(args: &[String]) -> Result<()> {
+    let mut kept = Kept { listen: listen_addr(args)?, token: arg(args, "--token", None), announced: false };
+    while serve_once(args, &mut kept).await? {
+        tracing::info!("starting again to put the moved workspace in place");
+    }
+    Ok(())
+}
+
+/// Serve until stopped (false) or until a move asks for a reload (true, moves.rs).
+async fn serve_once(args: &[String], kept: &mut Kept) -> Result<bool> {
     let db = db_path(args)?;
-    let listen = listen_addr(args)?;
+    let listen = kept.listen;
     let mode: AuthMode = arg(args, "--auth-mode", Some("KRNL_AUTH_MODE")).as_deref().unwrap_or("local").parse()?;
     check_listen(mode, listen)?;
     let auth = remote_auth(args, mode)?;
@@ -683,8 +725,12 @@ async fn serve(args: &[String]) -> Result<()> {
     // A fence kept from before a restart is back in force here, before anything is served or runs.
     let mut app = App::new(store, identity, arg(args, "--ui", Some("KRNL_UI_DIR")).map(PathBuf::from));
     app.set_provisioned_workspace(workspace_id);
-    if let Some(t) = arg(args, "--token", None) {
-        app.token = t;
+    match &kept.token {
+        Some(t) => app.token = t.clone(),
+        None => kept.token = Some(app.token.clone()),
+    }
+    if let Some(max) = number(args, "--max-import-bytes", "KRNL_MAX_IMPORT_BYTES")? {
+        app.set_max_move_bytes(max);
     }
     app.install_remote_auth(auth);
     app.set_cors(cors);
@@ -710,6 +756,13 @@ async fn serve(args: &[String]) -> Result<()> {
         tracing::info!("encrypted backups every {}s, the newest {} kept", backups.interval.as_secs(), backups.retain);
         app.install_backups(backups)?;
     }
+    #[cfg(feature = "github-stub")]
+    if let Some(base) = arg(args, "--github-stub", None) {
+        ensure!(mode == AuthMode::Local, "--github-stub is for a local core only");
+        let client_id = arg(args, "--github-stub-client-id", None);
+        app.install_github_stub(&base, client_id.as_deref())?;
+        tracing::warn!("GitHub's requests go to the stand-in at {base}");
+    }
     if app.read_only() {
         tracing::warn!(
             "serving read-only: this workspace is fenced (POST /api/admin/fence {{\"readOnly\": false}} lifts it)"
@@ -718,6 +771,7 @@ async fn serve(args: &[String]) -> Result<()> {
     let app = Arc::new(app);
     let listener = krnl_api::bind_addr(listen).await?;
     let bound = listener.local_addr()?;
+    kept.listen = bound;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (port, mut task) = krnl_api::serve_on_until(app.clone(), listener, async {
         stopped.await.ok();
@@ -735,26 +789,56 @@ async fn serve(args: &[String]) -> Result<()> {
         }
     };
     let token = (!app.remote_auth.is_remote()).then(|| app.token.clone());
-    println!(
-        "{}",
-        serde_json::json!({ "url": url, "token": token, "mode": app.mode(), "listen": bound.to_string(), "readOnly": app.read_only() })
-    );
+    if !kept.announced {
+        kept.announced = true;
+        println!(
+            "{}",
+            serde_json::json!({ "url": url, "token": token, "mode": app.mode(), "listen": bound.to_string(), "readOnly": app.read_only() })
+        );
+    } else {
+        tracing::info!("serving again at {url}");
+    }
     let grace = std::env::var("KRNL_SHUTDOWN_GRACE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(10u64);
-    tokio::select! {
-        _ = &mut task => {}
-        _ = shutdown_signal() => {
-            tracing::info!("stopping: answering the requests in flight and stopping the background work (up to {grace}s)");
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(grace);
-            app.begin_shutdown();
-            stop.send(()).ok();
-            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
-                tracing::warn!("requests still open after {grace}s were cut off");
-                task.abort();
+    let reload = tokio::select! {
+        _ = &mut task => None,
+        _ = shutdown_signal() => Some(false),
+        () = app.reload_requested() => Some(true),
+    };
+    if let Some(reload) = reload {
+        tracing::info!("stopping: answering the requests in flight and stopping the background work (up to {grace}s)");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(grace);
+        app.begin_shutdown();
+        stop.send(()).ok();
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            tracing::warn!("requests still open after {grace}s were cut off");
+            task.abort();
+        }
+        let left = app.finish_shutdown(deadline).await;
+        if !left.is_empty() {
+            tracing::warn!("stopped with work unfinished at the deadline: {left:?}");
+        }
+        if reload {
+            let worker = app.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                worker.close_writes();
+                worker.checkpoint()
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+            final_checkpoint(&db, &done)?;
+            // The database, its lock and the address go with the last hold on the core.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(grace.max(1));
+            while Arc::strong_count(&app) > 1 {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "the core did not let go of {} to put the moved workspace in place",
+                    db.display()
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            let left = app.finish_shutdown(deadline).await;
-            if !left.is_empty() {
-                tracing::warn!("stopped with work unfinished at the deadline: {left:?}");
-            }
+            drop(app);
+            return Ok(true);
         }
     }
     // Every writer has stopped: no write on any path may start from here (one still running at the
@@ -767,7 +851,8 @@ async fn serve(args: &[String]) -> Result<()> {
     .await
     .map_err(anyhow::Error::from)
     .and_then(|r| r);
-    final_checkpoint(&db, &done)
+    final_checkpoint(&db, &done)?;
+    Ok(false)
 }
 
 /// The final checkpoint as the process's outcome: a blocked or partial one, or one that failed, makes

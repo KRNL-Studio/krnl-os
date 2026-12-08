@@ -2,6 +2,7 @@
 
 mod billing;
 mod db;
+mod device;
 mod email;
 mod gateway;
 mod health;
@@ -230,12 +231,17 @@ struct Dashboard {
     csrf_key: Zeroizing<[u8; 32]>,
     refresh_cipher: Aes256Gcm,
     refresh_locks: RefreshLocks,
+    /// Digests of the desktop app's codes and grants (device.rs).
+    device_key: Zeroizing<[u8; 32]>,
+    /// Seals workspace tokens for the gateway alone (device.rs).
+    gateway_cipher: Aes256Gcm,
 }
 
 impl Dashboard {
     fn new(config: Config) -> Result<Self> {
         let derive = |purpose: &str| Zeroizing::new(keyed_hash(&config.cookie_key, purpose.as_bytes()));
         let refresh_key = derive("krnl-cloud refresh/v1");
+        let gateway_key = derive("krnl-cloud gateway/v1");
         let mut ops = ops::Operations::new(ops::Config::from_env()?);
         let db = config.database.open()?;
         if let Some(billing) = &config.billing {
@@ -257,6 +263,8 @@ impl Dashboard {
             csrf_key: derive("krnl-cloud csrf/v1"),
             refresh_cipher: Aes256Gcm::new((&*refresh_key).into()),
             refresh_locks: Mutex::default(),
+            device_key: derive("krnl-cloud device/v1"),
+            gateway_cipher: Aes256Gcm::new((&*gateway_key).into()),
         })
     }
 
@@ -297,14 +305,33 @@ impl Dashboard {
         session: db::Session,
         organisation: Option<&str>,
     ) -> HttpResult<gateway::Refresh> {
+        let result = self.refresh_material(digest, session, organisation).await;
+        if matches!(result, Err(StatusCode::UNAUTHORIZED)) {
+            db_result(self.db.run(move |conn| db::logout(conn, digest, now())).await)?;
+        }
+        result
+    }
+
+    /// The refresh token sealed under `digest`, opened.
+    fn open_refresh(&self, digest: &[u8; 32], sealed: &[u8]) -> HttpResult<Zeroizing<Vec<u8>>> {
+        let invalid = StatusCode::UNAUTHORIZED;
+        let (nonce, ciphertext) = sealed.split_first_chunk::<12>().ok_or(invalid)?;
+        Ok(Zeroizing::new(
+            self.refresh_cipher.decrypt(nonce.into(), Payload { msg: ciphertext, aad: digest }).map_err(|_| invalid)?,
+        ))
+    }
+
+    /// Refresh the WorkOS session sealed under `digest` (a dashboard session's or a device grant's), and seal
+    /// the rotated refresh token again. The caller keeps it, or ends what it belongs to on UNAUTHORIZED.
+    async fn refresh_material(
+        &self,
+        digest: [u8; 32],
+        session: db::Session,
+        organisation: Option<&str>,
+    ) -> HttpResult<gateway::Refresh> {
         let result = async {
             let invalid = StatusCode::UNAUTHORIZED;
-            let (nonce, ciphertext) = session.refresh_ciphertext.split_first_chunk::<12>().ok_or(invalid)?;
-            let material = Zeroizing::new(
-                self.refresh_cipher
-                    .decrypt(nonce.into(), Payload { msg: ciphertext, aad: &digest })
-                    .map_err(|_| invalid)?,
-            );
+            let material = self.open_refresh(&digest, &session.refresh_ciphertext)?;
             let identity =
                 self.auth.refresh(std::str::from_utf8(&material).map_err(|_| invalid)?, organisation).await.map_err(
                     |error| {
@@ -332,9 +359,6 @@ impl Dashboard {
             })
         }
         .await;
-        if matches!(result, Err(StatusCode::UNAUTHORIZED)) {
-            db_result(self.db.run(move |conn| db::logout(conn, digest, now())).await)?;
-        }
         result
     }
 
@@ -417,6 +441,12 @@ fn dashboard_router(state: Arc<Dashboard>) -> Router {
         .route("/workspaces/{id}/exports/{export_id}", get(lifecycle::export::status))
         .route("/workspaces/{id}/exports/{export_id}/download", get(lifecycle::export::download))
         .route("/workspace-open.js", get(gateway::open_script))
+        .route(krnl_api::cloud_device::AUTHORIZE, get(device::authorize_page).post(device::authorize))
+        .route(krnl_api::cloud_device::TOKEN, post(device::token))
+        .route(krnl_api::cloud_device::WORKSPACES, get(device::workspaces))
+        .route("/api/device/workspaces/{id}/token", post(device::workspace_token))
+        .route(krnl_api::cloud_device::SIGN_OUT, post(device::sign_out))
+        .route("/devices/{id}/revoke", post(device::revoke_page))
         .route("/api/operator/ops", get(ops::status))
         .route("/api/operator/workspaces/{id}/telemetry", post(ops::record_telemetry))
         .layer(DefaultBodyLimit::max(8 * 1024))
@@ -451,6 +481,9 @@ async fn dashboard_boundary(State(state): State<Arc<Dashboard>>, req: Request, n
     let csp = match path {
         "/" => "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://api.workos.com/user_management/sessions/logout",
         "/invite" => "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; script-src 'self'; connect-src 'self'",
+        // The form's navigation goes on to WorkOS and, when WorkOS signs the person in at once, back here and
+        // on to the app's loopback address: Chromium checks form-action at each redirect.
+        krnl_api::cloud_device::AUTHORIZE => "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://api.workos.com http://127.0.0.1:* http://[::1]:*",
         _ => "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     };
     let service = match path {
@@ -507,7 +540,7 @@ async fn login(State(state): State<Arc<Dashboard>>, method: Method) -> HttpResul
 
 async fn reauth(State(state): State<Arc<Dashboard>>, headers: HeaderMap) -> HttpResult<Response> {
     state.account(session_digest(&state, &headers)?).await?;
-    let (url, cookie) = start_sign_in(&state, false, None, true).await?;
+    let (url, cookie) = start_sign_in(&state, false, None, true, None).await?;
     Ok(([(header::SET_COOKIE, cookie)], Redirect::to(url.as_str())).into_response())
 }
 
@@ -537,7 +570,7 @@ async fn invited_signup(
         return Err(StatusCode::FORBIDDEN);
     }
     let invite = invites::digest(&form.invite).ok_or(StatusCode::BAD_REQUEST)?;
-    let (url, cookie) = start_sign_in(&state, true, Some(invite), false).await?;
+    let (url, cookie) = start_sign_in(&state, true, Some(invite), false, None).await?;
     Ok(([(header::SET_COOKIE, cookie)], Json(url.as_str())).into_response())
 }
 
@@ -545,7 +578,7 @@ async fn redirect_to_sign_in(state: &Dashboard, method: Method, signup: bool) ->
     if method != Method::GET {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
-    let (url, cookie) = start_sign_in(state, signup, None, false).await?;
+    let (url, cookie) = start_sign_in(state, signup, None, false, None).await?;
     let mut response = Redirect::to(url.as_str()).into_response();
     response.headers_mut().insert(header::SET_COOKIE, cookie);
     Ok(response)
@@ -556,6 +589,7 @@ async fn start_sign_in(
     signup: bool,
     invite_digest: Option<[u8; 32]>,
     reauth: bool,
+    device: Option<String>,
 ) -> HttpResult<(Url, HeaderValue)> {
     let token = random_token();
     let digest = keyed_hash(&state.flow_key, token.as_bytes());
@@ -564,7 +598,7 @@ async fn start_sign_in(
     if reauth {
         url.query_pairs_mut().append_pair("max_age", "0");
     }
-    let flow = AuthFlow { verifier, invite_digest };
+    let flow = AuthFlow { verifier, invite_digest, device };
     db_result(state.db.run(move |conn| db::start_flow(conn, digest, oauth_state, flow, now())).await)?;
     Ok((url, http_only_cookie(FLOW_COOKIE, &token, COOKIE_ATTRS, FLOW_SECS)))
 }
@@ -593,7 +627,10 @@ async fn callback(
     }
     .await;
     let (result, consumed) = match flow {
-        Ok((code, flow)) => (finish_sign_in(&state, &headers, code.as_deref(), flow).await, true),
+        Ok((code, flow)) => match flow.device.as_deref() {
+            Some(device) => (device::finish(&state, code.as_deref(), &flow.verifier, device).await, true),
+            None => (finish_sign_in(&state, &headers, code.as_deref(), flow).await, true),
+        },
         Err(status) => (Err(status), false),
     };
     let mut response = match result {
@@ -832,14 +869,15 @@ async fn dashboard(
         Err(error) => return Err(error),
     };
     let before = query.before.as_deref().map(Uuid::parse_str).transpose().map_err(|_| StatusCode::BAD_REQUEST)?;
-    let (mut workspaces, invited) = db_result(
+    let (mut workspaces, invited, devices) = db_result(
         state
             .db
             .run(move |conn| {
                 let now = now();
                 let workspaces = db::workspaces(conn, &owner, before, now)?;
                 let invited = db::usable_invite(conn, digest, InviteSource::Session, now)?.is_some();
-                Ok((workspaces, invited))
+                let devices = device::listed(conn, &owner)?;
+                Ok((workspaces, invited, devices))
             })
             .await,
     )?;
@@ -898,8 +936,9 @@ async fn dashboard(
     } else {
         format!("<p>{INVITE_ONLY}</p>{CONTACT_SUPPORT}")
     };
+    let devices = device::section(&devices, &csrf);
     Ok(page(&format!(
-        r#"<h1>Your workspaces</h1>{workspaces}{navigation}{reservation}
+        r#"<h1>Your workspaces</h1>{workspaces}{navigation}{reservation}{devices}
 <form action="/logout" method="post">
 <input type="hidden" name="csrf_token" value="{csrf}">
 <button type="submit">Sign out</button>

@@ -34,7 +34,15 @@ export type Probe = { ok: boolean; kind?: string; message?: string };
 
 export type FakeNative = NativeBridge & {
   calls: Call[];
-  records: Map<string, { endpoint: string; token: string }>;
+  records: Map<string, { endpoint: string; token: string; cloud?: string }>;
+  /** The device's KRNL Cloud account (krnl-desktop remote_homes/cloud.rs), or null when signed out. */
+  cloudAccount: any;
+  /** The account a browser sign-in comes back with. */
+  cloudSignIn: any;
+  /** False for an app built before KRNL Cloud sign-in: its cloud commands do not exist. */
+  cloudCommands: boolean;
+  /** How many times KRNL Cloud was asked for the account's workspaces. */
+  cloudListings: number;
   /** Tokens the servers accept; any other gets `auth`. */
   accepted: Set<string>;
   /** Invite codes the servers will trade, once each, for a token they accept. */
@@ -72,6 +80,10 @@ export function fakeNative(): FakeNative {
   const native: FakeNative = {
     calls: [],
     records: new Map(),
+    cloudAccount: null,
+    cloudSignIn: null,
+    cloudCommands: true,
+    cloudListings: 0,
     accepted: new Set(),
     invites: new Set(),
     health: new Map(),
@@ -89,6 +101,10 @@ export function fakeNative(): FakeNative {
       const failure = native.fail.get(command);
       if (failure) refuse(failure);
       const a = args as any;
+      if (command.startsWith('cloud_') && !native.cloudCommands) refuse(`Command ${command} not found`);
+      // A Cloud home's request carries a workspace token while the device is signed in to KRNL Cloud.
+      const takes = (r: { token: string; cloud?: string }) =>
+        r.cloud ? !!native.cloudAccount : native.accepted.has(r.token);
       const saved = (ref: string, endpoint: string) => {
         const r = native.records.get(ref);
         if (!r) refuse('This home has no token saved on this device.');
@@ -131,7 +147,12 @@ export function fakeNative(): FakeNative {
           let token: string | null = a.token ?? null;
           if (!token && a.authRef) {
             try {
-              token = saved(a.authRef, a.endpoint).token;
+              const r = saved(a.authRef, a.endpoint);
+              if (r.cloud) {
+                if (!native.cloudAccount) refuse('Sign in to KRNL Cloud on this device to open this home.');
+                return { ok: true, message: 'Connected.' } as T;
+              }
+              token = r.token;
             } catch (e) {
               return { ok: false, kind: 'auth', message: String(e) } as T;
             }
@@ -148,7 +169,7 @@ export function fakeNative(): FakeNative {
           if (native.cancelled.has(a.request)) refuse('This request was cancelled.');
           native.sent.push(a);
           const r = saved(a.authRef, a.endpoint);
-          if (!native.accepted.has(r.token)) return { status: 401, headers: [], body: enc('{}') } as T;
+          if (!takes(r)) return { status: 401, headers: [], body: enc('{}') } as T;
           if (a.path === '/api/rpc') {
             const body = JSON.parse(dec(a.body)) as { calls: { kind: string; path: string; args: any }[] };
             const results = body.calls.map((call) => ({
@@ -170,6 +191,24 @@ export function fakeNative(): FakeNative {
             headers: [['content-type', 'application/json']],
             body: enc(JSON.stringify(answer.body ?? {})),
           } as T;
+        }
+        case 'cloud_account':
+          // Asked without the listing, the native side answers from the keychain alone.
+          if (a.list === false) return (native.cloudAccount && { ...native.cloudAccount, workspaces: [] }) as T;
+          native.cloudListings += 1;
+          return native.cloudAccount as T;
+        case 'cloud_sign_in':
+          if (!native.cloudSignIn) refuse('The sign-in was cancelled.');
+          native.cloudAccount = native.cloudSignIn;
+          return native.cloudAccount as T;
+        case 'cloud_sign_out':
+          native.cloudAccount = null;
+          return null as T;
+        case 'cloud_home_save': {
+          const r = native.records.get(a.authRef);
+          if (r && r.endpoint !== a.endpoint) refuse('This sign-in name is already used for another address.');
+          native.records.set(a.authRef, { endpoint: a.endpoint, token: '', cloud: a.workspace });
+          return null as T;
         }
         case 'remote_home_cancel':
           native.cancelled.add(a.request);

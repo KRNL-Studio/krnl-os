@@ -16,11 +16,11 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
+import { cannotUndo } from '@/lib/deleteForever';
 
 export type DeleteTarget = FunctionArgs<typeof api.deleteForever.remove>['target'];
 
 /** Kinds with no archive to offer instead: an issue is closed, or deleted for good. */
-const NO_ARCHIVE: ReadonlySet<DeleteTarget['kind']> = new Set(['issue']);
 
 /**
  * Deletes something for good (KOB-35): says what goes with it and what stays, and asks for its name.
@@ -151,9 +151,7 @@ function Confirm({
                   ? 'Deleting it for good started and stopped part way. What went is gone for good; finishing deletes the rest.'
                   : refused
                     ? 'You cannot delete this for good.'
-                    : NO_ARCHIVE.has(target.kind)
-                      ? 'This cannot be undone.'
-                      : 'This cannot be undone. Archiving can, if you are not sure.'}
+                    : cannotUndo(target.kind)}
         </AlertDialogDescription>
       </AlertDialogHeader>
       {preview && before}

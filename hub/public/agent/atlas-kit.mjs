@@ -27,6 +27,12 @@
  * Updates only ever touch an installed kit in ~/.atlas, never a checkout someone runs the
  * scripts from. Rotating the signing key means shipping a kit that pins the new public key,
  * signed by the old private key (docs/go-live.md).
+ *
+ * A device paired with KRNL OS on its own computer (the desktop app, at 127.0.0.1) checks a
+ * different signature (docs/agent-api.md, "How a device trusts its kit"). That core signs the kit
+ * it ships with a key only its install holds, and serves kit-local.json and kit-local.sig. The
+ * setup command carries the public half, and agent.json keeps it as kitKey. It counts only for a
+ * loopback address: a kit from any other address must be signed with the key pinned below.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -127,14 +133,43 @@ function syncDir(dir) {
   }
 }
 
+/** Whether an address is this computer's own (127.0.0.1, localhost or [::1]), over http or https. */
+export function isLoopbackUrl(url) {
+  try {
+    const u = new URL(String(url));
+    return (u.protocol === 'http:' || u.protocol === 'https:') && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/** An ed25519 public key as base64 SPKI DER, the form the setup command carries. */
+export function isKitKey(key) {
+  if (typeof key !== 'string' || !/^MCowBQYDK2VwAyEA[A-Za-z0-9+/]{43}=$/.test(key)) return false;
+  try {
+    return createPublicKey({ key: Buffer.from(key, 'base64'), format: 'der', type: 'spki' }).asymmetricKeyType === 'ed25519';
+  } catch {
+    return false;
+  }
+}
+
+/** Which manifest a device checks, and against which key. A key of the device's own core (cfg.kitKey)
+ *  counts only when the device is paired with an address on this computer; anything else is KRNL OS's. */
+export function kitTrust(cfg = {}) {
+  if (cfg.kitKey && isLoopbackUrl(cfg.url) && isKitKey(cfg.kitKey)) {
+    return { manifest: 'kit-local.json', sig: 'kit-local.sig', publicKey: cfg.kitKey, signer: "the KRNL OS on this computer that the device was set up with" };
+  }
+  return { manifest: 'kit.json', sig: 'kit.sig', publicKey: KIT_PUBLIC_KEY, signer: 'KRNL OS' };
+}
+
 /** Check kit.json's bytes against its signature and return the manifest, or throw. */
-export function verifyManifest(bytes, sig, publicKey = KIT_PUBLIC_KEY) {
+export function verifyManifest(bytes, sig, publicKey = KIT_PUBLIC_KEY, { name = 'kit.json', signer = 'KRNL OS' } = {}) {
   const key = createPublicKey({ key: Buffer.from(publicKey, 'base64'), format: 'der', type: 'spki' });
-  if (!verify(null, bytes, key, Buffer.from(String(sig).trim(), 'base64'))) throw new Error('kit.json is not signed by KRNL OS; not updating');
+  if (!verify(null, bytes, key, Buffer.from(String(sig).trim(), 'base64'))) throw new Error(`${name} is not signed by ${signer}; not updating`);
   const m = JSON.parse(bytes.toString('utf8'));
   const files = m && typeof m.files === 'object' ? Object.entries(m.files) : [];
   if (typeof m?.version !== 'string' || !/^[0-9a-f]{12}$/.test(m.version) || !Date.parse(m.signedAt) || !files.length || files.some(([n, h]) => !FILE_NAME.test(n) || !/^[0-9a-f]{64}$/.test(String(h)))) {
-    throw new Error('kit.json is signed but malformed; not updating');
+    throw new Error(`${name} is signed but malformed; not updating`);
   }
   return m;
 }
@@ -146,7 +181,10 @@ export async function checkForUpdate(cfg, opts = {}) {
   const current = localKitVersion(dir);
   let installedAt = Date.parse(MIN_SIGNED_AT);
   try {
-    installedAt = Math.max(installedAt, Date.parse(JSON.parse(fs.readFileSync(path.join(dir, 'kit.json'), 'utf8')).signedAt) || 0);
+    const installed = JSON.parse(fs.readFileSync(path.join(dir, 'kit.json'), 'utf8'));
+    // Only a kit signed with the same key says how old a kit may be: moving a device to another home
+    // (from the desktop app to os.krnl.studio, say) is not going back.
+    if ((installed.signedBy ?? KIT_PUBLIC_KEY) === manifest.signedBy) installedAt = Math.max(installedAt, Date.parse(installed.signedAt) || 0);
   } catch {
     /* no record of the installed kit: MIN_SIGNED_AT stands */
   }
@@ -156,12 +194,15 @@ export async function checkForUpdate(cfg, opts = {}) {
   return { current, latest: manifest.version, available: current !== manifest.version, manifest };
 }
 
-/** The published kit.json, verified against its signature; throws if it does not verify. */
+/** The published kit.json (or, from the device's own core, kit-local.json), verified against its
+ *  signature; throws if it does not verify. `signedBy` on the result names the key that signed it. */
 export async function signedManifest(cfg, opts = {}) {
   const fetchImpl = opts.fetch ?? fetch;
   const base = String(cfg.url).replace(/\/+$/, '');
-  const [bytes, sig] = await Promise.all([download(`${base}/agent/kit.json`, fetchImpl), download(`${base}/agent/kit.sig`, fetchImpl)]);
-  return verifyManifest(bytes, sig.toString('utf8'), opts.publicKey);
+  const trust = kitTrust(cfg);
+  const publicKey = opts.publicKey ?? trust.publicKey;
+  const [bytes, sig] = await Promise.all([download(`${base}/agent/${trust.manifest}`, fetchImpl), download(`${base}/agent/${trust.sig}`, fetchImpl)]);
+  return { ...verifyManifest(bytes, sig.toString('utf8'), publicKey, { name: trust.manifest, signer: trust.signer }), signedBy: publicKey };
 }
 
 /** After a kit was downloaded by hand (update.sh, setup): record its version if the files on
@@ -273,7 +314,15 @@ export function exitWhenKitChanges(code = RESTART_CODE, { dir = KIT_DIR, safe = 
 // node atlas-kit.mjs record <atlas url>: see recordInstalledKit. Never fails the script calling it.
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)) && process.argv[2] === 'record') {
   try {
-    console.log(`✓ kit ${await recordInstalledKit({ url: process.argv[3] || 'https://os.krnl.studio' })}`);
+    const url = String(process.argv[3] || 'https://os.krnl.studio').replace(/\/+$/, '');
+    let kitKey;
+    try {
+      const paired = JSON.parse(fs.readFileSync(path.join(KIT_DIR, 'agent.json'), 'utf8'));
+      if (String(paired.url).replace(/\/+$/, '') === url) kitKey = paired.kitKey;
+    } catch {
+      /* not paired: the kit is KRNL OS's */
+    }
+    console.log(`✓ kit ${await recordInstalledKit({ url, kitKey })}`);
   } catch (e) {
     console.log(`! kit version not recorded (${e.message}); the runner will update the kit itself`);
   }

@@ -10,15 +10,19 @@
 pub mod access;
 #[cfg(test)]
 mod agent_keys_tests;
+pub mod agent_kit;
 mod attachments;
 pub mod backup;
+pub mod cloud_device;
 pub mod functions;
 mod history_http;
 pub mod hosted;
 pub mod inbox_history;
 pub mod live;
 mod mcp_handoff;
+pub mod moves;
 pub mod native_auth;
+pub mod native_connectors;
 pub mod outbound;
 mod pair;
 pub mod presence;
@@ -56,6 +60,9 @@ pub use rpc::Identity;
 /// Only for the side-by-side check: krnl-serve built with `--features test-identities`. The desktop
 /// app never is: krnl-desktop fails to compile if it is on. Nothing at run time can turn it on.
 pub const SERVES_TEST_PEOPLE: bool = cfg!(feature = "test-identities");
+/// Whether this build can send GitHub's requests to a local stand-in (the `github-stub` feature). The
+/// desktop app refuses to compile with it.
+pub const GITHUB_STUB: bool = cfg!(feature = "github-stub");
 
 const PERSON: &str = "x-krnl-person";
 
@@ -132,6 +139,8 @@ pub struct App {
     pub identity: Identity,
     /// The built UI (hub/dist-desktop), if this core serves it.
     pub ui: Option<PathBuf>,
+    /// The key this install signs the device kit in its UI with (`agent_kit`).
+    pub(crate) kit_key: agent_kit::KitKey,
     #[cfg(unix)]
     pub(crate) public_forms: std::sync::Mutex<Option<std::sync::Weak<public_ingress::Profile>>>,
     /// The port, once bound: requests for any other host are refused.
@@ -150,6 +159,8 @@ pub struct App {
     native_auth: native_auth::NativeAuth,
     github_desktop: bool,
     github_device: Option<functions::github_device::Device>,
+    /// Settings, Connectors on the desktop (`native_connectors`): the shell's keychain and sidecar.
+    connectors: Option<native_connectors::Installed>,
     /// The network and the configuration other services need (`outbound`): a route table in tests.
     pub outbound: outbound::Outbound,
     /// Where MCP's address comes from (D7): the process environment, or the address the app was given
@@ -193,6 +204,8 @@ pub struct App {
     pub shutdown: shutdown::Shutdown,
     /// Realtime sockets open, by caller address, for the upgrade limits (`websocket`).
     pub(crate) sockets: SocketLimits,
+    /// A workspace moving in or out (moves.rs).
+    pub(crate) moves: moves::Moves,
 }
 
 /// The most realtime sockets a core holds open, and (on a hosted core) the most from one address.
@@ -263,6 +276,7 @@ impl App {
         let secrets = Secrets::random();
         let mut token = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut token);
+        let kit_key = agent_kit::KitKey::from_seed(&store.derive_secret(agent_kit::KEY_LABEL));
         let app = App {
             store,
             topics: live::Topics::new(secrets.topic),
@@ -272,6 +286,7 @@ impl App {
             token: hex::encode(token),
             identity,
             ui,
+            kit_key,
             #[cfg(unix)]
             public_forms: Default::default(),
             port: std::sync::OnceLock::new(),
@@ -283,6 +298,7 @@ impl App {
             native_auth: Default::default(),
             github_desktop: false,
             github_device: None,
+            connectors: None,
             outbound: Default::default(),
             mcp: Default::default(),
             mcp_handoff: Default::default(),
@@ -304,6 +320,7 @@ impl App {
             trust_proxy: Default::default(),
             shutdown: Default::default(),
             sockets: Default::default(),
+            moves: Default::default(),
         };
         // A fence kept from before a restart is in force before anything else runs (hosted.rs).
         app.restore_fence();
@@ -426,16 +443,40 @@ impl App {
         self.native_auth = native_auth::NativeAuth::with_verifier(verifier);
     }
 
-    /// Enable native GitHub sign-in for this locked local profile. Only the desktop shell calls this.
+    /// Enable native GitHub for this locked local profile. Only the desktop shell calls this. A personal
+    /// access token always works. Device Flow uses the public Client ID the build was given, or KRNL
+    /// OS's own OAuth App when it was given none (and the App's slug, for a GitHub App not called
+    /// `atlas-krnl`).
     pub fn install_github_device(
         &mut self,
         public_client_id: Option<&str>,
+        app_slug: Option<&str>,
         entry: krnl_keys::GitHubEntry,
-        open_browser: fn(&'static str) -> bool,
+        open_browser: fn(&str) -> bool,
     ) {
+        use functions::github_device::{client_id_for, Device};
         self.github_desktop = true;
-        self.github_device =
-            public_client_id.and_then(|id| functions::github_device::Device::new(id, entry, open_browser));
+        self.github_device = Some(Device::new(Some(client_id_for(public_client_id)), app_slug, entry, open_browser));
+    }
+
+    /// The desktop's GitHub against a local stand-in at `base`, with its credential kept in memory: for
+    /// checking the GitHub dialog in a browser (`krnl-serve --github-stub`). `client_id` None checks a build
+    /// made without the App's Client ID.
+    #[cfg(feature = "github-stub")]
+    pub fn install_github_stub(&mut self, base: &str, client_id: Option<&str>) -> anyhow::Result<()> {
+        self.outbound.stub_github(base)?;
+        self.github_desktop = true;
+        let keychain = functions::github_device::MemoryKeychain::default();
+        self.github_device = Some(functions::github_device::Device::new(client_id, None, keychain, |_| true));
+        Ok(())
+    }
+
+    /// A desktop window (`label`) gained focus (`true`), or lost it or closed. The GitHub poller stops after a
+    /// while with no window in front and catches up when one is back (`functions::github_poll`).
+    pub fn github_window_focus(&self, label: &str, focused: bool) {
+        if let Some(device) = &self.github_device {
+            device.poll.focus(label, focused, functions::now_ms());
+        }
     }
 
     /// Install the shell's way to show one of this core's pages, named by its relative URL, in the app's
@@ -523,6 +564,7 @@ async fn health(State(app): State<Arc<App>>, req: Request) -> Response {
         "commit": commit,
         "mode": app.mode(),
         "readOnly": app.read_only(),
+        "moved": app.moved_to().is_some(),
         "version": env!("CARGO_PKG_VERSION"),
         "blobs": if app.blobs.get().is_some() { "s3" } else { "sqlite" },
     });
@@ -923,7 +965,9 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     // shell in its place would be cached as the script.
     let (file, immutable) = if safe && !rel.is_empty() && file.is_file() {
         (file, pinned)
-    } else if pinned {
+    } else if pinned || path.starts_with("/agent/") {
+        // A device kit file that is not there is not there: the app shell in its place would reach a
+        // device as a script or a manifest, and a manifest that is HTML only says "not signed".
         return missing_asset(req.method());
     } else {
         (root.join("index.html"), false)
@@ -1188,6 +1232,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/storage/upload", post(storage::handle_upload).get(storage::serve_file))
         .route("/api/storage/{*path}", get(storage::serve_file))
         .route("/api/attachments/{*path}", any(attachments::handle))
+        .route(functions::workspace_import::PATH, post(functions::workspace_import::handle))
         .route("/api/health", axum::routing::any(health))
         .route("/healthz", get(health))
         .route("/realtime/v1/websocket", any(websocket))
@@ -1197,16 +1242,26 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(functions::devmode_router())
         .merge(history_http::router())
         .merge(pair::router())
+        .merge(agent_kit::router())
         .merge(mcp_handoff::router())
         .merge(side_by_side::router())
         .merge(functions::whats_true::events::router())
         .merge(functions::github_http::router())
         .fallback(static_ui);
     if app.provisioned_workspace.is_none() {
-        routes = routes.route(hosted::ADMIN_FENCE, any(hosted::admin_fence));
+        routes = routes
+            .route(hosted::ADMIN_FENCE, any(hosted::admin_fence))
+            .route(moves::STATE, any(moves::state))
+            .route(moves::EXPORT, any(moves::export))
+            .route(moves::IMPORT, any(moves::import))
+            .route(moves::SUMMARY, any(moves::summary_route))
+            .route(moves::MARK, any(moves::mark));
     }
     if app.github_desktop {
         routes = routes.route(functions::github_device::PATH, post(functions::github_device::handle));
+    }
+    if app.connectors.is_some() {
+        routes = routes.route(native_connectors::PATH, post(native_connectors::handle));
     }
     if app.remote_auth.is_remote() {
         use remote_auth::session;
@@ -1287,6 +1342,7 @@ pub fn serve_on_until(
     app.port.set(port).ok();
     scheduler::start(&app);
     storage::start_offloader(&app);
+    functions::github_poll::start(&app);
     let router = router(app.clone());
     let stopping = async move {
         tokio::select! {
@@ -1501,6 +1557,71 @@ mod tests {
                 let expected = if method == Method::HEAD { "" } else { "Not found" };
                 assert_eq!(axum::body::to_bytes(res.into_body(), 100).await.unwrap(), expected);
             }
+        }
+    }
+
+    // A device fetching a kit file that is not there gets a 404, never the app shell; a core on this computer
+    // vouches for the kit in its own UI folder with its own key; a hosted core does not.
+    #[tokio::test]
+    async fn the_agent_kit_is_signed_by_this_install_and_a_missing_file_is_a_404() {
+        use axum::body::Body;
+        use base64::Engine as _;
+        use tower::ServiceExt;
+
+        let ui_dir = test_dir("krnl-kit-ui-");
+        let ui = ui_dir.path();
+        std::fs::write(ui.join("index.html"), "App shell").unwrap();
+        std::fs::create_dir_all(ui.join("agent")).unwrap();
+        std::fs::write(ui.join("agent/kit-files.json"), r#"["atlas-kit.mjs","setup-helper.sh"]"#).unwrap();
+        std::fs::write(ui.join("agent/atlas-kit.mjs"), "export {};\n").unwrap();
+        std::fs::write(ui.join("agent/setup-helper.sh"), "echo hi\n").unwrap();
+        let fetch = |router: Router, path: &'static str| async move {
+            let req = Request::builder().uri(path).header("host", "127.0.0.1:0").body(Body::empty()).unwrap();
+            let res = router.oneshot(req).await.unwrap();
+            let (status, headers) = (res.status(), res.headers().clone());
+            (status, headers, axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap())
+        };
+
+        let (_app_dir, mut first) = app("agent-kit");
+        first.ui = Some(ui.to_path_buf());
+        let local = router(Arc::new(first));
+        for missing in ["/agent/kit.json", "/agent/kit.sig", "/agent/atlas-gone.mjs", "/agent/"] {
+            let (status, headers, body) = fetch(local.clone(), missing).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            assert_eq!(body, "Not found", "{missing}");
+        }
+        // Other paths are still the app's own routes.
+        assert_eq!(fetch(local.clone(), "/issues/KOB-1").await.2, "App shell");
+
+        let (status, _, public) = fetch(local.clone(), "/agent/kit-local.pub").await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, headers, json) = fetch(local.clone(), "/agent/kit-local.json").await;
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        let (_, _, sig) = fetch(local.clone(), "/agent/kit-local.sig").await;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let spki = b64.decode(std::str::from_utf8(&public).unwrap().trim()).unwrap();
+        let sig = b64.decode(std::str::from_utf8(&sig).unwrap().trim()).unwrap();
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &spki[12..]).verify(&json, &sig).unwrap();
+        let doc: Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(doc["files"].as_object().unwrap().len(), 2);
+
+        // The key is this install's: the same database key gives the same key after a restart, another does not.
+        let (_same_dir, same) = app("agent-kit");
+        assert_eq!(same.kit_key.public(), std::str::from_utf8(&public).unwrap().trim());
+        let other_dir = test_dir("krnl-caller-agent-kit-other-");
+        let other_store = Store::open_for_test(&other_dir.path().join("krnl.db"), &[9u8; 32]).unwrap();
+        let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
+        assert_ne!(App::new(other_store, me, None).kit_key.public(), same.kit_key.public());
+
+        // A hosted core's devices check KRNL OS's own signature: it vouches for nothing itself.
+        let (_hosted_dir, mut hosted) = app("agent-kit-hosted");
+        hosted.ui = Some(ui.to_path_buf());
+        let tokens = json!([{ "token": "t".repeat(40), "id": "ada", "name": "Ada", "admin": true }]).to_string();
+        hosted.install_remote_auth(remote_auth::RemoteAuth::tokens(&tokens, None).unwrap());
+        let hosted = router(Arc::new(hosted));
+        for path in ["/agent/kit-local.pub", "/agent/kit-local.json", "/agent/kit-local.sig"] {
+            assert_ne!(fetch(hosted.clone(), path).await.0, StatusCode::OK, "{path}");
         }
     }
 

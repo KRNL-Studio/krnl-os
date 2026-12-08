@@ -36,8 +36,12 @@ import { confirmAction } from '@/lib/confirm';
 import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/shell/access';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportRow } from '@/export/ExportCard';
+import { ImportCard } from '@/export/ImportCard';
 import { SettingsArchive } from '@/pages/SettingsArchive';
 import { SettingsServerDevices } from '@/pages/SettingsServerDevices';
+import { LocalRunner } from '@/agents/LocalRunner';
+import { SettingsMoveWorkspace } from '@/pages/SettingsMoveWorkspace';
+import { SettingsCloud } from '@/pages/SettingsCloud';
 import { WorkspaceRules } from '@/rules/WorkingRules';
 import { DeleteAccount, DeleteWorkspace } from '@/pages/SettingsDeletion';
 import { ConnectDevice } from '@/agents/ConnectDevice';
@@ -59,6 +63,8 @@ import {
   SettingsRow,
   type SettingsTab,
 } from '@/pages/SettingsSection';
+import { ConnectorsSettings } from '@/connectors/ConnectorsSettings';
+import { useConnectorsStatus } from '@/connectors/useConnectorsStatus';
 
 type Workspace = ReturnType<typeof useWorkspace>;
 
@@ -67,7 +73,8 @@ type Workspace = ReturnType<typeof useWorkspace>;
  * Devices). A local workspace is one person: no Members and no invite codes, and Sharing in their place says so and
  * offers KRNL Cloud (spec 4.2).
  */
-export function settingsTabs(w: Workspace, local: boolean): SettingsTab[] {
+/** `connectors` when this core runs connectors: the desktop app's own core, which says so by answering. */
+export function settingsTabs(w: Workspace, local: boolean, connectors = false): SettingsTab[] {
   const admin = isAdmin(w);
   return [
     { key: 'general', label: 'General', show: true },
@@ -78,6 +85,7 @@ export function settingsTabs(w: Workspace, local: boolean): SettingsTab[] {
     { key: 'agents', label: 'Devices', show: admin },
     { key: 'archive', label: 'Archive', show: admin },
     { key: 'export', label: 'Export', show: true },
+    { key: 'connectors', label: 'Connectors', show: admin && connectors },
   ]
     .filter((t) => t.show)
     .map(({ key, label }) => ({ key, label }));
@@ -94,7 +102,8 @@ export function Settings() {
   const phone = useIsMobile();
   const [dialog, setDialog] = useState<'invite' | 'device' | null>(null);
   const base = `/w/${w.workspace._id}/settings`;
-  const tabs = settingsTabs(w, local);
+  const connectorsState = useConnectorsStatus();
+  const tabs = settingsTabs(w, local, !!connectorsState.status);
   const key = tab ?? 'general';
   const current = tabs.find((t) => t.key === key);
   const hrefOf = (k: string) => (k === 'general' && !phone ? base : `${base}/${k}`);
@@ -128,6 +137,7 @@ export function Settings() {
         {key === 'agents' && <Keys onConnect={() => setDialog('device')} />}
         {key === 'archive' && <SettingsArchive />}
         {key === 'export' && <Exports />}
+        {key === 'connectors' && <ConnectorsSettings state={connectorsState} />}
       </SettingsFrame>
       {!local && <InviteDialog open={dialog === 'invite'} onOpenChange={(o) => setDialog(o ? 'invite' : null)} />}
       {dialog === 'device' && <ConnectDevice onClose={() => setDialog(null)} />}
@@ -232,6 +242,10 @@ function General({ local }: { local: boolean }) {
           </SettingsRow>
         </SettingsGroup>
       )}
+      {/* Moving this computer's home to a server and back: the desktop app's window only. */}
+      {admin && <SettingsMoveWorkspace />}
+      {/* KRNL Cloud: this Cloud home's plan and billing, or how to have a workspace there. */}
+      {admin && <SettingsCloud workspaceId={w.workspace._id} />}
       <SettingsGroup title="Danger">
         {!local && <LeaveWorkspace />}
         <DeleteWorkspace />
@@ -671,6 +685,7 @@ function Exports() {
   const w = useWorkspace();
   const userId = w.me.userId;
   return (
+    <>
     <SettingsGroup>
       {isAdmin(w) && (
         <ExportRow
@@ -684,6 +699,15 @@ function Exports() {
         <ExportRow target={{ scope: 'personal', userId }} title="Export my data" description="Your profile, History, messages and comments" action="Export my data" />
       )}
     </SettingsGroup>
+    <SettingsList title="Import a workspace export">
+      <p className="mb-3 text-xs text-subtle-foreground">
+        Make a new workspace from a ZIP that Export workspace made, here or on another computer. You become its owner. Everyone else comes in as a former member, and keys, codes, connections and other secrets stay out.
+      </p>
+      <div className="rounded-lg border border-border p-4">
+        <ImportCard />
+      </div>
+    </SettingsList>
+    </>
   );
 }
 
@@ -718,6 +742,9 @@ function Keys({ onConnect }: { onConnect: () => void }) {
   const named = [...(devices ?? []).map((k) => ({ id: k._id, name: k.label, live: !k.revoked })), ...(scoped ?? []).map((k) => ({ id: k._id, name: k.name, live: !k.revoked }))];
   return (
     <>
+      <div className="mb-10 empty:hidden">
+        <LocalRunner />
+      </div>
       <DeviceKeys keys={devices} ticks={ticks((devices ?? []).filter((k) => !k.revoked).map((k) => k._id))} onConnect={onConnect} />
       {owner && <WorkspaceKeys keys={scoped} ticks={ticks((scoped ?? []).filter((k) => !k.revoked).map((k) => k._id))} />}
       <KeysBar chosen={named.filter((k) => k.live && checked.has(k.id))} onClear={clear} />

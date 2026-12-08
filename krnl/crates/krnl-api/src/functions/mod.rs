@@ -28,6 +28,7 @@ mod agent_live;
 mod agent_wakes;
 mod agents;
 mod archive;
+pub(crate) mod attached_files;
 mod board_comments;
 mod board_ops;
 mod boards;
@@ -90,6 +91,7 @@ mod github_issue_links;
 mod github_lib;
 mod github_management;
 mod github_move_in;
+pub(crate) mod github_poll;
 mod github_read;
 mod github_store;
 mod google_sheets;
@@ -130,6 +132,7 @@ mod working_rules;
 #[cfg(test)]
 mod working_rules_tests;
 mod workspace_deletion;
+pub(crate) mod workspace_import;
 pub(crate) mod workspaces;
 
 /// A live agent key by its hash, as the agent API reads it (keys.ts keyFor), for its realtime pass.
@@ -232,6 +235,7 @@ const MODULES: &[Functions] = &[
     agent_live::FUNCTIONS,
     agents::FUNCTIONS,
     archive::FUNCTIONS,
+    attached_files::FUNCTIONS,
     board_comments::FUNCTIONS,
     boards::FUNCTIONS,
     channels::FUNCTIONS,

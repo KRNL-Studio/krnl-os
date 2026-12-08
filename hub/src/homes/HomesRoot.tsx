@@ -18,6 +18,7 @@ import { clientFor, homesEnabled, pageHomes, remoteAuth, type HomeEnv, type Remo
 import { bindHistory, HomesContext, switchHome, useActiveHome, useSwitcherDocked } from './context';
 import { HostBadge } from './HomeBadge';
 import { HomeSwitcher } from './HomeSwitcher';
+import { CloudSignIn } from './CloudSignIn';
 import { LOCAL_HOME, type HomeRegistry } from './registry';
 import { LOCAL_HOME_ID, isRemote, type WorkspaceHome } from './types';
 
@@ -251,7 +252,9 @@ export function HomeGate({
           )}
           {asksToken && (
             <form className="mt-7 grid gap-2 text-left" onSubmit={saveToken}>
-              <Label htmlFor="gate-token">{state.status === 'auth-invalid' ? 'New bearer token' : 'Bearer token'}</Label>
+              <Label htmlFor="gate-token">
+                {state.status === 'auth-invalid' ? 'New bearer token' : 'Bearer token'}
+              </Label>
               <Input
                 id="gate-token"
                 type="password"
@@ -275,6 +278,14 @@ export function HomeGate({
                 {busy ? 'Connecting…' : 'Connect'}
               </Button>
             </form>
+          )}
+          {state.status === 'needs-cloud' && (
+            <div className="mt-6 grid gap-3">
+              <p className="text-base text-muted-foreground" role="status">
+                {state.message}
+              </p>
+              <CloudSignIn registry={registry} env={env} variant="primary" onSignedIn={() => void retry()} />
+            </div>
           )}
           {state.status === 'unsupported' && <p className="mt-6 text-base text-muted-foreground">{state.message}</p>}
           <Button type="button" variant="ghost" className="mt-6" onClick={() => switchHome(registry, LOCAL_HOME_ID)}>

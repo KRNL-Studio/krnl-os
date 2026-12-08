@@ -14,23 +14,20 @@ import { copyText } from '@/lib/clipboard';
 import { RUNNER_UPDATE_REQUIRED } from '../../shared/agents';
 import { RunLimitsDialog, type DevicePolicy } from './DeviceRunLimits';
 import { kitState, LEAD, ONLINE_MS, type Device, type Member } from './model';
+import { kitUpdateCommand, latestKitVersion } from './setupCommand';
 
-const UPDATE_SH = 'curl -fsSL https://os.krnl.studio/agent/update.sh | sh';
-const UPDATE_PS1 = '& ([scriptblock]::Create((irm https://os.krnl.studio/agent/setup.ps1))) -Update';
 const PROJECTS_SH = 'node ~/.atlas/atlas-runner.mjs --projects <folder>';
 const PROJECTS_PS1 = 'node "$env:USERPROFILE\\.atlas\\atlas-runner.mjs" --projects <folder>';
 
-/** The newest agent kit, as published next to the site at deploy (scripts/kit-sign.mjs); null until known. */
+/** The newest agent kit, as published next to the site at deploy (scripts/kit-sign.mjs), or as a core on this
+ *  computer signs the kit it ships (kit-local.json); null until known. */
 function useLatestKit() {
   const [latest, setLatest] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
-    fetch('/agent/kit.json', { cache: 'no-store' })
-      .then((r) => (r.ok ? (r.json() as Promise<{ version?: unknown }>) : null))
-      .then((k) => {
-        if (live && typeof k?.version === 'string') setLatest(k.version);
-      })
-      .catch(() => {});
+    void latestKitVersion(window.location.origin).then((v) => {
+      if (live && v) setLatest(v);
+    });
     return () => {
       live = false;
     };
@@ -61,13 +58,16 @@ function DeviceRow({
   const kit = kitState(s, latest, now, RUNNER_UPDATE_REQUIRED);
   const update = () => void request({ memberId: device.hosts[0].member._id }).catch((e) => toast.error(errorText(e)));
   const windows = s.platform === 'win32';
+  // A device is paired with the KRNL OS whose Agents page lists it: this one, whatever its address.
+  const updateSh = kitUpdateCommand({ origin: window.location.origin, os: 'unix' });
+  const updatePs1 = kitUpdateCommand({ origin: window.location.origin, os: 'windows' });
   const canAsk = canUpdate && kit.behind && (online || kit.updating);
   // A runner this old says nothing of its kit, so it is updated by hand; with no platform either, both commands.
   const manual: MenuItemSpec[] = s.kit
     ? []
     : [
         ...(s.platform !== 'win32'
-          ? [{ id: 'sh', label: 'Copy update command', icon: Copy, onSelect: () => copy(UPDATE_SH, 'Update command') }]
+          ? [{ id: 'sh', label: 'Copy update command', icon: Copy, onSelect: () => copy(updateSh, 'Update command') }]
           : []),
         ...(windows || !s.platform
           ? [
@@ -75,7 +75,7 @@ function DeviceRow({
                 id: 'ps1',
                 label: 'Copy PowerShell update command',
                 icon: Copy,
-                onSelect: () => copy(UPDATE_PS1, 'Update command'),
+                onSelect: () => copy(updatePs1, 'Update command'),
               },
             ]
           : []),

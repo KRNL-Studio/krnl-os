@@ -253,6 +253,23 @@ export class Sidecar {
     return results;
   }
 
+  /**
+   * Starts every stream (of one connector, or of all) once, now, without waiting for it: "Sync now".
+   * A stream already running is not started twice (`withLock`). Returns how many were started.
+   */
+  syncInBackground(connector?: string): number {
+    if (connector !== undefined && !this.connectors.has(connector)) throw new Error('That connector is not running');
+    const streams = this.scheduledStreams().filter((s) => connector === undefined || s.connector === connector);
+    void Promise.allSettled(
+      streams.map((s) =>
+        this.runStream(s.connector, s.stream).catch((e) => {
+          this.logger.log('warn', 'Sync now could not run a stream', { connector: s.connector, stream: s.stream, error: this.redactor.message(e) });
+        }),
+      ),
+    ).then(() => this.afterRuns());
+    return streams.length;
+  }
+
   // ---- webhook events ----
 
   /** Processes every due spooled event, a page at a time; resolves when none is due. */
@@ -485,6 +502,7 @@ export class Sidecar {
         if (n) void this.drainEvents();
         return n;
       },
+      sync: (connector) => this.syncInBackground(connector),
       token,
       redactor: this.redactor,
       logger: this.logger,

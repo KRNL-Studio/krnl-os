@@ -20,3 +20,8 @@ export function countOf(targets: readonly { kind: DeleteTarget['kind'] }[], n = 
   const kinds = new Set(targets.map((t) => t.kind));
   return plural(n, kinds.size === 1 ? NOUN[targets[0].kind] : 'item');
 }
+
+/** The warning before deleting for good. Issues have no archive, so their warning does not offer one. */
+export function cannotUndo(kind: DeleteTarget['kind']) {
+  return kind === 'issue' ? 'This cannot be undone.' : 'This cannot be undone. Archiving can, if you are not sure.';
+}

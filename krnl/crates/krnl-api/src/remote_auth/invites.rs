@@ -243,6 +243,44 @@ fn tables_there(conn: &Connection) -> anyhow::Result<bool> {
     )?)
 }
 
+/// Copy this server's invites and device tokens from `store` into `staged`, a workspace about to take
+/// this database's place (moves.rs): a snapshot leaves them behind, as they belong to the server it came
+/// from, and the server it lands on keeps its own, so every device signed in to it stays signed in.
+/// Answers how many rows were copied.
+pub(crate) fn carry_into(store: &Store, staged: &Connection) -> anyhow::Result<usize> {
+    use krnl_store::rusqlite::types::Value as Cell;
+    const COPIED: [(&str, &str); 2] = [
+        ("remoteInvites", "id, hash, caller, note, created, expires, made_by, made_by_device, of_token"),
+        ("deviceTokens", "id, hash, caller, device, created, last_used, invite, of_token"),
+    ];
+    let rows: Vec<(&str, &str, Vec<Vec<Cell>>)> = store.read(|r| {
+        if !tables_there(r.conn())? {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for (table, columns) in COPIED {
+            let width = columns.split(',').count();
+            let mut stmt = r.conn().prepare(&format!("select {columns} from {table}"))?;
+            let found = stmt
+                .query_map([], |row| (0..width).map(|i| row.get::<_, Cell>(i)).collect::<Result<Vec<_>, _>>())?
+                .collect::<Result<Vec<_>, _>>()?;
+            out.push((table, columns, found));
+        }
+        Ok(out)
+    })?;
+    staged.execute_batch(TABLES)?;
+    let mut copied = 0;
+    for (table, columns, found) in rows {
+        let marks = vec!["?"; columns.split(',').count()].join(", ");
+        let mut insert = staged.prepare(&format!("insert or replace into {table} ({columns}) values ({marks})"))?;
+        for row in found {
+            insert.execute(krnl_store::rusqlite::params_from_iter(row))?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
 impl Invites {
     /// Read the device tokens kept in `store` (`App::install_remote_auth`), making the tables the first
     /// time. A fenced core (`writable` false) only reads what is there.

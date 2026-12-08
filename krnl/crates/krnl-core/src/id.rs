@@ -99,6 +99,8 @@ tables! {
     McpGrants = 10106 => "mcpGrants",
     McpTokens = 10108 => "mcpTokens",
     Members = 10009 => "members",
+    // The files a chat message carries (attachments in chat). The core's own, so numbered from 40000.
+    MessageMedia = 40014 => "messageMedia",
     Messages = 10010 => "messages",
     Notifications = 10011 => "notifications",
     Pairings = 10021 => "pairings",

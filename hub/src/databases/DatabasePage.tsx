@@ -47,7 +47,7 @@ import { mayDeleteForever } from '@/lib/deleteForever';
 import { ViewSkeleton } from './ViewSkeleton';
 import { ViewControls } from './ViewControls';
 import { OptionSelect } from '@/components/OptionSelect';
-import { cellMembers } from './presentation';
+import { cellMembers, emptyStateReplacesView } from './presentation';
 import { sanitizeFilter } from './filterRules';
 import { PropertyEditor } from './PropertyEditor';
 import { ImportExport } from './ImportExport';
@@ -1105,7 +1105,10 @@ export function DatabaseView({
                   Earlier rows
                 </Button>
               )}
-              {rows.metadata && rows.metadata.total === 0 && !newRecord ? (
+              {rows.metadata &&
+              rows.metadata.total === 0 &&
+              !newRecord &&
+              emptyStateReplacesView(view.type, data.database.rowCount === 0) ? (
                 <EmptyView
                   noRows={data.database.rowCount === 0}
                   canEdit={canAdd}
@@ -1180,6 +1183,11 @@ export function DatabaseView({
                       edit={edit}
                       open={(row) => setPeekId(row._id as Id<'databaseRows'>)}
                       upload={upload}
+                      addProperty={
+                        data.canEdit && !embedded && !data.database.conversion
+                          ? () => setAction('new-property')
+                          : undefined
+                      }
                     />
                     {rows.hasMore && (
                       <div className="db-table-footer">

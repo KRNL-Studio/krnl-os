@@ -169,7 +169,7 @@ pub fn sync_relations(table: Table) -> &'static [SyncRelation] {
                 ]
             }
         }
-        Table::IssueMedia | Table::DocMedia | Table::BoardMedia => {
+        Table::IssueMedia | Table::DocMedia | Table::BoardMedia | Table::MessageMedia => {
             const { &[sync_relation("storageId", Table::Storage, Required)] }
         }
         _ => &[],

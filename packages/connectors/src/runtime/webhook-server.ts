@@ -176,6 +176,12 @@ export interface AdminServerOptions {
   setSecret?(connector: string, name: string, value: string): Promise<void>;
   /** When given, `POST /admin/events/replay[?endpoint=id]` requeues failed webhook events. */
   replayEvents?(endpointId?: string): number;
+  /**
+   * When given, `POST /admin/sync[?connector=id]` starts every stream (of that connector) once, in
+   * the background, and answers 202 with how many it started. The caller reads the outcome from
+   * `/admin/status`. Throws for a connector that is not loaded.
+   */
+  sync?(connector?: string): number;
   /** The bearer token every write needs. Writes are refused without one. */
   token?: string;
   redactor: Redactor;
@@ -229,6 +235,17 @@ export function createAdminServer(opts: AdminServerOptions): Server {
           if (!bearerMatches(req, opts.token)) return send(res, 401, { error: 'unauthorized' }, { 'www-authenticate': 'Bearer' });
           const endpoint = new URLSearchParams(query).get('endpoint') ?? undefined;
           return send(res, 200, { replayed: opts.replayEvents(endpoint) });
+        }
+        if (path === '/admin/sync' && opts.sync) {
+          if (req.method !== 'POST') return send(res, 405, { error: 'method_not_allowed' }, { allow: 'POST' });
+          req.resume();
+          if (!bearerMatches(req, opts.token)) return send(res, 401, { error: 'unauthorized' }, { 'www-authenticate': 'Bearer' });
+          const connector = new URLSearchParams(query).get('connector') ?? undefined;
+          try {
+            return send(res, 202, { started: opts.sync(connector) });
+          } catch (e) {
+            return send(res, 404, { error: opts.redactor.message(e) });
+          }
         }
         const m = SECRET_PATH.exec(path);
         if (m && opts.setSecret) {

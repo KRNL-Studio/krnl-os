@@ -32,7 +32,6 @@ import { MenuPopup, MenuSheet, useMenuAsSheet, type MenuItemSpec } from '@/compo
 import { PageSkeleton } from '@/components/ui/skeleton';
 import { mayDeleteForever } from '@/lib/deleteForever';
 import { copyText } from '@/lib/clipboard';
-import { looksLikeId } from '@/lib/ids';
 import { PageHeader } from '@/shell/PageHeader';
 import { NotFound } from '@/shell/NotFound';
 import { homeCrumb } from '@/shell/crumbs';
@@ -42,6 +41,7 @@ import { useSkeletonDelay } from '@/shell/QueryState';
 import { Markdown } from '@/chat/Markdown';
 import { Composer } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
+import { isIdOf } from '@/lib/ids';
 import { branchName } from '../../shared/branchName';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { SummonDialog } from '@/agents/SummonDialog';
@@ -65,6 +65,10 @@ import { PanelBoundary } from '@/shell/PanelBoundary';
 import { DateField } from '@/components/DateField';
 import { cn } from '@/lib/utils';
 import type { Crumb } from '@/components/ui/breadcrumb';
+import { AttachedFiles } from '@/attachments/AttachUI';
+import { issueFiles, removeFromIssue, withFiles } from '@/attachments/files';
+import { useAttachLimits, useFileDrop, useMayRemoveIssueFile, useUploads } from '@/attachments/useUploads';
+import { IssueAttachments } from './IssueAttachments';
 
 /** The agent working on the issue, and whether its claim has lapsed (KOB-14). Ticks, so a claim lapses on screen too. */
 function ClaimState({ claim }: { claim: { by: string; session?: string; lapsesAt: number } }) {
@@ -114,7 +118,8 @@ function IssueDetailView() {
   const { projectId, issueId } = useParams();
   const w = useWorkspace();
   const entry = useProject(projectId);
-  const valid = looksLikeId(issueId);
+  // A mistyped or cut-off link, or an id of another table, is Not found with no call.
+  const valid = isIdOf(issueId, 'issues');
   const data = useQuery(api.issues.get, valid ? { issueId: issueId as Id<'issues'> } : 'skip');
   const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
   const parent = [homeCrumb(w, projectId), { label: 'Issues', to: back }];
@@ -157,6 +162,13 @@ function Loaded({
   const update = useUpdateIssue();
   const comment = useMutation(api.issues.comment);
   const moveIssue = useMutation(api.issueBulk.move);
+  const removeFile = useMutation(removeFromIssue);
+  const mayRemoveFile = useMayRemoveIssueFile();
+  // Files on the issue, where the backend takes them (the core's own; today's backend has none).
+  const limits = useAttachLimits();
+  const files = useQuery(issueFiles, limits ? { issueId: issue._id } : 'skip');
+  const descriptionUploads = useUploads(limits ? { issueId: issue._id } : null, limits);
+  const pasteFiles = useFileDrop(descriptionUploads);
   const navigate = useNavigate();
   const mobile = useIsMobile();
   const [title, setTitle] = useState(issue.title);
@@ -482,11 +494,13 @@ function Loaded({
             <IssueTriage issue={issue} issueKey={data.key} filedBy={data.creator?.name} canEdit={canEdit} />
 
             <div className="mt-3">
+              <IssueAttachments issueId={issue._id} files={files} uploads={descriptionUploads} canEdit={canEdit}>
               {editingDesc ? (
                 <div className="flex flex-col gap-2">
                   <Textarea
                     value={desc}
                     onChange={(e) => setDesc(e.target.value)}
+                    onPaste={pasteFiles.onPaste}
                     rows={10}
                     autoFocus
                     aria-label="Description (Markdown)"
@@ -531,6 +545,7 @@ function Loaded({
                   Add description…
                 </Button>
               ) : null}
+              </IssueAttachments>
             </div>
 
             {mobile && <div className="mt-4 border-y border-border py-2">{properties}</div>}
@@ -628,7 +643,13 @@ function Loaded({
                             </time>
                           </Hint>
                         </div>
-                        <Markdown body={entry.body} names={names} className="text-sm" />
+                        {/* A comment of files alone has no words to show. */}
+                        {entry.body && <Markdown body={entry.body} names={names} className="text-sm" />}
+                        <AttachedFiles
+                          files={(files ?? []).filter((f) => f.activityId === entry._id)}
+                          onRemove={(f) => removeFile({ issueId: issue._id, storageId: f.storageId })}
+                          canRemove={(f) => canComment && mayRemoveFile(f)}
+                        />
                       </div>
                     </li>
                   ),
@@ -640,9 +661,10 @@ function Loaded({
                     allowQuestion={false}
                     projectId={issue.projectId}
                     placeholder="Leave a comment"
-                    onSend={async (body) => {
+                    attach={{ issueId: issue._id }}
+                    onSend={async (body, { files: attached }) => {
                       try {
-                        await comment({ issueId: issue._id, body });
+                        await comment(withFiles({ issueId: issue._id, body }, attached));
                       } catch (e) {
                         toast.error(errorText(e));
                         throw e;
