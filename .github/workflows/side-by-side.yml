@@ -61,16 +61,15 @@ env:
 jobs:
   side-by-side:
     name: side-by-side (G1)
-    # On pull requests it runs only with the side-by-side label: it takes ~20 min of one of the two guest slots.
+    # On pull requests it runs only with the side-by-side label: it takes ~20 min of a Boat VM.
     # The path filter above still skips it when the labelled PR cannot affect the comparison.
     if: >-
       github.event_name != 'pull_request' ||
       (contains(github.event.pull_request.labels.*.name, 'side-by-side') &&
       (github.event.action != 'labeled' || github.event.label.name == 'side-by-side'))
-    # Keep the Ubuntu 24.04 environment for both backends and the comparison.
-    runs-on: [self-hosted, linux, x64, krnl-2404]
-    # The setup hook waits for one of two slots. Allow an hour there and another
-    # hour for the cold build, the comparison and cleanup.
+    # A Boat VM: Ubuntu 24.04, as the guest this used. postgres.sh installs PostgreSQL 17 there.
+    runs-on: boat
+    # The cold build, the comparison and cleanup.
     timeout-minutes: 120
     env:
       ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
@@ -80,7 +79,7 @@ jobs:
           persist-credentials: false
           # Two commits, so the gate can read the list of known differences as it was before.
           fetch-depth: 2
-      - name: Start the guest's PostgreSQL 17
+      - name: Start a private PostgreSQL 17
         working-directory: .
         run: bash .github/ci/postgres.sh start
       - name: Read the Rust version
