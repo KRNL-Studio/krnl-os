@@ -4,6 +4,9 @@ This guide runs `krnl-serve`, the KRNL OS core, on a Linux server you control (a
 DigitalOcean and the like), and connects the desktop app to it. It also moves a workspace from your
 laptop to the server and back, from the command line.
 
+To set the server up with one command instead, see [vps-setup.md](vps-setup.md): `krnl/deploy/vps/setup.sh`
+checks the server, builds the image and starts the core behind Caddy.
+
 [self-hosting.md](self-hosting.md) is about the legacy TypeScript backend behind os.krnl.studio. It
 does not apply here. [fly.md](fly.md) covers the same core on Fly.io.
 
@@ -29,9 +32,10 @@ core that has it open.
 
 ## 1. Build the image
 
-The image builds the UI and the core, from the repository's root. It needs Docker 23 or newer (the
-Dockerfile uses BuildKit features) and about 3 GB of memory. On a small server, build on another
-machine and copy the image over.
+The image builds the UI and the core, from the repository's root. It needs BuildKit and about 3 GB of
+memory and swap. Docker 23 or newer is not enough on Ubuntu's own `docker.io`: install `docker-buildx`
+too, or `docker build` falls back to the legacy builder and stops at the first `RUN --mount`. On a
+small server, build on another machine and copy the image over.
 
 ```sh
 # in the repository's root

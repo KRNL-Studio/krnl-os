@@ -5,6 +5,10 @@
 #
 #   docker build -f krnl/Dockerfile.serve -t krnl-serve .
 #
+# It needs BuildKit (the RUN --mount lines): on Ubuntu's own docker.io, install docker-buildx first, or the
+# legacy builder stops at the first RUN --mount. The build peaks at about 2.6 GB of memory. On a VPS,
+# krnl/deploy/vps/setup.sh checks both, builds, and runs it behind Caddy with Compose (docs/vps-setup.md).
+#
 # The core speaks plain HTTP and must never be reached without TLS: bearer tokens and session cookies
 # would cross the network in clear. Publish its port on the host's loopback only, and put a TLS proxy in
 # front of it (Caddy here; a load balancer that terminates TLS does as well):
