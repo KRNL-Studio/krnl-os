@@ -206,6 +206,19 @@ async fn state(url: &url::Url, bearer: &str) -> Value {
     said
 }
 
+/// Resolves once the core at `url` answers again with no copy waiting to be put in place.
+async fn copy_in_place(url: &url::Url, bearer: &str) {
+    loop {
+        let asked = try_http(url, "GET", "/api/admin/move", Some(bearer), &[], bytes::Bytes::new()).await;
+        if let Ok((200, said)) = asked {
+            if said["pending"] == false && said["busy"] == false {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn summary(url: &url::Url, bearer: &str) -> Value {
     let (status, said) = http(url, "GET", "/api/admin/move/summary", Some(bearer), None).await;
     assert_eq!(status, 200, "{said}");
@@ -594,6 +607,11 @@ async fn a_server_that_cannot_be_checked_keeps_the_laptop_paused() {
         }
     };
     tokio::time::timeout(Duration::from_secs(60), reached).await.expect("the move reaches the step");
+    // The server puts the copy in place on its own once it has it. A kill in the middle of that swap
+    // leaves an interrupted install, which the store rightly refuses to open, so wait until it is done.
+    tokio::time::timeout(Duration::from_secs(60), copy_in_place(&p.server.url, &p.device))
+        .await
+        .expect("the server puts the copy in place");
     p.server.child.kill().unwrap();
     p.server.child.wait().unwrap();
     assert!(mover.cancel());
