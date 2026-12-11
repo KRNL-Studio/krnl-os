@@ -737,9 +737,9 @@ async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 
 /// The realtime socket. A pass, not the launch token, says what it may hear, so an agent kit with a
 /// pass for its key's workspace (`realtime_token`) listens here as the UI does.
-/// Upgrades are bounded: at most `MAX_SOCKETS` open, and on a hosted core `MAX_SOCKETS_PER_ADDRESS` from
-/// one address and none past `SOCKET_AUTH_DEADLINE` without a good pass. None are taken once the core is
-/// shutting down.
+/// Upgrades are bounded: at most `MAX_SOCKETS` open, each message at most `realtime::MAX_MESSAGE`, and on a
+/// hosted core `MAX_SOCKETS_PER_ADDRESS` from one address and none past `SOCKET_AUTH_DEADLINE` without a
+/// good pass. None are taken once the core is shutting down.
 async fn websocket(
     State(app): State<Arc<App>>,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
@@ -758,6 +758,9 @@ async fn websocket(
     };
     let vsn = realtime::Vsn::of_query(query.as_deref());
     let deadline = hosted.then(|| app.sockets.auth_deadline());
+    // Clients only send passes, heartbeats and small presence beats. Without a cap the library
+    // takes a 64 MiB message, which is then parsed whole, before any pass is checked.
+    let ws = ws.max_message_size(realtime::MAX_MESSAGE).max_frame_size(realtime::MAX_MESSAGE);
     ws.on_upgrade(move |socket| async move {
         // The place taken above is held for the socket's life (an upgrade that fails gives it back).
         let _slot = slot;
