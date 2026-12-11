@@ -1185,6 +1185,30 @@ async fn the_sign_in_page_lets_its_own_form_name_its_origin_and_forms_from_elsew
     assert!(cookie_pair(&got, "__Host-krnl_session").is_some());
 }
 
+/// On a core whose public address is https, the same host over plain http is another origin: a form there
+/// (one injected into a plain-http answer on the way) signs no one in. Without a public address, or with an
+/// http one, the core may be reached over http, and its own page there still signs in.
+#[tokio::test]
+async fn a_sign_in_from_plain_http_is_refused_on_an_https_core() {
+    let sign_in = |app: Arc<App>, origin: &'static str| async move {
+        let headers = [FORM, ("origin", origin), ("sec-fetch-site", "same-origin")];
+        raw(&app, Method::POST, "/auth/sign-in", &headers, &format!("token={ALICE}")).await.0
+    };
+    let auth = || RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap();
+    let (_https_dir, https) = hosted_app("origin-https", auth(), |app| {
+        app.set_public_origin(crate::storage::parse_public_origin("https://krnl.example.com").unwrap())
+    });
+    assert_eq!(sign_in(https.clone(), "http://krnl.example.com").await, StatusCode::FORBIDDEN);
+    assert_eq!(sign_in(https.clone(), "https://krnl.example.com").await, StatusCode::SEE_OTHER);
+
+    let (_http_dir, http) = hosted_app("origin-http", auth(), |app| {
+        app.set_public_origin(crate::storage::parse_public_origin("http://krnl.example.com").unwrap())
+    });
+    assert_eq!(sign_in(http, "http://krnl.example.com").await, StatusCode::SEE_OTHER);
+    let (_none_dir, none) = hosted_app("origin-none", auth(), |_| {});
+    assert_eq!(sign_in(none, "http://krnl.example.com").await, StatusCode::SEE_OTHER);
+}
+
 #[tokio::test]
 async fn a_session_never_outlives_the_sign_in_it_was_made_from() {
     let k = keys();
