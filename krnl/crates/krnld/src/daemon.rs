@@ -100,7 +100,14 @@ impl Daemon {
             Ok(id) if !id.trim().is_empty() => id.trim().to_string(),
             _ => {
                 let id = format!("m_{}", uuid::Uuid::now_v7().simple());
-                fs::write(&id_file, &id)?;
+                // Synced before it takes the name, so a power cut cannot leave an empty file and a
+                // new machine id on the next start.
+                let tmp = state.join("machine-id.tmp");
+                let mut file = fs::File::create(&tmp)?;
+                std::io::Write::write_all(&mut file, id.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(&tmp, &id_file)?;
                 id
             }
         };
@@ -120,10 +127,20 @@ impl Daemon {
             work: AtomicUsize::new(0),
             work_ended: Notify::new(),
         });
+        let cutoff = now_ms() - KEEP_ENDED_MS;
         for entry in fs::read_dir(&daemon.sessions_dir)? {
             let dir = entry?.path();
-            if let Some(s) = Session::load(dir, daemon.changes.clone()) {
+            if let Some(s) = Session::load(dir.clone(), daemon.changes.clone()) {
                 daemon.sessions().insert(s.id.clone(), s);
+            } else if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+                && last_touched_ms(&dir).is_some_and(|t| t < cutoff)
+            {
+                // A folder that does not load (a spawn cut short, a session file lost in a crash)
+                // is never listed, so `sweep` never sees it. It goes once it is as old as an ended
+                // session is kept, output and all.
+                if let Err(e) = fs::remove_dir_all(&dir) {
+                    tracing::warn!(dir = %dir.display(), "could not remove a session folder that does not load: {e}");
+                }
             }
         }
         daemon.sweep();
@@ -303,6 +320,17 @@ impl Daemon {
     fn key(&self) -> u64 {
         self.next_key.fetch_add(1, Ordering::Relaxed)
     }
+}
+
+/// When a session folder or anything directly in it last changed, in milliseconds since 1970.
+fn last_touched_ms(dir: &Path) -> Option<i64> {
+    let ms =
+        |m: fs::Metadata| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as i64);
+    let mut newest = ms(fs::symlink_metadata(dir).ok()?)?;
+    for entry in fs::read_dir(dir).ok()? {
+        newest = newest.max(ms(entry.ok()?.metadata().ok()?)?);
+    }
+    Some(newest)
 }
 
 fn hostname() -> String {
