@@ -130,6 +130,28 @@ struct Message {
     reply_to: &'static str,
 }
 
+#[derive(Serialize)]
+struct OperatorMessage<'a> {
+    from: &'a str,
+    to: [&'a str; 1],
+    subject: &'a str,
+    text: &'a str,
+    html: String,
+}
+
+/// Send one plain notice to the operator, not a customer. Nothing is queued: the caller keeps its own
+/// state and calls again with the same `key` until it is accepted, so Resend sends it once.
+pub(crate) async fn send_operator(sender: &Resend, key: &str, to: &str, subject: &str, text: &str) -> Result<()> {
+    use resend::Sender as _;
+    let html = format!("<pre>{}</pre>", crate::escape_html(text));
+    let payload = serde_json::to_string(&OperatorMessage { from: &sender.from, to: [to], subject, text, html })?;
+    sender.send(key, payload).await.map_err(|error| match error {
+        resend::SendError::Http(status) => anyhow::anyhow!("Resend answered {}", status.as_u16()),
+        resend::SendError::NotConnected => anyhow::anyhow!("Resend could not be reached"),
+        resend::SendError::Transport => anyhow::anyhow!("the request to Resend failed"),
+    })
+}
+
 fn date(seconds: i64) -> Result<String> {
     Ok(Timestamp::from_second(seconds)?.strftime("%d %B %Y at %H:%M:%S UTC").to_string())
 }

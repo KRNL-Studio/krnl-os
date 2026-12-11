@@ -411,6 +411,15 @@ Ages and Unix timestamps are in seconds.
 | `operator_review_required` | The workspace has a provisioning review or an open billing review. |
 | `control_db_backup_stale` | Operations backup is configured and the newest verified control backup is more than 30 minutes old or missing. |
 
+Set `KRNL_CLOUD_ALERT_EMAIL` to an operator address to have these alerts emailed through Resend,
+which also needs `KRNL_CLOUD_RESEND_API_KEY`. The control plane checks every minute. It sends one
+email when the list of alerts changes, a reminder every 24 hours while the same list stays open,
+and one when the last alert clears. It records what it sent in the control database, so a restart
+neither repeats a notice nor misses one. A send that Resend refuses is retried on the next check
+with the same idempotency key. Without the address, or without Resend, nothing is emailed and the
+alerts stay readable from the route above and `ops-status`. Usage alerts depend on telemetry, so
+`volume_high` is emailed only while workspaces report it.
+
 ### Control database backup and restore drill
 
 Supply the four required S3 settings together. Partial configuration fails startup.

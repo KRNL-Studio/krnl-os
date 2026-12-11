@@ -248,6 +248,7 @@ impl Dashboard {
             billing.pin_environment(&db)?;
         }
         ops.start_backup_worker(&config.database)?;
+        ops.start_alert_worker(&db)?;
         Ok(Self {
             db,
             ops,
