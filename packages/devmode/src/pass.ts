@@ -42,6 +42,9 @@ export interface PassCheck {
   site: string;
 }
 
+/** How far ahead of this app's clock KRNL OS's may be when it signs a pass. */
+const MAX_CLOCK_AHEAD_SECONDS = 60;
+
 /** A pass id is a random UUID; this only keeps a stored one from being unbounded. */
 const MAX_JTI_LENGTH = 200;
 
@@ -69,6 +72,9 @@ export function passVerifier(check: PassCheck): (token: string) => Promise<Pass 
     if (typeof payload.aud !== 'string' || !origins.includes(payload.aud)) return null;
     if (typeof payload.jti !== 'string' || payload.jti === '' || payload.jti.length > MAX_JTI_LENGTH) return null;
     if (payload.exp! - payload.iat! > MAX_PASS_SECONDS) return null;
+    // A pass is signed when it is asked for. One that says it was signed later than now (beyond
+    // a minute of clock difference) could stay good far longer than MAX_PASS_SECONDS from now.
+    if (payload.iat! > Date.now() / 1000 + MAX_CLOCK_AHEAD_SECONDS) return null;
     return { member: payload.sub!, site: check.site, origin: payload.aud, jti: payload.jti, expiresAt: new Date(payload.exp! * 1000) };
   };
 }
