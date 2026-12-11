@@ -753,7 +753,18 @@ pub async fn listen(daemon: Arc<Daemon>, socket: &Path) -> anyhow::Result<()> {
     });
     let me = crate::paths::uid();
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            // Out of file descriptors, or a caller that gave up before it was accepted: that one
+            // connection fails, and krnld (with every session it runs) goes on. A short wait lets
+            // descriptors free up instead of trying again at once in a tight loop.
+            Err(e) if accept_can_wait(&e) => {
+                tracing::warn!("could not accept a connection, trying again shortly: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         match stream.peer_cred() {
             Ok(cred) if cred.uid() == me => {
                 tokio::spawn(serve_connection(daemon.clone(), stream));
@@ -762,4 +773,14 @@ pub async fn listen(daemon: Arc<Daemon>, socket: &Path) -> anyhow::Result<()> {
             Err(e) => tracing::warn!("refused a connection whose owner could not be read: {e}"),
         }
     }
+}
+
+/// Whether a failed accept is about the one connection or a passing shortage, not the socket:
+/// krnld then keeps listening rather than stopping and taking its sessions with it.
+#[cfg(unix)]
+fn accept_can_wait(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(e.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted)
+        || e.raw_os_error()
+            .is_some_and(|n| [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM, libc::EPROTO].contains(&n))
 }

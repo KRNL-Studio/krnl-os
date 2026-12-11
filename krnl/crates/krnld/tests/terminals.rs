@@ -539,3 +539,60 @@ async fn a_retiring_krnld_starts_no_session_until_the_viewer_that_asked_hangs_up
         ada.request(json!({ "t": "end", "session": s })).await.unwrap();
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn krnld_serve_keeps_running_when_it_runs_out_of_file_descriptors() {
+    use std::os::unix::process::CommandExt;
+
+    let root = common::temp_dir("fd-limit");
+    let dirs = krnld::paths::Dirs::under(&root);
+    let mut serve = std::process::Command::new(env!("CARGO_BIN_EXE_krnld"));
+    serve.arg("serve").arg("--dir").arg(&root).stderr(std::process::Stdio::null());
+    // SAFETY: setrlimit is async-signal-safe, and nothing else runs in the child before exec.
+    unsafe {
+        serve.pre_exec(|| {
+            let limit = libc::rlimit { rlim_cur: 48, rlim_max: 48 };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let mut serving = Serving(serve.spawn().unwrap());
+    let viewer = || Viewer { name: "ada".into(), device: "test".into() };
+    let reach = || async {
+        loop {
+            if let Ok(c) = Client::connect(&dirs.socket, viewer(), "krnld-tests").await {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    drop(timeout(Duration::from_secs(20), reach()).await.expect("krnld serve started"));
+
+    // More connections than krnld has descriptors for: accepting the later ones fails.
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        if let Ok(Ok(s)) = timeout(Duration::from_secs(2), tokio::net::UnixStream::connect(&dirs.socket)).await {
+            held.push(s);
+        }
+    }
+    // Wait until krnld has used every descriptor it may have (or has stopped), then let go.
+    let fds = std::path::PathBuf::from(format!("/proc/{}/fd", serving.0.id()));
+    let full = async {
+        while serving.0.try_wait().unwrap().is_none() && std::fs::read_dir(&fds).map_or(0, |d| d.count()) < 48 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), full).await.expect("krnld took connections until it ran out");
+    drop(held);
+
+    let c = timeout(Duration::from_secs(20), reach()).await.expect("krnld serve still answers");
+    assert!(serving.0.try_wait().unwrap().is_none(), "krnld serve stopped");
+    let listed = c.request(json!({ "t": "sessions" })).await.unwrap();
+    assert!(listed["sessions"].is_array());
+    drop(c);
+    common::remove_soon(&root);
+}
