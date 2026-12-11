@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Unlink } from 'lucide-react';
 import { OptionSelect } from '@/components/OptionSelect';
 import { Button } from '@/components/ui/button';
@@ -14,8 +14,26 @@ function explain(b: BrokenBinding): string {
   return `The ${b.role.toLowerCase()} property was deleted from ${where}.`;
 }
 
-function RepairRow({ binding, onRepair }: { binding: BrokenBinding; onRepair?: (repair: BindingRepair) => void }) {
+/** A repair may return its save, so the card can hold the button until it ends. */
+type OnRepair = (repair: BindingRepair) => void | Promise<unknown>;
+
+function RepairRow({ binding, onRepair }: { binding: BrokenBinding; onRepair?: OnRepair }) {
   const [choice, setChoice] = useState(binding.replacements[0]?.propertyId ?? '');
+  // A second click while the first save runs would send the same page version again, which the server refuses.
+  const saving = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const run = (repair: BindingRepair) => {
+    if (!onRepair || saving.current) return;
+    saving.current = true;
+    setBusy(true);
+    void Promise.resolve()
+      .then(() => onRepair(repair))
+      .catch(() => {})
+      .finally(() => {
+        saving.current = false;
+        setBusy(false);
+      });
+  };
   const effectiveChoice = binding.replacements.some((r) => r.propertyId === choice)
     ? choice
     : (binding.replacements[0]?.propertyId ?? '');
@@ -34,11 +52,16 @@ function RepairRow({ binding, onRepair }: { binding: BrokenBinding; onRepair?: (
             className="w-48"
             value={effectiveChoice}
             onChange={setChoice}
-            disabled={!onRepair}
+            disabled={!onRepair || busy}
             options={binding.replacements.map((r) => ({ value: r.propertyId, label: r.name }))}
           />
           {canRepair && (
-            <Button size="sm" variant="secondary" onClick={() => onRepair({ blockId: binding.blockId, path: binding.path, propertyId: effectiveChoice })}>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => run({ blockId: binding.blockId, path: binding.path, propertyId: effectiveChoice })}
+            >
               Use this property
             </Button>
           )}
@@ -64,7 +87,7 @@ export function RepairBindingCard({
 }: {
   broken: BrokenBinding[];
   title?: string;
-  onRepair?: (repair: BindingRepair) => void;
+  onRepair?: OnRepair;
   /** An optional binding: the block still renders below. */
   inline?: boolean;
 }) {

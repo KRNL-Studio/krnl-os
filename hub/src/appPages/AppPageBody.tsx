@@ -85,7 +85,7 @@ export function AppPageBody({ page, blockId }: { page: AppPage; blockId?: string
       if (!checked.ok) return;
       const spec = repairBinding(checked.value, fix);
       if (!spec) return void toast.error('That property cannot go there.');
-      update({ pageId: page._id, expectedVersion: version, spec }).then(
+      return update({ pageId: page._id, expectedVersion: version, spec }).then(
         () => toast.success('Binding repaired'),
         (e) => toast.error(errorText(e)),
       );
