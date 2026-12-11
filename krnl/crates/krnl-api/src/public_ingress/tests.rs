@@ -373,12 +373,12 @@ async fn sixteen_slots_and_controller_deadline_bound_in_flight_requests() {
         }
     });
     let mut streams = Vec::new();
-    for _ in 0..CONCURRENT {
+    for slot in 0..CONCURRENT {
         let mut stream = UnixStream::connect(ingress.socket_path()).await.unwrap();
-        stream
-            .write_all(format!("{}\r\n", start_request("GET", &format!("{FORM_PREFIX}{TOKEN}"))).as_bytes())
-            .await
-            .unwrap();
+        // Spread over addresses: one address may hold only PER_ADDRESS_IN_FLIGHT of the slots.
+        let request = start_request("GET", &format!("{FORM_PREFIX}{TOKEN}"))
+            .replace("192.0.2.1", &format!("198.51.100.{}", slot / PER_ADDRESS_IN_FLIGHT));
+        stream.write_all(format!("{request}\r\n").as_bytes()).await.unwrap();
         entering.recv().await.unwrap();
         streams.push(stream);
     }
@@ -390,4 +390,52 @@ async fn sixteen_slots_and_controller_deadline_bound_in_flight_requests() {
     for stream in streams {
         assert_status(&read_answer(stream).await, 504);
     }
+}
+
+#[tokio::test]
+async fn one_address_holds_only_its_share_of_the_slots() {
+    let directory = Directory::new();
+    let (entered, mut entering) = mpsc::unbounded_channel();
+    let world = World::new("public-ingress");
+    let ingress = fake(&directory, &world, move |_, _| {
+        let entered = entered.clone();
+        async move {
+            entered.send(()).unwrap();
+            std::future::pending::<Response>().await
+        }
+    });
+    // Slow requests from one address (192.0.2.1) stop at its share, not at the global sixteen.
+    let mut streams = Vec::new();
+    for _ in 0..PER_ADDRESS_IN_FLIGHT {
+        let mut stream = UnixStream::connect(ingress.socket_path()).await.unwrap();
+        let request = start_request("GET", &format!("{FORM_PREFIX}{TOKEN}"));
+        stream.write_all(format!("{request}\r\n").as_bytes()).await.unwrap();
+        entering.recv().await.unwrap();
+        streams.push(stream);
+    }
+    let answer = connector(&ingress, "GET", TOKEN, "192.0.2.1", "").await;
+    assert_eq!(answer.0, 429);
+    assert_eq!(answer.1[header::RETRY_AFTER], "1");
+    // Another visitor still gets through to the controller.
+    let mut other = UnixStream::connect(ingress.socket_path()).await.unwrap();
+    let request = start_request("GET", &format!("{FORM_PREFIX}{TOKEN}")).replace("192.0.2.1", "192.0.2.2");
+    other.write_all(format!("{request}\r\n").as_bytes()).await.unwrap();
+    entering.recv().await.unwrap();
+    drop((streams, other));
+}
+
+#[test]
+fn an_ipv6_slash_64_shares_one_budget() {
+    let now = Instant::now();
+    let mut limiter = Rate::default();
+    for host in 1..=PER_ADDRESS {
+        let ip: IpAddr = format!("2001:db8::{host:x}").parse().unwrap();
+        limiter.admit(now, budget_key(ip)).unwrap();
+    }
+    let same_64: IpAddr = "2001:db8::ffff:1".parse().unwrap();
+    assert!(limiter.admit(now, budget_key(same_64)).is_err());
+    let next_64: IpAddr = "2001:db8:0:1::1".parse().unwrap();
+    assert_eq!(limiter.admit(now, budget_key(next_64)), Ok(()));
+    let v4: IpAddr = "192.0.2.1".parse().unwrap();
+    assert_eq!(budget_key(v4), v4);
 }

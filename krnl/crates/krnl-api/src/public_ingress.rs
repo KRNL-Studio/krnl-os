@@ -38,6 +38,8 @@ const MINUTE: Duration = Duration::from_secs(60);
 const PER_ADDRESS: usize = 120;
 const PER_HOSTNAME: usize = 600;
 const CONCURRENT: usize = 16;
+/// Requests one address may have in flight at once, so one client cannot hold every slot.
+const PER_ADDRESS_IN_FLIGHT: usize = 4;
 const SOCKET_NAME: &str = "public.sock";
 
 struct Publication {
@@ -57,6 +59,46 @@ struct Admitted {
     deadline: Instant,
     live: AtomicBool,
     _permit: OwnedSemaphorePermit,
+    _slot: AddressSlot,
+}
+
+/// One of an address's in-flight requests. Dropping it frees the slot.
+struct AddressSlot {
+    in_flight: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    key: IpAddr,
+}
+
+impl AddressSlot {
+    fn take(in_flight: &Arc<Mutex<HashMap<IpAddr, usize>>>, key: IpAddr) -> Option<Self> {
+        let mut map = in_flight.lock().unwrap();
+        let count = map.entry(key).or_default();
+        if *count >= PER_ADDRESS_IN_FLIGHT {
+            return None;
+        }
+        *count += 1;
+        Some(Self { in_flight: in_flight.clone(), key })
+    }
+}
+
+impl Drop for AddressSlot {
+    fn drop(&mut self) {
+        let mut map = self.in_flight.lock().unwrap();
+        if let Some(count) = map.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The key one client's budgets are kept under. One IPv6 host is usually handed a whole /64, so
+/// its addresses share one budget; an IPv4 address keeps its own.
+fn budget_key(client: IpAddr) -> IpAddr {
+    match client {
+        IpAddr::V4(_) => client,
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+    }
 }
 
 /// Identity and authority set by the ingress after validating the trusted connector request.
@@ -152,6 +194,7 @@ impl PublicIngress {
             profile: receiver,
             limit: Mutex::default(),
             active: Arc::new(Semaphore::new(CONCURRENT)),
+            in_flight: Arc::default(),
         });
         let task = tokio::spawn(serve(listener, uid, ingress, dispatch));
         Ok(Self { socket, task, publication, profile })
@@ -320,6 +363,7 @@ struct Ingress {
     profile: watch::Receiver<Option<Arc<Profile>>>,
     limit: Mutex<Rate>,
     active: Arc<Semaphore>,
+    in_flight: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
 impl Ingress {
@@ -376,10 +420,14 @@ impl Ingress {
         let Some(current) = profile.borrow_and_update().clone() else {
             return unavailable();
         };
+        let key = budget_key(client);
+        let Some(slot) = AddressSlot::take(&self.in_flight, key) else {
+            return reply(StatusCode::TOO_MANY_REQUESTS, Some(1));
+        };
         let Ok(permit) = self.active.clone().try_acquire_owned() else {
             return reply(StatusCode::TOO_MANY_REQUESTS, Some(1));
         };
-        if let Err(after) = self.limit.lock().unwrap().admit(Instant::now(), client) {
+        if let Err(after) = self.limit.lock().unwrap().admit(Instant::now(), key) {
             return reply(StatusCode::TOO_MANY_REQUESTS, Some(after));
         }
         let content_type = request.headers_mut().remove(header::CONTENT_TYPE);
@@ -389,8 +437,13 @@ impl Ingress {
             request.headers_mut().insert(header::CONTENT_TYPE, content_type);
         }
 
-        let admit =
-            Arc::new(Admitted { profile: current.clone(), live: AtomicBool::new(true), deadline, _permit: permit });
+        let admit = Arc::new(Admitted {
+            profile: current.clone(),
+            live: AtomicBool::new(true),
+            deadline,
+            _permit: permit,
+            _slot: slot,
+        });
         let _cancel = CancelOnDrop(admit.clone());
         let context = RequestContext { admit, client };
         let body = std::mem::take(request.body_mut());
