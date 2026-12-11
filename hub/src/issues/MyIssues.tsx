@@ -11,13 +11,16 @@ import { QueryState } from '@/shell/QueryState';
 import { markColour } from '@/shell/projectColour';
 import { useWorkspace } from '@/shell/workspace';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { DueLabel, PriorityIcon, STATUS, STATUSES, StatusIcon, type Status } from './meta';
+import { DueLabel, PriorityIcon, STATUS, STATUSES, StatusIcon, isClosed, type Status } from './meta';
 
 type Row = FunctionReturnType<typeof api.issues.mine>[number];
 
+/** Open work furthest along first, then done, then cancelled. */
+const MINE_ORDER: Status[] = [...STATUSES.filter((s) => !isClosed(s)).reverse(), 'done', 'canceled'];
+
 /** Rows grouped by status, open work first; inside a group, the nearest due date, then the highest priority. */
 export function groupMine(rows: Row[]): { status: Status; rows: Row[] }[] {
-  const order = [...STATUSES].reverse();
+  const order = MINE_ORDER;
   return order
     .map((status) => ({
       status,
@@ -93,7 +96,9 @@ export function MyIssues() {
                             </span>
                           )
                         }
-                        trailing={[r.issue.dueDate ? <DueLabel date={r.issue.dueDate} /> : null]}
+                        trailing={[
+                          r.issue.dueDate ? <DueLabel date={r.issue.dueDate} status={r.issue.status} /> : null,
+                        ]}
                       />
                     ))),
               ])}
