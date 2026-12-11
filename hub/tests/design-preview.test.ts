@@ -122,6 +122,8 @@ describe('the preview client reads live, as the real one does', () => {
     expect(first.error).toBeNull();
     expect(client.current('users:me', {}).value).toBe(first.value);
     stop();
+    // A board reads where pictures live from the client's transport; without one the board page crashed.
+    expect((useConvex() as unknown as { transport: { remote: boolean } }).transport.remote).toBe(false);
   });
 });
 

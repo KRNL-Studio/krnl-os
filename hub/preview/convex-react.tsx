@@ -78,6 +78,8 @@ const previewClient = {
     failing.clear();
     window.dispatchEvent(new Event('atlas-preview-update'));
   },
+  // The preview talks to no home: same-origin, as the hosted app is (BoardPage reads this for picture links).
+  transport: { remote: false, origin: '' },
   // The real client's live reads (src/backend/client.ts), which useOptionalQuery and useIssueKeys call directly.
   subscribe: (_name: string, _args: Any, onChange: () => void) => subscribe(onChange),
   current: (name: string, args: Any) =>
