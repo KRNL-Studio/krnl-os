@@ -120,11 +120,24 @@ function sameOrigin(req: Request) {
 
 /** Only a path on this site, so the return address can never send someone elsewhere. Nothing under /api/ is
  *  allowed but the one address that finishes a hand-off to what changed? or what's true?, spelt exactly. */
+/** The base a return path is read against, as a browser will read it. It is never shown or opened. */
+const RETURN_BASE = 'https://return.krnl.invalid';
+
 export function safeReturn(raw: string | null) {
   if (raw === SSO_RESUME_PATH) return raw;
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\') || raw.startsWith('/api/'))
+  // Browsers read a backslash as a slash and drop tabs and line breaks, so `/\evil.example` and
+  // `/<tab>/evil.example` both lead to another site. Refuse them and every other space or control character.
+  // eslint-disable-next-line no-control-regex
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || /[\\\s\u0000-\u001f\u007f]/.test(raw)) return '/';
+  let url: URL;
+  try {
+    url = new URL(raw.slice(0, 2000), RETURN_BASE);
+  } catch {
     return '/';
-  return raw.slice(0, 2000);
+  }
+  // Read the way a browser reads it, `/w/../api/auth/signout` is under /api/ too.
+  if (url.origin !== RETURN_BASE || url.pathname.toLowerCase().startsWith('/api/')) return '/';
+  return url.pathname + url.search + url.hash;
 }
 
 /** A string field of a JSON body, or empty. */
