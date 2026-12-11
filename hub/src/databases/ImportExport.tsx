@@ -34,6 +34,8 @@ const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A problem the dialog words itself: a column left unmapped, or an import it stopped watching. */
 class ImportProblem extends Error {}
+/** A problem this sheet found itself says what to do; anything else is the server's message or a retry. */
+const problemText = (error: unknown) => (error instanceof ImportProblem ? error.message : errorText(error));
 
 function importChunks(records: string[][]): [number, string[][]][] {
   const chunks: [number, string[][]][] = [];
@@ -281,11 +283,11 @@ export function ImportExport({
     reset();
     setFileName(file.name);
     try {
-      if (file.size > 100 * 1024 * 1024) throw new Error('CSV files must be 100 MB or smaller.');
+      if (file.size > 100 * 1024 * 1024) throw new ImportProblem('CSV files must be 100 MB or smaller.');
       const text = await file.text();
       if (readId === csvReadId.current) prepare(text);
     } catch (error) {
-      if (readId === csvReadId.current) setNotice(errorText(error));
+      if (readId === csvReadId.current) setNotice(problemText(error));
     }
   };
   const fetchSheet = async (tabsOnly: boolean) => {
@@ -299,11 +301,11 @@ export function ImportExport({
         setSheetNote(result.note ?? '');
       } else {
         const result = await loadSheet({ databaseId: database._id, link: sheetLink, tab: tab || undefined });
-        if (result.csv === undefined) throw new Error('Google returned no CSV. Try again.');
+        if (result.csv === undefined) throw new ImportProblem('Google returned no CSV. Try again.');
         prepare(result.csv);
       }
     } catch (error) {
-      setNotice(errorText(error));
+      setNotice(problemText(error));
     } finally {
       setFetching(false);
     }
@@ -332,7 +334,7 @@ export function ImportExport({
         toast.success(`${plural(step.added + step.updated, 'row')} imported`);
       }
     } catch (error) {
-      setNotice(error instanceof ImportProblem ? error.message : errorText(error));
+      setNotice(problemText(error));
     } finally {
       setBusy(false);
     }
@@ -388,7 +390,7 @@ export function ImportExport({
         toast.success(`${plural(ended.added + ended.updated, 'row')} imported`);
       }
     } catch (error) {
-      setNotice(error instanceof ImportProblem ? error.message : errorText(error));
+      setNotice(problemText(error));
       // Rows that never all arrived are of no use, and would hold up the next import.
       if (sending) void cancel({ importId: sending }).catch(() => undefined);
     } finally {
@@ -453,7 +455,7 @@ export function ImportExport({
             )
               selected.push(id as typeof database._id);
           }
-          if (selected.length > 50) throw new Error('Export at most 50 related databases together.');
+          if (selected.length > 50) throw new ImportProblem('Export at most 50 related databases together.');
         }
       const archives: unknown[] = [];
       for (const exportDatabaseId of selected) {
@@ -510,7 +512,7 @@ export function ImportExport({
         'json',
       );
     } catch (error) {
-      toast.error(errorText(error));
+      toast.error(problemText(error));
     } finally {
       setExporting(undefined);
     }
@@ -759,7 +761,8 @@ export function ImportExport({
                                     );
                                     setMapping(mapping.map((p, j) => (j === i ? next : p)));
                                   } catch (error) {
-                                    setNotice(errorText(error));
+                                    // Its only failure is a plain message about the column (too many options for a select).
+                                    setNotice(error instanceof Error ? error.message : errorText(error));
                                   }
                                 }}
                                 options={(
