@@ -164,7 +164,8 @@ function Loaded({ page }: { page: AppPage }) {
   );
 }
 
-function PageTitle({
+/** The page's name in its header. Enter or leaving the field saves it; Escape puts the saved name back. */
+export function PageTitle({
   title,
   readOnly,
   onRename,
@@ -175,6 +176,8 @@ function PageTitle({
 }) {
   const [draft, setDraft] = useState(title);
   const editing = useRef(false);
+  // Escape blurs the field before React has re-rendered, so the blur still sees the typed draft: this says not to save it.
+  const cancelled = useRef(false);
   useEffect(() => {
     if (!editing.current) setDraft(title);
   }, [title]);
@@ -193,12 +196,17 @@ function PageTitle({
       onKeyDown={(e) => {
         if (e.key === 'Enter' && !composing(e)) e.currentTarget.blur();
         if (e.key === 'Escape') {
+          cancelled.current = true;
           setDraft(title);
           e.currentTarget.blur();
         }
       }}
       onBlur={() => {
         editing.current = false;
+        if (cancelled.current) {
+          cancelled.current = false;
+          return setDraft(title);
+        }
         const next = draft.trim();
         if (!next || next === title) return setDraft(title);
         onRename(next).catch((e) => {
