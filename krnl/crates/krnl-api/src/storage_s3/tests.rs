@@ -151,6 +151,18 @@ pub(crate) struct Mock {
     bad_signatures: usize,
     /// Answer the next this many requests with a 503, as a store that is down does.
     pub fail_next: usize,
+    /// Answer the next this many multipart part uploads with a 503, everything else as usual.
+    pub fail_parts: usize,
+    /// Complete the next multipart upload, then answer the completion with a 500, as when the answer
+    /// is lost on its way back.
+    pub lose_completion: bool,
+    /// Multipart uploads (key, id) that the next this many multipart listings name, whether or not
+    /// they were aborted, as a store whose listing never catches up does.
+    pub ghost_uploads: (Vec<(String, String)>, usize),
+    /// Answer every listing page after the first with the token it was asked for.
+    pub repeat_token: bool,
+    /// Object keys whose deletes are answered with a 503.
+    pub fail_deletes_of: Vec<String>,
     /// Answer multipart completions 200 with an error document in the body.
     pub complete_with_error: bool,
     /// Change a byte of the completed object while preserving its length.
@@ -286,6 +298,20 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
         return s3_error(StatusCode::SERVICE_UNAVAILABLE, "SlowDown");
     }
     let param = |name: &str| query.split('&').find_map(|p| p.strip_prefix(&format!("{name}="))).map(percent_decode);
+    if parts.uri.path() == format!("/{bucket}")
+        && method == "GET"
+        && query.split('&').any(|p| p == "uploads=" || p == "uploads")
+    {
+        let mut xml = String::from("<?xml version=\"1.0\"?><ListMultipartUploadsResult>");
+        if mock.ghost_uploads.1 > 0 {
+            mock.ghost_uploads.1 -= 1;
+            for (key, id) in &mock.ghost_uploads.0 {
+                xml.push_str(&format!("<Upload><Key>{}</Key><UploadId>{id}</UploadId></Upload>", xml_escape(key)));
+            }
+        }
+        xml.push_str("<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>");
+        return (StatusCode::OK, xml).into_response();
+    }
     if parts.uri.path() == format!("/{bucket}") && method == "GET" && param("list-type").as_deref() == Some("2") {
         let prefix = param("prefix").unwrap_or_default();
         let mut keys: Vec<(&String, &Vec<u8>)> = mock.objects.iter().filter(|(k, _)| k.starts_with(&prefix)).collect();
@@ -301,10 +327,11 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
         }
         xml.push_str(&format!("<IsTruncated>{more}</IsTruncated>"));
         if more {
-            xml.push_str(&format!(
-                "<NextContinuationToken>{}</NextContinuationToken>",
-                xml_escape(page.last().unwrap().0)
-            ));
+            let token = match after.as_deref() {
+                Some(asked) if mock.repeat_token => asked.to_owned(),
+                _ => page.last().unwrap().0.clone(),
+            };
+            xml.push_str(&format!("<NextContinuationToken>{}</NextContinuationToken>", xml_escape(&token)));
         }
         xml.push_str("</ListBucketResult>");
         return (StatusCode::OK, xml).into_response();
@@ -313,6 +340,9 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
         return s3_error(StatusCode::NOT_FOUND, "NoSuchBucket");
     };
     let key = percent_decode(key);
+    if method == "DELETE" && param("uploadId").is_none() && mock.fail_deletes_of.contains(&key) {
+        return s3_error(StatusCode::SERVICE_UNAVAILABLE, "SlowDown");
+    }
     match (
         method.as_str(),
         param("uploadId"),
@@ -329,6 +359,10 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
                 .into_response()
         }
         ("PUT", Some(id), Some(n), _) => {
+            if mock.fail_parts > 0 {
+                mock.fail_parts -= 1;
+                return s3_error(StatusCode::SERVICE_UNAVAILABLE, "SlowDown");
+            }
             let Some(parts) = mock.uploads.get_mut(&id) else { return s3_error(StatusCode::NOT_FOUND, "NoSuchUpload") };
             let n: u32 = n.parse().unwrap();
             parts.insert(n, body);
@@ -352,6 +386,9 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
                 *whole.first_mut().unwrap() ^= 1;
             }
             mock.objects.insert(key, whole);
+            if std::mem::take(&mut mock.lose_completion) {
+                return s3_error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError");
+            }
             (
                 StatusCode::OK,
                 "<CompleteMultipartUploadResult><Key>k</Key><ETag>&quot;whole-etag&quot;</ETag></CompleteMultipartUploadResult>",
@@ -1315,3 +1352,5 @@ async fn a_multipart_upload_whose_abort_failed_is_never_overwritten_by_a_retry()
     assert!(s3.state.lock().unwrap().uploads.is_empty(), "an upload was left open in the bucket");
     assert_eq!(s3.object(&object).unwrap(), bytes);
 }
+
+// ----- Round 6: parts sent again, listings that do not end, and deletes that hold up the rest -----
