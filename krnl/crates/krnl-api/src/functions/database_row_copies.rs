@@ -34,57 +34,76 @@ pub(crate) fn duplicate_rows_for(
         else {
             return Ok(Some("it has gone, or it is archived".into()));
         };
-        let mut values = Map::new();
-        let mut files = Map::new();
-        for p in properties(&database) {
-            let key = field(p, "id").as_str().unwrap_or_default();
-            if automatic(field(p, "type")) {
-                continue;
-            }
-            if let Some(value) = row.get("values").and_then(|v| v.get(key)) {
-                if field(p, "type") == "files" {
-                    files.insert(key.into(), value.clone());
-                } else {
-                    values.insert(key.into(), value.clone());
-                }
-            }
-        }
-        let added = add_for(
-            ctx,
-            w,
-            me,
-            database_id,
-            &json!([values]),
-            AddRows { key_property: None, batch_id: Some(batch_id.clone()), template: Some(""), actor_id: None },
-        )?;
-        let copy = added["ids"][0].as_str().expect("one added row");
-        if let Some(parent) = row.get("parentId").and_then(Value::as_str).filter(|p| !p.is_empty()) {
-            set_parent_for(ctx, w, me, database_id, copy, Some(parent), &batch_id)?;
-        }
-        if let Some(page) = row.get("pageId").and_then(Value::as_str).filter(|p| !p.is_empty()) {
-            let copied = copy_template_page(ctx, w, me, database_id, copy, page)?;
-            let mut kept = Map::new();
-            for (p, list) in files {
-                let list: Vec<_> = list
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|f| f.as_str().and_then(|f| copied.get(f)))
-                    .cloned()
-                    .collect();
-                kept.insert(p, json!(list));
-            }
-            let now = w.get(Table::DatabaseRows, copy)?.expect("copy");
-            let mut values = now.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
-            values.extend(kept);
-            w.patch(Table::DatabaseRows, copy, fields(json!({"values": values})))?;
-        }
-        ids.push(copy.to_owned());
+        // A refusal part way (no such parent, too many attachments on its page, a full quota while its
+        // files copy) comes after the copy was added. Each copy is its own savepoint, so a skipped row
+        // leaves no half-made copy behind, as each_once promises.
+        let copy = w
+            .sync_atomic(|| Ok(copy_row(ctx, w, me, &database, database_id, &batch_id, &row)?))
+            .map_err(crate::rpc::app_error)?;
+        ids.push(copy);
         Ok(None)
     })?;
     result["ids"] = json!(ids);
     result["batchId"] = json!(batch_id);
     Ok(result)
+}
+
+/// One copy of `row`: its values, its parent and its page with the page's files. The copy's id.
+fn copy_row(
+    ctx: &Ctx,
+    w: &Write,
+    me: &Doc,
+    database: &Value,
+    database_id: &str,
+    batch_id: &str,
+    row: &Doc,
+) -> AppResult<String> {
+    let mut values = Map::new();
+    let mut files = Map::new();
+    for p in properties(database) {
+        let key = field(p, "id").as_str().unwrap_or_default();
+        if automatic(field(p, "type")) {
+            continue;
+        }
+        if let Some(value) = row.get("values").and_then(|v| v.get(key)) {
+            if field(p, "type") == "files" {
+                files.insert(key.into(), value.clone());
+            } else {
+                values.insert(key.into(), value.clone());
+            }
+        }
+    }
+    let added = add_for(
+        ctx,
+        w,
+        me,
+        database_id,
+        &json!([values]),
+        AddRows { key_property: None, batch_id: Some(batch_id.to_owned()), template: Some(""), actor_id: None },
+    )?;
+    let copy = added["ids"][0].as_str().expect("one added row");
+    if let Some(parent) = row.get("parentId").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+        set_parent_for(ctx, w, me, database_id, copy, Some(parent), batch_id)?;
+    }
+    if let Some(page) = row.get("pageId").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+        let copied = copy_template_page(ctx, w, me, database_id, copy, page)?;
+        let mut kept = Map::new();
+        for (p, list) in files {
+            let list: Vec<_> = list
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str().and_then(|f| copied.get(f)))
+                .cloned()
+                .collect();
+            kept.insert(p, json!(list));
+        }
+        let now = w.get(Table::DatabaseRows, copy)?.expect("copy");
+        let mut values = now.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
+        values.extend(kept);
+        w.patch(Table::DatabaseRows, copy, fields(json!({"values": values})))?;
+    }
+    Ok(copy.to_owned())
 }
 
 #[derive(Deserialize)]
