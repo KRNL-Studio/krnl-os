@@ -207,6 +207,10 @@ pub(crate) struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::admitting(Admission::Invite)
+    }
+
+    fn admitting(admission: Admission) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("control.db");
         let workos = Arc::new(FakeWorkos::new());
@@ -226,6 +230,7 @@ impl Harness {
             billing: None,
             email_sender: None,
             cookie_key: Zeroizing::new([3; 32]),
+            admission,
         };
         let state = Arc::new(Dashboard::new(config).unwrap());
         let app = dashboard_router(state.clone());
@@ -1036,6 +1041,7 @@ async fn simultaneous_reservations_across_connections_have_one_winner() {
                     conn,
                     digest,
                     invite,
+                    Admission::Invite,
                     NewWorkspace { display_name: "Name".into(), slug: "the-slug".into(), plan: Plan::Team, seats: 2 },
                 )
             })
@@ -1118,7 +1124,7 @@ async fn concurrent_reservations_obey_the_hold_cap_and_keep_the_rejected_invite_
             };
             db.run(move |conn| {
                 barrier.wait();
-                Ok((invite, db::reserve_workspace(conn, digest, invite, workspace)?))
+                Ok((invite, db::reserve_workspace(conn, digest, invite, Admission::Invite, workspace)?))
             })
             .await
             .unwrap()
@@ -1146,6 +1152,7 @@ async fn concurrent_reservations_obey_the_hold_cap_and_keep_the_rejected_invite_
             &mut conn,
             digest,
             denied[0],
+            Admission::Invite,
             NewWorkspace { display_name: "Name".into(), slug: "after-expiry".into(), plan: Plan::Solo, seats: 1 },
         )
         .unwrap(),
@@ -1169,7 +1176,7 @@ async fn owner_and_global_rate_limits_are_atomic_across_connections() {
             async move {
                 db.run(move |conn| {
                     barrier.wait();
-                    db::record_workspace_attempt(conn, digest, invite, || at)
+                    db::record_workspace_attempt(conn, digest, invite, Admission::Invite, || at)
                 })
                 .await
                 .unwrap()
@@ -1188,7 +1195,7 @@ async fn owner_and_global_rate_limits_are_atomic_across_connections() {
     let mut conn = h.conn();
     for _ in 1..db::OWNER_ATTEMPTS {
         assert!(matches!(
-            db::record_workspace_attempt(&mut conn, alice, invite, || at).unwrap(),
+            db::record_workspace_attempt(&mut conn, alice, invite, Admission::Invite, || at).unwrap(),
             WorkspaceAttempt::Allowed
         ));
     }
@@ -1205,7 +1212,8 @@ async fn owner_and_global_rate_limits_are_atomic_across_connections() {
     }
     race(alice, bob).await;
     assert!(matches!(
-        db::record_workspace_attempt(&mut conn, alice, invite, || at + db::ATTEMPT_WINDOW_SECS).unwrap(),
+        db::record_workspace_attempt(&mut conn, alice, invite, Admission::Invite, || at + db::ATTEMPT_WINDOW_SECS)
+            .unwrap(),
         WorkspaceAttempt::Allowed
     ));
     assert_eq!(reservation_counts(&conn), (0, 0, 6, 0));
@@ -1503,4 +1511,111 @@ fn freshness_checks_signed_auth_time() {
     assert!(require_fresh_sign_in(Some(699), 1000, window).is_err());
     assert!(require_fresh_sign_in(Some(1001), 1000, window).is_err());
     assert!(require_fresh_sign_in(None, 1000, window).is_err());
+}
+
+#[tokio::test]
+async fn open_sign_up_lets_a_verified_owner_reserve_without_an_invite() {
+    let h = Harness::admitting(Admission::Open);
+    let landing = read_body(h.request(get_request("/", None)).await).await;
+    assert!(landing.contains(r#"<a href="/signup">Create an account</a>"#), "{landing}");
+    assert!(!landing.contains(INVITE_ONLY));
+
+    let cookie = h.signin("user_alice").await;
+    let page = h.dashboard(&cookie).await;
+    assert!(page.contains("Reserve a workspace"), "{page}");
+    let fields = [("display_name", "Alice workspace"), ("slug", "alice"), ("plan", "solo"), ("seats", "1")];
+    let response = h.request(form_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), &fields)).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let conn = h.conn();
+    // A workspace and its hold, with no invite behind it and none used up.
+    assert_eq!(reservation_counts(&conn), (1, 1, 3, 0));
+    let invite: Option<String> =
+        conn.query_row("SELECT invite_id FROM slug_reservations", [], |row| row.get(0)).unwrap();
+    assert_eq!(invite, None);
+    assert!(h.dashboard(&cookie).await.contains("Alice workspace"));
+}
+
+#[tokio::test]
+async fn open_sign_up_still_uses_a_valid_invite_and_refuses_a_malformed_one() {
+    let h = Harness::admitting(Admission::Open);
+    let cookie = h.signin("user_alice").await;
+    let page = h.dashboard(&cookie).await;
+    let conn = h.conn();
+    let mut payload = solo("Name", "malformed");
+    payload["invite"] = json!("not-an-invite");
+    let response = h.request(post_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), payload)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(reservation_counts(&conn).0, 0);
+
+    create(&h, &cookie, csrf(&page), solo("Name", "with-invite")).await;
+    let invite: Option<String> =
+        conn.query_row("SELECT invite_id FROM slug_reservations", [], |row| row.get(0)).unwrap();
+    assert!(invite.is_some());
+    assert_eq!(reservation_counts(&conn).3, 1);
+}
+
+#[tokio::test]
+async fn open_sign_up_needs_a_verified_email() {
+    let h = Harness::admitting(Admission::Open);
+    let mut profile = FakeWorkos::profile("user_alice");
+    profile["email_verified"] = json!(false);
+    let cookie = h.signin_as("user_alice", profile).await;
+    let page = h.dashboard(&cookie).await;
+    assert!(!page.contains("Reserve a workspace"));
+    assert!(page.contains(VERIFY_EMAIL), "{page}");
+    let conn = h.conn();
+    let counts = reservation_counts(&conn);
+    let response =
+        h.request(post_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), solo("Name", "unverified"))).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(reservation_counts(&conn), counts);
+}
+
+#[tokio::test]
+async fn open_sign_up_stops_at_the_global_cap_on_unpaid_holds() {
+    let h = Harness::admitting(Admission::Open);
+    h.signin("user_bob").await;
+    let conn = h.conn();
+    // Fill the cap with someone else's unpaid holds made without an invite.
+    let owner: String = conn.query_row("SELECT id FROM accounts", [], |row| row.get(0)).unwrap();
+    let cookie = h.signin("user_alice").await;
+    let page = h.dashboard(&cookie).await;
+    for n in 0..db::MAX_OPEN_HOLDS {
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO workspaces
+                 (id, owner_id, display_name, plan, seats, region, billing_state, access_state, observed_state, generation, created_at)
+             VALUES (?1, ?2, 'Held', 'solo', 1, 'sin', 'unbilled', 'pending_checkout', 'unprovisioned', 1, ?3)",
+            params![id, owner, now()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO slug_reservations (slug, workspace_id, expires_at) VALUES (?1, ?2, ?3)",
+            params![format!("held-{n}"), id, now() + db::RESERVATION_SECS],
+        )
+        .unwrap();
+    }
+    let counts = reservation_counts(&conn);
+    let response =
+        h.request(post_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), solo("Name", "one-more"))).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reservation_counts(&conn), counts);
+    // An invite is not held back by the cap.
+    create(&h, &cookie, csrf(&page), solo("Name", "invited")).await;
+}
+
+#[test]
+fn sign_up_is_invite_only_unless_set_to_open() {
+    let pairs = startup_config();
+    let with = |value: Option<&'static str>| {
+        let get = |name: &str| match (name, value) {
+            ("KRNL_CLOUD_SIGNUP", value) => value.map(str::to_owned),
+            _ => pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone()),
+        };
+        Config::read(get).map(|config| config.admission)
+    };
+    assert_eq!(with(None).unwrap(), Admission::Invite);
+    assert_eq!(with(Some("invite")).unwrap(), Admission::Invite);
+    assert_eq!(with(Some("open")).unwrap(), Admission::Open);
+    assert!(with(Some("Open")).is_err());
 }
