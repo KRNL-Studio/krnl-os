@@ -18,8 +18,18 @@ pub(crate) const TOO_MANY: &str = "Too many requests. Wait a moment and try agai
 /// Each caller's window and the calls counted in it, and the limit, read once.
 #[derive(Default)]
 pub(crate) struct RpcLimit {
-    callers: Mutex<HashMap<String, (f64, u64)>>,
+    callers: Mutex<Callers>,
     pub(crate) ceiling: std::sync::OnceLock<u64>,
+}
+
+/// Each caller's window start and count, and when callers were last forgotten.
+#[derive(Default)]
+struct Callers {
+    counts: HashMap<String, (f64, u64)>,
+    /// When the last purge ran; `None` before the first.
+    purged_at: Option<f64>,
+    /// Purges run, for tests.
+    purges: u64,
 }
 
 fn hash(s: &str) -> String {
@@ -48,12 +58,17 @@ impl RpcLimit {
     /// TS: rpcLimit.ts:17 takeRpcCalls
     pub(crate) fn take(&self, caller: &str, calls: u64, now: f64, limit: u64) -> Result<(), u64> {
         let window = (now / WINDOW_MS).floor() * WINDOW_MS;
-        let mut callers = self.callers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.callers.lock().unwrap_or_else(|e| e.into_inner());
+        let callers = &mut *guard;
         // Forget callers not seen for an hour. TS: rpcLimit.ts:43 purgeRpcCalls, run by the jobs sweep.
-        if callers.len() >= 1024 {
-            callers.retain(|_, (from, _)| *from >= now - 60.0 * WINDOW_MS);
+        // At most once a minute: a scan of every caller on every call, under the one lock each
+        // request takes, made a busy hosted core's calls quadratic once it had 1024 callers.
+        if callers.counts.len() >= 1024 && callers.purged_at.is_none_or(|at| now - at >= WINDOW_MS) {
+            callers.counts.retain(|_, (from, _)| *from >= now - 60.0 * WINDOW_MS);
+            callers.purged_at = Some(now);
+            callers.purges += 1;
         }
-        let entry = callers.entry(caller.to_owned()).or_insert((window, 0));
+        let entry = callers.counts.entry(caller.to_owned()).or_insert((window, 0));
         *entry = if entry.0 == window { (window, entry.1.saturating_add(calls)) } else { (window, calls) };
         if entry.1 <= limit {
             return Ok(());
@@ -94,6 +109,21 @@ mod tests {
             assert_eq!(limit.take(&format!("ip:{i}"), 1, t, 5), Ok(()));
         }
         assert_eq!(limit.take("ip:late", 1, t + 61.0 * WINDOW_MS, 5), Ok(()));
-        assert_eq!(limit.callers.lock().unwrap().len(), 1);
+        assert_eq!(limit.callers.lock().unwrap().counts.len(), 1);
+    }
+
+    #[test]
+    fn many_callers_are_purged_at_most_once_a_minute() {
+        let limit = RpcLimit::default();
+        let t = 1_800_000_000_000.0;
+        for i in 0..1100 {
+            assert_eq!(limit.take(&format!("ip:{i}"), 1, t + i as f64, 5), Ok(()));
+        }
+        assert_eq!(limit.callers.lock().unwrap().purges, 1);
+        assert_eq!(limit.take("ip:next", 1, t + WINDOW_MS + 2_000.0, 5), Ok(()));
+        assert_eq!(limit.callers.lock().unwrap().purges, 2);
+        // Counts are still kept between purges.
+        assert_eq!(limit.take("ip:5", 5, t + WINDOW_MS + 3_000.0, 5), Ok(()));
+        assert_eq!(limit.take("ip:5", 1, t + WINDOW_MS + 4_000.0, 5), Err(56));
     }
 }
