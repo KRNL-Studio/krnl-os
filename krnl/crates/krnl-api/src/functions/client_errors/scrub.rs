@@ -369,12 +369,12 @@ mod tests {
         assert_eq!(clean_route(""), "");
     }
 
-    /// Cases today's code made (tools/scrub-cases.mjs): each comes out of the port the same.
     #[test]
     fn a_huge_message_is_scrubbed_in_one_pass() {
         // Each shape kept every scan reading the rest of a long run again from each of its
         // characters: a few hundred thousand of them took minutes, inside the write that keeps the
-        // report. Now they take one pass. (On the code before, this test was still running after five minutes.)
+        // report. Now they take one pass. (On the code before, this test was still running after
+        // five minutes.)
         let n = 400_000;
         let shapes = [
             "a".repeat(n),
@@ -397,6 +397,7 @@ mod tests {
         assert_eq!(clean_message("long.name.no.at a@b.co"), "long.name.no.at [email]");
     }
 
+    /// Cases today's code made (tools/scrub-cases.mjs): each comes out of the port the same.
     #[test]
     fn every_case_from_today_s_code_comes_out_the_same() {
         let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("scrub_cases.json")).unwrap();
