@@ -110,8 +110,12 @@ function usePaginatedQueryImpl(ref: any, args: any, options: { initialNumItems: 
   const client = useConvex();
   const name = nameOf(ref);
   const key = argsKey(args);
-  const [pages, setPages] = useState<Page[]>([{ cursor: null, numItems: options.initialNumItems }]);
-  useEffect(() => setPages([{ cursor: null, numItems: options.initialNumItems }]), [key]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The pages belong to one set of arguments. When the arguments change they start again from the first page in the
+  // same render: reset in an effect, the render before it subscribed every old page's cursor with the new arguments.
+  const [loaded, setLoaded] = useState<{ key: string; pages: Page[] }>(() => ({ key, pages: [{ cursor: null, numItems: options.initialNumItems }] }));
+  if (loaded.key !== key) setLoaded({ key, pages: [{ cursor: null, numItems: options.initialNumItems }] });
+  const pages = loaded.key === key ? loaded.pages : [{ cursor: null, numItems: options.initialNumItems }];
+  const setPages = useCallback((update: (ps: Page[]) => Page[]) => setLoaded((l) => ({ key: l.key, pages: update(l.pages) })), []);
   const pageArgs = useMemo(
     () => (key === 'skip' ? [] : pages.map((p) => ({ ...args, paginationOpts: { numItems: p.numItems, cursor: p.cursor, ...(p.endCursor ? { endCursor: p.endCursor } : {}) } }))),
     [key, pages], // eslint-disable-line react-hooks/exhaustive-deps
@@ -165,7 +169,7 @@ function usePaginatedQueryImpl(ref: any, args: any, options: { initialNumItems: 
         return [...copy, { cursor: lastPage.continueCursor, numItems }];
       });
     },
-    [lastShown],
+    [lastShown, setPages],
   );
   return { results, status, isLoading: status === 'LoadingFirstPage' || status === 'LoadingMore', loadMore };
 }
