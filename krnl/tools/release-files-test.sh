@@ -20,7 +20,11 @@
 #      header checksum, a signature algorithm the updaters don't read, not gzipped; a platform
 #      missing; another version's archive among them. And krnld-archive.mjs, which the release's
 #      runs use, writes out the krnld it finds, runnable;
-#   3. the desktop app's packages, laid out with app.json, and one signed for another version refused.
+#   3. the desktop app's packages, laid out with app.json, and one signed for another version refused;
+#   4. the install script krnld-assets.mjs writes (krnld-install.sh filled in), run on this machine from
+#      the laid-out files: it installs krnld, checking the signature when minisign is there and the
+#      SHA-256 alone when it is not, and refuses a changed archive or another key's signature without
+#      touching the krnld already installed.
 set -euo pipefail
 
 [ $# -eq 1 ] || { echo "usage: release-files-test.sh DIR" >&2; exit 2; }
@@ -83,7 +87,15 @@ for (const [platform, target] of Object.entries(want)) {
   if (!readFileSync(`${out}/${name}`).length) problems.push(`${name} missing`);
 }
 const files = readdirSync(out).sort();
-if (files.length !== 9) problems.push(`files ${files}`);
+if (files.length !== 10) problems.push(`files ${files}`);
+const script = readFileSync(`${out}/install.sh`, 'utf8');
+const { createHash } = require('node:crypto');
+for (const target of Object.values(want)) {
+  const sum = createHash('sha256').update(readFileSync(`${out}/krnld-${version}-${target}.tar.gz`)).digest('hex');
+  if (!script.includes(`target=${target} sum='${sum}'`)) problems.push(`install.sh does not pin ${target}'s SHA-256`);
+}
+if (/@[A-Za-z0-9_-]+@/.test(script)) problems.push('install.sh has a value left unfilled');
+if (!script.includes(`VERSION='${version}'`) || !script.includes(`BASE='${base}'`)) problems.push('install.sh names another release');
 if (problems.length) { console.error(problems.join('\n')); process.exit(1); }
 JS
 then pass "krnld's four archives are laid out, and krnld.json names each with its signature"
@@ -153,6 +165,55 @@ rm -rf "$work/out"
 if app_assets > "$work/app-refused.txt" 2>&1; then fail "an app package signed for another version: laid out"
 elif grep -qF "is signed for version 0.4.1, not $version" "$work/app-refused.txt" && [ ! -e "$work/out" ]; then pass "an app package signed for another version: $(cat "$work/app-refused.txt")"
 else fail "an app package signed for another version: said $(cat "$work/app-refused.txt")"
+fi
+
+# 4. The install script, from krnld's laid-out files, on this machine (Linux or a Mac, either arch).
+rm -rf "$work/out"
+assets "$work/good" > /dev/null
+install_krnld() { # FROM [PATH]: install from FROM into $work/bin, the script read from stdin as `curl | sh` does,
+  # with what it says in $work/install.txt
+  KRNLD_INSTALL_FROM=$1 KRNLD_INSTALL_DIR="$work/bin" PATH=${2:-$PATH} sh < "$work/out/install.sh" > "$work/install.txt" 2>&1
+}
+# A PATH with this machine's tools but no minisign, taken from the system folders rather than PATH,
+# which can hold wrappers.
+mkdir -p "$work/no-minisign"
+for t in sh uname mktemp rm cp mv mkdir chmod cut tar gzip sed tr grep cat base64 sha256sum shasum openssl; do
+  for d in /usr/local/bin /opt/homebrew/bin /usr/bin /bin; do
+    if [ -x "$d/$t" ]; then ln -sf "$d/$t" "$work/no-minisign/$t"; break; fi
+  done
+done
+if command -v minisign > /dev/null 2>&1; then
+  if install_krnld "$work/out" && grep -qF "signed by KRNL's release key for $version" "$work/install.txt" \
+    && [ "$("$work/bin/krnld" version)" = "krnld $version" ]; then pass "install.sh installs krnld, its SHA-256 and signature checked"
+  else cat "$work/install.txt" >&2; fail "install.sh installs krnld with minisign"
+  fi
+  cp -R "$work/out" "$work/other-signed"
+  for f in "$work/other-signed"/*.tar.gz; do sign other "$version" "$f"; done
+  printf 'old krnld' > "$work/bin/krnld"
+  if install_krnld "$work/other-signed"; then fail "install.sh with another key's signature: installed"
+  elif grep -qF "is not signed by KRNL's release key" "$work/install.txt" && [ "$(cat "$work/bin/krnld")" = 'old krnld' ]; then pass "install.sh refuses another key's signature and leaves the installed krnld"
+  else cat "$work/install.txt" >&2; fail "install.sh with another key's signature"
+  fi
+  cp -R "$work/out" "$work/other-version"
+  for f in "$work/other-version"/*.tar.gz; do sign pinned 0.4.1 "$f"; done
+  if install_krnld "$work/other-version"; then fail "install.sh with a signature for another version: installed"
+  elif grep -qF "signature is not for" "$work/install.txt"; then pass "install.sh refuses a signature for another version"
+  else cat "$work/install.txt" >&2; fail "install.sh with a signature for another version"
+  fi
+else
+  echo "skip  install.sh's signature check: minisign is not installed here"
+fi
+rm -rf "$work/bin"
+if install_krnld "$work/out" "$work/no-minisign" && grep -qF "Checked: SHA-256 (install minisign" "$work/install.txt" \
+  && [ "$("$work/bin/krnld" version)" = "krnld $version" ]; then pass "install.sh without minisign installs krnld, its SHA-256 checked"
+else cat "$work/install.txt" >&2; fail "install.sh without minisign"
+fi
+cp -R "$work/out" "$work/changed"
+for f in "$work/changed"/*.tar.gz; do extra=" # changed" pack "$f" krnld; done
+printf 'old krnld' > "$work/bin/krnld"
+if install_krnld "$work/changed" "$work/no-minisign"; then fail "install.sh with a changed archive: installed"
+elif grep -qF "is not the file this release published" "$work/install.txt" && [ "$(cat "$work/bin/krnld")" = 'old krnld' ]; then pass "install.sh refuses a changed archive and leaves the installed krnld"
+else cat "$work/install.txt" >&2; fail "install.sh with a changed archive"
 fi
 
 [ "$failures" = 0 ] || { echo "$failures failed" >&2; exit 1; }

@@ -8,8 +8,8 @@ terminals, so a person can watch it, and it serves a run's KRNL OS tools itself 
 hooks). On macOS and Linux, use krnld. The kit is not removed yet, because removing it would break people:
 
 - Windows has no krnld build, so the kit is still the only way to run agents there.
-- krnld has no published release or install script yet (see What the release workflow must do), so a machine
-  without the desktop app or `krnld install --ssh` cannot get krnld.
+- No krnld release has been published yet, so a machine without the desktop app or `krnld install --ssh`
+  cannot get krnld. Each release will carry an install script (see Installing krnld).
 - An interactive Claude Code or Codex session that a person starts themselves (not a run) still reaches KRNL
   OS through the kit's MCP server and hooks that `atlas-setup` wires in.
 
@@ -119,8 +119,34 @@ yet. To bundle it:
 
 Connect a device shows `krnld pair <address> <code> && krnld service install --runner` first, for a Mac or Linux
 machine that has krnld. No krnld release has been published yet (`updates/krnld.json` in the releases
-repository is a 404), so there is no one-line download: `krnld install --ssh <machine>` copies it from a machine
-that has it. Once `krnld-release.yml` publishes a release, a signed install script can be added.
+repository is a 404), so there is no one-line download yet: `krnld install --ssh <machine>` copies it from a
+machine that has it.
+
+## Installing krnld
+
+Each krnld release carries `install.sh` beside its archives, so on a Mac or Linux machine:
+
+```sh
+curl -fsSL https://github.com/KRNL-Studio/krnl-os-releases/releases/download/krnld-v<version>/install.sh | sh
+```
+
+The address names the version, because krnld releases are never the releases repository's "latest" (that is the
+desktop app). `krnl/tools/krnld-assets.mjs` writes the script from `krnl/tools/krnld-install.sh` when it lays out
+the release, filling in that release's version, its address, the SHA-256 of each archive and the release key.
+The script:
+
+1. picks the archive for the machine (Linux or macOS, x86-64 or ARM) and downloads it over HTTPS only;
+2. refuses it unless its SHA-256 is the one written into the script, so it trusts exactly what the archive
+   download trusts, GitHub over HTTPS;
+3. if `minisign` is installed, also checks the archive's `.sig` against KRNL's release key (`0D5AD7D70F58B556`)
+   and that the signature names this archive and version, and refuses it otherwise. Without minisign it says it
+   checked the SHA-256 only;
+4. runs the new krnld and checks it says `krnld <version>`, then puts it in `~/.local/bin` (or
+   `KRNLD_INSTALL_DIR`), replacing any krnld there only once all of this has passed;
+5. prints the next step: `krnld pair <address> <code> && krnld service install --runner`.
+
+`KRNLD_INSTALL_FROM=<folder>` installs from a folder holding the release's files instead of downloading, which
+is how `krnl/tools/release-files-test.sh` runs it.
 
 ## What is not done
 
