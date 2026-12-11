@@ -198,6 +198,7 @@ impl Fixture {
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let config = [
             ("KRNL_CLOUD_DB_PATH", dir.path().join("billing.db").to_str().unwrap().into()),
+            ("KRNL_CLOUD_INIT", "1".into()),
             ("KRNL_CLOUD_DB_KEY_HEX", "12".repeat(32)),
             ("KRNL_CLOUD_COOKIE_KEY_HEX", "34".repeat(32)),
             ("KRNL_CLOUD_BASE_DOMAIN", "krnlcloud.test".into()),

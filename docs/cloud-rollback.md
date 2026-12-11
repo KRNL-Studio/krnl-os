@@ -134,9 +134,9 @@ As for the pilot in [docs/fly.md](fly.md#restoring-production-for-real):
 5. `fly deploy --config fly.cloud.toml --ha=false`, check that `fly machine list --config fly.cloud.toml`
    shows the new volume attached, run the smoke check, and commit the `fly.cloud.toml` change.
 
-A machine that starts on an empty volume creates a new, empty control database and answers
-"Workspace not found." for every workspace. If that happens, the right volume is not attached: stop
-and attach it, do not invite anyone or reserve anything on the empty one.
+A machine that starts on an empty volume stops with "refusing to start: there is no control
+database". That means the right volume is not attached: attach it. Do not set `KRNL_CLOUD_INIT` to
+get past it, which would make a new, empty control database there.
 
 ## The core image for new workspaces
 

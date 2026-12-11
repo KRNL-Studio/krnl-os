@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use axum::body::HttpBody;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -67,6 +67,8 @@ pub struct Config {
     provisioning: Option<Arc<provisioning::Worker>>,
     email_sender: Option<email::Resend>,
     cookie_key: Zeroizing<[u8; 32]>,
+    /// `KRNL_CLOUD_INIT=1`: the first start, which may make a new, empty control database.
+    init: bool,
 }
 
 impl Config {
@@ -115,6 +117,7 @@ impl Config {
             provisioning: None,
             email_sender: email::Resend::read(&get),
             cookie_key,
+            init: read_init(&get)?,
         })
     }
 
@@ -178,6 +181,31 @@ impl DatabaseConfig {
 
     fn open(&self) -> Result<ControlDb> {
         ControlDb::open(&self.path, &self.key)
+    }
+
+    /// Refuses a missing or empty control database unless `init` says this is the first start. A
+    /// machine started on a fresh or unmounted volume would otherwise serve an empty control plane:
+    /// every workspace host would answer "Workspace not found." and sign-ins would make new accounts.
+    fn check_existing(&self, init: bool) -> Result<()> {
+        let new = krnl_keys::database_is_new(&self.path)?;
+        ensure!(
+            !new || init,
+            "refusing to start: there is no control database at {path}. KRNL Cloud does not make an empty one \
+             on its own. If the volume should hold it, check it is mounted there, or put a verified backup from \
+             the operations bucket at that path (docs/cloud-rollback.md). For the very first start only, set \
+             KRNL_CLOUD_INIT=1, and unset it once the control plane is running",
+            path = self.path.display()
+        );
+        Ok(())
+    }
+}
+
+/// `KRNL_CLOUD_INIT`: 1 on the first start only, otherwise unset.
+fn read_init(get: impl Fn(&str) -> Option<String>) -> Result<bool> {
+    match get("KRNL_CLOUD_INIT").as_deref() {
+        None => Ok(false),
+        Some("1") => Ok(true),
+        Some(_) => bail!("KRNL_CLOUD_INIT must be 1 on the first start, or unset"),
     }
 }
 
@@ -243,6 +271,7 @@ impl Dashboard {
         let refresh_key = derive("krnl-cloud refresh/v1");
         let gateway_key = derive("krnl-cloud gateway/v1");
         let mut ops = ops::Operations::new(ops::Config::from_env()?);
+        config.database.check_existing(config.init)?;
         let db = config.database.open()?;
         if let Some(billing) = &config.billing {
             billing.pin_environment(&db)?;

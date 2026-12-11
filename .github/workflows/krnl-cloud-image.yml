@@ -89,17 +89,25 @@ jobs:
       - name: Start it with throwaway settings
         run: |
           # Every value here is a placeholder made for this run. None reaches WorkOS, Fly or R2.
+          settings=(
+            -e KRNL_CLOUD_BASE_DOMAIN=krnlcloud.test
+            -e KRNL_CLOUD_CALLBACK_URL=https://app.krnlcloud.test/auth/callback
+            -e KRNL_CLOUD_LOGOUT_RETURN_URL=https://app.krnlcloud.test/
+            -e KRNL_CLOUD_WORKOS_CLIENT_ID=client_ciplaceholder
+            -e KRNL_CLOUD_WORKOS_ISSUER=https://api.workos.com/user_management/client_ciplaceholder
+            -e KRNL_WORKOS_API_KEY=placeholder
+            -e KRNL_CLOUD_DB_KEY_HEX="$(openssl rand -hex 32)"
+            -e KRNL_CLOUD_COOKIE_KEY_HEX="$(openssl rand -hex 32)"
+            -e KRNL_CLOUD_OPERATOR_TOKEN="$(openssl rand -hex 24)"
+          )
+          # On an empty volume it refuses to start unless told this is the first start.
+          if refused=$(sudo docker run --rm "${settings[@]}" "$IMAGE" 2>&1); then
+            echo "it started without its database"; exit 1
+          fi
+          printf '%s\n' "$refused" | grep -F 'KRNL_CLOUD_INIT=1' >/dev/null \
+            || { printf '%s\n' "$refused"; echo "it stopped for another reason"; exit 1; }
           sudo docker run -d --name "$CONTAINER" -p 127.0.0.1:18080:8080 \
-            -e KRNL_CLOUD_BASE_DOMAIN=krnlcloud.test \
-            -e KRNL_CLOUD_CALLBACK_URL=https://app.krnlcloud.test/auth/callback \
-            -e KRNL_CLOUD_LOGOUT_RETURN_URL=https://app.krnlcloud.test/ \
-            -e KRNL_CLOUD_WORKOS_CLIENT_ID=client_ciplaceholder \
-            -e KRNL_CLOUD_WORKOS_ISSUER=https://api.workos.com/user_management/client_ciplaceholder \
-            -e KRNL_WORKOS_API_KEY=placeholder \
-            -e KRNL_CLOUD_DB_KEY_HEX="$(openssl rand -hex 32)" \
-            -e KRNL_CLOUD_COOKIE_KEY_HEX="$(openssl rand -hex 32)" \
-            -e KRNL_CLOUD_OPERATOR_TOKEN="$(openssl rand -hex 24)" \
-            "$IMAGE"
+            "${settings[@]}" -e KRNL_CLOUD_INIT=1 "$IMAGE"
           # Wait until it answers, or give up after a minute and show why.
           if ! curl -fsS --retry 60 --retry-delay 1 --retry-all-errors \
               -H 'Host: app.krnlcloud.test' http://127.0.0.1:18080/healthz; then

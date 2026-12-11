@@ -226,6 +226,7 @@ impl Harness {
             billing: None,
             email_sender: None,
             cookie_key: Zeroizing::new([3; 32]),
+            init: true,
         };
         let state = Arc::new(Dashboard::new(config).unwrap());
         let app = dashboard_router(state.clone());
@@ -1348,6 +1349,58 @@ fn startup_config() -> [(&'static str, String); 9] {
         ("KRNL_WORKOS_API_KEY", "synthetic-authkit-api-key".into()),
         ("KRNL_CLOUD_DB_PATH", "control.db".into()),
     ]
+}
+
+#[test]
+fn the_first_start_setting_is_1_or_unset() {
+    let pairs = startup_config();
+    let get = |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone());
+    let with =
+        |value: &str| Config::read(|name| if name == "KRNL_CLOUD_INIT" { Some(value.into()) } else { get(name) });
+    assert!(!Config::read(get).unwrap().init);
+    assert!(with("1").unwrap().init);
+    for bad in ["", "0", "true", "yes", " 1"] {
+        let error = with(bad).err().unwrap();
+        assert!(error.to_string().contains("KRNL_CLOUD_INIT"), "{error:#}");
+    }
+}
+
+#[tokio::test]
+async fn the_control_plane_starts_without_its_database_only_on_the_first_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.db");
+    let pairs = startup_config();
+    let read = |init: Option<&str>| {
+        Config::read(|name| match name {
+            "KRNL_CLOUD_DB_PATH" => Some(path.to_str().unwrap().into()),
+            "KRNL_CLOUD_INIT" => init.map(Into::into),
+            _ => pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone()),
+        })
+        .unwrap()
+    };
+    let error = router(read(None)).err().unwrap();
+    assert!(format!("{error:#}").contains("KRNL_CLOUD_INIT=1"), "{error:#}");
+    assert!(!path.exists(), "a refused start makes no database");
+    // An empty file left on a volume is no database either.
+    std::fs::write(&path, b"").unwrap();
+    assert!(router(read(None)).is_err());
+    assert_eq!(path.metadata().unwrap().len(), 0);
+
+    drop(router(read(Some("1"))).unwrap());
+    assert!(path.metadata().unwrap().len() > 0);
+    // Once the database is there, a start needs nothing, and the setting left on changes nothing.
+    drop(router(read(None)).unwrap());
+    drop(router(read(Some("1"))).unwrap());
+}
+
+#[test]
+fn a_database_log_without_its_database_is_refused_even_on_the_first_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.db");
+    std::fs::write(dir.path().join("control.db-wal"), b"pages from a partial restore").unwrap();
+    let database = DatabaseConfig { path, key: Zeroizing::new([2; 32]) };
+    assert!(database.check_existing(true).is_err());
+    assert!(database.check_existing(false).is_err());
 }
 
 #[test]
