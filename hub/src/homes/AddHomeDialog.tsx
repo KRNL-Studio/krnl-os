@@ -47,17 +47,27 @@ type Props = {
 
 /** Add Remote Home: a VPS or KRNL Cloud core, by address, with how it signs in. */
 export function AddHomeDialog({ open, onOpenChange, ...rest }: Props) {
+  // While a home is being added it cannot be called off: its token or invite is already on its way, and closing
+  // the dialog then still added the home and switched to it. Escape, a click outside and Cancel wait for it.
+  const [adding, setAdding] = useState(false);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => (next || !adding) && onOpenChange(next)}>
       <DialogContent size="md">
         {/* Mounted only while open, so every opening starts from an empty form. */}
-        {open && <AddHomeForm onOpenChange={onOpenChange} {...rest} />}
+        {open && <AddHomeForm onOpenChange={onOpenChange} onAdding={setAdding} {...rest} />}
       </DialogContent>
     </Dialog>
   );
 }
 
-function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omit<Props, 'open'>) {
+function AddHomeForm({
+  onOpenChange,
+  onAdding,
+  registry,
+  env,
+  onAdded,
+  host = 'vps',
+}: Omit<Props, 'open'> & { onAdding: (adding: boolean) => void }) {
   const [name, setName] = useState('');
   const [hostType, setHostType] = useState<NewHome['hostType']>(host);
   const [endpoint, setEndpoint] = useState('');
@@ -67,7 +77,11 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
   const [error, setError] = useState<string | null>(null);
   const [probe, setProbe] = useState<ProbeResult | null>(null);
   const [testing, setTesting] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusyState] = useState(false);
+  const setBusy = (next: boolean) => {
+    setBusyState(next);
+    onAdding(next);
+  };
   // Each test is numbered; an answer for an earlier one, or for a form changed since, is dropped.
   const probeRun = useRef(0);
   const forgetProbe = () => {
@@ -278,7 +292,7 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
         )}
       </div>
       <DialogFooter>
-        <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+        <Button type="button" variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>
           Cancel
         </Button>
         <Button type="submit" variant="primary" disabled={busy || !name.trim() || !endpoint.trim()}>
