@@ -811,3 +811,12 @@ fn an_interrupted_job_whose_import_cannot_stop_is_failed_and_the_others_still_re
     // Nothing is left marked running, so a second recovery has nothing to do.
     assert_eq!(recover(&app).unwrap(), 0);
 }
+
+#[test]
+fn a_job_is_never_scheduled_for_a_time_that_is_not_a_number() {
+    let (_app_dir, app) = app("nan-time");
+    for at in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(app.store.write(|w| Ok(run_at(w, at, "schedulerTest:count", json!({ "key": "never" }))?)).is_err());
+    }
+    assert_eq!(jobs(&app), 0);
+}

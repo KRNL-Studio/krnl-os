@@ -93,6 +93,10 @@ pub fn run_at(w: &Write, at_ms: f64, path: &str, args: Value) -> AppResult<Strin
     if functions::job(path).is_none() {
         return Err(AppError::Internal(anyhow!("{path} is not a function the scheduler can run")));
     }
+    // NaN or an infinity would be stored as null: never due, and never purged.
+    if !at_ms.is_finite() {
+        return Err(AppError::Internal(anyhow!("{path} cannot be run at {at_ms}")));
+    }
     let job = json!({
         "name": path,
         "component": "",
