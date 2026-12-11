@@ -4,6 +4,16 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 11 Dec 2026 · A hosted core's deep health check reads its own configuration
+
+Before os.krnl.studio moves onto `krnl-serve`, `/api/health?deep=1` on a hosted core lists the problems in
+its configuration, as the TypeScript one does (`hub/server/configCheck.ts`), and answers 503 with `ok: false`
+until they are fixed (`krnl-api/src/functions/config_check.rs`). A local core still lists nothing (21 Nov,
+"desktop health checks the local store"). The core checks only what it reads and starts without: the public
+address, what's true?'s key, secret and origin, the origins a project may link to, and the dev mode keys. It
+does not ask the what changed? and what's true? services whether they answer, and it says "send events" where
+the TypeScript says "sign in", since the core does not sign people in to what's true?.
+
 ## 3 Dec 2026 · A cloud agent can have a doorbell
 
 Asked for by Rohit on 3 Dec 2026, for his review in the PR that adds it. `main` has no doorbell: a
