@@ -25,9 +25,23 @@ export const SAVED_MS = 1500;
 export type SettingsTab = { key: string; label: string };
 
 /** The settings nav: 28 px rows, text-2, the current one on the selected fill. */
-export function SettingsNav({ tabs, current, hrefOf, label }: { tabs: SettingsTab[]; current: string; hrefOf: (key: string) => string; label: string }) {
+export function SettingsNav({
+  tabs,
+  current,
+  hrefOf,
+  label,
+}: {
+  tabs: SettingsTab[];
+  current: string;
+  hrefOf: (key: string) => string;
+  label: string;
+}) {
   return (
-    <nav aria-label={label} data-slot="settings-nav" className="flex w-44 shrink-0 flex-col gap-px self-start md:sticky md:top-17 max-md:hidden">
+    <nav
+      aria-label={label}
+      data-slot="settings-nav"
+      className="flex w-44 shrink-0 flex-col gap-px self-start md:sticky md:top-17 max-md:hidden"
+    >
       {tabs.map((t) => (
         <Link
           key={t.key}
@@ -46,12 +60,25 @@ export function SettingsNav({ tabs, current, hrefOf, label }: { tabs: SettingsTa
 }
 
 /** On a phone the nav is a page of its own: one row per tab, each opening its tab as a page with a back arrow. */
-export function SettingsNavPage({ tabs, hrefOf, label }: { tabs: SettingsTab[]; hrefOf: (key: string) => string; label: string }) {
+export function SettingsNavPage({
+  tabs,
+  hrefOf,
+  label,
+}: {
+  tabs: SettingsTab[];
+  hrefOf: (key: string) => string;
+  label: string;
+}) {
   return (
     <PageBody width="read">
       <List aria-label={label} density="compact" trailingColumns={['16px']}>
         {tabs.map((t) => (
-          <ListRow key={t.key} title={t.label} href={hrefOf(t.key)} trailing={[<ChevronRight key="go" className="size-4 text-faint-foreground" aria-hidden />]} />
+          <ListRow
+            key={t.key}
+            title={t.label}
+            href={hrefOf(t.key)}
+            trailing={[<ChevronRight key="go" className="size-4 text-faint-foreground" aria-hidden />]}
+          />
         ))}
       </List>
     </PageBody>
@@ -81,7 +108,17 @@ export function SettingsFrame({ nav, title, children }: { nav: ReactNode; title:
  * A group of settings: an optional 15/500 heading with one action at its right, then a hairline card of rows. A group
  * whose rows all render nothing is not shown.
  */
-export function SettingsGroup({ title, action, children, className }: { title?: string; action?: ReactNode; children: ReactNode; className?: string }) {
+export function SettingsGroup({
+  title,
+  action,
+  children,
+  className,
+}: {
+  title?: string;
+  action?: ReactNode;
+  children: ReactNode;
+  className?: string;
+}) {
   return (
     <section
       data-slot="settings-group"
@@ -103,7 +140,19 @@ export function SettingsGroup({ title, action, children, className }: { title?: 
  * A heading over a list in a settings page: the same 15/500 heading as a group, with an optional count and one ghost
  * action, but the rows sit straight on the panel (principle 2). Renders nothing when `empty`.
  */
-export function SettingsList({ title, count, action, empty, children }: { title?: string; count?: number; action?: ReactNode; empty?: boolean; children: ReactNode }) {
+export function SettingsList({
+  title,
+  count,
+  action,
+  empty,
+  children,
+}: {
+  title?: string;
+  count?: number;
+  action?: ReactNode;
+  empty?: boolean;
+  children: ReactNode;
+}) {
   if (empty) return null;
   return (
     <section data-slot="settings-list" aria-label={title} className="mt-8 first:mt-0">
@@ -150,7 +199,9 @@ export function SettingsRow({
   const Name = htmlFor ? 'label' : 'p';
   return (
     <div data-slot="settings-row" className={cn('border-border py-2.5 not-first:border-t', className)}>
-      <div className={cn('flex min-h-9 items-center gap-4', wide && 'max-md:flex-col max-md:items-stretch max-md:gap-2')}>
+      <div
+        className={cn('flex min-h-9 items-center gap-4', wide && 'max-md:flex-col max-md:items-stretch max-md:gap-2')}
+      >
         {Icon && <Icon className="size-4 shrink-0 self-start mt-px -mr-1 text-faint-foreground" aria-hidden />}
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1">
@@ -159,7 +210,12 @@ export function SettingsRow({
             </Name>
             {help && (
               <Hint label={help}>
-                <Button variant="ghost" size="icon-xs" aria-label={`About ${typeof title === 'string' ? title.toLowerCase() : 'this setting'}`} className="-my-1 text-faint-foreground">
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={`About ${typeof title === 'string' ? title.toLowerCase() : 'this setting'}`}
+                  className="-my-1 text-faint-foreground"
+                >
                   <CircleHelp className="size-3.5" aria-hidden />
                 </Button>
               </Hint>
@@ -197,20 +253,20 @@ export function Saved({ shown, className }: { shown: boolean; className?: string
 }
 
 type AutosaveProps = {
-  id: string;
+  'id': string;
   /** The saved value. The field follows it until someone types. */
-  value: string;
+  'value': string;
   /** Saves a changed value. Throwing puts the saved value back and says why; resolving to `false` puts it back quietly. */
-  onSave: (next: string) => Promise<unknown>;
+  'onSave': (next: string) => Promise<unknown>;
   /** Shapes what is typed before it is compared and saved, such as an issue key's capitals. */
-  clean?: (typed: string) => string;
+  'clean'?: (typed: string) => string;
   /** An empty value is put back rather than saved. */
-  required?: boolean;
-  disabled?: boolean;
-  className?: string;
-  inputClassName?: string;
-  placeholder?: string;
-  maxLength?: number;
+  'required'?: boolean;
+  'disabled'?: boolean;
+  'className'?: string;
+  'inputClassName'?: string;
+  'placeholder'?: string;
+  'maxLength'?: number;
   'aria-label'?: string;
   'aria-describedby'?: string;
 };
@@ -219,11 +275,30 @@ type AutosaveProps = {
  * A text field that saves itself on blur and on Enter (spec 3.9): no Save button, "Saved" inside its right edge for
  * 1.5 s. Escape puts the saved value back. A refused save puts it back too, with a toast that says why.
  */
-export function AutosaveInput({ id, value, onSave, clean = (t) => t.trim(), required = true, disabled, className, inputClassName, placeholder, maxLength, ...aria }: AutosaveProps) {
+export function AutosaveInput({
+  id,
+  value,
+  onSave,
+  clean = (t) => t.trim(),
+  required = true,
+  disabled,
+  className,
+  inputClassName,
+  placeholder,
+  maxLength,
+  ...aria
+}: AutosaveProps) {
   const [draft, setDraft] = useState(value);
   const [editing, setEditing] = useState(false);
   const [saved, flash] = useSaved();
   const busy = useRef(false);
+  // The value the server holds as far as this field knows: the last value it gave, or the last save that went through.
+  const base = useRef(value);
+  useEffect(() => {
+    base.current = value;
+  }, [value]);
+  // An edit left while a save is still on its way, saved once that one finishes rather than dropped.
+  const queued = useRef<string | null>(null);
   // A new value from the server shows unless someone is typing. A save keeps what was typed until the server's copy
   // arrives, so the field never flicks back to the old value in between.
   const [given, setGiven] = useState(value);
@@ -231,22 +306,34 @@ export function AutosaveInput({ id, value, onSave, clean = (t) => t.trim(), requ
     setGiven(value);
     if (!editing) setDraft(value);
   }
-  const commit = async () => {
-    setEditing(false);
-    const next = clean(draft);
-    if (next === value || (required && !next) || busy.current) return setDraft(value);
+  const save = async (next: string): Promise<void> => {
+    if (busy.current) {
+      queued.current = next;
+      return;
+    }
+    if (next === base.current || (required && !next)) return setDraft(base.current);
     busy.current = true;
     setDraft(next);
     try {
       // `false` is a save the person called off (a confirm they declined): put the value back, say nothing.
-      if ((await onSave(next)) === false) setDraft(value);
-      else flash();
+      if ((await onSave(next)) === false) setDraft(base.current);
+      else {
+        base.current = next;
+        flash();
+      }
     } catch (e) {
-      setDraft(value);
+      setDraft(base.current);
       toast.error(errorText(e));
     } finally {
       busy.current = false;
+      const later = queued.current;
+      queued.current = null;
+      if (later !== null) void save(later);
     }
+  };
+  const commit = () => {
+    setEditing(false);
+    return save(clean(draft));
   };
   return (
     <div className={cn('relative', className)}>
@@ -282,7 +369,17 @@ export function AutosaveInput({ id, value, onSave, clean = (t) => t.trim(), requ
 }
 
 /** A textarea that saves on blur, as AutosaveInput does; Enter is a new line here. */
-export function AutosaveTextarea({ id, value, onSave, disabled, className, placeholder, maxLength, rows = 3, ...aria }: Omit<AutosaveProps, 'clean' | 'required' | 'inputClassName'> & { rows?: number }) {
+export function AutosaveTextarea({
+  id,
+  value,
+  onSave,
+  disabled,
+  className,
+  placeholder,
+  maxLength,
+  rows = 3,
+  ...aria
+}: Omit<AutosaveProps, 'clean' | 'required' | 'inputClassName'> & { rows?: number }) {
   const [draft, setDraft] = useState(value);
   const [editing, setEditing] = useState(false);
   const [saved, flash] = useSaved();
