@@ -37,6 +37,12 @@ export function KnowledgeWebMcp() {
 function WorkspaceTools({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
   const client = useConvex();
   const navigate = useNavigate();
+  // useNavigate gives a new function on every route change. Read it through a ref, so moving between pages (or the
+  // open tool itself) does not unregister the tools, fail calls in flight and drop a proposal under review.
+  const navigateRef = useRef(navigate);
+  useEffect(() => {
+    navigateRef.current = navigate;
+  });
   const [proposal, setProposal] = useState<Proposal | null>(null);
   const proposalRef = useRef<Proposal | null>(null);
   const [busy, setBusy] = useState(false);
@@ -68,7 +74,7 @@ function WorkspaceTools({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
       open: async (id) => {
         const { doc } = await docInWorkspace(id);
         const url = `/w/${encodeURIComponent(workspaceId)}/${doc.projectId ? `p/${encodeURIComponent(doc.projectId)}/` : ''}docs/${encodeURIComponent(doc._id)}`;
-        navigate(url);
+        navigateRef.current(url);
         return { id: doc._id, title: doc.title, url };
       },
       read: async (id) => {
@@ -117,7 +123,7 @@ function WorkspaceTools({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
       stop();
       proposalRef.current = null;
     };
-  }, [client, navigate, workspaceId]);
+  }, [client, workspaceId]);
 
   return (
     <Dialog
