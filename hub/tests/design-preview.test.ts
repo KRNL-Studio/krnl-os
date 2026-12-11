@@ -106,3 +106,21 @@ describe('preview queries answer like the real client', () => {
     act(() => root.unmount());
   });
 });
+
+describe('the preview client reads live, as the real one does', () => {
+  test('useOptionalQuery and useIssueKeys get an answer instead of crashing every page', async () => {
+    // Both call client.subscribe and client.current directly. The preview client had neither, so the shell's
+    // header threw "current is not a function" and every workspace page showed "This page could not load".
+    const { useConvex } = await import('../preview/convex-react');
+    const client = useConvex() as unknown as {
+      subscribe: (name: string, args: unknown, cb: () => void) => () => void;
+      current: (name: string, args: unknown) => { value: unknown; error: Error | null; loaded: boolean };
+    };
+    const stop = client.subscribe('users:me', {}, () => {});
+    const first = client.current('users:me', {});
+    expect(first.loaded).toBe(true);
+    expect(first.error).toBeNull();
+    expect(client.current('users:me', {}).value).toBe(first.value);
+    stop();
+  });
+});
