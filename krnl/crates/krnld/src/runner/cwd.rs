@@ -64,6 +64,13 @@ pub(super) fn scratch(cfg: &Config) -> PathBuf {
 // TS: atlas-runner.mjs SCRATCH_KEEP_MS
 pub(super) const SCRATCH_KEEP_MS: f64 = 7.0 * 86_400_000.0;
 
+/// Whether a hub-given run id may name a run's folder and files under `runs/`: 1 to 128 letters,
+/// digits, `_` and `-`, so `scratch_name` keeps it as it is and no two ids share a folder (`a.b`
+/// and `a_b` would), and an empty id never names `runs/` itself.
+pub(super) fn safe_run_id(id: &str) -> bool {
+    (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 // TS: atlas-runner.mjs scratchName
 pub(super) fn scratch_name(id: &str) -> String {
     id.encode_utf16()
