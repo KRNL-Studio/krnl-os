@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional, required};
-use super::js::{js_number, js_number_text, js_slice, js_space, truthy};
+use super::js::{js_number, js_number_text, js_slice, js_space, order_cmp, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
     access, active_deletion, ask_page, audience_changes, audience_of, current_members, decider_for, device_for,
@@ -142,10 +142,7 @@ fn depth_of(all: &Folders, folder_id: Option<&str>) -> usize {
 fn siblings<'a>(all: &'a Folders, project_id: &str, parent_id: Option<&str>) -> Vec<&'a Doc> {
     let mut out: Vec<&Doc> =
         all.iter().filter(|f| opt(f, "projectId") == Some(project_id) && opt(f, "parentId") == parent_id).collect();
-    out.sort_by(|a, b| {
-        let (a, b) = (order_of(a).unwrap_or(f64::NAN), order_of(b).unwrap_or(f64::NAN));
-        a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    out.sort_by(|a, b| order_cmp(order_of(a).unwrap_or(f64::NAN), order_of(b).unwrap_or(f64::NAN)));
     out
 }
 
@@ -1057,6 +1054,29 @@ mod tests {
 
     use super::*;
     use crate::{App, Identity};
+
+    #[test]
+    fn siblings_with_a_missing_order_sort_without_panicking_and_go_last() {
+        // An imported workspace can carry folders with no `order`. Comparing them as NaN is not a
+        // total order, which the standard sort panics on once there are about 20 siblings.
+        let rows: Vec<Doc> = (0..40)
+            .map(|i| {
+                let mut f = json!({ "_id": format!("f{i}"), "projectId": "p" });
+                if i % 3 != 0 {
+                    f["order"] = json!(40 - i);
+                }
+                f.as_object().unwrap().clone()
+            })
+            .collect();
+        let all = Folders::new(rows, false);
+        let sorted: Vec<&str> = siblings(&all, "p", None).into_iter().map(|f| str_of(f, "_id")).collect();
+        let ordered: Vec<f64> = sorted.iter().filter_map(|f| order_of(all.get(f).unwrap())).collect();
+        assert!(ordered.windows(2).all(|w| w[0] <= w[1]), "{sorted:?}");
+        assert_eq!(
+            &sorted[ordered.len()..],
+            &["f0", "f3", "f6", "f9", "f12", "f15", "f18", "f21", "f24", "f27", "f30", "f33", "f36", "f39"]
+        );
+    }
 
     fn put(app: &App, table: Table, v: Value) -> String {
         app.store
