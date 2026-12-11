@@ -1002,7 +1002,11 @@ fn read_ops_since(r: &Read<'_>, seq: i64, limit: usize) -> Result<(Vec<Op>, i64)
                     table: row.get(2)?,
                     id: row.get(3)?,
                     field: row.get(4)?,
-                    value: value.and_then(|v| serde_json::from_str(&v).ok()),
+                    // A value that does not read is refused, not sent as None: None is "clear this
+                    // field", which every other device would then do.
+                    value: parse_op_value(value.as_deref()).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+                    })?,
                 },
             ))
         })?
@@ -1012,7 +1016,8 @@ fn read_ops_since(r: &Read<'_>, seq: i64, limit: usize) -> Result<(Vec<Op>, i64)
                 op
             })
         })
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("a logged change holds a value that does not read as JSON")?;
     Ok((ops, last))
 }
 
@@ -1726,6 +1731,25 @@ mod tests {
             }
             assert_eq!(row_values(&store, &id), Some(json!({"title": "imported", "total": 9})), "{order:?}");
         }
+    }
+
+    /// A logged value that does not read as JSON stops the read rather than going out as None,
+    /// which every other device would apply as "clear this field".
+    #[test]
+    fn an_unreadable_logged_value_is_refused_not_sent_as_a_clear() {
+        let (_dir, path) = temp_db("unreadable-value");
+        let store = Store::open_for_test(&path, &[7u8; 32]).unwrap();
+        let id = store.write(|w| w.insert(Table::Issues, obj(json!({"title": "Ship it"})))).unwrap();
+        let (ops, _) = store.ops_since(0, 1000).unwrap();
+        assert!(ops.iter().any(|op| op.id == id && op.field == "title" && op.value == Some(json!("Ship it"))));
+        store
+            .write(|w| {
+                w.conn().execute("update ops set value = '{not json' where id = ?1 and field = 'title'", [&id])?;
+                Ok(())
+            })
+            .unwrap();
+        let err = store.ops_since(0, 1000).unwrap_err();
+        assert!(format!("{err:#}").contains("does not read as JSON"), "{err:#}");
     }
 
     /// A device that holds a row but none of its cells yet writes one cell (a refresh, say). The
