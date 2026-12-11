@@ -940,6 +940,31 @@ async fn a_token_limited_to_one_workspace_reaches_no_other() {
         assert_eq!(got["results"][0]["status"], "success", "{path}: {got}");
     }
     assert_eq!(jobs(&app), 1);
+    // MCP connections are made per workspace: a limited token sees and revokes only its workspace's, so it
+    // neither learns the other workspace's name nor cuts the connections made there.
+    let grant = |ws: &str| {
+        let grant = crate::functions::fields(json!({ "clientId": "client", "userId": user, "workspaceId": ws,
+                                                     "scope": "read", "createdAt": 1 }));
+        app.store.write(|w| w.insert(krnl_core::Table::McpGrants, grant)).unwrap()
+    };
+    let (here, there) = (grant(&first), grant(&second));
+    let list = json!({ "paginationOpts": { "numItems": 10, "cursor": null } });
+    let listed = |got: Value| -> Vec<String> {
+        let page = got["results"][0]["value"]["page"].as_array().unwrap_or_else(|| panic!("{got}")).clone();
+        page.iter().map(|g| g["id"].as_str().unwrap().to_owned()).collect()
+    };
+    let limited = call(&one, "query", "mcpOAuth:list", list.clone()).await;
+    assert!(!limited.to_string().contains("Two"), "a limited token learned the other workspace: {limited}");
+    assert_eq!(listed(limited), vec![here.clone()]);
+    assert_eq!(listed(call(&all, "query", "mcpOAuth:list", list).await).len(), 2);
+    let revoked = call(&one, "mutation", "mcpOAuth:revoke", json!({ "grantId": there })).await;
+    assert_eq!(revoked["results"][0]["status"], "error", "{revoked}");
+    call(&one, "mutation", "mcpOAuth:revokeMany", json!({ "grantIds": [here, there] })).await;
+    let revoked_at = |id: &str| {
+        app.store.read(|r| r.get(krnl_core::Table::McpGrants, id)).unwrap().unwrap().contains_key("revokedAt")
+    };
+    assert!(revoked_at(&here), "a limited token could not revoke its own workspace's connection");
+    assert!(!revoked_at(&there), "a limited token revoked another workspace's connection");
 }
 
 #[tokio::test]
