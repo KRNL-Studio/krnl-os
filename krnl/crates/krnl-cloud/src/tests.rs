@@ -563,6 +563,7 @@ async fn invite_link_binds_only_a_digest_to_sign_in_and_the_reservation_form() {
     let page = h.dashboard(&cookie).await;
     assert!(page.contains("Invited workspace"));
     assert!(!page.contains("Reserve a workspace"));
+    assert!(page.contains(r#"<li aria-current="step">Next: Review checkout."#), "{page}");
 }
 
 #[tokio::test]
