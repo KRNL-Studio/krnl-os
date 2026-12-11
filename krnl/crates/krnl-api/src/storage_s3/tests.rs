@@ -164,6 +164,8 @@ pub(crate) struct Mock {
     pub short_by: usize,
     /// Answer multipart aborts with a 503, everything else as usual.
     pub fail_aborts: bool,
+    /// Refuse every object delete with a 403, as a bucket whose key may not delete does.
+    pub refuse_deletes: bool,
 }
 
 pub(crate) struct MockS3 {
@@ -404,6 +406,9 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
             }
         }
         ("DELETE", None, None, false) => {
+            if mock.refuse_deletes {
+                return s3_error(StatusCode::FORBIDDEN, "AccessDenied");
+            }
             mock.objects.remove(&key);
             StatusCode::NO_CONTENT.into_response()
         }
