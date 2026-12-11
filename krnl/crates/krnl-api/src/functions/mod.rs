@@ -167,6 +167,8 @@ mod issues;
 #[cfg(test)]
 mod issues_tests;
 pub(crate) mod keys;
+#[cfg(test)]
+mod legacy_parity_tests;
 mod link_preview;
 mod live_sessions;
 mod members;
