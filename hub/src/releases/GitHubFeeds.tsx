@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Skeleton } from '@/components/ui/skeleton';
 import { OptionSelect } from '@/components/OptionSelect';
+import { toastError } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { ago, feedSummary, productLabel, type WhatChanged } from './model';
 
@@ -53,7 +54,7 @@ export function GitHubFeeds({
           : `${fullName} sends ${mode === 'pulls' ? 'merged pull requests' : 'pushes'} to ${log}.`,
       );
     } catch (e) {
-      toast.error((e as Error).message);
+      toastError(e);
     } finally {
       setSaving(null);
     }
@@ -66,7 +67,7 @@ export function GitHubFeeds({
       const n = await retry({ projectId, productId: target.productId, githubRepoId });
       toast.success(`${n === 1 ? 'One change' : `${n} changes`} from ${fullName} on the way again.`);
     } catch (e) {
-      toast.error((e as Error).message);
+      toastError(e);
     } finally {
       setSaving(null);
     }
