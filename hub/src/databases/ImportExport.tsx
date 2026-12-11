@@ -251,6 +251,10 @@ export function ImportExport({
   const [fileName, setFileName] = useState('');
   const [mapping, setMapping] = useState<(Property | null)[]>([]);
   const [keyProperty, setKeyProperty] = useState('');
+  // A key is matched on, so it has to be one of the imported columns, of a type that can be matched. Skipping
+  // its column or changing its type drops it, instead of keeping a key the list no longer offers.
+  const keyChoices = mapping.filter((p): p is Property => !!p && !['person', 'multi_select', 'files'].includes(p.type));
+  const importKey = keyChoices.some((p) => p.id === keyProperty) ? keyProperty : '';
   const [busy, setBusy] = useState(false);
   // The import this dialog started: how far it is, and how it ended.
   const [job, setJob] = useState<Doc<'databaseImports'>>();
@@ -369,7 +373,7 @@ export function ImportExport({
         columns,
         headers: importHeaderLabels(parsed.headers, columns),
         newProperties: fresh,
-        ...(keyProperty ? { keyProperty } : {}),
+        ...(importKey ? { keyProperty: importKey } : {}),
       });
       sending = importId;
       for (const [offset, records] of importChunks(parsed.records)) {
@@ -789,13 +793,11 @@ export function ImportExport({
                       aria-label="Import key column"
                       className="w-56 min-w-0"
                       size="default"
-                      value={keyProperty}
+                      value={importKey}
                       onChange={setKeyProperty}
                       options={[
                         { value: '', label: 'Add every row' },
-                        ...mapping
-                          .filter((p): p is Property => !!p && !['person', 'multi_select', 'files'].includes(p.type))
-                          .map((p) => ({ value: p.id, label: p.name })),
+                        ...keyChoices.map((p) => ({ value: p.id, label: p.name })),
                       ]}
                     />
                   </div>
