@@ -59,10 +59,16 @@ pub(crate) struct Limits {
     pub body: usize,
     /// The most JSON the tables may unpack to, counted as it is read, not as the ZIP declares it.
     pub tables: u64,
+    /// The most values (lists, objects, and the items in them) the tables may hold. Parsed JSON takes
+    /// ten or more times the room of its text when it is mostly small values, as `[0,0,0]` or `[{},{}]`
+    /// is, so the bytes alone do not bound the memory an import takes.
+    pub values: u64,
 }
 
-pub(crate) const LOCAL_LIMITS: Limits = Limits { body: 512 * 1024 * 1024, tables: 1024 * 1024 * 1024 };
-pub(crate) const HOSTED_LIMITS: Limits = Limits { body: 256 * 1024 * 1024, tables: 128 * 1024 * 1024 };
+pub(crate) const LOCAL_LIMITS: Limits =
+    Limits { body: 512 * 1024 * 1024, tables: 1024 * 1024 * 1024, values: 64 * 1024 * 1024 };
+pub(crate) const HOSTED_LIMITS: Limits =
+    Limits { body: 256 * 1024 * 1024, tables: 128 * 1024 * 1024, values: 2 * 1024 * 1024 };
 
 /// One import at a time on a core: each holds its export and its parsed tables in memory, so two at once
 /// would hold twice as much, and they would only wait on the write lock in turn anyway.
@@ -170,7 +176,31 @@ struct Export {
     archive: zip::ZipArchive<Cursor<Vec<u8>>>,
 }
 
-fn read_export(bytes: Vec<u8>, tables_max: u64) -> AppResult<Export> {
+/// How many values `json` holds, near enough: each list and object, and each item after the first in
+/// one (its commas), outside strings. Counted before the text is parsed, so it costs no more memory.
+fn values_in(json: &str) -> u64 {
+    let (mut n, mut in_string, mut escaped) = (0u64, false, false);
+    for b in json.bytes() {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'[' | b'{' | b',' => n += 1,
+                _ => {}
+            }
+        }
+    }
+    n
+}
+
+fn read_export(bytes: Vec<u8>, limits: Limits) -> AppResult<Export> {
+    let tables_max = limits.tables;
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| bad(NOT_AN_EXPORT))?;
     let mut tables = BTreeMap::new();
     let mut files = HashMap::new();
@@ -179,6 +209,7 @@ fn read_export(bytes: Vec<u8>, tables_max: u64) -> AppResult<Export> {
     // What is left of `tables_max`, less each table as it is actually read: an entry's declared size is the
     // ZIP author's word, and an entry can inflate to far more.
     let mut left = tables_max;
+    let mut values_left = limits.values;
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|_| bad(NOT_AN_EXPORT))?;
         let name = entry.name().map_err(|_| bad(NOT_AN_EXPORT))?.into_owned();
@@ -192,6 +223,9 @@ fn read_export(bytes: Vec<u8>, tables_max: u64) -> AppResult<Export> {
                 .read_to_string(&mut text)
                 .map_err(|_| bad(format!("{name} in this export could not be read.")))?;
             left = left.checked_sub(text.len() as u64).ok_or_else(too_large)?;
+            values_left = values_left.checked_sub(values_in(&text)).ok_or_else(|| {
+                bad(format!("This export's tables hold more than {} values, too many to import here.", limits.values))
+            })?;
             let rows: Vec<Value> = serde_json::from_str(&text)
                 .map_err(|_| bad(format!("{name} in this export is not a list of rows.")))?;
             let rows = rows
@@ -346,10 +380,9 @@ fn write_page(w: &Write, id: &str, ws: &str, blocks: Option<Value>, markdown: &s
     Ok(())
 }
 
-/// Imports the export in `bytes` as a new workspace of the caller. Returns its id, its name and what
+/// Imports `export` (`read_export`) as a new workspace of the caller. Returns its id, its name and what
 /// came in and what stayed out.
-pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>, limits: Limits) -> AppResult<Value> {
-    let mut export = read_export(bytes, limits.tables)?;
+fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
     if export.tables.contains_key("users") || export.tables.contains_key("historySessions") {
         return Err(bad(
             "This is an export of one person's data (Export my data), not of a workspace. Choose a workspace export.",
@@ -586,9 +619,11 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, req: Request) -> Respons
     };
     let run = tokio::task::spawn_blocking(move || {
         let _running = running;
+        // Unzipped and parsed before the write lock is taken: every other write on the core waits on it.
+        let export = read_export(body, limits)?;
         let (value, writes) = app.store.write_tracked(|w| {
             let ctx = Ctx::new(&app, &caller);
-            import(&ctx, w, body, limits).map_err(anyhow::Error::from)
+            import(&ctx, w, export).map_err(anyhow::Error::from)
         })?;
         crate::scheduler::announce(&app, &writes);
         Ok::<_, anyhow::Error>(value)
