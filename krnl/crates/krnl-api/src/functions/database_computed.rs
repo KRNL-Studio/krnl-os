@@ -1194,13 +1194,7 @@ pub fn prepare_local_computed(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, 
     fields.insert("computedLeases".into(), json!(leases));
     let database_id = string_of(database, "_id");
     w.project_locally(|w| {
-        w.conn().execute_batch(
-            "create table if not exists databaseComputedLeasesLocal (
-            databaseId text primary key, leases text not null
-        ) without rowid;
-        create trigger if not exists databaseComputedLeasesLocal_delete after delete on databases
-        begin delete from databaseComputedLeasesLocal where databaseId = old.id; end;",
-        )?;
+        w.conn().execute_batch(LEASES_LOCAL_SCHEMA)?;
         w.conn().execute(
             "insert into databaseComputedLeasesLocal values (?1, ?2)
             on conflict(databaseId) do update set leases = excluded.leases",
@@ -1261,6 +1255,14 @@ pub fn sync_stored_computed(w: &Write, database_id: &str) -> AppResult<()> {
     }
     Ok(())
 }
+
+/// The local table of computed-value leases, and the trigger made with it on first use rather than by a
+/// migration. An imported snapshot makes it again from this text (snapshot.rs `drop_foreign_code`).
+pub(crate) const LEASES_LOCAL_SCHEMA: &str = "create table if not exists databaseComputedLeasesLocal (
+            databaseId text primary key, leases text not null
+        ) without rowid;
+        create trigger if not exists databaseComputedLeasesLocal_delete after delete on databases
+        begin delete from databaseComputedLeasesLocal where databaseId = old.id; end;";
 
 #[cfg(test)]
 mod tests {

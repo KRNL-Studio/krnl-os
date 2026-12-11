@@ -1437,6 +1437,62 @@ pub(crate) fn backup_attachments(conn: &Connection, client: &S3Client) -> Result
     Ok(checks)
 }
 
+/// The triggers and views in a database, by type and name, with their text.
+type StoredCode = std::collections::BTreeMap<(String, String), Option<String>>;
+
+fn stored_code(conn: &Connection) -> Result<StoredCode> {
+    let mut stmt = conn.prepare("select type, name, sql from sqlite_schema where type in ('trigger', 'view')")?;
+    let rows = stmt.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The triggers and views a new workspace of this build has, read once from a scratch one beside `near`.
+fn own_stored_code(near: &Path, key: &[u8; 32]) -> Result<&'static StoredCode> {
+    static OWN: std::sync::OnceLock<StoredCode> = std::sync::OnceLock::new();
+    if let Some(own) = OWN.get() {
+        return Ok(own);
+    }
+    let scratch = private_file(near, "schema")?;
+    let read = Store::open(&scratch, key).and_then(|store| store.write(|w| stored_code(w.conn())));
+    for suffix in ["", "-wal", "-shm", "-journal", ".krnl-lock"] {
+        remove_if_there(&sibling(&scratch, suffix))?;
+    }
+    // Never an empty list on a failure: that would drop every trigger the workspace needs.
+    let read = read.context("could not read this build's own triggers")?;
+    Ok(OWN.get_or_init(|| read))
+}
+
+/// Drop every trigger and view a snapshot carries that a workspace of this build would not have, once its
+/// migrations have run, and put back this build's text for any it has under one of this build's names.
+///
+/// A snapshot is a whole database written by whoever made it. A trigger in it runs on every write the
+/// core makes from then on: it could copy what members write later into a row its author can read, or
+/// quietly change rows. Older builds' triggers that this build drops on first use go the same way. The
+/// one trigger made on first use rather than by a migration is made again from this build's text.
+fn drop_foreign_code(conn: &Connection, own: &StoredCode) -> Result<()> {
+    for ((kind, name), sql) in stored_code(conn)? {
+        let key = (kind.clone(), name.clone());
+        if own.get(&key) == Some(&sql) {
+            continue;
+        }
+        let kind = if kind == "view" { "view" } else { "trigger" };
+        let quoted = name.replace('"', "\"\"");
+        conn.execute_batch(&format!("drop {kind} if exists \"{quoted}\""))?;
+        if let Some(Some(sql)) = own.get(&key) {
+            conn.execute_batch(sql)?;
+        }
+    }
+    let leases: bool = conn.query_row(
+        "select exists (select 1 from sqlite_schema where type = 'table' and name = 'databaseComputedLeasesLocal')",
+        [],
+        |r| r.get(0),
+    )?;
+    if leases {
+        conn.execute_batch(crate::functions::database_computed::LEASES_LOCAL_SCHEMA)?;
+    }
+    Ok(())
+}
+
 /// Make `staged` (encrypted with `key`) ready to install: its stored files checked, no foreign object
 /// pointers, opened as a workspace (migrations run, a newer build's database refused), the owner rebound
 /// if asked, and folded into one file.
@@ -1474,6 +1530,8 @@ fn prepare(
             Store::open(staged, key)
         }
         .context("the snapshot does not open as a workspace")?;
+        let own = own_stored_code(staged, key)?;
+        store.write(|w| drop_foreign_code(w.conn(), own))?;
         if matches!(pointers, Pointers::None) {
             store.write(|w| crate::backup::clear_first_backup_receipts(w.conn()))?;
         }
