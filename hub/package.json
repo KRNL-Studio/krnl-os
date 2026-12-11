@@ -17,6 +17,7 @@
     "preview:design": "vite --config vite.preview.config.ts",
     "test:e2e": "playwright test --config playwright.e2e.config.mjs",
     "test:mobile":"playwright test --config playwright.mobile.config.mjs",
+    "test:screens": "playwright test --config playwright.screens.config.mjs",
     "db:migrate": "tsx scripts/migrate-db.ts",
     "devmode:release": "tsx scripts/devmode-release.ts",
     "files:migrate-to-r2": "tsx scripts/files-migrate-to-r2.ts",
