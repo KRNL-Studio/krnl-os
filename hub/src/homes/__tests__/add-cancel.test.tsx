@@ -41,7 +41,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await act(() => root.unmount());
+  await act(async () => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
 });
@@ -58,7 +58,7 @@ const buttonNamed = (name: string) =>
   [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === name);
 
 test('the dialog stays while a home is being added', async () => {
-  await act(() => root.render(createElement(AddHomeDialog, { open: true, onOpenChange, registry, env, onAdded })));
+  await act(async () => root.render(createElement(AddHomeDialog, { open: true, onOpenChange, registry, env, onAdded })));
   await fill('home-name', 'Work VPS');
   await fill('home-url', 'https://vps.example.com');
   await fill('home-token', 'vps-admin-token-0123456789abcdefghij');
@@ -82,7 +82,7 @@ test('the dialog stays while a home is being added', async () => {
 });
 
 test('Cancel closes the dialog when nothing is being added', async () => {
-  await act(() => root.render(createElement(AddHomeDialog, { open: true, onOpenChange, registry, env, onAdded })));
+  await act(async () => root.render(createElement(AddHomeDialog, { open: true, onOpenChange, registry, env, onAdded })));
   await act(async () => buttonNamed('Cancel')!.click());
   expect(onOpenChange).toHaveBeenCalledWith(false);
 });
