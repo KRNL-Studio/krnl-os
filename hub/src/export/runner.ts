@@ -330,6 +330,9 @@ export async function runExport(
         try {
           return await retrying(() => deps.fetchFile(url!, signal));
         } catch (e) {
+          // A file the server no longer has will not come back on a resume: it goes in the README as not
+          // exported, like a file with no link, instead of stopping the export for good.
+          if (!isCancel(e) && e instanceof Error && /^HTTP 404\b/.test(e.message)) return null;
           // A link that has run out is replaced once; anything else is the end of the export.
           if (fresh >= 1 || isCancel(e) || !(e instanceof Error && /^HTTP (401|403|410)\b/.test(e.message))) throw e;
           url = (await linksFor([a.storageId])).get(a.storageId) ?? null;
