@@ -56,6 +56,18 @@ const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 pub(crate) const IDLE: Duration = Duration::from_secs(30);
 /// The longest object key the core makes or follows.
 const MAX_KEY: usize = 1024;
+/// How long to wait before each new try of a part of a multipart upload, or of its completion, that
+/// failed in a way that may pass: a 5xx or 429 answer, or no answer at all. Sending a part again replaces
+/// it, so one bad moment no longer throws away every part already sent. Tests wait no time.
+#[cfg(not(test))]
+const PART_RETRY_DELAYS: [Duration; 3] = [Duration::from_millis(500), Duration::from_secs(2), Duration::from_secs(8)];
+#[cfg(test)]
+const PART_RETRY_DELAYS: [Duration; 3] = [Duration::ZERO; 3];
+
+/// Whether an answer with `status` may be different if the same request is sent again.
+fn transient(status: u16) -> bool {
+    status >= 500 || status == 429
+}
 
 /// Whether `prefix` is a usable object prefix: empty, or slash-separated plain segments.
 fn check_prefix(prefix: &str) -> Result<()> {
@@ -589,7 +601,7 @@ impl S3Client {
                 ensure!(bytes.len() as u64 == length, "a part of the file changed while it was uploaded");
                 let n = number.to_string();
                 let length_header = bytes.len().to_string();
-                let answer = self.send(
+                let answer = self.send_retried(
                     "PUT",
                     key,
                     &[("partNumber", &n), ("uploadId", &upload_id)],
@@ -608,18 +620,7 @@ impl S3Client {
                 xml.push_str(&format!("<Part><PartNumber>{n}</PartNumber><ETag>{}</ETag></Part>", xml_escape(&tag)));
             }
             xml.push_str("</CompleteMultipartUpload>");
-            let length = xml.len().to_string();
-            let done = self.send(
-                "POST",
-                key,
-                &[("uploadId", &upload_id)],
-                &[("content-length", length), ("content-type", "application/xml".into())],
-                Bytes::from(xml),
-            )?;
-            if done.status / 100 != 2 {
-                return Err(done.error("multipart completion"));
-            }
-            check_completed(done.status, &done.body)
+            self.complete_multipart(key, &upload_id, size, Bytes::from(xml))
         })();
         if sent.is_err() {
             if let Err(e) = self.abort_multipart(key, &upload_id) {
@@ -627,6 +628,83 @@ impl S3Client {
             }
         }
         sent
+    }
+
+    /// `send`, tried again after each of `PART_RETRY_DELAYS` while the answer is a 5xx or 429 or there
+    /// is none. Only for requests that do the same thing however often they arrive (a part's PUT).
+    fn send_retried(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(&str, &str)],
+        extra: &[(&str, String)],
+        body: Bytes,
+    ) -> Result<S3Response> {
+        let mut delays = PART_RETRY_DELAYS.iter();
+        loop {
+            let tried = self.send(method, key, query, extra, body.clone());
+            let again = match &tried {
+                Ok(answer) => transient(answer.status),
+                Err(_) => true,
+            };
+            match delays.next() {
+                Some(delay) if again => {
+                    match &tried {
+                        Ok(answer) => {
+                            tracing::warn!("[blobs] the object store answered {}; trying again", answer.status)
+                        }
+                        Err(e) => tracing::warn!("[blobs] a request to the object store failed; trying again: {e:#}"),
+                    }
+                    std::thread::sleep(*delay);
+                }
+                _ => return tried,
+            }
+        }
+    }
+
+    /// Complete the multipart upload `upload_id` of `key`, an object of `size` bytes, with the part list
+    /// `xml`. A completion that fails in a way that may pass is sent again. If a later try finds the
+    /// store no longer knows the upload, an earlier one may have completed it with its answer lost on
+    /// the way: then the object is there, whole, and the upload counts as done.
+    fn complete_multipart(&self, key: &str, upload_id: &str, size: u64, xml: Bytes) -> Result<()> {
+        let length = xml.len().to_string();
+        let send = || {
+            self.send(
+                "POST",
+                key,
+                &[("uploadId", upload_id)],
+                &[("content-length", length.clone()), ("content-type", "application/xml".into())],
+                xml.clone(),
+            )
+        };
+        let mut delays = PART_RETRY_DELAYS.iter();
+        let mut retried = false;
+        loop {
+            let tried = send();
+            match &tried {
+                Ok(done) if done.status / 100 == 2 => return check_completed(done.status, &done.body),
+                Ok(done) if done.status == 404 && retried => {
+                    if self.head(key)? == Some(size) {
+                        return Ok(());
+                    }
+                    return Err(done.error("multipart completion"));
+                }
+                Ok(done) if !transient(done.status) => return Err(done.error("multipart completion")),
+                _ => {}
+            }
+            let Some(delay) = delays.next() else {
+                return Err(match tried {
+                    Ok(done) => done.error("multipart completion"),
+                    Err(e) => e,
+                });
+            };
+            match &tried {
+                Ok(done) => tracing::warn!("[blobs] a multipart completion was answered {}; trying again", done.status),
+                Err(e) => tracing::warn!("[blobs] a multipart completion failed; trying again: {e:#}"),
+            }
+            std::thread::sleep(*delay);
+            retried = true;
+        }
     }
 
     /// The bytes `start..=end` of `key`, exactly: a short or misplaced answer is an error.

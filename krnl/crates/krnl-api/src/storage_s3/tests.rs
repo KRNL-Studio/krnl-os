@@ -1354,3 +1354,32 @@ async fn a_multipart_upload_whose_abort_failed_is_never_overwritten_by_a_retry()
 }
 
 // ----- Round 6: parts sent again, listings that do not end, and deletes that hold up the rest -----
+
+#[test]
+fn a_part_or_completion_that_fails_for_a_moment_is_sent_again_not_the_whole_upload() {
+    let s3 = mock_s3();
+    let mut config = s3.config("");
+    config.part_bytes = 1000;
+    let client = S3Client::new(config);
+    let bytes = pattern(2_500);
+    let read = |o: u64, l: u64| -> Result<Vec<u8>> { Ok(bytes[o as usize..(o + l) as usize].to_vec()) };
+    // Two parts answered 503 once each: each is sent again, and the upload is started only once.
+    s3.state.lock().unwrap().fail_parts = 2;
+    client.put_multipart("big", 2_500, |_| Ok(()), read).unwrap();
+    assert_eq!(s3.object("big").unwrap(), bytes);
+    let log = s3.log();
+    assert_eq!(log.iter().filter(|l| l.starts_with("POST") && l.contains("uploads")).count(), 1, "{log:?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("PUT")).count(), 5, "{log:?}");
+    // A completion whose answer is lost on the way back: the next try finds the upload gone and the
+    // object there whole, which is a completed upload.
+    s3.state.lock().unwrap().lose_completion = true;
+    client.put_multipart("again", 2_500, |_| Ok(()), read).unwrap();
+    assert_eq!(s3.object("again").unwrap(), bytes);
+    // A store that stays down still ends the upload with an error after a few tries, and aborts it.
+    s3.state.lock().unwrap().fail_parts = 1000;
+    let err = client.put_multipart("down", 2_500, |_| Ok(()), read).unwrap_err();
+    assert!(format!("{err:#}").contains("SlowDown"), "{err:#}");
+    assert_eq!(s3.state.lock().unwrap().fail_parts, 1000 - 1 - PART_RETRY_DELAYS.len());
+    assert!(s3.object("down").is_none());
+    assert!(s3.state.lock().unwrap().uploads.is_empty());
+}
