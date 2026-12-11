@@ -48,7 +48,7 @@ Supabase project gives you both the database and the Realtime server that live
 updates use.
 
 ```sh
-git clone https://github.com/rohit3a/krnl-os.git
+git clone https://github.com/KRNL-Studio/krnl-os.git
 cd krnl-os/hub
 npm install
 cp .env.local.example .env.local   # fill it in
@@ -237,11 +237,14 @@ name to `db_rows_add`; they cannot publish forms.
 
 ## Licence
 
-KRNL OS is source available under the [Functional Source License, Version 1.1, ALv2 Future
-License](LICENSE) (FSL-1.1-ALv2, also called FSL-1.1-Apache-2.0). You may use, change and share the
-code for any purpose except a competing product or service. Two years after each version is
-released, that version is also yours under the Apache License 2.0. The licensor is Rohit Goyal
-(KRNL Studio).
+KRNL OS is source available under the [PolyForm Noncommercial License 1.0.0](LICENSE)
+(`PolyForm-Noncommercial-1.0.0`). It is not open source. You may read, run, change and share the
+code free of charge for any noncommercial purpose: personal use, study, research, hobby projects,
+and use by charities, schools, public research bodies and government. Any commercial use needs a
+commercial licence. The licensor is Rohit Goyal (KRNL Studio). Write to team@krnl.studio.
+
+Contributions are welcome once you have signed the [contributor licence agreement](CLA.md). The
+CLA check on your first pull request tells you how.
 
 The connectors (`packages/connectors/`) and the dev mode SDK (`packages/devmode/`) are under the
 [MIT License](packages/connectors/LICENSE), so you can build them into your own apps freely.

@@ -34,6 +34,8 @@ jobs:
           python3 -B .github/ci/check-runner-cost.py
       - name: Check when workflows run
         run: python3 -B -m unittest discover -s .github/ci -p test_workflow_scope.py
+      - name: Check the CLA check
+        run: python3 -B -m unittest discover -s .github/ci -p test_cla.py
       - name: Check inputs shared by Hub and Core
         run: |
           node krnl/crates/krnl-mcp/catalog.mjs --check

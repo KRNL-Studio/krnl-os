@@ -1,0 +1,57 @@
+name: CLA
+
+# Checks that everyone in a pull request has signed the contributor licence agreement (CLA.md).
+# The check itself is .github/ci/cla.py, which says who has to sign and where signatures are kept.
+#
+# It runs on `pull_request_target`, so a pull request from a fork gets a token that can comment and
+# record signatures. That is safe only because nothing here checks out or runs the pull request's
+# code: the checkout below is the base branch, and the script reads the pull request through the API.
+# Never add `ref: ${{ github.event.pull_request.head.sha }}` or a step that builds the pull request.
+#
+# Cost: the job runs on a GitHub-hosted runner (ubuntu-latest), which bills a minute a run while the
+# repository is private and is free once it is public. It skips, using no runner at all, for pull
+# requests from the owner and from bots, and for comments that neither sign nor ask for a recheck.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  actions: write # re-run the pull request's failed check once its people have signed
+  contents: write # the signatures file, on its own branch (never main)
+  pull-requests: write # the comment that says who still has to sign
+
+# One run at a time, so two people signing at once do not both rewrite the signatures file.
+concurrency:
+  group: cla
+  cancel-in-progress: false
+
+jobs:
+  cla:
+    if: >-
+      (github.event_name == 'pull_request_target'
+        && github.event.pull_request.user.login != 'rohit3a'
+        && github.event.pull_request.user.type != 'Bot')
+      || (github.event_name == 'issue_comment'
+        && github.event.issue.pull_request
+        && github.event.comment.user.type != 'Bot'
+        && (contains(github.event.comment.body, 'I have read the KRNL OS Contributor Licence Agreement')
+          || github.event.comment.body == 'recheck'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/ci/cla.py
+          sparse-checkout-cone-mode: false
+      - name: Check the CLA
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLA_ALLOWLIST: rohit3a,*[bot]
+          CLA_BRANCH: cla-signatures
+          CLA_PATH: signatures/cla.json
+          CLA_VERSION: '1.0'
+          CLA_WORKFLOW: cla.yml
+        run: python3 -I -B .github/ci/cla.py

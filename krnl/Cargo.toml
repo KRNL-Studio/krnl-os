@@ -9,7 +9,7 @@ members = ["crates/krnl-core", "crates/krnl-store", "crates/krnl-keys", "crates/
 edition = "2021"
 version = "0.1.0"
 publish = false
-license = "FSL-1.1-ALv2"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [workspace.dependencies]
 krnl-core = { path = "crates/krnl-core" }
