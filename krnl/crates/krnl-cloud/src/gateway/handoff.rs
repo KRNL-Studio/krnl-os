@@ -17,6 +17,11 @@ use crate::{db, db_result, now, page, session_digest, Dashboard, HttpResult};
 
 const HANDOFF_TTL: Duration = Duration::from_secs(60);
 const MAX_PENDING: usize = 1024;
+/// Handoffs one dashboard session, or one workspace, may have waiting at once. Each is redeemed
+/// within seconds, so these leave room for retries while no single account can fill the map for
+/// everyone else.
+const MAX_PENDING_PER_SESSION: usize = 8;
+const MAX_PENDING_PER_WORKSPACE: usize = 32;
 const OPEN_SCRIPT: &str = include_str!("open.js");
 
 pub(crate) struct Refresh {
@@ -50,6 +55,14 @@ impl Pending {
         pending.retain(|_, handoff| handoff.expires > now);
         if pending.len() >= MAX_PENDING {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let (mut same_session, mut same_workspace) = (0, 0);
+        for waiting in pending.values() {
+            same_session += usize::from(waiting.session == handoff.session);
+            same_workspace += usize::from(waiting.target.id == handoff.target.id);
+        }
+        if same_session >= MAX_PENDING_PER_SESSION || same_workspace >= MAX_PENDING_PER_WORKSPACE {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         let handle = random_token();
         pending.insert(handle.clone(), handoff);
@@ -220,4 +233,43 @@ pub(super) async fn redeem(state: &Dashboard, target: &Target, req: Request) -> 
     parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     parts.headers.insert(header::ORIGIN, HeaderValue::from_str(&state.origin).expect("validated dashboard origin"));
     Ok(Request::from_parts(parts, Body::from(body)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handoff(workspace: &str, session: u8) -> Handoff {
+        Handoff {
+            target: Target {
+                id: workspace.into(),
+                slug: workspace.into(),
+                upstream: "10.0.0.1:8080".parse().unwrap(),
+                generation: 1,
+                workos_org: None,
+            },
+            session: [session; 32],
+            token: Zeroizing::new("token".into()),
+            expires: Instant::now() + HANDOFF_TTL,
+        }
+    }
+
+    #[test]
+    fn one_session_or_workspace_cannot_fill_the_map_for_everyone() {
+        let pending = Pending::default();
+        for _ in 0..MAX_PENDING_PER_SESSION {
+            pending.insert(handoff("ws_a", 1)).unwrap();
+        }
+        assert_eq!(pending.insert(handoff("ws_a", 1)), Err(StatusCode::TOO_MANY_REQUESTS));
+        // Another session, on another workspace, is untouched.
+        pending.insert(handoff("ws_b", 2)).unwrap();
+
+        // Many sessions on one workspace stop at that workspace's share.
+        let pending = Pending::default();
+        for session in 0..MAX_PENDING_PER_WORKSPACE {
+            pending.insert(handoff("ws_a", session as u8)).unwrap();
+        }
+        assert_eq!(pending.insert(handoff("ws_a", 200)), Err(StatusCode::TOO_MANY_REQUESTS));
+        pending.insert(handoff("ws_b", 200)).unwrap();
+    }
 }
