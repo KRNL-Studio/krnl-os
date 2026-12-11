@@ -372,6 +372,17 @@ async fn each_hosted_caller_is_answered_as_themselves() {
             StatusCode::UNAUTHORIZED
         );
     }
+    // Two Authorization headers sign no one in, whichever comes first: the launch token never gets through
+    // behind another, and a good token is not read past a second one.
+    for pair in [[launch.as_str(), alice.as_str()], [launch.as_str(), "Bearer nope"], [alice.as_str(), bob.as_str()]] {
+        let headers = [("authorization", pair[0]), ("authorization", pair[1])];
+        assert_eq!(rpc(&app, &headers, "query", "users:me").await.status, StatusCode::UNAUTHORIZED, "{pair:?}");
+        assert_eq!(
+            ask(&app, Method::POST, "/api/realtime-token", &headers, Value::Null).await.status,
+            StatusCode::UNAUTHORIZED,
+            "{pair:?}"
+        );
+    }
     // A caller header from outside is thrown away: with no token it signs no one in, and with Bob's
     // token the caller is Bob.
     let forged = encode_caller(&Verified {
