@@ -436,11 +436,13 @@ fn dashboard_router(state: Arc<Dashboard>) -> Router {
         .route("/workspaces", post(create_workspace))
         .route("/workspaces/{id}/status", get(workspace_status))
         .route("/workspaces/{id}/open", get(gateway::open_workspace).post(gateway::issue_handoff))
+        .route("/workspaces/{id}/manage", get(lifecycle::manage::page_for))
         .route("/workspaces/{id}/delete", post(lifecycle::removal::request))
         .route("/workspaces/{id}/export", post(lifecycle::export::request))
         .route("/workspaces/{id}/exports/{export_id}", get(lifecycle::export::status))
         .route("/workspaces/{id}/exports/{export_id}/download", get(lifecycle::export::download))
         .route("/workspace-open.js", get(gateway::open_script))
+        .route("/workspace-manage.js", get(lifecycle::manage::script))
         .route(krnl_api::cloud_device::AUTHORIZE, get(device::authorize_page).post(device::authorize))
         .route(krnl_api::cloud_device::TOKEN, post(device::token))
         .route(krnl_api::cloud_device::WORKSPACES, get(device::workspaces))
@@ -907,6 +909,7 @@ async fn dashboard(
         };
         let status = escape_html(status);
         let mut action = gateway::open_link(&workspace);
+        action.push_str(&lifecycle::manage::link(&workspace));
         if state.billing.is_some() && workspace.checkout_available {
             write!(action, r#" <a href="/workspaces/{}/checkout">Review checkout</a>"#, workspace.id)
                 .expect("writing to a string");

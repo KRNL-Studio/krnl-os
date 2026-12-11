@@ -238,6 +238,11 @@ endpoints and record the installed image digest.
 These routes are available on the dashboard host. They require the owner's dashboard session.
 Include the dashboard CSRF value in `X-CSRF-Token` on POST requests.
 
+The dashboard links each workspace to `/workspaces/{id}/manage`, a page with an export button
+and a delete form that call these routes and the deletion route below. It shows the download
+link, unlock key and SHA-256 when the export is ready, and sends the owner to `/reauth` when a
+deletion needs a fresh sign-in.
+
 | Method and path | Result |
 | --- | --- |
 | `POST /workspaces/{id}/export` | Queues an export or returns the existing pending request with HTTP 202, `export_id` and `status`. Returns HTTP 429 when the workspace has two outstanding exports awaiting generation or cleanup. |
