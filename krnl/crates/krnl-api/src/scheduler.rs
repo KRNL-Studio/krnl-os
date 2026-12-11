@@ -251,9 +251,20 @@ async fn run(app: Arc<App>) {
             continue;
         }
         if !recovered {
-            recovered = true;
-            if let Some(Err(e)) = blocking(&app, |app| recover(app)).await {
-                tracing::error!("[jobs] recovering interrupted jobs failed: {e:#}");
+            // Tried again until it works: interrupted jobs left marked running are never purged
+            // and still count as live import workers.
+            match blocking(&app, |app| recover(app)).await {
+                Some(Ok(_)) => recovered = true,
+                failed => {
+                    match failed {
+                        Some(Err(e)) => tracing::error!("[jobs] recovering interrupted jobs failed: {e:#}"),
+                        _ => tracing::error!("[jobs] recovering interrupted jobs panicked"),
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = app.shutdown.signaled() => {}
+                    }
+                }
             }
             continue;
         }
@@ -593,33 +604,54 @@ fn finish(app: &App, id: &str, name: &str, result: AppResult<()>, was: &str) {
 /// marked running here (a mutation and its success mark are one transaction), and an action may
 /// have done part of its work, so each is marked failed and never run again, whatever its path
 /// names now. Today's engine runs an interrupted mutation again, up to three times; none can be
-/// interrupted here. The rows are found and changed under one write, so nothing changes them
-/// between. TS: runtime.ts:1340 recoverJobs
+/// interrupted here. Each job is settled in a write of its own, so one whose import cannot be
+/// stopped cleanly (its stop refused) is still marked failed and never holds back the others; a
+/// job a write already settled is left as it is. TS: runtime.ts:1340 recoverJobs
 fn recover(app: &App) -> anyhow::Result<usize> {
-    write(app, || {
+    let running: Vec<String> = write(app, || {
         app.store.write(|w| {
-        let running: Vec<String> = {
             let mut stmt = w
                 .conn()
                 .prepare_cached("select id from _scheduled_functions where doc ->> '$.state.kind' = 'inProgress'")?;
             let ids = stmt.query_map([], |r| r.get(0))?;
-            ids.collect::<krnl_store::rusqlite::Result<_>>()?
-        };
-        for id in &running {
-            let Some(job) = w.get(Table::ScheduledFunctions, id)? else { continue };
-            tracing::warn!("[jobs] {} was interrupted; marked failed", str_of(&job, "name"));
-            set_state(w, id, json!({ "kind": "failed", "error": "Interrupted: the job stopped before it finished." }))?;
-            let import_id = job.get("args").and_then(|args| args.pointer("/0/importId")).and_then(Value::as_str);
-            if let ("databaseImports:work", Some(import_id)) = (str_of(&job, "name"), import_id) {
-                let Some(Job::Mutation(stop)) = functions::job("databaseImports:stop") else {
-                    return Err(anyhow!("databaseImports:stop is not registered"));
-                };
-                stop(app, w, json!({"importId": import_id, "scheduledId": id, "message": "The import stopped before it finished."}))?;
+            Ok(ids.collect::<krnl_store::rusqlite::Result<_>>()?)
+        })
+    })?;
+    let mut settled = 0;
+    for id in &running {
+        let done = match write(app, || app.store.write(|w| recover_one(app, w, id, true))) {
+            Ok(done) => done,
+            Err(e) => {
+                tracing::error!("[jobs] stopping the work of interrupted job {id} failed: {e:#}");
+                write(app, || app.store.write(|w| recover_one(app, w, id, false)))?
             }
-        }
-        Ok(running.len())
-    })
-    })
+        };
+        settled += usize::from(done);
+    }
+    Ok(settled)
+}
+
+/// Mark one interrupted job failed, and with `stop`, stop the import it was working on. False when
+/// it is no longer marked running.
+fn recover_one(app: &App, w: &Write, id: &str, stop: bool) -> anyhow::Result<bool> {
+    let Some(job) = w.get(Table::ScheduledFunctions, id)? else { return Ok(false) };
+    if state_of(&job) != "inProgress" {
+        return Ok(false);
+    }
+    tracing::warn!("[jobs] {} was interrupted; marked failed", str_of(&job, "name"));
+    set_state(w, id, json!({ "kind": "failed", "error": "Interrupted: the job stopped before it finished." }))?;
+    let import_id = job.get("args").and_then(|args| args.pointer("/0/importId")).and_then(Value::as_str);
+    if let (true, "databaseImports:work", Some(import_id)) = (stop, str_of(&job, "name"), import_id) {
+        let Some(Job::Mutation(stop)) = functions::job("databaseImports:stop") else {
+            return Err(anyhow!("databaseImports:stop is not registered"));
+        };
+        stop(
+            app,
+            w,
+            json!({"importId": import_id, "scheduledId": id, "message": "The import stopped before it finished."}),
+        )?;
+    }
+    Ok(true)
 }
 
 // TS: hub/server/engine/runtime.ts:1721 (hasLaterImportWorker)
