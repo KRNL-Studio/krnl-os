@@ -124,3 +124,13 @@ describe('the preview client reads live, as the real one does', () => {
     stop();
   });
 });
+
+describe('every query the app reads has sample data', () => {
+  test('a project page query never answers null for want of a fixture', async () => {
+    // Overview, Apps, Releases, Product docs and Dev mode each crashed on a null the real backends never give.
+    const { answer } = await import('../preview/fixtures');
+    for (const name of ['members:ofProject', 'devmode:sites', 'github:forProject', 'github:proposals', 'whatChanged:status', 'whatsTrue:status', 'templates:list', 'uiPages:list']) {
+      expect(answer(name, { projectId: 'p_vale', workspaceId: 'ws1' }), name).not.toBeNull();
+    }
+  });
+});

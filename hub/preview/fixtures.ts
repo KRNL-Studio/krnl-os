@@ -637,6 +637,29 @@ const answers: Record<string, (a: Any) => Any> = {
   }),
   'members:list': () => [...members, ...databaseMemberRows],
   'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
+  // A project's own pages (Overview, Apps, Releases, Product docs, Dev mode) read these. Without them every one of
+  // those pages crashed in the preview on a null answer the real backends never give.
+  'members:ofProject': () =>
+    people.map((p) => ({ id: p._id, name: p.name, kind: p.kind, role: p.role, via: p.role === 'member' ? 'workspace' : 'admin' })),
+  'devmode:signing': () => false,
+  'devmode:sites': () => ({
+    sites: [{ _id: 'site1', name: 'ResumeGuru', origins: ['https://resumeguru.ai'], assigneeId: 'mclaude000', priority: 2 }],
+    canManage: true,
+  }),
+  'github:forProject': () => ({
+    configured: true,
+    canManage: true,
+    repos: [],
+    installations: [],
+    installed: false,
+    noRepository: false,
+    strays: [],
+  }),
+  'github:proposals': () => ({ canAccept: true, rows: [] }),
+  'whatChanged:status': () => ({ linked: false, products: [], canManage: true, role: 'publisher', provisioning: null }),
+  'whatsTrue:status': () => ({ product: null, canManage: true, available: true, provisioning: null }),
+  'templates:list': () => [],
+  'uiPages:list': () => [],
   'inbox:list': (a) =>
     inbox
       .filter((i) => !!i.n.doneAt === !!a.done && (a.done || !asleep(i)))
