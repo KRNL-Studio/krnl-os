@@ -744,12 +744,16 @@ async fn websocket(
     State(app): State<Arc<App>>,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     RawQuery(query): RawQuery,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     if app.shutdown.is_set() {
         return json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "stopping" }));
     }
     let hosted = app.remote_auth.is_remote();
+    if !hosted && !local_socket_origin(app.port.get().copied().unwrap_or(0), &headers) {
+        return json_answer(StatusCode::FORBIDDEN, json!({ "error": "wrong_origin" }));
+    }
     let addr = peer.map(|p| p.0 .0.ip());
     let Some(slot) = app.sockets.take(addr, hosted) else {
         let mut res = json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "too_many_sockets" }));
@@ -763,6 +767,23 @@ async fn websocket(
         let _slot = slot;
         realtime::socket_until(app.clone(), socket, vsn, deadline).await
     })
+}
+
+/// Whether a socket opened on a core for one person comes from the app itself. A browser sends any page's
+/// own origin with a websocket upgrade, and the upgrade is not held back by CORS, so without this any site
+/// the person visits could hold this core's sockets open (and take every place `MAX_SOCKETS` allows). The
+/// desktop window is always `http://127.0.0.1:{port}` (or `localhost`, which the Host check also takes);
+/// krnld, the agent kit and other programs send no `Origin` at all. Anything else, `null` (an opaque
+/// sandbox frame) and a repeated `Origin` are refused.
+fn local_socket_origin(port: u16, headers: &HeaderMap) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    match (origins.next(), origins.next()) {
+        (None, _) => true,
+        (Some(origin), None) => origin
+            .to_str()
+            .is_ok_and(|o| o == format!("http://127.0.0.1:{port}") || o == format!("http://localhost:{port}")),
+        _ => false,
+    }
 }
 
 async fn rest_broadcast(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -1924,6 +1945,42 @@ mod tests {
             assert_eq!(send(&app, "HEAD", path, &[]).await, (405, String::new()), "{path}");
         }
         assert_eq!(send(&app, "HEAD", "/api/rewritten?__path=missing-asset", &[]).await, (404, String::new()));
+    }
+
+    /// The status a websocket upgrade is answered with, sending `origins` as its `Origin` headers.
+    async fn upgrade_status(port: u16, origins: &[&str]) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let origin: String = origins.iter().map(|o| format!("Origin: {o}\r\n")).collect();
+        let request = format!(
+            "GET /realtime/v1/websocket?apikey=local&vsn=2.0.0 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).await.unwrap();
+        std::str::from_utf8(&head[9..12]).unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_local_socket_is_opened_only_by_the_app_or_a_program() {
+        let app = served("socket-origin").await;
+        let port = app.port;
+        let own = format!("http://127.0.0.1:{port}");
+        let named = format!("http://localhost:{port}");
+        assert_eq!(upgrade_status(port, &[]).await, 101);
+        assert_eq!(upgrade_status(port, &[&own]).await, 101);
+        assert_eq!(upgrade_status(port, &[&named]).await, 101);
+        let other_port = format!("http://127.0.0.1:{}", port.wrapping_add(1));
+        for origins in [
+            &["https://evil.example"][..],
+            &["null"],
+            &[&other_port],
+            &["https://127.0.0.1"],
+            &[&own, "https://evil.example"],
+            &[&own, &own],
+        ] {
+            assert_eq!(upgrade_status(port, origins).await, 403, "{origins:?}");
+        }
     }
 
     #[cfg(not(feature = "test-identities"))]
