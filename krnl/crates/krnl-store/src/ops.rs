@@ -829,6 +829,9 @@ impl<'c> Write<'c> {
         let mut changed = 0;
         for op in ops {
             let hlc = Hlc::decode(&op.hlc).context("a change with a bad clock reading")?;
+            // The log holds every stamp in one spelling, so look for this one in that spelling:
+            // another spelling of a stamp already here is the same change sent twice.
+            let stamp = hlc.encode();
             self.store.clock.lock().unwrap().observe(hlc);
             // A change to a local table never comes from another device; one that claims to is dropped.
             let Some(table) = Table::from_number(op.table).filter(|t| !local_write_table(*t)) else { continue };
@@ -836,11 +839,17 @@ impl<'c> Write<'c> {
                 warn_dropped_key(table, &op.id, &op.field);
                 continue;
             }
+            // No device logs a change to `_id` or another system name; read back, it would stand in
+            // for the row's own (`docs::row_to_doc`). Only the creation time and the tombstone travel.
+            if op.field.starts_with('_') && op.field != "_creationTime" && !op.is_tombstone() {
+                tracing::warn!(table = table.name(), row_id = %op.id, field = ?op.field, "Dropped a change to a system field");
+                continue;
+            }
             // Already here (sent twice, or came back by another path).
             let seen: Option<i64> = self
                 .conn
                 .prepare_cached("select 1 from ops where hlc = ?1")?
-                .query_row([&op.hlc], |r| r.get(0))
+                .query_row([&stamp], |r| r.get(0))
                 .optional()?;
             if seen.is_some() {
                 continue;
@@ -867,7 +876,7 @@ impl<'c> Write<'c> {
                 }
                 continue;
             }
-            if newest.is_some_and(|n| n > op.hlc) {
+            if newest.is_some_and(|n| n > stamp) {
                 continue;
             }
             let mut value = op.value.clone();
@@ -1726,6 +1735,60 @@ mod tests {
             }
             assert_eq!(row_values(&store, &id), Some(json!({"title": "imported", "total": 9})), "{order:?}");
         }
+    }
+
+    /// A change that comes back with its clock written another way (no leading zeros) is the same
+    /// change: it is skipped as a copy, not logged again (which the log refuses), and a later
+    /// change written that way still loses to a newer one here.
+    #[test]
+    fn a_change_sent_again_in_another_clock_spelling_is_a_copy() {
+        let id = krnl_core::new_id(Table::Issues);
+        let op = |hlc: &str, field: &str, value: Value| Op {
+            hlc: hlc.into(),
+            table: Table::Issues.number(),
+            id: id.clone(),
+            field: field.into(),
+            value: Some(value),
+        };
+        let created = op("0000000000001-000000-0000000000000abc", "_creationTime", json!(1));
+        let title = op("0000000000002-000000-0000000000000abc", "title", json!("first"));
+        let (_dir, path) = temp_db("clock-spelling");
+        let store = Store::open_for_test(&path, &[7u8; 32]).unwrap();
+        assert_eq!(store.write(|w| w.apply(&[created, title])).unwrap(), 2);
+        let again = op("2-0-abc", "title", json!("first"));
+        assert_eq!(store.write(|w| w.apply(&[again])).unwrap(), 0);
+        let newer = op("0000000000005-000000-0000000000000abc", "title", json!("newer"));
+        let older = op("3-0-abc", "title", json!("older"));
+        store.write(|w| w.apply(&[newer, older])).unwrap();
+        let doc = store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap();
+        assert_eq!(doc["title"], json!("newer"));
+    }
+
+    /// A change to `_id` (or another system name) is dropped: stored, it would replace the row's
+    /// own id when the row is read.
+    #[test]
+    fn a_change_to_a_system_field_is_dropped() {
+        let id = krnl_core::new_id(Table::Issues);
+        let op = |millis: u64, field: &str, value: Value| Op {
+            hlc: krnl_core::Hlc { millis, counter: 0, device: 0xabc }.encode(),
+            table: Table::Issues.number(),
+            id: id.clone(),
+            field: field.into(),
+            value: Some(value),
+        };
+        let (_dir, path) = temp_db("system-field");
+        let store = Store::open_for_test(&path, &[7u8; 32]).unwrap();
+        let ops = [
+            op(1, "_creationTime", json!(1)),
+            op(2, "title", json!("kept")),
+            op(3, "_id", json!("someone else")),
+            op(4, "_other", json!(true)),
+        ];
+        assert_eq!(store.write(|w| w.apply(&ops)).unwrap(), 2);
+        let doc = store.read(|r| r.get(Table::Issues, &id)).unwrap().unwrap();
+        assert_eq!(doc["_id"], json!(id));
+        assert_eq!(doc.get("_other"), None);
+        assert_eq!(doc["title"], json!("kept"));
     }
 
     /// A device that holds a row but none of its cells yet writes one cell (a refresh, say). The
