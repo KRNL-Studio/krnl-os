@@ -87,7 +87,7 @@ describe('the registry', () => {
       endpointUrl: 'https://vps.example.com/',
       authMode: 'token',
     });
-    const cloud = r.add({ name: 'Cloud', hostType: 'cloud', endpointUrl: 'https://me.krnl.cloud', authMode: 'token' });
+    const cloud = r.add({ name: 'Cloud', hostType: 'cloud', endpointUrl: 'https://me.krnlcloud.app', authMode: 'token' });
     expect(vps).toMatchObject({
       name: 'Work VPS',
       hostType: 'vps',
