@@ -106,6 +106,9 @@ export function HeldRuns({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
   const page = useQuery(api.runLimits.releaseHolds, { workspaceId, cursor: pages[pages.length - 1] });
   const release = useMutation(api.runs.release);
   const releaseAll = useMutation(api.runs.releaseDevice);
+  // Releasing the last run on a later page left that page empty, with no rows and no way on but Previous. Step back
+  // to the page before it, which still lists the rest (or hides the section when nothing is held any more).
+  if (pages.length > 0 && page !== undefined && !page.runs.length) setPages(pages.slice(0, -1));
   if (!pages.length && !page?.runs.length && !page?.cursor) return null;
   const devices = new Map<Id<'apiKeys'>, Hold[]>();
   for (const run of page?.runs ?? []) {
