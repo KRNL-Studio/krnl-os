@@ -1401,3 +1401,18 @@ fn clearing_ends_when_the_store_keeps_listing_an_upload_it_was_told_to_abort() {
     let aborts = s3.log().iter().filter(|l| l.starts_with("DELETE") && l.contains("uploadId=ghost")).count();
     assert_eq!(aborts, 3);
 }
+
+#[test]
+fn a_listing_that_hands_back_a_token_it_gave_before_is_refused() {
+    let s3 = mock_s3();
+    let client = S3Client::new(s3.config(""));
+    for key in ["p/a", "p/b", "p/c", "p/d", "p/e"] {
+        client.put(key, Bytes::from_static(b"x")).unwrap();
+    }
+    assert_eq!(client.list("p/").unwrap().len(), 5);
+    s3.state.lock().unwrap().repeat_token = true;
+    let before = s3.log().len();
+    let err = client.list("p/").unwrap_err();
+    assert!(format!("{err:#}").contains("already sent"), "{err:#}");
+    assert_eq!(s3.log().len() - before, 2, "it went round instead of stopping");
+}

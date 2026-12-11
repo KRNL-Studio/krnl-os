@@ -773,6 +773,7 @@ impl S3Client {
         }
         let mut out = Vec::new();
         let mut token: Option<String> = None;
+        let mut tokens = std::collections::HashSet::new();
         for _ in 0..10_000 {
             let mut query = vec![("list-type", "2"), ("prefix", under)];
             if let Some(t) = token.as_deref() {
@@ -795,7 +796,14 @@ impl S3Client {
             if xml_value(&text, "IsTruncated").as_deref() != Some("true") {
                 return Ok(out);
             }
-            token = Some(xml_value(&text, "NextContinuationToken").context("a truncated listing had no token")?);
+            let next = xml_value(&text, "NextContinuationToken").context("a truncated listing had no token")?;
+            // A store that hands back a token it gave before would send the same pages round and round,
+            // each one's objects listed again, until the page limit.
+            ensure!(
+                !next.is_empty() && tokens.insert(next.clone()),
+                "the object store's listing went back to a page it had already sent"
+            );
+            token = Some(next);
         }
         bail!("the object store's listing did not end")
     }
