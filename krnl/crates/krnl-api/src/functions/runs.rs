@@ -427,14 +427,14 @@ pub(crate) fn summon(
         }
     }
     // A project being deleted for good takes no run, whichever of its issues, channels or itself the run is
-    // about (KOB-35).
+    // about (KOB-35). Nor does a project of another workspace: the run would carry its name.
     let projects = [
         a.project_id.as_deref(),
         issue.as_ref().and_then(|i| text(i, "projectId")),
         asked.as_ref().and_then(|c| text(c, "projectId")),
     ];
     for p in projects.into_iter().flatten().filter(|p| !p.is_empty()) {
-        if live_project(w, p)?.is_none() {
+        if live_project(w, p)?.is_none_or(|project| !ours(&project)) {
             return Err(fail("not_found", "No such project"));
         }
     }
@@ -1519,6 +1519,24 @@ mod tests {
         assert_eq!(app_error(refused), ("bad_request".into(), "That channel is not in that project".into()));
         // The issue's own project, named or not, starts the run.
         let a = json!({ "agentId": x.agent, "prompt": "Go", "projectId": x.project, "issueId": issue });
+        assert!(x.start(&x.rohit, a).unwrap().is_string());
+    }
+
+    #[test]
+    fn a_run_in_a_project_of_another_workspace_is_refused() {
+        let x = World::new("foreign-project");
+        let elsewhere = x.put(Table::Workspaces, json!({ "name": "Elsewhere", "slug": "elsewhere" }));
+        let theirs = x.put(
+            Table::Projects,
+            json!({ "workspaceId": elsewhere, "name": "Secret", "key": "SEC", "color": "#222", "status": "active",
+                    "nextIssueNumber": 1, "order": 1 }),
+        );
+        let a = json!({ "agentId": x.agent, "prompt": "Go", "projectId": theirs });
+        let refused = x.start(&x.rohit, a).unwrap_err();
+        assert_eq!(app_error(refused), ("not_found".into(), "No such project".into()));
+        assert!(x.rows(Table::Runs, "workspaceId", &x.ws).is_empty());
+        // The workspace's own project still takes the run.
+        let a = json!({ "agentId": x.agent, "prompt": "Go", "projectId": x.project });
         assert!(x.start(&x.rohit, a).unwrap().is_string());
     }
 
