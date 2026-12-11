@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 import type { Perms } from '../src/shell/access';
 
-vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation: () => async () => '', useConvex: () => ({}) }));
+vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation: () => async () => '', useConvex: () => ({ subscribe: () => () => {}, current: () => ({ value: undefined, error: null, loaded: false }) }) }));
 const signOut = vi.fn();
 vi.mock('../src/auth', () => ({ useAuth: () => ({ signOut, user: null }) }));
 

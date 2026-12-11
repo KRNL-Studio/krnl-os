@@ -8,7 +8,7 @@ use krnl_store::{Doc, Order};
 use serde_json::{json, Value};
 
 use super::{is_snoozed, wake, OPEN_LIMIT, STALE_AFTER_MS};
-use crate::functions::world::World;
+use crate::functions::world::{person, World};
 use crate::functions::{fields, now_ms, str_of};
 use crate::Identity;
 
@@ -96,6 +96,10 @@ impl World {
 
     fn badge(&self, who: &Identity) -> u64 {
         self.ok(who, "inbox:unreadCount", json!({ "workspaceId": self.ws })).as_u64().unwrap()
+    }
+
+    fn waiting(&self, who: &Identity) -> u64 {
+        self.ok(who, "inbox:waitingCount", json!({ "workspaceId": self.ws })).as_u64().unwrap()
     }
 
     fn snoozed(&self, who: &Identity) -> Vec<Value> {
@@ -608,4 +612,32 @@ fn the_rules_the_page_shares_read_the_item_as_today() {
         super::form_of(&n(json!({ "kind": "comment", "title": "New response to X", "docId": "d", "issueId": "i" }))),
         None
     );
+}
+
+#[test]
+fn only_open_questions_wait_on_the_person_read_or_not_but_not_snoozed_done_older_or_for_someone_else() {
+    let w = World::new("waiting");
+    let bot = w.add_agent("cube-comms@rog");
+    // An unread FYI item gives a count, but nothing waits.
+    w.add_notices(&w.me, 0, 1);
+    assert_eq!(w.badge(&w.owner), 1);
+    assert_eq!(w.waiting(&w.owner), 0);
+
+    let asked = w.add_question(&bot, &w.me, "Approve this draft?", 0.0);
+    assert_eq!(w.waiting(&w.owner), 1);
+    // Reading a question does not answer it.
+    w.ok(&w.owner, "inbox:markRead", json!({ "id": asked }));
+    assert_eq!(w.waiting(&w.owner), 1);
+
+    w.add_question(&bot, &w.me, "Approve this draft?", STALE_AFTER_MS + HOUR);
+    let later = w.add_question(&bot, &w.me, "Approve this draft?", 0.0);
+    w.ok(&w.owner, "inbox:snooze", json!({ "workspaceId": w.ws, "ids": [later], "until": now_ms() + DAY }));
+    let (priya, priya_me) = w.join("priya");
+    w.add_question(&bot, &priya_me, "Approve this draft?", 0.0);
+    assert_eq!(w.waiting(&w.owner), 1);
+    assert_eq!(w.waiting(&priya), 1);
+
+    w.ok(&w.owner, "inbox:setDone", json!({ "id": asked, "done": true }));
+    assert_eq!(w.waiting(&w.owner), 0);
+    assert_eq!(w.waiting(&person("bob")), 0);
 }
