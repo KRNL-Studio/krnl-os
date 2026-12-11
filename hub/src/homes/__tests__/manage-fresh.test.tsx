@@ -23,7 +23,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await act(() => root.unmount());
+  await act(async () => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
 });
@@ -42,30 +42,29 @@ const buttonNamed = (name: string) =>
   [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === name);
 
 test('a rename left open is gone when the dialog opens again', async () => {
-  await act(() => root.render(dialog(true)));
+  await act(async () => root.render(dialog(true)));
   await act(async () => buttonNamed('Rename')!.click());
   expect(renameBox()).not.toBeNull();
 
-  await act(() => root.render(dialog(false)));
-  await act(() => root.render(dialog(true)));
+  await act(async () => root.render(dialog(false)));
+  await act(async () => root.render(dialog(true)));
   expect(renameBox()).toBeNull();
   expect(buttonNamed('Rename')).toBeDefined();
 });
 
 test('an error from the last rename is gone when the dialog opens again', async () => {
-  await act(() => root.render(dialog(true)));
+  await act(async () => root.render(dialog(true)));
   await act(async () => buttonNamed('Rename')!.click());
   const box = renameBox()!;
   // Longer than a name may be: the registry refuses it, and the dialog shows why.
   await act(async () => {
-    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
-    set.call(box, 'x'.repeat(61));
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(box, 'x'.repeat(61));
     box.dispatchEvent(new Event('input', { bubbles: true }));
   });
   await act(async () => box.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
   expect(document.querySelector('[role="alert"]')).not.toBeNull();
 
-  await act(() => root.render(dialog(false)));
-  await act(() => root.render(dialog(true)));
+  await act(async () => root.render(dialog(false)));
+  await act(async () => root.render(dialog(true)));
   expect(document.querySelector('[role="alert"]')).toBeNull();
 });
