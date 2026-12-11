@@ -61,6 +61,22 @@ pub(super) fn scratch(cfg: &Config) -> PathBuf {
     PathBuf::from(join(&[&kit.to_string_lossy(), "runs"]))
 }
 
+/// `runs/` beside the config, made if need be (mode 0700). Refused when it is a link or belongs
+/// to another account: a config given with --config may sit in a folder others can write, and
+/// runs' folders and prompt files must not land where someone else chose.
+pub(super) async fn own_scratch(cfg: &Config) -> io::Result<PathBuf> {
+    let root = scratch(cfg);
+    tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).await?;
+    let st = tokio::fs::symlink_metadata(&root).await?;
+    if !st.is_dir() || st.uid() != crate::paths::uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is a link or belongs to another account", root.display()),
+        ));
+    }
+    Ok(root)
+}
+
 // TS: atlas-runner.mjs SCRATCH_KEEP_MS
 pub(super) const SCRATCH_KEEP_MS: f64 = 7.0 * 86_400_000.0;
 
@@ -146,8 +162,7 @@ pub(super) fn made(cfg: &Config, name: &str, st: &fs::Metadata) {
 
 // TS: atlas-runner.mjs scratchFor. The folder goes on the list only when this call made it.
 pub(super) async fn scratch_for(cfg: &Config, run: &Run) -> io::Result<PathBuf> {
-    let root = scratch(cfg);
-    tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).await?;
+    let root = own_scratch(cfg).await?;
     let name = scratch_name(&run.id);
     let dir = PathBuf::from(join(&[&root.to_string_lossy(), &name]));
     match tokio::fs::DirBuilder::new().mode(0o700).create(&dir).await {
@@ -465,6 +480,17 @@ mod tests {
         let mut r = run();
         r.id = "not-a-folder".into();
         assert!(scratch_for(&cfg, &r).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn runs_beside_the_config_that_is_a_link_is_refused() {
+        let t = Temp::new();
+        let cfg = t.config(&[]);
+        let elsewhere = t.dir("elsewhere");
+        symlink(&elsewhere, scratch(&cfg)).unwrap();
+        let err = scratch_for(&cfg, &run()).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing is made through the link");
     }
 
     fn run_of(id: &str) -> Run {

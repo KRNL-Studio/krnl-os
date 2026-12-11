@@ -361,6 +361,20 @@ pub(crate) fn write_private(path: &Path, text: &[u8]) -> std::io::Result<()> {
     written
 }
 
+/// Writes what a runner is doing, with this krnld's pid and the time, in its `status.json`, for
+/// the desktop app and `krnld homes`. Best effort: a runner runs the same without it. The file
+/// sits beside a config that may be in a shared folder, so it goes through `write_private`,
+/// never through a link someone put there.
+pub fn write_health(path: &Path, health: &Health) {
+    let mut said = serde_json::to_value(health).unwrap_or_default();
+    said["pid"] = serde_json::json!(std::process::id());
+    said["at"] = serde_json::json!(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0));
+    let _ = write_private(path, said.to_string().as_bytes());
+}
+
 /// TS: randomUUID, a version 4 UUID.
 fn random_uuid() -> String {
     uuid::Builder::from_random_bytes(rand::random()).into_uuid().to_string()
@@ -382,6 +396,24 @@ mod tests {
         assert_eq!(ms(Some("0x10")), 16_000);
         assert_eq!(ms(Some("-5")), 1000);
         assert_eq!(ms(Some("Infinity")), 1000);
+    }
+
+    #[test]
+    fn health_never_writes_through_a_link_beside_the_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("krnld-health-{}", random_uuid()));
+        std::fs::create_dir(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let status = dir.join("status.json");
+        // Someone who can write the config's folder links the old temporary name to a file.
+        std::os::unix::fs::symlink(&victim, status.with_extension("json.tmp")).unwrap();
+        write_health(&status, &Health::Starting);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        let said: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&status).unwrap()).unwrap();
+        assert_eq!(said["pid"], std::process::id());
+        assert_eq!(std::fs::metadata(&status).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
