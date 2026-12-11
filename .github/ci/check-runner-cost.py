@@ -52,7 +52,9 @@ def allowed_conditions(filename):
         release = tag.replace(" && !github.event.deleted", "")
         label = "github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac smoke')"
         gated = f"!github.event.deleted && ( ({release}) || {DISPATCH} || ({label}) )"
-        return {tag, gated, f"!cancelled() && {gated}"}
+        # The release's own gate, as krnl-mac's: a tag or a manual run, and no pull request at all.
+        release_only = f"!github.event.deleted && ( ({release}) || {DISPATCH} )"
+        return {tag, gated, f"!cancelled() && {gated}", release_only}
 
     label = "mac windows" if filename == "krnl-ci.yml" else "mac smoke"
     return {

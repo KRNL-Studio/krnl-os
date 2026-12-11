@@ -3,10 +3,11 @@
  *
  *   node krnl/tools/release-assets.mjs --version 0.1.1 --base URL --out DIR [--pubkey FILE] PACKAGES_DIR...
  *
- * It finds the packages in the PACKAGES_DIRs by kind: the .deb and the AppImage (Linux, x86-64), and
- * the .app.tar.gz and the .dmg (one universal Mac build). It copies them into DIR under names with no
- * spaces (GitHub turns a space in an asset's name into a dot, which would break app.json's links),
- * with the three update packages' signatures beside them, and writes DIR/app.json naming each update
+ * It finds the packages in the PACKAGES_DIRs by kind: the .deb and the AppImage (Linux, x86-64),
+ * the .app.tar.gz and the .dmg (one universal Mac build), and, when the release has one, the Windows
+ * installer (-setup.exe, x86-64), which is its own update package. It copies them into DIR under names
+ * with no spaces (GitHub turns a space in an asset's name into a dot, which would break app.json's
+ * links), with the update packages' signatures beside them, and writes DIR/app.json naming each update
  * package by the updater's platform keys. URL is where the assets will be downloaded from: a release's
  * download address, ending in its tag.
  *
@@ -70,6 +71,12 @@ const packages = [
   },
   { from: one('.dmg', (n) => n.endsWith('.dmg')), to: `krnl-os_${version}_universal.dmg` },
 ];
+// Windows is in a release once its signing is set up (KRNL_WINDOWS_RELEASE, krnl-release.yml). The
+// installer updates an installed app in place, so it is the update package too.
+const isInstaller = (n) => n.endsWith('-setup.exe');
+if (found.some((f) => isInstaller(basename(f)))) {
+  packages.push({ from: one('Windows installer', isInstaller), to: `krnl-os_${version}_x64-setup.exe`, keys: ['windows-x86_64', 'windows-x86_64-nsis'] });
+}
 for (const p of packages.filter((p) => p.keys)) {
   if (/_\d+\.\d+\.\d+/.test(basename(p.from)) && !basename(p.from).includes(`_${version}_`)) throw new Error(`${basename(p.from)} is not version ${version}`);
   p.signature = signatureOf(p.from, version, pinned);

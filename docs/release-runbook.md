@@ -37,7 +37,7 @@ node --input-type=module -e 'import { manifestFor } from "./hub/scripts/kit-sign
 curl -fsSL https://os.krnl.studio/agent/kit.json | jq -r .version
 ```
 
-Expect the token name, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Restore or renew any missing or expired item in the owner console. Check that **Enable Device Flow** is still ticked in KRNL OS's OAuth App settings. Keep these build inputs fixed from rehearsal through publication.
+Expect the token name, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. With Windows switched on, also expect the secrets `WINDOWS_CERTIFICATE`, `WINDOWS_PKCS11_KEY` and `WINDOWS_PKCS11_PIN`, and the variables `KRNL_WINDOWS_RELEASE` and `WINDOWS_PKCS11_MODULE` ([Windows](#windows)). Restore or renew any missing or expired item in the owner console. Check that **Enable Device Flow** is still ticked in KRNL OS's OAuth App settings. Keep these build inputs fixed from rehearsal through publication.
 
 The health commit must match the chosen hosted deployment. The kit signature and all file hashes must pass. Compare the two kit versions when deploying the same checkout. The kit version is a content hash and the web version is a Git commit. The GitHub releases and their manifests carry the desktop and krnld version. If the web rollout needs a new deploy, use `npm run deploy` in `hub/` with the owner's approved credentials as described in [Go live](go-live.md), then repeat the checks. If the hosted kit stays on an earlier deploy by design, record its SHA and kit hash.
 
@@ -68,6 +68,38 @@ To remove the runner, stop it first and run these commands from the same directo
 ./svc.sh uninstall
 ./config.sh remove --token "$(gh api -X POST repos/KRNL-Studio/krnl-os/actions/runners/remove-token --jq .token)"
 ```
+
+### Windows
+
+Windows is off until the repository variable `KRNL_WINDOWS_RELEASE` is `true`. While it is off, no Windows job runs and a release holds the Linux and Mac packages only. Once it is on, a tag or a rehearsal also builds an NSIS installer, `krnl-os_x64-setup.exe`. Installed Windows apps update themselves from it, as Linux and Mac apps do: the sign job signs it with the release key and app.json offers it under `windows-x86_64`. The update closes KRNL OS, installs and opens it again.
+
+The app is compiled on GitHub's hosted Windows (`windows-2025`). The installer is packed and signed on a krnl-2404 runner, which never runs the app's build. A second hosted Windows job installs it silently, checks Windows trusts every signature, keeps the app open for 20 seconds and uninstalls it. Hosted Windows minutes are billed on this private repository, so each run with Windows on costs money. Pull requests only run the free Linux test, `krnl/tools/windows-release-test.sh`.
+
+To switch it on:
+
+1. Buy an OV or EV code signing certificate in KRNL Studio's name from a CA such as DigiCert, Sectigo or SSL.com. CAs only issue these on a hardware key, either a USB token or a cloud HSM. The workflow reaches the key through a PKCS#11 module, so either works:
+   - **Cloud HSM** (no hardware to keep plugged in): for example a Google Cloud KMS key at HSM protection level, with the CA issuing the certificate against that key's attestation. Install Google's PKCS#11 library (`libkmsp11`) and its config on the krnl-2404 runners.
+   - **USB token**: plug it into the machine that runs the krnl-2404 runners and install the token maker's PKCS#11 module there. Only one machine can hold it. If krnl-2404 runs on more than one machine, give that one its own runner label and pin the `windows-installer` job to it.
+
+   Azure Trusted Signing and other services that sign through their own tool, not PKCS#11, would need a different signing step.
+2. Add these repository **secrets**:
+   - `WINDOWS_CERTIFICATE`: the certificate and its chain up to the CA's root, as PEM.
+   - `WINDOWS_PKCS11_KEY`: the key's PKCS#11 URI, such as `pkcs11:token=krnl;object=signing;type=private`.
+   - `WINDOWS_PKCS11_PIN`: the key's PIN or password. Leave it empty if the HSM has none.
+3. Add these repository **variables**:
+   - `WINDOWS_PKCS11_MODULE`: the module's full path on the krnl-2404 runners.
+   - `WINDOWS_TIMESTAMP_URL` (optional): the CA's RFC 3161 time-stamping address. Unset uses DigiCert's.
+4. Set `KRNL_WINDOWS_RELEASE` to `true` and run a rehearsal (**Run workflow → main**). Check that **sign and pack (windows)** reports every program signed and time-stamped, and that **open (windows)** passes. A tag with Windows on fails without the certificate. A rehearsal without it makes an unsigned installer and says so.
+
+To check the key works before spending a run, sign any Windows program on the runner with the same values, as the job does:
+
+```sh
+WINDOWS_PKCS11_MODULE=/path/to/module.so WINDOWS_PKCS11_KEY='pkcs11:...' \
+  WINDOWS_CERTIFICATE_FILE=chain.pem WINDOWS_PKCS11_PIN_FILE=pin.txt \
+  krnl/tools/windows-sign.sh some-program.exe
+```
+
+Never commit or paste the PIN or a key file. The PIN file is only for this check: delete it afterwards.
 
 ### Check the rehearsal
 

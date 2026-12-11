@@ -16,7 +16,9 @@
 //!
 //! Only release builds check. A Mac's .app and a Linux AppImage replace themselves quietly, and the
 //! new version starts at the next launch, or at once if the person says so. A .deb goes through the
-//! system's package tool, which asks for an administrator's password, so it asks first.
+//! system's package tool, which asks for an administrator's password, so it asks first. So does the
+//! Windows installer: it closes KRNL OS while it installs (`plugins.updater.windows.installMode` is
+//! passive: a progress bar and no questions) and opens it again after.
 //!
 //! Every outcome goes to the log as an `update:` line, which the release workflow's update test
 //! waits for (krnl/tools/smoke.mjs --expect).
@@ -74,20 +76,29 @@ async fn check(handle: &AppHandle) -> Result<bool> {
         }
         Err(e) => return Err(e).context(format!("downloading {version}")),
     };
-    let deb = matches!(tauri::utils::platform::bundle_type(), Some(BundleType::Deb));
-    if deb
-        && !ask(handle, format!("KRNL OS {version} is out. Installing it needs your computer's password."), "Install")
-            .await
-    {
-        tracing::info!(target: "krnl::update", "update: {version} not installed for now");
-        return Ok(false);
+    if let Some(question) = before_installing(tauri::utils::platform::bundle_type(), &version) {
+        if !ask(handle, question, "Install").await {
+            tracing::info!(target: "krnl::update", "update: {version} not installed for now");
+            return Ok(false);
+        }
     }
+    // On Windows this hands over to the installer and does not return: the app closes, and the
+    // installer opens the new version once it is done.
     update.install(&bytes).with_context(|| format!("installing {version}"))?;
     tracing::info!(target: "krnl::update", "update: {version} installed; it starts with the next launch");
     if ask(handle, format!("KRNL OS {version} is installed. Restart now to use it?"), "Restart now").await {
         handle.restart();
     }
     Ok(true)
+}
+
+/// What to ask before installing, for the packages that cannot replace themselves quietly.
+fn before_installing(bundle: Option<BundleType>, version: &str) -> Option<String> {
+    match bundle? {
+        BundleType::Deb => Some(format!("KRNL OS {version} is out. Installing it needs your computer's password.")),
+        BundleType::Nsis => Some(format!("KRNL OS {version} is out. Installing it closes KRNL OS and opens it again.")),
+        _ => None,
+    }
 }
 
 /// A question in a window of its own, answered with `yes` or Later. Never on the main thread.
@@ -98,4 +109,20 @@ async fn ask(handle: &AppHandle, question: String, yes: &str) -> bool {
         .title("KRNL OS")
         .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), "Later".into()));
     tauri::async_runtime::spawn_blocking(move || dialog.blocking_show()).await.unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asks_first_only_where_installing_interrupts() {
+        let deb = before_installing(Some(BundleType::Deb), "0.2.0").unwrap();
+        assert!(deb.contains("0.2.0") && deb.contains("password"), "{deb}");
+        let windows = before_installing(Some(BundleType::Nsis), "0.2.0").unwrap();
+        assert!(windows.contains("0.2.0") && windows.contains("closes KRNL OS"), "{windows}");
+        for quiet in [Some(BundleType::AppImage), Some(BundleType::App), None] {
+            assert_eq!(before_installing(quiet, "0.2.0"), None);
+        }
+    }
 }

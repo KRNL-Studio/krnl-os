@@ -79,6 +79,17 @@ class RunnerCostTests(unittest.TestCase):
         self.assertTrue(validate("krnl-release.yml", workflow(runner, extra="    timeout-minutes: 60\n")))
         self.assertTrue(validate("krnl-release.yml", workflow(runner, extra=f"    if: {gate}\n")))
 
+    def test_hosted_windows_in_a_release_only_on_a_tag_or_a_manual_run(self):
+        release = ("!github.event.deleted && ( (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v'))"
+                   " || github.event_name == 'workflow_dispatch' )")
+        extra = f"    timeout-minutes: 120\n    if: ${{{{ {release} }}}}\n"
+        self.assertEqual(validate("krnl-release.yml", workflow("windows-2025", extra=extra)), [])
+        # Not in another workflow, and not on every push.
+        self.assertTrue(validate("krnl-ci.yml", workflow("windows-2025", extra=extra)))
+        plain = extra.replace("'refs/tags/app-v'))", "'refs/'))")
+        self.assertTrue(validate("krnl-release.yml", workflow("windows-2025", extra=plain)))
+        self.assertTrue(validate("krnl-release.yml", workflow("windows-2025", extra=extra.replace("120", "180"))))
+
 
 if __name__ == "__main__":
     unittest.main()

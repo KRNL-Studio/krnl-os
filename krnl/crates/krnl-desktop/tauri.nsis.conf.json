@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "publisher": "KRNL Studio",
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "nsis": { "installMode": "currentUser", "displayLanguageSelector": false }
+    }
+  }
+}
