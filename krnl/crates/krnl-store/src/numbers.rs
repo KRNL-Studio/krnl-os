@@ -50,7 +50,8 @@ impl<'c> Write<'c> {
                         .conn
                         .prepare_cached("select max(last) from number_blocks where project = ?1")?
                         .query_row([project], |r| r.get(0))?;
-                    let first = (top.unwrap_or(0) + 1).max(floor);
+                    let first = top.unwrap_or(0).saturating_add(1).max(floor);
+                    ensure!(first <= MAX_NUMBER - BLOCK + 1, "issue number blocks exhausted");
                     let hlc = self.tick().encode();
                     self.conn
                         .prepare_cached("insert into number_blocks (project, first, last, device, used, hlc) values (?1, ?2, ?3, ?4, 0, ?5)")?
@@ -75,7 +76,10 @@ impl<'c> Write<'c> {
             .conn
             .prepare_cached("select max(doc ->> '$.number') from issues where doc ->> '$.projectId' = ?1")?
             .query_row([project], |r| r.get(0))?;
-        Ok((next.ceil() as i64).max(highest.map_or(0, |h| h.floor() as i64) + 1).max(1))
+        // A number past the largest JSON holds exactly (a bad import, a corrupt row) is read as that
+        // largest, so the floor stays in range and the allocator refuses instead of overflowing.
+        let within = |n: f64| n.clamp(0.0, MAX_NUMBER as f64) as i64;
+        Ok(within(next.ceil()).max(highest.map_or(0, |h| within(h.floor()) + 1)).max(1))
     }
 }
 
@@ -504,6 +508,36 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.write(|w| w.next_issue_number(&project)).unwrap(), 141);
+    }
+
+    #[test]
+    fn a_counter_past_what_json_holds_is_refused_not_overflowed() {
+        let (_store_dir, store_path) = temp_db("numbers-huge");
+        let store = Store::open_for_test(&store_path, &[9u8; 32]).unwrap();
+        // A project whose counter came in far too large, as a bad import could leave it.
+        for next in [json!(1e19), json!(2f64.powi(60)), json!(MAX_NUMBER)] {
+            let project = store
+                .write(|w| w.insert(Table::Projects, obj(json!({"key": "BIG", "nextIssueNumber": next}))))
+                .unwrap();
+            let got = store.write(|w| w.next_issue_number(&project));
+            assert!(got.is_err(), "{next}: {got:?}");
+        }
+        // The same for an issue numbered past it.
+        let project = store
+            .write(|w| {
+                let p = w.insert(Table::Projects, obj(json!({"key": "ODD"})))?;
+                w.insert(Table::Issues, obj(json!({"projectId": p, "number": 1e19, "title": "Corrupt"})))?;
+                Ok(p)
+            })
+            .unwrap();
+        assert!(store.write(|w| w.next_issue_number(&project)).is_err());
+        // The last block that fits is still given out whole.
+        let project = store
+            .write(|w| w.insert(Table::Projects, obj(json!({"key": "TOP", "nextIssueNumber": MAX_NUMBER - BLOCK + 1}))))
+            .unwrap();
+        let got: Vec<i64> = store.write(|w| (0..BLOCK).map(|_| w.next_issue_number(&project)).collect()).unwrap();
+        assert_eq!((got[0], got[got.len() - 1]), (MAX_NUMBER - BLOCK + 1, MAX_NUMBER));
+        assert!(store.write(|w| w.next_issue_number(&project)).is_err());
     }
 
     #[test]
