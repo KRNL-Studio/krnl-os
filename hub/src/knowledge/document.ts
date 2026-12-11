@@ -119,9 +119,7 @@ export function parseImportedDocument(text: string, filename: string): ImportedD
   };
 }
 
-export function readableError(error: unknown, fallback: (error: unknown) => string) {
-  return error instanceof Error && !(error instanceof ConvexError) ? error.message : fallback(error);
-}
+export { readableError } from '@/lib/errors';
 
 export type KnowledgeHit = {
   type: 'doc' | 'message' | 'issue' | 'board' | 'row';
