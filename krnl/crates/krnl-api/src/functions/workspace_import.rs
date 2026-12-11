@@ -329,6 +329,55 @@ impl Report {
     }
 }
 
+/// Leaves out every row whose parent is not among `rows`, and with it every row below it, however deep.
+/// A parent is a field of `parents_of(table)` holding a non-empty id. One pass to find the rows whose
+/// parent is missing, then one walk down from them: a chain of n rows costs about n, not n squared (a
+/// chain whose root's parent was missing used to take one pass over every row per level, inside the
+/// write). Rows that only point at each other, a cycle with nothing missing, stay, as before. The ids
+/// of `rows` are unique by now.
+fn prune_orphans<'p>(
+    rows: &mut Vec<(&'static str, Table, Doc)>,
+    report: &mut Report,
+    mut parents_of: impl FnMut(&str) -> &'p [(&'p str, &'p str)],
+) {
+    let mut dead = vec![false; rows.len()];
+    {
+        let index: HashMap<&str, usize> =
+            rows.iter().enumerate().map(|(i, (_, _, row))| (str_of(row, "_id"), i)).collect();
+        let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut below: Vec<usize> = Vec::new();
+        for (i, (table, _, row)) in rows.iter().enumerate() {
+            for (field, _) in parents_of(table) {
+                let Some(parent) = row.get(*field).and_then(Value::as_str).filter(|p| !p.is_empty()) else {
+                    continue;
+                };
+                if index.contains_key(parent) {
+                    children.entry(parent).or_default().push(i);
+                } else if !dead[i] {
+                    dead[i] = true;
+                    below.push(i);
+                }
+            }
+        }
+        while let Some(i) = below.pop() {
+            for &child in children.get(str_of(&rows[i].2, "_id")).map_or(&[][..], Vec::as_slice) {
+                if !dead[child] {
+                    dead[child] = true;
+                    below.push(child);
+                }
+            }
+        }
+    }
+    let mut dead = dead.into_iter();
+    rows.retain(|(table, _, _)| {
+        let orphan = dead.next().unwrap_or(false);
+        if orphan {
+            report.leave_out(table, 1, "Its parent is not in the export.");
+        }
+        !orphan
+    });
+}
+
 /// The editor's copy of an imported page, made from its blocks when they read as a page and from its
 /// Markdown otherwise, as the page's first version. Its revision history came in with it
 /// (`docRevisions`), so no revision is recorded: the page reads as it was exported.
@@ -365,8 +414,7 @@ pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>, limits: Limits) -> Ap
     let user_id = str_of(&user, "_id").to_owned();
     let mut report = Report::default();
 
-    // Which rows come in. A row whose parent stays out stays out with it, so this runs until nothing
-    // more drops.
+    // Which rows come in. A row whose parent stays out stays out with it, however deep (prune_orphans).
     let mut rows: Vec<(&'static str, Table, Doc)> = Vec::new();
     for (name, table_rows) in std::mem::take(&mut export.tables) {
         if let Some(table) = IMPORTED.iter().find(|t| **t == name).copied() {
@@ -400,22 +448,7 @@ pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>, limits: Limits) -> Ap
     });
     let mut seen = HashSet::new();
     rows.retain(|(_, _, row)| seen.insert(str_of(row, "_id").to_owned()));
-    loop {
-        let alive: HashSet<String> = rows.iter().map(|(_, _, row)| str_of(row, "_id").to_owned()).collect();
-        let before = rows.len();
-        rows.retain(|(table, _, row)| {
-            let orphan = parents(table).iter().any(|(field, _)| {
-                row.get(*field).and_then(Value::as_str).is_some_and(|p| !p.is_empty() && !alive.contains(p))
-            });
-            if orphan {
-                report.leave_out(table, 1, "Its parent is not in the export.");
-            }
-            !orphan
-        });
-        if rows.len() == before {
-            break;
-        }
-    }
+    prune_orphans(&mut rows, &mut report, parents);
 
     // The new workspace, and the rows of the export that are the new workspace's own.
     let wanted = str_of(&old_workspace, "name").trim().to_owned();
