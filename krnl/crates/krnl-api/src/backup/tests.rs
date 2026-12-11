@@ -1044,6 +1044,27 @@ fn two_backups(dir: &Path, s3: &MockS3) -> (PathBuf, S3Client, BackupInfo, Backu
     (db, client, older, newer)
 }
 
+/// One unreadable marker among the newest backups (a stray upload, a half-written marker) is not
+/// a recovery point. It no longer fails every backup after it, and the older backups are pruned.
+#[test]
+fn a_damaged_marker_does_not_stop_pruning_or_fail_the_backup() {
+    let dir = scratch("bad-marker");
+    let db = database(dir.path(), &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let older = backup_to(&db, &KEY, &client, &quick(1)).unwrap();
+    let stray = format!("{}29991231T235959999Z-0123456789abcdef{V2_SUFFIX}", backups_prefix(&client));
+    {
+        let mut mock = s3.state.lock().unwrap();
+        mock.objects.insert(stray.clone(), b"not a backup".to_vec());
+        mock.objects.insert(format!("{stray}{MARKER}"), b"not a marker".to_vec());
+    }
+    let newer = backup_to(&db, &KEY, &client, &quick(1)).unwrap();
+    assert_eq!(newer.pruned, 1);
+    assert!(s3.object(&older.object).is_none());
+    assert_eq!(verified(&client).unwrap(), vec![stray, newer.object]);
+}
+
 #[test]
 fn a_damaged_newest_backup_is_passed_over_for_the_newest_that_is_whole() {
     let s3 = mock_s3();
