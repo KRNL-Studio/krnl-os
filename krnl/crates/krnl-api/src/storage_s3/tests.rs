@@ -1416,3 +1416,17 @@ fn a_listing_that_hands_back_a_token_it_gave_before_is_refused() {
     assert!(format!("{err:#}").contains("already sent"), "{err:#}");
     assert_eq!(s3.log().len() - before, 2, "it went round instead of stopping");
 }
+
+#[test]
+fn numeric_character_references_in_an_answer_are_decoded() {
+    assert_eq!(xml_unescape("it&#39;s &#x27;q&#X27; &amp;lt; &lt;&gt;&quot;&apos;"), "it's 'q' &lt; <>\"'");
+    assert_eq!(xml_unescape("&#233;t&#xe9;"), "été");
+    // Not references: kept as they are.
+    assert_eq!(
+        xml_unescape("a & b &#; &#xZZ; &nope; &#1114112; &#55296; &"),
+        "a & b &#; &#xZZ; &nope; &#1114112; &#55296; &"
+    );
+    // An ETag MinIO writes with numbers is the ETag the completion names.
+    let etag = xml_value("<ETag>&#34;abc&#34;</ETag>", "ETag").unwrap();
+    assert_eq!(etag, "\"abc\"");
+}
