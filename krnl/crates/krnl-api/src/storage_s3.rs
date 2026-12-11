@@ -759,8 +759,8 @@ impl S3Client {
 
     /// The bytes `start..=end` of `key`, an object this core recorded as `size` bytes, as a body that
     /// streams them as they arrive, for a download. An answer for an object of another size is refused;
-    /// a body that stalls for `IDLE`, takes longer than `TIMEOUT` in all, or ends short ends the download
-    /// with an error. Runs on the caller's runtime.
+    /// a body that stalls for `IDLE`, takes longer than `download_timeout` in all, or ends short ends the
+    /// download with an error. Runs on the caller's runtime.
     pub async fn stream_range(&self, key: &str, start: u64, end: u64, size: u64) -> Result<axum::body::Body> {
         let (body, _) = self.stream_range_response(key, start, end, size, false).await?;
         Ok(body)
@@ -808,7 +808,7 @@ impl S3Client {
                 } else if accept_full {
                     TIMEOUT.saturating_sub(started.elapsed())
                 } else {
-                    TIMEOUT
+                    download_timeout(expected).saturating_sub(started.elapsed())
                 };
                 Ok((timed_body(response.into_body(), expected, IDLE, remaining), expected))
             }
@@ -826,10 +826,17 @@ impl S3Client {
 /// usual response budget, up to one day, while still requiring regular progress.
 pub(crate) fn backup_range_timeout(start: u64, size: u64) -> Duration {
     if start == 0 {
-        (TIMEOUT + Duration::from_secs(size.div_ceil(FULL_TRANSFER_BYTES_PER_SECOND))).min(FULL_TRANSFER_CAP)
+        download_timeout(size)
     } else {
         TIMEOUT
     }
+}
+
+/// How long a download of `bytes` may take in all: the usual response budget and a second per MiB, up
+/// to a day, while `IDLE` still requires regular progress. A flat `TIMEOUT` cut off every download of
+/// an offloaded file that took more than two minutes, after its headers had said the whole length.
+pub(crate) fn download_timeout(bytes: u64) -> Duration {
+    (TIMEOUT + Duration::from_secs(bytes.div_ceil(FULL_TRANSFER_BYTES_PER_SECOND))).min(FULL_TRANSFER_CAP)
 }
 
 /// `incoming` as a body that fails when no bytes arrive for `idle`, when the whole of it takes longer
