@@ -658,6 +658,15 @@ const answers: Record<string, (a: Any) => Any> = {
   'github:proposals': () => ({ canAccept: true, rows: [] }),
   'whatChanged:status': () => ({ linked: false, products: [], canManage: true, role: 'publisher', provisioning: null }),
   'whatsTrue:status': () => ({ product: null, canManage: true, available: true, provisioning: null }),
+  'workingRules:get': (a) => ({
+    text: a.projectId
+      ? 'Ship behind a flag until Maya signs off.\nEvery PR gets a before and after screenshot.'
+      : 'Plain British English in everything we write.\nNo force-pushes to a branch someone else is using.',
+    revision: 3,
+    updatedAt: NOW - 2 * day,
+    updatedBy: 'Rohit Goyal',
+    canEdit: true,
+  }),
   'templates:list': () => [],
   'uiPages:list': () => [],
   'inbox:list': (a) =>
