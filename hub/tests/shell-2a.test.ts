@@ -224,6 +224,25 @@ describe('project tabs', () => {
     expect(host.querySelector('[data-slot="project-tabs"] [aria-current="page"]')?.textContent).toBe('Chat');
   });
 
+  test('the tabs sit right after the project on every tab page, with a channel switcher after them', async () => {
+    // A channel's trail "Project / Chat / # design" pushed the tabs 190 px to the right of where Issues has them,
+    // and said Chat twice. From 768 px only the project crumb shows before the tabs.
+    const switcher = h('button', { type: 'button' }, 'design');
+    await header('/w/w1/p/p1/chat/c9', [
+      { label: 'Website relaunch', to: '/w/w1/p/p1' },
+      { label: 'Chat', to: '/w/w1/p/p1/chat' },
+      { label: switcher as unknown as string },
+    ]);
+    const crumbs = [...host.querySelectorAll('[data-slot="breadcrumb"] ol li')];
+    expect(crumbs[0].className).not.toMatch(/(^|\s)md:(sr-only|hidden)/);
+    expect(crumbs[1].className).toContain('md:sr-only');
+    expect(crumbs[2].className).toContain('md:hidden');
+    const after = host.querySelector('[data-slot="project-tabs"] + [data-slot="tab-control"]');
+    expect(after?.textContent).toContain('design');
+    expect(after?.className).toContain('max-md:hidden');
+    expect(after?.querySelector('h1')).not.toBeNull();
+  });
+
   test('only the tabs the person may see', async () => {
     const w = workspace();
     w.projects[0].perms = { ...FULL, boards: 'none', docs: 'none' };

@@ -32,7 +32,7 @@ export function CrumbMark({ colour, className }: { colour: string; className?: s
   );
 }
 
-function CrumbFace({ crumb }: { crumb: Crumb }) {
+export function CrumbFace({ crumb }: { crumb: Crumb }) {
   const Icon = crumb.icon;
   return (
     <>
@@ -61,8 +61,9 @@ export function Breadcrumb({
   items: Crumb[];
   className?: string;
   headless?: boolean;
-  /** The page has project tabs that name it: from 768 px the last crumb is said only to a screen reader, and the
-   *  project's name before it reads as the title. */
+  /** The page has project tabs that name it. From 768 px only the project's crumb shows, as the title: the crumbs
+   *  after it are said to a screen reader only, and a last crumb that is a control (a channel switcher) is drawn after
+   *  the tabs by the header instead, so the tabs sit in the same place on every tab page. */
   tabbed?: boolean;
 }) {
   const last = items.length - 1;
@@ -96,7 +97,7 @@ export function Breadcrumb({
                 isLast ? (whole ? 'shrink-0' : 'min-w-0 shrink') : whole && i === last - 1 ? 'min-w-0 shrink' : 'shrink-0',
                 // A phone keeps the title only: the back arrow above stands for the parents.
                 !isLast && 'max-md:hidden',
-                tabbed && isLast && 'md:sr-only',
+                tabbed && i > 0 && (isLast && typeof c.label !== 'string' ? 'md:hidden' : 'md:sr-only'),
               )}
             >
               {i > 0 && (
@@ -116,7 +117,7 @@ export function Breadcrumb({
                   to={c.to}
                   className={cn(
                     'flex h-7 min-w-0 items-center gap-2 rounded-md px-2 text-subtle-foreground transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:text-foreground hover:duration-0',
-                    tabbed && i === last - 1 && 'md:font-medium md:text-foreground',
+                    tabbed && i === 0 && 'md:font-medium md:text-foreground',
                   )}
                 >
                   <CrumbFace crumb={c} />
