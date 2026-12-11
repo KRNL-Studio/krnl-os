@@ -1430,3 +1430,53 @@ fn numeric_character_references_in_an_answer_are_decoded() {
     let etag = xml_value("<ETag>&#34;abc&#34;</ETag>", "ETag").unwrap();
     assert_eq!(etag, "\"abc\"");
 }
+
+#[tokio::test]
+async fn deletes_for_another_bucket_or_that_keep_failing_do_not_hold_up_the_rest() {
+    use krnl_store::rusqlite::params;
+    let s3 = mock_s3();
+    let w = World::new("s3-delete-batch");
+    with_store(&w, s3.config("ws"));
+    let note = |bucket: &str, objects: &[String]| {
+        w.app
+            .store
+            .write(|wr| {
+                for object in objects {
+                    wr.conn().execute(
+                        "insert into blobDeletes (bucket, object, at) values (?1, ?2, 1)",
+                        params![bucket, object],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    // More older deletes than one batch holds, noted for another bucket (as after KRNL_S3_BUCKET changed).
+    let (id, _) = attached(&w, b"to be deleted");
+    assert_eq!(offload(&w).uploaded, 1);
+    note("old-bucket", &(0..70).map(|n| format!("ws/old-{n}")).collect::<Vec<_>>());
+    w.app.store.write(|wr| storage::delete(wr, &id)).unwrap();
+    assert_eq!(offload(&w).deleted, 1);
+    assert!(s3.object(&format!("ws/{id}")).is_none());
+    // The other bucket's are kept, for a core configured for that bucket.
+    assert_eq!(count(&w, "select count(*) from blobDeletes where bucket = 'old-bucket'"), 70);
+
+    // More older deletes in this bucket than one batch holds, which the store keeps refusing: they wait
+    // to be tried again, and the next pass reaches the rest.
+    let (second, _) = attached(&w, b"deleted after the stuck ones");
+    let mut state = OffloadState::default();
+    assert_eq!(storage::offload_pass(&w.app, &mut state).unwrap().uploaded, 1);
+    let stuck: Vec<String> = (0..70).map(|n| format!("ws/stuck-{n}")).collect();
+    note(&s3.bucket, &stuck);
+    s3.state.lock().unwrap().fail_deletes_of = stuck;
+    w.app.store.write(|wr| storage::delete(wr, &second)).unwrap();
+    assert_eq!(storage::offload_pass(&w.app, &mut state).unwrap().deleted, 0);
+    assert_eq!(storage::offload_pass(&w.app, &mut state).unwrap().deleted, 1);
+    assert!(s3.object(&format!("ws/{second}")).is_none());
+    assert_eq!(count(&w, "select count(*) from blobDeletes where object like 'ws/stuck-%'"), 70);
+    // Once the store takes them, they go.
+    s3.state.lock().unwrap().fail_deletes_of.clear();
+    state.make_due();
+    assert_eq!(storage::offload_pass(&w.app, &mut state).unwrap().deleted, 64);
+    assert_eq!(storage::offload_pass(&w.app, &mut state).unwrap().deleted, 6);
+}
