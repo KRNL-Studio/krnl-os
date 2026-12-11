@@ -1383,3 +1383,21 @@ fn a_part_or_completion_that_fails_for_a_moment_is_sent_again_not_the_whole_uplo
     assert!(s3.object("down").is_none());
     assert!(s3.state.lock().unwrap().uploads.is_empty());
 }
+
+#[test]
+fn clearing_ends_when_the_store_keeps_listing_an_upload_it_was_told_to_abort() {
+    let s3 = mock_s3();
+    let client = S3Client::new(s3.config(""));
+    client.put("ws/a", Bytes::from_static(b"a")).unwrap();
+    // A listing that names an aborted upload once more before it catches up: aborted again, and the
+    // clear goes on.
+    s3.state.lock().unwrap().ghost_uploads = (vec![("ws/a".into(), "lagging".into())], 2);
+    client.clear("ws/").unwrap();
+    assert!(s3.keys().is_empty());
+    // One that never stops naming it ends the clear with an error after three aborts, not a loop.
+    s3.state.lock().unwrap().ghost_uploads = (vec![("ws/b".into(), "ghost".into())], 50);
+    let err = client.clear("ws/").unwrap_err();
+    assert!(format!("{err:#}").contains("told to abort"), "{err:#}");
+    let aborts = s3.log().iter().filter(|l| l.starts_with("DELETE") && l.contains("uploadId=ghost")).count();
+    assert_eq!(aborts, 3);
+}

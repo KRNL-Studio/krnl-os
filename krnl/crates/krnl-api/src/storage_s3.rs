@@ -806,26 +806,39 @@ impl S3Client {
             self.check_key(under.trim_end_matches('/'))?;
         }
         // Re-list after each page. Aborting uploads first prevents an in-progress
-        // upload from recreating an object after the object inventory is taken.
-        loop {
+        // upload from recreating an object after the object inventory is taken. An abort the store
+        // answers 404 counts as done, so a store that keeps listing an upload it was told to abort would
+        // send this round for ever. A listing that lags may show one again, so each upload is aborted
+        // up to three times; a page with nothing left to abort ends the clear with an error, and the
+        // rounds are bounded.
+        let mut aborted: HashMap<(String, String), u32> = HashMap::new();
+        for round in 0.. {
+            ensure!(round < 10_000, "the object store's multipart uploads did not run out");
             let answer = self.send("GET", "", &[("uploads", ""), ("prefix", under)], &[], Bytes::new())?;
             ensure!(answer.status == 200, "multipart listing failed: HTTP {}", answer.status);
             let xml = std::str::from_utf8(&answer.body)?;
             let xml = listing_xml(xml)?;
             ensure!(xml.contains("<ListMultipartUploadsResult"), "invalid multipart listing");
             let mut found = false;
+            let mut new = false;
             for upload in xml_blocks(&xml, "Upload") {
                 let key = xml_value(upload, "Key").context("multipart listing did not name a key")?;
                 let id = xml_value(upload, "UploadId").context("multipart listing did not name an upload")?;
                 ensure!(key.starts_with(under), "multipart listing returned a key outside its prefix");
                 self.check_key(&key)?;
-                self.abort_multipart(&key, &id)?;
                 found = true;
+                let tries = aborted.entry((key.clone(), id.clone())).or_default();
+                if *tries < 3 {
+                    *tries += 1;
+                    self.abort_multipart(&key, &id)?;
+                    new = true;
+                }
             }
             if !found {
                 ensure!(xml_value(&xml, "IsTruncated").as_deref() != Some("true"), "empty truncated listing");
                 break;
             }
+            ensure!(new, "the object store still lists multipart uploads it was told to abort");
         }
         for object in self.list(under)? {
             self.check_key(&object.key)?;
