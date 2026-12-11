@@ -262,13 +262,14 @@ function JobRow({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const sending = useRef(false);
-  const act = async (fn: () => Promise<unknown>) => {
+  const act = async (fn: () => Promise<unknown>, done?: () => void) => {
     if (sending.current) return;
     sending.current = true;
     setBusy(true);
     setError('');
     try {
       await fn();
+      done?.();
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -276,6 +277,9 @@ function JobRow({
       setBusy(false);
     }
   };
+  // A note belongs to the review or recovery it was written for: once that lands, the box is empty again, so it
+  // cannot cancel the job or start the next review by itself.
+  const clearNote = () => setNote('');
   const args = { issueId: row.issue._id, revision: job.revision };
   const human = w.me.kind === 'human';
   const mine = job.claimedBy === w.me._id;
@@ -423,7 +427,7 @@ function JobRow({
                     size="sm"
                     variant="secondary"
                     disabled={busy || !note.trim()}
-                    onClick={() => void act(() => review({ ...args, accept: true, note }))}
+                    onClick={() => void act(() => review({ ...args, accept: true, note }), clearNote)}
                   >
                     Accept result
                   </Button>
@@ -431,7 +435,7 @@ function JobRow({
                     size="sm"
                     variant="ghost"
                     disabled={busy || !note.trim()}
-                    onClick={() => void act(() => review({ ...args, accept: false, note }))}
+                    onClick={() => void act(() => review({ ...args, accept: false, note }), clearNote)}
                   >
                     Request changes
                   </Button>
@@ -442,7 +446,7 @@ function JobRow({
                   size="sm"
                   variant="ghost"
                   disabled={busy || !note.trim()}
-                  onClick={() => void act(() => recover({ ...args, cancel: false, note }))}
+                  onClick={() => void act(() => recover({ ...args, cancel: false, note }), clearNote)}
                 >
                   Recover expired attempt
                 </Button>
@@ -451,7 +455,7 @@ function JobRow({
                 size="sm"
                 variant="danger"
                 disabled={busy || !note.trim()}
-                onClick={() => void act(() => recover({ ...args, cancel: true, note }))}
+                onClick={() => void act(() => recover({ ...args, cancel: true, note }), clearNote)}
               >
                 Cancel job
               </Button>
