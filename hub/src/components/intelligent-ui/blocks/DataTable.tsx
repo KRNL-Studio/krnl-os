@@ -8,11 +8,25 @@ import { BlockFrame, EmptyLine } from './BlockFrame';
 import { RepairBindingCard } from './RepairBindingCard';
 
 function TotalsRow({ columns, totals, label }: { columns: TableColumn[]; totals: TableTotals; label: string }) {
+  // The label sits in the first column that has no total. When every column is a number, it goes
+  // in front of the first total, so the row still says what it is.
+  const labelAt = columns.findIndex((c) => !c.numeric);
+  const name = <span className="font-medium text-muted-foreground">{label}</span>;
   return (
     <TableRow data-totals className="bg-raised hover:bg-raised">
       {columns.map((c, i) => (
         <TableCell key={c.propertyId} className={cn('text-xs', c.numeric && 'text-right font-mono')}>
-          {c.numeric ? totals[c.propertyId] : i === 0 ? <span className="font-medium text-muted-foreground">{label}</span> : null}
+          {c.numeric ? (
+            labelAt === -1 && i === 0 ? (
+              <>
+                {name} {totals[c.propertyId]}
+              </>
+            ) : (
+              totals[c.propertyId]
+            )
+          ) : i === labelAt ? (
+            name
+          ) : null}
         </TableCell>
       ))}
     </TableRow>

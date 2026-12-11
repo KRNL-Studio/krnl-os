@@ -521,3 +521,19 @@ describe('the confirmation shows the whole action', () => {
     expect(text('[data-action-value]')).toBe(long);
   });
 });
+
+describe('the totals row', () => {
+  const table = (propertyIds: string[]): UiBlock => ({ type: 'data_table', id: 'tbl', databaseId: BURN_DB.expenses, propertyIds, showTotals: true });
+
+  test('names itself when the first column is a number', async () => {
+    await render(<IntelligentUiBlock trusted block={table([P.amount, P.item])} data={createStaticDataSource(burnTrackerSampleData(TODAY))} context={context} />);
+    const cells = [...host.querySelectorAll('[data-totals] td')].map((td) => td.textContent ?? '');
+    expect(cells[0]).not.toContain('Total');
+    expect(cells[1]).toBe('Total');
+  });
+
+  test('names itself when every column is a number', async () => {
+    await render(<IntelligentUiBlock trusted block={table([P.amount])} data={createStaticDataSource(burnTrackerSampleData(TODAY))} context={context} />);
+    expect(text('[data-totals] td')).toMatch(/^Total ₹/);
+  });
+});
