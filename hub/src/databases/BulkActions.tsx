@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { ArrowLeft, Archive, Check, Copy, Trash2 } from 'lucide-react';
 import type { Id } from '../../convex/_generated/dataModel';
 import { DeleteManyDialog } from '@/components/DeleteManyDialog';
@@ -112,10 +112,23 @@ function SetProperty({
 }) {
   const [open, setOpen] = useState(false);
   const [property, setProperty] = useState<Property | null>(null);
+  // A value's buttons stayed live while it was written, so a double click wrote it twice, with two Undos. One write
+  // at a time; a failed one (already toasted by the write) leaves the popover open to try again.
+  const saving = useRef(false);
+  const [writing, setWriting] = useState(false);
   const done = async (value: CellValue) => {
-    if (!property) return;
-    await onSet(property, value);
-    setOpen(false);
+    if (!property || saving.current) return;
+    saving.current = true;
+    setWriting(true);
+    try {
+      await onSet(property, value);
+      setOpen(false);
+    } catch {
+      // The write said what went wrong.
+    } finally {
+      saving.current = false;
+      setWriting(false);
+    }
   };
   return (
     <Popover
@@ -162,7 +175,9 @@ function SetProperty({
               </Hint>
               <p className="min-w-0 truncate text-sm font-medium">Set {property.name}</p>
             </div>
-            <BulkValue key={property.id} property={property} members={members} onDone={(value) => void done(value)} />
+            <fieldset disabled={writing} aria-busy={writing} className="m-0 min-w-0 border-0 p-0">
+              <BulkValue key={property.id} property={property} members={members} onDone={(value) => void done(value)} />
+            </fieldset>
           </div>
         )}
       </PopoverContent>
