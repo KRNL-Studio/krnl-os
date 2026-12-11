@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 // The files phase of an export on its own, with a run already staged at that point: a file that is gone
-// is noted and left out.
+// is noted and left out, and one failing file stops every file worker, not only the one that failed.
 import { expect, test } from 'vitest';
 import type { Id } from '../convex/_generated/dataModel';
 import { keyOf, runExport, type Deps, type Target } from '../src/export/runner';
@@ -51,4 +51,46 @@ test('a file the server answers 404 for is noted as not exported, and the export
   );
   expect(done.warnings).toHaveLength(1);
   expect(done.warnings[0]).toMatch(/f0\.png: not exported, because it could not be opened$/);
+});
+
+test('one failed file stops the other file workers before they fetch or save more', async () => {
+  const staging = stagedRun(6);
+  const fetched: string[] = [];
+  const hold: (() => void)[] = [];
+  let saves = 0;
+  const save = staging.save.bind(staging);
+  staging.save = async (run, chunks) => {
+    saves++;
+    return save(run, chunks);
+  };
+  const progress: number[] = [];
+  const running = runExport(
+    target,
+    {
+      query: links,
+      staging,
+      paceMs: 0,
+      sleep: async () => {},
+      // Like fetch: an aborted signal ends the request.
+      fetchFile: (url, signal) => {
+        fetched.push(url);
+        if (url.endsWith('/s0')) return Promise.reject(new Error('HTTP 400'));
+        return new Promise<Blob>((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new DOMException('stopped', 'AbortError')), { once: true });
+          hold.push(() => resolve(new Blob(['bytes'])));
+        });
+      },
+    },
+    new AbortController().signal,
+    (p) => progress.push(p.filesDone),
+  );
+  await expect(running).rejects.toThrow('HTTP 400');
+  const savesAtStop = saves;
+  const reportsAtStop = progress.length;
+  // Any fetch still open comes back after the export said it stopped.
+  hold.forEach((go) => go());
+  await new Promise((r) => setTimeout(r, 10));
+  expect(fetched).toHaveLength(3);
+  expect(saves).toBe(savesAtStop);
+  expect(progress).toHaveLength(reportsAtStop);
 });
