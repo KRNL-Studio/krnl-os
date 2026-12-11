@@ -18,7 +18,7 @@ import { Cell } from './Cell';
 import { useRows } from './useRows';
 import { presentValue } from './presentation';
 import { dayNumber, shiftDay, timelineDates, timelineEdit, timelineWindow } from '../../shared/databaseTimeline';
-import { displayValue, type DatabaseRow, type ViewRequest } from '../../shared/databases';
+import { displayValue, localDay, type DatabaseRow, type ViewRequest } from '../../shared/databases';
 import { glideTo } from '@/lib/motion';
 import { Hint } from '@/components/Hint';
 import { NoDateProperty } from './NoDateProperty';
@@ -349,7 +349,7 @@ export function Timeline(props: ViewProps) {
           size="sm"
           variant="secondary"
           onClick={() => {
-            const today = new Date().toISOString().slice(0, 10);
+            const today = localDay();
             props.setAnchor(today);
             glideTo(scroll.current, { left: (dayNumber(today) - dayNumber(start)) * scale - 200 });
           }}
@@ -440,7 +440,7 @@ export function Timeline(props: ViewProps) {
               className="db-timeline-today"
               aria-label="Today"
               style={{
-                left: tableWidth + (dayNumber(new Date().toISOString().slice(0, 10)) - dayNumber(start)) * scale,
+                left: tableWidth + (dayNumber(localDay()) - dayNumber(start)) * scale,
               }}
             />
             {items.map((item) => {
