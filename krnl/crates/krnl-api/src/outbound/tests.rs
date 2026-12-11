@@ -252,6 +252,25 @@ pub(crate) fn route_tls(
 }
 
 #[test]
+fn a_pinned_request_goes_to_the_address_it_was_given_not_the_name() {
+    let (port, server) = serve(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n".to_vec(), Duration::ZERO);
+    // preview.example is never looked up: the reserved name resolves nowhere.
+    let url = format!("https://preview.example:{port}/hook");
+    let through = |request: &Request| {
+        run(request, async {
+            let url = target(request)?;
+            let tcp = connect(&url, request.connect_to).await?;
+            exchange(tcp, &url, request, &trusting_the_test_ca()).await
+        })
+        .map_err(ResponseFailure::into_failure)
+    };
+    assert!(through(&Request::new("POST", &url, SECOND)).is_err(), "the name was looked up");
+    let answer = through(&Request::new("POST", &url, SECOND).connect_to(HERE)).unwrap();
+    assert_eq!(answer.status, 204);
+    assert!(String::from_utf8_lossy(&server.join().unwrap()).starts_with("POST /hook HTTP/1.1"));
+}
+
+#[test]
 fn a_request_goes_out_as_fetch_sends_it_and_its_answer_comes_back_whole() {
     let (port, server) = serve(
         b"HTTP/1.1 201 Created\r\ncontent-type: application/json\r\nx-two: a\r\nx-two: b\r\ncontent-length: 11\r\n\r\n{\"ok\":true}".to_vec(),
