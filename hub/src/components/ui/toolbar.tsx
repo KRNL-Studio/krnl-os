@@ -82,17 +82,28 @@ function useValues(field: FilterField | undefined) {
 /** The labels of every value that is set, by field, for the chips. An id shows as itself until its label comes. */
 function useLabels(fields: FilterField[], value: ActiveFilter[]) {
   const [labels, setLabels] = useState<Record<string, Record<string, string>>>({});
-  const wanted = value.map((f) => f.field).filter((id) => fields.some((x) => x.id === id) && !labels[id]);
-  const key = wanted.join('\n');
+  // A field loads its labels again when a chosen value is not among them: the filter menu loads its values afresh,
+  // so it can pick a folder or project made since the chips loaded theirs, which then showed as a bare id.
+  const missing = (f: ActiveFilter) =>
+    f.op !== 'contains' && (!labels[f.field] || f.values.some((id) => !(id in labels[f.field])));
+  const wanted = value.filter((f) => fields.some((x) => x.id === f.field) && missing(f)).map((f) => f.field);
+  const key = value
+    .filter((f) => wanted.includes(f.field))
+    .map((f) => `${f.field}:${f.values.join(',')}`)
+    .join('\n');
   useEffect(() => {
     let live = true;
     for (const id of wanted) {
       const field = fields.find((f) => f.id === id);
       if (!field) continue;
-      void Promise.resolve(field.values()).then((values) => {
-        if (!live) return;
-        setLabels((l) => ({ ...l, [id]: Object.fromEntries(values.map((v) => [v.id, v.label])) }));
-      });
+      void Promise.resolve(field.values()).then(
+        (values) => {
+          if (!live) return;
+          setLabels((l) => ({ ...l, [id]: Object.fromEntries(values.map((v) => [v.id, v.label])) }));
+        },
+        // The chip keeps the id it has; the next change of filter asks again.
+        () => {},
+      );
     }
     return () => {
       live = false;
