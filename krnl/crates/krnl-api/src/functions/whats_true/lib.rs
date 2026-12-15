@@ -304,7 +304,7 @@ fn unseal_with(key: [u8; 32], value: &str, binding: &str) -> AppResult<String> {
 
 // TS: lib/whatsTrue.ts:169. Buffer reads the low byte of each UTF-16 unit, accepts either alphabet,
 // skips other characters until the first '=', and drops any sextet left over on its own.
-fn decode_node_base64(part: &str) -> Result<Vec<u8>, base64::DecodeError> {
+pub(crate) fn decode_node_base64(part: &str) -> Result<Vec<u8>, base64::DecodeError> {
     const DECODER: GeneralPurpose =
         GeneralPurpose::new(&base64::alphabet::STANDARD, NO_PAD.with_decode_allow_trailing_bits(true));
     let mut clean: Vec<u8> = part
@@ -543,7 +543,7 @@ pub(crate) fn remote<T: CommandCredential + ?Sized>(
 const MIN_SECRET_BYTES: usize = 32;
 
 // TS: lib/whatChanged.ts:72-79 isHttpsOrigin.
-fn is_https_origin(value: &str) -> bool {
+pub(crate) fn is_https_origin(value: &str) -> bool {
     url::Url::parse(value).is_ok_and(|url| url.scheme() == "https" && url.origin().ascii_serialization() == value)
 }
 
