@@ -23,8 +23,8 @@ The first time KRNL OS opens, it asks you to **Name your workspace**. Type a nam
 **Create workspace**. That is all: there is no account to make, and nothing leaves your computer.
 
 The same screen can also **Import a workspace export**: a ZIP that **Settings → Export** made in
-another copy of KRNL OS. To open a workspace that lives on a server, add the server as a home
-afterwards. See [Where your work lives](where-your-work-lives.md).
+another copy of KRNL OS. To open a workspace that lives on a server instead, choose **Connect to a
+server** and give its address and your invite or token. See [Where your work lives](where-your-work-lives.md).
 
 Then make a project with **+ New project** under **Projects** in the sidebar. A project has a
 name, a colour and an **Issue key** of up to five capital letters, such as `WEB`. Its issues are

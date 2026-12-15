@@ -25,12 +25,9 @@ const HOSTS = [
   { value: 'vps', label: 'VPS (self-hosted)' },
   { value: 'cloud', label: 'KRNL Cloud' },
 ];
-// A home added by address connects with a token. KRNL Cloud workspaces are added by signing in to KRNL Cloud
-// (above the form), which keeps no token on the page.
-const AUTHS = [
-  { value: 'token', label: 'Bearer token' },
-  { value: 'workos', label: 'WorkOS (not in the desktop app yet)', disabled: true },
-];
+// A home added by address connects with an invite or a bearer token, the one sign-in the desktop app has for a
+// server. KRNL Cloud workspaces are added by signing in to KRNL Cloud (above the form), which keeps no token on
+// the page.
 
 export type AddHost = NewHome['hostType'];
 
@@ -71,7 +68,6 @@ function AddHomeForm({
   const [name, setName] = useState('');
   const [hostType, setHostType] = useState<NewHome['hostType']>(host);
   const [endpoint, setEndpoint] = useState('');
-  const [authMode, setAuthMode] = useState<NewHome['authMode']>('token');
   const [token, setToken] = useState('');
   const [urlError, setUrlError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -90,9 +86,8 @@ function AddHomeForm({
     setTesting(false);
   };
 
-  const needsToken = authMode === 'token';
   // The token field also takes an invite, as a link or a code: it is traded for this device's own token.
-  const invite = needsToken ? parseInvite(token) : null;
+  const invite = parseInvite(token);
   const checkUrl = () => {
     const r = normalizeEndpoint(endpoint);
     setUrlError(r.ok ? null : r.error);
@@ -106,7 +101,7 @@ function AddHomeForm({
     setTesting(true);
     setProbe(null);
     const result = await testConnection(
-      { endpointUrl: r.url, token: needsToken && !invite ? token : undefined },
+      { endpointUrl: r.url, token: invite ? undefined : token },
       { bridge: env.bridge },
     );
     if (run !== probeRun.current) return;
@@ -123,7 +118,7 @@ function AddHomeForm({
     e.preventDefault();
     setError(null);
     if (!checkUrl().ok) return;
-    if (needsToken && !token.trim()) return setError('Paste an invite or the bearer token for this server.');
+    if (!token.trim()) return setError('Paste an invite or the bearer token for this server.');
     const url = normalizeEndpoint(endpoint);
     if (invite?.origin && url.ok && invite.origin !== url.url)
       return setError(`This invite is for ${invite.origin}, not this server.`);
@@ -132,14 +127,10 @@ function AddHomeForm({
     // and a token whose home could not be listed is forgotten again.
     let saved: WorkspaceHome | null = null;
     try {
-      const home = registry.draft({ name, hostType, endpointUrl: endpoint, authMode });
-      if (invite) {
-        await env.vault.redeem(home, invite.code, deviceName());
-        saved = home;
-      } else if (needsToken) {
-        await env.vault.save(home, token);
-        saved = home;
-      }
+      const home = registry.draft({ name, hostType, endpointUrl: endpoint, authMode: 'token' });
+      if (invite) await env.vault.redeem(home, invite.code, deviceName());
+      else await env.vault.save(home, token);
+      saved = home;
       const added = registry.insert(home);
       saved = null;
       onOpenChange(false);
@@ -187,32 +178,17 @@ function AddHomeForm({
             autoComplete="off"
           />
         </div>
-        <div className="grid grid-cols-2 gap-3">
-          <div className="grid gap-1.5">
-            <Label htmlFor="home-host">Host type</Label>
-            <OptionSelect
-              id="home-host"
-              value={hostType}
-              options={HOSTS}
-              onChange={(v) => {
-                const next = v as NewHome['hostType'];
-                setHostType(next);
-                forgetProbe();
-              }}
-            />
-          </div>
-          <div className="grid gap-1.5">
-            <Label htmlFor="home-auth">Auth mode</Label>
-            <OptionSelect
-              id="home-auth"
-              value={authMode}
-              options={AUTHS}
-              onChange={(v) => {
-                setAuthMode(v as NewHome['authMode']);
-                forgetProbe();
-              }}
-            />
-          </div>
+        <div className="grid gap-1.5">
+          <Label htmlFor="home-host">Host type</Label>
+          <OptionSelect
+            id="home-host"
+            value={hostType}
+            options={HOSTS}
+            onChange={(v) => {
+              setHostType(v as NewHome['hostType']);
+              forgetProbe();
+            }}
+          />
         </div>
         <div className="grid gap-1.5">
           <Label htmlFor="home-url">Server URL</Label>
@@ -222,7 +198,7 @@ function AddHomeForm({
             onChange={(e) => {
               // An invite link pasted here: its server goes here, and the link to the invite field.
               const pasted = parseInvite(e.target.value);
-              if (pasted?.origin && needsToken) {
+              if (pasted?.origin) {
                 setEndpoint(pasted.origin);
                 setToken(e.target.value.trim());
               } else setEndpoint(e.target.value);
@@ -244,33 +220,31 @@ function AddHomeForm({
             </p>
           )}
         </div>
-        {needsToken && (
-          <div className="grid gap-1.5">
-            <Label htmlFor="home-token">Invite or token</Label>
-            <Input
-              id="home-token"
-              type="password"
-              value={token}
-              onChange={(e) => {
-                const next = e.target.value;
-                setToken(next);
-                // An invite link names its server: fill the address in if it is empty.
-                const pasted = parseInvite(next);
-                if (pasted?.origin && !endpoint.trim()) setEndpoint(pasted.origin);
-                forgetProbe();
-              }}
-              placeholder="An invite link or code, or a bearer token"
-              autoComplete="off"
-              spellCheck={false}
-              className="font-mono placeholder:font-sans"
-            />
-            <p className="text-xs text-subtle-foreground" data-testid="home-token-hint">
-              {invite
-                ? 'An invite works once. This device gets a token of its own, kept in your system keychain.'
-                : 'Kept in your system keychain, never in the app’s storage.'}
-            </p>
-          </div>
-        )}
+        <div className="grid gap-1.5">
+          <Label htmlFor="home-token">Invite or token</Label>
+          <Input
+            id="home-token"
+            type="password"
+            value={token}
+            onChange={(e) => {
+              const next = e.target.value;
+              setToken(next);
+              // An invite link names its server: fill the address in if it is empty.
+              const pasted = parseInvite(next);
+              if (pasted?.origin && !endpoint.trim()) setEndpoint(pasted.origin);
+              forgetProbe();
+            }}
+            placeholder="An invite link or code, or a bearer token"
+            autoComplete="off"
+            spellCheck={false}
+            className="font-mono placeholder:font-sans"
+          />
+          <p className="text-xs text-subtle-foreground" data-testid="home-token-hint">
+            {invite
+              ? 'An invite works once. This device gets a token of its own, kept in your system keychain.'
+              : 'Kept in your system keychain, never in the app’s storage.'}
+          </p>
+        </div>
         <div className="flex items-center gap-3">
           <Button type="button" variant="secondary" size="sm" onClick={test} disabled={testing || !endpoint.trim()}>
             {testing ? 'Testing…' : 'Test connection'}

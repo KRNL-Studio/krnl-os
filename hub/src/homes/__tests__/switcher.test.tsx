@@ -9,6 +9,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { useConvex } from '../../backend/react';
 import type { ConvexReactClient } from '../../backend/client';
+import { CLOUD_DASHBOARD } from '../cloud';
 import { createHomeEnv, type HomeEnv } from '../connection';
 import { HISTORY_HOME, HomesContext, switchHome } from '../context';
 import { HomesRoot } from '../HomesRoot';
@@ -148,7 +149,11 @@ function Switcher({ client }: { client: ConvexReactClient }) {
   );
 }
 
-const probes = () => native.calls.filter((c) => c.command === 'remote_home_probe').map((c) => c.args);
+// The homes' own tests, without the KRNL Cloud dashboard's health check the add dialog makes (cloud.test.tsx).
+const probes = () =>
+  native.calls
+    .filter((c) => c.command === 'remote_home_probe' && c.args.endpoint !== CLOUD_DASHBOARD)
+    .map((c) => c.args);
 
 describe('the sidebar switcher', () => {
   test('lists Local, VPS and Cloud homes with badges and status, and opens the one chosen', async () => {
@@ -231,9 +236,10 @@ describe('Add remote home', () => {
 
   test('refuses plain http, tests the connection, and keeps the token in the keychain only', async () => {
     await openAdd();
-    // A bearer token is the only sign-in offered (#4).
+    // An invite or a bearer token is the only sign-in offered (#4), so there is no choice of one and no WorkOS.
     expect(document.getElementById('home-token')).toBeTruthy();
-    expect(document.getElementById('home-auth')?.textContent).toContain('Bearer token');
+    expect(document.getElementById('home-auth')).toBeNull();
+    expect(document.body.textContent).not.toMatch(/WorkOS|Auth mode/);
     await type(document.getElementById('home-name'), 'ROG VPS');
     await type(document.getElementById('home-url'), 'http://vps.example.com');
     await click(byText('Test connection', 'button'));

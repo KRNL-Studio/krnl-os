@@ -1,25 +1,41 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
-import { addCloudHomes, cloudAccess, openable, type CloudAccount } from './cloud';
+import { addCloudHomes, cloudAccess, cloudAnswers, openable, type CloudAccount } from './cloud';
 import type { HomeEnv } from './connection';
+import type { NativeBridge } from './native';
 import type { HomeRegistry } from './registry';
 import type { WorkspaceHome } from './types';
 
-/** Whether this app can sign in to KRNL Cloud: null while it is asked. An app without the commands says no.
- *  Only this device is asked, never KRNL Cloud: a button should not wait on the network to show. */
-function useCloudAvailable(env: HomeEnv): boolean | null {
-  const [available, setAvailable] = useState<boolean | null>(env.bridge ? null : false);
+/** Whether KRNL Cloud's dashboard answers from this app (`cloudAnswers`): null while it is asked, false in an app
+ *  without the commands, and false when `ask` is false. */
+export function useCloudAnswers(bridge: NativeBridge | null, ask = true): boolean | null {
+  const [answers, setAnswers] = useState<boolean | null>(bridge && ask ? null : false);
   useEffect(() => {
-    if (!env.bridge) return;
+    if (!bridge || !ask) return;
     let live = true;
-    cloudAccess(env.bridge)
+    void cloudAnswers(bridge).then((up) => live && setAnswers(up));
+    return () => {
+      live = false;
+    };
+  }, [bridge, ask]);
+  return answers;
+}
+
+/** Whether this app can sign in to KRNL Cloud: null while it is asked. An app without the commands says no.
+ *  Only this device is asked, never KRNL Cloud, for a home that is already on KRNL Cloud and needs the sign-in. */
+function useCloudCommands(bridge: NativeBridge | null, ask: boolean): boolean | null {
+  const [available, setAvailable] = useState<boolean | null>(bridge && ask ? null : false);
+  useEffect(() => {
+    if (!bridge || !ask) return;
+    let live = true;
+    cloudAccess(bridge)
       .account({ list: false })
       .then((a) => live && setAvailable(a !== 'unavailable'))
       .catch(() => live && setAvailable(true));
     return () => {
       live = false;
     };
-  }, [env.bridge]);
+  }, [bridge, ask]);
   return available;
 }
 
@@ -31,11 +47,15 @@ type Props = {
   label?: string;
   variant?: 'primary' | 'secondary';
   className?: string;
+  /** For a home already on KRNL Cloud that needs the sign-in: show it without asking the dashboard first. Anywhere
+   *  else the sign-in is an offer, shown only once the dashboard answers. */
+  forCloudHome?: boolean;
 };
 
 /**
  * "Sign in to KRNL Cloud": opens the system browser, waits for it to come back, then keeps each of the account's
- * running workspaces as a Cloud home. Renders nothing in an app that cannot sign in to KRNL Cloud.
+ * running workspaces as a Cloud home. Renders nothing in an app that cannot sign in to KRNL Cloud, and, as an
+ * offer, nothing while KRNL Cloud's dashboard does not answer.
  */
 export function CloudSignIn({
   registry,
@@ -44,8 +64,11 @@ export function CloudSignIn({
   label = 'Sign in to KRNL Cloud',
   variant = 'secondary',
   className,
+  forCloudHome = false,
 }: Props) {
-  const available = useCloudAvailable(env);
+  const commands = useCloudCommands(env.bridge, forCloudHome);
+  const answers = useCloudAnswers(env.bridge, !forCloudHome);
+  const available = forCloudHome ? commands : answers;
   const [waiting, setWaiting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);

@@ -110,6 +110,15 @@ describe('first run', () => {
     await render(h(Welcome), 'local');
     expect(text()).not.toMatch(/invite/i);
   });
+
+  test('offers servers and KRNL Cloud only in the desktop app (src/homes/__tests__/cloud.test.tsx has those)', async () => {
+    for (const where of ['hosted', 'local'] as const) {
+      await render(h(Welcome), where);
+      expect(text()).not.toMatch(/Connect to a server|KRNL Cloud/);
+      await act(() => root.unmount());
+      root = createRoot(host);
+    }
+  });
 });
 
 describe('the Terms gate', () => {
