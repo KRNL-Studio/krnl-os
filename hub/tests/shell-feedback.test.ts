@@ -95,6 +95,39 @@ test('when copying the invite link is refused, the link is shown to select by ha
   expect(toasts.error).toEqual(['Could not copy. Select the text and copy it by hand.']);
 });
 
+test('the invite dialog starts fresh each time it opens, for the project it is opened from', async () => {
+  const w = {
+    workspace: { _id: 'w1', name: 'Verify' },
+    projects: [
+      { project: { _id: 'p1', name: 'Alpha' } },
+      { project: { _id: 'p2', name: 'Beta' } },
+    ],
+  } as unknown as WorkspaceData;
+  mutation.fn = vi.fn().mockResolvedValue({ display: 'ABCD-1234' });
+  let open = true;
+  const onOpenChange = (o: boolean) => void (open = o);
+  const show = (projectId: string) =>
+    act(() =>
+      root.render(createElement(WorkspaceContext, { value: w }, createElement(InviteDialog, { open, onOpenChange, projectId }))),
+    );
+  const button = (name: string) => [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === name);
+
+  await show('p1');
+  await act(async () => button('Create invite code')!.click());
+  expect(mutation.fn).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: 'p1' }));
+  expect(document.body.textContent).toContain('ABCD-1234');
+
+  // Done closes it through the parent, the way every footer button does.
+  await act(async () => button('Done')!.click());
+  expect(open).toBe(false);
+  await show('p1');
+  open = true;
+  await show('p2');
+  expect(document.body.textContent).not.toContain('ABCD-1234');
+  await act(async () => button('Create invite code')!.click());
+  expect(mutation.fn).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: 'p2' }));
+});
+
 test('the last error screen speaks to a person, reports the error, and offers a way back', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const { reportClientError } = await import('../src/lib/reportError');
