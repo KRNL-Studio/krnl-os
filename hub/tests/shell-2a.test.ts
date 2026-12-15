@@ -3,6 +3,7 @@
 // local and a hosted workspace, the trail, the header, the title bar's room for a Mac's lights, not-found and the
 // error panel.
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { act, createElement as h, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -253,7 +254,7 @@ describe('project tabs', () => {
       { label: 'Chat', to: '/w/w1/p/p1/chat' },
       { label: switcher as unknown as string },
     ]);
-    const css = readFileSync(new URL('../src/chat/chat.css', import.meta.url), 'utf8');
+    const css = readFileSync(join(__dirname, '../src/chat/chat.css'), 'utf8');
     const rule = /([^{}]+)\{\s*overflow: visible;\s*\}/.exec(css.replace(/\/\*[\s\S]*?\*\//g, ''));
     const selectors = rule![1].split(',').map((s) => s.trim());
     const spans = [...host.querySelectorAll('[data-channel-switcher]')].map((b) => b.parentElement!);
