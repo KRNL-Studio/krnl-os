@@ -97,7 +97,7 @@ async function rowOrder(client: ReturnType<typeof useConvex>, data: RowData): Pr
     data.database.properties,
     'table',
     { filters: config.filters, sorts: config.sorts },
-    new Date().toISOString().slice(0, 10),
+    localDay(),
   );
   const key = JSON.stringify([data.database._id, request]);
   const hit = orderCache.get(key);
