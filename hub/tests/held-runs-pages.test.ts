@@ -53,3 +53,16 @@ test('releasing the last run on a later page goes back to the page before it', (
   expect(host.textContent).toContain('Agent a');
   expect(button('Previous')).toBeUndefined();
 });
+
+test('an empty later page that has a cursor stays, so later pages can still be reached', () => {
+  // The server read a full batch of runs on devices this person cannot release: no rows, and a cursor past them.
+  pages.set(undefined, { runs: [run('a')], cursor: 'c2' });
+  pages.set('c2', { runs: [], cursor: 'c3' });
+  pages.set('c3', { runs: [run('d')], cursor: null });
+  const host = draw();
+  const button = (name: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === name);
+  act(() => button('Next')!.click());
+  expect(button('Previous')).toBeDefined();
+  act(() => button('Next')!.click());
+  expect(host.textContent).toContain('Agent d');
+});
