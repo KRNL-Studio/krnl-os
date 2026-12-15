@@ -202,6 +202,27 @@ test('the colour swatches are one Tab stop, and the arrows move and pick', async
   expect(onChange).toHaveBeenLastCalledWith(PROJECT_COLOURS[7]);
 });
 
+test('a colour save that fails after a later pick leaves the later pick showing', async () => {
+  const saves: { resolve: () => void; reject: (e: Error) => void }[] = [];
+  const onChange = vi.fn(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        saves.push({ resolve, reject });
+      }),
+  );
+  await act(() => root.render(createElement(ColourPicker, { value: PROJECT_COLOURS[0], onChange })));
+  const radios = () => [...host.querySelectorAll('[role="radio"]')] as HTMLButtonElement[];
+  await act(() => radios()[2].click());
+  await act(() => radios()[5].click());
+  // The first save fails while the second is still on its way: the second pick stays.
+  await act(async () => saves[0].reject(new Error('Network down')));
+  expect(radios()[5].getAttribute('aria-checked')).toBe('true');
+  expect(toast.error).toHaveBeenCalled();
+  // The latest save failing puts back the saved colour.
+  await act(async () => saves[1].reject(new Error('Network down')));
+  expect(radios()[0].getAttribute('aria-checked')).toBe('true');
+});
+
 test('a settings page starts its first group at the top of the content, with no margin above it', async () => {
   const row = createElement(SettingsRow, { title: 'Name' });
   const frame = createElement(SettingsFrame, { title: 'General', nav: null }, createElement(SettingsGroup, null, row));

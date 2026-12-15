@@ -1,5 +1,5 @@
 import { FormulaEditor } from './FormulaEditor';
-import { useEffect, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { ArrowLeft, ChevronRight, GripVertical, Pencil, Plus, Search, Trash2, Type, X } from 'lucide-react';
@@ -780,10 +780,35 @@ function ToggleRow({
   );
 }
 
-/** The ten named option colours. The swatch shows the colour the option's pills use: its tone's ink, in either theme. */
-function ColourPicker({ name, value, onPick }: { name: string; value: string; onPick: (hex: string) => void }) {
+/** Arrow keys in the five-column grid of swatches: Left and Right step, Up and Down move a row, Home and End jump. */
+const SWATCH_STEPS: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: 5, ArrowUp: -5 };
+
+/**
+ * The ten named option colours. The swatch shows the colour the option's pills use: its tone's ink, in either theme.
+ * The swatches are one Tab stop (the chosen one), and the arrows move between them (spec 3.7). Picking closes the
+ * popover, so the arrows only move focus and Enter or Space picks.
+ */
+export function ColourPicker({ name, value, onPick }: { name: string; value: string; onPick: (hex: string) => void }) {
   const [open, setOpen] = useState(false);
   const current = optionSwatch(value);
+  const at = Math.max(
+    0,
+    OPTION_COLOURS.findIndex((s) => s.hex === current.hex),
+  );
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const radios = [...e.currentTarget.querySelectorAll<HTMLElement>('[role=radio]')];
+    const from = Math.max(0, radios.indexOf(document.activeElement as HTMLElement));
+    const last = radios.length - 1;
+    const step = SWATCH_STEPS[e.key];
+    let to: number;
+    if (e.key === 'Home') to = 0;
+    else if (e.key === 'End') to = last;
+    else if (step === undefined) return;
+    // Past the edge of the grid, focus stays where it is.
+    else to = from + step < 0 || from + step > last ? from : from + step;
+    e.preventDefault();
+    radios[to]?.focus();
+  };
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
@@ -798,8 +823,13 @@ function ColourPicker({ name, value, onPick }: { name: string; value: string; on
         />
       </PopoverTrigger>
       <PopoverContent align="start" className="w-auto p-2">
-        <div role="radiogroup" aria-label={`Colour for ${name}`} className="grid grid-cols-5 gap-2">
-          {OPTION_COLOURS.map((swatch) => {
+        <div
+          role="radiogroup"
+          aria-label={`Colour for ${name}`}
+          onKeyDown={onKeyDown}
+          className="grid grid-cols-5 gap-2"
+        >
+          {OPTION_COLOURS.map((swatch, i) => {
             const selected = swatch.hex === current.hex;
             return (
               <Hint key={swatch.hex} label={swatch.name}>
@@ -809,6 +839,7 @@ function ColourPicker({ name, value, onPick }: { name: string; value: string; on
                   role="radio"
                   aria-checked={selected}
                   aria-label={swatch.name}
+                  tabIndex={i === at ? 0 : -1}
                   onClick={() => {
                     onPick(swatch.hex);
                     setOpen(false);

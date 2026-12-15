@@ -145,6 +145,19 @@ describe('join with a code', () => {
     expect(text()).not.toMatch(/room/i);
   });
 
+  test('a refused code puts focus back in the code field', async () => {
+    // A browser takes focus from a field while it is disabled, as it is during the join.
+    enter.mockImplementationOnce(async () => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      return { ok: false, error: 'That code does not open anything.' };
+    });
+    await render(h(Routes, null, h(Route, { path: '/join/:code?', element: h(Join) })), 'hosted', '/join/abcd-1234');
+    expect(host.querySelector('#room-code-error')?.textContent).toBe('That code does not open anything.');
+    const input = host.querySelector<HTMLInputElement>('#room-code')!;
+    expect(input.disabled).toBe(false);
+    expect(document.activeElement).toBe(input);
+  });
+
   test('a short code says how long a code is, in invite words', async () => {
     await render(h(Join));
     const form = host.querySelector('form')!;

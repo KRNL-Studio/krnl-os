@@ -11,6 +11,7 @@ import {
 import { addRowAfter, addColumnAfter, deleteRow, deleteColumn } from '@tiptap/pm/tables';
 import { AppWindow, Database, LayoutGrid, Link2, Plus, Redo2, Undo2 } from 'lucide-react';
 import { useTheme } from '@/lib/theme';
+import { observeOncePerFrame } from '@/lib/frameObserver';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Button } from '@/components/ui/button';
 import {
@@ -223,10 +224,9 @@ export function BlockNoteRender({
     };
     const size = new ResizeObserver(update);
     size.observe(el);
-    const observer = new MutationObserver(() => {
+    const stopWatching = observeOncePerFrame(document.body, { childList: true, subtree: true }, () => {
       if (document.querySelector('.bn-mobile-formatting-toolbar') !== watched) update();
     });
-    observer.observe(document.body, { childList: true, subtree: true });
     const stopSelection = instance.onSelectionChange(update);
     const stopChange = instance.onChange(update);
     viewport?.addEventListener('resize', update);
@@ -236,7 +236,7 @@ export function BlockNoteRender({
     return () => {
       cancelAnimationFrame(frame);
       size.disconnect();
-      observer.disconnect();
+      stopWatching();
       stopSelection();
       stopChange();
       viewport?.removeEventListener('resize', update);
@@ -273,17 +273,16 @@ export function BlockNoteRender({
     const timer = setTimeout(label, 0);
     const resize = () => cueTables(instance.domElement ?? el);
     window.addEventListener('resize', resize);
-    const observer = new MutationObserver(label);
-    // The slash menu is portalled outside the editor container.
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['aria-expanded'],
-    });
+    // The slash menu is portalled outside the editor container, so this watches the page: once a frame, since every
+    // keystroke, menu and toast anywhere in the app is a mutation here, and label() reads every table.
+    const stopWatching = observeOncePerFrame(
+      document.body,
+      { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-expanded'] },
+      label,
+    );
     return () => {
       clearTimeout(timer);
-      observer.disconnect();
+      stopWatching();
       window.removeEventListener('resize', resize);
     };
   }, [instance]);

@@ -61,3 +61,19 @@ test('an option name with a comma survives a copy and paste into another select 
   expect(pasteRange(text, [to], 0)).toEqual([{ labels: ['x9'] }]);
   expect(pasteRange(text, [from], 0)).toEqual([{ tags: ['o1'] }]);
 });
+
+test('a number pasted into a text column keeps the format it was shown in', () => {
+  const properties: Property[] = [
+    { id: 'share', name: 'Share', type: 'number', settings: { format: 'percent' } },
+    { id: 'price', name: 'Price', type: 'number', settings: { format: 'currency', currency: '₹' } },
+    { id: 'note', name: 'Note', type: 'text' },
+    { id: 'other', name: 'Other', type: 'text' },
+  ];
+  const row = { values: { share: 0.29, price: 1500 } } as DatabaseRow;
+  const text = copyRange([row], properties, { row: 0, column: 0 }, { row: 0, column: 1 });
+  // What another app gets and what a paste here gets read the same.
+  expect(text).toBe('29%\t₹1,500.00');
+  expect(pasteRange(text, properties, 2)).toEqual([{ note: '29%', other: '₹1,500.00' }]);
+  // The same type still keeps the typed value.
+  expect(pasteRange(text, properties, 0)).toEqual([{ share: 0.29, price: 1500 }]);
+});
