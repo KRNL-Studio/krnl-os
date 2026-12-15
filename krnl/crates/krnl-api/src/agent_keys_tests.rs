@@ -140,6 +140,16 @@ async fn config_names_this_core_as_where_live_updates_are() {
     assert_eq!(t.send_to("example.com", "GET", "/api/config", None, "").await.0, 403);
 }
 
+#[tokio::test]
+async fn config_says_where_a_desktop_core_was_before_its_port_moved() {
+    let t = two("config-moved").await;
+    t.app().set_moved_from("http://127.0.0.1:4321");
+    let (status, body) = t.send("GET", "/api/config", None, "").await;
+    assert_eq!(status, 200);
+    assert_eq!(body["movedFrom"], "http://127.0.0.1:4321");
+    assert_eq!(body["realtime"]["url"], format!("http://127.0.0.1:{}", t.port));
+}
+
 // TS: hub/server/handler.test.ts:396, the passes.
 #[tokio::test]
 async fn realtime_passes_name_only_the_callers_workspaces_for_people_and_for_agent_keys() {

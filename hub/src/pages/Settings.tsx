@@ -54,6 +54,7 @@ import { ImportCard } from '@/export/ImportCard';
 import { SettingsArchive } from '@/pages/SettingsArchive';
 import { SettingsServerDevices } from '@/pages/SettingsServerDevices';
 import { LocalRunner } from '@/agents/LocalRunner';
+import { PortMovedNotice } from '@/agents/PortMoved';
 import { SettingsMoveWorkspace } from '@/pages/SettingsMoveWorkspace';
 import { SettingsCloud } from '@/pages/SettingsCloud';
 import { WorkspaceRules } from '@/rules/WorkingRules';
@@ -872,6 +873,7 @@ function Keys({ onConnect }: { onConnect: () => void }) {
   ];
   return (
     <>
+      <PortMovedNotice />
       <div className="mb-10 empty:hidden">
         <LocalRunner />
       </div>
