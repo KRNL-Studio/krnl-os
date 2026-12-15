@@ -8,12 +8,6 @@
   overflow: visible;
 }
 
-/* The composer is one field: the one focus ring (spec 2.10) goes round all of it, for keyboard focus only. */
-:root:not([data-input-modality='pointer']) [data-composer]:has(textarea:focus-visible) {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
-}
-
 /* The crumb's width plus the 8 px each side the trigger pulls out, so a long name truncates inside it. */
 [data-channel-switcher] {
   max-width: calc(100% + 16px);

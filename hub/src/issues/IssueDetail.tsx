@@ -32,7 +32,7 @@ import { MenuPopup, MenuSheet, useMenuAsSheet, type MenuItemSpec } from '@/compo
 import { PageSkeleton } from '@/components/ui/skeleton';
 import { mayDeleteForever } from '@/lib/deleteForever';
 import { copyText } from '@/lib/clipboard';
-import { PageHeader } from '@/shell/PageHeader';
+import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { NotFound } from '@/shell/NotFound';
 import { homeCrumb } from '@/shell/crumbs';
 import { Avatar } from '@/shell/Avatar';
@@ -122,7 +122,7 @@ export function IssueTitle({
         onChange={(e) => onChange(e.target.value)}
         onBlur={onDone}
         onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
-        className="-mx-1 w-[calc(100%+0.5rem)] bg-transparent px-1 type-title outline-none focus-visible:bg-fill-hover"
+        className="-mx-1 w-[calc(100%+0.5rem)] bg-transparent px-1 type-title"
       />
     </>
   );
@@ -426,6 +426,11 @@ function Loaded({
           </form>
         )}
       </Property>
+    </dl>
+  );
+  // After the list, not in it: a dl holds only its label and value pairs.
+  const facts = (
+    <>
       <p className="mt-4 text-xs text-subtle-foreground">
         Updated {formatDistanceToNowStrict(lastTouched, { addSuffix: true })}
         {issue.completedAt && <> · done {format(issue.completedAt, 'd MMM')}</>}
@@ -433,7 +438,7 @@ function Loaded({
       <PanelBoundary label="GitHub section">
         <IssueGitHub issueId={issue._id} />
       </PanelBoundary>
-    </dl>
+    </>
   );
 
   return (
@@ -502,8 +507,8 @@ function Loaded({
       </PanelBoundary>
 
       <div className="flex flex-1 max-lg:flex-col">
-        <div className="min-w-0 flex-1 px-6 pt-6 pb-16 max-md:px-4 max-lg:pb-6">
-          <div className="mx-auto max-w-180">
+        <div className="min-w-0 flex-1">
+          <PageBody width="read" className="max-lg:pb-6">
             <IssueTitle
               title={title}
               canEdit={canEdit}
@@ -563,7 +568,7 @@ function Loaded({
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="-ml-2 font-normal text-faint-foreground"
+                    className="-ml-2 font-normal text-subtle-foreground"
                     onClick={() => editDescription('')}
                   >
                     Add description…
@@ -572,7 +577,12 @@ function Loaded({
               </IssueAttachments>
             </div>
 
-            {mobile && <div className="mt-4 border-y border-border py-2">{properties}</div>}
+            {mobile && (
+              <div className="mt-4 border-y border-border py-2">
+                {properties}
+                {facts}
+              </div>
+            )}
 
             <IssueChecklist issue={issue} tickers={data.tickers} canEdit={canEdit} />
 
@@ -698,7 +708,7 @@ function Loaded({
                 </div>
               )}
             </section>
-          </div>
+          </PageBody>
         </div>
 
         {!mobile && (
@@ -707,6 +717,7 @@ function Loaded({
             aria-label="Properties"
           >
             {properties}
+            {facts}
           </aside>
         )}
       </div>

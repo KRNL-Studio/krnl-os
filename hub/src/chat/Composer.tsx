@@ -3,6 +3,7 @@ import { useQuery } from 'convex/react';
 import { ArrowUp, Check, CircleHelp } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
+import { Textarea } from '@/components/ui/textarea';
 import { Hint } from '@/components/Hint';
 import { Avatar } from '@/shell/Avatar';
 import { useWorkspace } from '@/shell/workspace';
@@ -227,6 +228,7 @@ export const Composer = forwardRef<
   return (
     <div
       data-composer
+      data-field-frame
       className={cn(
         'relative rounded-lg border border-input bg-card transition-colors duration-(--dur-fast) hover:border-border-strong hover:duration-0',
         !onCancel && 'flex flex-wrap items-end',
@@ -244,7 +246,7 @@ export const Composer = forwardRef<
       )}
       <UploadTray uploads={uploads} className="w-full px-2 pt-2" />
       {listOpen && (
-        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-(--z-layer) mb-1 max-h-[min(280px,45vh)] w-80 max-w-full overflow-y-auto rounded-lg bg-popover p-1 shadow-float">
+        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-(--z-layer) mb-1 max-h-[min(calc(var(--spacing)*70),45vh)] w-80 max-w-full overflow-y-auto rounded-lg bg-popover p-1 shadow-float">
           {[
             { key: 'people', title: 'People', rows: found.people, first: 0 },
             { key: 'agents', title: 'Agents', rows: found.agents, first: found.people.length },
@@ -313,7 +315,8 @@ export const Composer = forwardRef<
           ))}
         </ul>
       )}
-      <textarea
+      <Textarea
+        variant="bare"
         ref={area}
         value={text}
         onChange={onChange}
@@ -327,7 +330,7 @@ export const Composer = forwardRef<
         aria-controls={listOpen ? listId : undefined}
         aria-activedescendant={listOpen ? optionId(active) : undefined}
         className={cn(
-          'block max-h-60 min-w-0 resize-none bg-transparent px-3 py-3 text-base text-foreground outline-none placeholder:text-faint-foreground disabled:cursor-not-allowed max-md:py-2.5',
+          'max-h-60 min-w-0 px-3 py-3 max-md:py-2.5',
           onCancel ? 'w-full pb-1' : 'flex-1',
           compact && 'py-2',
         )}

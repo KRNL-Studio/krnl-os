@@ -99,7 +99,7 @@ export function RepairBindingCard({
         <h3 className="text-sm font-medium">{inline ? 'Some fields are hidden' : 'Repair binding'}</h3>
         {title && !inline && <span className="min-w-0 truncate text-sm text-muted-foreground">{title}</span>}
       </div>
-      <ul className="flex flex-col divide-y divide-border">
+      <ul className="flex flex-col">
         {broken.map((b) => (
           <RepairRow key={b.path.join('.')} binding={b} onRepair={onRepair} />
         ))}

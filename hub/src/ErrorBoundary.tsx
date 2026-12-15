@@ -32,7 +32,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
           role="alert"
           className="flex flex-1 flex-col items-center justify-center bg-background px-4 py-16 text-center shadow-panel md:rounded-2xl"
         >
-          <h1 className="text-md font-medium">
+          <h1 className="type-section">
             {chunk ? (reloading ? 'KRNL OS was updated. Reloading' : 'KRNL OS was updated') : 'KRNL OS stopped working'}
           </h1>
           {!reloading && (

@@ -21,8 +21,7 @@ import { composing, isMac } from '@/lib/keys';
 import { DateField } from '@/components/DateField';
 
 /** The fields drop their box: the dialog is the field (spec 7, New issue). */
-const BARE =
-  'rounded-none border-0 bg-transparent px-0 hover:border-0 outline-none focus-visible:ring-0 focus-visible:outline-none';
+const BARE = 'rounded-none border-0 bg-transparent px-0 hover:border-0';
 
 export function NewIssueDialog({
   projectId,

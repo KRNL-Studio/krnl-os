@@ -149,3 +149,72 @@ describe('CSS radii are the tokens, a pill or a circle', () => {
     });
   }
 });
+
+/**
+ * A control or row height is on the grid (spec 2.7): 16 to 60 in steps of 4, or `var(--h-*)`. Only a plain px height
+ * or min-height from 17 to 80 is read; under that are icons, dots and hairlines, over it are boxes of content, and a
+ * calc() is layout. The board canvas has its own sizes (P25).
+ */
+const GRID = new Set([16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60]);
+function heights(css: string) {
+  return declarations(css, /min-height|height/).filter((d) => {
+    const px = /^(\d+(?:\.\d+)?)px$/.exec(d.value);
+    if (!px) return false;
+    const n = Number(px[1]);
+    return n >= 17 && n <= 80 && !GRID.has(n);
+  });
+}
+
+const heightsAllowed: Allowed[] = [
+  { file: 'pages/landing/landing.css', why: 'the public landing page keeps its own look' },
+  // Not a control: the room a page keeps under its list for the floating 40 px bar, 16 above it and 16 below.
+  { file: 'components/selection-bar.css', selector: /^\.selection-dock$/, value: '72px', why: 'the 40 px bar and 16 px each side' },
+];
+
+describe('the height check finds what it is meant to refuse', () => {
+  it('heights', () => {
+    const found = heights(`.a { height: 30px; } .b { height: var(--h-32); } .c { min-height: 44px; } .d { height: 104px !important; }
+      .e { height: 14px; } .f { min-height: 50px !important; } .g { height: calc(52px + env(safe-area-inset-top)); } .h { max-height: 70px; }`);
+    expect(found.map((f) => `${f.selector} ${f.value}`)).toEqual(['.a 30px', '.f 50px']);
+  });
+});
+
+describe('CSS heights of controls and rows are on the grid', () => {
+  for (const { file, name } of files.filter((f) => !f.name.startsWith('canvas/'))) {
+    it(name, () => {
+      expect(check(name, heights(readFileSync(file, 'utf8')), heightsAllowed), 'use var(--h-16) to var(--h-56) or a step of the grid (spec 2.7)').toEqual([]);
+    });
+  }
+});
+
+/** A focus state that changes the border or draws a shadow ring: the one ring is the outline (spec 2.10). */
+const FOCUS = /:focus(?:-visible|-within)?\b/;
+/** A focus state that draws a border or a shadow ring, or hides the outline. */
+function focusFrames(css: string) {
+  const frames = declarations(css, /border(?:-[a-z]+)*|box-shadow/).filter((d) => FOCUS.test(d.selector) && !/^(?:none|0|transparent)$/.test(d.value));
+  const hidden = declarations(css, /outline/).filter((d) => FOCUS.test(d.selector) && /^(?:none|0)\b/.test(d.value));
+  return [...frames, ...hidden].filter((d) => !HIDDEN_OK.some((ok) => d.selector.includes(ok)));
+}
+/** Where a focus state may hide the outline, and why. */
+const HIDDEN_OK = [
+  // A framed field: the frame round it draws the ring (index.css, spec 2.10).
+  '[data-field-frame] :is(input, textarea):focus-visible',
+  // A pointer user sees no ring at all; the keyboard brings it back (index.css).
+  ":root[data-input-modality='pointer'] :focus-visible",
+  // The board's shape menu is a menu: its highlighted item is the fill, as Menu's are (spec 3.10).
+  '#shapeMenu button:focus-visible',
+];
+
+describe('CSS focus states use the one outline', () => {
+  it('finds what it is meant to refuse', () => {
+    const found = focusFrames(`.a:focus-within { border-color: var(--ring); } .b:focus-visible { outline: 2px solid var(--ring); }
+      .c:focus-visible { box-shadow: 0 0 0 2px red; } .d:focus { box-shadow: none; } .e:hover { border-color: red; }
+      .f:focus-visible { border-bottom-color: var(--ring); } .g:focus { outline: none; } .h:hover { outline: none; }`);
+    expect(found.map((f) => f.selector)).toEqual(['.a:focus-within', '.c:focus-visible', '.f:focus-visible', '.g:focus']);
+  });
+  for (const { file, name } of files) {
+    it(name, () => {
+      expect(focusFrames(readFileSync(file, 'utf8')).map((f) => `${name}:${f.line} ${f.selector}`), 'draw the focus ring with outline: 2px solid var(--ring)').toEqual([]);
+    });
+  }
+});

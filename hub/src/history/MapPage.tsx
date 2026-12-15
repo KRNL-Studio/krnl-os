@@ -5,6 +5,7 @@ import { Maximize2, Minus, Plus, Upload } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
 import { Empty } from '@/components/ui/empty';
+import { List, ListRow } from '@/components/ui/list-row';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Hint } from '@/components/Hint';
 import { useSkeletonDelay } from '@/shell/QueryState';
@@ -68,7 +69,7 @@ export function MapPage() {
   useEffect(() => {
     if (!keepFocus.current) return;
     keepFocus.current = false;
-    if (!branchList.current?.contains(document.activeElement)) branchList.current?.querySelector('button')?.focus();
+    if (!branchList.current?.contains(document.activeElement)) branchList.current?.querySelector<HTMLElement>('[data-slot=list-row]')?.focus();
   }, [here]);
   const trail = scope ? [...(function* () { for (let n: typeof scope | null = scope; n && n.kind !== 'root'; n = n.parent) yield n; })()].reverse() : [];
   const status = found ? `${found.hit.size} ${found.hit.size === 1 ? 'match' : 'matches'}` : tree ? `${tree.sessions} sessions` : '';
@@ -123,22 +124,17 @@ export function MapPage() {
                 It stays out of sight until it has focus. */}
             <nav ref={branchList} aria-label="Branches on the map" className="sr-only focus-within:not-sr-only focus-within:absolute focus-within:top-14 focus-within:left-3 focus-within:z-20 focus-within:max-h-[60%] focus-within:w-60 focus-within:overflow-y-auto focus-within:rounded-lg focus-within:bg-popover focus-within:p-1 focus-within:shadow-float">
               <p className="flex h-7 items-center px-2 type-label">{here?.kind === 'root' ? 'Projects' : `In ${here?.label}`}</p>
-              <ul>
+              <List aria-label={here?.kind === 'root' ? 'Projects' : `In ${here?.label}`} density="compact" layout="flush" trailingColumns={['32px']}>
                 {branches.map((n) => (
-                  <li key={n.id}>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      aria-current={n.id === open ? 'true' : undefined}
-                      onClick={() => { keepFocus.current = true; if (n.kind === 'session') select(n.id); else { select(null); setFocusId(n.id); } }}
-                      className="w-full justify-between font-normal aria-[current=true]:bg-fill-selected"
-                    >
-                      <span className="truncate">{n.label}</span>
-                      {n.kind !== 'session' && <span className="shrink-0 text-xs text-subtle-foreground tabular-nums">{n.count}</span>}
-                    </Button>
-                  </li>
+                  <ListRow
+                    key={n.id}
+                    title={n.label}
+                    active={n.id === open}
+                    onOpen={() => { keepFocus.current = true; if (n.kind === 'session') select(n.id); else { select(null); setFocusId(n.id); } }}
+                    trailing={n.kind !== 'session' ? [n.count] : undefined}
+                  />
                 ))}
-              </ul>
+              </List>
             </nav>
             <div className="absolute bottom-3 z-10 flex flex-col rounded-lg bg-popover p-0.5 shadow-float transition-[right] duration-(--dur-slow) ease-(--ease-out)" style={{ right: 12 + (mobile ? 0 : inset.right), bottom: mobile ? 12 + inset.bottom : 12 }}>
               <Hint label="Zoom in">

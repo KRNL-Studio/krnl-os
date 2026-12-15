@@ -77,7 +77,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     assert.ok(response.ok && !body.error, `${action} failed: ${body.error?.message ?? response.status}`);
     return body.result;
   };
-  const poll = () => agent('runner_poll', { device, agents: [host], sealed: true, levels: true, authorize: true, platform: 'linux', kit: 'verify-a11y' });
+  // A current kit: it authorises its launches and knows run levels, as the device kit does today.
+  const poll = () => agent('runner_poll', { device, agents: [host], sealed: true, platform: 'linux', kit: 'verify-a11y', authorize: true, levels: true });
   await poll();
   const members = await rpc('query', 'members:list', { workspaceId });
   const hostMember = members.find((m) => m.member.name === host);
@@ -86,6 +87,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await poll();
   const done = await rpc('action', 'runs:start', { agentId: named, prompt: `Read the launch checklist ${stamp}.`, projectId });
   const claim = await agent('run_claim', { id: done, device, runner: 'synthetic-a11y', hold: true, levels: true, authorize: true, nonce: `a11y-${stamp}` });
+  assert.ok(claim.won, `the device did not win its run: ${JSON.stringify(claim)}`);
   // The runner asks leave to start, then reports under the claim's nonce, as dogfood.mjs does.
   await agent('run_update', { id: done, nonce: `a11y-${stamp}`, launch: true });
   await agent('run_update', { id: done, nonce: `a11y-${stamp}`, status: 'done', exit: 0, tail: 'Synthetic output. Nothing was launched.', ...(claim.release ? { release: claim.release } : {}) });
@@ -339,12 +341,21 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
           const cs = getComputedStyle(el);
           return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && !el.closest('[aria-hidden=true],[inert]');
         };
+        /* What a finger can hit: the box, or the 44 px ::after a small control draws round itself on a phone
+           (mobile.css), or the ::after a row's link stretches over the whole row (ListRow). */
+        const hit = (el) => {
+          const r = el.getBoundingClientRect();
+          const after = getComputedStyle(el, '::after');
+          if (after.content === 'none' || after.position !== 'absolute') return r;
+          return { width: Math.max(r.width, parseFloat(after.width) || 0), height: Math.max(r.height, parseFloat(after.height) || 0) };
+        };
         const out = { under24: [], under44: 0, total: 0 };
         for (const el of document.querySelectorAll(sel)) {
           if (!visible(el)) continue;
           // Visually hidden text that only a screen reader reaches (the skip link before it has focus).
-          const r = el.getBoundingClientRect();
-          if (r.width <= 1 && r.height <= 1) continue;
+          const box = el.getBoundingClientRect();
+          if (box.width <= 1 && box.height <= 1) continue;
+          const r = hit(el);
           // A bare inline link inside a sentence is exempt from the minimum size.
           const inline = el.tagName === 'A' && getComputedStyle(el).display === 'inline' && el.parentElement && /\S/.test([...el.parentElement.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join(''));
           if (inline) continue;
