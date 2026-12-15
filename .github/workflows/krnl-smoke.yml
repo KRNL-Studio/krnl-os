@@ -75,7 +75,7 @@ jobs:
       # The app's libraries, and what the test runs it in: a private D-Bus session (dbus-run-session,
       # dbus-send), a GNOME keyring and Xvfb.
       - name: Install WebKitGTK, a keyring and a virtual display
-        # The CI guests' images have them (.github/ci/runner/provision-guest.sh), so this only checks.
+        # GitHub's Ubuntu image lacks them, so this installs them. A self-hosted guest already has them.
         run: |
           packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config
             dbus-daemon dbus-bin gnome-keyring xvfb xauth)
