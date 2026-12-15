@@ -214,7 +214,10 @@ fn refused_at(s: &[char], i: usize) -> Option<usize> {
     if !starts(s, i, "Value:") {
         return None;
     }
-    (i + 6..=s.len()).find(|&j| starts(s, run(s, j, space), "Validator:"))
+    // A place inside a run of spaces finds the same `Validator:` as the run's first space, which comes
+    // earlier, so only the first place of each run is tried: from every place of a long run of spaces
+    // it read the rest of the run again.
+    (i + 6..=s.len()).find(|&j| (j == i + 6 || !space(s[j - 1])) && starts(s, run(s, j, space), "Validator:"))
 }
 
 /// A `Value:` with no `Validator:` after it fails to the end, and so does every later one.
@@ -349,6 +352,9 @@ mod tests {
         // REFUSED_VALUE: up to the space before the first Validator: after it, and nothing without one.
         assert_eq!(clean_message("Value: 1 Value: 2  Validator: x"), "Value: [removed]  Validator: x");
         assert_eq!(clean_message("Value: 1"), "Value: 1");
+        assert_eq!(clean_message("Value:   Validator: x"), "Value: [removed]   Validator: x");
+        assert_eq!(clean_message("Value:\t1 \n Validator: x"), "Value: [removed] \n Validator: x");
+        assert_eq!(clean_message("Value: a  b  Validator: x"), "Value: [removed]  Validator: x");
         // QUOTED_DATA: only in a validation error, the first `got` to the function's name or the end.
         assert_eq!(
             clean_message("ArgumentValidationError: got 1 (in a) got 2 (in issues:create)  "),
@@ -381,6 +387,8 @@ mod tests {
             "a-".repeat(n / 2),
             "?a".repeat(n / 2),
             "Value: x ".repeat(n / 9),
+            format!("Value:{}", " ".repeat(n)),
+            format!("Value:{}Validator: x", " ".repeat(n)),
             format!("ArgumentValidationError: got {}x", " ".repeat(n)),
         ];
         for text in shapes {
