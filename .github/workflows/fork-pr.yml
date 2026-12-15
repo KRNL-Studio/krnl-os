@@ -29,6 +29,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # The policy job is skipped for a fork, so a fork learns here if its workflows break the runner rules.
+      - name: CI runner policy
+        run: |
+          python3 -c 'import yaml' 2> /dev/null || (sudo apt-get update -q && sudo apt-get install -y -q python3-yaml)
+          python3 -B -m unittest discover -s .github/ci -p test_runner_cost.py
+          python3 -B .github/ci/check-runner-cost.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

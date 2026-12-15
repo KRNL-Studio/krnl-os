@@ -81,7 +81,7 @@ command to run there. [Agents](docs/guide/agents.md) has the details, what each 
 how to connect any other MCP client.
 
 The first packages do not carry krnld yet. Until a release does, build it from source (see
-[Build from source](#build-from-source)); the app finds it there.
+[Build from source](#build-from-source)).
 
 <!-- LAUNCH: 0.1.0 packages do not carry krnld yet (PR 533 adds it) and krnld has no published release yet (PR 536 adds an install script). Check both before this goes public. -->
 
