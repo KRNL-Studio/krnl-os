@@ -77,11 +77,13 @@ pub(super) async fn own_scratch(cfg: &Config) -> io::Result<PathBuf> {
 // TS: atlas-runner.mjs SCRATCH_KEEP_MS
 pub(super) const SCRATCH_KEEP_MS: f64 = 7.0 * 86_400_000.0;
 
-/// Whether a hub-given run id may name a run's folder and files under `runs/`: 1 to 128 letters,
-/// digits, `_` and `-`, so `scratch_name` keeps it as it is and no two ids share a folder (`a.b`
-/// and `a_b` would), and an empty id never names `runs/` itself.
+/// Whether a hub-given run id may name a run's folder and files under `runs/`: 1 to 128 lower-case
+/// letters, digits, `_` and `-`, so `scratch_name` keeps it as it is and no two ids share a folder
+/// (`a.b` and `a_b` would, and so would `Ab` and `ab` on a Mac's disk, which ignores case), and an
+/// empty id never names `runs/` itself. Both backends make ids in lower-case base32.
 pub(super) fn safe_run_id(id: &str) -> bool {
-    (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    (1..=128).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 // TS: atlas-runner.mjs scratchName
@@ -488,6 +490,14 @@ mod tests {
         let err = scratch_for(&cfg, &run()).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing is made through the link");
+    }
+
+    #[test]
+    fn a_run_id_that_could_share_a_folder_is_not_safe() {
+        assert!(safe_run_id("k17abc_d-e"));
+        for id in ["", ".", "..", "a/b", "a.b", "Ab", "\u{e9}", &"a".repeat(129)] {
+            assert!(!safe_run_id(id), "{id:?}");
+        }
     }
 
     #[tokio::test]
