@@ -16,6 +16,13 @@ SMOKE = "krnl-smoke"
 CORE_WORKFLOWS = {"krnl-ci", SMOKE}
 SCOPED = [HUB, *sorted(CORE_WORKFLOWS), DESKTOP, RUNNER]
 WILDCARDS = {"**/": r"(?:.*/)?", "**": r".*", "*": r"[^/]*"}
+# Self-hosted jobs skip pull requests from forks (check-runner-cost.py).
+SAME_REPO = "github.event.pull_request.head.repo.full_name == github.repository"
+PR_ONLY = f"github.event_name == 'pull_request' && {SAME_REPO}"
+
+
+def guarded(condition):
+    return f"(github.event_name != 'pull_request' || {SAME_REPO}) && ({condition})"
 
 
 def read_workflow(name):
@@ -64,7 +71,7 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
         self.assertEqual(jobs["linux-pr"]["steps"], linux_steps)
         self.assertEqual(jobs["linux-pr"]["needs"], "ui-pr")
         for job in ("ui-pr", "linux-pr", "update-linux-pr"):
-            self.assertEqual(jobs[job]["if"], "github.event_name == 'pull_request'")
+            self.assertEqual(jobs[job]["if"], PR_ONLY)
             self.assertNotIn("permissions", jobs[job])
         self.assertEqual(jobs["update-linux-pr"]["needs"], "linux-pr")
         self.assertEqual(jobs["update-linux-pr"]["steps"], jobs["update-linux"]["steps"])
@@ -127,7 +134,8 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
                 self.assertIn("github.event_name == 'workflow_dispatch'", jobs[job]["if"])
                 self.assertIn("startsWith(github.ref, 'refs/tags/krnld-v')", jobs[job]["if"])
                 self.assertNotIn("pull_request", jobs[job]["if"])
-        self.assertNotIn("pull_request", jobs["release-files"].get("if", ""))
+        # It runs for pull requests too, except a fork's.
+        self.assertEqual(jobs["release-files"]["if"], guarded("!github.event.deleted"))
         self.assertIn("check", jobs["publish"]["needs"])
         matrix = jobs["check"]["strategy"]["matrix"]["include"]
         x86 = "x86_64-unknown-linux-gnu"
@@ -295,7 +303,7 @@ class WorkflowScopeTests(unittest.TestCase):
             with self.subTest(suite=suite):
                 job = jobs[f"test-{suite}"]
                 self.assertEqual(job["runs-on"], "boat")
-                self.assertEqual(job["if"], f"needs.changes.outputs.{suite} == 'true'")
+                self.assertEqual(job["if"], guarded(f"needs.changes.outputs.{suite} == 'true'"))
                 commands = [step.get("run", "") for step in job["steps"]]
                 self.assertTrue(any(f"--project={suite}" in command for command in commands))
                 self.assertEqual(any("postgres.sh start" in command for command in commands), suite == "legacy")

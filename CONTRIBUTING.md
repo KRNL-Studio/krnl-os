@@ -34,6 +34,14 @@ Include a short description of the change, how you checked its behavior, and
 screenshots for visible UI changes. Add focused tests for new backend behavior
 and bug fixes. PRs should target `main`.
 
+## CI for pull requests from forks
+
+Our full CI runs on our own machines, and a pull request from a fork never runs
+there. A fork's pull request gets a smaller set of checks on GitHub's runners
+(`.github/workflows/fork-pr.yml`): lint, type checks and builds, but not the test
+suites. Once a maintainer has read the change, they push it to a branch in this
+repository and open a pull request from that branch, which runs the full CI.
+
 ## Licence and contributor licence agreement
 
 KRNL OS is source available under the PolyForm Noncommercial License 1.0.0 (see

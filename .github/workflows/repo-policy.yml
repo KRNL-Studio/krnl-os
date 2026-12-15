@@ -1,9 +1,10 @@
 name: Repo policy
 
 # Checks that cover the whole repository, on every pull request: whichever files it changes, no
-# workflow may reach a runner outside the cost policy (.github/ci/check-runner-cost.py), and every
-# path must check out on a Mac and on Windows. Hub CI runs only for the paths it builds and tests,
-# so these live here.
+# workflow may reach a runner outside the cost policy (.github/ci/check-runner-cost.py), no fork's
+# pull request may reach a self-hosted or Boat runner, and every path must check out on a Mac and
+# on Windows. Hub CI runs only for the paths it builds and tests, so these live here. A fork's pull
+# request skips this job and gets fork-pr.yml instead.
 on:
   pull_request:
 
@@ -16,6 +17,7 @@ concurrency:
 
 jobs:
   policy:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: boat
     steps:
       - uses: actions/checkout@v4
@@ -36,6 +38,8 @@ jobs:
         run: python3 -B -m unittest discover -s .github/ci -p test_workflow_scope.py
       - name: Check the CLA check
         run: python3 -B -m unittest discover -s .github/ci -p test_cla.py
+      - name: The self-hosted runners refuse pull requests from forks
+        run: python3 -B -m unittest discover -s .github/ci -p test_job_gate.py
       - name: Check inputs shared by Hub and Core
         run: |
           node krnl/crates/krnl-mcp/catalog.mjs --check
