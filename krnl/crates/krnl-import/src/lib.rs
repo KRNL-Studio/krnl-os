@@ -196,13 +196,15 @@ struct Header {
     /// Whether the header named compatible validators (`schemaDigest`). An older exporter names none.
     digested: bool,
     millis: u64,
-    /// The export's own time (`exportedAt`), in milliseconds: no row of it can have been made later.
+    /// The export's own time (`exportedAt`), in milliseconds, by the exporting computer's clock. The
+    /// export reads its rows after it takes this time, so a row dated later came from a clock that ran
+    /// ahead (or from a hosted server's clock a little ahead of the exporting computer's).
     exported: f64,
 }
 
 /// A row dated after its export (`Header::exported`), landed once every such row is known, so they can
 /// keep their order just after the export's time.
-struct Future {
+struct LateRow {
     place: Place,
     table: String,
     id: String,
@@ -252,7 +254,7 @@ struct Run<'a, 'c> {
     needed: Vec<(String, String, Option<&'static str>)>,
     people_here: u64,
     queue_jobs: u64,
-    future: Vec<Future>,
+    future: Vec<LateRow>,
     /// `_storage` rows: their size and SHA-256, for their bytes to match.
     storage: BTreeMap<String, (Option<u64>, Option<String>)>,
     files_seen: HashSet<String>,
@@ -411,8 +413,9 @@ impl<'a, 'c> Run<'a, 'c> {
         // Taken as it is, its time would become the floor of every creation time this database gives out
         // after (the store opens on the largest it holds), so every new row would sort as if made in that
         // future, for good. Refused, the workspace could not move until that date. It is placed just after
-        // the export's time instead, once every such row is known, keeping its order among them; the
-        // export's time is never more than a little ahead of this computer's clock (`header`).
+        // the export's time instead, once every such row is known, keeping its order among them and after
+        // every other row; the export's time is never more than a little ahead of this computer's clock
+        // (`header`). A row only seconds after it (the two clocks a little apart) moves by those seconds.
         let future = created > header.exported;
         let (workspace, digested) = (header.workspace.clone(), header.digested);
         ensure!(header.tables.contains(&table), "a row of {table}, which the header does not list");
@@ -530,7 +533,7 @@ impl<'a, 'c> Run<'a, 'c> {
                 .execute(params![table, number, id, created, serde_json::to_string(&doc)?, first_clock])?;
             if future {
                 let (table, id) = (table.clone(), id.clone());
-                self.future.push(Future { place, table, id, created, doc: None, person_here: false, first_clock });
+                self.future.push(LateRow { place, table, id, created, doc: None, person_here: false, first_clock });
             }
         } else if future {
             // The clock readings landing it takes now, so later rows' readings stay as they were.
@@ -539,7 +542,7 @@ impl<'a, 'c> Run<'a, 'c> {
                 self.seq += doc.len() as u64 + 1;
             }
             let (table, id) = (table.clone(), id.clone());
-            self.future.push(Future { place, table, id, created, doc: Some(doc), person_here, first_clock });
+            self.future.push(LateRow { place, table, id, created, doc: Some(doc), person_here, first_clock });
         } else {
             self.land(place, &table, &id, created, doc, person_here)?;
         }
@@ -850,7 +853,7 @@ impl<'a, 'c> Run<'a, 'c> {
             missing_files: footer["missingFiles"].as_array().map_or(0, |m| m.len() as u64),
             people_here: self.people_here,
             queue_jobs: self.queue_jobs,
-            future_dated: self.future.len() as u64,
+            future_dated: self.future.iter().filter(|row| !row.person_here).count() as u64,
         })
     }
 

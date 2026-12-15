@@ -2970,7 +2970,8 @@ fn rows_dated_after_the_export_move_in_just_after_it_in_their_order() {
     let docs = lines[at(&lines, "docs")]["id"].as_str().unwrap().to_owned();
     let t = Temp::new("future-rows");
     let store = t.store();
-    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    let file = t.file(&lines);
+    let report = import(&store, &file, "verify@atlas.test").unwrap();
     assert_eq!(report.future_dated, 4);
     assert!(report.to_string().contains("moved in just after its time, in their order: 4"), "{report}");
     let created = |table: Table, id: &str| -> f64 {
@@ -2992,29 +2993,39 @@ fn rows_dated_after_the_export_move_in_just_after_it_in_their_order() {
         })
         .unwrap();
     assert_eq!(&order[order.len() - 2..], [bea.clone(), me.clone()]);
-    // A row made here now sorts after them, at this computer's time, not in the rows' future.
-    let project = store
-        .write(|w| {
-            let id = w.insert(Table::Projects, json!({ "workspaceId": s.ws, "name": "New" }).as_object().unwrap().clone())?;
-            Ok(id)
-        })
-        .unwrap();
-    let new = created(Table::Projects, &project);
-    assert!(new > exported && new < (millis_now() + 60_000) as f64, "{new}");
+    // No row of the file is left in the future, so none sets the floor of the times this database
+    // gives out once it opens again (the largest it holds). Rows the import makes itself (this device's
+    // sign-in) are of this computer's time.
+    drop(store);
+    let store = t.store();
+    let file_ids: HashSet<&str> = lines.iter().filter_map(|l| l["id"].as_str()).collect();
+    let latest = exported + 4.0 * FUTURE_STEP;
+    for table in Table::ALL {
+        let later: Vec<String> = store
+            .read(|r| {
+                let mut q = r.conn().prepare(&format!("select id from {} where created > ?1", table.name()))?;
+                let ids = q.query_map([latest], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
+                Ok(ids)
+            })
+            .unwrap();
+        assert!(later.iter().all(|id| !file_ids.contains(id.as_str())), "{} {later:?}", table.name());
+    }
+    // Each clock reading the import stamped is its own.
+    let hlcs: Vec<String> = store.ops_since(0, 100_000).unwrap().0.into_iter().map(|o| o.hlc).collect();
+    assert_eq!(hlcs.iter().collect::<HashSet<_>>().len(), hlcs.len());
 
     // Every device that imports the file gives the same times.
     let other = Temp::new("future-rows-2");
     let again = other.store();
     let copy = other.0.path().join("copy.jsonl.gz");
-    std::fs::copy(t.file(&lines), &copy).unwrap();
+    std::fs::copy(&file, &copy).unwrap();
     import(&again, &copy, "verify@atlas.test").unwrap();
     let stamps = |store: &Store| -> Vec<(String, String, Option<Value>)> {
         let rows = store.ops_since(0, 100_000).unwrap().0;
-        let mut rows: Vec<_> =
-            rows.into_iter().filter(|o| o.field == "_creationTime").map(|o| (o.id, o.hlc, o.value)).collect();
-        rows.retain(|(id, _, _)| id != &project);
-        rows
+        rows.into_iter().filter(|o| o.field == "_creationTime").map(|o| (o.id, o.hlc, o.value)).collect()
     };
-    assert!(stamps(&again).iter().any(|(id, _, value)| id == &bea && value == &Some(json!(exported + 2.0 * FUTURE_STEP))));
+    assert!(stamps(&again)
+        .iter()
+        .any(|(id, _, value)| id == &bea && value == &Some(json!(exported + 2.0 * FUTURE_STEP))));
     assert_eq!(stamps(&store), stamps(&again));
 }
