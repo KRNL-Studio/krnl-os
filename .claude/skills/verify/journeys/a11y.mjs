@@ -77,7 +77,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     assert.ok(response.ok && !body.error, `${action} failed: ${body.error?.message ?? response.status}`);
     return body.result;
   };
-  const poll = () => agent('runner_poll', { device, agents: [host], sealed: true, platform: 'linux', kit: 'verify-a11y' });
+  const poll = () => agent('runner_poll', { device, agents: [host], sealed: true, levels: true, authorize: true, platform: 'linux', kit: 'verify-a11y' });
   await poll();
   const members = await rpc('query', 'members:list', { workspaceId });
   const hostMember = members.find((m) => m.member.name === host);
@@ -85,8 +85,10 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const named = await rpc('mutation', 'agents:createAgent', { workspaceId, name: `Scout ${stamp}`, hostId: hostMember.member._id });
   await poll();
   const done = await rpc('action', 'runs:start', { agentId: named, prompt: `Read the launch checklist ${stamp}.`, projectId });
-  const claim = await agent('run_claim', { id: done, device, runner: 'synthetic-a11y', hold: true, nonce: `a11y-${stamp}` });
-  await agent('run_update', { id: done, status: 'done', exit: 0, tail: 'Synthetic output. Nothing was launched.', ...(claim.release ? { release: claim.release } : {}) });
+  const claim = await agent('run_claim', { id: done, device, runner: 'synthetic-a11y', hold: true, levels: true, authorize: true, nonce: `a11y-${stamp}` });
+  // The runner asks leave to start, then reports under the claim's nonce, as dogfood.mjs does.
+  await agent('run_update', { id: done, nonce: `a11y-${stamp}`, launch: true });
+  await agent('run_update', { id: done, nonce: `a11y-${stamp}`, status: 'done', exit: 0, tail: 'Synthetic output. Nothing was launched.', ...(claim.release ? { release: claim.release } : {}) });
   await rpc('action', 'runs:start', { agentId: named, prompt: `Summarise the press note ${stamp}.`, projectId });
   for (const text of ['Which venue do you want?', 'Can the slides wait?', 'Is the photographer approved?']) {
     await agent('post', { text, to: 'Verify Owner', kind: 'question', needs_reply: true, project: 'Launch' }).catch((e) => report.seeded.inbox = `agent post failed: ${e.message}`);
