@@ -10,6 +10,10 @@
 //!   `WHAT_CHANGED_ENCRYPTION_KEY`, which the core never unseals with in production).
 //! - Asking each what changed? and what's true? origin whether it answers: health has a three second budget,
 //!   and the origin is checked when a project links to it.
+//! - The other "is not set" checks: krnl-serve refuses to start without what it needs. `ATLAS_PUBLIC_URL` is
+//!   the one kept, as the core starts without it but then refuses remote MCP.
+//! - `WHATS_TRUE_ENCRYPTION_KEY` unset while what's true? is in use: the core only opens links the TS
+//!   backend sealed with it, so a core with none of those has no need of it.
 //!
 //! A local core (the desktop) has none of these settings, so it lists nothing (krnl/DECISIONS.md, 21 Nov 2026,
 //! "desktop health checks the local store").
@@ -39,9 +43,17 @@ pub(crate) fn problems(hosted: bool, env: Env<'_>) -> Vec<String> {
     let get = |name: &str| env(name).map(|v| js_trim(&v).to_owned()).filter(|v| !v.is_empty());
     let mut problems = Vec::new();
 
-    // TS: configCheck.ts:94-95.
-    if get("ATLAS_PUBLIC_URL").is_some_and(|url| !is_https_address(&url)) {
-        problems.push("ATLAS_PUBLIC_URL must be an https address, such as https://os.krnl.studio.".to_owned());
+    // TS: configCheck.ts:91-95. Remote MCP takes its address from this alone (mcp_config.rs), and refuses
+    // every client without it.
+    match get("ATLAS_PUBLIC_URL") {
+        None => problems.push(
+            "ATLAS_PUBLIC_URL is not set. It is for the address KRNL OS is served at, such as https://os.krnl.studio."
+                .to_owned(),
+        ),
+        Some(url) if !is_https_address(&url) => {
+            problems.push("ATLAS_PUBLIC_URL must be an https address, such as https://os.krnl.studio.".to_owned())
+        }
+        Some(_) => {}
     }
     // TS: configCheck.ts:96-99. The raw value, as Buffer reads it.
     if env("WHATS_TRUE_ENCRYPTION_KEY")
@@ -184,9 +196,10 @@ mod tests {
         problems(hosted, &move |name| vars.get(name).cloned())
     }
 
+    /// A hosted core with its dev mode keys and public address, and `vars` over them.
     fn hosted(vars: &[(&str, &str)]) -> Vec<String> {
         let keys = keys();
-        let mut all = vec![("ATLAS_DEVMODE_KEYS", keys.as_str())];
+        let mut all = vec![("ATLAS_DEVMODE_KEYS", keys.as_str()), ("ATLAS_PUBLIC_URL", "https://os.krnl.studio")];
         all.extend_from_slice(vars);
         check(true, &all)
     }
@@ -200,27 +213,26 @@ mod tests {
     }
 
     #[test]
-    fn a_hosted_core_with_dev_mode_keys_and_nothing_else_is_ready() {
+    fn a_hosted_core_with_dev_mode_keys_and_its_address_is_ready() {
         assert_eq!(hosted(&[]), Vec::<String>::new());
-        assert_eq!(hosted(&[("ATLAS_PUBLIC_URL", "https://os.krnl.studio")]), Vec::<String>::new());
     }
 
     // TS: hub/server/configCheck.test.ts, dev mode keys.
     #[test]
     fn dev_mode_keys_are_needed_on_a_hosted_core_and_never_printed() {
         assert_eq!(
-            check(true, &[]),
+            check(true, &[("ATLAS_PUBLIC_URL", "https://os.krnl.studio")]),
             ["ATLAS_DEVMODE_KEYS is not set, so the published key set is empty. Dev mode cannot sign anyone in. \
               See \"The keys\" in docs/devmode.md."]
         );
-        let said = check(true, &[("ATLAS_DEVMODE_KEYS", "{not json")]);
+        let said = check(true, &[("ATLAS_PUBLIC_URL", "https://os.krnl.studio"), ("ATLAS_DEVMODE_KEYS", "{not json")]);
         assert_eq!(
             said,
             ["ATLAS_DEVMODE_KEYS is not JSON. Dev mode cannot sign anyone in. See \"The keys\" in docs/devmode.md."]
         );
         let broken = keys().replacen("\"d\":\"", "\"d\":\"AAAA", 1);
         assert_eq!(
-            check(true, &[("ATLAS_DEVMODE_KEYS", &broken)]),
+            check(true, &[("ATLAS_PUBLIC_URL", "https://os.krnl.studio"), ("ATLAS_DEVMODE_KEYS", &broken)]),
             ["ATLAS_DEVMODE_KEYS cannot be used (its first key could not be loaded). Dev mode cannot sign anyone in. \
               See \"The keys\" in docs/devmode.md."]
         );
@@ -233,7 +245,16 @@ mod tests {
             ["ATLAS_PUBLIC_URL must be an https address, such as https://os.krnl.studio."]
         );
         assert_eq!(hosted(&[("ATLAS_PUBLIC_URL", "not a url")]).len(), 1);
-        assert!(hosted(&[("ATLAS_PUBLIC_URL", "  ")]).is_empty());
+    }
+
+    #[test]
+    fn a_hosted_core_without_its_public_address_is_named() {
+        let set = "ATLAS_PUBLIC_URL is not set. It is for the address KRNL OS is served at, such as \
+                   https://os.krnl.studio.";
+        assert_eq!(hosted(&[("ATLAS_PUBLIC_URL", "  ")]), [set]);
+        assert_eq!(hosted(&[("ATLAS_PUBLIC_URL", "")]), [set]);
+        let keys = keys();
+        assert_eq!(check(true, &[("ATLAS_DEVMODE_KEYS", &keys)]), [set]);
     }
 
     #[test]

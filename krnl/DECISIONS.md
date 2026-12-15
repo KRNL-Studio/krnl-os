@@ -10,9 +10,15 @@ Before os.krnl.studio moves onto `krnl-serve`, `/api/health?deep=1` on a hosted 
 its configuration, as the TypeScript one does (`hub/server/configCheck.ts`), and answers 503 with `ok: false`
 until they are fixed (`krnl-api/src/functions/config_check.rs`). A local core still lists nothing (21 Nov,
 "desktop health checks the local store"). The core checks only what it reads and starts without: the public
-address, what's true?'s key, secret and origin, the origins a project may link to, and the dev mode keys. It
-does not ask the what changed? and what's true? services whether they answer, and it says "send events" where
-the TypeScript says "sign in", since the core does not sign people in to what's true?.
+address (`ATLAS_PUBLIC_URL`, set and https, as remote MCP needs it), what's true?'s key, secret and origin, the
+origins a project may link to, and the dev mode keys. It does not ask the what changed? and what's true?
+services whether they answer, and it says "send events" where the TypeScript says "sign in", since the core
+does not sign people in to what's true? today. Left out, as the core never needs them: the other "is not set"
+checks (krnl-serve will not start without what it needs), the what changed? origin and secret pair and the
+shared secret check (the core does not hand people off to what changed?), the production and preview split
+(every hosted core counts as production), and `WHATS_TRUE_ENCRYPTION_KEY` being unset (the core only opens
+links the TypeScript backend sealed with it). If what's true? sign-in moves to the core, its checks come back
+with it. This replaces the 21 Nov entry's "returns an empty configuration list" for a hosted core.
 
 ## 3 Dec 2026 · A cloud agent can have a doorbell
 
@@ -703,7 +709,7 @@ that expressly exposes pairing without exposing the rest of the desktop API.
 TypeScript checks Postgres and the core checks the local store. Both report the database status,
 timing on success and the commit if known. A cron-authorized `?deep=1` also checks hosted
 configuration on TypeScript. On the core that check returns an empty configuration list because
-the hosted services are absent. Builds with test identities still report `people: true` for the
+the hosted services are absent. (A hosted core now lists its problems: see 11 Dec 2026.) Builds with test identities still report `people: true` for the
 side-by-side runner (`krnl/tools/side-by-side/run.mjs:316`).
 
 ## 21 Nov 2026: shared GitHub writes run at the workspace authority
