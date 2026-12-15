@@ -50,7 +50,15 @@ export const viewOf = (key: string): View => views.get(key) ?? IDLE;
 export function subscribe(key: string, listener: () => void) {
   if (!listeners.has(key)) listeners.set(key, new Set());
   listeners.get(key)!.add(listener);
-  return () => listeners.get(key)?.delete(listener);
+  return () => {
+    listeners.get(key)?.delete(listener);
+    // The finished ZIP is kept for "Download again" only while its row is on screen. Once nothing shows it (Settings
+    // was left), it is let go, so a large export does not sit in memory until the tab closes. Checked a moment later,
+    // so a screen that subscribes again straight away (a re-render, React's strict mode) keeps it.
+    queueMicrotask(() => {
+      if (!listeners.get(key)?.size && viewOf(key).kind === 'done') views.delete(key);
+    });
+  };
 }
 
 const savedOf = (run: Run | null): Saved | null =>
