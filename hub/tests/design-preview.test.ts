@@ -39,6 +39,20 @@ describe('ids in the design preview', () => {
     for (const bad of ['', 'not-an-id', 'NOPE', '../inbox', '1abc', 'a'.repeat(41), undefined, null]) expect(previewShape(bad), String(bad)).toBe(false);
   });
 
+  test('the stand-in exports everything the real module does, so the preview still builds', async () => {
+    // IssueDetail imported isIdOf, which the stand-in lacked, and npm run preview:design failed to build.
+    const real = await import('../src/lib/ids');
+    const preview = await import('../preview/ids');
+    expect(Object.keys(preview).sort()).toEqual(expect.arrayContaining(Object.keys(real).sort()));
+  });
+
+  test('a sample issue id opens the issue page, and a real id of another table still does not', async () => {
+    const { isIdOf } = await import('../preview/ids');
+    expect(isIdOf('i30', 'issues')).toBe(true);
+    expect(isIdOf('jd7f3g2k9m4n5p6q8r0s1t2v3w4x5y6z', 'issues')).toBe(false);
+    expect(isIdOf(undefined, 'issues')).toBe(false);
+  });
+
   test('the preview build swaps the id check for its stand-in', () => {
     const config = read('vite.preview.config.ts');
     expect(config).toMatch(/\{ find: \/\^@\\\/lib\\\/ids\$\/, replacement: p\('ids\.ts'\) \}/);
@@ -90,5 +104,35 @@ describe('preview queries answer like the real client', () => {
     act(() => window.dispatchEvent(new Event('atlas-preview-update')));
     expect(seen.at(-1)).not.toBe(seen[0]);
     act(() => root.unmount());
+  });
+});
+
+describe('the preview client reads live, as the real one does', () => {
+  test('useOptionalQuery and useIssueKeys get an answer instead of crashing every page', async () => {
+    // Both call client.subscribe and client.current directly. The preview client had neither, so the shell's
+    // header threw "current is not a function" and every workspace page showed "This page could not load".
+    const { useConvex } = await import('../preview/convex-react');
+    const client = useConvex() as unknown as {
+      subscribe: (name: string, args: unknown, cb: () => void) => () => void;
+      current: (name: string, args: unknown) => { value: unknown; error: Error | null; loaded: boolean };
+    };
+    const stop = client.subscribe('users:me', {}, () => {});
+    const first = client.current('users:me', {});
+    expect(first.loaded).toBe(true);
+    expect(first.error).toBeNull();
+    expect(client.current('users:me', {}).value).toBe(first.value);
+    stop();
+    // A board reads where pictures live from the client's transport; without one the board page crashed.
+    expect((useConvex() as unknown as { transport: { remote: boolean } }).transport.remote).toBe(false);
+  });
+});
+
+describe('every query the app reads has sample data', () => {
+  test('a project page query never answers null for want of a fixture', async () => {
+    // Overview, Apps, Releases, Product docs and Dev mode each crashed on a null the real backends never give.
+    const { answer } = await import('../preview/fixtures');
+    for (const name of ['members:ofProject', 'devmode:sites', 'github:forProject', 'github:proposals', 'whatChanged:status', 'whatsTrue:status', 'templates:list', 'uiPages:list']) {
+      expect(answer(name, { projectId: 'p_vale', workspaceId: 'ws1' }), name).not.toBeNull();
+    }
   });
 });
