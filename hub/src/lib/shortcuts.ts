@@ -37,6 +37,7 @@ export type ShortcutId =
   | 'editor.bold'
   | 'editor.italic'
   | 'editor.link'
+  | 'editor.openLink'
   | 'board.present';
 
 export type Shortcut = { id: ShortcutId; label: string; group: ShortcutGroup; keys: string[][] };
@@ -67,6 +68,8 @@ export const SHORTCUTS: readonly Shortcut[] = [
   { id: 'editor.bold', label: 'Bold', group: 'Editor', keys: [['Mod', 'B']] },
   { id: 'editor.italic', label: 'Italic', group: 'Editor', keys: [['Mod', 'I']] },
   { id: 'editor.link', label: 'Add a link', group: 'Editor', keys: [['Mod', 'K']] },
+  // docs/issueKeyLinks.ts binds it: the page link or issue key at the cursor.
+  { id: 'editor.openLink', label: 'Open the link at the cursor', group: 'Editor', keys: [['Mod', 'Enter']] },
   // The canvas binds it (public/canvas/app.js, the `present` command).
   { id: 'board.present', label: 'Present', group: 'Board', keys: [['Mod', 'Shift', 'P']] },
 ];
