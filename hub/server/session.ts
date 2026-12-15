@@ -118,11 +118,11 @@ function sameOrigin(req: Request) {
   return !!from && ours.has(from) && (req.headers.get('content-type') ?? '').includes('application/json');
 }
 
-/** Only a path on this site, so the return address can never send someone elsewhere. Nothing under /api/ is
- *  allowed but the one address that finishes a hand-off to what changed? or what's true?, spelt exactly. */
 /** The base a return path is read against, as a browser will read it. It is never shown or opened. */
 const RETURN_BASE = 'https://return.krnl.invalid';
 
+/** Only a path on this site, so the return address can never send someone elsewhere. Nothing under /api/ is
+ *  allowed but the one address that finishes a hand-off to what changed? or what's true?, spelt exactly. */
 export function safeReturn(raw: string | null) {
   if (raw === SSO_RESUME_PATH) return raw;
   // Browsers read a backslash as a slash and drop tabs and line breaks, so `/\evil.example` and
@@ -137,6 +137,8 @@ export function safeReturn(raw: string | null) {
   }
   // Read the way a browser reads it, `/w/../api/auth/signout` is under /api/ too.
   if (url.origin !== RETURN_BASE || url.pathname.toLowerCase().startsWith('/api/')) return '/';
+  // Dot segments go when it is read, so `/.//evil.example` comes out as `//evil.example`: another site.
+  if (url.pathname.startsWith('//')) return '/';
   return url.pathname + url.search + url.hash;
 }
 

@@ -254,6 +254,12 @@ test('the return address stays on this site', () => {
   // Read as a browser reads it, this is the sign-out route.
   expect(safeReturn('/w/../api/auth/signout')).toBe('/');
   expect(safeReturn('/w/1/doc#part')).toBe('/w/1/doc#part');
+  // Dot segments go when the path is read, and must not leave `//` behind.
+  for (const bad of ['/.//evil.example', '/w/..//evil.example', '/%2e//evil.example', '/w/%2e%2e//evil.example'])
+    expect(safeReturn(bad), bad).toBe('/');
+  // What comes out is itself a safe return address, unchanged when checked again.
+  for (const raw of ['/w/1/inbox?x=1', '/w/./1/../2', '/.//evil.example', '/w/1/doc#part'])
+    expect(safeReturn(safeReturn(raw))).toBe(safeReturn(raw));
 });
 
 test('Google and GitHub can come back to the address that finishes a hand-off to another app, and to no other under /api/', async () => {
