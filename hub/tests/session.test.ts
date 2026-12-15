@@ -248,6 +248,18 @@ test('the return address stays on this site', () => {
   expect(safeReturn('/w/1/inbox?x=1')).toBe('/w/1/inbox?x=1');
   for (const bad of ['https://evil.example', '//evil.example', '/\\evil.example', '/api/auth/signout', null, ''])
     expect(safeReturn(bad)).toBe('/');
+  // A browser drops tabs and line breaks and reads a backslash as a slash, so each of these leaves the site.
+  for (const bad of ['/\t/evil.example', '/\n/evil.example', '/\r\n/evil.example', '/ /evil.example', '/\u0000/x'])
+    expect(safeReturn(bad), JSON.stringify(bad)).toBe('/');
+  // Read as a browser reads it, this is the sign-out route.
+  expect(safeReturn('/w/../api/auth/signout')).toBe('/');
+  expect(safeReturn('/w/1/doc#part')).toBe('/w/1/doc#part');
+  // Dot segments go when the path is read, and must not leave `//` behind.
+  for (const bad of ['/.//evil.example', '/w/..//evil.example', '/%2e//evil.example', '/w/%2e%2e//evil.example'])
+    expect(safeReturn(bad), bad).toBe('/');
+  // What comes out is itself a safe return address, unchanged when checked again.
+  for (const raw of ['/w/1/inbox?x=1', '/w/./1/../2', '/.//evil.example', '/w/1/doc#part'])
+    expect(safeReturn(safeReturn(raw))).toBe(safeReturn(raw));
 });
 
 test('a return address with a tab, line break, backslash or other space in it goes home', () => {
@@ -257,6 +269,9 @@ test('a return address with a tab, line break, backslash or other space in it go
     expect(safeReturn(bad), JSON.stringify(bad)).toBe('/');
   // Dot segments stay on this site in a Location, so a path with them is fine.
   expect(safeReturn('/w/1/../2?x=1#y')).toBe('/w/1/../2?x=1#y');
+  // A Location header carries only bytes, so a character it cannot hold goes home instead of failing the sign-in.
+  for (const odd of ['/w/\u2603', '/w/caf\u00e9', '/\u00a0/x']) expect(safeReturn(odd), JSON.stringify(odd)).toBe('/');
+  expect(safeReturn('/w/caf%C3%A9')).toBe('/w/caf%C3%A9');
 });
 
 test('Google and GitHub can come back to the address that finishes a hand-off to another app, and to no other under /api/', async () => {
