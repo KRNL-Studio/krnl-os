@@ -332,7 +332,13 @@ pub async fn pair(state: &Path, p: &Pair) -> anyhow::Result<Paired> {
     crate::paths::private_dir(&dir(state)).with_context(|| format!("could not use {}", dir(state).display()))?;
 
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).no_proxy().build()?;
+    // No redirects: a 307 or 308 would send the code on to wherever it points, plain http included,
+    // past the address check `home_url` made.
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let body = json!({ "code": p.code.trim(), "device": device, "found": found });
     let res = client
         .post(format!("{url}/api/pair"))
