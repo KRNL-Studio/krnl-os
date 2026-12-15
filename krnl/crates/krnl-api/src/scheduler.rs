@@ -623,11 +623,22 @@ fn recover(app: &App) -> anyhow::Result<usize> {
     })?;
     let mut settled = 0;
     for id in &running {
-        let done = match write(app, || app.store.write(|w| recover_one(app, w, id, true))) {
+        // A panic is an error here too: the store rolls the write back, and the next try goes on.
+        let attempt = |stop| {
+            unpanicked("recovering an interrupted job panicked", || {
+                write(app, || app.store.write(|w| recover_one(app, w, id, stop)))
+            })
+        };
+        let done = match attempt(true) {
             Ok(done) => done,
             Err(e) => {
                 tracing::error!("[jobs] stopping the work of interrupted job {id} failed: {e:#}");
-                write(app, || app.store.write(|w| recover_one(app, w, id, false)))?
+                // A job that cannot even be marked failed is left as it is, until the next start: it
+                // must not hold back the scheduler, whose loop waits for recovery to succeed.
+                attempt(false).unwrap_or_else(|e| {
+                    tracing::error!("[jobs] interrupted job {id} could not be marked failed: {e:#}");
+                    false
+                })
             }
         };
         settled += usize::from(done);

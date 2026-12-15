@@ -820,3 +820,25 @@ fn a_job_is_never_scheduled_for_a_time_that_is_not_a_number() {
     }
     assert_eq!(jobs(&app), 0);
 }
+
+#[test]
+fn an_interrupted_job_that_cannot_be_marked_failed_holds_back_no_other() {
+    let (_app_dir, app) = app("recover-unreadable");
+    let unreadable = schedule(&app, now_ms(), "schedulerTest:act", "unreadable");
+    let cut = schedule(&app, now_ms(), "schedulerTest:act", "cut short");
+    set(&app, &cut, json!({ "state": { "kind": "inProgress" } }));
+    // SQLite reads this row as JSON (JSON5 allows the trailing comma), so recovery finds it running,
+    // but the store cannot read it, so no write can mark it failed.
+    app.store
+        .write(|w| {
+            w.conn().execute(
+                "update _scheduled_functions set doc = '{\"state\":{\"kind\":\"inProgress\"},}' where id = ?1",
+                [&unreadable],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // Recovery succeeds, so the scheduler goes on to run due jobs, and the others are settled.
+    assert_eq!(recover(&app).unwrap(), 1);
+    assert_eq!(kind(&job(&app, &cut)), "failed");
+}
