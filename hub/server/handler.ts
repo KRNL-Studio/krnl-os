@@ -31,6 +31,7 @@ import { createTools } from '../public/agent/atlas-tools.mjs';
 import { isDocsTool } from '../convex/lib/whatsTrue';
 import { githubSetupCookie } from '../convex/lib/github';
 import { appModules, moduleLoaders } from './modules';
+import { FROZEN_MESSAGE, writesFrozen } from './freeze';
 
 // `atlas` in every deployment. Tests set ATLAS_SCHEMA so each run boots on its own schema and
 // never resets one another suite is using. It is spliced into SQL, so only a plain name is accepted.
@@ -79,6 +80,9 @@ async function localNotify(_tx: unknown, topic: string, tables: string[]) {
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers } });
+
+/** A route that writes outside the engine, while writes are frozen for the move (server/freeze.ts). */
+const frozenResponse = () => json({ error: FROZEN_MESSAGE, frozen: true }, 503, { 'retry-after': '600' });
 
 /** `opId` is a browser write's id: resent with the same id, it returns the first result (SEC-11). */
 type Call = { kind: 'query' | 'mutation' | 'action'; path: string; args?: unknown; opId?: unknown };
@@ -238,9 +242,11 @@ async function health(req: Request): Promise<Response> {
   }
   const ms = Date.now() - started;
   const commit = deployedCommit();
-  if (!deep) return json({ ok: true, database: 'ok', ms, commit });
+  // The move to the Rust core checks the freeze here (docs/cutover.md).
+  const frozen = writesFrozen() ? { frozen: true } : {};
+  if (!deep) return json({ ok: true, database: 'ok', ms, commit, ...frozen });
   const config = await checkConfig(process.env);
-  return json({ ok: !config.length, database: 'ok', ms, commit, config }, config.length ? 503 : 200);
+  return json({ ok: !config.length, database: 'ok', ms, commit, config, ...frozen }, config.length ? 503 : 200);
 }
 
 async function route(req: Request, opts: HandlerOptions): Promise<Response> {
@@ -259,6 +265,7 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
     return new Response(body, { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
   }
   if (path === '/api/backup' || path.startsWith('/api/backup/')) {
+    if (writesFrozen() && req.method !== 'GET' && req.method !== 'HEAD') return frozenResponse();
     return handleBackup(req, path, () => backupFromEnv(boot(), SCHEMA, process.env));
   }
   // HEAD is answered only above (curl -I on a missing file, KOB-39). Anything else could act on a GET, such
@@ -363,6 +370,8 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       });
       if (remote) return remote;
     }
+    // Starting an attachment upload writes its session beside the engine; its chunks and finish are refused there.
+    if (path.startsWith('/api/attachments/') && req.method !== 'GET' && req.method !== 'HEAD' && writesFrozen()) return frozenResponse();
     const attachment = await handleAttachment(req, {
       sql: db, schema: SCHEMA, secret: process.env.ATLAS_TOPIC_SECRET!, blobs: files,
       authenticate: async (request) => {
@@ -421,11 +430,14 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       return response;
     }
     if (path === '/api/client-error' && req.method === 'POST') return await handleClientError(req, { sql: db, schema: engineSchema(), ip: client.ip });
+    if (path === '/api/storage/upload' && req.method === 'POST' && writesFrozen()) return frozenResponse();
     if (path === '/api/storage/upload' && req.method === 'POST') return await handleUpload(db, SCHEMA, process.env.ATLAS_TOPIC_SECRET!, req, files);
     if (path.startsWith('/api/storage/') && req.method === 'GET') return await serveFile(db, SCHEMA, decodeURIComponent(path.slice('/api/storage/'.length)), req, process.env.ATLAS_TOPIC_SECRET ?? '', files);
     if (path === '/api/jobs') {
       if (!isCron(req)) return json({ error: 'forbidden' }, 403);
       await purgeRpcCalls(db, engineSchema()).catch((error) => console.error('rpc limit purge failed', error));
+      // Frozen, nothing scheduled runs: jobs write, and so does the file sweep. Old call counts still go, above.
+      if (writesFrozen()) return frozenResponse();
       // Upload and file housekeeping never holds back the scheduled functions.
       await cleanupExpiredUploads(db, SCHEMA).catch((error) => console.error('upload cleanup failed', error));
       await cleanupWriteReceipts(db, SCHEMA).catch((error) => console.error('write receipt cleanup failed', error));

@@ -75,7 +75,12 @@ export const dispatch = internalAction({
           ? { error: { code: 'forbidden', message: `level: this workspace API key is read-only, so it cannot use ${action}` }, status: 403 }
           : null;
       const answer = async (result: unknown): Promise<Reply> => {
-        if (session) await ctx.runMutation(internal.liveSessions.seen, { tokenHash, agent, session });
+        // While the legacy app is frozen for the move (server/freeze.ts) the session is not marked seen, and the
+        // answer still goes out.
+        if (session)
+          await ctx.runMutation(internal.liveSessions.seen, { tokenHash, agent, session }).catch((error: unknown) => {
+            if ((error as { data?: { code?: unknown } } | null)?.data?.code !== 'frozen') throw error;
+          });
         return { result };
       };
       if (action === 'db_import_sheet') {
