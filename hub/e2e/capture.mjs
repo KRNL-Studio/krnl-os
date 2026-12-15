@@ -1,5 +1,7 @@
 import { webkit, chromium } from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { screens, openScreen } from './screens.mjs';
 const phase = process.argv[2] || 'before';
 const engine = process.env.ENGINE || 'webkit';
@@ -7,7 +9,7 @@ const heights = {390:844,375:667,430:932,360:780,844:390,667:375,932:430,780:360
 const widths = (process.env.WIDTHS || '390,1024,1440').split(',').map(Number);
 const themes = (process.env.THEMES || 'light,dark').split(',');
 const selected = process.env.SCREENS?.split(',');
-const dir = process.env.OUT || `/mnt/rog-data/Media/atlas-mobile/${phase}`;
+const dir = process.env.OUT || `${process.env.ATLAS_MOBILE_DIR || path.join(os.tmpdir(), 'atlas-mobile')}/${phase}`;
 const baseURL = process.env.BASE_URL || 'http://localhost:3058';
 await mkdir(dir,{recursive:true});
 const browser = await ({webkit,chromium}[engine]).launch();

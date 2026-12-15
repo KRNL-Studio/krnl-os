@@ -1,6 +1,6 @@
 # Atlas Databases: spec
 
-8 Oct 2026 · Rohit. Reviewed copy of the spec doc (claude.ai artifact 4fbd9429). Phase 1 build brief: `phase1-brief.md`.
+8 Oct 2026. The product spec for databases. [PERFORMANCE.md](PERFORMANCE.md) has the measured results and [formulas.md](formulas.md) the formula reference.
 
 ## Summary and goals
 

@@ -4,10 +4,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import postgres from 'postgres';
 
+// Backups are written only below this folder, never into the checkout. ATLAS_BACKUP_DIR names another.
+const BACKUP_DIR = path.resolve(process.env.ATLAS_BACKUP_DIR || path.join(os.homedir(), 'krnl-backups'));
 const LOCAL = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const identifier = text => `"${text.replace(/"/g, '""')}"`;
 const beneath = (root, file) => { const relative = path.relative(root, file); return relative !== '' && !relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative); };
@@ -24,7 +27,7 @@ function parse(argv) {
   return out;
 }
 function safePath(file, localTest) {
-  const absolute = path.resolve(file), base = localTest ? '/tmp' : '/mnt/rog-data/Media';
+  const absolute = path.resolve(file), base = localTest ? '/tmp' : BACKUP_DIR;
   let ancestor = path.dirname(absolute);
   while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
   const predicted = path.join(fs.realpathSync(ancestor), path.relative(ancestor, absolute));
@@ -135,7 +138,7 @@ export async function backup({ out, schema = 'atlas', sourceUrl, verifyUrl, cont
 }
 async function main() {
   const o = parse(process.argv.slice(2));
-  if (!o.out) throw new Error('Usage: knowledge-backup.mjs --out /mnt/rog-data/Media/atlas/backup.dump [--schema atlas] [--verify] [--client-container NAME]');
+  if (!o.out) throw new Error(`Usage: knowledge-backup.mjs --out ${path.join(BACKUP_DIR, 'atlas', 'backup.dump')} [--schema atlas] [--verify] [--client-container NAME]`);
   const sourceUrl = process.env.ATLAS_DATABASE_URL;
   const verifyUrl = o.verify ? process.env.ATLAS_BACKUP_VERIFY_DATABASE_URL : undefined;
   if (o.verify && !verifyUrl) throw new Error('--verify requires ATLAS_BACKUP_VERIFY_DATABASE_URL pointing to a local disposable server');
