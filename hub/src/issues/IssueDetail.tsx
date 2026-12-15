@@ -32,7 +32,7 @@ import { MenuPopup, MenuSheet, useMenuAsSheet, type MenuItemSpec } from '@/compo
 import { PageSkeleton } from '@/components/ui/skeleton';
 import { mayDeleteForever } from '@/lib/deleteForever';
 import { copyText } from '@/lib/clipboard';
-import { PageHeader } from '@/shell/PageHeader';
+import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { NotFound } from '@/shell/NotFound';
 import { homeCrumb } from '@/shell/crumbs';
 import { Avatar } from '@/shell/Avatar';
@@ -502,8 +502,8 @@ function Loaded({
       </PanelBoundary>
 
       <div className="flex flex-1 max-lg:flex-col">
-        <div className="min-w-0 flex-1 px-6 pt-6 pb-16 max-md:px-4 max-lg:pb-6">
-          <div className="mx-auto max-w-180">
+        <div className="min-w-0 flex-1">
+          <PageBody width="read" className="max-lg:pb-6">
             <IssueTitle
               title={title}
               canEdit={canEdit}
@@ -698,7 +698,7 @@ function Loaded({
                 </div>
               )}
             </section>
-          </div>
+          </PageBody>
         </div>
 
         {!mobile && (

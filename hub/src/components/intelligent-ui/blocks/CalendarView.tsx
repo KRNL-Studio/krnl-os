@@ -25,7 +25,7 @@ export function CalendarView({ block }: { block: CalendarViewBlock }) {
             <section key={bucket.key} aria-label={bucket.label} data-bucket={bucket.key} className="flex flex-col gap-1">
               {/* Overdue is the one that waits on you. */}
               <h4 className={cn('text-xs font-medium', bucket.key === 'overdue' ? 'text-accent-500' : 'text-muted-foreground')}>{bucket.label}</h4>
-              <ul className="flex flex-col divide-y divide-border">
+              <ul className="flex flex-col">
                 {bucket.entries.map((e) => (
                   <li key={e.id} data-row-id={e.id} className="flex min-w-0 items-center gap-3 py-1.5">
                     <time dateTime={e.day} className="w-24 shrink-0 font-mono text-xs text-muted-foreground tabular-nums">

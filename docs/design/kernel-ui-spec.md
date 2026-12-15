@@ -261,9 +261,14 @@ The panel moves from `rounded-xl` to `rounded-2xl` in `sidebar.tsx`. CSS may use
 | Width | Max | Used by |
 |---|---|---|
 | `narrow` | 400 | first run, welcome, sign-in, join, terms, account closing |
-| `read` | 720 | issue main column, doc text column, settings content, rules, release detail, history session |
-| `list` | 960 | inbox, my issues, knowledge, folders, boards list, releases list, agents, history, overview, connections |
-| `full` | none | project issues list and board, database, chat, board canvas |
+| `read` | 720 | issue main column, doc text column, rules, release detail, history session |
+| `list` | 960 | inbox, my issues, knowledge, folders, boards list, releases list, agents, history, overview, connections, settings (its nav and content centred in it as a pair, 7) |
+| `full` | none | project issues list and board, database, chat, board canvas, App Pages, database record (a body as wide as a `read` column's text and its 360 rail, centred) |
+
+The max includes the body padding, so a `read` page holds 672 of text. Every page sits in a `PageBody`; the one
+column that is not one is the doc page's, whose 672 of text has BlockNote's 54 px gutter each side (780), where its
+drag handles sit.
+`tests/page-layout.test.ts` refuses a hand-made centred column or a copy of the body padding.
 
 Body padding 24 left and right (16 below 768), 24 top, 64 bottom. Alignment: the header trail starts at 24 px
 from the panel edge. In `full` pages rows run edge to edge and their leading slot starts at 24 (16 padding + 8

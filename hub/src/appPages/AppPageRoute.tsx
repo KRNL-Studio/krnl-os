@@ -142,8 +142,9 @@ function Loaded({ page }: { page: AppPage }) {
           )
         }
       />
+      {/* An App Page is a dashboard of blocks: it takes the whole panel, as a database does (spec 2.7). */}
       <PageBody width="full">
-        <div className="mx-auto w-full max-w-6xl space-y-5" data-app-page={page._id}>
+        <div className="space-y-5" data-app-page={page._id}>
           <div className="flex items-start gap-3">
             <span className="mt-1 flex w-7 shrink-0 justify-center text-xl leading-none" aria-hidden>
               {page.icon ?? <AppWindow className="size-6 text-muted-foreground" />}

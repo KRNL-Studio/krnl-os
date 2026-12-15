@@ -438,7 +438,7 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
       {!owner && (
         <p className="mb-4 text-base text-muted-foreground">Only an owner of this workspace can set up connectors.</p>
       )}
-      <Card className="divide-y overflow-hidden">
+      <Card variant="list">
         {status.connectors.map((c) => {
           const name = NAMES[c.id]?.name ?? c.id;
           const problem = c.loadError ?? c.lastError;

@@ -133,7 +133,7 @@ function FormBuilder({
       <fieldset className="space-y-3">
         <legend className="mb-2 text-sm font-medium">Questions</legend>
         {fields.length > 0 && (
-          <Card variant="list" render={<ol />}>
+          <Card variant="list" render={<ol />} className="divide-y divide-border">
             {fields.map((f, i) => {
               const property = database.properties.find((p) => p.id === f.propertyId);
               return (

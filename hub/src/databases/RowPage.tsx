@@ -12,7 +12,7 @@ import { Button } from '@/components/ui/button';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
 import { PageSkeleton, Skeleton } from '@/components/ui/skeleton';
 import { SheetClose } from '@/components/ui/sheet';
-import { PageHeader } from '@/shell/PageHeader';
+import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
@@ -410,41 +410,43 @@ export function RowContent({
           </>
         }
       />
-      {notice && (
-        <p role="alert" className="mx-auto max-w-6xl px-5 pt-3 text-base text-danger-fg">
-          {notice}
-        </p>
-      )}
-      <div className="record-layout mx-auto w-full max-w-6xl">
-        <div className="record-head min-w-0 space-y-3">
-          {title}
-          {leadPill}
+      <PageBody width="full">
+        {notice && (
+          <p role="alert" className="mb-3 text-base text-danger-fg">
+            {notice}
+          </p>
+        )}
+        <div className="record-layout">
+          <div className="record-head min-w-0 space-y-3">
+            {title}
+            {leadPill}
+          </div>
+          <aside aria-label="Record properties" className="record-rail min-w-0">
+            {block}
+          </aside>
+          <div className="record-main min-w-0 space-y-10">
+            {body}
+            {pageId && (
+              <div id={`attachments-${rowId}`}>
+                <DocumentAttachments docId={pageId} canEdit={data.canEdit} />
+              </div>
+            )}
+            <CommentBox data={data} rowId={rowId} members={names} />
+            <Activity data={data} rowId={rowId} />
+            {pageId && (
+              <div className="flex flex-wrap items-center gap-2 border-t pt-4">
+                <Button size="sm" variant="ghost" onClick={() => setRevisions(!revisions)}>
+                  <History />
+                  {revisions ? 'Hide page revisions' : 'Page revisions'}
+                </Button>
+              </div>
+            )}
+            {revisions && page && (
+              <RevisionHistory doc={page.doc} canEdit={data.canEdit} onRestored={() => setGeneration((g) => g + 1)} />
+            )}
+          </div>
         </div>
-        <aside aria-label="Record properties" className="record-rail min-w-0">
-          {block}
-        </aside>
-        <div className="record-main min-w-0 space-y-10">
-          {body}
-          {pageId && (
-            <div id={`attachments-${rowId}`}>
-              <DocumentAttachments docId={pageId} canEdit={data.canEdit} />
-            </div>
-          )}
-          <CommentBox data={data} rowId={rowId} members={names} />
-          <Activity data={data} rowId={rowId} />
-          {pageId && (
-            <div className="flex flex-wrap items-center gap-2 border-t pt-4">
-              <Button size="sm" variant="ghost" onClick={() => setRevisions(!revisions)}>
-                <History />
-                {revisions ? 'Hide page revisions' : 'Page revisions'}
-              </Button>
-            </div>
-          )}
-          {revisions && page && (
-            <RevisionHistory doc={page.doc} canEdit={data.canEdit} onRestored={() => setGeneration((g) => g + 1)} />
-          )}
-        </div>
-      </div>
+      </PageBody>
     </div>
   );
 }

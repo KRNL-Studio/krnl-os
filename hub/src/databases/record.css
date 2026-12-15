@@ -23,14 +23,15 @@
 }
 .record-title::placeholder { color: var(--faint-foreground); }
 
-/* Full page: the title on top, the body on the left and the properties in a rail on the right. Below 1024 px the
-   properties sit between the title and the body. */
+/* Full page: the title on top, the body on the left and the properties in a rail on the right, the pair centred in a
+   `full` page body. The body is as wide as the text of a `read` column (720 less its 24 px sides), as on an issue.
+   Below 1024 px the properties sit between the title and the body. */
 .record-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
+  grid-template-columns: minmax(0, calc(var(--spacing) * 168)) 360px;
   grid-template-areas: 'head rail' 'main rail';
+  justify-content: center;
   gap: 20px 48px;
-  padding: 32px 24px 64px;
 }
 .record-head { grid-area: head; }
 .record-main { grid-area: main; }
@@ -45,7 +46,7 @@
   border-left: 1px solid var(--border);
 }
 @media (max-width: 1023px) {
-  .record-layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'head' 'rail' 'main'; padding: 20px 16px 48px; }
+  .record-layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'head' 'rail' 'main'; justify-content: stretch; }
   .record-rail { position: static; max-height: none; overflow: visible; padding: 0 0 16px; border: 0; border-bottom: 1px solid var(--border); }
 }
 

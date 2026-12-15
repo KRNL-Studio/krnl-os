@@ -8,6 +8,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Empty } from '@/components/ui/empty';
 import { Input } from '@/components/ui/input';
+import { List, ListRow } from '@/components/ui/list-row';
 import { PageSkeleton } from '@/components/ui/skeleton';
 import { SegmentedControl } from '@/components/ui/segmented';
 import { Textarea } from '@/components/ui/textarea';
@@ -15,14 +16,14 @@ import { Toolbar } from '@/components/ui/toolbar';
 import type { MenuItemSpec } from '@/components/ui/context-menu';
 import { DateField } from '@/components/DateField';
 import { Hint } from '@/components/Hint';
+import { TitleField } from '@/components/TitleField';
 import { OptionSelect } from '@/components/OptionSelect';
-import { PageHeader } from '@/shell/PageHeader';
+import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { Markdown } from '@/chat/Markdown';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { composing } from '@/lib/keys';
 import { cn } from '@/lib/utils';
 import { AuthorMark, DestinationLogo } from './logos';
 import { DELIVERY_LABEL, KIND_LABEL, KINDS, ago, authorOf, draftFrom, productLabel, releaseState, shortDate, useWhatChanged, webHref, type Kind, type Release, type WhatChanged } from './model';
@@ -237,8 +238,8 @@ function Editor({ wc, release, trail }: { wc: WhatChanged; release: Release | nu
     <div className="flex min-h-(--shell-h) flex-col">
       <PageHeader headless trail={trail} actions={actions} />
       <div className="flex flex-1 max-lg:flex-col">
-        <div className="min-w-0 flex-1 px-6 pt-6 pb-16 max-md:px-4 max-lg:pb-6">
-          <div className="mx-auto max-w-180">
+        <div className="min-w-0 flex-1">
+          <PageBody width="read" className="max-lg:pb-6">
             {!published && stale && (
               <p className="mb-4 rounded-md bg-warning-bg px-3 py-2 text-sm text-warning-fg">
                 Changed after revision {release?.approvedRevision} was approved. {dirty ? 'Save, then approve the new revision.' : `Approve revision ${release?.revision} before sending.`}
@@ -246,18 +247,14 @@ function Editor({ wc, release, trail }: { wc: WhatChanged; release: Release | nu
             )}
             <h1>
               <label className="sr-only" htmlFor="release-title">Title</label>
-              <textarea
+              <TitleField
                 id="release-title"
-                rows={1}
                 value={title}
                 readOnly={locked}
                 maxLength={200}
-                onChange={(e) => edit(setTitle)(e.target.value.replace(/\n/g, ' '))}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !composing(e)) e.preventDefault();
-                }}
+                onChange={(e) => edit(setTitle)(e.target.value)}
                 placeholder="Release title"
-                className="type-title field-sizing-content w-full resize-none bg-transparent outline-none placeholder:text-faint-foreground"
+                className="type-title w-full bg-transparent placeholder:text-faint-foreground"
               />
             </h1>
             {reading ? (
@@ -271,7 +268,7 @@ function Editor({ wc, release, trail }: { wc: WhatChanged; release: Release | nu
                   maxLength={1000}
                   onChange={(e) => edit(setSummary)(e.target.value)}
                   placeholder="Add a summary for the feed and previews"
-                  className="mt-1 min-h-6 resize-none rounded-none border-0 bg-transparent p-0 text-sm text-muted-foreground shadow-none focus-visible:outline-none dark:bg-transparent"
+                  className="mt-1 min-h-6 resize-none rounded-none border-0 bg-transparent p-0 text-sm text-muted-foreground shadow-none dark:bg-transparent"
                 />
               </>
             )}
@@ -301,11 +298,11 @@ function Editor({ wc, release, trail }: { wc: WhatChanged; release: Release | nu
                   value={body}
                   onChange={(e) => edit(setBody)(e.target.value)}
                   placeholder={'What changed for your users?\n\n## Headings, lists and **bold** work here'}
-                  className="type-doc mt-2 min-h-80 resize-none rounded-none border-0 bg-transparent px-0 shadow-none focus-visible:outline-none dark:bg-transparent"
+                  className="type-doc mt-2 min-h-80 resize-none rounded-none border-0 bg-transparent px-0 shadow-none dark:bg-transparent"
                 />
               </>
             )}
-          </div>
+          </PageBody>
         </div>
 
         <aside className="w-70 shrink-0 border-l border-border px-4 pt-4 pb-16 max-lg:w-full max-lg:border-t max-lg:border-l-0 max-lg:pt-2" aria-label="Properties">
@@ -345,14 +342,11 @@ function Editor({ wc, release, trail }: { wc: WhatChanged; release: Release | nu
                   ))}
               </ul>
             ) : behind.length ? (
-              <ul>
+              <List aria-label="Changes behind this release" density="compact" columns={['16px']}>
                 {behind.map((e) => (
-                  <li key={e.id} className="flex h-8 items-center gap-2 text-sm">
-                    <AuthorMark author={authorOf(e)} size="xs" />
-                    <span className="min-w-0 flex-1 truncate">{e.title}</span>
-                  </li>
+                  <ListRow key={e.id} lead={[<AuthorMark key="by" author={authorOf(e)} size="xs" />]} title={e.title} />
                 ))}
-              </ul>
+              </List>
             ) : (
               <p className="text-xs text-subtle-foreground">No changes linked yet</p>
             )}
@@ -400,26 +394,29 @@ function Editor({ wc, release, trail }: { wc: WhatChanged; release: Release | nu
 
           {receipts.length > 0 && (
             <Side label="Receipts" title="Receipts">
-              <ul>
+              <List aria-label="Receipts" density="compact" columns={['16px']} trailingColumns={['auto', '56px']}>
                 {receipts.map((d) => {
                   const dest = destinations.find((t) => t.id === d.destinationId);
                   const href = webHref(d.remoteUrl);
                   return (
-                    <li key={d.id} className="flex min-h-8 items-center gap-2 text-sm">
-                      <DestinationLogo kind={dest?.kind ?? 'webhook'} size="xs" />
-                      <span className="min-w-0 flex-1 truncate">{dest?.name ?? 'Destination'}</span>
-                      {href ? (
-                        <a href={href} target="_blank" rel="noreferrer" className="shrink-0 text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
-                          {DELIVERY_LABEL[d.state]}
-                        </a>
-                      ) : (
-                        <span className="shrink-0 text-xs text-muted-foreground">{DELIVERY_LABEL[d.state]}</span>
-                      )}
-                      <span className="w-14 shrink-0 text-right text-xs text-subtle-foreground tabular-nums">r{d.revision} · {ago(d.updatedAt)}</span>
-                    </li>
+                    <ListRow
+                      key={d.id}
+                      lead={[<DestinationLogo key="to" kind={dest?.kind ?? 'webhook'} size="xs" />]}
+                      title={dest?.name ?? 'Destination'}
+                      trailing={[
+                        href ? (
+                          <a key="state" href={href} target="_blank" rel="noreferrer" className="relative z-1 text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
+                            {DELIVERY_LABEL[d.state]}
+                          </a>
+                        ) : (
+                          <span key="state" className="text-muted-foreground">{DELIVERY_LABEL[d.state]}</span>
+                        ),
+                        `r${d.revision} · ${ago(d.updatedAt)}`,
+                      ]}
+                    />
                   );
                 })}
-              </ul>
+              </List>
             </Side>
           )}
 
@@ -437,18 +434,16 @@ function Editor({ wc, release, trail }: { wc: WhatChanged; release: Release | nu
             <DialogTitle>History</DialogTitle>
           </DialogHeader>
           {history && history.length ? (
-            <ul className="-mx-1">
+            <List aria-label="Revisions" density="compact" columns={['80px']} trailingColumns={['auto']}>
               {history.map((h, i) => (
-                <li key={h.id ?? i} className="flex min-h-8 items-center gap-3 rounded-md px-1 text-sm">
-                  <span className="w-20 shrink-0 text-xs text-subtle-foreground tabular-nums">Revision {h.release?.revision ?? i + 1}</span>
-                  <span className="min-w-0 flex-1 truncate">{h.release?.title || 'Untitled'}</span>
-                  <span className="shrink-0 text-xs text-subtle-foreground">
-                    {shortDate(h.createdAt ?? null)}
-                    {h.release?.approvedRevision === h.release?.revision ? ', approved' : ''}
-                  </span>
-                </li>
+                <ListRow
+                  key={h.id ?? i}
+                  lead={[<span key="revision" className="text-xs text-subtle-foreground tabular-nums">Revision {h.release?.revision ?? i + 1}</span>]}
+                  title={h.release?.title || 'Untitled'}
+                  trailing={[`${shortDate(h.createdAt ?? null)}${h.release?.approvedRevision === h.release?.revision ? ', approved' : ''}`]}
+                />
               ))}
-            </ul>
+            </List>
           ) : (
             <p className="text-sm text-muted-foreground">This is the first revision</p>
           )}

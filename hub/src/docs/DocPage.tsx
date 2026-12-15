@@ -522,7 +522,8 @@ function DocumentPage() {
       />
       <div className="flex min-w-0 flex-1 items-start">
         <div data-doc-font={doc.font ?? 'default'} className="min-w-0 flex-1 pt-6 pb-24 sm:pt-12 max-sm:pb-32">
-          <article className="mx-auto w-full max-w-[828px] min-w-0">
+          {/* The read column's 672 of text and BlockNote's 54 px gutter each side, where its drag handles sit (spec 2.7). */}
+          <article className="mx-auto w-full max-w-195 min-w-0">
             <h1 className="sr-only">{title || 'Untitled'}</h1>
             <label htmlFor="doc-title" className="sr-only">
               Title
