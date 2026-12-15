@@ -9,6 +9,7 @@ import { takePendingCode } from '@/lib/pending';
 import { AuthFrame, AuthHeading, authLinkClass } from '@/shell/AuthFrame';
 import { useLocality } from '@/shell/locality';
 import { ImportCard } from '@/export/ImportCard';
+import { useCanImport } from '@/export/importer';
 import { CloudSignIn } from '@/homes/CloudSignIn';
 import { cloudHomeOf, openable } from '@/homes/cloud';
 import { homesEnabled } from '@/homes/connection';
@@ -23,6 +24,7 @@ export function Welcome() {
   const create = useMutation(api.workspaces.create);
   const navigate = useNavigate();
   const local = useLocality() === 'local';
+  const canImport = useCanImport();
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -76,11 +78,13 @@ export function Welcome() {
           </p>
         )}
       </form>
-      <details className="mt-6 text-left">
-        <summary className="cursor-default text-sm text-subtle-foreground select-none">Import a workspace export</summary>
-        <p className="mt-2 mb-3 text-sm text-subtle-foreground">Bring in a workspace from the ZIP that Settings › Export workspace made.</p>
-        <ImportCard onWelcome />
-      </details>
+      {canImport && (
+        <details className="mt-6 text-left">
+          <summary className="cursor-default text-sm text-subtle-foreground select-none">Import a workspace export</summary>
+          <p className="mt-2 mb-3 text-sm text-subtle-foreground">Bring in a workspace from the ZIP that Settings › Export workspace made.</p>
+          <ImportCard onWelcome />
+        </details>
+      )}
       {/* .auth-links: on a phone each link keeps a 44 px target (mobile.css). */}
       <p className="auth-links mt-8 flex items-center justify-center gap-4">
         {!local && (

@@ -40,6 +40,7 @@ vi.mock('@supabase/realtime-js', () => ({
 }));
 // The first-run page's import card reads the signed-in person; this suite is about the Cloud sign-in beside it.
 vi.mock('@/export/ImportCard', () => ({ ImportCard: () => null }));
+vi.mock('@/export/importer', async (actual) => ({ ...(await actual<object>()), useCanImport: () => false }));
 vi.mock('convex/react', async (actual) => ({
   ...(await actual<object>()),
   useQuery: () => undefined,
