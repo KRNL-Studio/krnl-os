@@ -129,7 +129,9 @@ jobs:
   linux-keychain:
     name: desktop smoke, keychain fallback (linux)
     needs: linux
-    if: github.event.action != 'labeled'
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event.action != 'labeled')
     runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:

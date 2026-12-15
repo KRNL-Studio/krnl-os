@@ -42,6 +42,7 @@ concurrency:
 jobs:
   image:
     name: cloud image (build, start, smoke)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # The release build of the control plane needs this guest's larger memory allocation.
     runs-on: [self-hosted, linux, x64, krnl-2604]
     timeout-minutes: 90

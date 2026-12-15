@@ -7,12 +7,12 @@ validate = policy["validate"]
 LINUX = "[self-hosted, linux, x64, krnl-2604]"
 SAME_REPO = "github.event.pull_request.head.repo.full_name == github.repository"
 GUARD = f"github.event_name != 'pull_request' || {SAME_REPO}"
-FORK = "example: a pull request from a fork could reach a self-hosted runner; add `if: " + GUARD + "`"
+FORK = "example: a pull request from a fork could reach a self-hosted or Boat runner; add `if: " + GUARD + "`"
 
 
 def workflow(runner=LINUX, *, trigger="pull_request", extra=""):
-    # Self-hosted jobs need the fork guard on pull requests; tests of other rules pass it by default.
-    if runner.startswith("[self-hosted") and "if:" not in extra:
+    # Self-hosted and Boat jobs need the fork guard on pull requests; tests of other rules pass it by default.
+    if (runner.startswith("[self-hosted") or runner == "boat") and "if:" not in extra:
         extra = f"    if: {GUARD}\n{extra}"
     return f"on: {trigger}\njobs:\n  example:\n    runs-on: {runner}\n{extra}"
 
@@ -73,8 +73,10 @@ class RunnerCostTests(unittest.TestCase):
         hosted = "on: pull_request_target\njobs:\n  cla:\n    runs-on: ubuntu-latest\n"
         self.assertEqual(validate("cla.yml", hosted), [])
         self.assertEqual(validate("cla.yml", hosted.replace("  cla:", "  build:")),
-                         ["build: runs-on is outside the allowlist"])
-        self.assertEqual(validate("hub-ci.yml", hosted), ["cla: runs-on is outside the allowlist"])
+                         ["pull_request_target may only start the GitHub-hosted jobs listed for cla.yml",
+                          "build: runs-on is outside the allowlist"])
+        self.assertEqual(validate("hub-ci.yml", hosted), ["events outside the allowlist: pull_request_target",
+                                                          "cla: runs-on is outside the allowlist"])
 
     def test_rejects_boat_as_a_list_a_larger_size_or_with_options(self):
         for runner in ("[boat]", "[boat, linux]", "[self-hosted, boat]", "[self-hosted, linux, x64, boat]",
@@ -138,6 +140,12 @@ class ForkPullRequestTests(unittest.TestCase):
             with self.subTest(condition=condition):
                 self.assertEqual(validate("pr.yml", job(condition)), [FORK])
 
+    def test_guard_covers_boat_too(self):
+        # Boat bills per VM second and has no runner-side gate, so the workflow guard is all there is.
+        self.assertEqual(validate("hub-ci.yml", job("", "boat")), [FORK])
+        self.assertEqual(validate("krnl-ci.yml", job("github.event_name != 'schedule'", "boat")), [FORK])
+        self.assertEqual(validate("hub-ci.yml", job(f"({GUARD}) && (needs.changes.outputs.app == 'true')", "boat")), [])
+
     def test_guard_covers_the_mac_runner_too(self):
         self.assertIn(FORK, validate("pr.yml", job("", "[self-hosted, macOS, ARM64, krnl-mac]")))
 
@@ -152,6 +160,19 @@ class ForkPullRequestTests(unittest.TestCase):
             with self.subTest(event=event):
                 errors = validate("pr.yml", job(GUARD, trigger=f"[push, {event}]"))
                 self.assertEqual(errors, [f"events outside the allowlist: {event}"])
+
+    def test_only_the_cla_check_may_use_pull_request_target_and_comments(self):
+        cla = "on:\n  pull_request_target:\n  issue_comment:\njobs:\n  cla:\n    runs-on: ubuntu-latest\n"
+        self.assertEqual(validate("cla.yml", cla), [])
+        self.assertEqual(validate("pr.yml", cla), ["events outside the allowlist: issue_comment, pull_request_target",
+                                                   "cla: runs-on is outside the allowlist"])
+        self.assertEqual(validate("cla.yml", cla.replace("[", "").replace("issue_comment", "workflow_run")),
+                         ["events outside the allowlist: workflow_run"])
+        # A second job, or the CLA job on another runner, would run with a write token on a fork's event.
+        guarded = f"  build:\n    if: {GUARD}\n    runs-on: [self-hosted, linux, x64, krnl-2604]\n"
+        message = "issue_comment, pull_request_target may only start the GitHub-hosted jobs listed for cla.yml"
+        self.assertIn(message, validate("cla.yml", cla + guarded))
+        self.assertIn(message, validate("cla.yml", cla.replace("ubuntu-latest", "boat")))
 
     def test_fork_checks_run_only_for_forks_on_hosted_linux(self):
         self.assertEqual(validate("fork-pr.yml", fork_checks()), [])
