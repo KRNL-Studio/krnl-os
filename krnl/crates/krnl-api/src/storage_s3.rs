@@ -292,7 +292,9 @@ fn xml_unescape(s: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let after = &rest[at + 1..];
-        let decoded = after.find(';').filter(|&end| end <= 10).and_then(|end| {
+        // Look for the `;` only where a reference could end: searching the whole rest for every `&`
+        // made a long run of `&` with no `;` take quadratic time.
+        let decoded = after.bytes().take(11).position(|b| b == b';').and_then(|end| {
             let name = &after[..end];
             let c = match name {
                 "lt" => Some('<'),

@@ -1465,6 +1465,15 @@ fn numeric_character_references_in_an_answer_are_decoded() {
     assert_eq!(etag, "\"abc\"");
 }
 
+#[test]
+fn a_long_run_of_ampersands_is_decoded_in_one_pass() {
+    // 4 MiB of `&` with no `;`: scanning the rest of the value for every `&` would take hours.
+    let value = "&".repeat(4 << 20);
+    assert_eq!(xml_unescape(&value), value);
+    let value = format!("{}&#39;", "&".repeat(4 << 20));
+    assert_eq!(xml_unescape(&value), format!("{}'", "&".repeat(4 << 20)));
+}
+
 #[tokio::test]
 async fn deletes_for_another_bucket_or_that_keep_failing_do_not_hold_up_the_rest() {
     use krnl_store::rusqlite::params;
