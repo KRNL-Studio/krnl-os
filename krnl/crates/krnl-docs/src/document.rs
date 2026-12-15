@@ -592,7 +592,8 @@ mod tests {
         let e = blocks_node(&table(vec![json!({ "cells": [spanned(600), spanned(600), 7] })])).unwrap_err();
         assert!(!is_table_too_wide(&e), "{e}");
         // A wide table nested under another block is found too.
-        let nested = json!([{ "type": "paragraph", "children": table(vec![json!({ "cells": [spanned(600), spanned(600)] })]) }]);
+        let nested =
+            json!([{ "type": "paragraph", "children": table(vec![json!({ "cells": [spanned(600), spanned(600)] })]) }]);
         assert!(is_table_too_wide(&blocks_node(&nested).unwrap_err()));
         // A thousand columns, spans counted, is still a table.
         blocks_node(&table(vec![json!({ "cells": [spanned(998), "a", "b"] })])).unwrap();
