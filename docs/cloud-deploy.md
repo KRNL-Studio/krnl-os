@@ -92,6 +92,7 @@ without a commit, so they are kept with the secrets.
 |---|---|---|
 | `KRNL_CLOUD_OPERATOR_TOKEN` | Bearer token for `/api/operator/ops` and telemetry. Without it those answer 404 | A random token (`openssl rand -hex 32`), into VaultOS |
 | `KRNL_CLOUD_RESEND_API_KEY` | Customer email. Without it, notices queue | Resend, after verifying the sending domain `krnl.studio` |
+| `KRNL_CLOUD_ALERT_EMAIL` | Where operator alerts are emailed (needs the Resend key). Without it, alerts are only readable from `/api/operator/ops` | The operator's own address |
 
 **Control database backups** (off when none of the seven `KRNL_CLOUD_OPS_` names below is set. Setting any one of them, even an optional one, turns backups on and then needs the four required ones, or the start stops)
 

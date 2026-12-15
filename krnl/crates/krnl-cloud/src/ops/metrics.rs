@@ -140,6 +140,29 @@ pub(crate) struct Snapshot {
     alerts: Vec<Alert>,
 }
 
+impl Snapshot {
+    /// One line per alert, sorted, naming the workspace by its slug where it has one.
+    pub(super) fn alert_lines(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self
+            .alerts
+            .iter()
+            .map(|alert| match &alert.workspace_id {
+                None => alert.code.to_owned(),
+                Some(id) => {
+                    let slug = self.workspaces.iter().find(|w| &w.workspace_id == id).and_then(|w| w.slug.as_deref());
+                    match slug {
+                        Some(slug) => format!("{} on {slug} ({id})", alert.code),
+                        None => format!("{} on {id}", alert.code),
+                    }
+                }
+            })
+            .collect();
+        lines.sort();
+        lines.dedup();
+        lines
+    }
+}
+
 // Healthy checkout polls age from their next due time. Failed polls and
 // webhooks use the original checkout or receipt time across retries.
 fn job_ages() -> String {
