@@ -107,9 +107,11 @@ description what it changes for people and how you checked it.
 
 ## CI for pull requests from forks
 
-A pull request from a fork runs the same checks as ours, on GitHub's runners, once a maintainer
-has approved its workflows. It gets no secrets and a read-only token. The release builds run on our
-own machines, which a fork's pull request never reaches.
+A pull request from a fork runs our checks on GitHub's runners once a maintainer has approved its
+workflows. It gets no secrets and a read-only token. A few jobs skip a fork: the side-by-side
+comparison, and the desktop keychain check and release builds, which run on our own machines. If
+your change needs them, a maintainer will push it to a branch in this repository and open a pull
+request from that branch.
 
 ## Licence and contributor licence agreement
 

@@ -29,7 +29,7 @@ on:
       - 'krnl/**'
       - 'hub/**'
       - '.github/workflows/krnl-smoke.yml'
-  # Nightly smoke is Linux only. The Mac is opt-in by label or by Run workflow.
+  # Nightly smoke is Linux only. The Mac runs on pull requests, pushes to main and Run workflow.
   workflow_dispatch:
   schedule:
     - cron: '0 21 * * *'
@@ -164,11 +164,11 @@ jobs:
           chmod +x "$app/krnl-desktop"
           node tools/smoke.mjs --bin "$app/krnl-desktop" --no-keyring
 
-  # The desktop window and keychain require a Mac. On demand and on every pull request: GitHub's
-  # runners are free for a public repository.
+  # The desktop window and keychain require a Mac. On demand, on every pull request and on main:
+  # GitHub's runners are free for a public repository.
   mac:
     name: desktop smoke (mac)
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'labeled')
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'labeled')
     runs-on: macos-15
     timeout-minutes: 60
     defaults:
@@ -187,6 +187,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only main writes the cache, as on Linux: pull request saves would evict main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
       - uses: actions/setup-node@v4
         with:

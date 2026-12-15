@@ -42,7 +42,8 @@ and adding one needs the coordinator's OK.
 - Pull request and scheduled CI runs on GitHub's standard hosted runners, free for a public
   repository: `runs-on: ubuntu-24.04` (4 vCPU, 16 GB) in `hub-ci.yml`, `krnl-ci.yml`,
   `krnl-smoke.yml`, `repo-policy.yml` and `side-by-side.yml`, and `macos-15` and `windows-2025` for
-  the Mac and Windows jobs, which run on every pull request they cover. Boat is no longer used for CI.
+  the Mac and Windows jobs, which run on every pull request and push to `main` they cover. Boat is
+  no longer used for CI.
 - The release workflows, the cloud image build and the desktop smoke's keychain job stay on the
   self-hosted runners (`[self-hosted, linux, x64, krnl-2204|2404|2604]` and `krnl-mac`), which cost
   nothing.
@@ -52,9 +53,10 @@ and adding one needs the coordinator's OK.
   (or a condition the policy can show is false for a fork), and `check-runner-cost.py` fails
   without it. Since a fork's pull request runs its own copy of the workflows, the runners also
   refuse one themselves (`.github/ci/runner/job-gate.sh`), and the repository requires approval
-  before a fork's workflows run. Read what a fork changes under `.github/` before approving its run.
-  A fork's pull request runs the hosted jobs with no secrets and a read-only token. Only `cla.yml` may use `pull_request_target` or `issue_comment`, and it must
-  never check out the pull request's code.
+  from all external contributors before a fork's workflows run (Settings → Actions). Read what a
+  fork changes under `.github/` before approving its run. A fork's pull request runs the hosted jobs
+  with no secrets and a read-only token. Only `cla.yml` may use `pull_request_target` or
+  `issue_comment`, and it must never check out the pull request's code.
 - `.github/ci/check-runner-cost.py` holds the runner allowlist. Ask before adding a runner, a
   larger or paid runner size (any hosted label other than the standard ones above), a hosted
   runner in a release workflow, or a schedule.

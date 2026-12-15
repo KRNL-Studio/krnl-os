@@ -31,15 +31,26 @@ class RunnerCostTests(unittest.TestCase):
         trigger = "\n  schedule:\n    - cron: '0 0 * * *'"
         self.assertEqual(validate("pr.yml", workflow(trigger=trigger)), ["schedule is outside the allowlist"])
 
-    def test_rejects_hosted_desktop_without_opt_in(self):
+    def test_rejects_hosted_desktop_without_a_condition(self):
         for label in ("macos-15", "windows-2025"):
             with self.subTest(label=label):
                 self.assertEqual(validate("krnl-ci.yml", workflow(label, extra="    timeout-minutes: 60\n")),
-                                 ["example: hosted Mac or Windows requires an approved tag or opt-in condition"])
+                                 ["example: hosted Mac or Windows must not run for a label or on a schedule"])
 
-    def test_rejects_opt_in_bypassed_by_plain_pr(self):
+    def test_rejects_hosted_desktop_that_runs_again_for_a_label(self):
         extra = "    timeout-minutes: 60\n    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'\n"
         self.assertTrue(validate("krnl-ci.yml", workflow("macos-15", extra=extra)))
+
+    def test_rejects_hosted_desktop_outside_the_ci_workflows(self):
+        tag = "github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')"
+        for filename, condition in (("krnl-release.yml", tag), ("krnl-release.yml", "github.event_name == 'workflow_dispatch'"),
+                                    ("krnld-release.yml", "github.event_name == 'workflow_dispatch'"),
+                                    ("pr.yml", "github.event_name == 'workflow_dispatch'")):
+            for label in ("macos-15", "windows-2025"):
+                with self.subTest(filename=filename, condition=condition, label=label):
+                    extra = f"    timeout-minutes: 60\n    if: {condition}\n"
+                    self.assertEqual(validate(filename, workflow(label, trigger="push", extra=extra)),
+                                     ["example: hosted Mac or Windows is only for the CI workflows"])
 
     def test_rejects_dynamic_matrix_labels(self):
         extra = "    strategy:\n      matrix:\n        include:\n          - runner: ${{ inputs.runner }}\n"
@@ -62,13 +73,15 @@ class RunnerCostTests(unittest.TestCase):
         for filename in ("krnl-release.yml", "krnld-release.yml", "backup.yml", "uptime.yml", "pr.yml"):
             with self.subTest(filename=filename):
                 self.assertEqual(validate(filename, workflow("ubuntu-24.04")), ["example: runs-on is outside the allowlist"])
-        # A larger runner bills even for a public repository.
+        # Only the pinned x64 label: a larger runner bills even for a public repository, and the Arm
+        # and floating labels are not what the jobs were checked on.
         for label in ("ubuntu-24.04-arm", "ubuntu-24.04-16core", "[ubuntu-24.04]", "ubuntu-latest"):
             with self.subTest(label=label):
                 self.assertTrue(validate("hub-ci.yml", workflow(label)))
 
     def test_hosted_mac_and_windows_run_on_every_pull_request_but_not_for_a_label(self):
-        condition = "github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'labeled')"
+        condition = ("github.event_name == 'workflow_dispatch' || github.event_name == 'push' || "
+                     "(github.event_name == 'pull_request' && github.event.action != 'labeled')")
         for filename in ("krnl-ci.yml", "krnl-smoke.yml"):
             for label in ("macos-15", "windows-2025"):
                 with self.subTest(filename=filename, label=label):

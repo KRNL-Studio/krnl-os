@@ -125,20 +125,13 @@ def one_expression(expression):
     return "${{" not in expression and "}}" not in expression
 
 
-def allowed_conditions(filename):
-    if filename in RELEASE_TAGS:
-        tag = f"github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/{RELEASE_TAGS[filename]}')"
-        release = tag.replace(" && !github.event.deleted", "")
-        label = "github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac smoke')"
-        gated = f"!github.event.deleted && ( ({release}) || {DISPATCH} || ({label}) )"
-        return {tag, gated, f"!cancelled() && {gated}"}
-
-    # GitHub's Mac and Windows runners are free for a public repository, so they run on every pull
-    # request, but not again for a label, which leaves the code as it was.
-    return {
-        DISPATCH,
-        f"{DISPATCH} || (github.event_name == 'pull_request' && github.event.action != 'labeled')",
-    }
+# GitHub's Mac and Windows runners are free for a public repository, so the CI workflows run them on
+# every pull request and push, but not again for a label, which leaves the code as it was. The
+# release workflows build on krnl-mac and never use them.
+HOSTED_DESKTOP_CONDITIONS = {
+    DISPATCH,
+    f"{DISPATCH} || github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'labeled')",
+}
 
 
 def validate(filename, text):
@@ -209,8 +202,10 @@ def validate(filename, text):
             continue
         elif isinstance(runner, str) and runner in HOSTED_DESKTOP:
             condition = job.get("if", "")
-            if not isinstance(condition, str) or normalized(condition) not in allowed_conditions(filename):
-                errors.append(f"{job_id}: hosted Mac or Windows requires an approved tag or opt-in condition")
+            if filename not in HOSTED_CI_WORKFLOWS:
+                errors.append(f"{job_id}: hosted Mac or Windows is only for the CI workflows")
+            elif not isinstance(condition, str) or normalized(condition) not in HOSTED_DESKTOP_CONDITIONS:
+                errors.append(f"{job_id}: hosted Mac or Windows must not run for a label or on a schedule")
             timeout = job.get("timeout-minutes", "")
             if not isinstance(timeout, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", timeout) or int(timeout) > 120:
                 errors.append(f"{job_id}: hosted Mac or Windows requires a timeout of 1 to 120 minutes")
