@@ -35,7 +35,7 @@ environment and keep the keys in VaultOS.
 | `KRNL_WORKOS_API_KEY` | The server-side API key for AuthKit, Team organisations and owner memberships. |
 | `KRNL_CLOUD_DB_PATH` | Path to the control SQLCipher file on a persistent volume. |
 | `KRNL_CLOUD_DB_KEY_HEX` | 32 random bytes in hex for SQLCipher. |
-| `KRNL_CLOUD_INIT` | `1` on the very first start only. Without it, `krnl-cloud` and `krnl-cloud invite` refuse to make a new, empty control database at `KRNL_CLOUD_DB_PATH`. Unset it once the control plane runs. |
+| `KRNL_CLOUD_INIT` | `1` on the very first start only. Without it, `krnl-cloud` and `krnl-cloud invite` refuse to make a new, empty control database at `KRNL_CLOUD_DB_PATH`, and the image's entrypoint holds the machine instead of starting it (docs/cloud-rollback.md). Unset it once the control plane runs. |
 | `KRNL_CLOUD_COOKIE_KEY_HEX` | A separate 32 random bytes in hex for session digests, CSRF and refresh-token encryption. |
 | `KRNL_CLOUD_LISTEN` | Local HTTP listener. Defaults to `127.0.0.1:8080`. |
 | `KRNL_CLOUD_TRUSTED_FLY_PROXIES` | Optional comma-separated proxy addresses or CIDRs. List only ingress peers trusted to set `Fly-Client-IP`. With no list, the gateway uses the TCP peer address. |
@@ -254,7 +254,7 @@ The dashboard links each workspace past checkout to `/workspaces/{id}/manage`, a
 export button and a delete form that call these routes and the deletion route below. It shows the
 download link, unlock key and SHA-256 when the export is ready, and sends the owner to `/reauth`
 when a deletion needs a fresh sign-in. It says that deletion cannot be undone and cancels exports,
-and the delete button waits while an export is being made.
+and while that page is making an export its delete button waits.
 
 | Method and path | Result |
 | --- | --- |

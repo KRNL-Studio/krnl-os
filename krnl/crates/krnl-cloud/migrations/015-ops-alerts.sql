@@ -1,4 +1,4 @@
--- The operator alerts last emailed and when, so a restart neither repeats nor loses a notice.
+-- The operator alerts last emailed and when, so a restart does not send the same notice again.
 CREATE TABLE ops_alert_notices (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     alerts TEXT NOT NULL,

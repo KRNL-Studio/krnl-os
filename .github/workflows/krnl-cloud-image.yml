@@ -102,11 +102,13 @@ jobs:
           )
           # On an empty volume krnl-cloud refuses to start unless told this is the first start. Run it
           # past the entrypoint to see that, with a time limit in case it serves instead.
-          if refused=$(sudo timeout 60 docker run --rm --name "$CONTAINER-refused" --entrypoint krnl-cloud \
-              "${settings[@]}" "$IMAGE" 2>&1); then
-            echo "it started without its database"; exit 1
-          fi
+          status=0
+          refused=$(sudo timeout 60 docker run --rm --name "$CONTAINER-refused" --entrypoint krnl-cloud \
+              "${settings[@]}" "$IMAGE" 2>&1) || status=$?
           sudo docker rm -f "$CONTAINER-refused" >/dev/null 2>&1 || true
+          if [ "$status" = 0 ] || [ "$status" = 124 ]; then
+            printf '%s\n' "$refused"; echo "it started without its database"; exit 1
+          fi
           printf '%s\n' "$refused" | grep -F 'KRNL_CLOUD_INIT=1' >/dev/null \
             || { printf '%s\n' "$refused"; echo "it stopped for another reason"; exit 1; }
           # Through the entrypoint the machine holds instead, so an operator can restore onto it.

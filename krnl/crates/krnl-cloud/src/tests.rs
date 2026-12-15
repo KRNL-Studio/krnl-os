@@ -577,13 +577,20 @@ async fn getting_started_shows_only_on_the_first_page_of_workspaces() {
     let h = Harness::new();
     let cookie = h.signin("user_alice").await;
     let page = h.dashboard(&cookie).await;
-    let workspace = create(&h, &cookie, csrf(&page), solo("Alice", "alice-first")).await;
+    let first = create(&h, &cookie, csrf(&page), solo("Alice first", "alice-first")).await;
+    let newer = create(&h, &cookie, csrf(&page), solo("Alice second", "alice-second")).await;
+    // Both can share a second, so set the order the pages go by.
+    h.conn()
+        .execute("UPDATE workspaces SET created_at = created_at - 10 WHERE id = ?1", [first["id"].as_str().unwrap()])
+        .unwrap();
     assert!(h.dashboard(&cookie).await.contains("Getting started"));
     // An older page holds only some of the owner's workspaces, so it cannot say where they are.
-    let older = format!("/?before={}", workspace["id"].as_str().unwrap());
+    let older = format!("/?before={}", newer["id"].as_str().unwrap());
     let response = h.request(get_request(&older, Some(&cookie))).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(!read_body(response).await.contains("Getting started"));
+    let body = read_body(response).await;
+    assert!(body.contains("Alice first") && !body.contains("Alice second"), "{body}");
+    assert!(!body.contains("Getting started"), "{body}");
 }
 
 #[tokio::test]
@@ -1714,8 +1721,8 @@ async fn open_sign_up_attempts_never_use_up_the_global_limit_for_invites() {
     // Other accounts have made a minute's worth of attempts without an invite.
     for _ in 0..db::GLOBAL_OPEN_ATTEMPTS {
         conn.execute(
-            "INSERT INTO workspace_attempts (owner_id, attempted_at, invited)
-             SELECT id, ?1, 0 FROM accounts WHERE workos_subject = 'user_previous'",
+            "INSERT INTO workspace_attempts (owner_id, attempted_at, invited, without_invite)
+             SELECT id, ?1, 0, 1 FROM accounts WHERE workos_subject = 'user_previous'",
             [at],
         )
         .unwrap();
@@ -1744,6 +1751,31 @@ async fn open_sign_up_attempts_never_use_up_the_global_limit_for_invites() {
         db::record_workspace_attempt(&mut conn, alice, InviteSource::Session, Admission::Open, || at).unwrap(),
         WorkspaceAttempt::Allowed
     ));
+}
+
+#[tokio::test]
+async fn under_open_sign_up_refused_requests_leave_the_open_limit_to_verified_owners() {
+    let h = Harness::admitting(Admission::Open);
+    // Accounts without a verified email are refused, as often as the per-owner limit lets them.
+    for number in 0..(db::GLOBAL_OPEN_ATTEMPTS as u64).div_ceil(db::OWNER_ATTEMPTS as u64) {
+        let subject = format!("user_unverified_{number}");
+        let mut profile = FakeWorkos::profile(&subject);
+        profile["email_verified"] = json!(false);
+        let cookie = h.signin_as(&subject, profile).await;
+        let page = h.dashboard(&cookie).await;
+        let reserve =
+            || h.request(post_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), solo("Name", "test")));
+        for _ in 0..db::OWNER_ATTEMPTS {
+            assert_eq!(reserve().await.status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(reserve().await.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    // A verified owner without an invite still gets through.
+    let cookie = h.signin("user_verified").await;
+    let page = h.dashboard(&cookie).await;
+    let response =
+        h.request(post_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), solo("Open", "open-owner"))).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
 }
 
 #[tokio::test]

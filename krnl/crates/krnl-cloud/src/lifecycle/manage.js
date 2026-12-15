@@ -106,13 +106,16 @@ async function deleteWorkspace(event) {
     return;
   }
   const confirmSlug = form.elements.confirm_slug.value.trim();
+  const exportButton = document.getElementById('export');
   form.querySelector('button').disabled = true;
+  exportButton.disabled = true;
+  let deleted = false;
   try {
     const response = await post('/delete', { confirm_slug: confirmSlug });
     const body = await response.json().catch(() => ({}));
     if (response.ok) {
+      deleted = true;
       form.hidden = true;
-      document.getElementById('export').disabled = true;
       say('delete-status', body.status === 'deleted' ? 'The workspace is deleted.' : 'The workspace is being deleted.');
       return;
     }
@@ -129,6 +132,8 @@ async function deleteWorkspace(event) {
     say('delete-status', 'Could not reach KRNL Cloud. Try again.');
   } finally {
     form.querySelector('button').disabled = false;
+    // Export stays off once the workspace is deleted.
+    exportButton.disabled = deleted;
   }
 }
 

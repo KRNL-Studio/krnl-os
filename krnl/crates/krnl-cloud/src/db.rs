@@ -26,6 +26,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/013-export-delete.sql"),
     include_str!("../migrations/014-device-grants.sql"),
     include_str!("../migrations/015-ops-alerts.sql"),
+    include_str!("../migrations/016-open-attempts.sql"),
 ];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 pub(crate) const WORKSPACE_PAGE_SIZE: usize = 20;
@@ -518,19 +519,26 @@ pub(crate) fn record_workspace_attempt(
     }
     // Attempts with an invite and attempts without one have separate global caps, so traffic under open
     // sign-up, which anyone with a verified email can make, never holds back an invited owner.
+    // A refused attempt counts towards neither, so accounts that cannot reserve never hold back those that can.
     let admitted = admitted(&tx, digest, invite, admission, now)?;
     let invited = matches!(admitted, Some(Some(_)));
-    if admitted.is_some() {
-        let (cap, kind) = if invited { (GLOBAL_ATTEMPTS, 1) } else { (GLOBAL_OPEN_ATTEMPTS, 0) };
-        let global: i64 =
-            tx.query_row("SELECT count(*) FROM workspace_attempts WHERE invited = ?1", [kind], |row| row.get(0))?;
+    let without_invite = matches!(admitted, Some(None));
+    let counted = if invited {
+        Some((GLOBAL_ATTEMPTS, "SELECT count(*) FROM workspace_attempts WHERE invited = 1"))
+    } else if without_invite {
+        Some((GLOBAL_OPEN_ATTEMPTS, "SELECT count(*) FROM workspace_attempts WHERE without_invite = 1"))
+    } else {
+        None
+    };
+    if let Some((cap, count)) = counted {
+        let global: i64 = tx.query_row(count, [], |row| row.get(0))?;
         if global >= cap {
             return Ok(WorkspaceAttempt::Limited);
         }
     }
     tx.execute(
-        "INSERT INTO workspace_attempts (owner_id, attempted_at, invited) VALUES (?1, ?2, ?3)",
-        params![owner, now, invited],
+        "INSERT INTO workspace_attempts (owner_id, attempted_at, invited, without_invite) VALUES (?1, ?2, ?3, ?4)",
+        params![owner, now, invited, without_invite],
     )?;
     tx.commit()?;
     Ok(if admitted.is_some() { WorkspaceAttempt::Allowed } else { WorkspaceAttempt::InviteRequired })
