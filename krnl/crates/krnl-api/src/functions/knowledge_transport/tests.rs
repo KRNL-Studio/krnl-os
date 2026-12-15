@@ -2208,12 +2208,14 @@ fn a_stored_table_too_wide_to_lay_out_exports_whole_and_restoring_it_writes_noth
     // Before the page is made (content), and before anything of an existing page changes (links, or
     // an update of the page itself).
     let id_map = json!({ "archivedWide": page["id"] });
+    let revision = &page_before["revision"];
+    assert!(revision.is_number(), "{page_before}");
     let mut update = archived.clone();
     update["_id"] = page["id"].clone();
     for a in [
         json!({ "document": archived, "mode": "copy", "phase": "content" }),
-        json!({ "document": archived, "mode": "copy", "phase": "links", "idMap": id_map }),
-        json!({ "document": update, "mode": "update", "phase": "content" }),
+        json!({ "document": archived, "mode": "copy", "phase": "links", "idMap": id_map, "expectedRevision": revision }),
+        json!({ "document": update, "mode": "update", "phase": "content", "expectedRevision": revision }),
     ] {
         let message = message.replace("Old wide sheet", a["document"]["title"].as_str().unwrap());
         refusal(f.call("knowledge_restore", a), 400, "bad_request", &message);
@@ -2223,7 +2225,7 @@ fn a_stored_table_too_wide_to_lay_out_exports_whole_and_restoring_it_writes_noth
     // An old revision holding such a table says what to do instead, and leaves the page as it is.
     f.w.put(Table::DocRevisions, json!({ "docId": page["id"], "workspaceId": f.s.ws, "revision": 90, "blocks": doc["blocks"], "createdBy": f.s.owner, "createdAt": now_ms() }));
     refusal(
-        f.call("doc_restore", json!({ "id": page["id"], "revision": 90, "expectedRevision": page_before["revision"] })),
+        f.call("doc_restore", json!({ "id": page["id"], "revision": 90, "expectedRevision": revision })),
         400,
         "bad_request",
         "This revision has a table wider than 1,000 columns, so it cannot be restored as it is. Copy what you need \
