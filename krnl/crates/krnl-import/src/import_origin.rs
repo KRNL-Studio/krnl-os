@@ -11,7 +11,7 @@ use krnl_store::{Doc, Read, Write};
 use serde_json::Value;
 
 /// Increment when the importer's baseline classification or normalization changes.
-pub const IMPORTER_PLAN: u32 = 3;
+pub const IMPORTER_PLAN: u32 = 4;
 
 /// A profile imported before provenance was recorded answers None.
 pub fn workspace_origin(r: &Read, workspace_id: &str) -> Result<Option<ImportOrigin>> {
