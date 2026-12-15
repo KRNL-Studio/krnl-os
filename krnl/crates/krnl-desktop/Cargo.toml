@@ -41,6 +41,12 @@ futures-util.workspace = true
 serde.workspace = true
 base64.workspace = true
 url = "2"
+# Node.js for connectors, downloaded on first use (src/connectors/node_download.rs): its checksum, and
+# the program out of a .tar.gz, as krnld's updates do.
+sha2.workspace = true
+hex.workspace = true
+flate2 = "1"
+tar = "0.4"
 
 # Fresh interactive OS proof (src/native_auth), and the defaults and account name in src/macos.rs. Keep
 # these bindings on macOS and reuse the existing locked versions.

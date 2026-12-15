@@ -8,8 +8,9 @@ terminals, so a person can watch it, and it serves a run's KRNL OS tools itself 
 hooks). On macOS and Linux, use krnld. The kit is not removed yet, because removing it would break people:
 
 - Windows has no krnld build, so the kit is still the only way to run agents there.
-- krnld has no published release or install script yet (see What the release workflow must do), so a machine
-  without the desktop app or `krnld install --ssh` cannot get krnld.
+- No krnld release has been published yet, so a machine without the desktop app or `krnld install --ssh`
+  cannot get krnld. Each release will carry an install script (see Installing krnld), and the desktop app
+  carries krnld inside it (see How the desktop release carries krnld).
 - An interactive Claude Code or Codex session that a person starts themselves (not a run) still reaches KRNL
   OS through the kit's MCP server and hooks that `atlas-setup` wires in.
 
@@ -96,31 +97,58 @@ service again with `--home <new>`. So no krnld goes on sending the device key to
 port. `rehome` only moves a home to another port or path of the same host. A login service that starts before the
 app does still polls the old port until the app opens and moves it.
 
-## What the release workflow must do
+## How the desktop release carries krnld
 
 The app finds krnld beside its own executable, where Tauri puts a sidecar. A build without it shows no card, so
-it looks as it did before, and Connect a device is the way to run agents. `krnl-release.yml` does not bundle it
-yet. To bundle it:
+it looks as it did before, and Connect a device is the way to run agents. `krnl-release.yml` puts it there:
 
-1. Build krnld for each target the app is built for, in release mode: `cargo build --release --locked -p krnld
-   --target <triple>`. On the Mac job that is `aarch64-apple-darwin` and `x86_64-apple-darwin`, joined with
-   `lipo -create -output krnld-universal-apple-darwin`, since the app is universal. On Linux,
-   `x86_64-unknown-linux-gnu`.
-2. Copy each to `krnl/crates/krnl-desktop/binaries/krnld-<triple>` (Tauri's sidecar name), and add
-   `--config tauri.krnld.conf.json` to the `tauri build` commands. That file adds `"externalBin":
+1. Each build job makes krnld in release mode before bundling: `cargo build --release --locked -p krnld` on
+   Linux, and on the Mac for `aarch64-apple-darwin` and `x86_64-apple-darwin`, joined with `lipo -create` into
+   `krnld-universal-apple-darwin`, since the app is universal. Tauri builds a universal app one half at a
+   time, and each half's build looks for krnld named for that half, so the two halves go there too.
+2. It goes in `krnl/crates/krnl-desktop/binaries/krnld-<triple>` (Tauri's sidecar name, ignored by git), and
+   the `tauri build` commands take `--config tauri.krnld.conf.json`. That file adds `"externalBin":
    ["binaries/krnld"]` and only the release build reads it, so a development build without the binaries still
-   builds.
-3. On macOS, sign `Contents/MacOS/krnld` with the Developer ID and the hardened runtime before the app itself,
-   in the sign and notarise job: `codesign --force --options runtime --timestamp --sign "$IDENTITY"
-   "$app/Contents/MacOS/krnld"`, then the app as today. Notarisation refuses an app with an unsigned binary
-   inside it.
-4. Add a smoke step that runs `"$app/Contents/MacOS/krnld" version` (and the AppImage's) and checks it says the
-   release's version.
+   builds. The .deb and the AppImage hold it at `/usr/bin/krnld`, the app at `Contents/MacOS/krnld`.
+3. The sign and notarise job signs `Contents/MacOS/krnld` with the Developer ID and the hardened runtime, then
+   the app as before. Notarisation refuses an app with an unsigned program inside it.
+4. The Linux build checks both packages with `krnl/tools/verify-linux-krnld-packages.sh`. The Mac open
+   checks run the universal krnld in both halves. Each must say `krnld <the release's version>`.
+   `krnl/tools/check-release-version.test.mjs` fails if a release bundling leaves any of this out.
 
 Connect a device shows `krnld pair <address> <code> && krnld service install --runner` first, for a Mac or Linux
-machine that has krnld. No krnld release has been published yet (`updates/krnld.json` in the releases
-repository is a 404), so there is no one-line download: `krnld install --ssh <machine>` copies it from a machine
-that has it. Once `krnld-release.yml` publishes a release, a signed install script can be added.
+machine that has krnld. Each krnld release carries a one-line install (see Installing krnld). Until the first
+one is published (`updates/krnld.json` in the releases repository is a 404), `krnld install --ssh <machine>`
+copies it from a machine that has it.
+
+## Installing krnld
+
+Each krnld release carries `install.sh` beside its archives, so on a Mac or Linux machine:
+
+```sh
+curl -fsSL https://github.com/KRNL-Studio/krnl-os-releases/releases/download/krnld-v<version>/install.sh | sh
+```
+
+The address names the version, because krnld releases are never the releases repository's "latest" (that is the
+desktop app). `krnl/tools/krnld-assets.mjs` writes the script from `krnl/tools/krnld-install.sh` when it lays out
+the release, filling in that release's version, its address, the SHA-256 of each archive and the release key.
+The script:
+
+1. picks the archive for the machine (Linux or macOS, x86-64 or ARM) and downloads it over HTTPS (with curl,
+   which refuses a redirect to anything else, or wget);
+2. refuses it unless its SHA-256 is the one written into the script, so it trusts exactly what the archive
+   download trusts, GitHub over HTTPS;
+3. if `minisign` is installed, also checks the archive's `.sig` against KRNL's release key (`0D5AD7D70F58B556`)
+   and that the signature names this archive and version, and refuses it otherwise. Without minisign it says it
+   checked the SHA-256 only;
+4. copies the new krnld into `~/.local/bin` (or `KRNLD_INSTALL_DIR`) under a temporary name, runs it there
+   (not from the temporary folder, which many Linux servers mount noexec) and checks it says
+   `krnld <version>`. Only then does it rename it to `krnld`, replacing any krnld there. One that fails is
+   removed;
+5. prints the next step: `krnld pair <address> <code> && krnld service install --runner`.
+
+`KRNLD_INSTALL_FROM=<folder>` installs from a folder holding the release's files instead of downloading, which
+is how `krnl/tools/release-files-test.sh` runs it.
 
 ## What is not done
 
