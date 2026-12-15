@@ -45,6 +45,13 @@ and adding one needs the coordinator's OK.
   approved it on 5 December 2026, when the self-hosted queue passed 60 runs.
 - The release workflows and the desktop smoke's keychain job stay on the self-hosted runners
   (`[self-hosted, linux, x64, krnl-2204|2404|2604]`), which cost nothing.
+- A pull request from a fork must never reach Boat or a self-hosted runner. Every job on either
+  that a pull request can start carries
+  `if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository`
+  (or a condition the policy can show is false for a fork), and `check-runner-cost.py` fails
+  without it. The self-hosted runners also refuse one themselves (`.github/ci/runner/job-gate.sh`).
+  A fork's pull request gets `fork-pr.yml` on GitHub's runners instead. Only `cla.yml` may use
+  `pull_request_target` or `issue_comment`, and it must never check out the pull request's code.
 - `.github/ci/check-runner-cost.py` holds the runner allowlist. Ask before adding a runner, a
   larger Boat size (`boat-large` and up), Boat in another workflow, dispatching a Mac or
   Windows workflow, or adding the `mac windows` or `mac smoke` labels. Those runners bill by
