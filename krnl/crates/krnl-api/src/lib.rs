@@ -1047,18 +1047,21 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
 /// answered there, since a redirect would drop their `Authorization` header (docs/go-live.md, "Domains").
 const OLD_HOST: &str = "atlas.krnl.studio";
 const NEW_ORIGIN: &str = "https://os.krnl.studio";
+/// Only ever a redirect to `NEW_ORIGIN`, of every path (a Vercel domain redirect, docs/go-live.md "Domains").
+const WWW_HOST: &str = "www.os.krnl.studio";
 
 // TS: hub/vercel.json:11-17, `/((?!api/|agent/|canvas/|assets/|connect/|callback|\.well-known/).*)` on the
-// old host, permanently (308), with the query kept.
+// old host, permanently (308), with the query kept. Every path on the www host, as Vercel redirects it.
 fn old_host_redirect(name: &str, uri: &Uri) -> Option<Response> {
-    if !name.eq_ignore_ascii_case(OLD_HOST) {
+    let www = name.eq_ignore_ascii_case(WWW_HOST);
+    if !www && !name.eq_ignore_ascii_case(OLD_HOST) {
         return None;
     }
     let rest = uri.path().strip_prefix('/').unwrap_or(uri.path());
     // Also kept here, unlike legacy: the realtime socket `/api/config` points devices at, and the health
     // probe the desktop runs before it trusts a remote home. Both answer the old host directly.
     let kept = ["api/", "agent/", "canvas/", "assets/", "connect/", "callback", ".well-known/", "realtime/"];
-    if rest == "healthz" || kept.iter().any(|p| rest.starts_with(p)) {
+    if !www && (rest == "healthz" || kept.iter().any(|p| rest.starts_with(p))) {
         return None;
     }
     let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
