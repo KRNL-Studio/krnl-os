@@ -164,6 +164,8 @@ pub(crate) struct Mock {
     pub short_by: usize,
     /// Answer multipart aborts with a 503, everything else as usual.
     pub fail_aborts: bool,
+    /// Refuse every object delete with a 403, as a bucket whose key may not delete does.
+    pub refuse_deletes: bool,
 }
 
 pub(crate) struct MockS3 {
@@ -404,6 +406,9 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
             }
         }
         ("DELETE", None, None, false) => {
+            if mock.refuse_deletes {
+                return s3_error(StatusCode::FORBIDDEN, "AccessDenied");
+            }
             mock.objects.remove(&key);
             StatusCode::NO_CONTENT.into_response()
         }
@@ -458,6 +463,35 @@ async fn a_large_full_backup_response_can_outlast_a_range_but_must_keep_sending_
             break;
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_from_a_slow_store_may_take_longer_than_two_minutes_while_it_keeps_sending() {
+    const MIB: usize = 1024 * 1024;
+    // 150 MiB at a little under 1 MiB a second: about three minutes, each frame well within IDLE.
+    let size = 150 * MIB as u64;
+    let block = Bytes::from(vec![0; MIB]);
+    let body = Body::from_stream(futures_util::stream::unfold(150, move |remaining| {
+        let block = block.clone();
+        async move {
+            if remaining == 0 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            Some((Ok::<_, std::io::Error>(block), remaining - 1))
+        }
+    }));
+    assert_eq!(download_timeout(size), TIMEOUT + Duration::from_secs(150));
+    assert_eq!(download_timeout(1), TIMEOUT + Duration::from_secs(1));
+    assert_eq!(download_timeout(u64::MAX), FULL_TRANSFER_CAP);
+    let began = tokio::time::Instant::now();
+    let mut body = timed_body(body, size, IDLE, download_timeout(size));
+    let mut received = 0u64;
+    while let Some(frame) = body.frame().await {
+        received += frame.expect("the download is not cut off").into_data().unwrap().len() as u64;
+    }
+    assert_eq!(received, size);
+    assert!(began.elapsed() > TIMEOUT, "it outlasted the old flat budget");
 }
 
 #[test]

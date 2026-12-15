@@ -33,7 +33,17 @@ pub(super) struct Quiet {
     pub out: String,
 }
 
-// TS: atlas-runner.mjs quietly
+/// How long `quietly` waits for a program it asked to stop (SIGTERM) before it kills it (SIGKILL).
+const QUIET_KILL_AFTER: Duration = Duration::from_secs(2);
+/// How long `quietly` keeps reading once its program has gone. A process the program left running can
+/// hold the pipe open for as long as it lives; what the program itself wrote is already there.
+const QUIET_DRAIN: Duration = Duration::from_millis(200);
+/// The most output `quietly` keeps. The rest is read and dropped.
+const QUIET_MOST_OUT: usize = 1 << 20;
+
+// TS: atlas-runner.mjs quietly. Departs from it on purpose: TS waits for ever on a program that ignores
+// SIGTERM, or one that leaves a process holding its output open, and keeps all the output it is given.
+// A `systemctl` or `ps` stuck that way stopped the runner's cleanup with it.
 pub(super) async fn quietly(file: &str, args: &[String], timeout: Duration) -> Quiet {
     let child = tokio::process::Command::new(file)
         .args(args)
@@ -44,32 +54,55 @@ pub(super) async fn quietly(file: &str, args: &[String], timeout: Duration) -> Q
         .spawn();
     let Ok(mut child) = child else { return Quiet { code: None, out: String::new() } };
     let mut stdout = child.stdout.take().expect("stdout was piped");
-    let read = async {
-        let mut out = String::new();
-        // On the heap: inside this future, every caller's future would carry the 64 KB again.
-        let mut bytes = vec![0u8; 65_536];
-        loop {
-            match stdout.read(&mut bytes).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => out.push_str(&String::from_utf8_lossy(&bytes[..n])),
-            }
-        }
-        out
-    };
-    let wait = async {
-        tokio::select! {
-            status = child.wait() => status,
-            _ = tokio::time::sleep(timeout) => {
-                if let Some(pid) = child.id() {
-                    // SAFETY: this child has not been reaped, so its pid cannot have been reused.
-                    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    let mut out = Vec::new();
+    let status = {
+        let read = async {
+            // On the heap: inside this future, every caller's future would carry the 64 KB again.
+            let mut bytes = vec![0u8; 65_536];
+            loop {
+                match stdout.read(&mut bytes).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = QUIET_MOST_OUT.saturating_sub(out.len());
+                        out.extend_from_slice(&bytes[..n.min(room)]);
+                    }
                 }
-                child.wait().await
             }
+        };
+        let wait = async {
+            tokio::select! {
+                status = child.wait() => status,
+                _ = tokio::time::sleep(timeout) => {
+                    if let Some(pid) = child.id() {
+                        // SAFETY: this child has not been reaped, so its pid cannot have been reused.
+                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                    }
+                    match tokio::time::timeout(QUIET_KILL_AFTER, child.wait()).await {
+                        Ok(status) => status,
+                        Err(_) => {
+                            let _ = child.start_kill();
+                            child.wait().await
+                        }
+                    }
+                }
+            }
+        };
+        tokio::pin!(read, wait);
+        let mut read_all = false;
+        let status = loop {
+            tokio::select! {
+                () = &mut read, if !read_all => read_all = true,
+                status = &mut wait => break status,
+            }
+        };
+        if !read_all {
+            let _ = tokio::time::timeout(QUIET_DRAIN, read).await;
         }
+        status
     };
-    let (out, status) = tokio::join!(read, wait);
     let code = status.ok().and_then(|s| s.code());
+    // Decoded once, whole: a character split between two reads is kept.
+    let out = String::from_utf8_lossy(&out);
     let out = out.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}').to_owned();
     Quiet { code, out }
 }
@@ -514,5 +547,29 @@ mod tests {
         let result = quietly(&t.0.join("absent").to_string_lossy(), &[], Duration::from_secs(1)).await;
         assert_eq!(result.code, None);
         assert!(result.out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn quietly_kills_a_program_that_ignores_sigterm_and_stops_reading_once_its_program_is_gone() {
+        let sh = |script: &str| vec!["-c".to_owned(), script.to_owned()];
+        // It ignores SIGTERM: killed after the grace, not waited on for ever.
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            quietly("/bin/sh", &sh("trap '' TERM; exec sleep 30"), Duration::from_millis(20)),
+        )
+        .await
+        .expect("a program that ignores SIGTERM is killed");
+        assert_eq!(result.code, None);
+        // It exits at once but leaves a process holding its output open: its answer comes back now.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            quietly("/bin/sh", &sh("sleep 10 & printf 'done\\n'"), Duration::from_secs(20)),
+        )
+        .await
+        .expect("a process left holding the output does not hold up the answer");
+        assert_eq!((result.code, result.out.as_str()), (Some(0), "done"));
+        // A great deal of output: the first MiB is kept.
+        let result = quietly("/bin/sh", &sh("head -c 3000000 /dev/zero | tr '\\0' a"), Duration::from_secs(20)).await;
+        assert_eq!((result.code, result.out.len()), (Some(0), QUIET_MOST_OUT));
     }
 }

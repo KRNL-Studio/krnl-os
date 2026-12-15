@@ -34,6 +34,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{ensure, Context as _, Result};
 use axum::body::Body;
@@ -48,6 +49,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::backup::PrivateFile;
 use crate::snapshot::{self, ImportOptions, Rebind};
 use crate::{hosted, json_answer, App};
 
@@ -557,28 +559,26 @@ pub(crate) async fn import(State(app): State<Arc<App>>, req: Request) -> Respons
             );
         }
     }
-    // The bytes, to a private file beside the database.
-    let upload = match snapshot::private_file(&db, "move-upload") {
-        Ok(path) => path,
+    // The bytes, to a private file beside the database. It goes when `upload` drops, also when this
+    // request is dropped part way, so a mover that hangs up never leaves its partial copy behind.
+    let (upload, received) = match receive_copy(&db, req.into_body(), length, UPLOAD_IDLE).await {
+        Ok(got) => got,
         Err(e) => return server_error("Could not make room for the copy", &e),
     };
-    let received = receive(req.into_body(), &upload, length).await;
     match received {
         Ok(sha) if sha == want_sha.to_ascii_lowercase() => {}
         Ok(_) => {
-            snapshot::remove_if_there(&upload).ok();
             return refuse(StatusCode::BAD_REQUEST, "hash_mismatch", "The copy that arrived does not match its hash.");
         }
         Err(e) => {
-            snapshot::remove_if_there(&upload).ok();
             tracing::warn!("[move] the copy did not arrive whole: {e:#}");
             return refuse(StatusCode::BAD_REQUEST, "incomplete", "The copy did not arrive whole.");
         }
     }
     let worker = app.clone();
     let staged = tokio::task::spawn_blocking(move || {
-        let made = stage(&worker, &db, &upload, &key, &snapshot_key, rebind, max);
-        snapshot::remove_if_there(&upload).ok();
+        let made = stage(&worker, &db, &upload.0, &key, &snapshot_key, rebind, max);
+        drop(upload);
         // Let go only once the copy is waiting or gone, whether or not anyone still waits for the answer.
         drop(busy);
         made
@@ -599,14 +599,32 @@ pub(crate) async fn import(State(app): State<Arc<App>>, req: Request) -> Respons
     }
 }
 
-/// Write the request body to `path`, no more than `length` bytes and exactly that many. Its SHA-256.
-async fn receive(body: Body, path: &Path, length: u64) -> Result<String> {
+/// How long a mover may send nothing before its copy is given up. Without it a mover that stops sending
+/// holds `busy`, and every export and import here answers busy, until the connection itself dies.
+const UPLOAD_IDLE: Duration = Duration::from_secs(120);
+
+/// Receive a copy into a private file beside `db`. The file is removed when the answer's `PrivateFile`
+/// drops, and also when this future is dropped before it finishes. Fails only when the file cannot be
+/// made; the inner result is the copy's SHA-256, or why it did not arrive whole.
+async fn receive_copy(db: &Path, body: Body, length: u64, idle: Duration) -> Result<(PrivateFile, Result<String>)> {
+    let upload = PrivateFile(snapshot::private_file(db, "move-upload")?);
+    let received = receive(body, &upload.0, length, idle).await;
+    Ok((upload, received))
+}
+
+/// Write the request body to `path`, no more than `length` bytes and exactly that many, giving up when
+/// nothing arrives for `idle`. Its SHA-256.
+async fn receive(body: Body, path: &Path, length: u64, idle: Duration) -> Result<String> {
     use tokio::io::AsyncWriteExt as _;
     let mut file = tokio::fs::OpenOptions::new().write(true).open(path).await?;
     let mut stream = body.into_data_stream();
     let mut hash = Sha256::new();
     let mut got = 0u64;
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let Ok(next) = tokio::time::timeout(idle, stream.next()).await else {
+            anyhow::bail!("nothing arrived for {} seconds after {got} of {length} bytes", idle.as_secs());
+        };
+        let Some(chunk) = next else { break };
         let chunk = chunk.context("reading the copy")?;
         got += chunk.len() as u64;
         ensure!(got <= length, "the copy is longer than it said");
