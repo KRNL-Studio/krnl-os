@@ -33,9 +33,9 @@
    --installed checks an installed package instead: a release build, which has no `smoke` feature. It
    launches the app once on a new database, passes once the window has loaded and had its first
    answer, and with --shot saves a picture of the window (on Linux from the app's own virtual
-   display, on a Mac with screencapture). A release build keeps its key under the keychain's
-   "default" profile; on Linux that is the throwaway keyring, and on a Mac the login keychain, where
-   an existing key is read and never replaced (krnl-keys makes one only when there is none).
+   display, on a Mac with screencapture). It launches the release build with `--profile PROFILE`
+   (krnl-desktop's src/profile.rs), so its key, logs and window storage are the run's own, never the
+   person's "default" profile; on a Mac the test deletes the run's keychain entry afterwards.
    --expect waits, after the first answer, until the app prints a line holding TEXT (the updater's
    "update: 0.0.2 installed", say), and fails if none comes within the timeout. It can be repeated. */
 
@@ -143,7 +143,7 @@ function busConfig() {
 
 /** The command that runs the app: on a Mac as it is, on Linux inside a private bus with a throwaway keyring and a virtual display. */
 function command() {
-  const app = INSTALLED ? [BIN, '--db', DB] : [BIN, '--db', DB, '--smoke', PROFILE];
+  const app = [BIN, '--db', DB, INSTALLED ? '--profile' : '--smoke', PROFILE];
   if (!ISOLATED) return app;
   // gnome-keyring-daemon --unlock makes the login keyring on the first launch, with this password,
   // and unlocks it on the second. It can return before it has taken its name on the bus, and this
@@ -283,8 +283,8 @@ function screenshot(run, file) {
   throw new Error('no process of the app has a display to take a picture of');
 }
 
-// The key the run made on a Mac. An --installed run uses the "default" profile, which is never deleted.
-const MAC_KEY = INSTALLED ? null : ['-s', 'KRNL OS', '-a', `database-key:${PROFILE}`];
+// The key the run made on a Mac, under the run's own profile.
+const MAC_KEY = ['-s', 'KRNL OS', '-a', `database-key:${PROFILE}`];
 
 /** What a run leaves, however it ends: the app's processes, waited for; then, unless --keep, the Mac
     keychain entry and the folder. With --keep both stay, since the database is no use without its
@@ -309,6 +309,10 @@ async function cleanUpOnce() {
       execFileSync('security', ['delete-generic-password', ...MAC_KEY], { stdio: 'ignore' });
     } catch {
       // No key was made.
+    }
+    // The run's profile folders: its window storage and any start-up log (krnl-desktop's src/profile.rs).
+    for (const base of ['Library/Application Support', 'Library/Logs']) {
+      fs.rmSync(path.join(os.homedir(), base, 'studio.krnl.os', 'profiles', PROFILE), { recursive: true, force: true });
     }
   }
   try {
@@ -378,6 +382,17 @@ function uiCaught(run) {
   throw e;
 }
 
+/** The launch said which profile it is, and made its data folder inside the profiles folder, never using
+    the person's (krnl-desktop's src/profile.rs). The folder is made before the window opens. On Linux the
+    data folder is the run's own, so it is checked there. */
+function ownProfile(run) {
+  if (!run.lines.some((l) => l.includes(`profile ${PROFILE}: data in `))) throw new Error(`the app did not say it runs as the profile ${PROFILE}`);
+  if (!ISOLATED) return;
+  const folder = path.join(dir, 'data', 'studio.krnl.os', 'profiles', PROFILE);
+  if (!fs.existsSync(folder)) throw new Error(`the launch made no data folder of its own at ${path.relative(dir, folder)}`);
+  console.log(`the launch kept to its own profile: ${path.relative(dir, folder)}`);
+}
+
 /** --no-keyring: the app kept its key as a systemd credential, beside its database. */
 function credentialMade() {
   const file = `${DB}.key.cred`;
@@ -403,6 +418,7 @@ async function openInstalled() {
   const run = await launch('installed');
   report.launches.push({ marks: run.marks });
   console.log(`launch (new database): ${marksOf(run)}`);
+  ownProfile(run);
   if (NO_KEYRING) credentialMade();
   for (const text of EXPECT) {
     const line = await printed(run, text);
@@ -462,6 +478,7 @@ async function writeRestartReadBack() {
   const first = await launch('first');
   report.launches.push({ url: first.url, marks: first.marks });
   console.log(`launch 1 (new database): ${marksOf(first)}`);
+  ownProfile(first);
   if (NO_KEYRING) credentialMade();
 
   await m(first, 'users:ensure');

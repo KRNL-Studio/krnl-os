@@ -2,8 +2,10 @@
 //! starts the core on 127.0.0.1 at a free port, and opens a window on it. The window is the same
 //! React UI as the hosted app, given the core's launch token before any page script runs.
 //!
-//!   krnl-desktop [--windows N] [--db PATH] [--import FILE --as EMAIL]
+//!   krnl-desktop [--windows N] [--profile NAME] [--db PATH] [--import FILE --as EMAIL]
 //!
+//! `--profile` launches a profile other than the person's, with its own keys, data folder, port file,
+//! log and window storage (src/profile.rs), so a real window can be driven without touching theirs.
 //! `--import` moves a workspace exported from os.krnl.studio into the database before the window
 //! opens (krnl-import), as the person with that email, and prints what went where.
 //!
@@ -38,6 +40,7 @@ mod macos;
 mod menu;
 mod native_auth;
 mod navigation;
+mod profile;
 mod remote_homes;
 mod save_file;
 mod startup;
@@ -58,25 +61,25 @@ fn arg(name: &str) -> Option<String> {
 }
 
 /// The smoke test's launch (krnl/tools/smoke.mjs), compiled only into a debug build with the `smoke`
-/// feature, and only when asked for: `--smoke PROFILE`. It keeps the database key under that keychain
-/// profile rather than the person's, refuses to start without `--db`, and prints the core's address
-/// and launch token for the test. Launched without `--smoke`, the build behaves as the app ships.
+/// feature, and only when asked for: `--smoke PROFILE`. It is a launch on that profile (src/profile.rs),
+/// refuses to start without `--db`, and prints the core's address and launch token for the test.
+/// Launched without `--smoke`, the build behaves as the app ships.
 #[cfg(feature = "smoke")]
 mod smoke {
     use anyhow::{ensure, Result};
 
-    pub fn profile() -> Result<Option<String>> {
+    pub fn check() -> Result<()> {
         if !std::env::args().any(|a| a == "--smoke") {
-            return Ok(None);
+            return Ok(());
         }
         // A `--smoke` with no profile after it is refused below, never taken as an ordinary launch.
         let profile = super::arg("--smoke").unwrap_or_default();
         let named = profile
             .strip_prefix("smoke-")
-            .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric()));
-        ensure!(named, "--smoke takes a keychain profile named smoke-<letters and digits>");
+            .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+        ensure!(named, "--smoke takes a keychain profile named smoke-<lowercase letters and digits>");
         ensure!(super::arg("--db").is_some(), "--smoke needs --db, so a smoke launch never opens your own database");
-        Ok(Some(profile))
+        Ok(())
     }
 
     pub fn announce(origin: &str, token: &str) {
@@ -86,13 +89,11 @@ mod smoke {
     }
 }
 
-/// The keychain profile the database key is kept under: the person's, or a smoke launch's own.
-fn key_profile() -> Result<String> {
+/// This launch's profile: the person's, one named with `--profile`, or a smoke launch's own.
+fn launch_profile() -> Result<profile::Profile> {
     #[cfg(feature = "smoke")]
-    if let Some(profile) = smoke::profile()? {
-        return Ok(profile);
-    }
-    Ok("default".into())
+    smoke::check()?;
+    profile::chosen()
 }
 
 /// The file `DbLock` locks for the database at `db`.
@@ -182,6 +183,10 @@ struct Windows {
     started: Instant,
     /// The number in the next window's label, `main-N`.
     next: AtomicUsize,
+    /// A named profile's own browser storage (profile.rs): a folder, and on a Mac a store's name.
+    webview_dir: Option<PathBuf>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    webview_store: Option<[u8; 16]>,
 }
 
 impl Windows {
@@ -199,6 +204,15 @@ impl Windows {
             // The chrome colour, so the native strip and a resize never flash white before the page paints. The
             // page keeps it in step with its own theme (hub/src/shell/desktopWindow.ts).
             .background_color(window_drag::chrome(system_is_dark()));
+        let builder = match &self.webview_dir {
+            Some(dir) => builder.data_directory(dir.clone()),
+            None => builder,
+        };
+        #[cfg(target_os = "macos")]
+        let builder = match self.webview_store {
+            Some(store) => builder.data_store_identifier(store),
+            None => builder,
+        };
         // On a Mac the page draws its own title bar under the traffic lights (spec 4.1).
         #[cfg(target_os = "macos")]
         let builder = {
@@ -570,13 +584,17 @@ fn open_in_browser(url: &str) -> bool {
 /// Everything from the shell being ready to the windows being open.
 fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result<(), Failure> {
     tracing::info!(target: "krnl::timing", "shell ready at {} ms", started.elapsed().as_millis());
-    let profile = key_profile()?;
+    let chosen = launch_profile()?;
+    let profile = chosen.name().to_owned();
     let handle = tauri_app.handle().clone();
-    let data = handle.path().app_data_dir().context("no app data folder")?;
+    let app_data = handle.path().app_data_dir().context("no app data folder")?;
+    let data = chosen.data_dir(&app_data);
     std::fs::create_dir_all(&data)
         .with_context(|| format!("making {}", data.display()))
         .at(Step::Files(data.clone()))?;
     let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
+    chosen.check_database(&given, &app_data)?;
+    tracing::info!("profile {profile}: data in {}, database {}", data.display(), given.display());
     let Opened { db, store, key } = open_database(&given, &KeySource::Keychain { profile: profile.clone() }, started)?;
     if let Some(file) = arg("--import") {
         let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
@@ -623,7 +641,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         tracing::warn!(%error, "could not enable remote homes");
     }
     // krnld, the runner, for this core: started again if it ran with the app last time.
-    if let Err(error) = local_runner::install(&handle, &origin, &db) {
+    if let Err(error) = local_runner::install(&handle, &origin, &db, &profile) {
         tracing::warn!(%error, "could not enable running agents on this computer");
     }
     // The server runs until the core stops (`Core`), made again in place when a move asks.
@@ -632,7 +650,15 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);
     let home: tauri::Url = format!("{origin}/").parse().context("reading the core's address")?;
-    let opener = Arc::new(Windows { origin, token: app.token.clone(), name, started, next: AtomicUsize::new(0) });
+    let opener = Arc::new(Windows {
+        origin,
+        token: app.token.clone(),
+        name,
+        started,
+        next: AtomicUsize::new(0),
+        webview_dir: chosen.webview_dir(&app_data),
+        webview_store: chosen.webview_store(),
+    });
     for _ in 0..windows {
         opener.open(&handle, home.clone())?;
     }
