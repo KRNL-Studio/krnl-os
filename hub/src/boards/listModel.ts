@@ -49,3 +49,12 @@ export function boardFacts(cards: number, updatedAt: number, now = Date.now()): 
   const ago = shortAgo(updatedAt, now);
   return `${cards} ${cards === 1 ? 'card' : 'cards'} · ${ago}`;
 }
+
+/**
+ * What leaving the board's name field does: a name with text in it that differs from the saved one is saved, and a
+ * blank one (nothing, or only spaces) is not saved and puts the saved name back in the field, which stayed empty before.
+ */
+export function boardRename(draft: string, saved: string | undefined): { save?: string; show: string } {
+  if (!draft.trim()) return { show: saved ?? '' };
+  return draft === saved ? { show: draft } : { save: draft, show: draft };
+}

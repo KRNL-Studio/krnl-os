@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { ActiveFilter } from '../src/lib/filters';
-import { BOARD_FIELD, NO_FOLDER, boardFacts, chosenFolder, emptyBoardLine, keepBoard } from '../src/boards/listModel';
+import {
+  BOARD_FIELD,
+  NO_FOLDER,
+  boardFacts,
+  boardRename,
+  chosenFolder,
+  emptyBoardLine,
+  keepBoard,
+} from '../src/boards/listModel';
 import type { Id } from '../convex/_generated/dataModel';
 
 /* The boards list's filters, the folder a new board goes in, its one line of facts and the empty board's line. */
@@ -10,7 +18,11 @@ const interviews = 'f-interviews' as Id<'folders'>;
 // Research holds Interviews.
 const tree = { within: (id: Id<'folders'>) => new Set<string>(id === research ? [research, interviews] : [id]) };
 
-const folder = (values: string[], op: ActiveFilter['op'] = 'is'): ActiveFilter => ({ field: BOARD_FIELD.folder, op, values });
+const folder = (values: string[], op: ActiveFilter['op'] = 'is'): ActiveFilter => ({
+  field: BOARD_FIELD.folder,
+  op,
+  values,
+});
 const name = (text: string): ActiveFilter => ({ field: BOARD_FIELD.text, op: 'contains', values: [text] });
 
 describe('which boards the list keeps', () => {
@@ -73,5 +85,17 @@ describe("an empty board's line", () => {
     expect(emptyBoardLine({ canEdit: true, touch: false })).toBe('Double-click to add a card');
     expect(emptyBoardLine({ canEdit: true, touch: true })).toBe('Add a card from the tool bar');
     expect(emptyBoardLine({ canEdit: false, touch: false })).toBe('This board is empty');
+  });
+});
+
+describe('renaming a board from its header', () => {
+  it('saves a changed name and leaves an unchanged one alone', () => {
+    expect(boardRename('Roadmap 2027', 'Roadmap')).toEqual({ save: 'Roadmap 2027', show: 'Roadmap 2027' });
+    expect(boardRename('Roadmap', 'Roadmap')).toEqual({ show: 'Roadmap' });
+  });
+
+  it('puts the saved name back when the field is cleared, instead of leaving it blank', () => {
+    expect(boardRename('', 'Roadmap')).toEqual({ show: 'Roadmap' });
+    expect(boardRename('   ', 'Roadmap')).toEqual({ show: 'Roadmap' });
   });
 });
