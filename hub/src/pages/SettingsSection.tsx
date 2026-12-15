@@ -316,7 +316,8 @@ export function AutosaveInput({
   }
   const save = async (next: string): Promise<void> => {
     if (busy.current) {
-      queued.current = next;
+      // The value on its way already is the latest edit (Escape went back to it): nothing more to send after it.
+      queued.current = next === sending.current ? null : next;
       return;
     }
     const { value: from, onSave: send, required: needed } = latest.current;
