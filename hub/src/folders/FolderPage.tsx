@@ -42,6 +42,13 @@ const RANK: Record<ItemKind, number> = { doc: 0, database: 1, board: 2, channel:
  * each row's icon says what it is. "New" makes something here, and the folder's own actions are in the "⋯".
  */
 export function FolderPage() {
+  const { folderId } = useParams();
+  // One page per folder: the route reuses this component from folder to folder, and ticks, an open dialog or a
+  // bound Escape belong to the folder they were made in (opening a subfolder and going Back showed them again).
+  return <FolderView key={folderId} />;
+}
+
+function FolderView() {
   const { projectId, folderId } = useParams();
   const w = useWorkspace();
   const entry = useProject(projectId)!;
