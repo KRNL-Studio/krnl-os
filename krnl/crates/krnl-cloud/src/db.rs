@@ -481,6 +481,11 @@ fn admitted(
     Ok(verified.then_some(None))
 }
 
+/// Whether the owner has started a checkout with the free trial, so a new checkout offers none.
+pub(crate) fn trial_claimed(conn: &Connection, owner: &str) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM owner_trials WHERE owner_id = ?1)", [owner], |row| row.get(0))?)
+}
+
 /// Whether the dashboard should offer this session the reservation form.
 pub(crate) fn may_reserve(conn: &Connection, digest: [u8; 32], admission: Admission, now: i64) -> Result<bool> {
     Ok(admitted(conn, digest, InviteSource::Session, admission, now)?.is_some())

@@ -946,7 +946,7 @@ async fn dashboard(
     };
     let before = query.before.as_deref().map(Uuid::parse_str).transpose().map_err(|_| StatusCode::BAD_REQUEST)?;
     let admission = state.admission;
-    let (mut workspaces, invited, devices) = db_result(
+    let (mut workspaces, invited, devices, trial) = db_result(
         state
             .db
             .run(move |conn| {
@@ -954,12 +954,15 @@ async fn dashboard(
                 let workspaces = db::workspaces(conn, &owner, before, now)?;
                 let invited = db::may_reserve(conn, digest, admission, now)?;
                 let devices = device::listed(conn, &owner)?;
-                Ok((workspaces, invited, devices))
+                let trial = !db::trial_claimed(conn, &owner)?;
+                Ok((workspaces, invited, devices, trial))
             })
             .await,
     )?;
     let csrf = state.csrf_token(&digest);
-    let getting_started = onboarding::section(&workspaces, invited);
+    // Only on the first page: an older page alone cannot tell where the owner is.
+    let getting_started =
+        if before.is_none() { onboarding::section(&workspaces, invited, trial) } else { String::new() };
     let has_older = workspaces.len() > db::WORKSPACE_PAGE_SIZE;
     workspaces.truncate(db::WORKSPACE_PAGE_SIZE);
     let mut navigation = String::new();

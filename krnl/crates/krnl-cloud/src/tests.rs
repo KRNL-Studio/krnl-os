@@ -573,6 +573,20 @@ async fn invite_link_binds_only_a_digest_to_sign_in_and_the_reservation_form() {
 }
 
 #[tokio::test]
+async fn getting_started_shows_only_on_the_first_page_of_workspaces() {
+    let h = Harness::new();
+    let cookie = h.signin("user_alice").await;
+    let page = h.dashboard(&cookie).await;
+    let workspace = create(&h, &cookie, csrf(&page), solo("Alice", "alice-first")).await;
+    assert!(h.dashboard(&cookie).await.contains("Getting started"));
+    // An older page holds only some of the owner's workspaces, so it cannot say where they are.
+    let older = format!("/?before={}", workspace["id"].as_str().unwrap());
+    let response = h.request(get_request(&older, Some(&cookie))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!read_body(response).await.contains("Getting started"));
+}
+
+#[tokio::test]
 async fn a_previously_issued_mixed_case_invite_matches_the_lowercase_workos_email() {
     let h = Harness::new();
     let cookie = h.signin("user_alice").await;

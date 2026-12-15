@@ -1,6 +1,7 @@
 //! The dashboard's "Getting started" list: what a new owner does, in order, from reserving a
 //! workspace to opening it. Each step is ticked from the workspace's status, so nothing new is
-//! stored. The list goes away once a workspace is ready.
+//! stored. The list goes away once a workspace is ready, and is not for an owner whose workspace has
+//! been suspended: they are past getting started.
 
 use std::fmt::Write as _;
 
@@ -9,22 +10,25 @@ use crate::policy::TRIAL_DAYS;
 
 /// Past checkout: the trial or a paid plan has started.
 fn started(status: &str) -> bool {
-    matches!(status, "provisioning" | "ready" | "needs_attention" | "suspended" | "active")
+    matches!(status, "provisioning" | "ready" | "needs_attention" | "active")
 }
 
-/// The list, or nothing once it is all done or there is nothing the owner can do yet.
-pub(crate) fn section(workspaces: &[Workspace], may_reserve: bool) -> String {
+/// The list, or nothing once it is all done or there is nothing the owner can do yet. `trial` says
+/// whether the owner's next checkout still offers the free trial.
+pub(crate) fn section(workspaces: &[Workspace], may_reserve: bool, trial: bool) -> String {
     let live = |w: &&Workspace| !matches!(w.status.as_str(), "reservation_expired" | "deleting" | "deleted");
     let reserved = workspaces.iter().any(|w| live(&w));
-    if !reserved && !may_reserve {
+    if (!reserved && !may_reserve) || workspaces.iter().any(|w| w.status == "suspended") {
         return String::new();
     }
+    let checkout = if trial {
+        format!("Review checkout. Your first workspace starts with a {TRIAL_DAYS}-day free trial.")
+    } else {
+        "Review checkout.".to_owned()
+    };
     let steps = [
-        ("Choose a name and an address for your workspace in the form below.", reserved),
-        (
-            &*format!("Review checkout. Your first workspace starts with a {TRIAL_DAYS}-day free trial."),
-            workspaces.iter().any(|w| started(&w.status)),
-        ),
+        ("Choose a display name and a slug, the workspace's address, in the form below.", reserved),
+        (&*checkout, workspaces.iter().any(|w| started(&w.status))),
         (
             "Wait while we set it up. Once it shows Ready, open it here, or in the KRNL OS desktop app choose \
              Add remote home, then Sign in to KRNL Cloud.",
@@ -77,32 +81,45 @@ mod tests {
 
     #[test]
     fn a_new_owner_starts_at_reserving() {
-        let html = section(&[], true);
-        assert!(next(&html).starts_with("Choose a name"), "{html}");
+        let html = section(&[], true, true);
+        assert!(next(&html).starts_with("Choose a display name"), "{html}");
         assert!(html.contains("14-day free trial"));
         assert!(!html.contains("Done: "));
     }
 
     #[test]
     fn each_step_ticks_from_the_workspace_status() {
-        let expired = section(&[workspace("reservation_expired")], true);
-        assert!(next(&expired).starts_with("Choose a name"), "{expired}");
-        let reserved = section(&[workspace("pending_checkout")], true);
+        let expired = section(&[workspace("reservation_expired")], true, true);
+        assert!(next(&expired).starts_with("Choose a display name"), "{expired}");
+        let reserved = section(&[workspace("pending_checkout")], true, true);
         assert!(next(&reserved).starts_with("Review checkout"), "{reserved}");
         assert_eq!(reserved.matches("Done: ").count(), 1);
-        let paid = section(&[workspace("provisioning")], true);
+        let paid = section(&[workspace("provisioning")], true, true);
         assert!(next(&paid).starts_with("Wait while we set it up"), "{paid}");
         assert!(paid.contains("Sign in to KRNL Cloud"));
         // One ready workspace is enough, whatever the others are doing.
-        assert_eq!(section(&[workspace("pending_checkout"), workspace("ready")], true), "");
+        assert_eq!(section(&[workspace("pending_checkout"), workspace("ready")], true, true), "");
     }
 
     #[test]
     fn it_goes_away_when_a_workspace_is_ready_or_nothing_can_be_done() {
-        assert_eq!(section(&[workspace("ready")], false), "");
+        assert_eq!(section(&[workspace("ready")], false, true), "");
         // Invite-only and no invite: the dashboard says so instead.
-        assert_eq!(section(&[], false), "");
+        assert_eq!(section(&[], false, true), "");
         // An owner who already has a workspace keeps the list even after their invite is used.
-        assert!(next(&section(&[workspace("pending_checkout")], false)).starts_with("Review checkout"));
+        assert!(next(&section(&[workspace("pending_checkout")], false, true)).starts_with("Review checkout"));
+        // An owner whose workspace was suspended is past getting started, and is not told to wait.
+        assert_eq!(section(&[workspace("suspended")], true, true), "");
+        assert_eq!(section(&[workspace("suspended"), workspace("pending_checkout")], true, true), "");
+    }
+
+    #[test]
+    fn the_trial_is_promised_only_while_the_owner_still_has_it() {
+        let html = section(&[], true, true);
+        assert!(html.contains("14-day free trial"), "{html}");
+        // Checkout started once already, then the reservation lapsed: the next checkout has no trial.
+        let html = section(&[workspace("reservation_expired")], true, false);
+        assert!(next(&html).starts_with("Choose a display name"), "{html}");
+        assert!(html.contains("Review checkout.") && !html.contains("free trial"), "{html}");
     }
 }
