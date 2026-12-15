@@ -72,12 +72,17 @@ impl<'c> Write<'c> {
             .read_untracked(Table::Projects, project)?
             .and_then(|p| p.get("nextIssueNumber").and_then(Value::as_f64))
             .unwrap_or(1.0);
+        // An issue numbered past the largest JSON holds exactly (a bad import, a corrupt row) is left
+        // out: no number given here can reach it, and counting it would refuse every new issue in the
+        // project, where before the release build wrapped past it and carried on.
         let highest: Option<f64> = self
             .conn
-            .prepare_cached("select max(doc ->> '$.number') from issues where doc ->> '$.projectId' = ?1")?
-            .query_row([project], |r| r.get(0))?;
-        // A number past the largest JSON holds exactly (a bad import, a corrupt row) is read as that
-        // largest, so the floor stays in range and the allocator refuses instead of overflowing.
+            .prepare_cached(
+                "select max(doc ->> '$.number') from issues where doc ->> '$.projectId' = ?1 and doc ->> '$.number' <= ?2",
+            )?
+            .query_row(rusqlite::params![project, MAX_NUMBER], |r| r.get(0))?;
+        // A counter past that largest is read as it, so the floor stays in range and the allocator
+        // refuses instead of overflowing.
         let within = |n: f64| n.clamp(0.0, MAX_NUMBER as f64) as i64;
         Ok(within(next.ceil()).max(highest.map_or(0, |h| within(h.floor()) + 1)).max(1))
     }
@@ -522,15 +527,16 @@ mod tests {
             let got = store.write(|w| w.next_issue_number(&project));
             assert!(got.is_err(), "{next}: {got:?}");
         }
-        // The same for an issue numbered past it.
+        // An issue numbered past it is left out: the project still numbers from its other issues.
         let project = store
             .write(|w| {
                 let p = w.insert(Table::Projects, obj(json!({"key": "ODD"})))?;
                 w.insert(Table::Issues, obj(json!({"projectId": p, "number": 1e19, "title": "Corrupt"})))?;
+                w.insert(Table::Issues, obj(json!({"projectId": p, "number": 7, "title": "Fine"})))?;
                 Ok(p)
             })
             .unwrap();
-        assert!(store.write(|w| w.next_issue_number(&project)).is_err());
+        assert_eq!(store.write(|w| w.next_issue_number(&project)).unwrap(), 8);
         // The last block that fits is still given out whole.
         let project = store
             .write(|w| w.insert(Table::Projects, obj(json!({"key": "TOP", "nextIssueNumber": MAX_NUMBER - BLOCK + 1}))))
