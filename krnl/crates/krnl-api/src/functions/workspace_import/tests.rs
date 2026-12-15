@@ -673,3 +673,37 @@ fn links_in_text_to_things_that_did_not_come_in_are_counted() {
     assert!(description.contains(&format!("atlas://project/{}", str_of(p, "_id"))), "{description}");
     assert!(description.contains(&gone), "{description}");
 }
+
+fn issue_row(id: &str, parent: &str) -> (&'static str, Table, Doc) {
+    let row = json!({ "_id": id, "_creationTime": 1.0, "parentId": parent });
+    ("issues", Table::Issues, row.as_object().unwrap().clone())
+}
+
+#[test]
+fn a_long_chain_below_a_missing_parent_leaves_in_one_pass() {
+    // 3000 issues, each a sub-issue of the one before; the first one's parent is not in the export.
+    // Then a cycle of two with nothing missing, and one top-level issue: those come in.
+    let ids: Vec<String> = (0..3000).map(|_| new_id(Table::Issues)).collect();
+    let mut rows = vec![issue_row(&ids[0], &new_id(Table::Issues))];
+    rows.extend(ids.windows(2).map(|pair| issue_row(&pair[1], &pair[0])));
+    let (a, b, top) = (new_id(Table::Issues), new_id(Table::Issues), new_id(Table::Issues));
+    rows.push(issue_row(&a, &b));
+    rows.push(issue_row(&b, &a));
+    rows.push(issue_row(&top, ""));
+    let total = rows.len();
+
+    let mut report = Report::default();
+    let mut lookups = 0usize;
+    prune_orphans(&mut rows, &mut report, |table| {
+        lookups += 1;
+        parents(table)
+    });
+
+    let kept: Vec<&str> = rows.iter().map(|(_, _, row)| str_of(row, "_id")).collect();
+    assert_eq!(kept, [a.as_str(), b.as_str(), top.as_str()]);
+    assert_eq!(report.left_out["issues"].0, 3000);
+    assert_eq!(report.left_out["issues"].1, "Its parent is not in the export.");
+    // Each row's parents are read once. Pruning a level per pass read every row once per level: about
+    // 3000 * 3000 lookups, all inside the import's write.
+    assert_eq!(lookups, total);
+}
