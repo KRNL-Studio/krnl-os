@@ -52,6 +52,13 @@ class RunnerCostTests(unittest.TestCase):
             with self.subTest(filename=filename):
                 self.assertEqual(validate(filename, workflow("boat")), ["example: runs-on is outside the allowlist"])
 
+    def test_allows_hosted_linux_only_for_its_named_jobs(self):
+        hosted = "on: pull_request_target\njobs:\n  cla:\n    runs-on: ubuntu-latest\n"
+        self.assertEqual(validate("cla.yml", hosted), [])
+        self.assertEqual(validate("cla.yml", hosted.replace("  cla:", "  build:")),
+                         ["build: runs-on is outside the allowlist"])
+        self.assertEqual(validate("hub-ci.yml", hosted), ["cla: runs-on is outside the allowlist"])
+
     def test_rejects_boat_as_a_list_a_larger_size_or_with_options(self):
         for runner in ("[boat]", "[boat, linux]", "[self-hosted, boat]", "[self-hosted, linux, x64, boat]",
                        "boat-large", "boat-xlarge", "boat-small", "boat/debug", "boat-large/from=ci-base",

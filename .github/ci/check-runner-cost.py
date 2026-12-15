@@ -8,7 +8,9 @@ from pathlib import Path
 import yaml
 
 LINUX_LABELS = {"krnl-2204", "krnl-2404", "krnl-2604", "krnl-linux"}
-HOSTED_LINUX = {"backup.yml": {"backup", "restore-check"}, "uptime.yml": {"uptime"}}
+# GitHub-hosted Linux bills a whole minute a run while the repository is private. The CLA check skips
+# the owner's and bots' pull requests, so it runs only for outside contributors.
+HOSTED_LINUX = {"backup.yml": {"backup", "restore-check"}, "uptime.yml": {"uptime"}, "cla.yml": {"cla"}}
 # Boat (boat.dev) VMs, a paid third-party runner the owner approved on 5 December 2026. Only the
 # plain `boat` label (4 vCPU, 8 GB), and only in these pull request workflows: never a release.
 BOAT = "boat"
