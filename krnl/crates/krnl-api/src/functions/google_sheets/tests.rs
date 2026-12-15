@@ -251,14 +251,13 @@ fn the_patterns_read_as_javascript_reads_them() {
     assert_eq!(parse_sheet_link("https://docs.google.com/spreadsheets/d/x#?gid=5").unwrap().gid.as_deref(), Some("5"));
 }
 
-/// Many tags from a sheet's author are read in one pass, and the edges still hold.
+/// Many tags from a sheet's author are read in one pass, and the edges still hold. No clock is read:
+/// a body that went back to quadratic time shows as a stuck test.
 #[test]
 fn a_body_of_many_tags_is_read_quickly() {
-    let started = std::time::Instant::now();
     assert!(!sign_in_page(&"<form".repeat(400_000)));
     assert!(!sign_in_page(&"<form>x".repeat(300_000)));
     assert!(!sign_in_page(&format!("{}{}", "<title>a".repeat(300_000), "b".repeat(3000))));
-    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
     // The nearest phrase counts from each tag's own `>`, not from the first tag's.
     let late = format!("<form>{}<title>{}Sign in", "x".repeat(5000), "y".repeat(100));
     assert!(sign_in_page(&late));

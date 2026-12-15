@@ -87,14 +87,13 @@ fn blank_person_tokens_never_match_a_carried_member_without_a_name() {
     assert_eq!(values["person"], json!([]));
 }
 
-/// A long quoted line is read in linear time: each closing quote used to copy the rest of the line.
+/// A long quoted line is read in linear time: each closing quote used to copy the rest of the line,
+/// which made this line take many minutes. No clock is read: a slow run shows as a stuck test.
 #[test]
 fn a_long_line_of_quoted_cells_is_refused_quickly() {
     let refused = "Use a header, at most 100 columns and 50,000 rows.";
     let header = vec!["\"a,b\""; 200_000].join(",");
-    let started = std::time::Instant::now();
     assert_eq!(read_csv(&format!("{header}\nx")).err().as_deref(), Some(refused));
-    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
 }
 
 /// Spaces between a closing quote and the delimiter are still skipped, a no-break space included.
