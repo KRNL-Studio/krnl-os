@@ -582,11 +582,6 @@ fn a_file_that_does_not_add_up_changes_nothing() {
             "is in the file twice",
         ),
         (
-            "a row from the future",
-            s.edited(|l| l[ISSUE]["creationTime"] = json!(4_000_000_000_000.0)),
-            "says it was made at",
-        ),
-        (
             "a row from no time",
             s.edited(|l| l[ISSUE]["creationTime"] = json!(-1.0)),
             "not a time it could have been made",
@@ -2952,4 +2947,74 @@ fn import_refuses_explicit_null_grants_and_preserves_literal_escape_text_and_bin
             Ok(())
         })
         .unwrap();
+}
+
+/// The hosted data can hold a row dated after the export was made (a clock that ran ahead). Refused,
+/// the workspace could never move until that date; taken as it is, every row made here after would
+/// sort as made in that future. Each such row moves in just after the export's own time instead, in
+/// the order they were made.
+#[test]
+fn rows_dated_after_the_export_move_in_just_after_it_in_their_order() {
+    let s = complete_sample();
+    let exported = millis_of(EXPORTED).unwrap() as f64;
+    let at = |l: &[Value], table: &str| l.iter().position(|l| l["table"] == table).unwrap();
+    let lines = s.edited(|l| {
+        // Bea's member comes after mine in the file but was made first.
+        l[ME_MEMBER]["creationTime"] = json!(3_500_000_000_000.0);
+        l[BEA_MEMBER]["creationTime"] = json!(3_000_000_000_000.0);
+        // A little after the export, and a page (staged until the end of the import) years after it.
+        l[ISSUE]["creationTime"] = json!(exported + 10_000.0);
+        let docs = at(l, "docs");
+        l[docs]["creationTime"] = json!(4_000_000_000_000.0);
+    });
+    let docs = lines[at(&lines, "docs")]["id"].as_str().unwrap().to_owned();
+    let t = Temp::new("future-rows");
+    let store = t.store();
+    let report = import(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.future_dated, 4);
+    assert!(report.to_string().contains("moved in just after its time, in their order: 4"), "{report}");
+    let created = |table: Table, id: &str| -> f64 {
+        store.read(|r| Ok(r.get(table, id)?.unwrap()["_creationTime"].as_f64().unwrap())).unwrap()
+    };
+    let (me, bea) = (member_of(&s, ME_MEMBER), member_of(&s, BEA_MEMBER));
+    // In the order they were made, across tables: the issue, Bea, me, the page.
+    assert_eq!(created(Table::Issues, &s.issue), exported + FUTURE_STEP);
+    assert_eq!(created(Table::Members, &bea), exported + 2.0 * FUTURE_STEP);
+    assert_eq!(created(Table::Members, &me), exported + 3.0 * FUTURE_STEP);
+    assert_eq!(created(Table::Docs, &docs), exported + 4.0 * FUTURE_STEP);
+    // Rows made before the export keep their times to the fraction.
+    assert_eq!(created(Table::Workspaces, &s.ws), 1793927223251.0);
+    let order: Vec<String> = store
+        .read(|r| {
+            let mut q = r.conn().prepare("select id from members order by created, id")?;
+            let ids = q.query_map([], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            Ok(ids)
+        })
+        .unwrap();
+    assert_eq!(&order[order.len() - 2..], [bea.clone(), me.clone()]);
+    // A row made here now sorts after them, at this computer's time, not in the rows' future.
+    let project = store
+        .write(|w| {
+            let id = w.insert(Table::Projects, json!({ "workspaceId": s.ws, "name": "New" }).as_object().unwrap().clone())?;
+            Ok(id)
+        })
+        .unwrap();
+    let new = created(Table::Projects, &project);
+    assert!(new > exported && new < (millis_now() + 60_000) as f64, "{new}");
+
+    // Every device that imports the file gives the same times.
+    let other = Temp::new("future-rows-2");
+    let again = other.store();
+    let copy = other.0.path().join("copy.jsonl.gz");
+    std::fs::copy(t.file(&lines), &copy).unwrap();
+    import(&again, &copy, "verify@atlas.test").unwrap();
+    let stamps = |store: &Store| -> Vec<(String, String, Option<Value>)> {
+        let rows = store.ops_since(0, 100_000).unwrap().0;
+        let mut rows: Vec<_> =
+            rows.into_iter().filter(|o| o.field == "_creationTime").map(|o| (o.id, o.hlc, o.value)).collect();
+        rows.retain(|(id, _, _)| id != &project);
+        rows
+    };
+    assert!(stamps(&again).iter().any(|(id, _, value)| id == &bea && value == &Some(json!(exported + 2.0 * FUTURE_STEP))));
+    assert_eq!(stamps(&store), stamps(&again));
 }
