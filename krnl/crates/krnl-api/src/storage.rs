@@ -143,6 +143,10 @@ pub fn link_expiry(now: u64) -> u64 {
 }
 
 // TS: hub/server/files.ts:23
+/// The policy every stored file is served with: an opaque origin, and nothing it may load or run. An image
+/// shown in place in an `<img>` is not affected (an image's own policy only governs it as a document).
+pub(crate) const STORED_FILE_CSP: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
+
 fn private_headers() -> [(HeaderName, &'static str); 3] {
     [
         (header::CACHE_CONTROL, "private, no-store"),
@@ -1116,6 +1120,10 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
     for (k, v) in private_headers() {
         headers.insert(k, axum::http::HeaderValue::from_static(v));
     }
+    // A stored file is someone's bytes, under whatever type they gave it, on the core's own origin. Should a
+    // browser or webview show one (an HTML or SVG file opened in a tab or the app's window) it is a sandboxed
+    // page with no scripts, styles, forms or requests of its own, never a page of the app.
+    headers.insert(header::CONTENT_SECURITY_POLICY, axum::http::HeaderValue::from_static(STORED_FILE_CSP));
     let values = [
         (header::CACHE_CONTROL, format!("private, max-age={cache_for}")),
         (header::ACCEPT_RANGES, "bytes".into()),
