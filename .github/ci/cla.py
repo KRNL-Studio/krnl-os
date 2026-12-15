@@ -213,11 +213,12 @@ def keep_comment(gh, number, body, create):
 
 def rerun_failed_check(gh, workflow, head_sha):
     runs = gh.get(f"/actions/workflows/{workflow}/runs?event=pull_request_target&head_sha={head_sha}&per_page=10")
-    for run in runs.get("workflow_runs", []):
-        # A cancelled run blocks the pull request as a failed one does.
-        if run.get("status") == "completed" and run.get("conclusion") in ("failure", "cancelled"):
-            gh.post(f"/actions/runs/{run['id']}/rerun")
-            return run["id"]
+    # Only the newest run decides what the pull request shows. A cancelled one blocks it as a failed one
+    # does; an older failure behind a newer pass needs nothing.
+    latest = next(iter(runs.get("workflow_runs", [])), None)
+    if latest and latest.get("status") == "completed" and latest.get("conclusion") in ("failure", "cancelled"):
+        gh.post(f"/actions/runs/{latest['id']}/rerun")
+        return latest["id"]
     return None
 
 

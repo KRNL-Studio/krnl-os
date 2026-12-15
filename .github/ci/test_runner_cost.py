@@ -169,7 +169,7 @@ class ForkPullRequestTests(unittest.TestCase):
         self.assertEqual(validate("cla.yml", cla), [])
         self.assertEqual(validate("pr.yml", cla), ["events outside the allowlist: issue_comment, pull_request_target",
                                                    "cla: runs-on is outside the allowlist"])
-        self.assertEqual(validate("cla.yml", cla.replace("[", "").replace("issue_comment", "workflow_run")),
+        self.assertEqual(validate("cla.yml", cla.replace("issue_comment", "workflow_run")),
                          ["events outside the allowlist: workflow_run"])
         # A second job, or the CLA job on another runner, would run with a write token on a fork's event.
         guarded = f"  build:\n    if: {GUARD}\n    runs-on: [self-hosted, linux, x64, krnl-2604]\n"

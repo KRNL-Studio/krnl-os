@@ -217,12 +217,20 @@ class ClaTests(unittest.TestCase):
         self.assertIn("Still to sign: bob", lines[-1])
         self.assertEqual(check(gh, opened())[0], 1)
 
-    def test_a_cancelled_check_is_run_again_once_everyone_has_signed(self):
-        gh = FakeGitHub(ALICE, [commit("a1", ALICE)], branch=False,
-                        runs=[{"id": 40, "status": "completed", "conclusion": "success"},
-                              {"id": 42, "status": "completed", "conclusion": "cancelled"}])
-        check(gh, commented(ALICE, SIGN))
-        self.assertEqual(gh.reruns, [42])
+    def test_only_the_newest_check_is_run_again_and_a_cancelled_one_counts(self):
+        # GitHub lists the newest run first.
+        for runs, reruns in (
+            ([{"id": 42, "status": "completed", "conclusion": "cancelled"},
+              {"id": 40, "status": "completed", "conclusion": "failure"}], [42]),
+            ([{"id": 43, "status": "completed", "conclusion": "success"},
+              {"id": 42, "status": "completed", "conclusion": "cancelled"}], []),
+            ([{"id": 44, "status": "in_progress", "conclusion": None},
+              {"id": 42, "status": "completed", "conclusion": "failure"}], []),
+        ):
+            with self.subTest(runs=runs):
+                gh = FakeGitHub(ALICE, [commit("a1", ALICE)], branch=False, runs=runs)
+                check(gh, commented(ALICE, SIGN))
+                self.assertEqual(gh.reruns, reruns)
 
     def test_closed_pull_request_is_not_checked(self):
         gh = FakeGitHub(ALICE, [commit("a1", ALICE)], branch=False)

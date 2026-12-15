@@ -1,9 +1,10 @@
 name: Fork PR checks
 
-# A pull request from a fork never runs on Boat or on our self-hosted runners: every job there is
-# skipped for one (check-runner-cost.py enforces the guard), and the self-hosted runners refuse one
-# themselves (.github/ci/runner/job-gate.sh), since a fork's pull request runs its own copy of these
-# files. Instead it gets these checks on a GitHub-hosted runner, with no secrets and a read-only
+# The jobs on Boat and on our self-hosted runners skip a pull request from a fork
+# (check-runner-cost.py enforces the guard). A fork's pull request runs its own copy of these files,
+# so the guard alone cannot stop a hostile one: the self-hosted runners also refuse one themselves
+# (.github/ci/runner/job-gate.sh), and the repository requires a maintainer's approval before a
+# fork's workflows run, which is all that keeps an edited workflow off Boat. Instead it gets these checks on a GitHub-hosted runner, with no secrets and a read-only
 # token. The test suites need Postgres and the runners' setup: a maintainer runs them by pushing the
 # reviewed branch to this repository (CONTRIBUTING.md). A private repository has no forks, so this
 # never runs there.

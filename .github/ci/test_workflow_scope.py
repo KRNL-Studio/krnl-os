@@ -1,3 +1,4 @@
+import json
 import re
 import runpy
 import subprocess
@@ -316,6 +317,18 @@ class WorkflowScopeTests(unittest.TestCase):
         setup = next(i for i, step in enumerate(steps) if "user-scopes.sh" in step.get("run", ""))
         tests = next(i for i, step in enumerate(steps) if "--project=app" in step.get("run", ""))
         self.assertLess(setup, tests)
+
+    def test_fork_checks_have_no_write_token_and_run_the_package_and_policy_checks(self):
+        workflow = read_workflow("fork-pr")
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        job = workflow["jobs"]["checks"]
+        self.assertEqual(job["steps"][0]["with"]["persist-credentials"], "false")
+        commands = "\n".join(step.get("run", "") for step in job["steps"])
+        self.assertIn("python3 -B .github/ci/check-runner-cost.py", commands)
+        self.assertIn("test_runner_cost.py", commands)
+        folders = [step.get("working-directory") for step in job["steps"] if "npm run check" in step.get("run", "")]
+        self.assertEqual(sorted(folders), ["packages/connectors", "packages/devmode"])
+        self.assertNotIn("secrets.", json.dumps(workflow))
 
     def test_smoke_keychain_fallback_runs_where_systemd_is_new_enough(self):
         jobs = read_workflow(SMOKE)["jobs"]

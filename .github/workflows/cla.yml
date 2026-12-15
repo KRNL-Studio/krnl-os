@@ -37,8 +37,9 @@ jobs:
     timeout-minutes: 5
     # One run at a time for each pull request. This sits on the job, not the workflow: a workflow's group
     # takes in every comment anywhere in the repository before `if` is read, and a newer run cancels a
-    # pending one, which lost signatures. Two pull requests signing at once is safe, because the
-    # signatures file is written against its last sha and retried.
+    # pending one. A pull request's own runs can still cancel each other when three arrive at once; a
+    # signature lost that way is recorded by signing again. Two pull requests signing at once is safe,
+    # because the signatures file is written against its last sha and retried.
     concurrency:
       group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
       cancel-in-progress: false

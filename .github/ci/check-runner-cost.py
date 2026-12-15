@@ -35,7 +35,8 @@ EVENTS = {"push", "pull_request", "schedule", "workflow_dispatch"}
 EXTRA_EVENTS = {"cla.yml": {"pull_request_target", "issue_comment"}}
 # A pull request from a fork must never reach a self-hosted runner or a paid Boat VM. The self-hosted
 # runners refuse one themselves (runner/job-gate.sh); this keeps the job from being sent at all, so it
-# shows as skipped. Boat has no such gate, so for Boat this guard is the only one.
+# shows as skipped. A fork runs its own copy of the workflows and could drop the guard, so the real
+# stop is the repository's approval of a fork's workflows; Boat has no gate of its own (AGENTS.md).
 SAME_REPO = "github.event.pull_request.head.repo.full_name == github.repository"
 FORK_ONLY = "github.event.pull_request.head.repo.full_name != github.repository"
 GUARD = f"github.event_name != 'pull_request' || {SAME_REPO}"
