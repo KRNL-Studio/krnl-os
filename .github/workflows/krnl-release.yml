@@ -340,12 +340,16 @@ jobs:
         working-directory: packages/connectors
         run: npm ci && npm run build
       # krnld for both halves, joined into one universal program, as Tauri names a universal
-      # app's externalBin. It ends up in Contents/MacOS beside the app (see the Linux job).
+      # app's externalBin. It ends up in Contents/MacOS beside the app (see the Linux job). Tauri
+      # builds the app once for each half first, and each of those builds looks for krnld named for
+      # its own half, so both halves go there too.
       - name: Build krnld for the app, for Apple silicon and Intel
         run: |
-          cargo build --release --locked -p krnld --target aarch64-apple-darwin
-          cargo build --release --locked -p krnld --target x86_64-apple-darwin
           mkdir -p crates/krnl-desktop/binaries
+          for half in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p krnld --target "$half"
+            cp "target/$half/release/krnld" "crates/krnl-desktop/binaries/krnld-$half"
+          done
           lipo -create -output crates/krnl-desktop/binaries/krnld-universal-apple-darwin \
             target/aarch64-apple-darwin/release/krnld target/x86_64-apple-darwin/release/krnld
       # One app holding both builds, so one download works on any Mac, and its update package (the
@@ -638,7 +642,8 @@ jobs:
           deb=$(ls packages/deb/*.deb)
           sudo apt-get install -y -q "./$deb"
           name=$(dpkg-deb -f "$deb" Package)
-          bin=$(dpkg -L "$name" | awk '/^\/usr\/bin\// && !found { print; found = 1 }')
+          # The app's program, not krnld, which the package holds beside it.
+          bin=$(dpkg -L "$name" | awk '/^\/usr\/bin\/[^\/]+$/ && $0 != "/usr/bin/krnld" && !found { print; found = 1 }')
           echo "installed $name; the app is $bin"
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
       - name: Find the AppImage

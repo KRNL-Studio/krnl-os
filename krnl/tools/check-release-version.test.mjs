@@ -42,15 +42,19 @@ test('the desktop release puts krnld beside the app, and signs it before the app
   for (const line of bundles) assert.match(line, /--config tauri\.krnld\.conf\.json/, line.trim());
   assert.match(body, /cargo build --release --locked -p krnld\n/);
   assert.match(body, /cp target\/release\/krnld "crates\/krnl-desktop\/binaries\/krnld-\$triple"/);
-  for (const target of ['aarch64-apple-darwin', 'x86_64-apple-darwin']) {
-    assert.match(body, new RegExp(`cargo build --release --locked -p krnld --target ${target}`));
-  }
+  // Tauri builds a universal app one half at a time, and each half's build looks for krnld named for that
+  // half, so the Mac job must leave all three: both halves and the universal program.
+  assert.match(body, /for half in aarch64-apple-darwin x86_64-apple-darwin; do\n\s*cargo build --release --locked -p krnld --target "\$half"\n\s*cp "target\/\$half\/release\/krnld" "crates\/krnl-desktop\/binaries\/krnld-\$half"/);
   assert.match(body, /lipo -create -output crates\/krnl-desktop\/binaries\/krnld-universal-apple-darwin/);
   const krnld = body.indexOf('--sign "$IDENTITY" "$app/Contents/MacOS/krnld"');
   const app = body.indexOf('--sign "$IDENTITY" "$app"\n');
   assert.ok(krnld > 0 && app > krnld, 'krnld is signed, then the app');
   assert.match(body, /bash tools\/verify-linux-krnld-packages\.sh /);
   assert.match(body, /krnld="\$app\/Contents\/MacOS\/krnld"/);
+  assert.match(body, /\[ "\$said" = "\$want" \] \|\| \{ echo "krnld says/, 'the Mac check compares krnld with the app');
+  // The .deb holds krnld in /usr/bin beside the app, so the launch check must not take whichever comes first.
+  const debBin = body.split('\n').find((line) => line.includes('bin=$(dpkg -L "$name"'));
+  assert.ok(debBin?.includes('$0 != "/usr/bin/krnld"'), debBin);
 });
 
 test('wrong, prefixed and prerelease tag versions fail', () => {

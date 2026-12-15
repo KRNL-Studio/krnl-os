@@ -104,15 +104,16 @@ it looks as it did before, and Connect a device is the way to run agents. `krnl-
 
 1. Each build job makes krnld in release mode before bundling: `cargo build --release --locked -p krnld` on
    Linux, and on the Mac for `aarch64-apple-darwin` and `x86_64-apple-darwin`, joined with `lipo -create` into
-   `krnld-universal-apple-darwin`, since the app is universal.
+   `krnld-universal-apple-darwin`, since the app is universal. Tauri builds a universal app one half at a
+   time, and each half's build looks for krnld named for that half, so the two halves go there too.
 2. It goes in `krnl/crates/krnl-desktop/binaries/krnld-<triple>` (Tauri's sidecar name, ignored by git), and
    the `tauri build` commands take `--config tauri.krnld.conf.json`. That file adds `"externalBin":
    ["binaries/krnld"]` and only the release build reads it, so a development build without the binaries still
    builds. The .deb and the AppImage hold it at `/usr/bin/krnld`, the app at `Contents/MacOS/krnld`.
 3. The sign and notarise job signs `Contents/MacOS/krnld` with the Developer ID and the hardened runtime, then
    the app as before. Notarisation refuses an app with an unsigned program inside it.
-4. The Linux build checks both packages with `krnl/tools/verify-linux-krnld-packages.sh`, and the Mac open
-   checks check the universal krnld: each says `krnld <the release's version>`.
+4. The Linux build checks both packages with `krnl/tools/verify-linux-krnld-packages.sh`. The Mac open
+   checks run the universal krnld in both halves. Each must say `krnld <the release's version>`.
    `krnl/tools/check-release-version.test.mjs` fails if a release bundling leaves any of this out.
 
 Connect a device shows `krnld pair <address> <code> && krnld service install --runner` first, for a Mac or Linux
