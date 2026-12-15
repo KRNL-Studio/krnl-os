@@ -46,8 +46,10 @@ KRNL OS 0.1.0 runs on:
 There is no Windows app yet.
 
 <!-- LAUNCH: confirm the 0.1.0 packages are published at KRNL-Studio/krnl-os-releases before this goes public. -->
-Download the packages from the
-[releases repository](https://github.com/KRNL-Studio/krnl-os-releases/releases). The app checks
+Packages are published in the
+[releases repository](https://github.com/KRNL-Studio/krnl-os-releases/releases). If its list is
+still empty, the first public build is still to come: [build from source](#build-from-source) until
+then. The app checks
 for a new version when it starts and every 12 hours. It installs one only when the package carries
 KRNL's release signature.
 
@@ -78,13 +80,16 @@ computer**) starts the runner, krnld, for you. For another machine, **Connect a 
 command to run there. [Agents](docs/guide/agents.md) has the details, what each machine needs, and
 how to connect any other MCP client.
 
+The first packages do not carry krnld yet. Until a release does, build it from source (see
+[Build from source](#build-from-source)); the app finds it there.
+
 <!-- LAUNCH: 0.1.0 packages do not carry krnld yet (PR 533 adds it) and krnld has no published release yet (PR 536 adds an install script). Check both before this goes public. -->
 
 ## Documentation
 
 - [User guide](docs/guide/README.md): getting started, workspaces and people, chat, issues,
   knowledge and databases, boards, agents, keyboard shortcuts.
-- [Your own server](docs/vps-setup.md) and [Fly.io](docs/fly.md).
+- [Your own server](docs/vps-setup.md).
 - [The runner, krnld](docs/krnld.md), and the [agent API](docs/agent-api.md) with every tool an
   agent can call.
 - [Dev mode](docs/devmode.md): turn a click on your own app into an issue an agent can pick up.
@@ -136,7 +141,8 @@ Contributions are welcome once you have signed the [contributor licence agreemen
 CLA check on your first pull request tells you how.
 
 The connectors (`packages/connectors/`) and the dev mode SDK (`packages/devmode/`) are under the
-[MIT License](packages/connectors/LICENSE), so you can build them into your own apps freely.
+MIT License ([connectors](packages/connectors/LICENSE), [dev mode SDK](packages/devmode/LICENSE)),
+so you can build them into your own apps freely.
 
 "KRNL OS" and "KRNL Studio" are trademarks. Neither licence lets you use them, apart from saying
 where the code came from.

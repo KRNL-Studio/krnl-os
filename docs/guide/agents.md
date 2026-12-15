@@ -19,7 +19,8 @@ subscription token. It only asks the tool on your machine to start.
 
 ### Get krnld
 
-- **With the desktop app:** builds that carry krnld start it for you (see below).
+- **With the desktop app:** builds that carry krnld start it for you (see below). The first
+  packages do not carry it yet, so until a release does, build it from source.
 - **From source:** `cd krnl && cargo build --release -p krnld` puts it in `krnl/target/release/`.
 - **On another machine over SSH:** `krnld install --ssh HOST` copies krnld there and installs it as a
   login service. The other machine must run the same system and processor as this one, unless you

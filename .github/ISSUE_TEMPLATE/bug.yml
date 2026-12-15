@@ -37,7 +37,7 @@ body:
     id: version
     attributes:
       label: Version
-      description: Shown in Settings, or the release you installed.
+      description: On a Mac, KRNL OS → About KRNL OS. Otherwise the release you installed.
   - type: textarea
     id: extra
     attributes:

@@ -24,7 +24,7 @@ backends while both exist.
 ## What you need
 
 - **Rust**: the version in `krnl/rust-toolchain.toml`. With rustup it is picked up on its own.
-- **Node.js 22**, or 22.13 or newer for the connectors.
+- **Node.js 22.13** or newer.
 - **Docker**, for the disposable Postgres the `hub/` tests use.
 - On Linux, the desktop app's system libraries:
 

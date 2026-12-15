@@ -1,6 +1,6 @@
 # Code of conduct
 
-KRNL OS is built in the open, and everyone who takes part should feel welcome to.
+KRNL OS is built in public, and everyone who takes part should feel welcome to.
 
 ## What we expect
 

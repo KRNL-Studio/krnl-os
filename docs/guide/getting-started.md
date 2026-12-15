@@ -7,7 +7,8 @@ Windows app yet.
 
 <!-- LAUNCH: confirm the 0.1.0 packages are published at KRNL-Studio/krnl-os-releases. -->
 Download the package for your computer from the
-[releases repository](https://github.com/KRNL-Studio/krnl-os-releases/releases):
+[releases repository](https://github.com/KRNL-Studio/krnl-os-releases/releases). If its list is
+still empty, the first public build is still to come.
 
 - **macOS:** the `.dmg`. Open it and drag KRNL OS to Applications. It is signed and notarised, so
   macOS opens it without a warning.

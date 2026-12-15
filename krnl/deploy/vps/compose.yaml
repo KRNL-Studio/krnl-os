@@ -2,7 +2,7 @@
 #
 # setup.sh copies this file into the server's directory (/srv/krnl by default) and writes beside it:
 #   .env       KRNL_IMAGE and KRNL_DOMAIN, which this file reads. Nothing secret
-#   krnl.env   the database key, the sign-in tokens and the admin token (mode 0600). Keep a copy in VaultOS
+#   krnl.env   the database key, the sign-in tokens and the admin token (mode 0600). Keep a copy in a password manager
 #   data/      the workspace: /data/krnl.db in the container
 #
 # Both services use the host's network. The core listens on 127.0.0.1 only, so nothing but Caddy on the same

@@ -50,6 +50,6 @@ running app, says what is wrong, and it becomes an issue with the element, two s
 led up to it, so an agent can pick it up. Numbered pins on the page show what is already reported.
 
 Set it up from the project's **Settings → Tools**: **Add a site** with its addresses, then add the
-script it gives you to the app's pages. In the app, **Alt+Shift+P** (Option+Shift+P on a Mac)
-starts a pin. [Dev mode](../devmode.md) has the details, including testing as another user with the
-MIT-licensed `@krnl/devmode` package.
+script it gives you to the app's pages. In the app, **Alt+Shift+K** (Option+Shift+K on a Mac)
+opens dev mode, and then **Alt+Shift+P** starts a pin. [Dev mode](../devmode.md) has the details,
+including testing as another user with the MIT-licensed dev mode SDK (`packages/devmode/`).
