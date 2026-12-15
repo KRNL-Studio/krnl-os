@@ -8,6 +8,7 @@ mod gateway;
 mod health;
 mod invites;
 mod lifecycle;
+mod onboarding;
 mod ops;
 pub mod policy;
 pub mod providers;
@@ -921,6 +922,7 @@ async fn dashboard(
             .await,
     )?;
     let csrf = state.csrf_token(&digest);
+    let getting_started = onboarding::section(&workspaces, invited);
     let has_older = workspaces.len() > db::WORKSPACE_PAGE_SIZE;
     workspaces.truncate(db::WORKSPACE_PAGE_SIZE);
     let mut navigation = String::new();
@@ -978,7 +980,7 @@ async fn dashboard(
     };
     let devices = device::section(&devices, &csrf);
     Ok(page(&format!(
-        r#"<h1>Your workspaces</h1>{workspaces}{navigation}{reservation}{devices}
+        r#"<h1>Your workspaces</h1>{getting_started}{workspaces}{navigation}{reservation}{devices}
 <form action="/logout" method="post">
 <input type="hidden" name="csrf_token" value="{csrf}">
 <button type="submit">Sign out</button>
