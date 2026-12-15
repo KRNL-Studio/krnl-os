@@ -79,7 +79,7 @@ export function ProjectSettings() {
         actions={key === 'members' && admin && !local ? <Toolbar action={{ label: 'Invite', icon: UserPlus, onClick: () => setInviting(true) }} /> : undefined}
       />
       <SettingsFrame title={current.label} nav={<SettingsNav tabs={tabs} current={key} hrefOf={hrefOf} label="Project settings sections" />}>
-        {key === 'general' && <General project={project} canManage={admin || entry.perms.issues === 'edit'} />}
+        {key === 'general' && <General key={project._id} project={project} canManage={admin || entry.perms.issues === 'edit'} />}
         {key === 'tools' && <Tools projectId={project._id} root={root} />}
         {key === 'rules' && <ProjectRulesTab projectId={project._id} name={project.name} />}
         {key === 'members' && <Members projectId={project._id} />}

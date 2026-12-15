@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { ChevronRight, CircleHelp, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
@@ -299,6 +299,14 @@ export function AutosaveInput({
   }, [value]);
   // An edit left while a save is still on its way, saved once that one finishes rather than dropped.
   const queued = useRef<string | null>(null);
+  // The value on its way to the server, which Escape goes back to while it is.
+  const sending = useRef<string | null>(null);
+  // The latest props. A queued edit was typed against what the field shows now, so it saves with today's onSave,
+  // not the one from the render that started the first save (another project's, if the page moved on).
+  const latest = useRef({ value, onSave, required });
+  useLayoutEffect(() => {
+    latest.current = { value, onSave, required };
+  });
   // A new value from the server shows unless someone is typing. A save keeps what was typed until the server's copy
   // arrives, so the field never flicks back to the old value in between.
   const [given, setGiven] = useState(value);
@@ -311,14 +319,17 @@ export function AutosaveInput({
       queued.current = next;
       return;
     }
-    if (next === base.current || (required && !next)) return setDraft(base.current);
+    const { value: from, onSave: send, required: needed } = latest.current;
+    if (next === base.current || (needed && !next)) return setDraft(base.current);
     busy.current = true;
+    sending.current = next;
     setDraft(next);
     try {
       // `false` is a save the person called off (a confirm they declined): put the value back, say nothing.
-      if ((await onSave(next)) === false) setDraft(base.current);
+      if ((await send(next)) === false) setDraft(base.current);
       else {
-        base.current = next;
+        // Only while the field still shows what it saved to: a new value from the server meanwhile is the base now.
+        if (latest.current.value === from) base.current = next;
         flash();
       }
     } catch (e) {
@@ -326,6 +337,7 @@ export function AutosaveInput({
       toast.error(errorText(e));
     } finally {
       busy.current = false;
+      sending.current = null;
       const later = queued.current;
       queued.current = null;
       if (later !== null) void save(later);
@@ -357,7 +369,8 @@ export function AutosaveInput({
             e.preventDefault();
             e.stopPropagation();
             setEditing(false);
-            setDraft(value);
+            // Back to what the server holds, or to the save still on its way, so leaving the field saves nothing new.
+            setDraft(sending.current ?? base.current);
           }
         }}
         className={cn('pr-14', inputClassName)}

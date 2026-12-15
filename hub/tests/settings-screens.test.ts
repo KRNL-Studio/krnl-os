@@ -217,6 +217,47 @@ test('an edit made while a save is on its way is saved after it, not dropped', a
   expect(field().value).toBe('Second');
 });
 
+test('Escape while a save is on its way goes back to that save, and leaving then saves nothing more', async () => {
+  let finish = () => {};
+  const onSave = vi.fn((next: string) =>
+    next === 'First' ? new Promise<void>((done) => (finish = done)) : Promise.resolve(),
+  );
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Old', onSave, 'aria-label': 'Name' })),
+  );
+  await type('First');
+  await key('Enter');
+  await type('Typo');
+  await key('Escape');
+  expect(field().value).toBe('First');
+  await key('Enter');
+  await act(async () => finish());
+  // Before, Escape showed "Old", and that was queued and saved over "First" once it landed.
+  expect(onSave.mock.calls).toEqual([['First']]);
+  expect(field().value).toBe('First');
+});
+
+test('an edit queued after the field moved to another project saves to that project', async () => {
+  // Project settings can go from one project to another without a new field (the command menu does).
+  let finish = () => {};
+  const saveA = vi.fn((_: string) => new Promise<void>((done) => (finish = done)));
+  const saveB = vi.fn(async (_: string) => {});
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Alpha', 'onSave': saveA, 'aria-label': 'Name' })),
+  );
+  await type('Alpha two');
+  await key('Enter');
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Beta', 'onSave': saveB, 'aria-label': 'Name' })),
+  );
+  await type('Beta two');
+  await key('Enter');
+  await act(async () => finish());
+  expect(saveA.mock.calls).toEqual([['Alpha two']]);
+  expect(saveB.mock.calls).toEqual([['Beta two']]);
+  expect(field().value).toBe('Beta two');
+});
+
 test('an empty required field is not saved', async () => {
   const onSave = vi.fn(async () => {});
   await act(() =>
