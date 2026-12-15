@@ -49,8 +49,11 @@ and adding one needs the coordinator's OK.
   that a pull request can start carries
   `if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository`
   (or a condition the policy can show is false for a fork), and `check-runner-cost.py` fails
-  without it. The self-hosted runners also refuse one themselves (`.github/ci/runner/job-gate.sh`).
-  A fork's pull request gets `fork-pr.yml` on GitHub's runners instead. Only `cla.yml` may use
+  without it. A fork's pull request runs its own copy of the workflows and could drop that guard,
+  so the self-hosted runners also refuse one themselves (`.github/ci/runner/job-gate.sh`), and the
+  repository requires a maintainer's approval before a fork's workflows run. Boat has no gate of
+  its own, so never approve a fork's run that changes anything under `.github/`. A fork's pull request
+  gets `fork-pr.yml` on GitHub's runners instead. Only `cla.yml` may use
   `pull_request_target` or `issue_comment`, and it must never check out the pull request's code.
 - `.github/ci/check-runner-cost.py` holds the runner allowlist. Ask before adding a runner, a
   larger Boat size (`boat-large` and up), Boat in another workflow, dispatching a Mac or
