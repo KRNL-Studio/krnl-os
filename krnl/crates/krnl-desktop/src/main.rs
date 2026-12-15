@@ -225,7 +225,7 @@ impl Windows {
         };
         builder
             .initialization_script(&script)
-            .initialization_script(navigation::link_script(&self.origin))
+            .initialization_script(navigation::link_script(&self.origin, &navigation::click_key(&self.token)))
             // The window stays on the core. A link elsewhere is not followed inside it, so no other
             // site ever runs where the launch token is.
             .on_navigation(move |url| {
@@ -242,13 +242,20 @@ impl Windows {
             // A link that opens in a new tab, or `window.open`. Another site opens in the system
             // browser and a page of the core in another window. This window stays where it is.
             .on_new_window(move |url, _| {
-                match navigation::new_window(url.as_str(), &windows.origin) {
+                match navigation::new_window(url.as_str(), &windows.origin, &navigation::click_key(&windows.token)) {
                     navigation::NewWindow::App => windows.open_later(&opener, url),
                     navigation::NewWindow::Browser(url) => {
                         if open_in_browser(&url) {
                             tracing::info!("opened a link in the system browser");
                         } else {
                             tracing::warn!("could not open a link in the system browser");
+                        }
+                    }
+                    navigation::NewWindow::System(link) => {
+                        if open_in_system(&link) {
+                            tracing::info!("opened an email or phone link in the system");
+                        } else {
+                            tracing::warn!("could not open an email or phone link in the system");
                         }
                     }
                     navigation::NewWindow::Refused => tracing::info!("refused a new window that is not a web page"),
@@ -548,9 +555,17 @@ fn open_github_browser(url: &str) -> bool {
 /// Open a web address in the system browser. Only an http or https address comes here
 /// (navigation.rs), so the command never reads it as one of its options.
 fn open_in_browser(url: &str) -> bool {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return false;
-    }
+    (url.starts_with("https://") || url.starts_with("http://")) && system_opens(url)
+}
+
+/// Open an email or phone link in the system's mail or phone app. Only a `mailto:` or `tel:` link the person
+/// clicked comes here (navigation.rs), so the command never reads it as one of its options.
+fn open_in_system(link: &str) -> bool {
+    (link.starts_with("mailto:") || link.starts_with("tel:")) && system_opens(link)
+}
+
+/// Hand `url` to the system's opener. Callers check it starts with its scheme.
+fn system_opens(url: &str) -> bool {
     #[cfg(target_os = "macos")]
     let command = std::process::Command::new("/usr/bin/open").arg(url).status();
     #[cfg(target_os = "linux")]
