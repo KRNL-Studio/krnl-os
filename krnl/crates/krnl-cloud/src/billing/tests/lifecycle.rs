@@ -468,6 +468,7 @@ async fn confirmed_deletion_revokes_access_and_resumes_from_the_durable_journal(
                 c,
                 digest,
                 crate::db::InviteSource::Provided(invite),
+                crate::db::Admission::Invite,
                 crate::db::NewWorkspace {
                     display_name: "Reused".into(),
                     slug: "hello".into(),

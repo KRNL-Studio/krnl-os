@@ -66,6 +66,7 @@ Not secrets. They change only in a commit.
 | `KRNL_CLOUD_FLY_GATEWAY_NETWORK` | placeholder | The control plane app's own private network name |
 | `KRNL_CLOUD_DODO_MODE` | commented out | `live` once billing is set up. Unset keeps billing and the worker off |
 | `KRNL_CLOUD_RESEND_FROM` | unset | Optional sender. Defaults to `KRNL Cloud <support@krnl.studio>` |
+| `KRNL_CLOUD_SIGNUP` | unset | `open` lets anyone with a verified email reserve a workspace. Unset or `invite` keeps sign-up invite-only |
 
 The image sets `KRNL_CLOUD_DB_PATH` and `KRNL_CLOUD_LISTEN` to the same values.
 

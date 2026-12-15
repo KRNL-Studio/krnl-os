@@ -73,6 +73,14 @@ privately with the recipient. Invites expire after 14 days by default. The recip
 the link, signs in to WorkOS with the invited email verified, and submits the dashboard's
 reservation form. A successful reservation uses the invite once.
 
+Sign-up is invite-only unless `KRNL_CLOUD_SIGNUP=open`. With it open, anyone who signs in with a
+verified email can reserve a workspace without an invite, and the signed-out page offers
+"Create an account". A valid invite still works and is still used up. The usual limits hold: 10
+attempts a minute per owner, 60 a minute in all, three unpaid holds per owner, and one free trial
+per owner. Open sign-up adds one more: at most 200 unpaid holds made without an invite at once,
+across all owners, so nobody can sit on slugs with many accounts. Past it, the form answers
+"try again in an hour". Any other value of `KRNL_CLOUD_SIGNUP` stops the service at start.
+
 `POST /workspaces` accepts `display_name`, `slug`, `plan` (`solo` or `team`) and `seats`.
 JSON callers POST with the session cookie and the dashboard's hidden `csrf_token` value in the
 `X-CSRF-Token` header. They can supply an `invite` string with the secret from the link fragment
