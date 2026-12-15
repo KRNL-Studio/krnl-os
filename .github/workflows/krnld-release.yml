@@ -416,6 +416,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # So the test runs install.sh's signature check too, which it skips without minisign.
+      - name: Install minisign
+        run: command -v minisign > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q minisign; }
       - name: Release files test
         run: krnl/tools/release-files-test.sh "$RUNNER_TEMP/release-files"
 

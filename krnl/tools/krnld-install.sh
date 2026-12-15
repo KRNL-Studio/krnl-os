@@ -30,7 +30,7 @@ fetch() { # NAME: into $work/NAME
   if [ -n "${KRNLD_INSTALL_FROM:-}" ]; then
     cp "$KRNLD_INSTALL_FROM/$1" "$work/$1" 2>/dev/null || die "$KRNLD_INSTALL_FROM has no $1"
   elif command -v curl > /dev/null 2>&1; then
-    curl -fsSL --proto '=https' --tlsv1.2 -o "$work/$1" "$BASE/$1" || die "could not download $BASE/$1"
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$work/$1" "$BASE/$1" || die "could not download $BASE/$1"
   elif command -v wget > /dev/null 2>&1; then
     wget -q --https-only -O "$work/$1" "$BASE/$1" || die "could not download $BASE/$1"
   else
@@ -60,7 +60,8 @@ main() {
   dir=${KRNLD_INSTALL_DIR:-$HOME/.local/bin}
   name="krnld-$VERSION-$target.tar.gz"
   work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
+  new=
+  trap 'rm -rf "$work"; if [ -n "$new" ]; then rm -f "$new"; fi' EXIT
   trap 'exit 1' HUP INT TERM
 
   echo "Downloading krnld $VERSION for $target"
@@ -77,7 +78,7 @@ main() {
       die "$name is not signed by KRNL's release key ($said). Nothing was installed."
     # The signed comment's tab-separated fields name the file and the version it was signed for.
     fields=$(sed -n 's/^trusted comment: //p' "$work/minisig" | tr '\t' '\n')
-    printf '%s\n' "$fields" | grep -qx "file:$name" && printf '%s\n' "$fields" | grep -qx "version:$VERSION" ||
+    printf '%s\n' "$fields" | grep -qxF "file:$name" && printf '%s\n' "$fields" | grep -qxF "version:$VERSION" ||
       die "$name's signature is not for $name at version $VERSION. Nothing was installed."
     echo "Checked: SHA-256, and signed by KRNL's release key for $VERSION"
   else
@@ -86,14 +87,16 @@ main() {
 
   mkdir "$work/out"
   tar -xzf "$work/$name" -C "$work/out" krnld || die "$name holds no krnld"
-  chmod 755 "$work/out/krnld"
-  said=$("$work/out/krnld" version < /dev/null 2>&1) || die "the downloaded krnld would not run: $said"
+  # krnld is run from the folder it goes in, not from the temporary folder, which many Linux servers
+  # mount noexec. Under a name of its own until it has said its version, then renamed in the same
+  # folder, so a running krnld or a second install never sees half a file.
+  mkdir -p "$dir" || die "could not make $dir"
+  new=$(mktemp "$dir/.krnld.XXXXXX") || die "could not write in $dir"
+  cp "$work/out/krnld" "$new" && chmod 755 "$new" || die "could not write in $dir"
+  said=$("$new" version < /dev/null 2>&1) || die "the downloaded krnld would not run: $said. Nothing was installed."
   [ "$said" = "krnld $VERSION" ] || die "the downloaded krnld says \"$said\", not \"krnld $VERSION\". Nothing was installed."
-
-  mkdir -p "$dir"
-  # A rename in the same folder, so a running krnld or a second install never sees half a file.
-  cp "$work/out/krnld" "$dir/.krnld.new"
-  mv -f "$dir/.krnld.new" "$dir/krnld"
+  mv -f "$new" "$dir/krnld" || die "could not put krnld in $dir"
+  new=
   echo "Installed $said at $dir/krnld"
 
   case ":$PATH:" in

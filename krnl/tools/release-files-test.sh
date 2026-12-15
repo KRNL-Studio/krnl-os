@@ -170,9 +170,9 @@ fi
 # 4. The install script, from krnld's laid-out files, on this machine (Linux or a Mac, either arch).
 rm -rf "$work/out"
 assets "$work/good" > /dev/null
-install_krnld() { # FROM [PATH]: install from FROM into $work/bin, the script read from stdin as `curl | sh` does,
-  # with what it says in $work/install.txt
-  KRNLD_INSTALL_FROM=$1 KRNLD_INSTALL_DIR="$work/bin" PATH=${2:-$PATH} sh < "$work/out/install.sh" > "$work/install.txt" 2>&1
+install_krnld() { # FROM [PATH]: install from FROM, with FROM's own install.sh, into $work/bin, the script read
+  # from stdin as `curl | sh` does, with what it says in $work/install.txt
+  KRNLD_INSTALL_FROM=$1 KRNLD_INSTALL_DIR="$work/bin" PATH=${2:-$PATH} sh < "$1/install.sh" > "$work/install.txt" 2>&1
 }
 # A PATH with this machine's tools but no minisign, taken from the system folders rather than PATH,
 # which can hold wrappers.
@@ -200,10 +200,12 @@ if command -v minisign > /dev/null 2>&1; then
   elif grep -qF "signature is not for" "$work/install.txt"; then pass "install.sh refuses a signature for another version"
   else cat "$work/install.txt" >&2; fail "install.sh with a signature for another version"
   fi
+elif [ -n "${CI:-}" ]; then
+  fail "install.sh's signature check: minisign is not installed, and CI must run it (krnld-release.yml installs it)"
 else
   echo "skip  install.sh's signature check: minisign is not installed here"
 fi
-rm -rf "$work/bin"
+rm -rf "${work:?}/bin"
 if install_krnld "$work/out" "$work/no-minisign" && grep -qF "Checked: SHA-256 (install minisign" "$work/install.txt" \
   && [ "$("$work/bin/krnld" version)" = "krnld $version" ]; then pass "install.sh without minisign installs krnld, its SHA-256 checked"
 else cat "$work/install.txt" >&2; fail "install.sh without minisign"
@@ -214,6 +216,34 @@ printf 'old krnld' > "$work/bin/krnld"
 if install_krnld "$work/changed" "$work/no-minisign"; then fail "install.sh with a changed archive: installed"
 elif grep -qF "is not the file this release published" "$work/install.txt" && [ "$(cat "$work/bin/krnld")" = 'old krnld' ]; then pass "install.sh refuses a changed archive and leaves the installed krnld"
 else cat "$work/install.txt" >&2; fail "install.sh with a changed archive"
+fi
+
+# krnld is run, to check its version, from the folder it goes in: never from the temporary folder,
+# which many Linux servers mount noexec. One that will not run is not left there, and the krnld
+# already installed stays.
+mkdir -p "$work/where" "$work/tmp"
+for t in "${targets[@]}"; do
+  extra="; echo \"\$0\" >> '$work/ran-from'" pack "$work/where/krnld-$version-$t.tar.gz" krnld
+  sign pinned "$version" "$work/where/krnld-$version-$t.tar.gz"
+done
+rm -rf "${work:?}/out" "${work:?}/bin"
+assets "$work/where" > /dev/null && mv "$work/out" "$work/where-out"
+if TMPDIR="$work/tmp" install_krnld "$work/where-out" "$work/no-minisign" && ran=$(head -n 1 "$work/ran-from") &&
+  [ "$(dirname "$ran")" = "$work/bin" ] && [ "$(ls -A "$work/bin")" = krnld ]; then pass "install.sh runs krnld from the folder it goes in, not TMPDIR"
+else cat "$work/install.txt" "$work/ran-from" >&2; fail "install.sh runs krnld from the folder it goes in (it ran ${ran:-nothing})"
+fi
+mkdir -p "$work/broken"
+for t in "${targets[@]}"; do
+  extra="; exit 3" pack "$work/broken/krnld-$version-$t.tar.gz" krnld
+  sign pinned "$version" "$work/broken/krnld-$version-$t.tar.gz"
+done
+rm -rf "$work/out"
+assets "$work/broken" > /dev/null && mv "$work/out" "$work/broken-out"
+printf 'old krnld' > "$work/bin/krnld"
+if install_krnld "$work/broken-out" "$work/no-minisign"; then fail "install.sh with a krnld that will not run: installed"
+elif grep -qF "would not run" "$work/install.txt" && [ "$(cat "$work/bin/krnld")" = 'old krnld' ] && [ "$(ls -A "$work/bin")" = krnld ]; then
+  pass "install.sh refuses a krnld that will not run, leaves nothing of it and keeps the installed krnld"
+else cat "$work/install.txt" >&2; ls -A "$work/bin" >&2; fail "install.sh with a krnld that will not run"
 fi
 
 [ "$failures" = 0 ] || { echo "$failures failed" >&2; exit 1; }

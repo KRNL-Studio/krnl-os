@@ -140,8 +140,10 @@ The script:
 3. if `minisign` is installed, also checks the archive's `.sig` against KRNL's release key (`0D5AD7D70F58B556`)
    and that the signature names this archive and version, and refuses it otherwise. Without minisign it says it
    checked the SHA-256 only;
-4. runs the new krnld and checks it says `krnld <version>`, then puts it in `~/.local/bin` (or
-   `KRNLD_INSTALL_DIR`), replacing any krnld there only once all of this has passed;
+4. copies the new krnld into `~/.local/bin` (or `KRNLD_INSTALL_DIR`) under a temporary name, runs it there
+   (not from the temporary folder, which many Linux servers mount noexec) and checks it says
+   `krnld <version>`. Only then does it rename it to `krnld`, replacing any krnld there. One that fails is
+   removed;
 5. prints the next step: `krnld pair <address> <code> && krnld service install --runner`.
 
 `KRNLD_INSTALL_FROM=<folder>` installs from a folder holding the release's files instead of downloading, which
