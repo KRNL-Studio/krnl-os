@@ -12,6 +12,7 @@ use crate::providers::Error;
 use crate::provisioning::{core::VerifiedBackup, journal::Lease, Worker};
 
 pub(crate) mod export;
+pub(crate) mod manage;
 pub(crate) mod removal;
 
 const RETENTION: i64 = SUSPENDED_DATA_RETENTION_DAYS as i64 * 86_400;

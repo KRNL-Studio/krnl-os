@@ -1504,3 +1504,52 @@ fn freshness_checks_signed_auth_time() {
     assert!(require_fresh_sign_in(Some(1001), 1000, window).is_err());
     assert!(require_fresh_sign_in(None, 1000, window).is_err());
 }
+
+#[tokio::test]
+async fn the_owner_gets_export_and_delete_buttons_for_their_own_workspace_only() {
+    let h = Harness::new();
+    let alice = h.signin("user_alice").await;
+    let bob = h.signin("user_bob").await;
+    let page = h.dashboard(&alice).await;
+    let workspace = create(&h, &alice, csrf(&page), solo("<Alice & co>", "alice-data")).await;
+    let id = workspace["id"].as_str().unwrap();
+    let path = format!("/workspaces/{id}/manage");
+    assert!(h.dashboard(&alice).await.contains(&format!(r#"<a href="{path}">Export or delete</a>"#)));
+
+    let response = h.request(get_request(&path, Some(&alice))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let csp = response.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_owned();
+    assert!(
+        csp.contains("script-src 'self'") && csp.contains("connect-src 'self'") && csp.contains("form-action 'none'")
+    );
+    assert!(!csp.contains("unsafe"));
+    let html = read_body(response).await;
+    assert!(html.contains("&lt;Alice &amp; co&gt;") && !html.contains("<Alice"));
+    assert!(html.contains("<code>alice-data</code>"));
+    assert!(html.contains(&format!(r#"data-workspace="{id}""#)));
+    let token = html.split_once(r#"data-csrf=""#).unwrap().1.split('"').next().unwrap();
+    assert_eq!(token, csrf(&h.dashboard(&alice).await));
+    assert!(html.contains(r#"<script src="/workspace-manage.js" defer></script>"#));
+
+    // Someone else's workspace, or no session, gets nothing about it.
+    let foreign = h.request(get_request(&path, Some(&bob))).await;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    assert!(!read_body(foreign).await.contains("alice-data"));
+    let signed_out = h.request(get_request(&path, None)).await;
+    assert_eq!(signed_out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(signed_out.headers()[header::LOCATION], "/login");
+    let missing = format!("/workspaces/{}/manage", Uuid::new_v4());
+    assert_eq!(h.request(get_request(&missing, Some(&alice))).await.status(), StatusCode::NOT_FOUND);
+
+    // The script calls the endpoints that keep the checks, with the CSRF header they require.
+    let script = h.request(get_request("/workspace-manage.js", None)).await;
+    assert_eq!(script.status(), StatusCode::OK);
+    assert_eq!(script.headers()[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+    let script = read_body(script).await;
+    for needed in
+        ["'X-CSRF-Token': csrf", "post('/export')", "post('/delete', { confirm_slug: confirmSlug })", "/reauth"]
+    {
+        assert!(script.contains(needed), "{needed}");
+    }
+    assert!(!script.contains("innerHTML"));
+}
