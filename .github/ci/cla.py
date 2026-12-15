@@ -214,14 +214,18 @@ def keep_comment(gh, number, body, create):
 def rerun_failed_check(gh, workflow, head_sha):
     runs = gh.get(f"/actions/workflows/{workflow}/runs?event=pull_request_target&head_sha={head_sha}&per_page=10")
     for run in runs.get("workflow_runs", []):
-        if run.get("status") == "completed" and run.get("conclusion") == "failure":
+        # A cancelled run blocks the pull request as a failed one does.
+        if run.get("status") == "completed" and run.get("conclusion") in ("failure", "cancelled"):
             gh.post(f"/actions/runs/{run['id']}/rerun")
             return run["id"]
     return None
 
 
 def run(event_name, event, gh, config, out=print):
-    """Return 0 when everyone has signed, 1 when someone still has to."""
+    """Return 1 when someone still has to sign on the pull request's own check, else 0.
+
+    A comment's run belongs to the default branch's latest commit, not to the pull request, so it never
+    fails: the pull request's own check is what stays red until everyone has signed."""
     if event_name == "pull_request_target":
         number = event["pull_request"]["number"]
         comment = None
@@ -264,7 +268,7 @@ def run(event_name, event, gh, config, out=print):
 
     if missing or unlinked:
         out(f"Still to sign: {', '.join(missing) or 'none'}. Commits with no linked account: {len(unlinked)}.")
-        return 1
+        return 0 if comment else 1
     out("Everyone has signed.")
     if comment and (signed_now or is_recheck(comment.get("body"))):
         rerun = rerun_failed_check(gh, config["workflow"], pull["head"]["sha"])

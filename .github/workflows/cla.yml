@@ -22,11 +22,6 @@ permissions:
   contents: write # the signatures file, on its own branch (never main)
   pull-requests: write # the comment that says who still has to sign
 
-# One run at a time, so two people signing at once do not both rewrite the signatures file.
-concurrency:
-  group: cla
-  cancel-in-progress: false
-
 jobs:
   cla:
     if: >-
@@ -40,6 +35,13 @@ jobs:
           || github.event.comment.body == 'recheck'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # One run at a time for each pull request. This sits on the job, not the workflow: a workflow's group
+    # takes in every comment anywhere in the repository before `if` is read, and a newer run cancels a
+    # pending one, which lost signatures. Two pull requests signing at once is safe, because the
+    # signatures file is written against its last sha and retried.
+    concurrency:
+      group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:

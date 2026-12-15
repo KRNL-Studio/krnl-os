@@ -202,6 +202,28 @@ class ClaTests(unittest.TestCase):
         self.assertEqual(gh.signed(), ["alice"])
         self.assertEqual(len(gh.comments), 1)
 
+    def test_a_comment_signs_only_for_its_own_author(self):
+        # Bob cannot sign for Alice by commenting on her pull request: only Bob is recorded.
+        gh = FakeGitHub(ALICE, [commit("a1", ALICE)], branch=False)
+        check(gh, commented(BOB, SIGN))
+        self.assertEqual(gh.signed(), ["bob"])
+        self.assertEqual(check(gh, opened())[0], 1)
+        self.assertIn("@alice", gh.comments[0]["body"])
+
+    def test_a_comment_run_never_fails_on_the_default_branch(self):
+        gh = FakeGitHub(ALICE, [commit("a1", ALICE), commit("b1", BOB)], branch=False)
+        code, lines = check(gh, commented(ALICE, SIGN))
+        self.assertEqual(code, 0)
+        self.assertIn("Still to sign: bob", lines[-1])
+        self.assertEqual(check(gh, opened())[0], 1)
+
+    def test_a_cancelled_check_is_run_again_once_everyone_has_signed(self):
+        gh = FakeGitHub(ALICE, [commit("a1", ALICE)], branch=False,
+                        runs=[{"id": 40, "status": "completed", "conclusion": "success"},
+                              {"id": 42, "status": "completed", "conclusion": "cancelled"}])
+        check(gh, commented(ALICE, SIGN))
+        self.assertEqual(gh.reruns, [42])
+
     def test_closed_pull_request_is_not_checked(self):
         gh = FakeGitHub(ALICE, [commit("a1", ALICE)], branch=False)
         gh.pull["state"] = "closed"
@@ -225,6 +247,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("ref", checkout["with"])
         self.assertEqual(checkout["with"]["persist-credentials"], "false")
         self.assertEqual([step.get("run") for step in steps[1:]], ["python3 -I -B .github/ci/cla.py"])
+
+    def test_only_runs_that_do_something_queue_and_only_per_pull_request(self):
+        self.assertNotIn("concurrency", self.workflow)
+        concurrency = self.workflow["jobs"]["cla"]["concurrency"]
+        self.assertEqual(concurrency["group"],
+                         "cla-${{ github.event.pull_request.number || github.event.issue.number }}")
+        self.assertEqual(concurrency["cancel-in-progress"], "false")
 
     def test_allowlist_matches_the_job_gate(self):
         job = self.workflow["jobs"]["cla"]
