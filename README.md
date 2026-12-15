@@ -129,7 +129,8 @@ KRNL OS is source available under the [PolyForm Noncommercial License 1.0.0](LIC
 (`PolyForm-Noncommercial-1.0.0`). It is not open source. You may read, run, change and share the
 code free of charge for any noncommercial purpose: personal use, study, research, hobby projects,
 and use by charities, schools, public research bodies and government. Any commercial use needs a
-commercial licence. The licensor is Rohit Goyal (KRNL Studio). Write to team@krnl.studio.
+commercial licence, which the licensor, Rohit Goyal (KRNL Studio), sells. To ask for one, write to
+team@krnl.studio.
 
 Contributions are welcome once you have signed the [contributor licence agreement](CLA.md). The
 CLA check on your first pull request tells you how.

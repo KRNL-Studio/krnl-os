@@ -105,32 +105,26 @@ public issue.
 Work on a branch and open a pull request against `main`. Keep it to one change, and say in the
 description what it changes for people and how you checked it.
 
-<!-- LAUNCH: PR 537 replaces the licence paragraph at the end of this file with the PolyForm
-Noncommercial licence and the contributor licence agreement (CLA.md). Keep the next paragraph and
-everything below it as they are until that is decided, so 537 still merges cleanly. -->
-
-Include a short description of the change, how you checked its behavior, and
-screenshots for visible UI changes. Add focused tests for new backend behavior
-and bug fixes. PRs should target `main`.
-
 ## CI for pull requests from forks
 
-Our full CI runs on our own machines, and a pull request from a fork never runs
-there. A fork's pull request gets a smaller set of checks on GitHub's runners
-(`.github/workflows/fork-pr.yml`): lint, type checks and builds, but not the test
-suites. Once a maintainer has read the change, they push it to a branch in this
-repository and open a pull request from that branch, which runs the full CI.
+Our full CI runs on paid VMs and on our own machines, and a pull request from a fork never
+reaches either. A fork's pull request gets a smaller set of checks on GitHub's runners
+(`.github/workflows/fork-pr.yml`): lint, type checks, builds and the package checks, but not the
+test suites. Once a maintainer has read the change, they push it to a branch in this repository
+and open a pull request from that branch, which runs the full CI.
 
 ## Licence and contributor licence agreement
 
-KRNL OS is source available under the PolyForm Noncommercial License 1.0.0 (see
-[LICENSE](LICENSE)). The connectors (`packages/connectors/`) and the dev mode SDK
+KRNL OS is source available, not open source. It is under the PolyForm Noncommercial License
+1.0.0 (see [LICENSE](LICENSE)): anyone may use, change and share it free of charge for a
+noncommercial purpose, and any commercial use needs a commercial licence, which Rohit Goyal, who
+holds the copyright, sells. The connectors (`packages/connectors/`) and the dev mode SDK
 (`packages/devmode/`) are under the MIT License.
 
-KRNL OS is also sold under commercial licences, so we need the right to include
-your work in those. Before we can merge your first pull request, you need to
-sign the [contributor licence agreement](CLA.md) (CLA). You keep the copyright in
-your work; the CLA gives us a licence to use it.
+Because KRNL OS is also sold under commercial licences, we need the right to include your work in
+those. Before we can merge your first pull request, you need to sign the
+[contributor licence agreement](CLA.md) (CLA). You keep the copyright in your work; the CLA gives
+us a licence to use it.
 
 To sign, read [CLA.md](CLA.md), then post this comment on your pull request,
 exactly as written:

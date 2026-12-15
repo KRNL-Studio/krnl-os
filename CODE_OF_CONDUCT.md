@@ -22,5 +22,5 @@ In this repository's issues, pull requests and discussions, and anywhere you rep
 
 ## Reporting
 
-Write to {{CONTACT_EMAIL}}. We read every report, keep it as private as we can and reply as soon as
+Write to team@krnl.studio. We read every report, keep it as private as we can and reply as soon as
 we can. We may remove comments, lock threads or block accounts that break this code.
