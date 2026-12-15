@@ -65,7 +65,7 @@ export function DestinationLogo({ kind, size = 'md', className }: { kind: string
   if ('krnl' in mark) return <img src="/brand/krnl-os-mark.svg" alt="" width={px} height={px} className={cn('shrink-0', className)} />;
   const inner = Math.round(px * 0.6);
   return (
-    <span aria-hidden className={cn('inline-grid shrink-0 place-items-center rounded-xs text-white', className)} style={{ width: px, height: px, background: mark.bg, color: mark.fg }}>
+    <span aria-hidden className={cn('inline-grid shrink-0 place-items-center rounded-xs text-primary-foreground', className)} style={{ width: px, height: px, background: mark.bg, color: mark.fg }}>
       {mark.logo ? <Logo name={mark.logo} size={inner} /> : mark.Icon ? <mark.Icon size={inner} /> : null}
     </span>
   );
@@ -85,7 +85,7 @@ export function AuthorMark({ author, size = 'md', className }: { author: Author;
   if (!logo) return <Avatar name={author.name} agent={author.type === 'agent'} size={size} className={className} />;
   const px = avatarPx(size);
   return (
-    <span role="img" aria-label={author.name} className={cn('inline-grid shrink-0 place-items-center rounded-xs text-white', className)} style={{ width: px, height: px, background: LOGOS[logo].color }}>
+    <span role="img" aria-label={author.name} className={cn('inline-grid shrink-0 place-items-center rounded-xs text-primary-foreground', className)} style={{ width: px, height: px, background: LOGOS[logo].color }}>
       <Logo name={logo} size={Math.round(px * 0.6)} />
     </span>
   );

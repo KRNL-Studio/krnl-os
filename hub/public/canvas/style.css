@@ -273,7 +273,7 @@ body.dragging .card { transition: none; }
   border: 1px solid var(--input); background: var(--card); font-size: 13px;
   -webkit-user-select: text; user-select: text;
 }
-.cmp.link .urlin:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 2px color-mix(in oklch, var(--ring) 30%, transparent); }
+.cmp.link .urlin:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .cmp.link .openlink {
   flex: none; width: 28px; height: 28px; border-radius: var(--radius-md); align-self: center;
   display: inline-flex; align-items: center; justify-content: center;

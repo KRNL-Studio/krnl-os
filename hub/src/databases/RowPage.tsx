@@ -9,6 +9,7 @@ import './record.css';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Textarea } from '@/components/ui/textarea';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
 import { PageSkeleton, Skeleton } from '@/components/ui/skeleton';
 import { SheetClose } from '@/components/ui/sheet';
@@ -471,7 +472,8 @@ function RecordTitle({
     if (field.current && !focused.current) field.current.value = value;
   }, [value]);
   return (
-    <textarea
+    <Textarea
+      variant="bare"
       ref={field}
       autoFocus={autoFocus}
       aria-label="Row name"
@@ -479,7 +481,7 @@ function RecordTitle({
       defaultValue={value}
       placeholder="Untitled"
       readOnly={readOnly}
-      className="record-title w-full min-w-0 resize-none rounded-md bg-transparent"
+      className="record-title min-w-0 rounded-md"
       onFocus={(event) => {
         focused.current = true;
         if (autoFocus) event.currentTarget.select();
@@ -786,6 +788,7 @@ function CommentBox({
       </h2>
       {data.canComment && (
         <form
+          data-field-frame
           className="record-composer"
           onSubmit={async (e) => {
             e.preventDefault();
@@ -808,7 +811,8 @@ function CommentBox({
           <label className="sr-only" htmlFor={`comment-${rowId}`}>
             {compact ? 'Comment on this row' : 'Write a comment'}
           </label>
-          <textarea
+          <Textarea
+            variant="bare"
             id={`comment-${rowId}`}
             placeholder={compact ? 'Write a comment' : 'Add a comment'}
             rows={compact ? 1 : 2}

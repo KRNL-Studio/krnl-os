@@ -160,15 +160,9 @@
   border-radius: var(--radius-lg);
   background: var(--card);
 }
-.record-composer:focus-within { border-color: var(--ring); }
 .record-textarea {
-  width: 100%;
   min-height: var(--h-24);
   resize: vertical;
-  border: 0;
-  background: transparent;
-  font-size: var(--text-base);
-  outline: none;
 }
 
 /* Option picker rows (select, status, multi-select, person, Set property): 32 px, 44 on a phone. */

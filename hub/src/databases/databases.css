@@ -26,7 +26,7 @@
   letter-spacing: -0.01em;
 }
 .db-title:hover { border-color: transparent; background: var(--fill-hover); }
-.db-title:focus-visible { background: transparent; border-color: var(--input); }
+.db-title:focus-visible { background: transparent; }
 .db-description { margin-top: 4px; max-width: 62ch; font-size: var(--text-base); color: var(--muted-foreground); }
 
 /* A table, gallery or list fills the work panel from md up: the rows take the height that is left, so
@@ -295,7 +295,6 @@
 .db-date-editor { width: min(300px, calc(100vw - 32px)); }
 .db-property-value { min-height: var(--h-44); border: 1px solid transparent; }
 .db-property-value:hover { background: var(--fill-hover); }
-.db-property-value:focus-within { border-color: var(--ring); }
 .db-controls fieldset { min-width: 0; }
 .db-progress {
   display: block;

@@ -153,7 +153,7 @@ export function DocumentLinks({ details }: { details: DocDetails | null | undefi
                 <li key={item._id}>
                   <Link
                     to={documentUrl(item)}
-                    className="flex min-w-0 items-center rounded-md px-2 py-1.5 text-sm break-words text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    className="flex min-w-0 items-center rounded-md px-2 py-1.5 text-sm break-words text-foreground hover:bg-fill-hover"
                   >
                     <span className="truncate">{item.title}</span>
                   </Link>

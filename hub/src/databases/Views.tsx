@@ -834,7 +834,7 @@ function Calendar(props: ViewProps) {
       >
         <div className="flex flex-col lg:flex-row gap-3">
           <div className="db-calendar-scroll min-w-0 flex-1 overflow-x-auto" tabIndex={0} aria-label="Calendar dates">
-            <div className="db-calendar-grid grid grid-cols-7 min-w-[700px]">
+            <div className="db-calendar-grid grid grid-cols-7 min-w-175">
               {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
                 <div key={d} className="db-calendar-weekday">
                   {d}
