@@ -55,6 +55,21 @@ class JobGateTests(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertEqual(self.gate(event)[::2], (1, False))
 
+    def test_refuses_any_event_whose_payload_carries_a_forks_pull_request(self):
+        for event in ("push", "schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                code, error, started = self.gate(event, head="someone/krnl-os")
+                self.assertEqual((code, started), (1, False))
+                self.assertIn("carries a pull request from someone/krnl-os", error)
+        self.assertEqual(self.gate("push", payload={"ref": "refs/heads/main"}), (0, "", True))
+
+    def test_refuses_an_event_it_cannot_read(self):
+        (self.dir / "event.json").unlink(missing_ok=True)
+        env = {"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": "push", "GITHUB_REPOSITORY": REPO,
+               "GITHUB_EVENT_PATH": str(self.dir / "missing.json")}
+        result = subprocess.run(["bash", str(self.dir / "job-gate.sh")], env=env, capture_output=True, text=True)
+        self.assertEqual((result.returncode, self.started.exists()), (1, False))
+
     def test_refuses_another_repository(self):
         self.assertEqual(self.gate("push", repository="someone/krnl-os")[::2], (1, False))
 

@@ -122,6 +122,12 @@ def normalized(expression):
     return " ".join(expression.split())
 
 
+def one_expression(expression):
+    """An `if:` that still holds `${{` or `}}` once its outer pair is gone is a template, such as
+    `${{ a }} ${{ b }}`, and GitHub reads it as a string, which is true whenever it is not empty."""
+    return "${{" not in expression and "}}" not in expression
+
+
 def allowed_conditions(filename):
     if filename in RELEASE_TAGS:
         tag = f"github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/{RELEASE_TAGS[filename]}')"
@@ -169,7 +175,8 @@ def validate(filename, text):
         runner = job.get("runs-on")
         condition = job.get("if", "")
         if (pull_requests and (isinstance(runner, list) and runner[:1] == ["self-hosted"] or runner == BOAT) and
-                (not isinstance(condition, str) or not excludes_fork_prs(normalized(condition)))):
+                (not isinstance(condition, str) or not one_expression(normalized(condition)) or
+                 not excludes_fork_prs(normalized(condition)))):
             errors.append(f"{job_id}: a pull request from a fork could reach a self-hosted or Boat runner; "
                           f"add `if: {GUARD}`")
         if isinstance(runner, list) and runner[:3] == ["self-hosted", "linux", "x64"] and len(runner) == 4:

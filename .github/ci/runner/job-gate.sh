@@ -20,17 +20,22 @@ refuse() {
 [ "${GITHUB_REPOSITORY:-}" = "$repo" ] || refuse "refusing a job for ${GITHUB_REPOSITORY:-an unknown repository}"
 
 case "${GITHUB_EVENT_NAME:-}" in
-  push | schedule | workflow_dispatch) ;;
-  pull_request)
-    head=$(python3 -I -c '
+  push | schedule | workflow_dispatch | pull_request) ;;
+  *) refuse "refusing the ${GITHUB_EVENT_NAME:-unknown} event" ;;
+esac
+
+# Read the payload for every event, not only for one named pull_request: if the event's name were ever
+# wrong, a payload that carries a fork's pull request is still refused.
+head=$(python3 -I -c '
 import json, sys
 event = json.load(open(sys.argv[1]))
 print((((event.get("pull_request") or {}).get("head") or {}).get("repo") or {}).get("full_name") or "")
-' "${GITHUB_EVENT_PATH:?}") || refuse "cannot read the pull request event"
-    [ "$head" = "$repo" ] || refuse "refusing a pull request from ${head:-a deleted fork}"
-    ;;
-  *) refuse "refusing the ${GITHUB_EVENT_NAME:-unknown} event" ;;
-esac
+' "${GITHUB_EVENT_PATH:?}") || refuse "cannot read the event"
+if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+  [ "$head" = "$repo" ] || refuse "refusing a pull request from ${head:-a deleted fork}"
+elif [ -n "$head" ] && [ "$head" != "$repo" ]; then
+  refuse "refusing a $GITHUB_EVENT_NAME job whose event carries a pull request from $head"
+fi
 
 next="$(dirname "$0")/job-start.sh"
 if [ -e "$next" ]; then

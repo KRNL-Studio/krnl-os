@@ -136,6 +136,9 @@ class ForkPullRequestTests(unittest.TestCase):
             f"(github.event_name) != ('pull_request')",
             f"${{{{ '{SAME_REPO}' }}}}",  # a string, which is true
             "github.event_name != 'pull_request_target'",
+            # Two templates joined make a non-empty string, which GitHub reads as true.
+            "${{ github.event_name == 'push' && true }} ${{ true }}",
+            f"${{{{ {GUARD} }}}} ${{{{ always() }}}}",
         ):
             with self.subTest(condition=condition):
                 self.assertEqual(validate("pr.yml", job(condition)), [FORK])
