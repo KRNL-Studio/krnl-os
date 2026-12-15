@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { useNavigate } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { FileText, Hash, LayoutDashboard, RotateCcw, SquareArrowOutUpRight, Trash2, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
@@ -31,7 +31,8 @@ type Item = {
 
 /**
  * Project settings > Archive (KOB-35): archived pages, boards and, for owners and admins, channels, as rows. Restore and
- * Delete forever are in each row's menu, or several are ticked at once.
+ * Delete forever are in each row's menu, or several are ticked at once. Owners and admins are told, in one line at the
+ * top, that archived projects and workspace channels are in Settings, Archive (F28).
  */
 export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
   const w = useWorkspace();
@@ -87,10 +88,27 @@ export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
   const picked: Picked[] = all.filter((i) => checked.has(i.target.id)).map((i) => ({ kind: i.target.kind as Picked['kind'], id: i.target.id, name: i.name }));
   const ticks = { checked, onCheck: (id: string, range: boolean) => toggle(ids, ids.indexOf(id), range) };
 
+  // Settings, Archive is for owners and admins (pages/Settings.tsx), so only they are sent there.
+  const elsewhere = isAdmin(w) && (
+    <p data-slot="archive-elsewhere" className="mb-6 text-sm text-muted-foreground">
+      Archived projects and workspace channels are in{' '}
+      <Link to={`/w/${ws}/settings/archive`} className="text-foreground underline-offset-2 hover:underline">
+        Settings, Archive
+      </Link>
+      .
+    </p>
+  );
   if (loading) return <ListSkeleton density="default" rows={4} trailingColumns={['120px']} />;
-  if (!pages.length && !boardItems.length && !channelItems.length) return <Empty line="Nothing archived" texture={false} />;
+  if (!pages.length && !boardItems.length && !channelItems.length)
+    return (
+      <>
+        {elsewhere}
+        <Empty line="Nothing archived" texture={false} />
+      </>
+    );
   return (
     <div data-selecting={checked.size ? '' : undefined}>
+      {elsewhere}
       <Section title="Pages" icon={FileText} items={pages} onDelete={setDeleting} ticks={ticks} />
       <Section title="Boards" icon={LayoutDashboard} items={boardItems} onDelete={setDeleting} ticks={ticks} />
       <Section title="Channels" icon={Hash} items={channelItems} onDelete={setDeleting} ticks={ticks} />
