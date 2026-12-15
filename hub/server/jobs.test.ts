@@ -2,7 +2,8 @@
 import postgres from 'postgres';
 import { afterAll, expect, test, vi } from 'vitest';
 import { setup, signIn } from '../tests/setup';
-import { JOB_LEASE_MS, JOB_RETENTION_MS, runDueJobs, runJob } from './engine/runtime';
+import { internal } from '../convex/_generated/api';
+import { JOB_LEASE_MS, JOB_RETENTION_MS, newRoot, runDueJobs, runInlineMutation, runJob, settleJobs } from './engine/runtime';
 
 const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', { max: 2, onnotice: () => {} });
 afterAll(() => sql.end());
@@ -61,6 +62,19 @@ test('a job whose timer fires before it is due still runs, not at the next sweep
   }
   expect(early).toBe(1);
   expect((await stateOf(id)).state.kind).toBe('success');
+});
+
+test('settleJobs waits for a job started on a root nobody awaits', async () => {
+  const { t, userId, stateOf } = await world();
+  // As a cron sweep does: the mutation runs on a root of its own, and nothing awaits the job it
+  // schedules. A test that drops its schema must still wait for that job first.
+  await t.withEngine(() => runInlineMutation(newRoot(null), async (ctx) => {
+    await ctx.scheduler.runAfter(2_000, internal.history.clearBatch, { userId });
+  }));
+  const [row] = await sql.unsafe(`select id from ${t.schema}.documents where tbl = '_scheduled_functions'`);
+  // A job is never claimed before it is due, so without the wait this reads pending.
+  await settleJobs();
+  expect((await stateOf(row.id)).state.kind).toBe('success');
 });
 
 test('a running job renews its lease, and a finished one records when it finished', async () => {

@@ -13,6 +13,7 @@ import { fileStorage, byteRange, handleAttachment, handleUpload, serveFile, swee
 import { migrateFilesToR2, purgePostgres } from './files-migrate';
 import { moduleLoaders } from './modules';
 import { startFakeR2, type FakeR2 } from './fake-r2';
+import { dropSchema } from './testing';
 
 const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
 const secret = 'r2-files-test-secret';
@@ -60,7 +61,7 @@ beforeEach(async () => {
     return null;
   });
 });
-afterEach(async () => { await sql.unsafe(`drop schema ${schema} cascade`); });
+afterEach(async () => { await dropSchema(sql, schema); });
 afterAll(async () => { await sql.end(); await fake.close(); });
 
 // The HTTP surface, with the same dependencies the handler gives it.

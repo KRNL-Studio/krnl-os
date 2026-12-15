@@ -16,6 +16,7 @@ import {
 import { ddl } from '../../server/engine/sql';
 import { compileDatabaseView } from '../../server/engine/databaseQuery';
 import { appModules, moduleLoaders } from '../../server/modules';
+import { dropSchema } from '../../server/testing';
 import { seedDatabase, benchmarkProperties, benchmarkValues, importProperties } from '../../scripts/seed-databases';
 import { displayValue } from '../../shared/databases';
 import Papa from 'papaparse';
@@ -193,14 +194,14 @@ export async function fixture(options: { empty?: boolean; profile?: boolean } = 
       },
       close: async (keep = false) => {
         try {
-          if (!keep) await sql.unsafe(`drop schema if exists ${schema} cascade`);
+          if (!keep) await dropSchema(sql, schema);
         } finally {
           await sql.end();
         }
       },
     };
   } catch (error) {
-    await sql.unsafe(`drop schema ${schema} cascade`);
+    await dropSchema(sql, schema);
     await sql.end();
     throw error;
   }
