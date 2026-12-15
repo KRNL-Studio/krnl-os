@@ -137,7 +137,11 @@ export function checks(options, send = request) {
         const res = await get(`${app}/`);
         expect(res.status === 200, `status ${res.status}, expected 200`);
         expect(header(res, 'content-type').startsWith('text/html'), `content type ${header(res, 'content-type')}`);
-        expect(res.body.includes(INVITE_ONLY), 'the signed-out page does not say sign-up is by invitation');
+        // Invite-only by default. With KRNL_CLOUD_SIGNUP=open the page offers an account instead.
+        expect(
+          res.body.includes(INVITE_ONLY) || res.body.includes('href="/signup"'),
+          'the signed-out page neither says sign-up is by invitation nor offers an account',
+        );
         expect(res.body.includes('href="/login"'), 'the signed-out page has no sign-in link');
         expect(header(res, 'cache-control') === 'no-store', 'the dashboard is cacheable');
         expect(header(res, 'x-content-type-options') === 'nosniff', 'no nosniff header');
