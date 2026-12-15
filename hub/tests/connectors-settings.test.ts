@@ -213,6 +213,81 @@ test('an old Node is named', async () => {
   });
 });
 
+test('without Node, the section says the app downloads it when a connector is first turned on', async () => {
+  local();
+  core(() =>
+    Response.json(
+      status({
+        runtime: {
+          node: { state: 'missing' },
+          minimumNode: '22.13.0',
+          bundled: true,
+          download: null,
+          downloadVersion: '22.23.5',
+        },
+        sidecar: { state: 'stopped' },
+      }),
+    ),
+  );
+  await rendered(async (host) => {
+    expect(host.textContent).toContain(
+      'KRNL OS downloads Node.js 22.23.5 for connectors the first time you turn one on',
+    );
+    expect(host.textContent).toContain('Or install Node.js 22.13.0 or newer');
+  });
+});
+
+test('a Node download in progress shows how far it has got', async () => {
+  local();
+  core(() =>
+    Response.json(
+      status({
+        runtime: {
+          node: { state: 'missing' },
+          minimumNode: '22.13.0',
+          bundled: true,
+          download: { state: 'downloading', received: 12_400_000, total: 56_856_114 },
+          downloadVersion: '22.23.5',
+        },
+        sidecar: { state: 'stopped' },
+      }),
+    ),
+  );
+  await rendered(async (host) => {
+    expect(host.textContent).toContain('Downloading Node.js 22.23.5 for connectors');
+    expect(host.textContent).toContain('12 MB of 57 MB');
+    const bar = host.querySelector('progress')!;
+    expect([bar.value, bar.max]).toEqual([12_400_000, 56_856_114]);
+    expect(button(host, 'Try again')).toBeUndefined();
+  });
+});
+
+test('a failed Node download says why, and Try again downloads it again', async () => {
+  local();
+  const offline =
+    'KRNL OS could not reach nodejs.org to download Node.js. Check your internet connection, then try again.';
+  const { sent } = core(() =>
+    Response.json(
+      status({
+        runtime: {
+          node: { state: 'missing' },
+          minimumNode: '22.13.0',
+          bundled: true,
+          download: { state: 'failed', message: offline },
+          downloadVersion: '22.23.5',
+        },
+        sidecar: { state: 'stopped' },
+      }),
+    ),
+  );
+  await rendered(async (host) => {
+    expect(host.textContent).toContain('Node.js could not be downloaded');
+    expect(host.textContent).toContain(offline);
+    await act(async () => button(host, 'Try again')!.click());
+    expect(sent.map((c) => c.operation)).toEqual(['status', 'installNode']);
+  });
+});
+
 test('setting up Stripe sends the key once, as typed, and the page forgets it', async () => {
   local();
   const { sent } = core((c) => (c.operation === 'save' ? Response.json(status()) : Response.json(status())));

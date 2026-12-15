@@ -1,8 +1,8 @@
 // The scheduler's sweep: jobs whose instance died mid-run, the index it reads, and retention.
 import postgres from 'postgres';
-import { afterAll, expect, test } from 'vitest';
+import { afterAll, expect, test, vi } from 'vitest';
 import { setup, signIn } from '../tests/setup';
-import { JOB_LEASE_MS, JOB_RETENTION_MS, runDueJobs } from './engine/runtime';
+import { JOB_LEASE_MS, JOB_RETENTION_MS, runDueJobs, runJob } from './engine/runtime';
 
 const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', { max: 2, onnotice: () => {} });
 afterAll(() => sql.end());
@@ -38,6 +38,29 @@ test('a job whose instance died mid-run is run again, or failed if it is an acti
   expect((await stateOf(live)).state.kind).toBe('inProgress');
   // One that keeps killing its instance is not tried forever.
   expect((await stateOf(hopeless)).state.kind).toBe('failed');
+});
+
+test('a job whose timer fires before it is due still runs, not at the next sweep', async () => {
+  const { t, job, stateOf } = await world();
+  const id = await job('history:clearBatch', { kind: 'pending' }, { scheduledTime: Date.now() + 400 });
+  // Node's timers count from the event loop's cached clock, so one can fire before Date.now() reaches
+  // the time it was set for. The job's timer here fires at half its time, every time.
+  const real = globalThis.setTimeout;
+  let early = 0;
+  const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (!early && ms !== undefined && ms > 0 && ms <= 400) {
+      early++;
+      return real(fn, ms / 2, ...args);
+    }
+    return real(fn, ms, ...args);
+  }) as unknown as typeof setTimeout);
+  try {
+    await t.withEngine(() => runJob(id));
+  } finally {
+    timers.mockRestore();
+  }
+  expect(early).toBe(1);
+  expect((await stateOf(id)).state.kind).toBe('success');
 });
 
 test('a running job renews its lease, and a finished one records when it finished', async () => {

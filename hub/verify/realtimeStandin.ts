@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
-import type { Plugin, ViteDevServer } from 'vite';
+import type { Plugin, PreviewServer, ViteDevServer } from 'vite';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 
 /* Supabase Realtime for the verify instance, so two people in two browsers see each other's changes and
@@ -24,6 +24,11 @@ export function realtimeStandIn(): Plugin {
     name: 'verify-realtime-standin',
     apply: 'serve',
     configureServer(server: ViteDevServer) {
+      if (process.env.ATLAS_REALTIME !== 'local' || process.env.VERCEL || !server.httpServer) return;
+      install(server);
+    },
+    // `up --built` serves the bundles with `vite preview`, and its pages need live updates as much.
+    configurePreviewServer(server: PreviewServer) {
       if (process.env.ATLAS_REALTIME !== 'local' || process.env.VERCEL || !server.httpServer) return;
       install(server);
     },
@@ -61,7 +66,7 @@ export function maySend(claims: Claims | null, topic: string) {
   return topic.startsWith('atlas-p') && mayHear(claims, topic);
 }
 
-function install(server: ViteDevServer) {
+function install(server: Pick<ViteDevServer | PreviewServer, 'httpServer' | 'middlewares'>) {
   const http = server.httpServer!;
   const secret = process.env.ATLAS_REALTIME_JWT_SECRET;
   if (!secret) throw new Error('ATLAS_REALTIME=local needs ATLAS_REALTIME_JWT_SECRET');

@@ -640,6 +640,15 @@ async function seed() {
       issueId: issue.id,
       snoozedUntil: Date.now() + 86_400_000,
     });
+    // An open question waits on the owner, so inbox:waitingCount has something to count.
+    await ctx.db.insert('notifications', {
+      workspaceId,
+      recipientId: hostId,
+      kind: 'question',
+      title: `Question ${CANARY}`,
+      messageId,
+      channelId,
+    });
     return {
       deviceId,
       namedId,
@@ -1056,6 +1065,7 @@ test('every public function refuses or comes back empty for someone outside work
       'inbox:list',
       'inbox:snoozed',
       'inbox:unreadCount',
+      'inbox:waitingCount',
     ])
       expect(rich, path).toContain(path);
 

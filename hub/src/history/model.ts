@@ -78,14 +78,16 @@ export function when(at: number, now = Date.now()): string {
   return new Date(at).getFullYear() === new Date(now).getFullYear() ? format(at, 'd MMM') : format(at, 'd MMM yyyy');
 }
 
-/** A snippet split on the search words, odd parts being the matches, so a row can set them in text-1. */
+/** A snippet split on the search words, odd parts being the matches, so a row can set them in text-1. A word
+ * starts and runs on in any script, not only in ASCII letters as `\b` and `\w` read them. */
 export function markParts(text: string, q: string): string[] {
   const terms = q
     .split(/\s+/)
     .filter((t) => t.length > 1)
     .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
   if (!terms.length) return [text];
-  return text.split(new RegExp(`\\b((?:${terms.join('|')})\\w*)`, 'ig'));
+  const word = '[\\p{L}\\p{M}\\p{N}_]';
+  return text.split(new RegExp(`(?<!${word})((?:${terms.join('|')})${word}*)`, 'giu'));
 }
 
 /*

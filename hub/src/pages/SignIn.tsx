@@ -13,17 +13,10 @@ import { composing } from '@/lib/keys';
 import { SSO_RESUME_PATH } from '../../shared/sso';
 import { AuthFrame, AuthHeading, authCodeSlotClass } from '@/shell/AuthFrame';
 import { Loading } from '@/shell/Loading';
+import { returnPath } from './returnPath';
 
 /** Seconds before another code can be sent to the same address. */
 const RESEND_AFTER = 30;
-
-/** Where to come back to: ?return= on /signin, otherwise the page that asked for sign-in. */
-function returnPath(params: URLSearchParams) {
-  const asked = params.get('return');
-  if (asked && asked.startsWith('/') && !asked.startsWith('//')) return asked;
-  const here = window.location.pathname;
-  return here === '/signin' ? '/' : here + window.location.search;
-}
 
 /** Signing in to another app through KRNL OS ends at a server address, which the browser must load afresh:
  *  this app's own router has no page there. */

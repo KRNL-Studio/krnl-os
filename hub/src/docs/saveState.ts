@@ -19,6 +19,17 @@ export function serverTitleChange(draft: string, previous: string, next: string)
   return 'offer';
 }
 
+/** Marks the button that takes someone else's title, so leaving the title field for it does not save the reader's own. */
+export const TAKE_TITLE = 'data-take-title';
+
+/**
+ * Whether leaving the title field saves what the reader typed. Moving to "Use new title" does not: pressing it would
+ * otherwise send the reader's title first, so everyone else saw it while this tab showed the other one.
+ */
+export function blurSavesTitle(next: EventTarget | null): boolean {
+  return !(next instanceof Element && next.closest(`[${TAKE_TITLE}]`));
+}
+
 /** How long the title waits after the last keystroke before it saves. */
 export const TITLE_SAVE_MS = 600;
 

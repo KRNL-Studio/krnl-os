@@ -141,7 +141,7 @@ mod lib;
 mod links;
 
 pub(crate) use agent::{agent_call, product_named};
-pub(crate) use lib::{remote, unseal};
+pub(crate) use lib::{approved_origins, remote, unseal};
 pub(crate) use links::{js_string, must_manage};
 #[cfg(test)]
 pub(crate) use {

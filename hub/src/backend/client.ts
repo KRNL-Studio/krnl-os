@@ -43,6 +43,8 @@ function toError(r: Extract<Result, { status: 'error' }>): Error {
 
 class Entry {
   value: any = undefined;
+  /** The server's answer as it came, so an identical refetch keeps `value` and re-renders nothing. */
+  raw: string | null = null;
   error: Error | null = null;
   loaded = false;
   stale = true;
@@ -384,7 +386,13 @@ export class ConvexReactClient {
           return;
         }
         if (r.status === 'success') {
-          e.value = this.decode(r.value);
+          // Refetches are frequent (a write to a table, a reconnect, a tab coming back) and most return
+          // what is already shown. Keep the same value then, so no component renders again for nothing.
+          const raw = JSON.stringify(r.value);
+          if (!e.loaded || e.error || raw !== e.raw) {
+            e.value = this.decode(r.value);
+            e.raw = raw;
+          }
           e.error = null;
           e.failures = 0;
           this.setDeps(e, r.deps ?? []);
@@ -455,6 +463,7 @@ export class ConvexReactClient {
     if (e.loaded) return;
     const from = this.entries.get(keyOf(nameOf(source.ref), source.args));
     e.value = value;
+    e.raw = null;
     e.loaded = true;
     e.stale = false;
     if (from) this.setDeps(e, from.deps);
@@ -694,6 +703,7 @@ export class ConvexReactClient {
               const context = [...needed].filter((id) => !selectedIds.has(id)).flatMap((id) => { const row = available.get(id); return row ? [{ ...row, contextOnly: true }] : []; });
               patched = { ...patched, rows: [...selected, ...context].sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request)), cursor: unique.length > (pageRequest.limit ?? 100) && delta.fingerprint ? encodeCursor(delta.fingerprint, rowKeys(selected[selected.length-1], request)) : value.cursor };
             }
+            e.raw = null;
             e.value =
               e.name !== 'databases:view'
                 ? { ...e.value, database: { ...e.value.database, ...delta.databaseState }, initial: patched }

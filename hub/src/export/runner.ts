@@ -2,7 +2,14 @@ import { ConvexError } from 'convex/values';
 import { Zip, ZipDeflate, ZipPassThrough, strToU8 } from 'fflate';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
-import { attachmentPath, messageBlock, messageThreadKey, readme, slug, type ExportPlan } from '../../shared/exportFormat';
+import {
+  attachmentPath,
+  messageBlock,
+  messageThreadKey,
+  readme,
+  slug,
+  type ExportPlan,
+} from '../../shared/exportFormat';
 import type { Chunk, Run, StagedMessage, Staging, ThreadRef } from './staging';
 import { activeHomeId } from '@/homes/active';
 import { homeScopedKey } from '@/homes/scope';
@@ -189,9 +196,9 @@ export async function runExport(
     });
 
   /** Runs a call again, with longer waits, when it failed for a reason that may pass. */
-  const retrying = async <T>(work: () => Promise<T>): Promise<T> => {
+  const retrying = async <T>(work: () => Promise<T>, on: AbortSignal = signal): Promise<T> => {
     for (let attempt = 0; ; attempt++) {
-      if (signal.aborted) throw aborted();
+      if (on.aborted) throw aborted();
       try {
         const out = await work();
         if (waiting) {
@@ -203,7 +210,7 @@ export async function runExport(
         if (final(e) || attempt >= RETRIES) throw e;
         waiting = true;
         report();
-        await sleep(Math.min(30_000, 1000 * 2 ** attempt), signal);
+        await sleep(Math.min(30_000, 1000 * 2 ** attempt), on);
       }
     }
   };
@@ -255,11 +262,21 @@ export async function runExport(
     try {
       page = await retrying(() =>
         workspaceId
-          ? deps.query(api.exports.page, { workspaceId, table, cursor: current.cursor, ...(stageMessages ? { stageMessages } : {}) })
-          : deps.query(api.exports.personalPage, { table, cursor: current.cursor, ...(stageMessages ? { stageMessages } : {}) }),
+          ? deps.query(api.exports.page, {
+              workspaceId,
+              table,
+              cursor: current.cursor,
+              ...(stageMessages ? { stageMessages } : {}),
+            })
+          : deps.query(api.exports.personalPage, {
+              table,
+              cursor: current.cursor,
+              ...(stageMessages ? { stageMessages } : {}),
+            }),
       );
     } catch (error) {
-      if (!current.cursor || !(error instanceof ConvexError) || error.data?.code !== 'export_cursor_expired') throw error;
+      if (!current.cursor || !(error instanceof ConvexError) || error.data?.code !== 'export_cursor_expired')
+        throw error;
       await restartTable(current, staging, table);
       report();
       continue;
@@ -268,7 +285,8 @@ export async function runExport(
     if (page.messageStaging) {
       current.stagedMessages = true;
       const messages = page.rows.map((row, index) => ({
-        row: row as StagedMessage['row'], thread: page.messageStaging![index],
+        row: row as StagedMessage['row'],
+        thread: page.messageStaging![index],
       }));
       if (messages.length) chunks.push({ kind: 'messages', path: tableOf(table), seq: current.seq++, messages });
       const byPath = new Map<string, StagedMessage[]>();
@@ -324,12 +342,15 @@ export async function runExport(
       const links: Link[] = await retrying(() => deps.query(api.exports.fileLinks, { workspaceId, storageIds: ids }));
       return new Map(links.map((l) => [l.storageId, l.url]));
     };
-    const fetchOne = async (a: Run['attachments'][number], urls: Map<string, string | null>) => {
+    const fetchOne = async (a: Run['attachments'][number], urls: Map<string, string | null>, within: AbortSignal) => {
       let url = urls.get(a.storageId) ?? null;
       for (let fresh = 0; url; fresh++) {
         try {
-          return await retrying(() => deps.fetchFile(url!, signal));
+          return await retrying(() => deps.fetchFile(url!, within), within);
         } catch (e) {
+          // A file the server no longer has will not come back on a resume: it goes in the README as not
+          // exported, like a file with no link, instead of stopping the export for good.
+          if (!isCancel(e) && e instanceof Error && /^HTTP 404\b/.test(e.message)) return null;
           // A link that has run out is replaced once; anything else is the end of the export.
           if (fresh >= 1 || isCancel(e) || !(e instanceof Error && /^HTTP (401|403|410)\b/.test(e.message))) throw e;
           url = (await linksFor([a.storageId])).get(a.storageId) ?? null;
@@ -341,24 +362,40 @@ export async function runExport(
       const group = pending.slice(from, from + LINKS_AT_ONCE);
       const urls = await linksFor(group.map((a) => a.storageId));
       const queue = [...group];
+      // One file failing stops the whole group: the other workers would otherwise go on fetching and saving
+      // after the export says it stopped, and write over a run that a Resume has since picked up.
+      const groupStop = new AbortController();
+      const stop = () => groupStop.abort();
+      signal.addEventListener('abort', stop, { once: true });
+      // A Cancel while the links were read has already fired: the listener above will not hear it.
+      if (signal.aborted) stop();
+      let failure: { error: unknown } | null = null;
       const worker = async () => {
-        for (let a = queue.shift(); a; a = queue.shift()) {
-          const blob = await fetchOne(a, urls);
-          if (blob)
-            await staging.save(current, [
-              { kind: 'file', path: attachmentPath(a.storageId, a.name), seq: current.seq++, blob },
-            ]);
-          else {
-            warn(`${attachmentPath(a.storageId, a.name)}: not exported, because it could not be opened`);
-            await staging.save(current, [
-              { kind: 'text', path: missingPath(a.storageId), seq: current.seq++, text: '' },
-            ]);
-          }
-          filesDone++;
-          report();
+        try {
+          for (let a = queue.shift(); a && !groupStop.signal.aborted; a = queue.shift()) await fetchAndKeep(a);
+        } catch (e) {
+          failure ??= { error: e };
+          groupStop.abort();
         }
       };
+      const fetchAndKeep = async (a: Run['attachments'][number]) => {
+        const blob = await fetchOne(a, urls, groupStop.signal);
+        if (groupStop.signal.aborted) return;
+        if (blob)
+          await staging.save(current, [
+            { kind: 'file', path: attachmentPath(a.storageId, a.name), seq: current.seq++, blob },
+          ]);
+        else {
+          warn(`${attachmentPath(a.storageId, a.name)}: not exported, because it could not be opened`);
+          await staging.save(current, [{ kind: 'text', path: missingPath(a.storageId), seq: current.seq++, text: '' }]);
+        }
+        filesDone++;
+        report();
+      };
       await Promise.all(Array.from({ length: Math.min(FILES_AT_ONCE, group.length) }, worker));
+      signal.removeEventListener('abort', stop);
+      if (failure) throw (failure as { error: unknown }).error;
+      if (signal.aborted) throw aborted();
     }
     current.phase = 'building';
   }
@@ -416,7 +453,8 @@ async function build(run: Run, staging: Staging, signal: AbortSignal, at: number
       if (signal.aborted) throw aborted();
       if (chunk.kind === 'messages') {
         for (const { row, thread } of chunk.messages) {
-          if (!thread.parent) roots.set(thread.key, { id: row._id, author: thread.author, at: row.createdAt ?? row._creationTime });
+          if (!thread.parent)
+            roots.set(thread.key, { id: row._id, author: thread.author, at: row.createdAt ?? row._creationTime });
         }
       } else if (chunk.kind === 'text') {
         // A browser can resume a run with roots staged before message references were added.
@@ -428,16 +466,25 @@ async function build(run: Run, staging: Staging, signal: AbortSignal, at: number
             for (const row of rows) memberNames.set(row._id, row.name);
           }
         }
-        type Legacy = StagedMessage['row'] & { workspaceId: string; channelId: string; authorId: string; parentId?: string };
+        type Legacy = StagedMessage['row'] & {
+          workspaceId: string;
+          channelId: string;
+          authorId: string;
+          parentId?: string;
+        };
         for (const row of JSON.parse(`[${chunk.text}]`) as Legacy[]) {
           if (row.parentId) continue;
           const key = await messageThreadKey(row.workspaceId, row.channelId, row._id);
-          roots.set(key, { id: row._id, author: memberNames.get(row.authorId) ?? 'Someone', at: row.createdAt ?? row._creationTime });
+          roots.set(key, {
+            id: row._id,
+            author: memberNames.get(row.authorId) ?? 'Someone',
+            at: row.createdAt ?? row._creationTime,
+          });
         }
       }
     }
   }
-  const rootOf = (thread: ThreadRef) => thread.parent ? roots.get(thread.parent) : undefined;
+  const rootOf = (thread: ThreadRef) => (thread.parent ? roots.get(thread.parent) : undefined);
 
   for (const table of run.plan.tables) {
     if (signal.aborted) throw aborted();
@@ -447,10 +494,15 @@ async function build(run: Run, staging: Staging, signal: AbortSignal, at: number
     push(file, '[');
     for await (const chunk of staging.read(run, path)) {
       if (chunk.kind === 'file') continue;
-      const data = chunk.kind === 'text' ? chunk.text : chunk.messages.map(({ row, thread }) => {
-        const root = rootOf(thread);
-        return JSON.stringify(root ? { ...row, parentId: root.id } : row, null, 2);
-      }).join(',\n');
+      const data =
+        chunk.kind === 'text'
+          ? chunk.text
+          : chunk.messages
+              .map(({ row, thread }) => {
+                const root = rootOf(thread);
+                return JSON.stringify(root ? { ...row, parentId: root.id } : row, null, 2);
+              })
+              .join(',\n');
       push(file, `${first ? '\n' : ',\n'}${data}`);
       first = false;
     }
@@ -463,13 +515,18 @@ async function build(run: Run, staging: Staging, signal: AbortSignal, at: number
     const file = text(path);
     for await (const chunk of staging.read(run, path)) {
       if (chunk.kind === 'text') push(file, chunk.text);
-      if (chunk.kind === 'messages') for (const { row, thread } of chunk.messages) {
-        const root = rootOf(thread);
-        push(file, messageBlock(row, {
-          author: thread.author ?? 'Someone', channelDir: thread.channelDir ?? '',
-          replyTo: root?.author !== undefined ? { author: root.author, at: root.at } : undefined,
-        }).text);
-      }
+      if (chunk.kind === 'messages')
+        for (const { row, thread } of chunk.messages) {
+          const root = rootOf(thread);
+          push(
+            file,
+            messageBlock(row, {
+              author: thread.author ?? 'Someone',
+              channelDir: thread.channelDir ?? '',
+              replyTo: root?.author !== undefined ? { author: root.author, at: root.at } : undefined,
+            }).text,
+          );
+        }
     }
     push(file, '', true);
     await tick();

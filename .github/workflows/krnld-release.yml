@@ -30,6 +30,7 @@ on:
       - 'krnl/crates/krnld/**'
       - 'krnl/tools/krnld-archive.mjs'
       - 'krnl/tools/krnld-assets.mjs'
+      - 'krnl/tools/krnld-install.sh'
       - 'krnl/tools/release-assets.mjs'
       - 'krnl/tools/release-files-test.sh'
       - 'krnl/tools/release-signature.mjs'
@@ -417,6 +418,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # So the test runs install.sh's signature check too, which it skips without minisign.
+      - name: Install minisign
+        run: command -v minisign > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q minisign; }
       - name: Release files test
         run: krnl/tools/release-files-test.sh "$RUNNER_TEMP/release-files"
 
@@ -475,6 +479,8 @@ jobs:
           v=${TAG#krnld-v}
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           krnld $v, the helper that runs KRNL OS agents on a machine: one archive for each of Linux and macOS, on x86-64 and ARM.
+
+          To install it on a Mac or Linux machine: \`curl -fsSL https://github.com/$RELEASES_REPO/releases/download/$TAG/install.sh | sh\`. The script checks each archive's SHA-256, and its signature too when minisign is installed.
 
           An installed krnld updates itself to this release. Each archive's \`.sig\` is its signature by KRNL's release key, minisign \`0D5AD7D70F58B556\`. Built from KRNL-Studio/krnl-os at ${GITHUB_SHA::12}.
           EOF

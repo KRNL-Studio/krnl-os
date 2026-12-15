@@ -44,6 +44,22 @@ export const NOT_HERE = 'This server cannot import a workspace export. Import it
 export const NOT_REMOTE =
   'A remote home cannot take an import from the desktop app yet. Import it in the Local home, or open the home in a browser.';
 
+export const NO_REPORT =
+  'The server answered without a report, so KRNL OS cannot tell whether the import came in. Check your workspaces before you import again.';
+
+function isReport(body: unknown): body is ImportReport {
+  const b = body as Partial<ImportReport> | null;
+  return (
+    !!b &&
+    typeof b === 'object' &&
+    typeof b.workspaceId === 'string' &&
+    !!b.workspaceId &&
+    typeof b.imported === 'object' &&
+    b.imported !== null &&
+    Array.isArray(b.leftOut)
+  );
+}
+
 export async function importWorkspaceExport(
   file: File,
   getAccessToken: () => Promise<string | null>,
@@ -69,7 +85,10 @@ export async function importWorkspaceExport(
     const message = (body as { message?: unknown } | null)?.message;
     throw new Error(typeof message === 'string' && message ? message : `The import failed (${response.status}).`);
   }
-  return body as ImportReport;
+  // A proxy or an old server can answer 200 with no report. Without this the card showed nothing, and on the
+  // welcome screen it stayed held, so say what is known instead.
+  if (!isReport(body)) throw new Error(NO_REPORT);
+  return body;
 }
 
 /** Table names as a person reads them. */

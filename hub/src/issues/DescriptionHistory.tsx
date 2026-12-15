@@ -1,12 +1,12 @@
 import { useState } from 'react';
 import { useQuery } from 'convex/react';
-import { formatDistanceToNowStrict } from 'date-fns';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { ListSkeleton } from '@/components/ui/skeleton';
 import { Markdown } from '@/chat/Markdown';
+import { Ago } from '@/lib/Ago';
 
 /** The descriptions an issue had before, newest first. An editor can take one back into the editor. */
 export function DescriptionHistory({
@@ -44,7 +44,7 @@ export function DescriptionHistory({
                     {h.author?.name ?? 'Someone'}
                     <span className="text-subtle-foreground">
                       {' '}
-                      · {formatDistanceToNowStrict(h.savedAt, { addSuffix: true })}
+                      · <Ago at={h.savedAt} />
                     </span>
                   </p>
                   <Button

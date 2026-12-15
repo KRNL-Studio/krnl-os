@@ -17,10 +17,13 @@ impl Hlc {
         format!("{:013}-{:06}-{:016x}", self.millis, self.counter, self.device)
     }
 
+    /// Read a stamp back. Other spellings of the same stamp (`1-2-3`, a leading `+`) are read as
+    /// it, so compare `encode()` of the result, not the text given. A millisecond or counter wider
+    /// than the fixed width is refused, because its text would sort out of order.
     pub fn decode(s: &str) -> Option<Hlc> {
         let mut parts = s.split('-');
-        let millis = parts.next()?.parse().ok()?;
-        let counter = parts.next()?.parse().ok()?;
+        let millis = parts.next()?.parse().ok().filter(|m| *m <= MAX_MILLIS)?;
+        let counter = parts.next()?.parse().ok().filter(|c| *c <= MAX_COUNTER)?;
         let device = u64::from_str_radix(parts.next()?, 16).ok()?;
         parts.next().is_none().then_some(Hlc { millis, counter, device })
     }
@@ -34,6 +37,9 @@ impl fmt::Display for Hlc {
 
 /// The largest counter the six-digit text form holds.
 const MAX_COUNTER: u32 = 999_999;
+
+/// The largest millisecond the thirteen-digit text form holds (in the year 2286).
+pub const MAX_MILLIS: u64 = 9_999_999_999_999;
 
 /// One device's clock. `now` never goes backwards, even when the system clock does.
 #[derive(Debug)]
@@ -112,5 +118,13 @@ mod tests {
         let b = Hlc { millis: 1000, counter: 1, device: 1 };
         assert!(a.encode() < b.encode());
         assert_eq!(Hlc::decode(&a.encode()), Some(a));
+    }
+
+    #[test]
+    fn refuses_a_stamp_too_wide_to_sort_as_text() {
+        let widest = Hlc { millis: MAX_MILLIS, counter: MAX_COUNTER, device: 1 };
+        assert_eq!(Hlc::decode(&widest.encode()), Some(widest));
+        assert_eq!(Hlc::decode("0000000001000-1000000-0000000000000001"), None);
+        assert_eq!(Hlc::decode("10000000000000-000000-0000000000000001"), None);
     }
 }

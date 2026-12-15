@@ -113,16 +113,17 @@ function FormBuilder({
   const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
   const publicationUrl =
     form && 'publicationUrl' in form && typeof form.publicationUrl === 'string' ? form.publicationUrl : undefined;
-  const run = async (fn: () => Promise<unknown>) => {
+  // For a ConfirmDialog: a failure goes back to the dialog, which says what went wrong and stays open. Caught here,
+  // a failed Regenerate link or Delete form closed the dialog as if it had worked.
+  const confirmed = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     try {
       await fn();
-    } catch (e) {
-      toast.error(errorText(e));
     } finally {
       setBusy(false);
     }
   };
+  const run = (fn: () => Promise<unknown>) => confirmed(fn).catch((e) => toast.error(errorText(e)));
   return (
     <div className="space-y-5">
       <div className="space-y-2">
@@ -330,7 +331,9 @@ function FormBuilder({
         confirmLabel="Regenerate link"
         destructive
         onConfirm={() =>
-          run(() => publish({ databaseId: database._id, formId: form!._id, enabled: form!.enabled, regenerate: true }))
+          confirmed(() =>
+            publish({ databaseId: database._id, formId: form!._id, enabled: form!.enabled, regenerate: true }),
+          )
         }
       />
       <ConfirmDialog
@@ -341,7 +344,7 @@ function FormBuilder({
         confirmLabel="Delete form"
         destructive
         onConfirm={() =>
-          run(async () => {
+          confirmed(async () => {
             await remove({ databaseId: database._id, formId: form!._id });
             saved('new');
           })

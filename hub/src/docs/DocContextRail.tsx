@@ -59,10 +59,27 @@ export function OutlineList({
  * Which heading the reader is at: the last one whose top has passed 96 px below the top of the view. Scrolling
  * happens in the page's panel, not the window, so it listens to every scroll on the document.
  */
-export function useCurrentHeading(items: OutlineItem[]) {
-  const [current, setCurrent] = useState<string | undefined>(undefined);
+/** Whether the window is wide enough for the margin's headings (Tailwind's xl, 1280 px). */
+const WIDE = '(min-width: 1280px)';
+function useWide() {
+  const [wide, setWide] = useState(() => typeof window !== 'undefined' && !!window.matchMedia?.(WIDE).matches);
   useEffect(() => {
-    if (items.length < 2) return;
+    const mql = window.matchMedia?.(WIDE);
+    if (!mql) return;
+    const onChange = () => setWide(mql.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
+  return wide;
+}
+
+/** The heading in view, or nothing when there is no list to mark (fewer than two headings, or `enabled` off).
+ *  Off, it adds no scroll listener and measures nothing. */
+export function useCurrentHeading(items: OutlineItem[], enabled = true) {
+  const [current, setCurrent] = useState<string | undefined>(undefined);
+  const on = enabled && items.length >= 2;
+  useEffect(() => {
+    if (!on) return;
     let frame = 0;
     const measure = () => {
       frame = 0;
@@ -84,13 +101,14 @@ export function useCurrentHeading(items: OutlineItem[]) {
       document.removeEventListener('scroll', onScroll, { capture: true });
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [items]);
-  return current;
+  }, [items, on]);
+  return on ? current : undefined;
 }
 
 /** The headings in the right margin from 1280 px, next to the text, with the one in view in text-1. */
 export function DocToc({ items, onJump }: { items: OutlineItem[]; onJump: (id: string) => void }) {
-  const current = useCurrentHeading(items);
+  // The list shows from 1280 px only. Below that it is hidden, so it measures nothing on scroll.
+  const current = useCurrentHeading(items, useWide());
   if (items.length < 2) return null;
   return (
     <nav aria-label="On this page" className="sticky top-16 hidden w-52 shrink-0 self-start pt-12 pr-6 xl:block">

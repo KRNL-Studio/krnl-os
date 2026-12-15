@@ -117,7 +117,7 @@ pub(in crate::functions) fn local_keys(store: &krnl_store::Store) -> anyhow::Res
 }
 
 /// One new ES256 private key as a JWK set, in the shape ATLAS_DEVMODE_KEYS takes.
-fn new_key_set() -> String {
+pub(in crate::functions) fn new_key_set() -> String {
     use rand::RngCore;
     let secret = loop {
         let mut d = [0u8; 32];

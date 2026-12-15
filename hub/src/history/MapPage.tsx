@@ -39,7 +39,9 @@ export function MapPage() {
   const items = useQuery(api.historyWeb.mapItemsAll);
   const late = useSkeletonDelay(sessions === undefined);
   const facetKey = JSON.stringify(filters.filter((f) => f.field !== TEXT.id));
-  const kept = useMemo(() => (sessions ? (sessions as SessionRow[]).filter((s) => keeps(filters, s)) : null), [sessions, filters]);
+  // Only the facets pick sessions: a new search text keeps the tree, and only highlights within it.
+  const facets = useMemo(() => JSON.parse(facetKey) as typeof filters, [facetKey]);
+  const kept = useMemo(() => (sessions ? (sessions as SessionRow[]).filter((s) => keeps(facets, s)) : null), [sessions, facets]);
   const tree = useMemo(() => (kept ? buildTree(kept, (items ?? []) as ItemRow[], ALL) : null), [kept, items]);
   const found = useMemo(() => (tree ? search(tree, q) : null), [tree, q]);
   const none = sessions !== undefined && !sessions.length;

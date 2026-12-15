@@ -2,7 +2,6 @@
 // closes it as a duplicate of another issue, or declines it with a reason.
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { formatDistanceToNowStrict } from 'date-fns';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc } from '../../convex/_generated/dataModel';
@@ -20,6 +19,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { errorText } from '@/lib/errors';
 import { StatusIcon } from './meta';
+import { Ago } from '@/lib/Ago';
 
 type Decision = Parameters<ReturnType<typeof useMutation<typeof api.issues.triage>>>[0];
 
@@ -64,8 +64,7 @@ export function IssueTriage({
         Waiting for triage
         <span className="text-subtle-foreground">
           {' · '}
-          {filedBy ?? 'An agent'},{' '}
-          {formatDistanceToNowStrict(issue.createdAt ?? issue._creationTime, { addSuffix: true })}
+          {filedBy ?? 'An agent'}, <Ago at={issue.createdAt ?? issue._creationTime} />
           {findings > 0 && ` · ${findings} ${findings === 1 ? 'finding' : 'findings'} with it`}
         </span>
       </p>

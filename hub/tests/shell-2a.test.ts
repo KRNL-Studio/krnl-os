@@ -2,6 +2,8 @@
 // Wave 2a, the shell (docs/design/kernel-ui-spec.md 3.3, 3.4, 3.18, 4.1 to 4.4): the sidebar a person sees in a
 // local and a hosted workspace, the trail, the header, the title bar's room for a Mac's lights, not-found and the
 // error panel.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { act, createElement as h, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -10,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 import type { Perms } from '../src/shell/access';
 
-vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation: () => async () => '', useConvex: () => ({}) }));
+vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation: () => async () => '', useConvex: () => ({ subscribe: () => () => {}, current: () => ({ value: undefined, error: null, loaded: false }) }) }));
 const signOut = vi.fn();
 vi.mock('../src/auth', () => ({ useAuth: () => ({ signOut, user: null }) }));
 
@@ -152,7 +154,7 @@ describe('the sidebar', () => {
     expect(menu).toContain('Create a workspace');
     expect(menu).not.toMatch(/Join with a code|Invite|room code/);
     await act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
-    const account = await open('Your account and settings');
+    const account = await open('Maya Chen: account and settings');
     expect(account).toContain('Keyboard shortcuts');
     expect(account).not.toContain('Sign out');
   });
@@ -163,7 +165,7 @@ describe('the sidebar', () => {
     expect(menu).toContain('Join with a code');
     expect(menu).toContain('Invite people');
     await act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
-    expect(await open('Your account and settings')).toContain('Sign out');
+    expect(await open('Maya Chen: account and settings')).toContain('Sign out');
   });
 
   test('a hosted member who is not an admin is not offered Invite', async () => {
@@ -222,6 +224,42 @@ describe('project tabs', () => {
   test('any chat channel is the Chat tab, and its channel crumb stays in view', async () => {
     await header('/w/w1/p/p1/chat/c9', [{ label: 'Website relaunch', to: '/w/w1/p/p1' }, { label: 'Chat', to: '/w/w1/p/p1/chat' }, { label: 'design' }]);
     expect(host.querySelector('[data-slot="project-tabs"] [aria-current="page"]')?.textContent).toBe('Chat');
+  });
+
+  test('the tabs sit right after the project on every tab page, with a channel switcher after them', async () => {
+    // A channel's trail "Project / Chat / # design" pushed the tabs 190 px to the right of where Issues has them,
+    // and said Chat twice. From 768 px only the project crumb shows before the tabs.
+    const switcher = h('button', { type: 'button' }, 'design');
+    await header('/w/w1/p/p1/chat/c9', [
+      { label: 'Website relaunch', to: '/w/w1/p/p1' },
+      { label: 'Chat', to: '/w/w1/p/p1/chat' },
+      { label: switcher as unknown as string },
+    ]);
+    const crumbs = [...host.querySelectorAll('[data-slot="breadcrumb"] ol li')];
+    expect(crumbs[0].className).not.toMatch(/(^|\s)md:(sr-only|hidden)/);
+    expect(crumbs[1].className).toContain('md:sr-only');
+    expect(crumbs[2].className).toContain('md:hidden');
+    const after = host.querySelector('[data-slot="project-tabs"] + [data-slot="tab-control"]');
+    expect(after?.textContent).toContain('design');
+    expect(after?.className).toContain('max-md:hidden');
+    expect(after?.querySelector('h1')).not.toBeNull();
+  });
+
+  test('the channel switcher after the tabs is not clipped, as it is not in the trail', async () => {
+    // The trigger pulls its padding out over the crumb's, and its focus ring sits outside it. The crumb's text
+    // truncates (overflow hidden), so chat.css lets the switcher's crumb overflow, in the trail and after the tabs.
+    const switcher = h('button', { type: 'button', 'data-channel-switcher': '' }, 'design');
+    await header('/w/w1/p/p1/chat/c9', [
+      { label: 'Website relaunch', to: '/w/w1/p/p1' },
+      { label: 'Chat', to: '/w/w1/p/p1/chat' },
+      { label: switcher as unknown as string },
+    ]);
+    const css = readFileSync(join(__dirname, '../src/chat/chat.css'), 'utf8');
+    const rule = /([^{}]+)\{\s*overflow: visible;\s*\}/.exec(css.replace(/\/\*[\s\S]*?\*\//g, ''));
+    const selectors = rule![1].split(',').map((s) => s.trim());
+    const spans = [...host.querySelectorAll('[data-channel-switcher]')].map((b) => b.parentElement!);
+    expect(spans.map((s) => s.closest('[data-slot]')?.getAttribute('data-slot'))).toEqual(['breadcrumb', 'tab-control']);
+    for (const span of spans) expect(selectors.some((s) => span.matches(s))).toBe(true);
   });
 
   test('only the tabs the person may see', async () => {

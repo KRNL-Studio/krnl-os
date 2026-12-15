@@ -3,6 +3,7 @@ import { Bell, Bot, CircleDot, FileText, GitPullRequest, Hash, Play, Plus, Send,
 import { Logo } from '@/shell/Logo';
 import { cn } from '@/lib/utils';
 import { prefersReducedMotion, useLive, useSequence } from './motion';
+import { onTabKey, tabAttrs } from './tabKeys';
 
 /* A tour of the rooms inside a project. One window, one room at a time: the
    chips pick a room, and it moves on by itself until someone picks one. */
@@ -41,10 +42,10 @@ export function Rooms() {
           <button
             key={r.key}
             type="button"
-            role="tab"
+            {...tabAttrs(i, at)}
+            onKeyDown={(e) => onTabKey(e, at, ROOMS.length, pick)}
             id={`room-tab-${r.key}`}
             aria-controls="room-panel"
-            aria-selected={i === at}
             onClick={() => pick(i)}
             className="l-chip"
             style={i === at ? { color: r.color, background: r.tint } : undefined}

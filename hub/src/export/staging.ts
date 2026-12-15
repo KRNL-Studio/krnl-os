@@ -152,7 +152,17 @@ export function indexedDbStaging(): Staging {
         request.result.createObjectStore(RUNS, { keyPath: 'key' });
         request.result.createObjectStore(CHUNKS, { keyPath: ['key', 'path', 'seq'] });
       };
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        const db = request.result;
+        // Let go when something wants the database deleted or upgraded: signing out deletes it (forgetExports), and
+        // an open connection here, in this tab or another, would block that and leave a workspace's rows behind.
+        // The next call opens it again.
+        db.onversionchange = () => {
+          db.close();
+          opened = null;
+        };
+        resolve(db);
+      };
       request.onerror = () => reject(failed(request.error));
       request.onblocked = () => reject(new Error('Close the other KRNL OS tabs and try again'));
     }).catch((e) => {

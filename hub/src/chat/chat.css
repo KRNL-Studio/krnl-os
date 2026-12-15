@@ -1,8 +1,10 @@
 /* Chat's own rules (docs/design/kernel-ui-spec.md 7, Chat). Phone rules are in mobile.css, section S4 chat. */
 
-/* The channel menu is the trail's last crumb. Its trigger pulls its padding out over the crumb's, so the name lines
-   up with the other trails; the crumb must not clip that padding. The trigger truncates the name itself. */
-[data-slot='breadcrumb'] h1 > span:has(> [data-channel-switcher]) {
+/* The channel menu is the trail's last crumb, and from 768 px it sits after the project tabs instead. Its trigger
+   pulls its padding out over the crumb's, so the name lines up with the other trails; neither place may clip that
+   padding or the focus ring. The trigger truncates the name itself. */
+[data-slot='breadcrumb'] h1 > span:has(> [data-channel-switcher]),
+[data-slot='tab-control'] span:has(> [data-channel-switcher]) {
   overflow: visible;
 }
 

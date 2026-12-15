@@ -560,17 +560,16 @@ fn revalidate_first_backup(
         Ok(Some(info))
     };
     match check() {
-        Err(err)
-            if err.is::<BackupMismatch>()
-                || matches!(
-                    err.downcast_ref::<krnl_core::AppError>(),
-                    Some(krnl_core::AppError::App { code: "not_found", .. })
-                ) =>
-        {
-            Ok(None)
-        }
+        Err(err) if seen_damaged(&err) => Ok(None),
         other => other,
     }
+}
+
+/// Whether `err` says the backup itself is damaged or gone, as opposed to an error that stopped
+/// checking it (the store not answering, no room here, a limit) and so says nothing about it.
+fn seen_damaged(err: &anyhow::Error) -> bool {
+    err.is::<BackupMismatch>()
+        || matches!(err.downcast_ref::<krnl_core::AppError>(), Some(krnl_core::AppError::App { code: "not_found", .. }))
 }
 
 /// The first verified backup and its durable receipt. The lock lives on the blocking thread,
@@ -810,7 +809,17 @@ pub fn prune(client: &S3Client, retain: usize) -> Result<usize> {
     let mut checked = 0;
     let mut cutoff = None;
     for object in marked.iter().filter(|object| object.ends_with(V2_SUFFIX)) {
-        let info = read_marker(client, object)?;
+        // A damaged marker is not a recovery point, and it must not stop every later prune (the
+        // backup that just finished would then fail each time). An error that says nothing about
+        // the marker (the store did not answer) still stops pruning, as nothing is known yet.
+        let info = match read_marker(client, object) {
+            Ok(info) => info,
+            Err(e) if e.is::<BackupMismatch>() => {
+                tracing::warn!("[backup] {object} is not counted as a recovery point: {e:#}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if info.format == 2
             && info.recovery_checks == RECOVERY_CHECKS
             && sizes.get(object.as_str()) == Some(&info.bytes)
@@ -997,6 +1006,7 @@ pub fn download_latest(client: &S3Client, into: &Path) -> Result<BackupInfo> {
 }
 
 /// Verify and stage a backup. A legacy download is already an encrypted SQLite database.
+#[cfg(test)]
 fn fetch_database(
     client: &S3Client,
     object: &str,
@@ -1016,8 +1026,31 @@ fn fetch_marked_database(
     max_bytes: u64,
     replaced: u64,
 ) -> Result<(BackupInfo, PrivateFile)> {
+    let (info, spool) = download_beside(client, info, db, max_bytes, replaced)?;
+    stage_download(info, spool, db, key, client)
+}
+
+/// Download a backup's object into a private file beside `db`, checked against its marker.
+fn download_beside(
+    client: &S3Client,
+    info: BackupInfo,
+    db: &Path,
+    max_bytes: u64,
+    replaced: u64,
+) -> Result<(BackupInfo, PrivateFile)> {
     let spool = PrivateFile::new(db, "backup-read")?;
     let info = download_marked(client, info, &spool.0, max_bytes, replaced)?;
+    Ok((info, spool))
+}
+
+/// Authenticate a downloaded backup and stage it as a database beside `db`.
+fn stage_download(
+    info: BackupInfo,
+    spool: PrivateFile,
+    db: &Path,
+    key: &[u8; 32],
+    client: &S3Client,
+) -> Result<(BackupInfo, PrivateFile)> {
     let object = &info.object;
     let mut input = File::open(&spool.0)?;
     let mut magic = [0; format::MAGIC.len()];
@@ -1114,11 +1147,33 @@ fn restore_inner(
     }
     let mut refused = Vec::new();
     for object in &candidates {
-        let restored = (|| {
-            let (info, staged) = fetch_database(client, object, db, key, options.max_bytes, replaced)?;
-            snapshot::prepare_backup(&staged.0, key, client, hosted)?;
-            Ok::<_, anyhow::Error>((info, staged))
-        })();
+        let downloaded =
+            read_marker(client, object).and_then(|info| download_beside(client, info, db, options.max_bytes, replaced));
+        let restored = match downloaded {
+            Ok((info, spool)) => (|| {
+                let (info, staged) = stage_download(info, spool, db, key, client)?;
+                snapshot::prepare_backup(&staged.0, key, client, hosted)?;
+                Ok::<_, anyhow::Error>((info, staged))
+            })(),
+            // Seen to be damaged or gone: an older backup is tried.
+            Err(e) if seen_damaged(&e) => Err(e),
+            // The store did not answer, or there is no room or the backup is over the limit. That says
+            // nothing about this backup, and an older one would quietly bring back older data (and
+            // later prunes would delete the newer ones), so the restore stops and can be run again.
+            Err(e) => {
+                return Err(e.context(format!(
+                    "{object} could not be fetched, so no older backup was tried and nothing was restored"
+                )))
+            }
+        };
+        // The same holds for a stored file's check that the store did not answer.
+        let restored = match restored {
+            Err(e) if e.is::<snapshot::StoreUnanswered>() => {
+                let why = format!("{object}'s stored files could not be checked");
+                return Err(e.context(format!("{why}, so no older backup was tried and nothing was restored")));
+            }
+            other => other,
+        };
         // Identity drift and installation errors stop the restore.
         let outcome = match restored {
             Ok((info, staged)) => {

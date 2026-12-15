@@ -62,3 +62,22 @@ test('on a phone the current row keeps its time unless it waits, where Answer ta
   expect(slot?.textContent).toBe('Answer');
   expect(host.querySelector('[aria-label^="Mark done:"]')).toBeNull();
 });
+
+// A row's time ages while the inbox stays open. It used to keep the time of the last render, so "5m" stayed "5m".
+test('a row time ages while the inbox stays open', async () => {
+  vi.useFakeTimers({ now: Date.UTC(2026, 11, 11, 9, 0, 0) });
+  try {
+    phone.on = false;
+    const host = draw([item('a', 'mention')]);
+    const trailing = () => host.querySelector('[data-slot=row-trailing]')?.textContent;
+    expect(trailing()).toContain('now');
+    await act(async () => {
+      vi.advanceTimersByTime(5 * 60_000);
+    });
+    expect(trailing()).toContain('5m');
+  } finally {
+    act(() => root?.unmount());
+    root = undefined;
+    vi.useRealTimers();
+  }
+});

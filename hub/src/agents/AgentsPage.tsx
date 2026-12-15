@@ -30,7 +30,7 @@ import { HeldRuns } from './DeviceRunLimits';
 import { DevicesSection } from './Devices';
 import { AgentRow, ArchivedRow, NotAskedRow, SessionRow } from './AgentRows';
 import { RunDetails, RunRow, RunsBar } from './RunRows';
-import { useQuotaClock, useRunAvailability } from './useRunAvailability';
+import { useQuotaClock, useQuotaQuery, useRunAvailability } from './useRunAvailability';
 import { devicesOf, isLive, LEAD, runSections, whyNoRun, type Member } from './model';
 
 /** How many finished runs show before "Show all". */
@@ -49,7 +49,7 @@ export function AgentsPage() {
   const inbox = useQuery(api.inbox.list, { workspaceId: w.workspace._id });
   const availability = useRunAvailability();
   const refreshAt = useQuotaClock();
-  const policies = useQuery(api.runLimits.devices, { workspaceId: w.workspace._id, refreshAt });
+  const policies = useQuotaQuery(api.runLimits.devices, { workspaceId: w.workspace._id });
   const admin = isAdmin(w);
   const archived = useQuery(api.agents.archived, admin ? { workspaceId: w.workspace._id } : 'skip');
   // Your own devices' Claude Code and Codex sessions (KOB-13). Nobody else's are shown.

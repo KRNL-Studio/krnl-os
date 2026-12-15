@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useQuery } from 'convex/react';
+import { useConvex, useQuery } from 'convex/react';
+import type { FunctionReference } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import { atLeast, useProject, useWorkspace } from '@/shell/workspace';
 
@@ -14,13 +15,33 @@ export function useQuotaClock(active = true) {
   return refreshAt;
 }
 
+/**
+ * A query whose answer changes with time alone (quotas recover), asked again every minute with the same
+ * arguments. A minute in its arguments would make a new, empty query each minute, so the answer would vanish
+ * until the new one came back: access badges blinked and the summon dialog's pick could change.
+ */
+export function useQuotaQuery<Q extends FunctionReference<'query'>>(
+  query: Q,
+  args: Q['_args'] | 'skip',
+): Q['_returnType'] | undefined {
+  const client = useConvex();
+  const key = args === 'skip' ? 'skip' : JSON.stringify(args);
+  useEffect(() => {
+    if (key === 'skip') return;
+    const asked = JSON.parse(key);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) client.refresh(query, asked);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [client, query, key]);
+  return useQuery(query, args);
+}
+
 /** `active` false asks nothing, for a control that repeats down a list and needs it only while open. */
 export function useRunAvailability(active = true) {
   const w = useWorkspace();
-  const refreshAt = useQuotaClock(active);
-  return useQuery(api.runLimits.availability, active ? { workspaceId: w.workspace._id, refreshAt } : 'skip');
+  return useQuotaQuery(api.runLimits.availability, active ? { workspaceId: w.workspace._id } : 'skip');
 }
-
 /** Whether mentioning an agent or giving it an issue would start no run now, so there is nothing to ask
  *  (lib/agentHooks.ts): no runner where it runs, its device refuses this person, or they may not use agents
  *  in the project. Until that is known it counts as starting one, so the question is asked. */

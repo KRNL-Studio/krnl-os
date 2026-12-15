@@ -690,6 +690,18 @@ fn a_server_error_that_keeps_happening_writes_one_row_now_and_then_with_how_many
 }
 
 #[test]
+fn a_held_back_error_is_remembered_by_a_short_key_however_long_its_text() {
+    // A refused argument is quoted whole in its error, and up to 200 are held in memory.
+    let long = format!("invalid type: string \"{}\"", "a".repeat(1 << 20));
+    assert!(super::report::held_key("workspaces:get", &long).len() < 100);
+    // Errors that differ only in their numbers are still the same one.
+    let key = |t: &str| super::report::held_key("issues:list", t);
+    assert_eq!(key("connection 41 reset"), key("connection 42 reset"));
+    assert_ne!(key("connection 41 reset"), key("connection 41 closed"));
+    assert_ne!(key("x"), super::report::held_key("issues:get", "x"));
+}
+
+#[test]
 fn however_many_different_server_errors_there_are_only_so_many_are_recorded_a_minute() {
     let (_app_dir, app) = app("minute");
     let t = now_ms() + 10.0 * 60_000.0;

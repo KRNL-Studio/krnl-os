@@ -4,6 +4,7 @@ import { useMemo } from 'react';
 import { cn } from '@/lib/utils';
 import { IssueKeyLink } from './IssueKeyLink';
 import { ISSUE_LINK, remarkIssueKeys, type IssueRef } from './issueKeys';
+import { Wide } from './Wide';
 
 const NO_ISSUES: ReadonlyMap<string, IssueRef> = new Map();
 
@@ -33,10 +34,10 @@ export function MarkdownRich({
         urlTransform={(url) => (url.startsWith('mention:') || url.startsWith(ISSUE_LINK) ? url : defaultUrlTransform(url))}
         components={{
           pre({ children }) {
-            return <div><pre tabIndex={0} role="region" aria-label="Code block">{children}</pre><p className="scroll-hint">Scroll code horizontally →</p></div>;
+            return <Wide kind="code">{children}</Wide>;
           },
           table({ children }) {
-            return <div><div className="scroll-box" tabIndex={0} role="region" aria-label="Table"><table>{children}</table></div><p className="scroll-hint">Scroll table horizontally →</p></div>;
+            return <Wide kind="table">{children}</Wide>;
           },
           a({ href, children }) {
             if (href?.startsWith('mention:')) {

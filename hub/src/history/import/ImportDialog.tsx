@@ -43,7 +43,10 @@ export function ImportDialog({ source, onSourceChange, base }: { source: ImportS
   const busy = step.s === 'scanning' || step.s === 'sending';
   const exportSource = source && source !== 'claude-code' ? source : null;
 
+  // Bumped by every stop: a file still being looked at, or a batch still on its way, from before it is dropped.
+  const turn = useRef(0);
   const stop = () => {
+    turn.current++;
     worker.current?.postMessage({ cmd: 'cancel' } satisfies ToWorker);
     worker.current?.terminate();
     worker.current = null;
@@ -60,14 +63,17 @@ export function ImportDialog({ source, onSourceChange, base }: { source: ImportS
     const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
     worker.current = w;
     w.onmessage = async (e: MessageEvent<FromWorker>) => {
+      if (worker.current !== w) return;
       const m = e.data;
       if (m.type === 'progress') setStep((s) => (s.s === 'scanning' ? { s: 'scanning', frac: m.frac } : s.s === 'sending' ? { ...s, frac: m.frac } : s));
       else if (m.type === 'preview') { setStep({ s: 'preview', p: m }); stop(); }
       else if (m.type === 'batch') {
         try {
           const counts = await ingest({ sessions: m.sessions });
+          if (worker.current !== w) return;
           w.postMessage({ cmd: 'ack', id: m.id, counts } satisfies ToWorker);
         } catch (err) {
+          if (worker.current !== w) return;
           setStep({ s: 'error', message: errorText(err) });
           stop();
         }
@@ -75,12 +81,14 @@ export function ImportDialog({ source, onSourceChange, base }: { source: ImportS
       else if (m.type === 'done') { setStep({ s: 'done', messages: m.sentMessages, conversations: m.sentConversations, diverged: m.diverged }); stop(); }
       else if (m.type === 'error') { setStep({ s: 'error', message: m.message }); stop(); }
     };
-    w.onerror = () => { setStep({ s: 'error', message: 'Could not read the file. Try again.' }); stop(); };
+    w.onerror = () => { if (worker.current !== w) return; setStep({ s: 'error', message: 'Could not read the file. Try again.' }); stop(); };
     w.postMessage({ cmd, file: f, known: known.current } satisfies ToWorker);
   };
 
   const choose = async (f: File | undefined | null) => {
     if (!f) return;
+    stop();
+    const mine = turn.current;
     file.current = f;
     setName(f.name);
     setStep({ s: 'scanning', frac: 0 });
@@ -88,10 +96,12 @@ export function ImportDialog({ source, onSourceChange, base }: { source: ImportS
       // What the server already holds, so a second run only sends what is new.
       const have: Known = {};
       for (const s of Object.keys(SOURCE)) for (const r of await convex.query(api.historyWeb.importedCounts, { source: s })) have[`${s}:${r.id}`] = r.count;
+      // Cancelled, or the dialog closed, while the counts came: read nothing.
+      if (turn.current !== mine) return;
       known.current = have;
       run('scan', f);
     } catch (err) {
-      setStep({ s: 'error', message: errorText(err) });
+      if (turn.current === mine) setStep({ s: 'error', message: errorText(err) });
     }
   };
 

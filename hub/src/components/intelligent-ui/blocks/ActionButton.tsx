@@ -6,15 +6,10 @@ import { Hint } from '@/components/Hint';
 import { errorText } from '@/lib/errors';
 import { describeAction } from '../actionText';
 import { useIntelligentUi } from '../context';
+import { openUrl } from '../openUrl';
 import type { ActionButtonBlock, UiAction } from '../schema';
 import { ActionSummaryText } from './ActionSummaryText';
 import { buttonVariant } from './buttonVariant';
-
-/** Opens an in-app path in place and anything else in a new tab, without handing it this window. */
-function openUrl(url: string) {
-  if (url.startsWith('/')) window.location.assign(url);
-  else window.open(url, '_blank', 'noopener,noreferrer');
-}
 
 /**
  * A button that adds a row, changes a row or opens a link. One that writes always asks first, saying what it will

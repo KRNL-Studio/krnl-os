@@ -55,13 +55,23 @@ export function InviteDialog({
     setLinkShown(false);
   };
   // What was picked for one code is not carried to the next time the dialog opens: a leaked code
-  // should be the narrow one unless someone chooses otherwise again.
-  const close = () => {
-    reset();
-    setPerms(INVITE_DEFAULTS.perms);
-    setUses(INVITE_DEFAULTS.uses);
-    setDays(INVITE_DEFAULTS.days);
-  };
+  // should be the narrow one unless someone chooses otherwise again. This runs each time the dialog
+  // opens, however it was closed (Done and Cancel close it through the parent, which the dialog's own
+  // close never hears about), and it takes the project the dialog is opened from now, not the one it
+  // was first mounted for.
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) {
+      reset();
+      setPlace(initialProject ?? 'workspace');
+      setPerms(INVITE_DEFAULTS.perms);
+      setUses(INVITE_DEFAULTS.uses);
+      setDays(INVITE_DEFAULTS.days);
+      setWho('person');
+      setAgentName('');
+    }
+  }
 
   /* An invite code always goes through sign-in: it is for people. An agent gets a one-time code it
      trades for its own key, with no browser and no account (Settings, Devices, Connect a device uses the same). */
@@ -105,10 +115,7 @@ export function InviteDialog({
   return (
     <Dialog
       open={open}
-      onOpenChange={(o) => {
-        onOpenChange(o);
-        if (!o) close();
-      }}
+      onOpenChange={onOpenChange}
     >
       <DialogContent size="md">
         <DialogHeader>

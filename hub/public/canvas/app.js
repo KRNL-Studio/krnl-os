@@ -401,7 +401,7 @@ const Atlas = {
       if (!e) continue;
       // Every entry, ours included, is now folded into the board: the cursor says so.
       if (typeof e.t === 'number' && e.t > this.cursor) this.cursor = e.t;
-      if (e.op) { safeIds(e.op); safeIds(e.inv); }
+      if (e.op) { safeStored(e.op); safeStored(e.inv); }
     }
     // What is unconfirmed, oldest first. An open run of typing is the newest of it.
     const run = this.run;
@@ -755,6 +755,34 @@ function safeIds(x) {
   return x;
 }
 
+/* Card places and sizes are written into markup too: the card's style attribute
+   (left, top, width, height) and the points of its arrows' SVG. They arrive from the
+   same places as ids, so a string there ("0;position:fixed;inset:0" or a quote and a
+   tag) would add styles or markup to every viewer's canvas. Every place and size from
+   disk or from another person is forced to a finite number first. A missing one stays
+   missing: cards with no place are laid out on open. A text field's `marks` is not a
+   place: its `h` is the text's print (a string), so the walk leaves it alone. */
+const PLACE_KEYS = new Set(['x', 'y', 'w', 'h']);
+const NOT_PLACES = new Set(['marks']);
+const SIZE_KEYS = new Set(['width', 'height']);
+const place = v => Safe.number(v, -1e7, 1e7, 0);
+function safePlaces(x) {
+  if (Array.isArray(x)) { for (const v of x) safePlaces(v); return x; }
+  if (!x || typeof x !== 'object') return x;
+  for (const k of Object.keys(x)) {
+    const v = x[k];
+    if (NOT_PLACES.has(k)) continue;
+    if (PLACE_KEYS.has(k) && v != null) x[k] = place(v);
+    else if (SIZE_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v) && v.value != null) {
+      v.value = place(v.value);
+    } else if (v && typeof v === 'object') safePlaces(v);
+  }
+  return x;
+}
+
+/** Everything that arrives from disk or from another person, before it is used. */
+function safeStored(x) { return safePlaces(safeIds(x)); }
+
 // ---------------------------------------------------------------- persistence
 //
 // board.json is a cache; history.jsonl is the durable record. Both go through
@@ -828,7 +856,7 @@ function historySteps(text, board) {
   // A step the tail cuts through is left out whole, or undo would take back only part of it.
   const cut = usable.length > recent.length ? groupOf(usable[usable.length - recent.length - 1].hid) : null;
   while (cut && recent.length && groupOf(recent[0].hid) === cut) recent.shift();
-  for (const e of recent) { safeIds(e.inv); if (e.op) safeIds(e.op); }
+  for (const e of recent) { safeStored(e.inv); if (e.op) safeStored(e.op); }
   // Nothing to replay is common (the hub sends the history after the board): a whole-board clone and compare for nothing.
   const replayed = board && recent.length > 0 && recent.every(e => e.op && typeof e.op === 'object') ? replayedInverses(recent, board) : null;
   const steps = logChanges(recent.map((e, i) =>
@@ -871,7 +899,7 @@ async function loadHistory(r, mine) {
   let board = null;
   try { board = JSON.parse(r.board); } catch {}
   if (!board || !Array.isArray(board.cards)) return;
-  safeIds(board);
+  safeStored(board);
   board.arrows = board.arrows || [];
   board.links = board.links || [];
   board.name = r.name || board.name;
@@ -910,7 +938,7 @@ async function openBoard(path) {
   let board = null;
   try { board = JSON.parse(r.board); } catch {}
   if (!board || !Array.isArray(board.cards)) board = starterBoard();
-  safeIds(board);
+  safeStored(board);
   board.arrows = board.arrows || [];
   board.links = board.links || [];
   board.name = r.name || board.name;
@@ -1817,10 +1845,10 @@ function cardHTML(c, nested = false, placed = !nested) {
   ].filter(Boolean).join(' ');
 
   const style = [
-    placed ? `left:${c.x}px` : '', placed ? `top:${c.y}px` : '',
+    placed ? `left:${place(c.x)}px` : '', placed ? `top:${place(c.y)}px` : '',
     `--fill:var(${FILLS[c.chrome.fill] || FILLS.white})`,
-    c.width.mode === 'fixed' ? `width:${c.width.value}px` : 'width:max-content;max-width:760px',
-    c.height.mode === 'fixed' ? `height:${c.height.value}px` : '',
+    c.width.mode === 'fixed' ? `width:${place(c.width.value)}px` : 'width:max-content;max-width:760px',
+    c.height.mode === 'fixed' ? `height:${place(c.height.value)}px` : '',
   ].filter(Boolean).join(';');
 
   const selected = Atlas.sel.cardId === c.id;
@@ -2568,7 +2596,7 @@ function sharePicked() {
 const GAP_ARROW = 10;
 const CLEAR = 10;          // how far a route stays off a card it is passing
 
-function rectOf(c) { return { x: c.x, y: c.y, w: c._w || 0, h: c._h || 0 }; }
+function rectOf(c) { return { x: place(c.x), y: place(c.y), w: c._w || 0, h: c._h || 0 }; }
 
 /* Every card near a run, without asking every card on the board.
  *

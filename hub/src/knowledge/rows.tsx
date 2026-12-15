@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { CircleDot, Database, FileText, Folder as FolderIcon, FolderOpen, Hash, Workflow } from 'lucide-react';
 import { toast } from 'sonner';
 import { Hint } from '@/components/Hint';
 import { errorText } from '@/lib/errors';
+import { useMinute } from '@/lib/useMinute';
 import { fullTime, shortAgo } from './time';
 
 /*
@@ -31,7 +32,7 @@ export function ItemIcon({ icon, kind, open }: { icon?: string; kind: ItemKind; 
 
 /** The time column: short ("3h"), with the full time in a Hint. */
 export function Updated({ at }: { at?: number }) {
-  const [now] = useState(Date.now);
+  const now = useMinute();
   if (at === undefined) return null;
   return (
     <Hint label={fullTime(at)}>

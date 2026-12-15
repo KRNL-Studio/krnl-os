@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { ArrowRightLeft, CalendarDays, CircleDashed, SignalHigh, Tag } from 'lucide-react';
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
@@ -66,6 +66,8 @@ export function IssueBulkBar({
   const undo = useMutation(api.issueBulk.undo);
   const move = useMutation(api.issueBulk.move);
   const [working, setWorking] = useState(false);
+  // One change at a time: a second click before the first answers would send it twice, with two Undos.
+  const inFlight = useRef(false);
   const tooMany = checked.length > BULK_JOB_MAX;
   const busy = working || tooMany;
   const keys = new Map<string, string>(checked.map((c) => [c.id, c.key]));
@@ -82,6 +84,8 @@ export function IssueBulkBar({
   };
 
   const run = async (change: Change) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setWorking(true);
     try {
       if (issueIds.length > BULK_MAX) return onJob(await start({ workspaceId: w.workspace._id, issueIds, ...change }));
@@ -99,11 +103,14 @@ export function IssueBulkBar({
     } catch (e) {
       toast.error(errorText(e));
     } finally {
+      inFlight.current = false;
       setWorking(false);
     }
   };
 
   const moveTo = async (target: Id<'projects'>, folderId: Id<'folders'> | undefined) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setWorking(true);
     const name = w.projects.find((p) => p.project._id === target)?.project.name ?? 'the project';
     // A hundred a call (MOVE_MAX). A move sends no notices, so splitting it changes nothing anyone is told.
@@ -131,6 +138,7 @@ export function IssueBulkBar({
           },
         );
     } finally {
+      inFlight.current = false;
       setWorking(false);
     }
   };
@@ -207,10 +215,10 @@ function DueDate({ disabled, onSet }: { disabled: boolean; onSet: (due: string |
       >
         <Calendar id={gridId} value={date} onSelect={setDate} />
         <div className="flex gap-1 border-t border-border pt-2">
-          <Button size="sm" disabled={!date} onClick={() => void set(date)}>
+          <Button size="sm" disabled={disabled || !date} onClick={() => void set(date)}>
             Set due date
           </Button>
-          <Button size="sm" variant="ghost" onClick={() => void set(null)}>
+          <Button size="sm" variant="ghost" disabled={disabled} onClick={() => void set(null)}>
             Remove it
           </Button>
         </div>
@@ -256,10 +264,15 @@ function Labels({
           ))}
         </datalist>
         <div className="flex gap-1">
-          <Button size="sm" disabled={!name} onClick={() => void set({ addLabels: [name] })}>
+          <Button size="sm" disabled={disabled || !name} onClick={() => void set({ addLabels: [name] })}>
             Add label
           </Button>
-          <Button size="sm" variant="ghost" disabled={!name} onClick={() => void set({ removeLabels: [name] })}>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={disabled || !name}
+            onClick={() => void set({ removeLabels: [name] })}
+          >
             Take it off
           </Button>
         </div>
@@ -323,7 +336,7 @@ function MoveTo({
           />
         )}
         <p className="text-xs text-subtle-foreground">Each one gets a new key there. Its old key still finds it.</p>
-        <Button size="sm" disabled={!target} onClick={() => void go()}>
+        <Button size="sm" disabled={disabled || !target} onClick={() => void go()}>
           Move them
         </Button>
       </PopoverContent>

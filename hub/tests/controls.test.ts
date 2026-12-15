@@ -307,6 +307,21 @@ describe('Filter', () => {
 });
 
 describe('FilterChips', () => {
+  // The chips loaded a field's labels once. The filter menu loads its values afresh, so it can pick a folder made
+  // since, whose chip then showed its bare id for as long as the page stayed open.
+  test('a value picked after the labels loaded shows its label, not its id', async () => {
+    let folders = [{ id: 'f1', label: 'Clients' }];
+    const fields: FilterField[] = [{ id: 'folder', label: 'Folder', icon: ListIcon, values: () => folders }];
+    await render(h(FilterChips, { fields, value: [{ field: 'folder', op: 'is', values: ['f1'] }], onChange: vi.fn() }));
+    await settle();
+    expect(host.querySelector('[data-slot=filter-chips]')?.textContent).toContain('Clients');
+    folders = [...folders, { id: 'f2', label: 'Invoices' }];
+    await render(h(FilterChips, { fields, value: [{ field: 'folder', op: 'is', values: ['f2'] }], onChange: vi.fn() }));
+    await settle();
+    expect(host.querySelector('[data-slot=filter-chips]')?.textContent).toContain('Invoices');
+    expect(host.querySelector('[data-slot=filter-chips]')?.textContent).not.toContain('f2');
+  });
+
   test('renders nothing with no filter, and Clear empties the filters', async () => {
     const change = vi.fn();
     await render(h(FilterChips, { fields: FIELDS, value: [], onChange: change }));

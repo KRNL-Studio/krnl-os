@@ -39,8 +39,9 @@ mod chat;
 mod claims;
 pub(crate) mod client_errors;
 mod colors;
+pub(crate) mod config_check;
 mod database_agent;
-mod database_computed;
+pub(crate) mod database_computed;
 mod database_csv;
 mod database_export;
 mod database_form_html;
@@ -166,6 +167,8 @@ mod issues;
 #[cfg(test)]
 mod issues_tests;
 pub(crate) mod keys;
+#[cfg(test)]
+mod legacy_parity_tests;
 mod link_preview;
 mod live_sessions;
 mod members;

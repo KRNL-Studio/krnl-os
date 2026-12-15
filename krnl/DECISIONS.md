@@ -4,6 +4,40 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 16 Dec 2026 · Data fixes the TypeScript backend does not have
+
+Fixed in the core by the 11 Dec bug fixes (merge train E), with the TypeScript backend left as it is because
+it is legacy (AGENTS.md). Decided by the train's lead while Rohit was away, for his review. Each answers
+differently from `main` only on data that `main` mishandles:
+
+- Folders and views whose `order` is missing sort after those that have one, where the TypeScript sort leaves
+  them wherever its comparison happens to. A new folder, and the folders a removed one leaves behind, take
+  orders past the largest one there, not after the last sibling (`functions/folders.rs` `next_order`).
+- A board too deeply nested to read is found by its name in search, and its text is left out, where the
+  TypeScript search fails as a whole (`knowledge/search.rs`).
+- A copy of database rows that is refused part way (a parent gone, too many files, the storage limit) leaves
+  nothing behind, where the TypeScript keeps the rows it had copied (`database_row_copies.rs`).
+- The stale-issue digest finds yesterday's digest however full the owner's inbox is, where the TypeScript gives
+  up after their 500 oldest open items (`issue_aging.rs`).
+- An issue numbered past what JSON holds exactly is left out when the next issue number is chosen
+  (`krnl-store/src/numbers.rs`).
+
+## 11 Dec 2026 · A hosted core's deep health check reads its own configuration
+
+Before os.krnl.studio moves onto `krnl-serve`, `/api/health?deep=1` on a hosted core lists the problems in
+its configuration, as the TypeScript one does (`hub/server/configCheck.ts`), and answers 503 with `ok: false`
+until they are fixed (`krnl-api/src/functions/config_check.rs`). A local core still lists nothing (21 Nov,
+"desktop health checks the local store"). The core checks only what it reads and starts without: the public
+address (`ATLAS_PUBLIC_URL`, set and https, as remote MCP needs it), what's true?'s key, secret and origin, the
+origins a project may link to, and the dev mode keys. It does not ask the what changed? and what's true?
+services whether they answer, and it says "send events" where the TypeScript says "sign in", since the core
+does not sign people in to what's true? today. Left out, as the core never needs them: the other "is not set"
+checks (krnl-serve will not start without what it needs), the what changed? origin and secret pair and the
+shared secret check (the core does not hand people off to what changed?), the production and preview split
+(every hosted core counts as production), and `WHATS_TRUE_ENCRYPTION_KEY` being unset (the core only opens
+links the TypeScript backend sealed with it). If what's true? sign-in moves to the core, its checks come back
+with it. This replaces the 21 Nov entry's "returns an empty configuration list" for a hosted core.
+
 ## 3 Dec 2026 · A cloud agent can have a doorbell
 
 Asked for by Rohit on 3 Dec 2026, for his review in the PR that adds it. `main` has no doorbell: a
@@ -693,7 +727,7 @@ that expressly exposes pairing without exposing the rest of the desktop API.
 TypeScript checks Postgres and the core checks the local store. Both report the database status,
 timing on success and the commit if known. A cron-authorized `?deep=1` also checks hosted
 configuration on TypeScript. On the core that check returns an empty configuration list because
-the hosted services are absent. Builds with test identities still report `people: true` for the
+the hosted services are absent. (A hosted core now lists its problems: see 11 Dec 2026.) Builds with test identities still report `people: true` for the
 side-by-side runner (`krnl/tools/side-by-side/run.mjs:316`).
 
 ## 21 Nov 2026: shared GitHub writes run at the workspace authority

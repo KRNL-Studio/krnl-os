@@ -89,3 +89,32 @@ fn json_nested_past_the_limit_is_refused_unread() {
     // Brackets inside a string are text, not nesting.
     assert!(parse_board_json::<Node>(&format!("\"{}\"", "[".repeat(10_000)), "Invalid JSON").is_ok());
 }
+
+#[test]
+fn a_wide_object_reads_in_js_key_order_without_sorting_per_key() {
+    // 2000 index keys, largest first, around keys that stay in the order they came, and a repeat of "5":
+    // JS puts index keys first, ascending, keeps the first place of a repeated key and takes its last value.
+    let mut fields = vec![r#""b":0"#.to_owned()];
+    fields.extend((0..2000).rev().map(|n| format!(r#""{n}":{n}"#)));
+    fields.extend([r#""a":0"#, r#""5":"last""#, r#""4294967295":0"#, r#""01":0"#].map(str::to_owned));
+    let object = format!("{{{}}}", fields.join(","));
+    let mut want: Vec<String> = (0..2000).map(|n| n.to_string()).collect();
+    want.extend(["b", "a", "4294967295", "01"].map(str::to_owned));
+
+    // Shallow (serde) and past MAX_JSON_DEPTH (the legacy frame reader) read it the same way.
+    let deep = format!("{}{object}{}", "[".repeat(MAX_JSON_DEPTH + 4), "]".repeat(MAX_JSON_DEPTH + 4));
+    for (text, depth) in [(object.clone(), 0), (deep, MAX_JSON_DEPTH + 4)] {
+        INDEX_KEYS.with(|n| n.set(0));
+        let mut node = parse_board_snapshot(&text, "Invalid board snapshot").unwrap();
+        // Each key's place is worked out once. Sorting again on every new key worked it out about
+        // 2000 * 2000 * 11 / 2 times.
+        assert!(INDEX_KEYS.with(std::cell::Cell::get) <= want.len(), "depth {depth}");
+        for _ in 0..depth {
+            node = node.arr()[0].clone();
+        }
+        let keys: Vec<&str> = node.entries().iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, want, "depth {depth}");
+        assert_eq!(node.get("5").str(), Some("last"), "depth {depth}");
+        assert_eq!(node.get("1999").scalar(), Some(&Value::from(1999)), "depth {depth}");
+    }
+}

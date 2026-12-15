@@ -239,6 +239,9 @@ const ENDED: Record<string, string> = {
   cancelled: 'The move was cancelled',
 };
 
+/** Misses in a row before the dialog says it lost track: with the back-off, about a minute. */
+const LOST_AFTER_MISSES = 15;
+
 export function MoveDialog({
   direction,
   servers,
@@ -271,18 +274,30 @@ export function MoveDialog({
       gone = true;
     };
   }, []);
+  // Answers in a row that said nothing: a refusal, or no move at all while one was running.
+  const [misses, setMisses] = useState(0);
+  const lost = running && misses >= LOST_AFTER_MISSES;
   // While it runs, ask the app how it stands. A refusal is asked again: the core here may be starting again
-  // with the moved workspace.
+  // with the moved workspace. Each miss waits longer, up to a few seconds, and after about a minute of them the
+  // dialog says so and can be closed. An empty answer keeps the last progress, so the dialog never falls back to
+  // its first screen (and its Move button) while a move is running.
   useEffect(() => {
     if (!running) return;
-    const timer = setTimeout(() => {
-      void moveStatus()
-        .then((p) => setProgress(p))
-        .catch(() => {})
-        .finally(() => setAsked((n) => n + 1));
-    }, 400);
+    const timer = setTimeout(
+      () => {
+        void moveStatus()
+          .then((p) => {
+            if (!p) throw new Error('No move');
+            setProgress(p);
+            setMisses(0);
+          })
+          .catch(() => setMisses((n) => n + 1))
+          .finally(() => setAsked((n) => n + 1));
+      },
+      Math.min(400 * 2 ** misses, 5000),
+    );
     return () => clearTimeout(timer);
-  }, [running, asked]);
+  }, [running, asked, misses]);
 
   const start = async () => {
     if (!server) return;
@@ -315,9 +330,9 @@ export function MoveDialog({
   const from = direction === 'away' ? THIS_COMPUTER : (server?.name ?? 'the server');
 
   return (
-    <Dialog open onOpenChange={(o) => !o && !running && onClose()}>
+    <Dialog open onOpenChange={(o) => !o && (!running || lost) && onClose()}>
       {/* While a move runs it is not closed from the corner: Cancel stops it, or it runs to the end. */}
-      <DialogContent data-testid="move-dialog" showCloseButton={!running}>
+      <DialogContent data-testid="move-dialog" showCloseButton={!running || lost}>
         <DialogHeader>
           <DialogTitle>
             {progress ? (ENDED[progress.standing] ?? `Moving to ${progress.target}`) : `Move to ${to}`}
@@ -380,6 +395,12 @@ export function MoveDialog({
             {error}
           </p>
         )}
+        {lost && (
+          <p className="text-base" role="alert">
+            KRNL OS has not heard how the move stands for about a minute. It may still be running. You can close this
+            and open Move workspace again to see where it got to.
+          </p>
+        )}
 
         <DialogFooter>
           {!progress && (
@@ -400,6 +421,11 @@ export function MoveDialog({
           {progress?.standing === 'unfinished' && (
             <Button onClick={() => void finish()} disabled={busy}>
               Open it in {progress.target}
+            </Button>
+          )}
+          {lost && (
+            <Button variant="ghost" onClick={onClose}>
+              Close
             </Button>
           )}
           {progress && !running && (
