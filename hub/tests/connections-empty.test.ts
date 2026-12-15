@@ -13,8 +13,8 @@ const client = {
   current: () => ({ value: { page: [], isDone: true, continueCursor: '' }, error: null, loaded: true }),
 } as unknown as ConvexReactClient;
 
-const render = (inSection?: boolean) =>
-  renderToStaticMarkup(h(MemoryRouter, null, h(ConvexProvider, { client }, h(McpConnections, { inSection }))));
+const render = (inSection?: boolean, onConnect?: () => void) =>
+  renderToStaticMarkup(h(MemoryRouter, null, h(ConvexProvider, { client }, h(McpConnections, { inSection, onConnect }))));
 
 test('no connections on the Connections page is a textured full-panel empty', () => {
   const out = render();
@@ -26,4 +26,10 @@ test('no connections inside a card is a plain empty', () => {
   const out = render(true);
   expect(out).toContain('No connections yet');
   expect(out).not.toContain('data-texture');
+});
+
+test('the empty list offers Connect a client, not a hint about a URL (spec 7, Connections)', () => {
+  const out = render(false, () => {});
+  expect(out).toContain('Connect a client');
+  expect(out).not.toContain('Add the server URL');
 });
