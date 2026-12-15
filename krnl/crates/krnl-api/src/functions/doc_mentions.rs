@@ -330,9 +330,11 @@ pub(crate) fn with_current_names(ctx: &Ctx, r: &Read, me: &Doc, blocks: Vec<Valu
                 let mut out = Doc::new();
                 for (i, unit) in s.encode_utf16().enumerate() {
                     // Spreading a primitive string splits surrogate pairs. serde_json strings
-                    // cannot hold the resulting lone surrogates. Valid document blocks are objects.
+                    // cannot hold the resulting lone surrogates, so the core refuses such a block
+                    // where today's backend answers with broken text. Valid document blocks are
+                    // objects (DECISIONS.md, 16 Dec 2026).
                     let Some(c) = char::from_u32(unit as u32) else {
-                        krnl_core::unported!("withCurrentNames: object spread of a string containing surrogate pairs");
+                        return Err(krnl_core::AppError::app("bad_request", "A block must be an object"));
                     };
                     out.insert(i.to_string(), json!(c.to_string()));
                 }

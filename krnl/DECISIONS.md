@@ -4,6 +4,42 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 16 Dec 2026 · The last `unported!` stops are named refusals
+
+Decided by the wave 2 core lead while Rohit was away, for his review. The core had two paths that answered
+"Not in the desktop app yet" because they could not do what today's backend does. Neither is reachable from a
+valid page, so each is now a refusal that says what is wrong, and nothing is written:
+
+- A page whose content would not read back the same once stored (for example a mark on the document root,
+  which passes `check_document` but cannot be held by the Yjs fragment) is refused with `bad_request`
+  "This page has content that cannot be saved as written" (`functions/doc_content.rs`). Today's backend
+  stores it and silently loses the difference on the next read.
+- A document block that is a bare string with a character outside the Basic Multilingual Plane (an emoji, say)
+  is refused with `bad_request` "A block must be an object" when mention names are filled in
+  (`functions/doc_mentions.rs`). Today's backend spreads the string into lone surrogates, which JSON in the
+  core cannot hold. A string block without such characters still answers as today's does.
+
+The agent API's fallback for an action with no implementation (`Action::Unported`) is gone: every action in
+`ACTIONS` has its own arm, and a test fails if one is added without it.
+
+## 16 Dec 2026 · The core's own agent API fields and actions
+
+Decided by Rohit in KOB-187 and written down here by the wave 2 core lead, so that each entry in
+`tools/side-by-side/gate/known.json` points at a decision. Each is additive: a caller that does not use it
+sees today's answers.
+
+- `db_schema` answers with `schemaHash`, a hash of the database's properties. `db_rows_update` takes it back as
+  `schema_hash` and refuses the update with `conflict` if a property was added, removed or changed since, so an
+  agent never writes values against a schema it has not read (`functions/database_agent.rs`).
+- An edit in `db_rows_update` may carry `expect`, the cell values the agent read. If any row no longer holds
+  them the whole update is refused with `conflict` and nothing is written. Because of it, the refusal of an
+  unknown edit field lists `expect` among the fields an edit takes.
+- `post` takes an optional `dedupe_key`, so a connector that retries does not post the same message twice.
+- The Intelligent UI actions `ui_page_create`, `ui_page_update`, `ui_page_get`, `ui_page_list`,
+  `ui_widget_save`, `ui_widget_get`, `ui_widget_list` and `template_install` (`agent_api/ui.rs`), and the
+  doorbell actions of 3 Dec. They appear in the "Unknown action" refusal's list of known actions, which is why
+  that refusal differs from today's.
+
 ## 16 Dec 2026 · Data fixes the TypeScript backend does not have
 
 Fixed in the core by the 11 Dec bug fixes (merge train E), with the TypeScript backend left as it is because
