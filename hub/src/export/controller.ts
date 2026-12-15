@@ -162,6 +162,8 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
       warnings: done.warnings,
       blob: done.blob,
     });
+    // Finished while Settings was not open: it has downloaded, and nothing will unsubscribe to let the ZIP go.
+    if (!listeners.get(key)?.size) views.delete(key);
   } catch (e) {
     if (isCancel(e)) {
       await staging.clear(key).catch(() => {});

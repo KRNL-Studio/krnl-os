@@ -39,3 +39,10 @@ test('a finished export lets its ZIP go once no screen shows it, and keeps it wh
   await flush();
   expect(viewOf(key)).toEqual({ kind: 'idle', saved: null });
 });
+
+test('an export that finishes while no screen shows it downloads and does not keep its ZIP', async () => {
+  const click = vi.mocked(HTMLAnchorElement.prototype.click);
+  await start({ kind: 'workspace', workspaceId: 'w1' } as never, async () => null, { fresh: true });
+  expect(click).toHaveBeenCalledTimes(1);
+  expect(viewOf(key)).toEqual({ kind: 'idle', saved: null });
+});
