@@ -4,8 +4,8 @@ run-name: ${{ github.event.action == 'labeled' && github.event.label.name == 'ci
 # Run the Rust workspace checks for core code and its CI inputs.
 on:
   pull_request:
-    # labeled: adding the "mac windows" label runs the Mac and Windows jobs on that pull request. A
-    # label event runs only its requested jobs, including the opt-in mold trial.
+    # labeled: adding the "ci-mold-benchmark" label runs the opt-in mold trial. A label event runs
+    # nothing else.
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'krnl/**'
@@ -54,15 +54,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
-# The Linux jobs run on fresh Boat VMs, with no build cache of their own: the jobs with
-# Swatinem/rust-cache restore main's from GitHub, and the others build cold.
+# The Linux jobs run on GitHub's Ubuntu 24.04 runners, with no build cache of their own: the jobs
+# with Swatinem/rust-cache restore main's from GitHub, and the others build cold.
 jobs:
   core-checks:
     name: core checks (fmt, clippy)
-    if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event_name != 'schedule' && github.event.action != 'labeled')
-    runs-on: boat
+    if: github.event_name != 'schedule' && github.event.action != 'labeled'
+    runs-on: ubuntu-24.04
     outputs:
       sync: ${{ steps.scope.outputs.sync }}
     defaults:
@@ -118,10 +116,8 @@ jobs:
 
   core-tests:
     name: core tests
-    if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event_name != 'schedule' && (github.event.action != 'labeled' || github.event.label.name == 'ci-mold-benchmark'))
-    runs-on: boat
+    if: github.event_name != 'schedule' && (github.event.action != 'labeled' || github.event.label.name == 'ci-mold-benchmark')
+    runs-on: ubuntu-24.04
     env:
       # The workspace tests can outlast the compiler cache server's idle timeout.
       SCCACHE_IDLE_TIMEOUT: '0'
@@ -187,10 +183,9 @@ jobs:
     name: sync and identity (clippy, test)
     needs: core-checks
     if: >-
-      !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       needs.core-checks.outputs.sync == 'true')
-    runs-on: boat
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: krnl
@@ -214,10 +209,8 @@ jobs:
   # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job.
   desktop:
     name: desktop shell (clippy)
-    if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event_name != 'schedule' && github.event.action != 'labeled')
-    runs-on: boat
+    if: github.event_name != 'schedule' && github.event.action != 'labeled'
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: krnl
@@ -266,11 +259,8 @@ jobs:
   # Build and test on one Mac so the workspace and test binaries share one warm target.
   mac:
     name: mac (build, test)
-    # On demand and on a pull request labelled "mac windows".
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
+    # On demand and on every pull request: GitHub's runners are free for a public repository.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'labeled')
     runs-on: macos-15
     timeout-minutes: 120
     defaults:
@@ -301,11 +291,8 @@ jobs:
   # requests can land.
   windows:
     name: windows (check)
-    # On demand and on a pull request labelled "mac windows".
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
+    # On demand and on every pull request: GitHub's runners are free for a public repository.
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'labeled')
     runs-on: windows-2025
     timeout-minutes: 90
     defaults:

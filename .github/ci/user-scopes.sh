@@ -2,7 +2,7 @@
 # Make sure this job's user has a systemd user manager, so `systemd-run --user --scope` works and the
 # hub runner's [systemd] tests run (hub/tests/atlas-runner.test.ts; ATLAS_REQUIRE_SCOPES fails them
 # otherwise). The self-hosted guests have one already (provision-guest.sh lingers the ci user), so
-# there this only checks. On a Boat VM the runner's user may have no login session: start its
+# there this only checks. On GitHub's runners the runner's user may have no login session: start its
 # manager and its session bus, and hand the later steps their addresses through GITHUB_ENV.
 set -euo pipefail
 
