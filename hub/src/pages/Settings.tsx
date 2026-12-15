@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Navigate, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
@@ -10,6 +10,7 @@ import {
   Moon,
   MonitorSmartphone,
   Plus,
+  ShieldCheck,
   Sun,
   Trash2,
   UserCog,
@@ -54,6 +55,12 @@ import { ImportCard } from '@/export/ImportCard';
 import { SettingsArchive } from '@/pages/SettingsArchive';
 import { SettingsServerDevices } from '@/pages/SettingsServerDevices';
 import { LocalRunner } from '@/agents/LocalRunner';
+import { useDeviceDetails, useLatestKit } from '@/agents/Devices';
+import { RunLimitsDialog, type DevicePolicy } from '@/agents/DeviceRunLimits';
+import { devicesOf, type Device } from '@/agents/model';
+import { useQuotaQuery } from '@/agents/useRunAvailability';
+import { ClientRecipe } from '@/agents/ClientRecipe';
+import { homeAddress } from '@/agents/setupCommand';
 import { SettingsMoveWorkspace } from '@/pages/SettingsMoveWorkspace';
 import { SettingsCloud } from '@/pages/SettingsCloud';
 import { WorkspaceRules } from '@/rules/WorkingRules';
@@ -983,7 +990,13 @@ function DeviceKeys({
   ticks: Ticks;
   onConnect: () => void;
 }) {
-  const revoke = useMutation(api.keys.revoke);
+  const w = useWorkspace();
+  // Each key's runner (its kit, Update) and who may start runs on it (spec 7: devices live here, not on Agents).
+  const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
+  const policies = useQuotaQuery(api.runLimits.devices, { workspaceId: w.workspace._id });
+  const latest = useLatestKit();
+  const devices = useMemo(() => devicesOf((members ?? []).filter((m) => isAgent(m.member))), [members]);
+  const [limits, setLimits] = useState<DevicePolicy | null>(null);
   const now = Date.now();
   return (
     <QueryState
@@ -1008,41 +1021,86 @@ function DeviceKeys({
             reserve={{ check: true, menu: true }}
           >
             {all.map((k) => {
-              const online = !k.revoked && !!k.lastUsedAt && now - k.lastUsedAt < ONLINE_MS;
-              const used = k.revoked
-                ? 'Revoked'
-                : online
-                  ? 'Online'
-                  : k.lastUsedAt
-                    ? `Seen ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}`
-                    : 'Never used';
+              const policy = policies?.find((p) => p.keyId === k._id);
               return (
-                <ListRow
+                <DeviceKeyRow
                   key={k._id}
-                  title={k.label}
-                  meta={
-                    <>
-                      {hintOf(k.hint)}
-                      {k.agents.length ? ` · ${k.agents.join(', ')}` : ''}
-                    </>
-                  }
-                  trailing={[
-                    <span key="u" className={online ? 'text-muted-foreground' : undefined}>
-                      {used}
-                    </span>,
-                  ]}
-                  disabled={k.revoked}
-                  selected={ticks.checked.has(k._id)}
-                  onSelectedChange={k.revoked ? undefined : (_, range) => ticks.onCheck(k._id, range)}
-                  menuLabel={`Actions for ${k.label}`}
-                  menu={k.revoked ? undefined : [revokeItem(k.label, () => revoke({ keyId: k._id }))]}
+                  k={k}
+                  device={devices.find((d) => d.keyId === k._id)}
+                  policy={policy}
+                  latest={latest}
+                  now={now}
+                  ticks={ticks}
+                  onLimits={policy && !k.revoked ? () => setLimits(policy) : undefined}
                 />
               );
             })}
           </List>
+          {limits && <RunLimitsDialog device={limits} members={members ?? []} onClose={() => setLimits(null)} />}
         </SettingsList>
       )}
     </QueryState>
+  );
+}
+
+/** One device: its key, when it was last seen, and its runner's kit, with Update and who can start runs on it. */
+function DeviceKeyRow({
+  k,
+  device,
+  policy,
+  latest,
+  now,
+  ticks,
+  onLimits,
+}: {
+  k: FunctionReturnType<typeof api.keys.list>[number];
+  device: Device | undefined;
+  policy: DevicePolicy | undefined;
+  latest: string | null;
+  now: number;
+  ticks: Ticks;
+  onLimits?: () => void;
+}) {
+  const w = useWorkspace();
+  const revoke = useMutation(api.keys.revoke);
+  const own = policy?.ownerId === w.me._id;
+  const runner = useDeviceDetails({ device: k.revoked ? undefined : device, latest, now, canUpdate: isAdmin(w) || own, own });
+  const online = !k.revoked && !!k.lastUsedAt && now - k.lastUsedAt < ONLINE_MS;
+  const used = k.revoked
+    ? 'Revoked'
+    : online
+      ? 'Online'
+      : k.lastUsedAt
+        ? `Seen ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}`
+        : 'Never used';
+  const menu: MenuItemSpec[] = [
+    ...runner.menu,
+    ...(onLimits ? [{ id: 'limits', label: 'Who can start runs', icon: ShieldCheck, onSelect: onLimits }] : []),
+    revokeItem(k.label, () => revoke({ keyId: k._id })),
+  ];
+  return (
+    <ListRow
+      title={k.label}
+      meta={
+        <>
+          {hintOf(k.hint)}
+          {/* What needs doing comes first: a row's line is cut off at its end. */}
+          {[...runner.facts, ...(k.agents.length ? [k.agents.join(', ')] : [])].map((f) => ` · ${f}`).join('')}
+        </>
+      }
+      trailing={[
+        <span key="u" className={online ? 'text-muted-foreground' : undefined}>
+          {used}
+        </span>,
+      ]}
+      persistentActions={runner.action}
+      disabled={k.revoked}
+      selected={ticks.checked.has(k._id)}
+      onSelectedChange={k.revoked ? undefined : (_, range) => ticks.onCheck(k._id, range)}
+      menuLabel={`Actions for ${k.label}`}
+      menu={k.revoked ? undefined : menu}
+      onOpen={onLimits}
+    />
   );
 }
 
@@ -1172,6 +1230,9 @@ function NewWorkspaceKey({ onClose }: { onClose: () => void }) {
                 <Copy aria-hidden /> Copy
               </Button>
             </div>
+            {/* How to use it (M15): the MCP address and header, and the commands for Claude Code and Codex. */}
+            <p className="pt-4 text-sm font-medium">Connect with it</p>
+            <ClientRecipe api={homeAddress().api} apiKey={made.key} />
           </div>
         ) : (
           <div className="space-y-5">
