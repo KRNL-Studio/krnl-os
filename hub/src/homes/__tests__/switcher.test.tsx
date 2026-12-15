@@ -158,7 +158,7 @@ describe('the sidebar switcher', () => {
       endpointUrl: 'https://vps.example.com',
       authMode: 'token',
     });
-    registry.add({ name: 'KRNL Cloud', hostType: 'cloud', endpointUrl: 'https://me.krnl.cloud', authMode: 'token' });
+    registry.add({ name: 'KRNL Cloud', hostType: 'cloud', endpointUrl: 'https://me.krnlcloud.app', authMode: 'token' });
     const client = { close: async () => {} } as unknown as ConvexReactClient;
     render(<Switcher client={client} />);
     await settle();
@@ -177,7 +177,7 @@ describe('the sidebar switcher', () => {
     ]);
     // Remote homes were asked whether they answer, by the native side.
     expect(probes().map((p) => p.endpoint)).toEqual(
-      expect.arrayContaining(['https://vps.example.com', 'https://me.krnl.cloud']),
+      expect.arrayContaining(['https://vps.example.com', 'https://me.krnlcloud.app']),
     );
     expect(globalThis.fetch).not.toHaveBeenCalled();
     await settle();
