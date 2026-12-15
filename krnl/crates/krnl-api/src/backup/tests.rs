@@ -1044,6 +1044,27 @@ fn two_backups(dir: &Path, s3: &MockS3) -> (PathBuf, S3Client, BackupInfo, Backu
     (db, client, older, newer)
 }
 
+/// One unreadable marker among the newest backups (a stray upload, a half-written marker) is not
+/// a recovery point. It no longer fails every backup after it, and the older backups are pruned.
+#[test]
+fn a_damaged_marker_does_not_stop_pruning_or_fail_the_backup() {
+    let dir = scratch("bad-marker");
+    let db = database(dir.path(), &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let older = backup_to(&db, &KEY, &client, &quick(1)).unwrap();
+    let stray = format!("{}29991231T235959999Z-0123456789abcdef{V2_SUFFIX}", backups_prefix(&client));
+    {
+        let mut mock = s3.state.lock().unwrap();
+        mock.objects.insert(stray.clone(), b"not a backup".to_vec());
+        mock.objects.insert(format!("{stray}{MARKER}"), b"not a marker".to_vec());
+    }
+    let newer = backup_to(&db, &KEY, &client, &quick(1)).unwrap();
+    assert_eq!(newer.pruned, 1);
+    assert!(s3.object(&older.object).is_none());
+    assert_eq!(verified(&client).unwrap(), vec![stray, newer.object]);
+}
+
 #[test]
 fn a_damaged_newest_backup_is_passed_over_for_the_newest_that_is_whole() {
     let s3 = mock_s3();
@@ -1067,6 +1088,52 @@ fn a_damaged_newest_backup_is_passed_over_for_the_newest_that_is_whole() {
     assert!(text.contains(&newer.object) && text.contains(&older.object), "{text}");
     assert!(text.contains("bytes of the backup, not the") && text.contains("does not match its hash"), "{text}");
     assert_eq!(names(&target), vec!["Kept"]);
+}
+
+/// A store that fails to answer once about the newest backup says nothing about that backup: the
+/// restore stops rather than bring back the older one, and run again it restores the newest.
+#[test]
+fn a_store_error_on_the_newest_backup_stops_the_restore_instead_of_taking_an_older_one() {
+    let s3 = mock_s3();
+    let dir = scratch("store-error");
+    let (_, client, _older, newer) = two_backups(dir.path(), &s3);
+    let fresh_dir = scratch("store-error-new");
+    let fresh = fresh_dir.path().join("krnl.db");
+    s3.state.lock().unwrap().fail_head_once = Some(newer.object.clone());
+    let err = restore_latest(&client, &fresh, &KEY, false).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("503") && text.contains("no older backup was tried"), "{text}");
+    assert!(!fresh.exists() || fresh.metadata().unwrap().len() == 0);
+    assert_eq!(restore_latest(&client, &fresh, &KEY, false).unwrap().object, newer.object);
+    assert_eq!(names(&fresh), vec!["Ada", "Bob"]);
+}
+
+#[test]
+fn a_store_error_on_an_attachment_of_the_newest_backup_stops_the_restore() {
+    let dir = scratch("attachment-store-error");
+    let dir = dir.path();
+    let s3 = mock_s3();
+    let db = database(dir, &["Ada"]);
+    let client = client(&s3);
+    let config = BackupConfig { attempts: 1, ..quick(2) };
+    backup_at(&db, &KEY, &client, &config, jiff::Timestamp::UNIX_EPOCH).unwrap();
+    let attachment = "vps/ws/k";
+    client.put(attachment, Bytes::from_static(b"abc")).unwrap();
+    {
+        let conn = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
+        conn.execute_batch(crate::storage::REMOTE_TABLES).unwrap();
+        conn.execute("insert into blobObjects values ('k', ?1, ?2, 3, 'x', 0)", [&s3.bucket, attachment]).unwrap();
+    }
+    let newer = backup_at(&db, &KEY, &client, &config, jiff::Timestamp::from_second(1).unwrap()).unwrap();
+    // The newest backup is whole, but the store does not answer once while its stored file is checked.
+    s3.state.lock().unwrap().fail_head_once = Some(attachment.into());
+    let fresh_dir = scratch("attachment-store-error-new");
+    let fresh = fresh_dir.path().join("krnl.db");
+    let err = restore_latest(&client, &fresh, &KEY, false).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("no older backup was tried"), "{text}");
+    assert!(!fresh.exists() || fresh.metadata().unwrap().len() == 0);
+    assert_eq!(restore_latest(&client, &fresh, &KEY, false).unwrap().object, newer.object);
 }
 
 #[test]

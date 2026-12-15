@@ -9,7 +9,7 @@ use krnl_core::Table;
 use krnl_store::{Doc, Order};
 use serde_json::{json, Value};
 
-use super::{digest, stale_since, status_since, STALE_BATCH};
+use super::{digest, stale_since, status_since, EARLIER_LOOKED, STALE_BATCH};
 use crate::functions::js::date_parse;
 use crate::functions::prosemirror::take_rows;
 use crate::functions::world::World;
@@ -234,4 +234,44 @@ fn a_day_with_more_workspaces_than_one_batch_takes_several_runs() {
     assert_eq!(done[0]["finishedAt"].as_f64(), Some(t0 + 5.0 * 60_000.0));
     assert_eq!(a.digest(t0 + 10.0 * 60_000.0), Value::Null);
     assert_eq!(a.stale_items(&a.w.owner, false).len(), 1);
+}
+
+/// Rust only: an owner with more open inbox items than the clean-up looks at still gets one digest a
+/// day. Yesterday's is among their newest items, so it is the one the next day's replaces.
+#[test]
+fn the_next_days_digest_replaces_the_last_for_an_owner_with_a_busy_inbox() {
+    let a = Aging::new("aging-busy-inbox");
+    let ws = a.w.ws.clone();
+    let me = a.w.me.clone();
+    a.w.app
+        .store
+        .write(|w| {
+            for i in 0..EARLIER_LOOKED {
+                let note =
+                    json!({ "workspaceId": ws, "recipientId": me, "kind": "mention", "title": format!("Mention {i}") });
+                w.insert(Table::Notifications, fields(note))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let t0 = date_parse("2030-03-01T09:00:00Z");
+    let id = a.file(&a.build, "Review the importer");
+    a.move_to(&id, "in_review");
+    a.clock(&id, t0 - 5.0 * DAY, t0 - 5.0 * DAY);
+
+    assert_eq!(a.digest(t0), json!({ "notices": 1, "finished": true }));
+    assert_eq!(a.digest(t0 + DAY), json!({ "notices": 1, "finished": true }));
+    // Counted in the store: the inbox list stops at fewer items than this owner has open.
+    let open_stale =
+        a.w.app
+            .store
+            .read(|r| {
+                let range = krnl_store::Index::get(Table::Notifications, "by_recipientId_and_doneAt")?
+                    .eq("recipientId", me.as_str())
+                    .eq("doneAt", Value::Null);
+                let open = take_rows(r.walk(&range, Order::Asc, None)?, usize::MAX);
+                Ok(open.iter().filter(|n| n.get("kind") == Some(&json!("stale"))).count())
+            })
+            .unwrap();
+    assert_eq!(open_stale, 1);
 }

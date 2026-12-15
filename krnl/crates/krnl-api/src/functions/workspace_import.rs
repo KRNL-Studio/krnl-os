@@ -59,10 +59,18 @@ pub(crate) struct Limits {
     pub body: usize,
     /// The most JSON the tables may unpack to, counted as it is read, not as the ZIP declares it.
     pub tables: u64,
+    /// The most values (lists, objects, and the items in them) the tables may hold. Parsed JSON takes
+    /// ten or more times the room of its text when it is mostly small values, as `[0,0,0]` or `[{},{}]`
+    /// is, so the bytes alone do not bound the memory an import takes.
+    pub values: u64,
+    /// A server's limits: it has the room of a small machine, where the desktop app has far more.
+    pub server: bool,
 }
 
-pub(crate) const LOCAL_LIMITS: Limits = Limits { body: 512 * 1024 * 1024, tables: 1024 * 1024 * 1024 };
-pub(crate) const HOSTED_LIMITS: Limits = Limits { body: 256 * 1024 * 1024, tables: 128 * 1024 * 1024 };
+pub(crate) const LOCAL_LIMITS: Limits =
+    Limits { body: 512 * 1024 * 1024, tables: 1024 * 1024 * 1024, values: 64 * 1024 * 1024, server: false };
+pub(crate) const HOSTED_LIMITS: Limits =
+    Limits { body: 256 * 1024 * 1024, tables: 128 * 1024 * 1024, values: 2 * 1024 * 1024, server: true };
 
 /// One import at a time on a core: each holds its export and its parsed tables in memory, so two at once
 /// would hold twice as much, and they would only wait on the write lock in turn anyway.
@@ -170,7 +178,31 @@ struct Export {
     archive: zip::ZipArchive<Cursor<Vec<u8>>>,
 }
 
-fn read_export(bytes: Vec<u8>, tables_max: u64) -> AppResult<Export> {
+/// How many values `json` holds, near enough: each list and object, and each item after the first in
+/// one (its commas), outside strings. Counted before the text is parsed, so it costs no more memory.
+fn values_in(json: &str) -> u64 {
+    let (mut n, mut in_string, mut escaped) = (0u64, false, false);
+    for b in json.bytes() {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'[' | b'{' | b',' => n += 1,
+                _ => {}
+            }
+        }
+    }
+    n
+}
+
+fn read_export(bytes: Vec<u8>, limits: Limits) -> AppResult<Export> {
+    let tables_max = limits.tables;
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| bad(NOT_AN_EXPORT))?;
     let mut tables = BTreeMap::new();
     let mut files = HashMap::new();
@@ -179,6 +211,7 @@ fn read_export(bytes: Vec<u8>, tables_max: u64) -> AppResult<Export> {
     // What is left of `tables_max`, less each table as it is actually read: an entry's declared size is the
     // ZIP author's word, and an entry can inflate to far more.
     let mut left = tables_max;
+    let mut values_left = limits.values;
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|_| bad(NOT_AN_EXPORT))?;
         let name = entry.name().map_err(|_| bad(NOT_AN_EXPORT))?.into_owned();
@@ -192,6 +225,18 @@ fn read_export(bytes: Vec<u8>, tables_max: u64) -> AppResult<Export> {
                 .read_to_string(&mut text)
                 .map_err(|_| bad(format!("{name} in this export could not be read.")))?;
             left = left.checked_sub(text.len() as u64).ok_or_else(too_large)?;
+            values_left = values_left.checked_sub(values_in(&text)).ok_or_else(|| {
+                // The desktop app can move the workspace to the server once it is in.
+                let elsewhere = if limits.server {
+                    " Import it in the KRNL OS desktop app, which can hold more, and move it here from there."
+                } else {
+                    ""
+                };
+                bad(format!(
+                    "This export's tables hold more than {} values, too many to import here.{elsewhere}",
+                    limits.values
+                ))
+            })?;
             let rows: Vec<Value> = serde_json::from_str(&text)
                 .map_err(|_| bad(format!("{name} in this export is not a list of rows.")))?;
             let rows = rows
@@ -329,6 +374,55 @@ impl Report {
     }
 }
 
+/// Leaves out every row whose parent is not among `rows`, and with it every row below it, however deep.
+/// A parent is a field of `parents_of(table)` holding a non-empty id. One pass to find the rows whose
+/// parent is missing, then one walk down from them: a chain of n rows costs about n, not n squared (a
+/// chain whose root's parent was missing used to take one pass over every row per level, inside the
+/// write). Rows that only point at each other, a cycle with nothing missing, stay, as before. The ids
+/// of `rows` are unique by now.
+fn prune_orphans<'p>(
+    rows: &mut Vec<(&'static str, Table, Doc)>,
+    report: &mut Report,
+    mut parents_of: impl FnMut(&str) -> &'p [(&'p str, &'p str)],
+) {
+    let mut dead = vec![false; rows.len()];
+    {
+        let index: HashMap<&str, usize> =
+            rows.iter().enumerate().map(|(i, (_, _, row))| (str_of(row, "_id"), i)).collect();
+        let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut below: Vec<usize> = Vec::new();
+        for (i, (table, _, row)) in rows.iter().enumerate() {
+            for (field, _) in parents_of(table) {
+                let Some(parent) = row.get(*field).and_then(Value::as_str).filter(|p| !p.is_empty()) else {
+                    continue;
+                };
+                if index.contains_key(parent) {
+                    children.entry(parent).or_default().push(i);
+                } else if !dead[i] {
+                    dead[i] = true;
+                    below.push(i);
+                }
+            }
+        }
+        while let Some(i) = below.pop() {
+            for &child in children.get(str_of(&rows[i].2, "_id")).map_or(&[][..], Vec::as_slice) {
+                if !dead[child] {
+                    dead[child] = true;
+                    below.push(child);
+                }
+            }
+        }
+    }
+    let mut dead = dead.into_iter();
+    rows.retain(|(table, _, _)| {
+        let orphan = dead.next().unwrap_or(false);
+        if orphan {
+            report.leave_out(table, 1, "Its parent is not in the export.");
+        }
+        !orphan
+    });
+}
+
 /// The editor's copy of an imported page, made from its blocks when they read as a page and from its
 /// Markdown otherwise, as the page's first version. Its revision history came in with it
 /// (`docRevisions`), so no revision is recorded: the page reads as it was exported.
@@ -346,10 +440,9 @@ fn write_page(w: &Write, id: &str, ws: &str, blocks: Option<Value>, markdown: &s
     Ok(())
 }
 
-/// Imports the export in `bytes` as a new workspace of the caller. Returns its id, its name and what
+/// Imports `export` (`read_export`) as a new workspace of the caller. Returns its id, its name and what
 /// came in and what stayed out.
-pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>, limits: Limits) -> AppResult<Value> {
-    let mut export = read_export(bytes, limits.tables)?;
+fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
     if export.tables.contains_key("users") || export.tables.contains_key("historySessions") {
         return Err(bad(
             "This is an export of one person's data (Export my data), not of a workspace. Choose a workspace export.",
@@ -365,8 +458,7 @@ pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>, limits: Limits) -> Ap
     let user_id = str_of(&user, "_id").to_owned();
     let mut report = Report::default();
 
-    // Which rows come in. A row whose parent stays out stays out with it, so this runs until nothing
-    // more drops.
+    // Which rows come in. A row whose parent stays out stays out with it, however deep (prune_orphans).
     let mut rows: Vec<(&'static str, Table, Doc)> = Vec::new();
     for (name, table_rows) in std::mem::take(&mut export.tables) {
         if let Some(table) = IMPORTED.iter().find(|t| **t == name).copied() {
@@ -400,22 +492,7 @@ pub(crate) fn import(ctx: &Ctx, w: &Write, bytes: Vec<u8>, limits: Limits) -> Ap
     });
     let mut seen = HashSet::new();
     rows.retain(|(_, _, row)| seen.insert(str_of(row, "_id").to_owned()));
-    loop {
-        let alive: HashSet<String> = rows.iter().map(|(_, _, row)| str_of(row, "_id").to_owned()).collect();
-        let before = rows.len();
-        rows.retain(|(table, _, row)| {
-            let orphan = parents(table).iter().any(|(field, _)| {
-                row.get(*field).and_then(Value::as_str).is_some_and(|p| !p.is_empty() && !alive.contains(p))
-            });
-            if orphan {
-                report.leave_out(table, 1, "Its parent is not in the export.");
-            }
-            !orphan
-        });
-        if rows.len() == before {
-            break;
-        }
-    }
+    prune_orphans(&mut rows, &mut report, parents);
 
     // The new workspace, and the rows of the export that are the new workspace's own.
     let wanted = str_of(&old_workspace, "name").trim().to_owned();
@@ -586,9 +663,11 @@ pub(crate) async fn handle(State(app): State<Arc<App>>, req: Request) -> Respons
     };
     let run = tokio::task::spawn_blocking(move || {
         let _running = running;
+        // Unzipped and parsed before the write lock is taken: every other write on the core waits on it.
+        let export = read_export(body, limits)?;
         let (value, writes) = app.store.write_tracked(|w| {
             let ctx = Ctx::new(&app, &caller);
-            import(&ctx, w, body, limits).map_err(anyhow::Error::from)
+            import(&ctx, w, export).map_err(anyhow::Error::from)
         })?;
         crate::scheduler::announce(&app, &writes);
         Ok::<_, anyhow::Error>(value)

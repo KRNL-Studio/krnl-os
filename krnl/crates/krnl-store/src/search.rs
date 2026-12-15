@@ -277,10 +277,15 @@ impl<'c> Read<'c> {
         let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
         // Keep the worst hit at the top so a new hit can displace it without growing the heap.
         let mut hits = BinaryHeap::new();
-        let mut retained = HashSet::new();
+        // A row comes once for each of its words a probe finds. Its answer is the same each time: a row
+        // that did not make the heap never will (the heap's worst only gets better), and one that did is
+        // in it. So each row is read and ranked once. Skipping only the rows in the heap read a row
+        // outside it once per matching word, so a short prefix in a big workspace cost postings times
+        // vector size.
+        let mut seen = HashSet::new();
         'rows: while let Some(row) = rows.next()? {
             let id = row.get_ref(0)?.as_str()?;
-            if retained.contains(id) {
+            if !seen.insert(id.to_owned()) {
                 continue;
             }
             for (i, (_, want)) in query.eq.iter().enumerate() {
@@ -288,6 +293,8 @@ impl<'c> Read<'c> {
                     continue 'rows;
                 }
             }
+            #[cfg(test)]
+            tests::VECTORS_READ.with(|n| n.set(n.get() + 1));
             let vector: TsVector = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
             if !matches(&vector, &tsquery) {
                 continue;
@@ -295,11 +302,8 @@ impl<'c> Read<'c> {
             // `+ 0.0` makes a negative zero positive, as Postgres orders the two as equal.
             let hit = Hit { rank: rank(&vector, &tsquery) + 0.0, id: id.to_owned(), created: row.get(1)? };
             if hits.len() < SEARCH_LIMIT {
-                retained.insert(hit.id.clone());
                 hits.push(hit);
             } else if let Some(mut worst) = hits.peek_mut().filter(|worst| hit < **worst) {
-                retained.remove(&worst.id);
-                retained.insert(hit.id.clone());
                 *worst = hit;
             }
         }
@@ -559,6 +563,11 @@ mod tests {
     use krnl_core::Clock;
     use serde_json::json;
 
+    thread_local! {
+        /// How many search vectors `hits` read on this thread.
+        pub(super) static VECTORS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn obj(v: Value) -> Doc {
         v.as_object().unwrap().clone()
     }
@@ -661,6 +670,37 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_row_with_many_matching_words_is_read_and_ranked_once() {
+        let (_store_dir, store_path) = temp_db("search-once");
+        let store = Store::open_for_test(&store_path, &[24u8; 32]).unwrap();
+        // Ten words that "stat" begins in every row, and more rows than the hit cap, so some rows rank
+        // outside the kept hits.
+        let body = "station stationery statue statute stature statistic static statin stator statehood";
+        let rows = SEARCH_LIMIT + 50;
+        store
+            .write(|w| {
+                for _ in 0..rows {
+                    w.insert(Table::Messages, obj(json!({"workspaceId":"w","body":body})))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
+            .read(|r| {
+                let query = in_w("stat");
+                VECTORS_READ.with(|n| n.set(0));
+                assert_eq!(r.hits(&query)?.len(), SEARCH_LIMIT);
+                // Before, each of the 50 rows outside the cap was read once per word: about 500 more.
+                assert_eq!(VECTORS_READ.with(std::cell::Cell::get), rows);
+                Ok(())
+            })
+            .unwrap();
+        // The newest rows win the tie, as before.
+        let found = found(&store, &in_w("stat"));
+        assert_eq!(found.len(), SEARCH_LIMIT);
     }
 
     #[test]
@@ -1292,6 +1332,8 @@ mod tests {
                     let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
                     let mut matched = 0;
                     while let Some(row) = rows.next()? {
+                        #[cfg(test)]
+                        tests::VECTORS_READ.with(|n| n.set(n.get() + 1));
                         let vector: TsVector = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
                         matched += usize::from(matches(&vector, &tsquery));
                     }

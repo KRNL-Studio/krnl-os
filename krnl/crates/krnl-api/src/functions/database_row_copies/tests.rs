@@ -63,3 +63,51 @@ let doc=tx.get(Table::Docs,page.as_str().unwrap())?.unwrap();
     );
     assert_eq!(over, "ids: change at most 100 rows at once, not 101");
 }
+
+#[test]
+fn a_row_skipped_part_way_leaves_no_copy_behind() {
+    let w = World::new("row-copy-skipped");
+    let db = w.ok(
+        &w.owner,
+        "databases:create",
+        json!({"workspaceId":w.ws,"name":"Copies","properties":[{"id":"title","name":"Name","type":"title"}]}),
+    );
+    let added =
+        w.ok(&w.owner, "databases:rowsAdd", json!({"databaseId":db,"rows":[{"title":"Busy"},{"title":"Plain"}]}));
+    let (busy, plain) = (added["ids"][0].as_str().unwrap(), added["ids"][1].as_str().unwrap());
+    let page = w.ok(&w.owner, "databases:ensurePage", json!({"databaseId":db,"rowId":busy}));
+    // More attachments on its page than a copy takes: the copy is refused after its row was added.
+    w.app
+        .store
+        .write(|tx| {
+            for i in 0..501 {
+                tx.insert(
+                    Table::DocMedia,
+                    fields(json!({"workspaceId":w.ws,"docId":page,"storageId":format!("missing{i}"),"name":"a.txt",
+                                  "size":1,"contentType":"text/plain","createdBy":w.me})),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let rows_in = |db: &Value| {
+        w.app
+            .store
+            .read(|r| {
+                Ok(r.conn().query_row(
+                    "select count(*) from databaseRows where json_extract(doc, '$.databaseId') = ?1",
+                    [db.as_str().unwrap()],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(rows_in(&db), 2);
+
+    let copies = w.ok(&w.owner, "databaseRowCopies:duplicate", json!({"databaseId":db,"rowIds":[busy, plain]}));
+    assert_eq!(copies["skipped"], json!([{"id":busy,"reason":"Too many template attachments"}]));
+    assert_eq!(copies["done"], 1);
+    assert_eq!(copies["ids"].as_array().unwrap().len(), 1);
+    // Before, the refused copy stayed too: four rows, not three.
+    assert_eq!(rows_in(&db), 3);
+}
