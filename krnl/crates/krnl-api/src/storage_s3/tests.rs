@@ -151,6 +151,18 @@ pub(crate) struct Mock {
     bad_signatures: usize,
     /// Answer the next this many requests with a 503, as a store that is down does.
     pub fail_next: usize,
+    /// Answer the next this many multipart part uploads with a 503, everything else as usual.
+    pub fail_parts: usize,
+    /// Complete the next multipart upload, then answer the completion with a 500, as when the answer
+    /// is lost on its way back.
+    pub lose_completion: bool,
+    /// Multipart uploads (key, id) that the next this many multipart listings name, whether or not
+    /// they were aborted, as a store whose listing never catches up does.
+    pub ghost_uploads: (Vec<(String, String)>, usize),
+    /// Answer every listing page after the first with the token it was asked for.
+    pub repeat_token: bool,
+    /// Object keys whose deletes are answered with a 503.
+    pub fail_deletes_of: Vec<String>,
     /// Answer multipart completions 200 with an error document in the body.
     pub complete_with_error: bool,
     /// Change a byte of the completed object while preserving its length.
@@ -288,6 +300,20 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
         return s3_error(StatusCode::SERVICE_UNAVAILABLE, "SlowDown");
     }
     let param = |name: &str| query.split('&').find_map(|p| p.strip_prefix(&format!("{name}="))).map(percent_decode);
+    if parts.uri.path() == format!("/{bucket}")
+        && method == "GET"
+        && query.split('&').any(|p| p == "uploads=" || p == "uploads")
+    {
+        let mut xml = String::from("<?xml version=\"1.0\"?><ListMultipartUploadsResult>");
+        if mock.ghost_uploads.1 > 0 {
+            mock.ghost_uploads.1 -= 1;
+            for (key, id) in &mock.ghost_uploads.0 {
+                xml.push_str(&format!("<Upload><Key>{}</Key><UploadId>{id}</UploadId></Upload>", xml_escape(key)));
+            }
+        }
+        xml.push_str("<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>");
+        return (StatusCode::OK, xml).into_response();
+    }
     if parts.uri.path() == format!("/{bucket}") && method == "GET" && param("list-type").as_deref() == Some("2") {
         let prefix = param("prefix").unwrap_or_default();
         let mut keys: Vec<(&String, &Vec<u8>)> = mock.objects.iter().filter(|(k, _)| k.starts_with(&prefix)).collect();
@@ -303,10 +329,11 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
         }
         xml.push_str(&format!("<IsTruncated>{more}</IsTruncated>"));
         if more {
-            xml.push_str(&format!(
-                "<NextContinuationToken>{}</NextContinuationToken>",
-                xml_escape(page.last().unwrap().0)
-            ));
+            let token = match after.as_deref() {
+                Some(asked) if mock.repeat_token => asked.to_owned(),
+                _ => page.last().unwrap().0.clone(),
+            };
+            xml.push_str(&format!("<NextContinuationToken>{}</NextContinuationToken>", xml_escape(&token)));
         }
         xml.push_str("</ListBucketResult>");
         return (StatusCode::OK, xml).into_response();
@@ -315,6 +342,9 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
         return s3_error(StatusCode::NOT_FOUND, "NoSuchBucket");
     };
     let key = percent_decode(key);
+    if method == "DELETE" && param("uploadId").is_none() && mock.fail_deletes_of.contains(&key) {
+        return s3_error(StatusCode::SERVICE_UNAVAILABLE, "SlowDown");
+    }
     match (
         method.as_str(),
         param("uploadId"),
@@ -331,6 +361,10 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
                 .into_response()
         }
         ("PUT", Some(id), Some(n), _) => {
+            if mock.fail_parts > 0 {
+                mock.fail_parts -= 1;
+                return s3_error(StatusCode::SERVICE_UNAVAILABLE, "SlowDown");
+            }
             let Some(parts) = mock.uploads.get_mut(&id) else { return s3_error(StatusCode::NOT_FOUND, "NoSuchUpload") };
             let n: u32 = n.parse().unwrap();
             parts.insert(n, body);
@@ -354,6 +388,9 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
                 *whole.first_mut().unwrap() ^= 1;
             }
             mock.objects.insert(key, whole);
+            if std::mem::take(&mut mock.lose_completion) {
+                return s3_error(StatusCode::INTERNAL_SERVER_ERROR, "InternalError");
+            }
             (
                 StatusCode::OK,
                 "<CompleteMultipartUploadResult><Key>k</Key><ETag>&quot;whole-etag&quot;</ETag></CompleteMultipartUploadResult>",
@@ -1348,4 +1385,132 @@ async fn a_multipart_upload_whose_abort_failed_is_never_overwritten_by_a_retry()
     assert!(noted(&w).is_empty());
     assert!(s3.state.lock().unwrap().uploads.is_empty(), "an upload was left open in the bucket");
     assert_eq!(s3.object(&object).unwrap(), bytes);
+}
+
+// ----- Round 6: parts sent again, listings that do not end, and deletes that hold up the rest -----
+
+#[test]
+fn a_part_or_completion_that_fails_for_a_moment_is_sent_again_not_the_whole_upload() {
+    let s3 = mock_s3();
+    let mut config = s3.config("");
+    config.part_bytes = 1000;
+    let client = S3Client::new(config);
+    let bytes = pattern(2_500);
+    let read = |o: u64, l: u64| -> Result<Vec<u8>> { Ok(bytes[o as usize..(o + l) as usize].to_vec()) };
+    // Two parts answered 503 once each: each is sent again, and the upload is started only once.
+    s3.state.lock().unwrap().fail_parts = 2;
+    client.put_multipart("big", 2_500, |_| Ok(()), read).unwrap();
+    assert_eq!(s3.object("big").unwrap(), bytes);
+    let log = s3.log();
+    assert_eq!(log.iter().filter(|l| l.starts_with("POST") && l.contains("uploads")).count(), 1, "{log:?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("PUT")).count(), 5, "{log:?}");
+    // A completion whose answer is lost on the way back: the next try finds the upload gone and the
+    // object there whole, which is a completed upload.
+    s3.state.lock().unwrap().lose_completion = true;
+    client.put_multipart("again", 2_500, |_| Ok(()), read).unwrap();
+    assert_eq!(s3.object("again").unwrap(), bytes);
+    // A store that stays down still ends the upload with an error after a few tries, and aborts it.
+    s3.state.lock().unwrap().fail_parts = 1000;
+    let err = client.put_multipart("down", 2_500, |_| Ok(()), read).unwrap_err();
+    assert!(format!("{err:#}").contains("SlowDown"), "{err:#}");
+    assert_eq!(s3.state.lock().unwrap().fail_parts, 1000 - 1 - PART_RETRY_DELAYS.len());
+    assert!(s3.object("down").is_none());
+    assert!(s3.state.lock().unwrap().uploads.is_empty());
+}
+
+#[test]
+fn clearing_ends_when_the_store_keeps_listing_an_upload_it_was_told_to_abort() {
+    let s3 = mock_s3();
+    let client = S3Client::new(s3.config(""));
+    client.put("ws/a", Bytes::from_static(b"a")).unwrap();
+    // A listing that names an aborted upload once more before it catches up: aborted again, and the
+    // clear goes on.
+    s3.state.lock().unwrap().ghost_uploads = (vec![("ws/a".into(), "lagging".into())], 2);
+    client.clear("ws/").unwrap();
+    assert!(s3.keys().is_empty());
+    // One that never stops naming it ends the clear with an error after three aborts, not a loop.
+    s3.state.lock().unwrap().ghost_uploads = (vec![("ws/b".into(), "ghost".into())], 50);
+    let err = client.clear("ws/").unwrap_err();
+    assert!(format!("{err:#}").contains("told to abort"), "{err:#}");
+    let aborts = s3.log().iter().filter(|l| l.starts_with("DELETE") && l.contains("uploadId=ghost")).count();
+    assert_eq!(aborts, 3);
+}
+
+#[test]
+fn a_listing_that_hands_back_a_token_it_gave_before_is_refused() {
+    let s3 = mock_s3();
+    let client = S3Client::new(s3.config(""));
+    for key in ["p/a", "p/b", "p/c", "p/d", "p/e"] {
+        client.put(key, Bytes::from_static(b"x")).unwrap();
+    }
+    assert_eq!(client.list("p/").unwrap().len(), 5);
+    s3.state.lock().unwrap().repeat_token = true;
+    let before = s3.log().len();
+    let err = client.list("p/").unwrap_err();
+    assert!(format!("{err:#}").contains("already sent"), "{err:#}");
+    assert_eq!(s3.log().len() - before, 2, "it went round instead of stopping");
+}
+
+#[test]
+fn numeric_character_references_in_an_answer_are_decoded() {
+    assert_eq!(xml_unescape("it&#39;s &#x27;q&#X27; &amp;lt; &lt;&gt;&quot;&apos;"), "it's 'q' &lt; <>\"'");
+    assert_eq!(xml_unescape("&#233;t&#xe9;"), "été");
+    // Not references: kept as they are.
+    assert_eq!(
+        xml_unescape("a & b &#; &#xZZ; &nope; &#1114112; &#55296; &"),
+        "a & b &#; &#xZZ; &nope; &#1114112; &#55296; &"
+    );
+    // An ETag MinIO writes with numbers is the ETag the completion names.
+    let etag = xml_value("<ETag>&#34;abc&#34;</ETag>", "ETag").unwrap();
+    assert_eq!(etag, "\"abc\"");
+}
+
+#[tokio::test]
+async fn deletes_for_another_bucket_or_that_keep_failing_do_not_hold_up_the_rest() {
+    use krnl_store::rusqlite::params;
+    let s3 = mock_s3();
+    let w = World::new("s3-delete-batch");
+    with_store(&w, s3.config("ws"));
+    let note = |bucket: &str, objects: &[String]| {
+        w.app
+            .store
+            .write(|wr| {
+                for object in objects {
+                    wr.conn().execute(
+                        "insert into blobDeletes (bucket, object, at) values (?1, ?2, 1)",
+                        params![bucket, object],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    // More older deletes than one batch holds, noted for another bucket (as after KRNL_S3_BUCKET changed).
+    let (id, _) = attached(&w, b"to be deleted");
+    assert_eq!(offload(&w).uploaded, 1);
+    note("old-bucket", &(0..70).map(|n| format!("ws/old-{n}")).collect::<Vec<_>>());
+    w.app.store.write(|wr| storage::delete(wr, &id)).unwrap();
+    assert_eq!(offload(&w).deleted, 1);
+    assert!(s3.object(&format!("ws/{id}")).is_none());
+    // The other bucket's are kept, for a core configured for that bucket.
+    assert_eq!(count(&w, "select count(*) from blobDeletes where bucket = 'old-bucket'"), 70);
+
+    // More older deletes in this bucket than one batch holds, which the store keeps refusing: they wait
+    // to be tried again, and the next pass reaches the rest.
+    let (second, _) = attached(&w, b"deleted after the stuck ones");
+    let mut state = OffloadState::default();
+    assert_eq!(storage::offload_pass(&w.app, &mut state).unwrap().uploaded, 1);
+    let stuck: Vec<String> = (0..70).map(|n| format!("ws/stuck-{n}")).collect();
+    note(&s3.bucket, &stuck);
+    s3.state.lock().unwrap().fail_deletes_of = stuck;
+    w.app.store.write(|wr| storage::delete(wr, &second)).unwrap();
+    assert_eq!(storage::offload_pass(&w.app, &mut state).unwrap().deleted, 0);
+    assert_eq!(storage::offload_pass(&w.app, &mut state).unwrap().deleted, 1);
+    assert!(s3.object(&format!("ws/{second}")).is_none());
+    assert_eq!(count(&w, "select count(*) from blobDeletes where object like 'ws/stuck-%'"), 70);
+    // Once the store takes them, they go.
+    s3.state.lock().unwrap().fail_deletes_of.clear();
+    state.make_due();
+    assert_eq!(storage::offload_pass(&w.app, &mut state).unwrap().deleted, 64);
+    assert_eq!(storage::offload_pass(&w.app, &mut state).unwrap().deleted, 6);
 }

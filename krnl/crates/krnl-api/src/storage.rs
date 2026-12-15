@@ -1669,6 +1669,12 @@ impl OffloadState {
     }
 }
 
+/// The key a failed delete of `remote` waits under in `OffloadState`, beside the stored files' ids (which
+/// never hold a NUL).
+fn delete_retry_key(remote: &Remote) -> String {
+    format!("delete\0{}\0{}", remote.bucket, remote.object)
+}
+
 /// The most files one pass offloads, and the most objects it deletes.
 const OFFLOAD_BATCH: i64 = 16;
 const DELETE_BATCH: i64 = 64;
@@ -1800,15 +1806,25 @@ pub fn offload_pass(app: &App, state: &mut OffloadState) -> Result<Offloaded> {
 
     let grace_ms = app.blob_delete_grace().as_millis() as i64;
     let before = now_ms() as i64 - grace_ms;
+    // Only this bucket's deletes, and none that failed and are waiting to be tried again: a batch full
+    // of rows for another bucket (after KRNL_S3_BUCKET changed) or of deletes the store keeps refusing
+    // would otherwise be the same batch every pass, and no later delete would ever run.
+    let now = std::time::Instant::now();
     let deletes: Vec<(Remote, i64)> = app.store.read(|r| {
-        let mut stmt = r
-            .conn()
-            .prepare_cached("select bucket, object, at from blobDeletes where at <= ?2 order by at limit ?1")?;
-        let rows = stmt.query_map(params![DELETE_BATCH, before], |row| {
+        let mut stmt = r.conn().prepare_cached(
+            "select bucket, object, at from blobDeletes where bucket = ?3 and at <= ?2 order by at limit ?1",
+        )?;
+        let waiting = state.retry.len().min(RETRY_LIMIT) as i64;
+        let rows = stmt.query_map(params![DELETE_BATCH + waiting, before, client.config.bucket], |row| {
             Ok((Remote { bucket: row.get(0)?, object: row.get(1)? }, row.get(2)?))
         })?;
         Ok(rows.collect::<krnl_store::rusqlite::Result<_>>()?)
     })?;
+    let deletes: Vec<_> = deletes
+        .into_iter()
+        .filter(|(remote, _)| !state.waiting(&delete_retry_key(remote), now))
+        .take(DELETE_BATCH as usize)
+        .collect();
     for (remote, deleted_at) in deletes {
         if app.read_only() || app.shutdown.is_set() {
             return Ok(done);
@@ -1826,9 +1842,11 @@ pub fn offload_pass(app: &App, state: &mut OffloadState) -> Result<Offloaded> {
                 continue;
             }
             if let Err(e) = client.delete(&remote.object) {
+                state.failed(&delete_retry_key(&remote), std::time::Instant::now());
                 tracing::warn!("[blobs] could not delete an object yet: {e:#}");
                 continue;
             }
+            state.retry.remove(&delete_retry_key(&remote));
             done.deleted += 1;
         }
         background_write(app, |w| {

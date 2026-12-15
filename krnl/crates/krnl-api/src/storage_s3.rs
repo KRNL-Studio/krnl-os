@@ -56,6 +56,18 @@ const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 pub(crate) const IDLE: Duration = Duration::from_secs(30);
 /// The longest object key the core makes or follows.
 const MAX_KEY: usize = 1024;
+/// How long to wait before each new try of a part of a multipart upload, or of its completion, that
+/// failed in a way that may pass: a 5xx or 429 answer, or no answer at all. Sending a part again replaces
+/// it, so one bad moment no longer throws away every part already sent. Tests wait no time.
+#[cfg(not(test))]
+const PART_RETRY_DELAYS: [Duration; 3] = [Duration::from_millis(500), Duration::from_secs(2), Duration::from_secs(8)];
+#[cfg(test)]
+const PART_RETRY_DELAYS: [Duration; 3] = [Duration::ZERO; 3];
+
+/// Whether an answer with `status` may be different if the same request is sent again.
+fn transient(status: u16) -> bool {
+    status >= 500 || status == 429
+}
 
 /// Whether `prefix` is a usable object prefix: empty, or slash-separated plain segments.
 fn check_prefix(prefix: &str) -> Result<()> {
@@ -271,8 +283,50 @@ fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     out
 }
 
+/// `s` with XML's five named entities and its numeric character references (`&#39;`, `&#x27;`, which
+/// MinIO and others send for a quote in a key or an ETag) decoded, in one pass, so a decoded `&` never
+/// starts another entity. Anything else after a `&` is kept as it is.
 fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let decoded = after.find(';').filter(|&end| end <= 10).and_then(|end| {
+            let name = &after[..end];
+            let c = match name {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                _ => {
+                    let number = name.strip_prefix('#')?;
+                    let code = match number.strip_prefix(['x', 'X']) {
+                        Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                            u32::from_str_radix(hex, 16).ok()
+                        }
+                        None if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) => number.parse().ok(),
+                        _ => None,
+                    };
+                    code.and_then(char::from_u32)
+                }
+            };
+            c.map(|c| (c, end))
+        });
+        match decoded {
+            Some((c, end)) => {
+                out.push(c);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `xml` without its comments (`<!-- ... -->`), so no element inside one is taken for a real one. A
@@ -589,7 +643,7 @@ impl S3Client {
                 ensure!(bytes.len() as u64 == length, "a part of the file changed while it was uploaded");
                 let n = number.to_string();
                 let length_header = bytes.len().to_string();
-                let answer = self.send(
+                let answer = self.send_retried(
                     "PUT",
                     key,
                     &[("partNumber", &n), ("uploadId", &upload_id)],
@@ -608,18 +662,7 @@ impl S3Client {
                 xml.push_str(&format!("<Part><PartNumber>{n}</PartNumber><ETag>{}</ETag></Part>", xml_escape(&tag)));
             }
             xml.push_str("</CompleteMultipartUpload>");
-            let length = xml.len().to_string();
-            let done = self.send(
-                "POST",
-                key,
-                &[("uploadId", &upload_id)],
-                &[("content-length", length), ("content-type", "application/xml".into())],
-                Bytes::from(xml),
-            )?;
-            if done.status / 100 != 2 {
-                return Err(done.error("multipart completion"));
-            }
-            check_completed(done.status, &done.body)
+            self.complete_multipart(key, &upload_id, size, Bytes::from(xml))
         })();
         if sent.is_err() {
             if let Err(e) = self.abort_multipart(key, &upload_id) {
@@ -627,6 +670,83 @@ impl S3Client {
             }
         }
         sent
+    }
+
+    /// `send`, tried again after each of `PART_RETRY_DELAYS` while the answer is a 5xx or 429 or there
+    /// is none. Only for requests that do the same thing however often they arrive (a part's PUT).
+    fn send_retried(
+        &self,
+        method: &str,
+        key: &str,
+        query: &[(&str, &str)],
+        extra: &[(&str, String)],
+        body: Bytes,
+    ) -> Result<S3Response> {
+        let mut delays = PART_RETRY_DELAYS.iter();
+        loop {
+            let tried = self.send(method, key, query, extra, body.clone());
+            let again = match &tried {
+                Ok(answer) => transient(answer.status),
+                Err(_) => true,
+            };
+            match delays.next() {
+                Some(delay) if again => {
+                    match &tried {
+                        Ok(answer) => {
+                            tracing::warn!("[blobs] the object store answered {}; trying again", answer.status)
+                        }
+                        Err(e) => tracing::warn!("[blobs] a request to the object store failed; trying again: {e:#}"),
+                    }
+                    std::thread::sleep(*delay);
+                }
+                _ => return tried,
+            }
+        }
+    }
+
+    /// Complete the multipart upload `upload_id` of `key`, an object of `size` bytes, with the part list
+    /// `xml`. A completion that fails in a way that may pass is sent again. If a later try finds the
+    /// store no longer knows the upload, an earlier one may have completed it with its answer lost on
+    /// the way: then the object is there, whole, and the upload counts as done.
+    fn complete_multipart(&self, key: &str, upload_id: &str, size: u64, xml: Bytes) -> Result<()> {
+        let length = xml.len().to_string();
+        let send = || {
+            self.send(
+                "POST",
+                key,
+                &[("uploadId", upload_id)],
+                &[("content-length", length.clone()), ("content-type", "application/xml".into())],
+                xml.clone(),
+            )
+        };
+        let mut delays = PART_RETRY_DELAYS.iter();
+        let mut retried = false;
+        loop {
+            let tried = send();
+            match &tried {
+                Ok(done) if done.status / 100 == 2 => return check_completed(done.status, &done.body),
+                Ok(done) if done.status == 404 && retried => {
+                    if self.head(key)? == Some(size) {
+                        return Ok(());
+                    }
+                    return Err(done.error("multipart completion"));
+                }
+                Ok(done) if !transient(done.status) => return Err(done.error("multipart completion")),
+                _ => {}
+            }
+            let Some(delay) = delays.next() else {
+                return Err(match tried {
+                    Ok(done) => done.error("multipart completion"),
+                    Err(e) => e,
+                });
+            };
+            match &tried {
+                Ok(done) => tracing::warn!("[blobs] a multipart completion was answered {}; trying again", done.status),
+                Err(e) => tracing::warn!("[blobs] a multipart completion failed; trying again: {e:#}"),
+            }
+            std::thread::sleep(*delay);
+            retried = true;
+        }
     }
 
     /// The bytes `start..=end` of `key`, exactly: a short or misplaced answer is an error.
@@ -695,6 +815,7 @@ impl S3Client {
         }
         let mut out = Vec::new();
         let mut token: Option<String> = None;
+        let mut tokens = std::collections::HashSet::new();
         for _ in 0..10_000 {
             let mut query = vec![("list-type", "2"), ("prefix", under)];
             if let Some(t) = token.as_deref() {
@@ -717,7 +838,14 @@ impl S3Client {
             if xml_value(&text, "IsTruncated").as_deref() != Some("true") {
                 return Ok(out);
             }
-            token = Some(xml_value(&text, "NextContinuationToken").context("a truncated listing had no token")?);
+            let next = xml_value(&text, "NextContinuationToken").context("a truncated listing had no token")?;
+            // A store that hands back a token it gave before would send the same pages round and round,
+            // each one's objects listed again, until the page limit.
+            ensure!(
+                !next.is_empty() && tokens.insert(next.clone()),
+                "the object store's listing went back to a page it had already sent"
+            );
+            token = Some(next);
         }
         bail!("the object store's listing did not end")
     }
@@ -728,26 +856,39 @@ impl S3Client {
             self.check_key(under.trim_end_matches('/'))?;
         }
         // Re-list after each page. Aborting uploads first prevents an in-progress
-        // upload from recreating an object after the object inventory is taken.
-        loop {
+        // upload from recreating an object after the object inventory is taken. An abort the store
+        // answers 404 counts as done, so a store that keeps listing an upload it was told to abort would
+        // send this round for ever. A listing that lags may show one again, so each upload is aborted
+        // up to three times; a page with nothing left to abort ends the clear with an error, and the
+        // rounds are bounded.
+        let mut aborted: HashMap<(String, String), u32> = HashMap::new();
+        for round in 0.. {
+            ensure!(round < 10_000, "the object store's multipart uploads did not run out");
             let answer = self.send("GET", "", &[("uploads", ""), ("prefix", under)], &[], Bytes::new())?;
             ensure!(answer.status == 200, "multipart listing failed: HTTP {}", answer.status);
             let xml = std::str::from_utf8(&answer.body)?;
             let xml = listing_xml(xml)?;
             ensure!(xml.contains("<ListMultipartUploadsResult"), "invalid multipart listing");
             let mut found = false;
+            let mut new = false;
             for upload in xml_blocks(&xml, "Upload") {
                 let key = xml_value(upload, "Key").context("multipart listing did not name a key")?;
                 let id = xml_value(upload, "UploadId").context("multipart listing did not name an upload")?;
                 ensure!(key.starts_with(under), "multipart listing returned a key outside its prefix");
                 self.check_key(&key)?;
-                self.abort_multipart(&key, &id)?;
                 found = true;
+                let tries = aborted.entry((key.clone(), id.clone())).or_default();
+                if *tries < 3 {
+                    *tries += 1;
+                    self.abort_multipart(&key, &id)?;
+                    new = true;
+                }
             }
             if !found {
                 ensure!(xml_value(&xml, "IsTruncated").as_deref() != Some("true"), "empty truncated listing");
                 break;
             }
+            ensure!(new, "the object store still lists multipart uploads it was told to abort");
         }
         for object in self.list(under)? {
             self.check_key(&object.key)?;
