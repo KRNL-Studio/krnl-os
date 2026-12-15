@@ -66,6 +66,7 @@ impl ConnectorsHost for FakeHost {
                 }
                 HostRequest::Enable { connector, enabled } => Ok(json!({ "enabled": [connector, enabled] }).into()),
                 HostRequest::Sync { connector } => Ok(json!({ "started": connector }).into()),
+                HostRequest::InstallNode => Ok(json!({ "installing": true }).into()),
                 HostRequest::Remove { .. } => {
                     let release = self.held.lock().unwrap().take().map(|h| h.key_id);
                     Ok(HostReply { value: json!({ "removed": true }), release })
@@ -174,6 +175,8 @@ async fn only_the_launch_token_reaches_the_host() {
     assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_request")));
     let (status, body) = f.call(true, json!({ "operation": "sync", "connector": "github" })).await;
     assert_eq!((status, body), (StatusCode::OK, json!({ "started": "github" })));
+    let (status, body) = f.call(true, json!({ "operation": "installNode" })).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({ "installing": true })));
 }
 
 #[tokio::test]

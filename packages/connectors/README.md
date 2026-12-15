@@ -142,8 +142,12 @@ INR), unless `currency` is `"USD"`.
 
 ### In the KRNL OS desktop app
 
-The desktop app runs the sidecar for you when Node 22.13 or later is installed and a connector is
-set up in Settings, Connectors. It starts `krnl-connectors host --data-dir <dir>` as a child process
+The desktop app runs the sidecar for you once a connector is set up in Settings, Connectors. It uses
+Node 22.13 or later if the computer has it. If not, the first time a connector is turned on it
+downloads one pinned Node release from nodejs.org into `<dataDir>/node/`, checks it against the
+SHA-256 pinned in the app (`krnl-desktop` `src/connectors/node_download.rs`) and keeps only the `node`
+program. Settings shows the download's progress, and says why if it fails (no connection, a
+mismatched file) with a Try again button. It starts `krnl-connectors host --data-dir <dir>` as a child process
 (`src/host.ts`), restarts it with backoff if it stops, and stops it with the app. Everything comes
 from the app on stdin, as one JSON line: the vault's master key, the workspace key the app mints for
 it (scoped to one project), a per-launch admin token, and each connector's config and secrets. The
