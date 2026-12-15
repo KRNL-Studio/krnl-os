@@ -441,7 +441,12 @@ impl Session {
         let view = self.view();
         let tmp = self.dir.join("session.json.tmp");
         let bytes = serde_json::to_vec_pretty(&view).map_err(io::Error::other)?;
-        fs::write(&tmp, bytes)?;
+        // Synced before the rename, so a power cut cannot leave an empty session.json in place of
+        // the old one (the session would then no longer load).
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
         fs::rename(&tmp, self.dir.join("session.json"))
     }
 
@@ -835,6 +840,40 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(Session::load(dir, changes).is_some());
+    }
+
+    #[test]
+    fn a_session_folder_that_does_not_load_goes_once_it_is_old() {
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temp = Temp(std::env::temp_dir().join(format!("krnld-test-unloadable-{}", uuid::Uuid::now_v7().simple())));
+        let sessions = temp.0.join("sessions");
+        let old = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+        for (name, at) in [("s_old", Some(old)), ("s_recent", None)] {
+            let dir = sessions.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("session.json"), b"").unwrap();
+            fs::write(dir.join("out"), b"output").unwrap();
+            if let Some(at) = at {
+                for path in [dir.join("session.json"), dir.join("out"), dir.clone()] {
+                    fs::File::open(&path).unwrap().set_modified(at).unwrap();
+                }
+            }
+        }
+        let daemon = Daemon::open(&temp.0).unwrap();
+        assert!(daemon.list().is_empty());
+        assert!(!sessions.join("s_old").exists());
+        assert!(sessions.join("s_recent").join("out").exists());
+        // The machine id is written once and read back the same.
+        let id = fs::read_to_string(temp.0.join("machine-id")).unwrap();
+        drop(daemon);
+        Daemon::open(&temp.0).unwrap();
+        assert_eq!(fs::read_to_string(temp.0.join("machine-id")).unwrap(), id);
     }
 
     #[test]
