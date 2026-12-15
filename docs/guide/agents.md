@@ -15,12 +15,14 @@ subscription token. It only asks the tool on your machine to start.
 - **krnld**, KRNL OS's runner. It claims the runs meant for the machine's agents and starts each
   one in a real terminal, so you can watch it. krnld runs on macOS and Linux.
 
-<!-- LAUNCH: 0.1.0 packages do not carry krnld yet (PR 533) and there is no krnld release or install script yet (PR 536). Rewrite "Get krnld" once they ship. -->
-
 ### Get krnld
 
-- **With the desktop app:** builds that carry krnld start it for you (see below). The first
-  packages do not carry it yet, so until a release does, build it from source.
+- **With the desktop app:** the app carries krnld inside it and starts it for you (see below).
+- **On a machine without the app:** each krnld release has an install script, which checks what it
+  downloads and puts krnld in `~/.local/bin`:
+  `curl -fsSL https://github.com/KRNL-Studio/krnl-os-releases/releases/download/krnld-v<version>/install.sh | sh`.
+  Until the first release is published, use one of the ways below. [krnld.md](../krnld.md#installing-krnld)
+  has the details.
 - **From source:** `cd krnl && cargo build --release -p krnld` puts it in `krnl/target/release/`.
 - **On another machine over SSH:** `krnld install --ssh HOST` copies krnld there and installs it as a
   login service. The other machine must run the same system and processor as this one, unless you
