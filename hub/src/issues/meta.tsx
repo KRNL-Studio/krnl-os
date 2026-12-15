@@ -66,12 +66,14 @@ export function PriorityIcon({ priority, className }: { priority: number; classN
 const localDay = (d: Date) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
-/** "Today", "Tomorrow", "22 Sep" in the viewer's own order, and overdue in red. */
-export function DueLabel({ date, done }: { date: string; done?: boolean }) {
-  const now = new Date();
+/** Done and cancelled: no longer due, so never overdue. */
+export const isClosed = (status: string) => status === 'done' || status === 'canceled';
+
+/** "Today", "Tomorrow", "22 Sep" in the viewer's own order, and whether it is overdue: an open issue
+ * due before today. */
+export function dueText(date: string, closed: boolean, now = new Date()): { label: string; overdue: boolean } {
   const t = localDay(now);
   const tomorrow = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1));
-  const overdue = !done && date < t;
   const d = new Date(date + 'T00:00:00');
   const label =
     date === t
@@ -79,6 +81,12 @@ export function DueLabel({ date, done }: { date: string; done?: boolean }) {
       : date === tomorrow
         ? 'Tomorrow'
         : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  return { label, overdue: !closed && date < t };
+}
+
+/** An issue's due date, and overdue in red while it is still open. */
+export function DueLabel({ date, status }: { date: string; status: string }) {
+  const { label, overdue } = dueText(date, isClosed(status));
   return (
     <span className={cn('text-xs whitespace-nowrap', overdue ? 'text-danger-fg' : 'text-subtle-foreground')}>
       {overdue ? `Overdue · ${label}` : label}

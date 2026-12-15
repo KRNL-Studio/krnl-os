@@ -651,7 +651,7 @@ function ListView({
                               </Badge>
                             ))}
                             <RowMeta row={r} rounds={data.reviewRounds} tree={tree} />
-                            {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
+                            {r.issue.dueDate && <DueLabel date={r.issue.dueDate} status={r.issue.status} />}
                           </span>
                         )
                       }
@@ -928,7 +928,7 @@ function BoardCard({
               {l}
             </Badge>
           ))}
-          {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
+          {r.issue.dueDate && <DueLabel date={r.issue.dueDate} status={r.issue.status} />}
           {kids && kids.total > 0 && (
             <span className="shrink-0 tabular-nums">
               {kids.done}/{kids.total}

@@ -1,6 +1,8 @@
+// @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest';
 import {
   acknowledgeTitle,
+  blurSavesTitle,
   clearBackup,
   normalizeTitle,
   readBackup,
@@ -133,5 +135,17 @@ describe('unsaved typing kept on this device', () => {
     };
     expect(writeBackup('doc1', typed, 'local', 10, full)).toBe(false);
     expect(() => clearBackup('doc1', 'local', full)).not.toThrow();
+  });
+});
+
+describe('leaving the title field', () => {
+  it('saves when the reader goes anywhere but "Use new title"', () => {
+    const banner = document.createElement('div');
+    banner.innerHTML = '<button data-take-title=""><span>Use new title</span></button><button>Keep mine</button>';
+    const [take, keep] = banner.querySelectorAll('button');
+    expect(blurSavesTitle(null)).toBe(true);
+    expect(blurSavesTitle(keep)).toBe(true);
+    expect(blurSavesTitle(take)).toBe(false);
+    expect(blurSavesTitle(take.querySelector('span'))).toBe(false);
   });
 });

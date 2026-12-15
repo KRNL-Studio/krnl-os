@@ -5,7 +5,7 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, beforeAll, expect, test, vi } from 'vitest';
 
 // Every query answers with nothing: a workspace with no device, no agent, no run and no question.
-vi.mock('../src/backend/react', () => ({ useMutation: () => vi.fn(), useQuery: () => [] }));
+vi.mock('../src/backend/react', () => ({ useMutation: () => vi.fn(), useQuery: () => [], useConvex: () => ({ refresh: vi.fn() }) }));
 vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
 vi.mock('../src/shell/workspace', async (real) => ({

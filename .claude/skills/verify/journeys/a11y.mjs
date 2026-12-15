@@ -294,8 +294,9 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       const count = await heading.count();
       if (count !== 1) fail(`issue (${themeName}): ${count} h1 headings`);
       else {
-        const title = await heading.locator('textarea').inputValue();
-        if (title !== issue.issue.title) fail(`issue (${themeName}): the h1 holds "${title}", not the title`);
+        // The h1 is a hidden copy of the title, and the field that edits it sits beside it (as on a page).
+        const title = await page.locator('#issue-title-edit').inputValue();
+        if (title !== issue.issue.title) fail(`issue (${themeName}): the title field holds "${title}", not the title`);
         await page.getByRole('heading', { level: 1, name: issue.issue.title }).waitFor({ timeout: 3000 }).catch(() => fail(`issue (${themeName}): the h1 is not named by the issue title`));
       }
     }

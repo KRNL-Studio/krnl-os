@@ -78,6 +78,15 @@ test('search words are split out of a snippet, odd parts being the matches', () 
   expect(markParts('a (b) c', 'a (')).toEqual(['a (b) c']);
 });
 
+test('a search word is marked in any script, and runs on past accented letters', () => {
+  expect(markParts('say नमस्ते now', 'नमस्ते')).toEqual(['say ', 'नमस्ते', ' now']);
+  expect(markParts('Les cafés ouverts', 'caf')).toEqual(['Les ', 'cafés', ' ouverts']);
+  expect(markParts('Été à Paris', 'été')).toEqual(['', 'Été', ' à Paris']);
+  expect(markParts('客户 提交', '客户')).toEqual(['', '客户', ' 提交']);
+  // Still a word's start: no match inside one.
+  expect(markParts('résumé', 'sum')).toEqual(['résumé']);
+});
+
 test('the watcher’s state is one line, and nothing before it has reported', () => {
   expect(watcherLine(null)).toBeUndefined();
   expect(watcherLine({ claude: false, jev: false })).toMatch(/found no Claude Code/);

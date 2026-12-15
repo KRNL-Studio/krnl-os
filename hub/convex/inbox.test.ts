@@ -578,3 +578,36 @@ test('done and undo leave notices about an inaccessible source alone', async () 
   const rows = await w.t.run(async (ctx) => Promise.all([hidden, open, visible].map((id) => ctx.db.get('notifications', id))));
   expect(rows.map((row) => row?.doneAt)).toEqual([at, undefined, undefined]);
 });
+
+const waiting = (who: World['owner'], ws: World['ws']) => who.query(api.inbox.waitingCount, { workspaceId: ws });
+
+test('only open questions wait on the person: read or not, but not snoozed, done, Older or for someone else', async () => {
+  const w = await world();
+  const bot = await addAgent(w, 'cube-comms@rog');
+  // An unread FYI item gives a count, but nothing waits.
+  await addNotices(w.t, { ws: w.ws, recipientId: w.me, read: 0, unread: 1 });
+  expect(await badge(w.owner, w.ws)).toBe(1);
+  expect(await waiting(w.owner, w.ws)).toBe(0);
+
+  const asked = await addQuestion(w, { asker: bot, to: w.me });
+  expect(await waiting(w.owner, w.ws)).toBe(1);
+  // Reading a question does not answer it.
+  await w.owner.mutation(api.inbox.markRead, { id: asked });
+  expect(await waiting(w.owner, w.ws)).toBe(1);
+
+  await addQuestion(w, { asker: bot, to: w.me, age: STALE_AFTER_MS + HOUR });
+  const later = await addQuestion(w, { asker: bot, to: w.me });
+  await w.owner.mutation(api.inbox.snooze, { workspaceId: w.ws, ids: [later], until: Date.now() + DAY });
+  const priya = await signIn(w.t, 'Priya');
+  const { display } = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.ws });
+  await priya.mutation(api.rooms.enter, { code: display });
+  const theirs = await w.t.run(async (ctx) => (await ctx.db.query('members').collect()).find((m) => m.name === 'Priya')!._id);
+  await addQuestion(w, { asker: bot, to: theirs });
+  expect(await waiting(w.owner, w.ws)).toBe(1);
+  expect(await waiting(priya, w.ws)).toBe(1);
+
+  await w.owner.mutation(api.inbox.setDone, { id: asked, done: true });
+  expect(await waiting(w.owner, w.ws)).toBe(0);
+  const outsider = await signIn(w.t, 'Bob');
+  expect(await waiting(outsider, w.ws)).toBe(0);
+});

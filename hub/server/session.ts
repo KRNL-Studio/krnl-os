@@ -125,21 +125,22 @@ const RETURN_BASE = 'https://return.krnl.invalid';
  *  allowed but the one address that finishes a hand-off to what changed? or what's true?, spelt exactly. */
 export function safeReturn(raw: string | null) {
   if (raw === SSO_RESUME_PATH) return raw;
-  // Browsers read a backslash as a slash and drop tabs and line breaks, so `/\evil.example` and
-  // `/<tab>/evil.example` both lead to another site. Refuse them and every other space or control character.
+  // A browser reads a backslash as a slash and drops tabs and line breaks from a Location, so `/\evil.example` and
+  // `/<tab>/evil.example` both lead to another site. Any whitespace or control character is refused, wherever it is.
   // eslint-disable-next-line no-control-regex
   if (!raw || !raw.startsWith('/') || raw.startsWith('//') || /[\\\s\u0000-\u001f\u007f]/.test(raw)) return '/';
+  const kept = raw.slice(0, 2000);
   let url: URL;
   try {
-    url = new URL(raw.slice(0, 2000), RETURN_BASE);
+    url = new URL(kept, RETURN_BASE);
   } catch {
     return '/';
   }
-  // Read the way a browser reads it, `/w/../api/auth/signout` is under /api/ too.
-  if (url.origin !== RETURN_BASE || url.pathname.toLowerCase().startsWith('/api/')) return '/';
-  // Dot segments go when it is read, so `/.//evil.example` comes out as `//evil.example`: another site.
-  if (url.pathname.startsWith('//')) return '/';
-  return url.pathname + url.search + url.hash;
+  // Read the way a browser reads it: `/w/../api/auth/signout` is under /api/ too, and dot segments go, so
+  // `/.//evil.example` comes out as `//evil.example`, another site.
+  const path = url.pathname;
+  if (url.origin !== RETURN_BASE || path.toLowerCase().startsWith('/api/') || path.startsWith('//')) return '/';
+  return kept;
 }
 
 /** A string field of a JSON body, or empty. */

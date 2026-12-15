@@ -186,6 +186,20 @@ export const unreadCount = query({
   },
 });
 
+/** How many questions wait on me: open, not snoozed and not moved to Older. The sidebar's Inbox count is orange
+ *  while this is above nought, and grey when only FYI items are unread (docs/design/kernel-ui-spec.md 2.4). */
+export const waitingCount = query({
+  args: { workspaceId: v.id('workspaces') },
+  returns: v.number(),
+  handler: async (ctx, { workspaceId }) => {
+    const me = await memberOf(ctx, workspaceId);
+    if (!me) return 0;
+    const now = Date.now();
+    const rows = await visible(ctx, me, open(ctx, me._id), PAGE, (n) => n.kind === 'question' && !isSnoozed(n, now) && !isOlder(n, now));
+    return rows.length;
+  },
+});
+
 /** A live session sees its own and shared notices. A notice is shared once its session goes quiet. */
 export function noticeVisibility(ctx: QueryCtx, me: Doc<'members'>, session?: Id<'liveSessions'>) {
   const ac = access(ctx, me);

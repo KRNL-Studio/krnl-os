@@ -628,7 +628,7 @@ function ConnectionsRedirect() {
         <ServerUrl />
       </div>
       <div className="mt-6">
-        <McpConnections />
+        <McpConnections inSection />
       </div>
     </AuthFrame>
   );
@@ -662,8 +662,9 @@ function CopyServerUrl({ icon }: { icon?: boolean }) {
 }
 
 /** The MCP clients connected with your account, one row each; Revoke is in each row's menu, and ticked rows revoke
- *  together (KOB-147). Pass `workspaceId` to list only that workspace's. */
-export function McpConnections({ workspaceId }: { workspaceId?: Id<'workspaces'> }) {
+ *  together (KOB-147). Pass `workspaceId` to list only that workspace's. On the Connections page the list fills the
+ *  panel, so its empty state carries the texture (spec 3.14); pass `inSection` where it sits inside a card. */
+export function McpConnections({ workspaceId, inSection = false }: { workspaceId?: Id<'workspaces'>; inSection?: boolean }) {
   const { results: connections, status, loadMore } = usePaginatedQuery(api.mcpOAuth.list, {}, { initialNumItems: 20 });
   const revoke = useMutation(api.mcpOAuth.revoke);
   const revokeMany = useMutation(api.mcpOAuth.revokeMany);
@@ -688,7 +689,7 @@ export function McpConnections({ workspaceId }: { workspaceId?: Id<'workspaces'>
   if (status === 'LoadingFirstPage')
     return late ? <ListSkeleton density="default" rows={4} columns={['16px']} trailingColumns={['112px']} /> : null;
   if (!shown.length && status === 'Exhausted')
-    return <Empty line="No connections yet" hint="Add the server URL to your MCP client" texture={false} />;
+    return <Empty line="No connections yet" hint="Add the server URL to your MCP client" texture={!inSection} />;
   return (
     <>
       {shown.length > 0 && (

@@ -4,7 +4,7 @@ import { PanelLeft } from 'lucide-react';
 import { SidebarTrigger, useOptionalSidebar } from '@/components/ui/sidebar';
 import { Button } from '@/components/ui/button';
 import { Hint } from '@/components/Hint';
-import { Breadcrumb, type Crumb } from '@/components/ui/breadcrumb';
+import { Breadcrumb, CrumbFace, type Crumb } from '@/components/ui/breadcrumb';
 import { cn } from '@/lib/utils';
 import { useTitleBar } from './desktopWindow';
 import { ProjectTabs, useProjectTabs } from './ProjectTabs';
@@ -59,9 +59,11 @@ function RoutedHeader(props: PageHeaderProps) {
 
 function HeaderView({ trail, title, headless, actions, chips, tabs }: PageHeaderProps & { tabs?: ReturnType<typeof useProjectTabs> }) {
   const items: Crumb[] = trail?.length ? trail : [{ label: title }];
-  // With the tabs, a last crumb that only names the tab ("Issues") is said by the tab instead: it stays for a screen
-  // reader and on a phone. A last crumb that is a control (a channel switcher) stays in view.
-  const tabbed = !!tabs && items.length > 1 && typeof items[items.length - 1].label === 'string';
+  // With the tabs, the crumbs after the project's name only say which tab this is, so from 768 px the tab says it
+  // instead: they stay for a screen reader and on a phone. A last crumb that is a control (a channel switcher) is
+  // drawn after the tabs, so the tabs never move sideways from one tab page to the next.
+  const tabbed = !!tabs && items.length > 1;
+  const control = tabbed && typeof items[items.length - 1].label !== 'string' ? items[items.length - 1] : undefined;
   const sidebar = useOptionalSidebar();
   const { platform, lights } = useTitleBar();
   const { mark, scrolled } = useScrolled();
@@ -94,6 +96,22 @@ function HeaderView({ trail, title, headless, actions, chips, tabs }: PageHeader
           {phoneMenu && <SidebarTrigger className="hidden max-md:inline-flex" aria-label="Open navigation" />}
           <Breadcrumb items={items} headless={headless} tabbed={tabbed} />
           {tabs && <ProjectTabs tabs={tabs.tabs} current={tabs.current} />}
+          {control && (
+            <div data-slot="tab-control" className="flex min-w-0 items-center text-sm max-md:hidden">
+              <span aria-hidden className="px-0.5 text-subtle-foreground select-none">
+                /
+              </span>
+              {headless ? (
+                <span className="flex h-7 min-w-0 items-center gap-2 px-2 font-medium text-foreground">
+                  <CrumbFace crumb={control} />
+                </span>
+              ) : (
+                <h1 aria-current="page" className="flex h-7 min-w-0 items-center gap-2 px-2 font-medium text-foreground">
+                  <CrumbFace crumb={control} />
+                </h1>
+              )}
+            </div>
+          )}
           <div className="min-w-4 flex-1 self-stretch" />
           {actions && (
             <div data-header-actions className="flex shrink-0 items-center gap-1">

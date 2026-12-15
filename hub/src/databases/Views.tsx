@@ -50,6 +50,7 @@ import {
   type ViewRequest,
   type ViewResult,
   type ViewType,
+  localDay,
 } from '../../shared/databases';
 import { glideTo } from '@/lib/motion';
 import { plural } from '@/lib/selection';
@@ -733,7 +734,7 @@ function Calendar(props: ViewProps) {
           }
         />
         {/* Today and the arrows, as on the timeline, so the bar fits one line on a phone. */}
-        <Button size="sm" variant="secondary" onClick={() => props.setAnchor(new Date().toISOString().slice(0, 10))}>
+        <Button size="sm" variant="secondary" onClick={() => props.setAnchor(localDay())}>
           Today
         </Button>
         <Hint label="Previous">
