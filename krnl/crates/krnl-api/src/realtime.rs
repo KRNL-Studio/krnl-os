@@ -20,6 +20,10 @@ use crate::App;
 
 const PASS_SECONDS: u64 = 600;
 
+/// The largest message, and frame, a socket takes from its client. A pass, a join or a presence beat is
+/// a few KiB at most; a socket that sends more is closed.
+pub(crate) const MAX_MESSAGE: usize = 64 * 1024;
+
 /// What a realtime pass says about its holder.
 #[derive(Clone, Debug, Default)]
 pub struct Claims {

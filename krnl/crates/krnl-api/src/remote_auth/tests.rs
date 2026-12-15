@@ -1336,6 +1336,40 @@ async fn hosted_sockets_are_limited_must_sign_in_soon_and_close_when_the_core_st
     assert!(open_socket(port).await.is_err());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_socket_that_sends_a_message_past_the_cap_is_closed_before_it_is_read() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    let (_app_dir, app) = hosted_app("socket-cap", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    app.sockets.auth_deadline_ms.store(60_000, std::sync::atomic::Ordering::Relaxed);
+    let listener = crate::bind(0).await.unwrap();
+    let (port, _task) = crate::serve_on_until(app.clone(), listener, std::future::pending()).unwrap();
+    let heartbeat = || {
+        Message::Text(json!({ "topic": "phoenix", "event": "heartbeat", "payload": {}, "ref": "1" }).to_string().into())
+    };
+    let reply = |m: Option<Result<Message, _>>| matches!(m, Some(Ok(Message::Text(t))) if t.contains("phx_reply"));
+
+    // A heartbeat at the cap is answered.
+    let mut ws = open_socket(port).await.unwrap();
+    let pad = crate::realtime::MAX_MESSAGE - heartbeat().len() - r#","pad":"""#.len();
+    let at_cap = json!({ "topic": "phoenix", "event": "heartbeat", "payload": {}, "ref": "1", "pad": "x".repeat(pad) })
+        .to_string();
+    assert!(at_cap.len() <= crate::realtime::MAX_MESSAGE, "{}", at_cap.len());
+    ws.send(Message::Text(at_cap.into())).await.unwrap();
+    assert!(reply(tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap()));
+
+    // One byte past it, the socket ends; a heartbeat sent after gets no answer.
+    let past = format!("{} ", "x".repeat(crate::realtime::MAX_MESSAGE));
+    let _ = ws.send(Message::Text(past.into())).await;
+    let _ = ws.send(heartbeat()).await;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("the socket stayed open") {
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+            m => assert!(!reply(Some(m.unwrap())), "a message past the cap was read and the socket kept going"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_presented_token_must_have_a_bearer_tokens_form_even_when_only_its_hash_is_configured() {
     // A hash-backed entry for a token far too short to be configured as a token.
