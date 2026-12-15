@@ -1476,6 +1476,38 @@ fn inspect_in(w: &World, who: &Identity, args: Value, now: f64) -> AppResult<Val
         .map_err(crate::rpc::app_error)
 }
 
+// TS: mcpOAuth.ts clientFor. An inspect that finds no client depends on the clients table, as TS's does
+// (`global:mcpClients`), and registering a client is announced there: a connect screen showing nothing
+// runs again when its client appears. The core noted no read (side-by-side mcpOAuth:inspect #3).
+#[test]
+fn an_inspect_that_finds_no_client_still_hears_one_registered() {
+    let w = World::new("inspect-no-client");
+    let who = signed_in(&w, "Ada");
+    let ctx = Ctx::new(&w.app, &who);
+    let request = json!({ "clientId": "atlas_client_none", "redirectUri": REDIRECT, "resource": RESOURCE,
+        "challenge": challenge_of(VERIFIER), "responseType": "code", "challengeMethod": "S256" });
+    let (answer, reads) = w
+        .app
+        .store
+        .read_tracked(|r| {
+            inspect_at(&ctx, r, request.clone(), &now_ms, &resource)
+                .map(Visible::into_inner)
+                .map_err(anyhow::Error::from)
+        })
+        .unwrap();
+    assert_eq!(answer, Value::Null);
+    assert!(reads.0.get("global").is_some_and(|t| t.contains("mcpClients")), "{:?}", reads.0);
+    let (_, writes) = w
+        .app
+        .store
+        .write_tracked(|wr| {
+            register_at(wr, None, &json!({ "client_name": "Later", "redirect_uris": [REDIRECT] }), now_ms())
+                .map_err(anyhow::Error::from)
+        })
+        .unwrap();
+    assert!(writes.0.get("global").is_some_and(|t| t.contains("mcpClients")), "{:?}", writes.0);
+}
+
 fn consent_in(w: &World, who: &Identity, args: Value, now: f64) -> AppResult<Value> {
     let ctx = Ctx::new(&w.app, who);
     w.app
