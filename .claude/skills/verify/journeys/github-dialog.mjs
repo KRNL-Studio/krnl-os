@@ -2,7 +2,7 @@
 // scroll, so Connect and Close sat off screen and a press landed on the backdrop. This local server has no
 // GitHub App, so the one answer the dialog needs, github:forProject, is filled in here, in the browser only,
 // and so is github:unlinkRepo: it answers as the server does, with the writes that make the list read again.
-const REPOS = ['permit', 'permit-private', 'update-pls', 'usage-meter', 'clipbubble', 'overseer', 'overseer-private', 'vaultos', 'vaultos-review'];
+const REPOS = ['alpha', 'alpha-private', 'beta', 'gamma', 'delta', 'epsilon', 'epsilon-private', 'zeta', 'zeta-review'];
 
 export default async ({ page, url, state, settle, shot, rpc }) => {
   const unlinked = new Set();
@@ -22,9 +22,9 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       if (!value) return;
       listDeps = answer.results[i].deps ?? [];
       value.configured = true;
-      value.installations = [{ installationId: 1, account: 'rohit3a', accountType: 'User', suspended: false }];
+      value.installations = [{ installationId: 1, account: 'acme', accountType: 'User', suspended: false }];
       value.repos = REPOS.map((name, n) => ({
-        _id: `repo${n}`, fullName: `rohit3a/${name}`, defaultBranch: 'main', private: false, automation: true,
+        _id: `repo${n}`, fullName: `acme/${name}`, defaultBranch: 'main', private: false, automation: true,
       })).filter((r) => !unlinked.has(r._id));
     });
     await route.fulfill({ response, json: answer });
@@ -39,7 +39,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await page.getByRole('button', { name: 'GitHub', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'GitHub' });
   await dialog.waitFor();
-  await dialog.getByText('rohit3a/vaultos-review').waitFor();
+  await dialog.getByText('acme/zeta-review').waitFor();
   await settle();
 
   const box = await dialog.boundingBox();
@@ -61,10 +61,10 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   // Disconnect asks inside the GitHub dialog (KOB-166): Escape answers the question and leaves the dialog
   // open, with focus back on the button that asked. Cancel, not Disconnect, takes the focus when it opens.
   const focused = () => page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent?.trim());
-  const disconnect = dialog.getByRole('button', { name: 'Disconnect rohit3a/permit', exact: true });
+  const disconnect = dialog.getByRole('button', { name: 'Disconnect acme/alpha', exact: true });
   await disconnect.scrollIntoViewIfNeeded();
   await disconnect.click();
-  const ask = page.getByRole('alertdialog', { name: 'Disconnect rohit3a/permit?' });
+  const ask = page.getByRole('alertdialog', { name: 'Disconnect acme/alpha?' });
   await ask.waitFor();
   await ask.getByText('What it already linked stays.').waitFor();
   await page.waitForFunction(() => document.activeElement?.textContent?.trim() === 'Cancel');
@@ -73,16 +73,16 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await page.keyboard.press('Escape');
   await ask.waitFor({ state: 'hidden' });
   if (!(await dialog.isVisible())) throw new Error('Escape on the question closed the GitHub dialog too');
-  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Disconnect rohit3a/permit');
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Disconnect acme/alpha');
 
   // Disconnecting takes the row away; focus stays in the GitHub dialog, on its list of repositories.
   await disconnect.click();
   await ask.waitFor();
   await ask.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await ask.waitFor({ state: 'hidden' });
-  await dialog.getByText('rohit3a/permit', { exact: true }).waitFor({ state: 'detached' });
+  await dialog.getByText('acme/alpha', { exact: true }).waitFor({ state: 'detached' });
   if (!(await dialog.isVisible())) throw new Error('disconnecting closed the GitHub dialog');
-  if (!unlinked.has('repo0')) throw new Error('github:unlinkRepo was not called for rohit3a/permit');
+  if (!unlinked.has('repo0')) throw new Error('github:unlinkRepo was not called for acme/alpha');
   await page.waitForFunction(() => {
     const list = document.querySelector('[aria-label="Connected repositories"]');
     return !!list && list.contains(document.activeElement);

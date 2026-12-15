@@ -35,10 +35,10 @@ A path the core has not ported yet stops with `unported!("module:function")`, wh
 
 ## Run it
 
-Large build output goes to the data disk on the ROG:
+Large build output can go to a bigger disk:
 
 ```bash
-export CARGO_TARGET_DIR=/mnt/rog-data/Media/krnl-desktop/target
+export CARGO_TARGET_DIR=/path/to/big-disk/krnl-target
 ```
 
 Tests:

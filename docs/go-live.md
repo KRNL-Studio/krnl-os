@@ -10,11 +10,10 @@ deployment was disabled for going over the free plan. This is how it runs now.
 | Site and API | Vercel project `atlas` (team `rohit-krnl`), deployed from `hub/` by the CLI; functions in `bom1` (Mumbai) |
 | Database | Supabase project **KRNL OS** (Mumbai, `jrlkifrwgcabqyfnwwvf`), schema `atlas`, role `atlas_app` (owns `atlas`, nothing else) |
 | Live updates | Supabase Realtime in the same project, on private channels: `atlas_private.announce_private` sends the change notices, and the `atlas_listen` / `atlas_presence` policies on `realtime.messages` admit listeners with a pass from `/api/realtime-token` |
-| Sign-in | Our own page on WorkOS, **Production** environment of the team Convex created (now signed in with rohit2401a@gmail.com), client `client_01M37P9W1S4GXW1J31BNCCMJ36`. See [Sign-in](#sign-in) |
+| Sign-in | Our own page on WorkOS, **Production** environment of the team Convex created (now signed in with the owner's own account), client `client_01M37P9W1S4GXW1J31BNCCMJ36`. See [Sign-in](#sign-in) |
 | Secrets | Vault OS → **Atlas**: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`, `WORKOS_*`, `GOOGLE_OAUTH_CLIENT_*`, `GITHUB_OAUTH_CLIENT_*`, `ATLAS_KIT_SIGNING_KEY`; the first four are also set on Vercel (the kit signing key never is) |
 | Files | Cloudflare R2 bucket (`R2_BUCKET`), with metadata in Postgres. See [File storage](#file-storage-cloudflare-r2) |
 | Watching | GitHub Actions: `uptime.yml` (manual-only until a schedule is turned on) and `backup.yml` (nightly dump to R2, monthly restore check). Errors the app reports are rows in `clientErrors`. See [Watching it](#watching-it) and [Backups](#backups) |
-| The Convex export | `/mnt/rog-data/Media/atlas-migration/` on the ROG (with files: `convex-prod-export-files.zip`) |
 
 Session history was not carried over; it starts fresh. Everything else was imported with its
 original IDs (`hub/scripts/import-convex.ts`), so links and device keys kept working.
@@ -282,7 +281,7 @@ environment Convex provisioned, `client_01M3P7ZS712SZF53RQCWRNZYFH`, on 5 Octobe
 - **Methods**: Google, GitHub and a one-time email code. No passwords, no SSO.
 - **Google**: OAuth client "Atlas sign-in (WorkOS)" in Google Cloud project **Atlas**
   (`articulate-ego-510622-g7`, owned by team@krnl.studio), published to production.
-- **GitHub**: OAuth app **Atlas** on rohit3a (client `Ov23liIMlIhTCPhoBCH3`).
+- **GitHub**: OAuth app **Atlas** on rohit3a (its client ID is in Vault OS → **Atlas**).
 - **Access token**: a JWT template adds `email` and `email_verified`.
 - **Sessions**: 365 days, refreshed every 5 minutes, ended after 2 days idle.
 - **Our own sign-in page.** People never see a WorkOS page. `/signin` (`src/pages/SignIn.tsx`)
@@ -635,7 +634,7 @@ curl -fsSL https://os.krnl.studio/agent/update.sh | sh
 ```
 
 It downloads the current kit, repoints `~/.atlas/agent.json` and restarts the runner and
-history watcher. The device keeps its key. The ROG was moved on 5 October.
+history watcher. The device keeps its key.
 
 Only orchestrator sessions should keep `atlas-watch.mjs` running under Monitor:
 
