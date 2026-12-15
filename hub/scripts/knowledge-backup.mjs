@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import postgres from 'postgres';
 
-// Backups are written only below this folder, never into the checkout. ATLAS_BACKUP_DIR names another.
+// Backups are written only below this folder. ATLAS_BACKUP_DIR names another, outside the checkout.
 const BACKUP_DIR = path.resolve(process.env.ATLAS_BACKUP_DIR || path.join(os.homedir(), 'krnl-backups'));
 const LOCAL = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const identifier = text => `"${text.replace(/"/g, '""')}"`;
@@ -26,8 +26,10 @@ function parse(argv) {
   }
   return out;
 }
+// The folder's real path, as the output's is compared after resolving links (macOS's /tmp is /private/tmp).
+const realOrSelf = dir => (fs.existsSync(dir) ? fs.realpathSync(dir) : dir);
 function safePath(file, localTest) {
-  const absolute = path.resolve(file), base = localTest ? '/tmp' : BACKUP_DIR;
+  const absolute = path.resolve(file), base = realOrSelf(localTest ? '/tmp' : BACKUP_DIR);
   let ancestor = path.dirname(absolute);
   while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
   const predicted = path.join(fs.realpathSync(ancestor), path.relative(ancestor, absolute));

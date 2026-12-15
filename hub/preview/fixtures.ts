@@ -625,7 +625,7 @@ const answers: Record<string, (a: Any) => Any> = {
   }),
   'workspaces:mine': () => [
     { _id: 'ws1', name: 'KRNL', color: '#4f46e5', role: 'owner' },
-    { _id: 'ws2', name: 'Staffio', color: '#0e7490', role: 'member' },
+    { _id: 'ws2', name: 'Northwind', color: '#0e7490', role: 'member' },
   ],
   'workspaces:get': () => ({
     workspace,

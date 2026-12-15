@@ -58,14 +58,14 @@ The machine-readable report is [performance-results.json](performance-results.js
 
 ## Scope
 
-These are loopback measurements on a development workstation with a synthetic identity and the real engine, SQL and database UI. They omit WorkOS sign-in, the complete authenticated shell, Vercel and Supabase network delivery. The spec's production-from-India laptop gate remains unverified: this build brief explicitly prohibits production connections and deployment.
+These are loopback measurements on a development workstation with a synthetic identity and the real engine, SQL and database UI. They omit WorkOS sign-in, the complete authenticated shell, Vercel and Supabase network delivery. The spec's production-from-India laptop gate remains unverified: the Phase 1 build ruled out production connections and deployment.
 
 The original DOM grid missed the scroll target, so Phase 1 now uses a canvas body with typed DOM editors, accessible virtual rows, TanStack paging/navigation, and the existing resize/reorder/freeze headers. Query materialization retains only the fields used by sorting/grouping/totals, and a database-scoped GIN index supports title/text search. Bulk writes use validated transactional Postgres COPY; ID encoding remains compatible with existing Convex IDs.
 
 DDL adds the database indexes only. An earlier draft also switched `atlas.documents.id` to byte collation; it was dropped because a local insert benchmark showed no measurable gain and it would rebuild production indexes under an exclusive lock. The view query applies `collate "C"` itself.
 
 
-## Combined branch performance lane — 2026-10-09
+## Combined branch performance work, 9 October 2026
 
 Baseline from a quiet 20-sample run on `f3eaafe`: search **374.8 ms p95** against **300 ms**, 10,000-row CSV import **27,310 ms p95** against **15,000 ms**; all other budgets passed. The required browser fixture contains 10,000 database rows × 25 properties, plus about 210,000 history documents. A separate real-Postgres regression now checks search scope and keyset ordering against 100,000 rows across ten databases, each below the 50,000-row limit.
 

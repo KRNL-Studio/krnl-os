@@ -11,7 +11,7 @@ import { STAMP_FILE } from './build-commit.mjs';
 
 // Without a link, `vercel deploy` would quietly create a new project named after this folder.
 if (!existsSync('.vercel/project.json')) {
-  console.error('This folder is not linked to the Vercel project. Run: vercel link --project <project> --scope <team> (both names are in docs/go-live.md, Deploy)');
+  console.error('This folder is not linked to the Vercel project. Run: vercel link --project <project> --scope <team> (both names are in Vault OS, project Atlas, and the Vercel dashboard)');
   process.exit(1);
 }
 // Devices update themselves only to a signed kit, so a deploy without the key would leave them behind.

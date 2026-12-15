@@ -66,8 +66,9 @@ openssl rand -hex 32   # the admin token: KRNL_ADMIN_TOKEN
 - **The database key** encrypts the database and every backup made from it. Without it, neither can
   be opened. Nobody can recover it for you. Keep it somewhere other than the server and the bucket.
 - **A sign-in token** is how one person signs in. Make one per person.
-- **The admin token** opens the server's admin routes: the fence (section 8), and invites and
-  devices (section 6). It signs no one in, so it cannot open a workspace or receive a move.
+- **The admin token** opens the server's admin routes: the fence and the move routes (section 8), and
+  invites and devices (section 6). With them it can export the whole database, so guard it as you
+  guard the database key. It signs no one in, so it cannot open a workspace or receive a move.
 
 Every token is at least 32 characters of letters, digits and `- . _ ~ + /`. `openssl rand -hex 32`
 gives 64.
@@ -528,8 +529,7 @@ Upgrade the desktop app too: a much newer server may expect a UI the app does no
 | (none) | `KRNL_BLOB_BACKEND=s3`, `KRNL_S3_*` | The bucket |
 | `--snapshot-key-hex HEX` | `KRNL_SNAPSHOT_KEY_HEX` | `snapshot export` / `import`: the move key |
 | `--rebind-owner FROM:TO` | `KRNL_REBIND_OWNER` | `snapshot import`: give the owner their sign-in on this machine |
-
-| (none) | `KRNL_SERVER_URL` | `invite`, `devices`: the running server to call (this machine at `KRNL_LISTEN` by default) |
+| `--server URL` | `KRNL_SERVER_URL` | `invite`, `devices`: the running server to call (this machine at `KRNL_LISTEN` by default) |
 
 Commands: `serve` (the default), `snapshot export`, `snapshot import`, `backup list`,
 `backup restore`, `auth sign-ins` (who signs in as what), `auth rebind-owner`, `invite create`,
