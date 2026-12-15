@@ -347,15 +347,17 @@ changelog is not served from here; it is what changed?, which has its own limits
 
 ### Privacy, Terms, Refunds, DPA, Security, Pricing and Contact (KOB-16)
 
-The seven pages are in `hub/src/pages/legal/*.md` and render at `/privacy`, `/terms`, `/refunds`,
+The legal pages are in `hub/src/pages/legal/*.md` and render at `/privacy`, `/terms`, `/refunds`,
 `/dpa`, `/security`, `/pricing` and `/contact`. They describe selling through Dodo Payments as merchant
 of record. Dodo's verification reviews the live site: a visitor with no account must be able to reach
 Pricing, Terms, Privacy, Refunds and Contact from the footer. Production hides these routes and links
-while `LEGAL_LIVE` in `hub/shared/legal.ts` is `false`. Local development and the verify skill show
-the pages with a draft note.
+while `LEGAL_LIVE` in `hub/shared/legal.ts` is `false`, and with them the KRNL Cloud guides (`/docs`,
+`/docs/billing`, `/docs/export`), the download page (`/download`) and the pricing section of the landing
+page, which are drafts too. It is `false` until Rohit turns it on. Local development and the verify
+skill's dev server show the pages with a draft note; `up --built` shows production's view.
 
-Set `LEGAL_LIVE = true` to publish the pages. Complete the lawyer review before taking
-the first payment. Anyone signed in to the legacy app who has yet to accept the current
+Complete the lawyer review first, then set `LEGAL_LIVE = true` to publish the pages (and change the
+test in `hub/tests/pricing.test.ts` that holds it off). Anyone signed in who has yet to accept the current
 `TERMS_VERSION` then sees "Before you go on". `users.acceptTerms` records the version and time
 on their account. Raise `TERMS_VERSION` when the Terms change in a way people must accept again.
 
