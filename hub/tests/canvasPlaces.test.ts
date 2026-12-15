@@ -59,6 +59,16 @@ describe('card places and sizes from disk or another person', () => {
     expect(JSON.stringify(board)).not.toContain('evil.example');
   });
 
+  test("a text field's marks keep their print, on a card and in a patch", () => {
+    const marks = { h: 'k3x9a', r: [[0, 4, 'b']] };
+    const board = safeStored({
+      cards: [{ id: 'c1', x: 10, y: 20, components: [{ id: 'k1', kind: 'text', text: 'Bold', marks: { ...marks } }] }],
+    });
+    expect(board.cards[0].components[0].marks).toEqual(marks);
+    const op = safeStored({ type: 'patchComponent', cardId: 'c1', cmpId: 'k1', patch: { text: 'Bold', marks: { ...marks } } });
+    expect(op.patch.marks).toEqual(marks);
+  });
+
   test('moves and resizes from another person are made numeric', () => {
     const op = safeStored({ type: 'moveCards', moves: [{ cardId: 'a b', x: STYLE, y: 5 }] });
     expect(op.moves[0]).toEqual({ cardId: 'a_b', x: 0, y: 5 });

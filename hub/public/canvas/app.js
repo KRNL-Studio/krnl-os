@@ -760,8 +760,10 @@ function safeIds(x) {
    same places as ids, so a string there ("0;position:fixed;inset:0" or a quote and a
    tag) would add styles or markup to every viewer's canvas. Every place and size from
    disk or from another person is forced to a finite number first. A missing one stays
-   missing: cards with no place are laid out on open. */
+   missing: cards with no place are laid out on open. A text field's `marks` is not a
+   place: its `h` is the text's print (a string), so the walk leaves it alone. */
 const PLACE_KEYS = new Set(['x', 'y', 'w', 'h']);
+const NOT_PLACES = new Set(['marks']);
 const SIZE_KEYS = new Set(['width', 'height']);
 const place = v => Safe.number(v, -1e7, 1e7, 0);
 function safePlaces(x) {
@@ -769,6 +771,7 @@ function safePlaces(x) {
   if (!x || typeof x !== 'object') return x;
   for (const k of Object.keys(x)) {
     const v = x[k];
+    if (NOT_PLACES.has(k)) continue;
     if (PLACE_KEYS.has(k) && v != null) x[k] = place(v);
     else if (SIZE_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v) && v.value != null) {
       v.value = place(v.value);
