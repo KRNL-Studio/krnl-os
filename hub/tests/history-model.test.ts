@@ -10,6 +10,7 @@ import {
   searchText,
   sessionLine,
   watcherLine,
+  watcherSteps,
   when,
 } from '../src/history/model';
 
@@ -92,4 +93,23 @@ test('the watcher’s state is one line, and nothing before it has reported', ()
   expect(watcherLine({ claude: false, jev: false })).toMatch(/found no Claude Code/);
   expect(watcherLine({ claude: true, jev: false })).toMatch(/Your Claude labels/);
   expect(watcherLine({ claude: true, jev: true })).toMatch(/Jev checks/);
+});
+
+test('the watcher needs the device kit first, connected by the person whose chats they are (M13)', () => {
+  // Not known yet: no steps that may not apply.
+  expect(watcherSteps(undefined, true)).toEqual({ canConnect: false });
+  // Never reported: an admin is sent to Connect a device for the kit, then given the command.
+  const admin = watcherSteps(null, true);
+  expect(admin.canConnect).toBe(true);
+  expect(admin.connect).toMatch(/device kit/);
+  expect(admin.watch).toMatch(/Then run this on that computer/);
+  // Anyone else cannot connect a computer, and one an admin connects sends chats to the admin's history.
+  const member = watcherSteps(null, false);
+  expect(member).toMatchObject({ canConnect: false, watch: undefined });
+  expect(member.connect).toMatch(/Only an owner or admin/);
+  // Once it has reported, the command is for another computer.
+  expect(watcherSteps({ claude: true, jev: false }, true)).toEqual({
+    canConnect: false,
+    watch: expect.stringMatching(/another computer/),
+  });
 });
