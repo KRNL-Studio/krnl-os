@@ -543,6 +543,11 @@
   :root:not([data-input-modality='pointer']) :is([role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox'], [role='option'], [role='row'], [role='treeitem']):focus-visible {
     outline-offset: -2px;
   }
+  /* A file picker is a label around a visually hidden input. The input's own ring is clipped to nothing, so the label draws it. */
+  :root:not([data-input-modality='pointer']) label:has(input.sr-only:focus-visible) {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
   :root[data-input-modality='pointer'] :focus-visible { outline: none; }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {

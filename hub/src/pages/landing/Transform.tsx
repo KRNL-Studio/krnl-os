@@ -3,6 +3,7 @@ import { ArrowRight, Bell, Bot, CircleDot, FileText, GitPullRequest, Hash, Inbox
 import { Logo } from '@/shell/Logo';
 import { cn } from '@/lib/utils';
 import { prefersReducedMotion, useInView } from './motion';
+import { onTabKey, tabAttrs } from './tabKeys';
 
 /* The hero's before and after, in one browser window. Before: eleven tabs a
    team keeps open, piled up. After: each of those tabs has become one tile of
@@ -107,10 +108,10 @@ export function Transform() {
     <div ref={wrap} className="relative">
       <div className="mb-5 flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
         <div className="inline-flex rounded-full bg-white p-1 shadow-[0_0_0_1px_var(--ink-06),0_4px_14px_-6px_rgb(23_20_31/0.2)]" role="tablist" aria-label="Before and after KRNL OS">
-          <button type="button" role="tab" aria-selected={!tidy} onClick={() => choose(false)} className={cn('h-9 rounded-full px-4 text-base font-medium transition-colors', !tidy ? 'bg-[var(--ink)] text-white' : 'text-[var(--ink-60)] hover:text-[var(--ink)]')}>
+          <button type="button" {...tabAttrs(0, tidy ? 1 : 0)} onKeyDown={(e) => onTabKey(e, tidy ? 1 : 0, 2, (i) => choose(i === 1))} onClick={() => choose(false)} className={cn('h-9 rounded-full px-4 text-base font-medium transition-colors', !tidy ? 'bg-[var(--ink)] text-white' : 'text-[var(--ink-60)] hover:text-[var(--ink)]')}>
             Before
           </button>
-          <button type="button" role="tab" aria-selected={tidy} onClick={() => choose(true)} className={cn('flex h-9 items-center gap-1.5 rounded-full px-4 text-base font-medium transition-colors', tidy ? 'bg-[var(--ink)] text-white' : 'text-[var(--ink-60)] hover:text-[var(--ink)]')}>
+          <button type="button" {...tabAttrs(1, tidy ? 1 : 0)} onKeyDown={(e) => onTabKey(e, tidy ? 1 : 0, 2, (i) => choose(i === 1))} onClick={() => choose(true)} className={cn('flex h-9 items-center gap-1.5 rounded-full px-4 text-base font-medium transition-colors', tidy ? 'bg-[var(--ink)] text-white' : 'text-[var(--ink-60)] hover:text-[var(--ink)]')}>
             <Sparkles className="size-3.5" aria-hidden /> With KRNL OS
           </button>
         </div>

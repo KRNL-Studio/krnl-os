@@ -175,3 +175,27 @@ test("the editor toolbar replaces only BlockNote's download button", async () =>
   const changed = ours.filter((item, i) => item.type !== theirs[i].type);
   expect(changed.map((item) => [item.key, item.type])).toEqual([['fileDownloadButton', FileOpenButton]]);
 });
+
+test('the file block button reads a refusal from the core in its own words, not as raw JSON', async () => {
+  const { ConvexError } = await import('convex/values');
+  enterDesktop();
+  const told = say();
+  const resolve = vi.fn(async () => {
+    throw new ConvexError({ code: 'forbidden', message: 'You no longer have access to this file.' });
+  });
+  await openFileBlock('atlas://file/k1', resolve, told);
+  expect(told.error).toHaveBeenCalledWith('You no longer have access to this file.');
+});
+
+test('a failure of our own keeps its words; anything else gets the plain fallback', async () => {
+  const { readableError } = await import('../src/lib/errors');
+  const { ConvexError } = await import('convex/values');
+  expect(readableError(new Error('This file is unavailable or you no longer have access.'))).toBe(
+    'This file is unavailable or you no longer have access.',
+  );
+  expect(readableError(new ConvexError({ message: 'Only the owner can remove this file.' }))).toBe(
+    'Only the owner can remove this file.',
+  );
+  expect(readableError(new Error(''))).toBe('Something went wrong. Try again.');
+  expect(readableError('nope')).toBe('Something went wrong. Try again.');
+});
