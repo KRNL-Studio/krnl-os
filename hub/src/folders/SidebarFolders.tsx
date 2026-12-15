@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { NavLink, useLocation, useNavigate } from 'react-router';
 import { ChevronRight, CircleDot, FileText, Database, Folder as FolderIcon, FolderOpen, FolderPlus, Hash, Waypoints } from 'lucide-react';
@@ -11,13 +11,12 @@ import { cn } from '@/lib/utils';
 import { reveal } from '@/lib/reveal';
 import { useSidebarBranch } from '@/lib/desktopNavigation';
 import { FolderLock, FolderMenu, FolderNameDialog } from './FolderUI';
-import { dragProps, useCanOrganise, useDropInto, useFolders, type Folder, type FolderTree, type ItemKind } from './model';
+import { dragProps, useCanOrganise, useDropInto, useFolders, type Folder, type FolderTree } from './model';
+import { fileByFolder, NONE, ROUTE, type Filed, type Filing } from './filing';
 
-type Filed = { kind: ItemKind; id: string; folderId: Id<'folders'>; title: string; key?: string; icon?: string };
 
 const ICON = { channel: Hash, issue: CircleDot, doc: FileText, board: Waypoints, database: Database } as const;
 const TONE = { channel: 'text-room-chat!', issue: 'text-room-issues!', doc: 'text-room-docs!', board: 'text-room-boards!', database: 'text-room-docs!' } as const;
-const ROUTE = { channel: 'chat', issue: 'issues', doc: 'docs', board: 'boards', database: 'databases' } as const;
 
 /** A project's folders in the sidebar: a tree, with what is filed in each. */
 export function SidebarFolders({ projectId, root }: { projectId: Id<'projects'>; root: string }) {
@@ -28,10 +27,12 @@ export function SidebarFolders({ projectId, root }: { projectId: Id<'projects'>;
   const navigate = useNavigate();
   const w = useWorkspace();
   const project = useProject(projectId);
+  const { pathname } = useLocation();
+  const filing = useMemo(() => fileByFolder(contents ?? NONE, root, pathname), [contents, root, pathname]);
   return (
     <>
       {tree.children().map((f) => (
-        <FolderNode key={f._id} folder={f} tree={tree} items={contents ?? []} root={root} />
+        <FolderNode key={f._id} folder={f} tree={tree} filing={filing} root={root} />
       ))}
       {canOrganise && (
         <SidebarMenuSubItem>
@@ -58,14 +59,14 @@ export function SidebarFolders({ projectId, root }: { projectId: Id<'projects'>;
   );
 }
 
-function FolderNode({ folder, tree, items, root }: { folder: Folder; tree: FolderTree; items: Filed[]; root: string }) {
+function FolderNode({ folder, tree, filing, root }: { folder: Folder; tree: FolderTree; filing: Filing; root: string }) {
   const { pathname } = useLocation();
   const to = `${root}/f/${folder._id}`;
   const children = tree.children(folder._id);
-  const mine = items.filter((i) => i.folderId === folder._id);
+  const mine = filing.byFolder.get(folder._id) ?? NONE;
   // Open when you are in it, or in something filed below it.
   const inside = tree.within(folder._id);
-  const here = [...inside].some((id) => pathname.startsWith(`${root}/f/${id}`)) || items.some((i) => inside.has(i.folderId) && pathname.startsWith(`${root}/${ROUTE[i.kind]}/${i.id}`));
+  const here = [...inside].some((id) => pathname.startsWith(`${root}/f/${id}`)) || [...filing.holding].some((id) => inside.has(id));
   const [open, setOpen] = useSidebarBranch('folder', folder._id, here);
   const drop = useDropInto(folder.projectId, folder._id);
   const canOrganise = useCanOrganise(folder.projectId);
@@ -109,7 +110,7 @@ function FolderNode({ folder, tree, items, root }: { folder: Folder; tree: Folde
       {open && !empty && (
         <ul className="folder-children flex min-w-0 flex-col gap-0.5 pt-0.5 pl-3 max-md:pl-4" aria-label={`In ${folder.name}`}>
           {children.map((c) => (
-            <FolderNode key={c._id} folder={c} tree={tree} items={items} root={root} />
+            <FolderNode key={c._id} folder={c} tree={tree} filing={filing} root={root} />
           ))}
           {mine.map((i) => (
             <FiledItem key={i.kind + i.id} item={i} root={root} projectId={folder.projectId} />

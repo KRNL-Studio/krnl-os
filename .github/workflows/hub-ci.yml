@@ -52,7 +52,8 @@ jobs:
 
           # Compare the PR merge commit to its base parent. Count both sides of a rename.
           app=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
-            hub/ .github/workflows/backup.yml .github/workflows/hub-ci.yml .github/workflows/uptime.yml)
+            hub/ .github/workflows/backup.yml .github/workflows/hub-ci.yml .github/workflows/uptime.yml \
+            .github/ci/postgres.sh .claude/skills/verify/)
           legacy_tests=()
           while IFS= read -r test; do
             legacy_tests+=("hub/$test")
@@ -159,6 +160,38 @@ jobs:
         working-directory: .
         run: bash .github/ci/user-scopes.sh
       - run: npx vitest run --project=app
+      # The main screens end to end in Chromium (tests/screens), on this same VM so they add no Boat
+      # start: about five more minutes of this job, for Postgres, the browser, the build and the tests.
+      - name: Refuse a .verify folder from the commit
+        working-directory: .
+        run: |
+          if [ -e .verify ] || [ -L .verify ]; then
+            echo "::error::.verify is in the commit; the verify skill makes it, so remove it from the pull request"
+            exit 1
+          fi
+      - name: Start a private PostgreSQL 17 for the screen tests
+        id: postgres
+        working-directory: .
+        run: bash .github/ci/postgres.sh start
+      - name: Install Chromium for the screen tests
+        run: npx playwright install --with-deps --only-shell chromium
+      - name: Test the main screens in Chromium
+        env:
+          SCREENS_BUILT: '1'
+        run: npm run test:screens
+      - name: Keep the screen test report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screens-report
+          path: |
+            ${{ runner.temp }}/krnl-screens-report
+            ${{ runner.temp }}/krnl-screens-results
+          retention-days: 7
+      - name: Stop PostgreSQL
+        if: always() && steps.postgres.outcome && steps.postgres.outcome != 'skipped'
+        working-directory: .
+        run: bash .github/ci/postgres.sh stop
 
   test-legacy:
     name: test legacy (${{ matrix.shard }}/2)

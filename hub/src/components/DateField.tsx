@@ -121,6 +121,13 @@ export function Calendar({
   const chosen = dayOf(value);
   const picked = chosen ? format(chosen, DAY) : '';
   const [focus, setFocus] = useState<Date>(() => chosen ?? new Date());
+  // A day chosen from outside the grid (Today, with the time still open to change) brings its month into view; the
+  // calendar stayed on whatever month was paged to, so the chosen day was nowhere to be seen.
+  const [shownPick, setShownPick] = useState(picked);
+  if (shownPick !== picked) {
+    setShownPick(picked);
+    if (chosen && format(focus, 'yyyy-MM') !== format(chosen, 'yyyy-MM')) setFocus(chosen);
+  }
   const grid = useRef<HTMLDivElement>(null);
   const moved = useRef(false);
   const focused = format(focus, DAY);

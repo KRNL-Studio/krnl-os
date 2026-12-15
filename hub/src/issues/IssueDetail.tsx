@@ -94,6 +94,40 @@ export function IssueDetail() {
   return <IssueDetailView key={issueId} />;
 }
 
+/**
+ * The issue's title, editable in place. The page's heading is a hidden copy of it, as on a doc: a heading that only
+ * wraps the field has no name of its own, so a screen reader's heading list read it as empty.
+ */
+export function IssueTitle({
+  title,
+  canEdit,
+  onChange,
+  onDone,
+}: {
+  title: string;
+  canEdit: boolean;
+  onChange: (title: string) => void;
+  onDone: () => void;
+}) {
+  return (
+    <>
+      <h1 className="sr-only">{title.trim() || 'Untitled'}</h1>
+      <label htmlFor="issue-title-edit" className="sr-only">
+        Title
+      </label>
+      <TitleField
+        id="issue-title-edit"
+        value={title}
+        readOnly={!canEdit}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={onDone}
+        onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
+        className="-mx-1 w-[calc(100%+0.5rem)] bg-transparent px-1 type-title outline-none focus-visible:bg-fill-hover"
+      />
+    </>
+  );
+}
+
 /** A property row (spec 7): 32 px, a 12 text-3 label in 88 px, the value as a ghost trigger in text-1. */
 function Property({ label, children, top }: { label: string; children: ReactNode; top?: boolean }) {
   return (
@@ -470,81 +504,71 @@ function Loaded({
       <div className="flex flex-1 max-lg:flex-col">
         <div className="min-w-0 flex-1 px-6 pt-6 pb-16 max-md:px-4 max-lg:pb-6">
           <div className="mx-auto max-w-180">
-            <label htmlFor="issue-title-edit" className="sr-only">
-              Title
-            </label>
-            {/* The title is the page's heading and stays editable: the field sits inside the h1, so a screen reader's
-                heading list names the issue, and the crumb above holds only the key. */}
-            <h1>
-              <TitleField
-                id="issue-title-edit"
-                value={title}
-                readOnly={!canEdit}
-                onChange={(e) => setTitle(e.target.value)}
-                onBlur={() => {
-                  const nextTitle = titleToSave(title, issue.title);
-                  if (nextTitle) void set({ title: nextTitle });
-                  else setTitle(issue.title);
-                }}
-                onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
-                className="-mx-1 w-[calc(100%+0.5rem)] bg-transparent px-1 type-title outline-none focus-visible:bg-fill-hover"
-              />
-            </h1>
+            <IssueTitle
+              title={title}
+              canEdit={canEdit}
+              onChange={setTitle}
+              onDone={() => {
+                const nextTitle = titleToSave(title, issue.title);
+                if (nextTitle) void set({ title: nextTitle });
+                else setTitle(issue.title);
+              }}
+            />
 
             <IssueTriage issue={issue} issueKey={data.key} filedBy={data.creator?.name} canEdit={canEdit} />
 
             <div className="mt-3">
               <IssueAttachments issueId={issue._id} files={files} uploads={descriptionUploads} canEdit={canEdit}>
-              {editingDesc ? (
-                <div className="flex flex-col gap-2">
-                  <Textarea
-                    value={desc}
-                    onChange={(e) => setDesc(e.target.value)}
-                    onPaste={pasteFiles.onPaste}
-                    rows={10}
-                    autoFocus
-                    aria-label="Description (Markdown)"
-                  />
-                  <div className="flex justify-end gap-2">
-                    <Button variant="ghost" size="sm" className="touch-face" onClick={() => setEditingDesc(false)}>
-                      Cancel
-                    </Button>
-                    <Button size="sm" className="touch-face" onClick={() => void saveDescription()}>
-                      Save
-                    </Button>
-                  </div>
-                </div>
-              ) : issue.description ? (
-                <div className="group/desc">
-                  <Markdown body={issue.description} className="text-sm leading-5 text-foreground" />
-                  <div className="mt-1 flex gap-1 opacity-0 transition-opacity duration-(--dur-fast) group-hover/desc:opacity-100 focus-within:opacity-100 max-md:opacity-100">
-                    {canEdit && (
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        className="-ml-2"
-                        onClick={() => editDescription(issue.description ?? '')}
-                      >
-                        <Pencil /> Edit
+                {editingDesc ? (
+                  <div className="flex flex-col gap-2">
+                    <Textarea
+                      value={desc}
+                      onChange={(e) => setDesc(e.target.value)}
+                      onPaste={pasteFiles.onPaste}
+                      rows={10}
+                      autoFocus
+                      aria-label="Description (Markdown)"
+                    />
+                    <div className="flex justify-end gap-2">
+                      <Button variant="ghost" size="sm" className="touch-face" onClick={() => setEditingDesc(false)}>
+                        Cancel
                       </Button>
-                    )}
-                    {(issue.descriptionRevision ?? 0) > 0 && (
-                      <Button variant="ghost" size="xs" aria-haspopup="dialog" onClick={() => setHistory(true)}>
-                        <History /> Earlier versions
+                      <Button size="sm" className="touch-face" onClick={() => void saveDescription()}>
+                        Save
                       </Button>
-                    )}
+                    </div>
                   </div>
-                </div>
-              ) : canEdit ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="-ml-2 font-normal text-faint-foreground"
-                  onClick={() => editDescription('')}
-                >
-                  Add description…
-                </Button>
-              ) : null}
+                ) : issue.description ? (
+                  <div className="group/desc">
+                    <Markdown body={issue.description} className="text-sm leading-5 text-foreground" />
+                    <div className="mt-1 flex gap-1 opacity-0 transition-opacity duration-(--dur-fast) group-hover/desc:opacity-100 focus-within:opacity-100 max-md:opacity-100">
+                      {canEdit && (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          className="-ml-2"
+                          onClick={() => editDescription(issue.description ?? '')}
+                        >
+                          <Pencil /> Edit
+                        </Button>
+                      )}
+                      {(issue.descriptionRevision ?? 0) > 0 && (
+                        <Button variant="ghost" size="xs" aria-haspopup="dialog" onClick={() => setHistory(true)}>
+                          <History /> Earlier versions
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ) : canEdit ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="-ml-2 font-normal text-faint-foreground"
+                    onClick={() => editDescription('')}
+                  >
+                    Add description…
+                  </Button>
+                ) : null}
               </IssueAttachments>
             </div>
 

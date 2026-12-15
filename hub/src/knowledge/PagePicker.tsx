@@ -1,10 +1,13 @@
-import { useDeferredValue, useState } from 'react';
+import { useState } from 'react';
 import { useQuery } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { useDebounced } from '@/lib/useDebounced';
 import type { KnowledgeHit, KnowledgePage } from './document';
+
+const SEARCH_PAUSE_MS = 250;
 
 export function PagePicker({
   workspaceId,
@@ -24,7 +27,10 @@ export function PagePicker({
   disabled?: boolean;
 }) {
   const [search, setSearch] = useState('');
-  const q = useDeferredValue(search.trim());
+  // The server is asked once typing pauses, not on every key. Clearing the box shows the hint at once.
+  const typed = search.trim();
+  const settled = useDebounced(typed, SEARCH_PAUSE_MS);
+  const q = typed ? settled : '';
   return (
     <div className="min-w-0">
       <label className="grid gap-1 text-xs">
@@ -38,7 +44,7 @@ export function PagePicker({
       </label>
       {q ? (
         <PagePickerResults
-          key={`${workspaceId}:${projectId ?? ''}:${q}`}
+          key={`${workspaceId}:${projectId ?? ''}`}
           workspaceId={workspaceId}
           projectId={projectId}
           sameProject={sameProject}
@@ -47,6 +53,8 @@ export function PagePicker({
           onSelect={onSelect}
           disabled={disabled}
         />
+      ) : typed ? (
+        <p className="mt-2 text-base text-muted-foreground">Searching…</p>
       ) : (
         <p className="mt-2 text-xs text-muted-foreground">Type a title or phrase to find a page.</p>
       )}
@@ -73,19 +81,30 @@ function PagePickerResults({
 }) {
   const [cursor, setCursor] = useState<string | null>(null);
   const [previous, setPrevious] = useState<(string | null)[]>([]);
-  const page = useQuery(api.knowledge.search, {
+  // A new search starts from its first page.
+  const [searched, setSearched] = useState(q);
+  if (searched !== q) {
+    setSearched(q);
+    setCursor(null);
+    setPrevious([]);
+  }
+  const loaded = useQuery(api.knowledge.search, {
     workspaceId,
     ...(sameProject && projectId ? { projectId } : { workspace: true }),
     type: 'doc',
     q,
     paginationOpts: { numItems: 30, cursor },
   }) as KnowledgePage<KnowledgeHit> | undefined;
+  // While the next search or page loads, the last results stay on screen rather than "Searching…".
+  const [last, setLast] = useState(loaded);
+  if (loaded !== undefined && loaded !== last) setLast(loaded);
+  const page = loaded ?? last;
   const hits =
     page?.page.filter(
       (hit) => hit.type === 'doc' && hit.id !== excludeId && (!sameProject || hit.projectId === projectId),
     ) ?? [];
   return (
-    <div className="mt-2" aria-live="polite" aria-busy={page === undefined}>
+    <div className="mt-2" aria-live="polite" aria-busy={loaded === undefined}>
       {page === undefined ? (
         <p className="text-base text-muted-foreground">Searching…</p>
       ) : hits.length ? (
@@ -120,7 +139,7 @@ function PagePickerResults({
             type="button"
             size="sm"
             variant="secondary"
-            disabled={disabled || page === undefined || !previous.length}
+            disabled={disabled || loaded === undefined || !previous.length}
             onClick={() => {
               setCursor(previous[previous.length - 1]);
               setPrevious((items) => items.slice(0, -1));
@@ -132,11 +151,11 @@ function PagePickerResults({
             type="button"
             size="sm"
             variant="secondary"
-            disabled={disabled || !page || page.isDone}
+            disabled={disabled || !loaded || loaded.isDone}
             onClick={() => {
-              if (page) {
+              if (loaded) {
                 setPrevious((items) => [...items, cursor]);
-                setCursor(page.continueCursor);
+                setCursor(loaded.continueCursor);
               }
             }}
           >

@@ -33,6 +33,15 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
   const [editing, setEditing] = useState<{ id: string; name: string } | null>(null);
   const [removing, setRemoving] = useState<WorkspaceHome | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The dialog stays mounted while closed, so a rename left open, or its error, would greet the next opening.
+  const [shown, setShown] = useState(open);
+  if (shown !== open) {
+    setShown(open);
+    if (open) {
+      setEditing(null);
+      setError(null);
+    }
+  }
 
   const saveName = () => {
     if (!editing) return;

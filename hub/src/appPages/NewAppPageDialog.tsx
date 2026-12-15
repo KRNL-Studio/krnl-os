@@ -180,7 +180,20 @@ function Making({
 function FromTemplate({ busy, onInstall }: { busy: boolean; onInstall: (t: AppTemplate) => void }) {
   const w = useWorkspace();
   const templates = useOptionalQuery(listTemplates, { workspaceId: w.workspace._id });
-  if (templates.status === 'loading') return <p className="text-sm text-muted-foreground">Loading templates…</p>;
+  if (templates.status === 'loading')
+    return (
+      <p role="status" className="text-sm text-muted-foreground">
+        Loading templates…
+      </p>
+    );
+  // A list that failed to load (offline, a server error) is not a backend without templates: saying there are
+  // none would send the person away from something that works once the connection is back.
+  if (templates.status === 'error')
+    return (
+      <p role="alert" className="text-sm text-destructive">
+        The templates could not be read: {errorText(templates.error)}
+      </p>
+    );
   if (templates.status !== 'ok')
     return <p className="text-sm text-muted-foreground">No templates can be installed here.</p>;
   return (
@@ -224,7 +237,8 @@ function FromDatabase({
   const database = databases?.find((d) => d._id === chosen);
   if (!databases)
     return (
-      <div aria-busy aria-label="Reading databases" className="space-y-2">
+      <div role="status" aria-busy className="space-y-2">
+        <span className="sr-only">Reading databases</span>
         <Skeleton className="h-9 w-full" />
         <Skeleton className="h-4 w-2/3" />
       </div>

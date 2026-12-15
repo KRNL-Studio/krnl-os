@@ -61,13 +61,26 @@ export async function createInlineDatabase(
   });
   const data = await client.query(api.databases.get, { databaseId });
   const view = data.views[0];
+  return databaseBlockProps(data.database, view);
+}
+
+type LinkedDatabase = { _id: string; name: string; workspaceId: string; projectId?: string | null };
+
+/**
+ * The props of a block showing one view of a database, made or linked. Its `url` is the database's page, which a copied
+ * or exported block links to, so a linked database must have one as a new one does.
+ */
+export function databaseBlockProps(
+  database: LinkedDatabase,
+  view: { _id: string; name: string; config?: unknown },
+): DatabaseBlockProps {
   return {
-    databaseId,
+    databaseId: database._id,
     viewId: view._id,
     config: JSON.stringify(view.config ?? {}),
-    databaseName: data.database.name,
+    databaseName: database.name,
     viewName: view.name,
-    url: databaseUrl(data.database),
+    url: databaseUrl(database),
   };
 }
 
@@ -214,17 +227,7 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
                     size="sm"
                     variant="secondary"
                     className="max-md:min-h-11"
-                    onClick={() =>
-                      editor.updateBlock(block, {
-                        props: {
-                          databaseId: chosen.database._id,
-                          viewId: view._id,
-                          config: JSON.stringify(view.config),
-                          databaseName: chosen.database.name,
-                          viewName: view.name,
-                        },
-                      })
-                    }
+                    onClick={() => editor.updateBlock(block, { props: databaseBlockProps(chosen.database, view) })}
                   >
                     {view.name}
                     {view.name.toLowerCase() !== view.type && (

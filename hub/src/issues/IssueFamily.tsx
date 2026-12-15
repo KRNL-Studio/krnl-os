@@ -3,7 +3,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link } from 'react-router';
-import { formatDistanceToNowStrict } from 'date-fns';
 import { X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -21,6 +20,7 @@ import { cn } from '@/lib/utils';
 import { checklistOf, plainItem } from '../../shared/checklist';
 import { NewIssueDialog } from './NewIssue';
 import { StatusIcon, type Status } from './meta';
+import { Ago } from '@/lib/Ago';
 
 const closed = (s: Status) => s === 'done' || s === 'canceled';
 
@@ -90,7 +90,7 @@ export function IssueChecklist({
                 </span>
                 {tick && (
                   <span className="block text-xs text-subtle-foreground">
-                    {tickers[tick.by] ?? 'Someone'} · {formatDistanceToNowStrict(tick.at, { addSuffix: true })}
+                    {tickers[tick.by] ?? 'Someone'} · <Ago at={tick.at} />
                     {tick.ref && <> · {tick.ref}</>}
                   </span>
                 )}

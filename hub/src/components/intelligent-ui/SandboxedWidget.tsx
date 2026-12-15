@@ -3,6 +3,7 @@ import { ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { Card } from '@/components/ui/card';
+import { errorText } from '@/lib/errors';
 import type { ActionSummary } from './actionText';
 import { ActionSummaryText } from './blocks/ActionSummaryText';
 import type { UiAction, UiWidgetDefinitionV1 } from './schema';
@@ -73,7 +74,10 @@ function WidgetMount({
   const [nonce] = useState(createNonce);
   const [mounted] = useState(() => ({ definition, sandboxSrc, startTimeoutMs }));
   const { manifest, htmlBundle } = mounted.definition;
-  const srcDoc = useMemo(() => (mounted.sandboxSrc === null ? buildSandboxDocument() : undefined), [mounted.sandboxSrc]);
+  const srcDoc = useMemo(
+    () => (mounted.sandboxSrc === null ? buildSandboxDocument() : undefined),
+    [mounted.sandboxSrc],
+  );
   const [frameHeight, setFrameHeight] = useState(() => clampHeight(height ?? 240));
   const [asking, setAsking] = useState<Asking | null>(null);
   const [stopped, setStopped] = useState<null | 'navigated' | 'no_answer'>(null);
@@ -134,7 +138,14 @@ function WidgetMount({
       execute: async (action) => {
         const run = live.current.onExecuteAction;
         if (!run) throw new Error('Actions are not connected here.');
-        await run(action);
+        try {
+          await run(action);
+        } catch (e) {
+          // The dialog closed when the person said yes, so this is the only place KRNL can say the write failed:
+          // the widget hears it too, but may well say nothing.
+          toast.error(errorText(e));
+          throw e;
+        }
       },
       onResize: setFrameHeight,
       onReady: () => clearTimeout(timer.current),
@@ -200,7 +211,9 @@ function WidgetMount({
         open={!!asking}
         onOpenChange={(open) => !open && asking?.answer(false)}
         title={asking?.summary.title ?? ''}
-        description={asking && <ActionSummaryText summary={asking.summary} note={`Asked by the ${manifest.name} widget.`} />}
+        description={
+          asking && <ActionSummaryText summary={asking.summary} note={`Asked by the ${manifest.name} widget.`} />
+        }
         confirmLabel={asking?.summary.confirmLabel ?? 'Confirm'}
         destructive={false}
         onConfirm={() => asking?.answer(true)}

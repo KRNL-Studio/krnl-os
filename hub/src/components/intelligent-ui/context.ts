@@ -17,7 +17,7 @@ export type IntelligentUiEnvironment = {
   /** Runs an action after any confirmation. Without it, buttons that change data are disabled. */
   onExecuteAction?: UiExecuteAction;
   /** Saves a repaired binding. Without it, the repair card only explains what broke. */
-  onRepairBinding?: (repair: BindingRepair) => void;
+  onRepairBinding?: (repair: BindingRepair) => void | Promise<unknown>;
   /** Where widgets' sandbox document is served; see SandboxedWidgetProps.sandboxSrc. */
   widgetSandboxSrc?: string | null;
 };

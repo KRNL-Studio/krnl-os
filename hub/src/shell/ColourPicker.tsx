@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent } from 'react';
+import { useRef, useState, type KeyboardEvent } from 'react';
 import { Check } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -23,7 +23,15 @@ export const COLOUR_NAMES = ['Indigo', 'Teal', 'Green', 'Purple', 'Blue', 'Olive
  * The eight project colours of spec 2.4, each shown as the mark it makes. In settings `onChange` saves and returns its
  * promise, and "Saved" shows; in a form it only picks.
  */
-export function ColourPicker({ value, onChange, disabled }: { value: string; onChange: (c: string) => Promise<unknown> | void; disabled?: boolean }) {
+export function ColourPicker({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: string;
+  onChange: (c: string) => Promise<unknown> | void;
+  disabled?: boolean;
+}) {
   const [saved, flash] = useSaved();
   const [chosen, setChosen] = useState(value);
   // A new value from outside (the server, or the form) replaces the one picked here.
@@ -32,15 +40,20 @@ export function ColourPicker({ value, onChange, disabled }: { value: string; onC
     setGiven(value);
     setChosen(value);
   }
+  // The newest pick. A save that fails after a later pick was made leaves the later pick showing.
+  const latest = useRef(0);
   const pick = (c: string) => {
     if (c === chosen.toLowerCase()) return;
     setChosen(c);
     const saving = onChange(c);
+    const mine = ++latest.current;
     if (saving instanceof Promise)
       saving.then(
-        () => flash(),
+        () => {
+          if (mine === latest.current) flash();
+        },
         (e: unknown) => {
-          setChosen(value);
+          if (mine === latest.current) setChosen(value);
           toast.error(errorText(e));
         },
       );
@@ -58,7 +71,12 @@ export function ColourPicker({ value, onChange, disabled }: { value: string; onC
   return (
     <div className="flex items-center gap-2">
       <Saved shown={saved} />
-      <div role="radiogroup" aria-label="Colour" onKeyDown={onKeyDown} className="flex flex-wrap gap-0.5 max-md:grid max-md:grid-cols-4">
+      <div
+        role="radiogroup"
+        aria-label="Colour"
+        onKeyDown={onKeyDown}
+        className="flex flex-wrap gap-0.5 max-md:grid max-md:grid-cols-4"
+      >
         {PROJECT_COLOURS.map((c, i) => {
           const on = i === at;
           return (

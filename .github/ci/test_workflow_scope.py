@@ -307,8 +307,31 @@ class WorkflowScopeTests(unittest.TestCase):
                 self.assertEqual(job["if"], guarded(f"needs.changes.outputs.{suite} == 'true'"))
                 commands = [step.get("run", "") for step in job["steps"]]
                 self.assertTrue(any(f"--project={suite}" in command for command in commands))
-                self.assertEqual(any("postgres.sh start" in command for command in commands), suite == "legacy")
+                tests = next(i for i, command in enumerate(commands) if f"--project={suite}" in command)
+                postgres = [i for i, command in enumerate(commands) if "postgres.sh start" in command]
+                self.assertEqual(len(postgres), 1)
+                # The app's unit tests run before any database exists, so none can come to need one.
+                # Only the screen tests after them use the Postgres this job starts.
+                if suite == "app":
+                    self.assertGreater(postgres[0], tests)
+                else:
+                    self.assertLess(postgres[0], tests)
         self.assertEqual(jobs["test-legacy"]["strategy"]["matrix"]["shard"], ["1", "2"])
+
+    def test_hub_screen_tests_ride_on_the_app_job(self):
+        # The screen tests add no Boat VM start: they run in test-app, after its unit tests, and stop
+        # their Postgres whatever happens.
+        jobs = read_workflow(HUB)["jobs"]
+        self.assertFalse(any("test:screens" in step.get("run", "") for name, job in jobs.items() if name != "test-app" for step in job.get("steps", [])))
+        steps = jobs["test-app"]["steps"]
+        commands = [step.get("run", "") for step in steps]
+        units = next(i for i, command in enumerate(commands) if "--project=app" in command)
+        screens = next(i for i, command in enumerate(commands) if "npm run test:screens" in command)
+        stop = next(i for i, command in enumerate(commands) if "postgres.sh stop" in command)
+        self.assertLess(units, screens)
+        self.assertLess(screens, stop)
+        self.assertTrue(steps[stop]["if"].startswith("always()"))
+        self.assertIn("--only-shell chromium", "".join(commands))
 
     def test_hub_app_tests_cannot_skip_the_scope_tests(self):
         job = read_workflow(HUB)["jobs"]["test-app"]

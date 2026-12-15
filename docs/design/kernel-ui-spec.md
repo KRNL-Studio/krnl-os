@@ -700,8 +700,9 @@ with a "+" on hover (always on touch). From top:
    the header's foot. Apps lists the project's App Pages and shows only where the backend has them (the core, not
    the legacy hosted backend), to whoever can read the project's knowledge (decision 16). The tabs show on those
    pages only (any chat channel counts as Chat); an issue, a doc, an open App Page or settings keep the trail
-   alone. A last crumb that only repeats the tab's name is kept for screen readers and
-   phones, and hidden from 768 px. Below 768 px there are no tabs: the trail's back arrow and the command menu
+   alone. From 768 px only the project's crumb comes before the tabs, so they sit in the same place on every tab
+   page: crumbs that only repeat the tab's name are kept for screen readers and phones, and a channel's switcher
+   follows the tabs after a slash. Below 768 px there are no tabs: the trail's back arrow and the command menu
    reach every page. Folders, Product docs, Releases, Dev mode, Changelog, Rules and Archive are not tabs: set-up
    tools live in project settings > Tools, the project "⋯" menu and the command menu. Dropping a doc on a
    project row moves it out of its folder (`onDropRef`).

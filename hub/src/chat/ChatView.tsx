@@ -224,7 +224,8 @@ export function ChatView({
         role="log"
         aria-label={called ? `Messages in ${called}` : 'Messages'}
         aria-live="polite"
-        aria-busy={status === 'LoadingFirstPage' || undefined}
+        // Busy while older messages are added too, so a screen reader does not read the whole older page aloud.
+        aria-busy={status === 'LoadingFirstPage' || status === 'LoadingMore' || undefined}
       >
         <div data-chat-column className="flex w-full max-w-184 min-w-0 shrink-0 flex-col">
           <div ref={top}>{status === 'LoadingMore' && <MessageSkeleton rows={2} />}</div>

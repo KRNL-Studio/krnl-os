@@ -23,6 +23,8 @@ import { LabelledBy } from './HistorySetup';
 import { facetArgs, itemLabel, keeps, markParts, narrows, searchText, sessionLine, sourceName, when, type ImportSource } from './model';
 
 const PAGE = 60;
+/** How many sessions the list loads by itself when an "is not" filter leaves none of those loaded. */
+const LOOK_AHEAD = 400;
 /** Lead and trailing cells of a session row: its source glyph, and when it ended. */
 const LEAD = ['16px'];
 const TRAIL = ['88px'];
@@ -102,8 +104,17 @@ function Browse({ base }: { base: string }) {
   const found = useQuery(api.history.search, q ? { q, ...args } : 'skip');
   const sessions = usePaginatedQuery(api.history.list, { ...args, automated: auto || undefined }, { initialNumItems: 40 });
   const loading = sessions.status === 'LoadingFirstPage';
-  const late = useSkeletonDelay(loading || (!!q && found === undefined));
   const rows = useMemo(() => sessions.results.filter((s) => keeps(filters, s)), [sessions.results, filters]);
+  // "Is not" filters run here, on the pages loaded so far, because the server cannot ask them. When every loaded
+  // session is filtered out, the matches may be further back: look a few pages on before saying none match.
+  const lookFurther = !q && !rows.length && sessions.status === 'CanLoadMore' && sessions.results.length < LOOK_AHEAD;
+  const { loadMore } = sessions;
+  useEffect(() => {
+    if (lookFurther) loadMore(PAGE);
+  }, [lookFurther, loadMore]);
+  const looking = lookFurther || (!rows.length && sessions.status === 'LoadingMore');
+  // The skeleton shows while it looks further too, not a blank page.
+  const late = useSkeletonDelay(loading || looking || (!!q && found === undefined));
   const none = !loading && !sessions.results.length && !narrows(filters) && !auto;
 
   const header = (
@@ -142,8 +153,14 @@ function Browse({ base }: { base: string }) {
           ) : (
             <SearchResults found={found} filters={filters} q={q} base={base} />
           )
-        ) : loading ? (
+        ) : loading || looking ? (
           late && <ListSkeleton density="two-line" rows={10} columns={LEAD} trailingColumns={TRAIL} />
+        ) : !rows.length && sessions.status === 'CanLoadMore' ? (
+          <Empty
+            line={`No sessions match in the latest ${sessions.results.length}`}
+            texture={false}
+            action={{ label: 'Show more', onClick: () => sessions.loadMore(PAGE) }}
+          />
         ) : !rows.length ? (
           <Empty line="No sessions match" texture={false} action={{ label: 'Clear filters', onClick: () => setFilters([]) }} />
         ) : (

@@ -118,13 +118,29 @@ function sameOrigin(req: Request) {
   return !!from && ours.has(from) && (req.headers.get('content-type') ?? '').includes('application/json');
 }
 
+/** The base a return path is read against, as a browser will read it. It is never shown or opened. */
+const RETURN_BASE = 'https://return.krnl.invalid';
+
 /** Only a path on this site, so the return address can never send someone elsewhere. Nothing under /api/ is
  *  allowed but the one address that finishes a hand-off to what changed? or what's true?, spelt exactly. */
 export function safeReturn(raw: string | null) {
   if (raw === SSO_RESUME_PATH) return raw;
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\') || raw.startsWith('/api/'))
+  // A browser reads a backslash as a slash and drops tabs and line breaks from a Location, so `/\evil.example` and
+  // `/<tab>/evil.example` both lead to another site. Only printable ASCII is kept: that refuses every space and control
+  // character, and anything a Location header cannot carry (it would throw after the session cookie was set).
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || /[^\x21-\x7e]|\\/.test(raw)) return '/';
+  const kept = raw.slice(0, 2000);
+  let url: URL;
+  try {
+    url = new URL(kept, RETURN_BASE);
+  } catch {
     return '/';
-  return raw.slice(0, 2000);
+  }
+  // Read the way a browser reads it: `/w/../api/auth/signout` is under /api/ too, and dot segments go, so
+  // `/.//evil.example` comes out as `//evil.example`, another site.
+  const path = url.pathname;
+  if (url.origin !== RETURN_BASE || path.toLowerCase().startsWith('/api/') || path.startsWith('//')) return '/';
+  return kept;
 }
 
 /** A string field of a JSON body, or empty. */

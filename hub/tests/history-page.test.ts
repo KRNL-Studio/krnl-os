@@ -6,7 +6,12 @@ import { getFunctionName, type FunctionReference } from 'convex/server';
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 
 const ID = 'h0x1'.padEnd(32, '0');
-const backend = vi.hoisted(() => ({ sessions: [] as unknown[], session: undefined as unknown }));
+const backend = vi.hoisted(() => ({
+  sessions: [] as unknown[],
+  session: undefined as unknown,
+  status: 'Exhausted' as string,
+  loadMore: (() => {}) as (n: number) => void,
+}));
 
 vi.mock('../src/backend/react', () => ({
   useMutation: () => vi.fn(),
@@ -19,18 +24,21 @@ vi.mock('../src/backend/react', () => ({
     if (name === 'history:watcher') return null;
     return [];
   },
-  usePaginatedQuery: () => ({ results: backend.sessions, status: 'Exhausted', loadMore: vi.fn() }),
+  usePaginatedQuery: () => ({ results: backend.sessions, status: backend.status, loadMore: backend.loadMore }),
 }));
 vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
 
 const { HistoryPage } = await import('../src/history/HistoryPage');
+const { SKELETON_DELAY_MS } = await import('../src/shell/QueryState');
 
 let root: ReturnType<typeof createRoot> | undefined;
 beforeAll(() => vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true));
 beforeEach(() => {
   backend.sessions = [];
   backend.session = undefined;
+  backend.status = 'Exhausted';
+  backend.loadMore = () => {};
 });
 afterEach(() => {
   act(() => root?.unmount());
@@ -45,7 +53,11 @@ function render(path: string) {
       createElement(
         MemoryRouter,
         { initialEntries: [path] },
-        createElement(Routes, null, createElement(Route, { path: '/w/:workspaceId/history/:sessionId?', element: createElement(HistoryPage) })),
+        createElement(
+          Routes,
+          null,
+          createElement(Route, { path: '/w/:workspaceId/history/:sessionId?', element: createElement(HistoryPage) }),
+        ),
       ),
     ),
   );
@@ -55,7 +67,9 @@ function render(path: string) {
 test('an empty history is one line and one Import, with no shell commands and no orange', () => {
   const host = render('/w/w1/history');
   expect(host.textContent).toContain('No history yet');
-  const imports = [...host.querySelectorAll('button')].filter((b) => /Import/.test(b.textContent ?? '') || /Import/.test(b.getAttribute('aria-label') ?? ''));
+  const imports = [...host.querySelectorAll('button')].filter(
+    (b) => /Import/.test(b.textContent ?? '') || /Import/.test(b.getAttribute('aria-label') ?? ''),
+  );
   expect(imports).toHaveLength(1);
   expect(host.textContent).not.toContain('~/.atlas');
   expect(host.textContent).not.toContain('install.sh');
@@ -67,7 +81,14 @@ test('an empty history is one line and one Import, with no shell commands and no
 
 test('sessions are two-line rows: title, then project, source and length, with the date trailing', () => {
   backend.sessions = [
-    { _id: ID, title: 'Fix invoice rounding', project: 'billing', source: 'claude', messageCount: 14, endedAt: Date.now() - 3_600_000 },
+    {
+      _id: ID,
+      title: 'Fix invoice rounding',
+      project: 'billing',
+      source: 'claude',
+      messageCount: 14,
+      endedAt: Date.now() - 3_600_000,
+    },
   ];
   const host = render('/w/w1/history');
   const list = host.querySelector('[aria-label=Sessions]');
@@ -92,7 +113,15 @@ test('a malformed session id is Not found without a call, and so is a missing on
 
 test('a session shows its messages as plain blocks, and the one linked to is marked', () => {
   backend.session = {
-    session: { _id: ID, title: 'Fix invoice rounding', project: 'billing', source: 'claude', messageCount: 2, startedAt: Date.now(), endedAt: Date.now() },
+    session: {
+      _id: ID,
+      title: 'Fix invoice rounding',
+      project: 'billing',
+      source: 'claude',
+      messageCount: 2,
+      startedAt: Date.now(),
+      endedAt: Date.now(),
+    },
     parent: null,
     children: [],
     from: 0,
@@ -111,4 +140,49 @@ test('a session shows its messages as plain blocks, and the one linked to is mar
   // No card round each message, and no section for decisions when there are none.
   expect(host.querySelector('[data-slot=card]')).toBeNull();
   expect(host.textContent).not.toContain('Decisions and open work');
+});
+
+test('an "is not" filter that hides every loaded session looks further back before saying none match', () => {
+  const at = Date.now();
+  backend.sessions = Array.from({ length: 40 }, (_, i) => ({
+    _id: `h${i}`.padEnd(32, '0'),
+    title: `Run ${i}`,
+    project: 'billing',
+    source: 'claude',
+    endedAt: at - i,
+  }));
+  backend.status = 'CanLoadMore';
+  const asked: number[] = [];
+  backend.loadMore = (n) => asked.push(n);
+  vi.useFakeTimers();
+  try {
+    const host = render('/w/w1/history?project!=billing');
+    expect(asked.length).toBe(1);
+    expect(host.textContent).not.toContain('No sessions match');
+    // It says it is still looking: the list's skeleton, after the usual short delay, not a blank page.
+    act(() => vi.advanceTimersByTime(SKELETON_DELAY_MS + 1));
+    expect(host.querySelector('[data-slot=list-skeleton]')).not.toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('past the look-ahead, an empty filtered list offers Show more rather than a dead end', () => {
+  const at = Date.now();
+  backend.sessions = Array.from({ length: 400 }, (_, i) => ({
+    _id: `h${i}`.padEnd(32, '0'),
+    title: `Run ${i}`,
+    project: 'billing',
+    source: 'claude',
+    endedAt: at - i,
+  }));
+  backend.status = 'CanLoadMore';
+  const asked: number[] = [];
+  backend.loadMore = (n) => asked.push(n);
+  const host = render('/w/w1/history?project!=billing');
+  expect(asked).toEqual([]);
+  expect(host.textContent).toContain('No sessions match in the latest 400');
+  const more = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Show more');
+  act(() => more!.click());
+  expect(asked).toEqual([60]);
 });
