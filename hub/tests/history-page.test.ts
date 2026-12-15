@@ -30,6 +30,7 @@ vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
 
 const { HistoryPage } = await import('../src/history/HistoryPage');
+const { SKELETON_DELAY_MS } = await import('../src/shell/QueryState');
 
 let root: ReturnType<typeof createRoot> | undefined;
 beforeAll(() => vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true));
@@ -153,9 +154,17 @@ test('an "is not" filter that hides every loaded session looks further back befo
   backend.status = 'CanLoadMore';
   const asked: number[] = [];
   backend.loadMore = (n) => asked.push(n);
-  const host = render('/w/w1/history?project!=billing');
-  expect(asked.length).toBe(1);
-  expect(host.textContent).not.toContain('No sessions match');
+  vi.useFakeTimers();
+  try {
+    const host = render('/w/w1/history?project!=billing');
+    expect(asked.length).toBe(1);
+    expect(host.textContent).not.toContain('No sessions match');
+    // It says it is still looking: the list's skeleton, after the usual short delay, not a blank page.
+    act(() => vi.advanceTimersByTime(SKELETON_DELAY_MS + 1));
+    expect(host.querySelector('[data-slot=list-skeleton]')).not.toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test('past the look-ahead, an empty filtered list offers Show more rather than a dead end', () => {

@@ -104,7 +104,6 @@ function Browse({ base }: { base: string }) {
   const found = useQuery(api.history.search, q ? { q, ...args } : 'skip');
   const sessions = usePaginatedQuery(api.history.list, { ...args, automated: auto || undefined }, { initialNumItems: 40 });
   const loading = sessions.status === 'LoadingFirstPage';
-  const late = useSkeletonDelay(loading || (!!q && found === undefined));
   const rows = useMemo(() => sessions.results.filter((s) => keeps(filters, s)), [sessions.results, filters]);
   // "Is not" filters run here, on the pages loaded so far, because the server cannot ask them. When every loaded
   // session is filtered out, the matches may be further back: look a few pages on before saying none match.
@@ -114,6 +113,8 @@ function Browse({ base }: { base: string }) {
     if (lookFurther) loadMore(PAGE);
   }, [lookFurther, loadMore]);
   const looking = lookFurther || (!rows.length && sessions.status === 'LoadingMore');
+  // The skeleton shows while it looks further too, not a blank page.
+  const late = useSkeletonDelay(loading || looking || (!!q && found === undefined));
   const none = !loading && !sessions.results.length && !narrows(filters) && !auto;
 
   const header = (
