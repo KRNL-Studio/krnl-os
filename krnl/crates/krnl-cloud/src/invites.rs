@@ -8,7 +8,7 @@ use ring::digest::{digest as hash, SHA256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{now, parse_callback, required, DatabaseConfig};
+use crate::{now, parse_callback, read_init, required, DatabaseConfig};
 
 const DEFAULT_EXPIRY_DAYS: u32 = 14;
 const USAGE: &str = "Usage:\n  krnl-cloud invite create EMAIL [--expires-in-days DAYS]\n  krnl-cloud invite list\n  krnl-cloud invite revoke ID";
@@ -70,7 +70,9 @@ pub async fn run_invite_command(args: &[String], mut output: impl Write) -> Resu
     }
     let command = Command::parse(args)?;
     let get = |name: &str| env::var(name).ok();
-    let db = DatabaseConfig::read(get)?.open()?;
+    let database = DatabaseConfig::read(get)?;
+    database.check_existing(read_init(get)?)?;
+    let db = database.open()?;
     match command {
         Command::Create { email, days } => {
             let callback = parse_callback(&required(get, "KRNL_CLOUD_CALLBACK_URL")?)?;

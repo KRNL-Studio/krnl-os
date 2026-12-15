@@ -41,12 +41,6 @@ and every workspace host stop answering. The workspace cores keep running and ke
    `app.`, or the marketing site) and keep it out of this deploy.
 4. **Where `krnlcloud.app` DNS lives.** It is on Vercel DNS today (below). The steps work there or
    on Cloudflare (DNS only, not proxied).
-5. **The empty-volume guard.** Unlike `krnl-serve`, `krnl-cloud` creates a new, empty control
-   database when `/data/control.db` is missing. A machine started on a wrong or fresh volume
-   would serve an empty control plane: every workspace host answers "Workspace not found." and
-   sign-ins create new accounts. Nothing is lost, because the real database is still on its own
-   volume, but it would look like an outage. A follow-up could make the control plane refuse to
-   start without its database unless told this is a first start, as `KRNL_INIT` does for the core.
 
 ## Settings
 
@@ -244,7 +238,13 @@ history.
 
 ### 3. Deploy one machine
 
+The control plane does not make an empty control database on its own. Without its database it
+stops with "refusing to start: there is no control database", so a machine started on a fresh or
+unmounted volume never serves an empty control plane. On the first start only, tell it this is
+a new database:
+
 ```sh
+fly secrets set --config fly.cloud.toml --stage KRNL_CLOUD_INIT=1
 fly deploy --config fly.cloud.toml --ha=false --build-arg KRNL_BUILD_COMMIT=$(git rev-parse HEAD)
 fly status --config fly.cloud.toml
 fly logs --config fly.cloud.toml --no-tail
@@ -252,6 +252,16 @@ fly logs --config fly.cloud.toml --no-tail
 
 The log says `KRNL Cloud listening on 0.0.0.0:8080`, and `fly status` shows the `/healthz` check
 passing. A configuration error stops the start with a message naming the setting.
+
+Then take the setting off at once. This restarts the machine, which now finds its database:
+
+```sh
+fly secrets unset --config fly.cloud.toml KRNL_CLOUD_INIT
+fly status --config fly.cloud.toml
+```
+
+Never leave it set. A machine that later starts on the wrong volume with it set would make a new,
+empty database there.
 
 The ops counters count health answers like any other request. The Fly check sends the dashboard
 Host header, so a failing check adds to `server_errors` only. A check that reaches `/healthz` on a
