@@ -230,7 +230,7 @@ rm -rf "${work:?}/out" "${work:?}/bin"
 assets "$work/where" > /dev/null && mv "$work/out" "$work/where-out"
 if TMPDIR="$work/tmp" install_krnld "$work/where-out" "$work/no-minisign" && ran=$(head -n 1 "$work/ran-from") &&
   [ "$(dirname "$ran")" = "$work/bin" ] && [ "$(ls -A "$work/bin")" = krnld ]; then pass "install.sh runs krnld from the folder it goes in, not TMPDIR"
-else cat "$work/install.txt" "$work/ran-from" >&2; fail "install.sh runs krnld from the folder it goes in (it ran ${ran:-nothing})"
+else cat "$work/install.txt" "$work/ran-from" >&2 2> /dev/null || true; fail "install.sh runs krnld from the folder it goes in (it ran ${ran:-nothing})"
 fi
 mkdir -p "$work/broken"
 for t in "${targets[@]}"; do

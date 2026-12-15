@@ -134,7 +134,8 @@ desktop app). `krnl/tools/krnld-assets.mjs` writes the script from `krnl/tools/k
 the release, filling in that release's version, its address, the SHA-256 of each archive and the release key.
 The script:
 
-1. picks the archive for the machine (Linux or macOS, x86-64 or ARM) and downloads it over HTTPS only;
+1. picks the archive for the machine (Linux or macOS, x86-64 or ARM) and downloads it over HTTPS (with curl,
+   which refuses a redirect to anything else, or wget);
 2. refuses it unless its SHA-256 is the one written into the script, so it trusts exactly what the archive
    download trusts, GitHub over HTTPS;
 3. if `minisign` is installed, also checks the archive's `.sig` against KRNL's release key (`0D5AD7D70F58B556`)

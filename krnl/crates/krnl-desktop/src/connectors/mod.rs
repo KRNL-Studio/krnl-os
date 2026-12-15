@@ -339,21 +339,28 @@ impl Host {
                 *host.download.lock().unwrap_or_else(|e| e.into_inner()) =
                     node_download::Progress::Running { received, total };
             };
+            // fetch answers a program already in place without looking at it again.
+            let was_there = host.node_source.release.is_some_and(|r| node_download::program(&root, r.version).is_file());
             let fetched = node_download::fetch(&http, &host.node_source, &root, progress).await;
             let outcome = match fetched {
                 Ok(_) if matches!(host.node(true).await, node::Found::Ready { .. }) => node_download::Progress::Idle,
-                Ok(program) => {
-                    // fetch answers a program already in place without looking at it, so one that was
-                    // damaged (cut short by a power cut, changed by another program) would be answered
-                    // again on every Try again. Remove it, and the next try downloads it afresh.
+                // One that was already there may have been damaged since (cut short by a power cut,
+                // changed by another program), and would be answered again on every Try again. Remove
+                // it, and the next try downloads it afresh. One just downloaded matched its checksum, so
+                // it stays: a slow first start (a virus scan, say) is not helped by downloading again.
+                Ok(program) if was_there => {
                     if let Some(folder) = node_download::version_folder(&root, &program) {
                         let _ = tokio::fs::remove_dir_all(folder).await;
                     }
                     node_download::Progress::Failed(format!(
-                        "The Node.js KRNL OS downloaded would not start, so it was removed. Try again, or install Node.js {} or newer yourself, then check again.",
+                        "The Node.js KRNL OS downloaded before would not start, so it was removed. Try again, or install Node.js {} or newer yourself, then check again.",
                         node::MINIMUM
                     ))
                 }
+                Ok(_) => node_download::Progress::Failed(format!(
+                    "The Node.js KRNL OS downloaded would not start. Try again, or install Node.js {} or newer yourself, then check again.",
+                    node::MINIMUM
+                )),
                 Err(message) => node_download::Progress::Failed(message),
             };
             let ready = outcome == node_download::Progress::Idle;

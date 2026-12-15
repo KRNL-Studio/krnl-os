@@ -567,3 +567,22 @@ async fn a_downloaded_node_that_will_not_start_is_removed_so_try_again_downloads
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     h.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_just_downloaded_that_will_not_start_is_kept() {
+    let dir = Scratch::new("connectors-node-slow");
+    // It matches its checksum but does not answer: as a fresh program a virus scan holds up might not.
+    let body = node_download::tests::archive("node-v22.99.0-linux-x64", b"#!/bin/sh\nexit 1\n");
+    let release = node_download::tests::release_of("node-v22.99.0-linux-x64.tar.gz", &body, node_download::Kind::TarGz);
+    let (base, asked) = node_download::tests::serve(200, body).await;
+    let h = downloading_host(dir.path(), base, release);
+    save(&h, setup("github", github(), &[("pat", PAT)], true)).await.unwrap();
+    let status = settled(&h).await;
+    let message = status["runtime"]["download"]["message"].as_str().unwrap();
+    assert!(message.contains("would not start") && !message.contains("removed"), "{message}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // Checked and in place, so it stays: downloading it again would not help it start.
+    assert!(node_download::program(&dir.path().join("krnl.db.connectors/node"), "22.99.0").is_file());
+    h.shutdown().await;
+}
