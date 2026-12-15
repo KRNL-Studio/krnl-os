@@ -1418,11 +1418,11 @@ export async function runJob(id: string): Promise<void> {
   const rows = (await cfg().sql.unsafe(`select doc from ${D()} where id = $1`, [id])) as unknown as { doc: any }[];
   const pending = rows[0]?.doc;
   if (!pending || pending.state?.kind !== 'pending') return;
-  if (pending.scheduledTime - Date.now() > 25_000) return; // left for the sweeper
   // Node counts a timer from the event loop's cached clock, so it can fire a few milliseconds before
   // Date.now() reaches the time. The claim below takes only a due job, and a job it skipped waited
   // for the next sweep (up to five minutes). So wait again until the job is due.
   for (let wait = pending.scheduledTime - Date.now(); wait > 0; wait = pending.scheduledTime - Date.now()) {
+    if (wait > 25_000) return; // left for the sweeper (also if the clock went back meanwhile)
     await new Promise((res) => setTimeout(res, wait));
   }
   // Mutations lock their claim in the write transaction. Other jobs renew their lease while running.

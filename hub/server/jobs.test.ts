@@ -44,13 +44,13 @@ test('a job whose timer fires before it is due still runs, not at the next sweep
   const { t, job, stateOf } = await world();
   const id = await job('history:clearBatch', { kind: 'pending' }, { scheduledTime: Date.now() + 400 });
   // Node's timers count from the event loop's cached clock, so one can fire before Date.now() reaches
-  // the time it was set for. This one fires 200 ms early, every time.
+  // the time it was set for. The job's timer here fires at half its time, every time.
   const real = globalThis.setTimeout;
   let early = 0;
   const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
-    if (!early && ms !== undefined && ms > 250 && ms <= 400) {
+    if (!early && ms !== undefined && ms > 0 && ms <= 400) {
       early++;
-      return real(fn, ms - 200, ...args);
+      return real(fn, ms / 2, ...args);
     }
     return real(fn, ms, ...args);
   }) as unknown as typeof setTimeout);
