@@ -1675,6 +1675,48 @@ async fn open_sign_up_needs_a_verified_email() {
 }
 
 #[tokio::test]
+async fn open_sign_up_attempts_never_use_up_the_global_limit_for_invites() {
+    let h = Harness::admitting(Admission::Open);
+    h.signin("user_previous").await;
+    let alice = fixture_digest(&h.signin("user_alice").await);
+    let at = now();
+    let mut conn = h.conn();
+    // Other accounts have made a minute's worth of attempts without an invite.
+    for _ in 0..db::GLOBAL_OPEN_ATTEMPTS {
+        conn.execute(
+            "INSERT INTO workspace_attempts (owner_id, attempted_at, invited)
+             SELECT id, ?1, 0 FROM accounts WHERE workos_subject = 'user_previous'",
+            [at],
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        db::record_workspace_attempt(&mut conn, alice, InviteSource::Session, Admission::Open, || at).unwrap(),
+        WorkspaceAttempt::Limited
+    ));
+    // Someone with an invite still gets through.
+    let invite = InviteSource::Provided(invites::digest(&h.issue(EMAIL)).unwrap());
+    assert!(matches!(
+        db::record_workspace_attempt(&mut conn, alice, invite, Admission::Open, || at).unwrap(),
+        WorkspaceAttempt::Allowed
+    ));
+    // And the other way round: a full invited minute does not stop open sign-up.
+    conn.execute("DELETE FROM workspace_attempts", []).unwrap();
+    for _ in 0..db::GLOBAL_ATTEMPTS {
+        conn.execute(
+            "INSERT INTO workspace_attempts (owner_id, attempted_at, invited)
+             SELECT id, ?1, 1 FROM accounts WHERE workos_subject = 'user_previous'",
+            [at],
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        db::record_workspace_attempt(&mut conn, alice, InviteSource::Session, Admission::Open, || at).unwrap(),
+        WorkspaceAttempt::Allowed
+    ));
+}
+
+#[tokio::test]
 async fn open_sign_up_stops_at_the_global_cap_on_unpaid_holds() {
     let h = Harness::admitting(Admission::Open);
     h.signin("user_bob").await;

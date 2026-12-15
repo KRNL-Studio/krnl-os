@@ -31,6 +31,8 @@ pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 pub(crate) const WORKSPACE_PAGE_SIZE: usize = 20;
 pub(crate) const OWNER_ATTEMPTS: i64 = 10;
 pub(crate) const GLOBAL_ATTEMPTS: i64 = 60;
+/// Attempts without an invite, across every owner, under open sign-up. They count apart from invited ones.
+pub(crate) const GLOBAL_OPEN_ATTEMPTS: i64 = 60;
 pub(crate) const ATTEMPT_WINDOW_SECS: i64 = 60;
 const MAX_HOLDS: i64 = 3;
 /// Unpaid reservations held without an invite, across every owner, under open sign-up. Each lasts an hour,
@@ -509,12 +511,15 @@ pub(crate) fn record_workspace_attempt(
     if owner_count >= OWNER_ATTEMPTS {
         return Ok(WorkspaceAttempt::Limited);
     }
-    // `invited` counts every attempt that may reserve, with or without an invite, towards the global cap.
-    let invited = admitted(&tx, digest, invite, admission, now)?.is_some();
-    if invited {
+    // Attempts with an invite and attempts without one have separate global caps, so traffic under open
+    // sign-up, which anyone with a verified email can make, never holds back an invited owner.
+    let admitted = admitted(&tx, digest, invite, admission, now)?;
+    let invited = matches!(admitted, Some(Some(_)));
+    if admitted.is_some() {
+        let (cap, kind) = if invited { (GLOBAL_ATTEMPTS, 1) } else { (GLOBAL_OPEN_ATTEMPTS, 0) };
         let global: i64 =
-            tx.query_row("SELECT count(*) FROM workspace_attempts WHERE invited = 1", [], |row| row.get(0))?;
-        if global >= GLOBAL_ATTEMPTS {
+            tx.query_row("SELECT count(*) FROM workspace_attempts WHERE invited = ?1", [kind], |row| row.get(0))?;
+        if global >= cap {
             return Ok(WorkspaceAttempt::Limited);
         }
     }
@@ -523,7 +528,7 @@ pub(crate) fn record_workspace_attempt(
         params![owner, now, invited],
     )?;
     tx.commit()?;
-    Ok(if invited { WorkspaceAttempt::Allowed } else { WorkspaceAttempt::InviteRequired })
+    Ok(if admitted.is_some() { WorkspaceAttempt::Allowed } else { WorkspaceAttempt::InviteRequired })
 }
 
 pub(crate) fn usable_invite(

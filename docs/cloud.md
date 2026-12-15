@@ -77,10 +77,13 @@ reservation form. A successful reservation uses the invite once.
 Sign-up is invite-only unless `KRNL_CLOUD_SIGNUP=open`. With it open, anyone who signs in with a
 verified email can reserve a workspace without an invite, and the signed-out page offers
 "Create an account". A valid invite still works and is still used up. The usual limits hold: 10
-attempts a minute per owner, 60 a minute in all, three unpaid holds per owner, and one free trial
-per owner. Open sign-up adds one more: at most 200 unpaid holds made without an invite at once,
-across all owners, so nobody can sit on slugs with many accounts. Past it, the form answers
-"try again in an hour". Any other value of `KRNL_CLOUD_SIGNUP` stops the service at start.
+attempts a minute per owner, 60 a minute in all with an invite, three unpaid holds per owner, and
+one free trial per owner. Attempts without an invite have their own limit of 60 a minute in all,
+so open sign-up traffic never holds back someone with an invite. Open sign-up also caps unpaid
+holds made without an invite at 200 at once, across all owners. Past it, the form answers "try
+again in an hour", and invites still work. This bounds the slugs held, but someone with many
+verified accounts can still fill it, so watch the reservations while sign-up is open. Any other
+value of `KRNL_CLOUD_SIGNUP` stops the service at start.
 
 `POST /workspaces` accepts `display_name`, `slug`, `plan` (`solo` or `team`) and `seats`.
 JSON callers POST with the session cookie and the dashboard's hidden `csrf_token` value in the
