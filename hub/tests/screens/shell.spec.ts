@@ -16,7 +16,12 @@ test('the sidebar opens each main screen', async ({ page, app }, testInfo) => {
   // The projects list and Settings sit below the main links.
   await page.getByRole('link', { name: 'Launch', exact: true }).first().click();
   await expect(page.getByRole('heading', { level: 1, name: 'Launch', exact: true })).toBeVisible();
-  await page.getByRole('link', { name: 'Settings', exact: true }).click();
+  // The sidebar's Settings is an icon button that is a link underneath (Shell.tsx): found by either role.
+  await page
+    .getByRole('button', { name: 'Settings', exact: true })
+    .or(page.getByRole('link', { name: 'Settings', exact: true }))
+    .first()
+    .click();
   await expect(page.getByRole('heading', { level: 1, name: 'Settings', exact: true })).toBeVisible();
   await shot(page, testInfo, 'settings');
 });

@@ -26,5 +26,6 @@ test('a mention lands in the inbox live and Mark done clears it', async ({ page,
   await page.getByText(words).hover();
   await page.getByRole('button', { name: `Mark done: ${item}` }).click();
   await expect(page.getByText('Nothing needs you')).toBeVisible();
-  expect(await app.rpc('query', 'inbox:list', { workspaceId })).toEqual([]);
+  // Only this test's item: the other worker's tests may add to the same inbox meanwhile.
+  expect(JSON.stringify(await app.rpc('query', 'inbox:list', { workspaceId }))).not.toContain(app.stamp);
 });
