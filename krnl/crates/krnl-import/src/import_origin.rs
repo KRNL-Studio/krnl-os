@@ -187,11 +187,16 @@ fn rewrite_url(url: &mut String, inventory: &Inventory) -> Result<()> {
 
 /// Reads inline destinations and autolinks in the Markdown emitted by the editor.
 /// Copy code and escapes as source bytes, so imports retain the original formatting.
+/// A line indented four spaces is code only where CommonMark makes it code: after a blank line and
+/// outside a list. The editor nests list items two spaces a level, so the links of an item two
+/// levels down, or under an item numbered 10, sit four spaces in and are still checked.
 fn rewrite_markdown(text: &str, inventory: &Inventory) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut fence = None;
     let mut labels = 0usize;
+    let mut after_blank = true;
+    let mut in_list = false;
     while !rest.is_empty() {
         if rest.len() == text.len() || text.as_bytes()[text.len() - rest.len() - 1] == b'\n' {
             let end = rest.find('\n').map_or(rest.len(), |n| n + 1);
@@ -206,17 +211,27 @@ fn rewrite_markdown(text: &str, inventory: &Inventory) -> Result<String> {
                 if open.is_some_and(|(b, n)| b == mark && n >= width && code[n..].trim().is_empty()) {
                     fence = None;
                 }
+                after_blank = false;
                 out.push_str(line);
                 rest = &rest[end..];
                 continue;
             }
+            let blank = line.trim().is_empty();
+            let indent = indent_width(line);
+            let indented_code = !blank && indent >= 4 && after_blank && !in_list;
+            if list_item(line.trim_start()) {
+                in_list = true;
+            } else if !blank && indent == 0 && after_blank {
+                in_list = false;
+            }
+            after_blank = blank;
             if let Some(open) = open.filter(|(_, n)| *n >= 3 && line.len() - code.len() <= 3) {
                 fence = Some(open);
                 out.push_str(line);
                 rest = &rest[end..];
                 continue;
             }
-            if line.starts_with("    ") || line.starts_with('\t') {
+            if indented_code {
                 out.push_str(line);
                 rest = &rest[end..];
                 continue;
@@ -279,6 +294,29 @@ fn rewrite_markdown(text: &str, inventory: &Inventory) -> Result<String> {
         rest = &rest[consumed..];
     }
     Ok(out)
+}
+
+/// Columns of leading whitespace, a tab reaching the next multiple of four.
+fn indent_width(line: &str) -> usize {
+    let mut width = 0;
+    for c in line.chars() {
+        match c {
+            ' ' => width += 1,
+            '\t' => width += 4 - width % 4,
+            _ => break,
+        }
+    }
+    width
+}
+
+/// Whether a line, its indent removed, starts a bullet or numbered list item.
+fn list_item(line: &str) -> bool {
+    let after_marker = |rest: &str| rest.is_empty() || rest.starts_with([' ', '\t', '\n', '\r']);
+    if let Some(rest) = line.strip_prefix(['-', '*', '+']) {
+        return after_marker(rest);
+    }
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=9).contains(&digits) && line[digits..].strip_prefix(['.', ')']).is_some_and(after_marker)
 }
 
 #[cfg(test)]
@@ -347,6 +385,25 @@ mod tests {
         rewrite("prosemirrorSync/snapshots", &mut snapshot, &inventory).unwrap();
         assert_eq!(snapshot["content"], content);
         assert!(rewrite_markdown("[missing](https://os.krnl.studio/docs/missing)", &inventory).is_err());
+    }
+
+    #[test]
+    fn links_in_nested_list_items_are_checked_and_indented_code_stays_literal() {
+        let targets = HashMap::new();
+        let inventory = Inventory { workspace: "workspace", targets: &targets };
+        let missing = "[missing](https://os.krnl.studio/docs/missing)";
+        // Two levels down, and under an item numbered 10: four spaces in, and still a list.
+        assert!(rewrite_markdown(&format!("- a\n  - b\n    - {missing}\n"), &inventory).is_err());
+        assert!(rewrite_markdown(&format!("- a\n\n  - b\n\n    - {missing}\n"), &inventory).is_err());
+        let file = new_id(Table::Storage);
+        let nested = format!("10. x\n    - [f](https://os.krnl.studio/api/storage/blob?storageId={file})\n");
+        assert_eq!(rewrite_markdown(&nested, &inventory).unwrap(), "10. x\n    - [f](#attachment-unavailable)\n");
+        // Indented code after a blank line, outside a list, is copied as it is.
+        let code = format!("Example:\n\n    {missing}\n\tatlas://doc/example\n");
+        assert_eq!(rewrite_markdown(&code, &inventory).unwrap(), code);
+        // A paragraph after the list ends it, so code after that is code again.
+        let after = format!("- a\n\nText\n\n    {missing}\n");
+        assert_eq!(rewrite_markdown(&after, &inventory).unwrap(), after);
     }
 
     #[test]
