@@ -269,6 +269,9 @@ test('a return address with a tab, line break, backslash or other space in it go
     expect(safeReturn(bad), JSON.stringify(bad)).toBe('/');
   // Dot segments stay on this site in a Location, so a path with them is fine.
   expect(safeReturn('/w/1/../2?x=1#y')).toBe('/w/1/../2?x=1#y');
+  // A Location header carries only bytes, so a character it cannot hold goes home instead of failing the sign-in.
+  for (const odd of ['/w/\u2603', '/w/caf\u00e9', '/\u00a0/x']) expect(safeReturn(odd), JSON.stringify(odd)).toBe('/');
+  expect(safeReturn('/w/caf%C3%A9')).toBe('/w/caf%C3%A9');
 });
 
 test('Google and GitHub can come back to the address that finishes a hand-off to another app, and to no other under /api/', async () => {

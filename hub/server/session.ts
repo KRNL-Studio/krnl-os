@@ -126,9 +126,9 @@ const RETURN_BASE = 'https://return.krnl.invalid';
 export function safeReturn(raw: string | null) {
   if (raw === SSO_RESUME_PATH) return raw;
   // A browser reads a backslash as a slash and drops tabs and line breaks from a Location, so `/\evil.example` and
-  // `/<tab>/evil.example` both lead to another site. Any whitespace or control character is refused, wherever it is.
-  // eslint-disable-next-line no-control-regex
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || /[\\\s\u0000-\u001f\u007f]/.test(raw)) return '/';
+  // `/<tab>/evil.example` both lead to another site. Only printable ASCII is kept: that refuses every space and control
+  // character, and anything a Location header cannot carry (it would throw after the session cookie was set).
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || /[^\x21-\x7e]|\\/.test(raw)) return '/';
   const kept = raw.slice(0, 2000);
   let url: URL;
   try {
