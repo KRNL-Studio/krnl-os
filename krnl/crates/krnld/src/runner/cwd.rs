@@ -61,19 +61,16 @@ pub(super) fn scratch(cfg: &Config) -> PathBuf {
     PathBuf::from(join(&[&kit.to_string_lossy(), "runs"]))
 }
 
-/// `runs/` beside the config, made if need be (mode 0700). Refused when it is a link or belongs
-/// to another account: a config given with --config may sit in a folder others can write, and
-/// runs' folders and prompt files must not land where someone else chose.
+/// `runs/` beside the config, made if need be, and made this account's alone (mode 0700). Refused
+/// when it is a link, belongs to another account, or sits on a path another account could redirect
+/// (`paths::private_dir`): a config given with --config may sit in a folder others can write, and
+/// runs' folders and prompt files must not land where someone else chose. Checking only `runs/`
+/// left a race: someone who can write the folder above could swap in a link after the check.
 pub(super) async fn own_scratch(cfg: &Config) -> io::Result<PathBuf> {
     let root = scratch(cfg);
     tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).await?;
-    let st = tokio::fs::symlink_metadata(&root).await?;
-    if !st.is_dir() || st.uid() != crate::paths::uid() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} is a link or belongs to another account", root.display()),
-        ));
-    }
+    let checked = root.clone();
+    tokio::task::spawn_blocking(move || crate::paths::private_dir(&checked)).await.map_err(io::Error::other)??;
     Ok(root)
 }
 
@@ -491,6 +488,21 @@ mod tests {
         let err = scratch_for(&cfg, &run()).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing is made through the link");
+    }
+
+    #[tokio::test]
+    async fn runs_in_a_folder_others_can_write_is_refused() {
+        let t = Temp::new();
+        let cfg = t.config(&[]);
+        // Others could rename runs/ away and put a link in its place once it was checked.
+        fs::set_permissions(&t.0, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = scratch_for(&cfg, &run()).await;
+        fs::set_permissions(&t.0, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(err.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        // A runs/ of ours that others could write is made private, so no one can plant a run's folder.
+        fs::set_permissions(scratch(&cfg), fs::Permissions::from_mode(0o777)).unwrap();
+        scratch_for(&cfg, &run()).await.unwrap();
+        assert_eq!(fs::metadata(scratch(&cfg)).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
     fn run_of(id: &str) -> Run {
