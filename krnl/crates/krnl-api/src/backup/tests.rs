@@ -1069,6 +1069,24 @@ fn a_damaged_newest_backup_is_passed_over_for_the_newest_that_is_whole() {
     assert_eq!(names(&target), vec!["Kept"]);
 }
 
+/// A store that fails to answer once about the newest backup says nothing about that backup: the
+/// restore stops rather than bring back the older one, and run again it restores the newest.
+#[test]
+fn a_store_error_on_the_newest_backup_stops_the_restore_instead_of_taking_an_older_one() {
+    let s3 = mock_s3();
+    let dir = scratch("store-error");
+    let (_, client, _older, newer) = two_backups(dir.path(), &s3);
+    let fresh_dir = scratch("store-error-new");
+    let fresh = fresh_dir.path().join("krnl.db");
+    s3.state.lock().unwrap().fail_head_once = Some(newer.object.clone());
+    let err = restore_latest(&client, &fresh, &KEY, false).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("503") && text.contains("no older backup was tried"), "{text}");
+    assert!(!fresh.exists() || fresh.metadata().unwrap().len() == 0);
+    assert_eq!(restore_latest(&client, &fresh, &KEY, false).unwrap().object, newer.object);
+    assert_eq!(names(&fresh), vec!["Ada", "Bob"]);
+}
+
 #[test]
 fn a_missing_or_short_attachment_cannot_displace_the_last_complete_backup() {
     let dir = scratch("gone-object");
