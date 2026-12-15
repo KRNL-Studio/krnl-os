@@ -337,6 +337,10 @@ Only after every prerequisite above is in place, and the escrow canary drill has
    reference in the run's summary. It needs a deploy token for the `krnl-cloud-core` app only
    (`fly tokens create deploy --app krnl-cloud-core`), saved as the `FLY_API_TOKEN` secret of the
    repository's `krnl-cloud-core` environment. Without it the run stops before it builds.
+   Before saving the secret, set the environment's deployment branches to `main` only and add a
+   required reviewer (Settings, Environments, `krnl-cloud-core`). The workflow's own check for
+   `main` does not protect the token: a run uses the workflow file from the branch it is started
+   on, so anyone who can push a branch could start a changed copy there.
 
    To push from your own machine instead, `--build-only` never touches the pilot, whose
    `fly.toml` supplies only the build settings here:

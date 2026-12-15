@@ -454,12 +454,16 @@ class CloudCorePublishWorkflowTests(unittest.TestCase):
         self.assertEqual(re.findall(r"secrets\.[A-Z_]+", self.text), ["secrets.FLY_API_TOKEN"] * 2)
         with_token = [step["name"] for step in self.steps if "FLY_API_TOKEN" in step.get("env", {})]
         self.assertEqual(with_token, ["Check the token is set", "Build the image and push it"])
+        # A job that holds the token runs only actions pinned to a commit, never a tag that can move.
+        for step in self.steps:
+            if "uses" in step:
+                self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+        checkout_index = next(i for i, step in enumerate(self.steps) if step.get("uses", "").startswith("actions/checkout@"))
         self.assertLess(
             [step.get("name") for step in self.steps].index("Check the token is set"),
-            [step.get("uses", "") for step in self.steps].index("actions/checkout@v4"),
+            checkout_index,
         )
-        checkout = next(step for step in self.steps if step.get("uses") == "actions/checkout@v4")
-        self.assertEqual(checkout["with"]["persist-credentials"], "false")
+        self.assertEqual(self.steps[checkout_index]["with"]["persist-credentials"], "false")
         push = next(step for step in self.steps if step.get("name") == "Build the image and push it")["run"]
         self.assertIn("--password-stdin", push)
         self.assertNotRegex(push, r"--password[ =]|-p ")
