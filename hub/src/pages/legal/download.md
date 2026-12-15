@@ -10,7 +10,7 @@ covers:
 ---
 KRNL OS is free to download for macOS and Linux. Windows builds are unavailable.
 
-You may use it free of charge for any noncommercial purpose, under the [PolyForm Noncommercial License 1.0.0](https://github.com/KRNL-Studio/krnl-os/blob/main/LICENSE). Any commercial use needs a commercial licence: write to team@krnl.studio.
+Its source code is under the [PolyForm Noncommercial License 1.0.0](https://github.com/KRNL-Studio/krnl-os/blob/main/LICENSE): you may use, change and share it free of charge for any noncommercial purpose. For commercial use, see [Pricing](/pricing) or write to team@krnl.studio.
 
 Open the [latest desktop release on GitHub](https://github.com/KRNL-Studio/krnl-os-releases/releases/latest) and choose the file for your system under **Assets**. If the release list is empty, the first public build is still to come.
 
