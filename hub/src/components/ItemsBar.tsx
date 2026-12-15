@@ -39,6 +39,7 @@ export function ItemsBar({
   archive,
   restore,
   remove,
+  archived,
   onClear,
 }: {
   workspaceId: Id<'workspaces'>;
@@ -54,6 +55,8 @@ export function ItemsBar({
   archive?: boolean;
   restore?: boolean;
   remove?: boolean;
+  /** Everything ticked is archived already, as in an Archive view: Delete forever does not suggest archiving it. */
+  archived?: boolean;
   onClear: () => void;
 }) {
   const fileMany = useMutation(api.folders.fileMany);
@@ -126,6 +129,7 @@ export function ItemsBar({
         open={deleting}
         onOpenChange={setDeleting}
         onDeleted={onClear}
+        archived={archived}
       />
     </>
   );

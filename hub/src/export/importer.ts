@@ -122,13 +122,13 @@ export function summary(report: ImportReport) {
 /** What a left-out table holds, in plain words. A table this list does not know keeps its own name. */
 const LEFT_OUT_LABELS: Record<string, string> = {
   apiKeys: 'Device and agent keys',
-  roomCodes: 'Room codes',
+  roomCodes: 'Invite codes',
   grants: 'Permissions',
   githubInstallations: 'GitHub connections',
   githubRepos: 'GitHub repositories',
   githubLinks: 'GitHub links',
   releaseFeeds: 'Release feeds',
-  whatsTrueLinks: "What's true? links",
+  whatsTrueLinks: 'Product docs links',
   databaseForms: 'Public forms',
   runs: 'Agent runs',
   issueMoves: 'Issue moves',

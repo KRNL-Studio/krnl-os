@@ -118,6 +118,7 @@ export function SettingsArchive() {
           onSelectAll={() => tickAll(ids)}
           restore
           remove
+          archived
           onClear={clear}
         />
       )}
@@ -125,6 +126,7 @@ export function SettingsArchive() {
         <DeleteForeverDialog
           target={deleting}
           open
+          archived
           onOpenChange={(open) => {
             if (!open) setDeleting(null);
           }}

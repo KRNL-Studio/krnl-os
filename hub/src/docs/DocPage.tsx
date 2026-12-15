@@ -278,6 +278,7 @@ function DocumentPage() {
         </div>
         <DeleteForeverDialog
           target={{ kind: 'doc', id: doc._id }}
+          archived
           open={deleteOpen}
           onOpenChange={setDeleteOpen}
           onDeleted={() => navigate(back)}

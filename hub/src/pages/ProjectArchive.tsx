@@ -103,6 +103,7 @@ export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
           onSelectAll={() => tickAll(ids)}
           restore={all.some((i) => checked.has(i.target.id) && i.restore)}
           remove={all.some((i) => checked.has(i.target.id) && i.mayDelete)}
+          archived
           onClear={clear}
         />
       )}
@@ -110,6 +111,7 @@ export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
         <DeleteForeverDialog
           target={deleting.target}
           open
+          archived
           onOpenChange={(open) => {
             if (!open) setDeleting(null);
           }}
