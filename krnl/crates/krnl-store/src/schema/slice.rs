@@ -159,6 +159,9 @@ pub(super) static SCHEMA: Schema = Schema {
                     select tbl, id, field, hlc, value from template_creation
                     union all select tbl, id, field, hlc, value from ops;",
         },
+        // Every change the UI sends drops the receipts older than a day; without this index that
+        // read the whole table, results and all, inside the write.
+        Migration { name: "slice/006-receipts-by-at", sql: "create index receipts_by_at on receipts (at)" },
     ],
     indexes: &[
         Index::new(Table::Issues, "by_projectId_and_status_and_rank", &["projectId", "status", "rank"]),
