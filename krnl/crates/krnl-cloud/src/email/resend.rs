@@ -77,7 +77,7 @@ impl Resend {
     }
 
     #[cfg(test)]
-    pub(super) fn set_test_endpoint(&mut self, endpoint: String) {
+    pub(crate) fn set_test_endpoint(&mut self, endpoint: String) {
         self.endpoint = endpoint;
     }
 }

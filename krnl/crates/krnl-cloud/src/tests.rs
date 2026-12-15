@@ -207,6 +207,10 @@ pub(crate) struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::admitting(Admission::Invite)
+    }
+
+    fn admitting(admission: Admission) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("control.db");
         let workos = Arc::new(FakeWorkos::new());
@@ -226,6 +230,8 @@ impl Harness {
             billing: None,
             email_sender: None,
             cookie_key: Zeroizing::new([3; 32]),
+            admission,
+            init: true,
         };
         let state = Arc::new(Dashboard::new(config).unwrap());
         let app = dashboard_router(state.clone());
@@ -563,6 +569,28 @@ async fn invite_link_binds_only_a_digest_to_sign_in_and_the_reservation_form() {
     let page = h.dashboard(&cookie).await;
     assert!(page.contains("Invited workspace"));
     assert!(!page.contains("Reserve a workspace"));
+    assert!(page.contains(r#"<li aria-current="step">Next: Review checkout."#), "{page}");
+}
+
+#[tokio::test]
+async fn getting_started_shows_only_on_the_first_page_of_workspaces() {
+    let h = Harness::new();
+    let cookie = h.signin("user_alice").await;
+    let page = h.dashboard(&cookie).await;
+    let first = create(&h, &cookie, csrf(&page), solo("Alice first", "alice-first")).await;
+    let newer = create(&h, &cookie, csrf(&page), solo("Alice second", "alice-second")).await;
+    // Both can share a second, so set the order the pages go by.
+    h.conn()
+        .execute("UPDATE workspaces SET created_at = created_at - 10 WHERE id = ?1", [first["id"].as_str().unwrap()])
+        .unwrap();
+    assert!(h.dashboard(&cookie).await.contains("Getting started"));
+    // An older page holds only some of the owner's workspaces, so it cannot say where they are.
+    let older = format!("/?before={}", newer["id"].as_str().unwrap());
+    let response = h.request(get_request(&older, Some(&cookie))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = read_body(response).await;
+    assert!(body.contains("Alice first") && !body.contains("Alice second"), "{body}");
+    assert!(!body.contains("Getting started"), "{body}");
 }
 
 #[tokio::test]
@@ -1036,6 +1064,7 @@ async fn simultaneous_reservations_across_connections_have_one_winner() {
                     conn,
                     digest,
                     invite,
+                    Admission::Invite,
                     NewWorkspace { display_name: "Name".into(), slug: "the-slug".into(), plan: Plan::Team, seats: 2 },
                 )
             })
@@ -1118,7 +1147,7 @@ async fn concurrent_reservations_obey_the_hold_cap_and_keep_the_rejected_invite_
             };
             db.run(move |conn| {
                 barrier.wait();
-                Ok((invite, db::reserve_workspace(conn, digest, invite, workspace)?))
+                Ok((invite, db::reserve_workspace(conn, digest, invite, Admission::Invite, workspace)?))
             })
             .await
             .unwrap()
@@ -1146,6 +1175,7 @@ async fn concurrent_reservations_obey_the_hold_cap_and_keep_the_rejected_invite_
             &mut conn,
             digest,
             denied[0],
+            Admission::Invite,
             NewWorkspace { display_name: "Name".into(), slug: "after-expiry".into(), plan: Plan::Solo, seats: 1 },
         )
         .unwrap(),
@@ -1169,7 +1199,7 @@ async fn owner_and_global_rate_limits_are_atomic_across_connections() {
             async move {
                 db.run(move |conn| {
                     barrier.wait();
-                    db::record_workspace_attempt(conn, digest, invite, || at)
+                    db::record_workspace_attempt(conn, digest, invite, Admission::Invite, || at)
                 })
                 .await
                 .unwrap()
@@ -1188,7 +1218,7 @@ async fn owner_and_global_rate_limits_are_atomic_across_connections() {
     let mut conn = h.conn();
     for _ in 1..db::OWNER_ATTEMPTS {
         assert!(matches!(
-            db::record_workspace_attempt(&mut conn, alice, invite, || at).unwrap(),
+            db::record_workspace_attempt(&mut conn, alice, invite, Admission::Invite, || at).unwrap(),
             WorkspaceAttempt::Allowed
         ));
     }
@@ -1205,7 +1235,8 @@ async fn owner_and_global_rate_limits_are_atomic_across_connections() {
     }
     race(alice, bob).await;
     assert!(matches!(
-        db::record_workspace_attempt(&mut conn, alice, invite, || at + db::ATTEMPT_WINDOW_SECS).unwrap(),
+        db::record_workspace_attempt(&mut conn, alice, invite, Admission::Invite, || at + db::ATTEMPT_WINDOW_SECS)
+            .unwrap(),
         WorkspaceAttempt::Allowed
     ));
     assert_eq!(reservation_counts(&conn), (0, 0, 6, 0));
@@ -1348,6 +1379,61 @@ fn startup_config() -> [(&'static str, String); 9] {
         ("KRNL_WORKOS_API_KEY", "synthetic-authkit-api-key".into()),
         ("KRNL_CLOUD_DB_PATH", "control.db".into()),
     ]
+}
+
+#[test]
+fn the_first_start_setting_is_1_or_unset() {
+    let pairs = startup_config();
+    let get = |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone());
+    let with =
+        |value: &str| Config::read(|name| if name == "KRNL_CLOUD_INIT" { Some(value.into()) } else { get(name) });
+    assert!(!Config::read(get).unwrap().init);
+    assert!(with("1").unwrap().init);
+    for bad in ["", "0", "true", "yes", " 1"] {
+        let error = with(bad).err().unwrap();
+        assert!(error.to_string().contains("KRNL_CLOUD_INIT"), "{error:#}");
+    }
+}
+
+#[tokio::test]
+async fn the_control_plane_starts_without_its_database_only_on_the_first_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.db");
+    let pairs = startup_config();
+    let read = |init: Option<&str>| {
+        Config::read(|name| match name {
+            "KRNL_CLOUD_DB_PATH" => Some(path.to_str().unwrap().into()),
+            "KRNL_CLOUD_INIT" => init.map(Into::into),
+            _ => pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone()),
+        })
+        .unwrap()
+    };
+    let error = router(read(None)).err().unwrap();
+    assert!(format!("{error:#}").contains("KRNL_CLOUD_INIT=1"), "{error:#}");
+    assert!(!path.exists(), "a refused start makes no database");
+    // An empty file left on a volume is no database either.
+    std::fs::write(&path, b"").unwrap();
+    assert!(router(read(None)).is_err());
+    assert_eq!(path.metadata().unwrap().len(), 0);
+
+    drop(router(read(Some("1"))).unwrap());
+    assert!(path.metadata().unwrap().len() > 0);
+    // Once the database is there, a start needs nothing, and the setting left on changes nothing but a warning.
+    drop(router(read(None)).unwrap());
+    drop(router(read(Some("1"))).unwrap());
+    let database = DatabaseConfig { path, key: Zeroizing::new([2; 32]) };
+    assert!(!database.check_existing(false).unwrap());
+    assert!(database.check_existing(true).unwrap(), "the setting left on is noticed");
+}
+
+#[test]
+fn a_database_log_without_its_database_is_refused_even_on_the_first_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("control.db");
+    std::fs::write(dir.path().join("control.db-wal"), b"pages from a partial restore").unwrap();
+    let database = DatabaseConfig { path, key: Zeroizing::new([2; 32]) };
+    assert!(database.check_existing(true).is_err());
+    assert!(database.check_existing(false).is_err());
 }
 
 #[test]
@@ -1503,4 +1589,238 @@ fn freshness_checks_signed_auth_time() {
     assert!(require_fresh_sign_in(Some(699), 1000, window).is_err());
     assert!(require_fresh_sign_in(Some(1001), 1000, window).is_err());
     assert!(require_fresh_sign_in(None, 1000, window).is_err());
+}
+
+#[tokio::test]
+async fn the_owner_gets_export_and_delete_buttons_for_their_own_workspace_only() {
+    let h = Harness::new();
+    let alice = h.signin("user_alice").await;
+    let bob = h.signin("user_bob").await;
+    let page = h.dashboard(&alice).await;
+    let workspace = create(&h, &alice, csrf(&page), solo("<Alice & co>", "alice-data")).await;
+    let id = workspace["id"].as_str().unwrap();
+    let path = format!("/workspaces/{id}/manage");
+    // An unpaid reservation has no assigned slug, so neither export nor delete could act on it.
+    assert!(!h.dashboard(&alice).await.contains("Export or delete"));
+    assert_eq!(h.request(get_request(&path, Some(&alice))).await.status(), StatusCode::NOT_FOUND);
+    // Through checkout, as the billing worker leaves it.
+    h.conn().execute("UPDATE workspaces SET slug = 'alice-data', access_state = 'active' WHERE id = ?1", [id]).unwrap();
+    assert!(h.dashboard(&alice).await.contains(&format!(r#"<a href="{path}">Export or delete</a>"#)));
+
+    let response = h.request(get_request(&path, Some(&alice))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let csp = response.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_owned();
+    assert!(
+        csp.contains("script-src 'self'") && csp.contains("connect-src 'self'") && csp.contains("form-action 'none'")
+    );
+    assert!(!csp.contains("unsafe"));
+    let html = read_body(response).await;
+    assert!(html.contains("&lt;Alice &amp; co&gt;") && !html.contains("<Alice"));
+    assert!(html.contains("<code>alice-data</code>"));
+    assert!(html.contains("Deleting cannot be undone") && html.contains("cancels any export"));
+    assert!(html.contains(&format!(r#"data-workspace="{id}""#)));
+    let token = html.split_once(r#"data-csrf=""#).unwrap().1.split('"').next().unwrap();
+    assert_eq!(token, csrf(&h.dashboard(&alice).await));
+    assert!(html.contains(r#"<script src="/workspace-manage.js" defer></script>"#));
+
+    // Someone else's workspace, or no session, gets nothing about it.
+    let foreign = h.request(get_request(&path, Some(&bob))).await;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    assert!(!read_body(foreign).await.contains("alice-data"));
+    let signed_out = h.request(get_request(&path, None)).await;
+    assert_eq!(signed_out.status(), StatusCode::SEE_OTHER);
+    assert_eq!(signed_out.headers()[header::LOCATION], "/login");
+    let missing = format!("/workspaces/{}/manage", Uuid::new_v4());
+    assert_eq!(h.request(get_request(&missing, Some(&alice))).await.status(), StatusCode::NOT_FOUND);
+
+    // The script calls the endpoints that keep the checks, with the CSRF header they require.
+    let script = h.request(get_request("/workspace-manage.js", None)).await;
+    assert_eq!(script.status(), StatusCode::OK);
+    assert_eq!(script.headers()[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+    let script = read_body(script).await;
+    for needed in [
+        "'X-CSRF-Token': csrf",
+        "post('/export')",
+        "post('/delete', { confirm_slug: confirmSlug })",
+        "/reauth",
+        // Delete waits while an export is being made, since deleting would cancel it.
+        "if (exporting)",
+    ] {
+        assert!(script.contains(needed), "{needed}");
+    }
+    assert!(!script.contains("innerHTML"));
+}
+
+#[tokio::test]
+async fn open_sign_up_lets_a_verified_owner_reserve_without_an_invite() {
+    let h = Harness::admitting(Admission::Open);
+    let landing = read_body(h.request(get_request("/", None)).await).await;
+    assert!(landing.contains(r#"<a href="/signup">Create an account</a>"#), "{landing}");
+    assert!(!landing.contains(INVITE_ONLY));
+
+    let cookie = h.signin("user_alice").await;
+    let page = h.dashboard(&cookie).await;
+    assert!(page.contains("Reserve a workspace"), "{page}");
+    let fields = [("display_name", "Alice workspace"), ("slug", "alice"), ("plan", "solo"), ("seats", "1")];
+    let response = h.request(form_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), &fields)).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let conn = h.conn();
+    // A workspace and its hold, with no invite behind it and none used up.
+    assert_eq!(reservation_counts(&conn), (1, 1, 3, 0));
+    let invite: Option<String> =
+        conn.query_row("SELECT invite_id FROM slug_reservations", [], |row| row.get(0)).unwrap();
+    assert_eq!(invite, None);
+    assert!(h.dashboard(&cookie).await.contains("Alice workspace"));
+}
+
+#[tokio::test]
+async fn open_sign_up_still_uses_a_valid_invite_and_refuses_a_malformed_one() {
+    let h = Harness::admitting(Admission::Open);
+    let cookie = h.signin("user_alice").await;
+    let page = h.dashboard(&cookie).await;
+    let conn = h.conn();
+    let mut payload = solo("Name", "malformed");
+    payload["invite"] = json!("not-an-invite");
+    let response = h.request(post_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), payload)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(reservation_counts(&conn).0, 0);
+
+    create(&h, &cookie, csrf(&page), solo("Name", "with-invite")).await;
+    let invite: Option<String> =
+        conn.query_row("SELECT invite_id FROM slug_reservations", [], |row| row.get(0)).unwrap();
+    assert!(invite.is_some());
+    assert_eq!(reservation_counts(&conn).3, 1);
+}
+
+#[tokio::test]
+async fn open_sign_up_needs_a_verified_email() {
+    let h = Harness::admitting(Admission::Open);
+    let mut profile = FakeWorkos::profile("user_alice");
+    profile["email_verified"] = json!(false);
+    let cookie = h.signin_as("user_alice", profile).await;
+    let page = h.dashboard(&cookie).await;
+    assert!(!page.contains("Reserve a workspace"));
+    assert!(page.contains(VERIFY_EMAIL), "{page}");
+    let conn = h.conn();
+    let counts = reservation_counts(&conn);
+    let response =
+        h.request(post_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), solo("Name", "unverified"))).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(reservation_counts(&conn), counts);
+}
+
+#[tokio::test]
+async fn open_sign_up_attempts_never_use_up_the_global_limit_for_invites() {
+    let h = Harness::admitting(Admission::Open);
+    h.signin("user_previous").await;
+    let alice = fixture_digest(&h.signin("user_alice").await);
+    let at = now();
+    let mut conn = h.conn();
+    // Other accounts have made a minute's worth of attempts without an invite.
+    for _ in 0..db::GLOBAL_OPEN_ATTEMPTS {
+        conn.execute(
+            "INSERT INTO workspace_attempts (owner_id, attempted_at, invited, without_invite)
+             SELECT id, ?1, 0, 1 FROM accounts WHERE workos_subject = 'user_previous'",
+            [at],
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        db::record_workspace_attempt(&mut conn, alice, InviteSource::Session, Admission::Open, || at).unwrap(),
+        WorkspaceAttempt::Limited
+    ));
+    // Someone with an invite still gets through.
+    let invite = InviteSource::Provided(invites::digest(&h.issue(EMAIL)).unwrap());
+    assert!(matches!(
+        db::record_workspace_attempt(&mut conn, alice, invite, Admission::Open, || at).unwrap(),
+        WorkspaceAttempt::Allowed
+    ));
+    // And the other way round: a full invited minute does not stop open sign-up.
+    conn.execute("DELETE FROM workspace_attempts", []).unwrap();
+    for _ in 0..db::GLOBAL_ATTEMPTS {
+        conn.execute(
+            "INSERT INTO workspace_attempts (owner_id, attempted_at, invited)
+             SELECT id, ?1, 1 FROM accounts WHERE workos_subject = 'user_previous'",
+            [at],
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        db::record_workspace_attempt(&mut conn, alice, InviteSource::Session, Admission::Open, || at).unwrap(),
+        WorkspaceAttempt::Allowed
+    ));
+}
+
+#[tokio::test]
+async fn under_open_sign_up_refused_requests_leave_the_open_limit_to_verified_owners() {
+    let h = Harness::admitting(Admission::Open);
+    // Accounts without a verified email are refused, as often as the per-owner limit lets them.
+    for number in 0..(db::GLOBAL_OPEN_ATTEMPTS as u64).div_ceil(db::OWNER_ATTEMPTS as u64) {
+        let subject = format!("user_unverified_{number}");
+        let mut profile = FakeWorkos::profile(&subject);
+        profile["email_verified"] = json!(false);
+        let cookie = h.signin_as(&subject, profile).await;
+        let page = h.dashboard(&cookie).await;
+        let reserve =
+            || h.request(post_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), solo("Name", "test")));
+        for _ in 0..db::OWNER_ATTEMPTS {
+            assert_eq!(reserve().await.status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(reserve().await.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    // A verified owner without an invite still gets through.
+    let cookie = h.signin("user_verified").await;
+    let page = h.dashboard(&cookie).await;
+    let response =
+        h.request(post_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), solo("Open", "open-owner"))).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn open_sign_up_stops_at_the_global_cap_on_unpaid_holds() {
+    let h = Harness::admitting(Admission::Open);
+    h.signin("user_bob").await;
+    let conn = h.conn();
+    // Fill the cap with someone else's unpaid holds made without an invite.
+    let owner: String = conn.query_row("SELECT id FROM accounts", [], |row| row.get(0)).unwrap();
+    let cookie = h.signin("user_alice").await;
+    let page = h.dashboard(&cookie).await;
+    for n in 0..db::MAX_OPEN_HOLDS {
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO workspaces
+                 (id, owner_id, display_name, plan, seats, region, billing_state, access_state, observed_state, generation, created_at)
+             VALUES (?1, ?2, 'Held', 'solo', 1, 'sin', 'unbilled', 'pending_checkout', 'unprovisioned', 1, ?3)",
+            params![id, owner, now()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO slug_reservations (slug, workspace_id, expires_at) VALUES (?1, ?2, ?3)",
+            params![format!("held-{n}"), id, now() + db::RESERVATION_SECS],
+        )
+        .unwrap();
+    }
+    let counts = reservation_counts(&conn);
+    let response =
+        h.request(post_request("/workspaces", &cookie, ORIGIN, Some(csrf(&page)), solo("Name", "one-more"))).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reservation_counts(&conn), counts);
+    // An invite is not held back by the cap.
+    create(&h, &cookie, csrf(&page), solo("Name", "invited")).await;
+}
+
+#[test]
+fn sign_up_is_invite_only_unless_set_to_open() {
+    let pairs = startup_config();
+    let with = |value: Option<&'static str>| {
+        let get = |name: &str| match (name, value) {
+            ("KRNL_CLOUD_SIGNUP", value) => value.map(str::to_owned),
+            _ => pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone()),
+        };
+        Config::read(get).map(|config| config.admission)
+    };
+    assert_eq!(with(None).unwrap(), Admission::Invite);
+    assert_eq!(with(Some("invite")).unwrap(), Admission::Invite);
+    assert_eq!(with(Some("open")).unwrap(), Admission::Open);
+    assert!(with(Some("Open")).is_err());
 }

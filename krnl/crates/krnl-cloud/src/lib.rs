@@ -8,6 +8,7 @@ mod gateway;
 mod health;
 mod invites;
 mod lifecycle;
+mod onboarding;
 mod ops;
 pub mod policy;
 pub mod providers;
@@ -23,7 +24,7 @@ use std::time::Duration;
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use axum::body::HttpBody;
 use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -40,7 +41,7 @@ use url::{Position, Url};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use db::{AuthFlow, ControlDb, InviteSource, NewSession, NewWorkspace, Plan, Reservation, WorkspaceAttempt};
+use db::{Admission, AuthFlow, ControlDb, InviteSource, NewSession, NewWorkspace, Plan, Reservation, WorkspaceAttempt};
 
 pub use invites::run_invite_command;
 pub use ops::run_ops_command;
@@ -52,6 +53,7 @@ const COOKIE_ATTRS: &str = "Path=/; Secure; SameSite=Lax";
 const FLOW_SECS: u64 = 10 * 60;
 const SESSION_SECS: u64 = 24 * 60 * 60;
 const INVITE_ONLY: &str = "KRNL Cloud is invite-only for now";
+const VERIFY_EMAIL: &str = "Verify your email address to reserve a workspace";
 const CONTACT_SUPPORT: &str = r#"<p>Contact <a href="mailto:support@krnl.studio">support@krnl.studio</a>.</p>"#;
 
 type HttpResult<T> = std::result::Result<T, StatusCode>;
@@ -67,6 +69,9 @@ pub struct Config {
     provisioning: Option<Arc<provisioning::Worker>>,
     email_sender: Option<email::Resend>,
     cookie_key: Zeroizing<[u8; 32]>,
+    admission: Admission,
+    /// `KRNL_CLOUD_INIT=1`: the first start, which may make a new, empty control database.
+    init: bool,
 }
 
 impl Config {
@@ -115,6 +120,12 @@ impl Config {
             provisioning: None,
             email_sender: email::Resend::read(&get),
             cookie_key,
+            admission: match get("KRNL_CLOUD_SIGNUP").as_deref() {
+                None | Some("invite") => Admission::Invite,
+                Some("open") => Admission::Open,
+                Some(_) => anyhow::bail!("KRNL_CLOUD_SIGNUP must be invite or open"),
+            },
+            init: read_init(&get)?,
         })
     }
 
@@ -179,6 +190,39 @@ impl DatabaseConfig {
     fn open(&self) -> Result<ControlDb> {
         ControlDb::open(&self.path, &self.key)
     }
+
+    /// Refuses a missing or empty control database unless `init` says this is the first start. A
+    /// machine started on a fresh or unmounted volume would otherwise serve an empty control plane:
+    /// every workspace host would answer "Workspace not found." and sign-ins would make new accounts.
+    /// The answer is true when `init` is set but the database is already there: the setting was left on.
+    fn check_existing(&self, init: bool) -> Result<bool> {
+        let new = krnl_keys::database_is_new(&self.path)?;
+        ensure!(
+            !new || init,
+            "refusing to start: there is no control database at {path}. KRNL Cloud does not make an empty one \
+             on its own. If the volume should hold it, check it is mounted there, or put a verified backup from \
+             the operations bucket at that path (docs/cloud-rollback.md). For the very first start only, set \
+             KRNL_CLOUD_INIT=1, and unset it once the control plane is running",
+            path = self.path.display()
+        );
+        let left_on = init && !new;
+        if left_on {
+            tracing::warn!(
+                "KRNL_CLOUD_INIT=1 is set, but the control database is already there. Unset it: a machine that \
+                 later starts on the wrong volume with it set would make a new, empty database there"
+            );
+        }
+        Ok(left_on)
+    }
+}
+
+/// `KRNL_CLOUD_INIT`: 1 on the first start only, otherwise unset.
+fn read_init(get: impl Fn(&str) -> Option<String>) -> Result<bool> {
+    match get("KRNL_CLOUD_INIT").as_deref() {
+        None => Ok(false),
+        Some("1") => Ok(true),
+        Some(_) => bail!("KRNL_CLOUD_INIT must be 1 on the first start, or unset"),
+    }
 }
 
 fn parse_callback(text: &str) -> Result<Url> {
@@ -235,6 +279,8 @@ struct Dashboard {
     device_key: Zeroizing<[u8; 32]>,
     /// Seals workspace tokens for the gateway alone (device.rs).
     gateway_cipher: Aes256Gcm,
+    /// Invite-only, or open to anyone with a verified email (`KRNL_CLOUD_SIGNUP`).
+    admission: Admission,
 }
 
 impl Dashboard {
@@ -243,11 +289,13 @@ impl Dashboard {
         let refresh_key = derive("krnl-cloud refresh/v1");
         let gateway_key = derive("krnl-cloud gateway/v1");
         let mut ops = ops::Operations::new(ops::Config::from_env()?);
+        config.database.check_existing(config.init)?;
         let db = config.database.open()?;
         if let Some(billing) = &config.billing {
             billing.pin_environment(&db)?;
         }
         ops.start_backup_worker(&config.database)?;
+        ops.start_alert_worker(&db)?;
         Ok(Self {
             db,
             ops,
@@ -265,7 +313,16 @@ impl Dashboard {
             refresh_locks: Mutex::default(),
             device_key: derive("krnl-cloud device/v1"),
             gateway_cipher: Aes256Gcm::new((&*gateway_key).into()),
+            admission: config.admission,
         })
+    }
+
+    /// Why a signed-in owner cannot reserve a workspace.
+    fn closed(&self) -> &'static str {
+        match self.admission {
+            Admission::Invite => INVITE_ONLY,
+            Admission::Open => VERIFY_EMAIL,
+        }
     }
 
     fn lifecycle_environment(&self) -> HttpResult<&'static str> {
@@ -436,11 +493,13 @@ fn dashboard_router(state: Arc<Dashboard>) -> Router {
         .route("/workspaces", post(create_workspace))
         .route("/workspaces/{id}/status", get(workspace_status))
         .route("/workspaces/{id}/open", get(gateway::open_workspace).post(gateway::issue_handoff))
+        .route("/workspaces/{id}/manage", get(lifecycle::manage::page_for))
         .route("/workspaces/{id}/delete", post(lifecycle::removal::request))
         .route("/workspaces/{id}/export", post(lifecycle::export::request))
         .route("/workspaces/{id}/exports/{export_id}", get(lifecycle::export::status))
         .route("/workspaces/{id}/exports/{export_id}/download", get(lifecycle::export::download))
         .route("/workspace-open.js", get(gateway::open_script))
+        .route("/workspace-manage.js", get(lifecycle::manage::script))
         .route(krnl_api::cloud_device::AUTHORIZE, get(device::authorize_page).post(device::authorize))
         .route(krnl_api::cloud_device::TOKEN, post(device::token))
         .route(krnl_api::cloud_device::WORKSPACES, get(device::workspaces))
@@ -763,7 +822,9 @@ async fn create_workspace(State(state): State<Arc<Dashboard>>, request: Request)
         Some(secret) => invites::digest(secret).map_or(InviteSource::Unusable, InviteSource::Provided),
         None => InviteSource::Session,
     });
-    let attempt = db_result(state.db.run(move |conn| db::record_workspace_attempt(conn, digest, invite, now)).await)?;
+    let admission = state.admission;
+    let attempt =
+        db_result(state.db.run(move |conn| db::record_workspace_attempt(conn, digest, invite, admission, now)).await)?;
     let invited = match attempt {
         WorkspaceAttempt::Allowed => true,
         WorkspaceAttempt::InviteRequired => false,
@@ -778,7 +839,7 @@ async fn create_workspace(State(state): State<Arc<Dashboard>>, request: Request)
     };
     let result = match new_workspace(payload?) {
         Ok(new) if invited => {
-            db_result(state.db.run(move |conn| db::reserve_workspace(conn, digest, invite, new)).await)
+            db_result(state.db.run(move |conn| db::reserve_workspace(conn, digest, invite, admission, new)).await)
         }
         Ok(_) => Ok(Reservation::InviteRequired),
         Err(status) => Err(status),
@@ -791,7 +852,12 @@ async fn create_workspace(State(state): State<Arc<Dashboard>>, request: Request)
             workspace_error(is_form, StatusCode::CONFLICT, "You already have three active workspace holds.")
         }
         Ok(Reservation::SignedOut) => workspace_error(is_form, StatusCode::UNAUTHORIZED, "Sign in to continue."),
-        Ok(Reservation::InviteRequired) => workspace_error(is_form, StatusCode::FORBIDDEN, INVITE_ONLY),
+        Ok(Reservation::InviteRequired) => workspace_error(is_form, StatusCode::FORBIDDEN, state.closed()),
+        Ok(Reservation::Busy) => workspace_error(
+            is_form,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many workspaces are waiting for checkout. Try again in an hour.",
+        ),
         Err(StatusCode::UNPROCESSABLE_ENTITY) => workspace_error(
             is_form,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -864,24 +930,39 @@ async fn dashboard(
     let (digest, owner) = match account {
         Ok(account) => account,
         Err(StatusCode::UNAUTHORIZED) => {
-            return Ok(page(&format!(r#"<h1>{INVITE_ONLY}</h1>{CONTACT_SUPPORT}<p><a href="/login">Sign in</a></p>"#)));
+            return Ok(page(&match state.admission {
+                Admission::Invite => {
+                    format!(r#"<h1>{INVITE_ONLY}</h1>{CONTACT_SUPPORT}<p><a href="/login">Sign in</a></p>"#)
+                }
+                Admission::Open => format!(
+                    r#"<h1>KRNL Cloud</h1>
+<p>Your KRNL OS workspace, hosted for you. Your first workspace starts with a {}-day free trial.</p>
+<p><a href="/signup">Create an account</a> or <a href="/login">sign in</a>.</p>"#,
+                    policy::TRIAL_DAYS
+                ),
+            }));
         }
         Err(error) => return Err(error),
     };
     let before = query.before.as_deref().map(Uuid::parse_str).transpose().map_err(|_| StatusCode::BAD_REQUEST)?;
-    let (mut workspaces, invited, devices) = db_result(
+    let admission = state.admission;
+    let (mut workspaces, invited, devices, trial) = db_result(
         state
             .db
             .run(move |conn| {
                 let now = now();
                 let workspaces = db::workspaces(conn, &owner, before, now)?;
-                let invited = db::usable_invite(conn, digest, InviteSource::Session, now)?.is_some();
+                let invited = db::may_reserve(conn, digest, admission, now)?;
                 let devices = device::listed(conn, &owner)?;
-                Ok((workspaces, invited, devices))
+                let trial = !db::trial_claimed(conn, &owner)?;
+                Ok((workspaces, invited, devices, trial))
             })
             .await,
     )?;
     let csrf = state.csrf_token(&digest);
+    // Only on the first page: an older page alone cannot tell where the owner is.
+    let getting_started =
+        if before.is_none() { onboarding::section(&workspaces, invited, trial) } else { String::new() };
     let has_older = workspaces.len() > db::WORKSPACE_PAGE_SIZE;
     workspaces.truncate(db::WORKSPACE_PAGE_SIZE);
     let mut navigation = String::new();
@@ -907,6 +988,7 @@ async fn dashboard(
         };
         let status = escape_html(status);
         let mut action = gateway::open_link(&workspace);
+        action.push_str(&lifecycle::manage::link(&workspace));
         if state.billing.is_some() && workspace.checkout_available {
             write!(action, r#" <a href="/workspaces/{}/checkout">Review checkout</a>"#, workspace.id)
                 .expect("writing to a string");
@@ -934,11 +1016,11 @@ async fn dashboard(
 </form>"#
         )
     } else {
-        format!("<p>{INVITE_ONLY}</p>{CONTACT_SUPPORT}")
+        format!("<p>{}</p>{CONTACT_SUPPORT}", state.closed())
     };
     let devices = device::section(&devices, &csrf);
     Ok(page(&format!(
-        r#"<h1>Your workspaces</h1>{workspaces}{navigation}{reservation}{devices}
+        r#"<h1>Your workspaces</h1>{getting_started}{workspaces}{navigation}{reservation}{devices}
 <form action="/logout" method="post">
 <input type="hidden" name="csrf_token" value="{csrf}">
 <button type="submit">Sign out</button>

@@ -18,7 +18,7 @@ const KEY: [u8; 32] = [5; 32];
 const ID: Uuid = Uuid::from_u128(1);
 const ADMIN: &str = "test-workspace-admin-token-00000";
 const USER: &str = "test-workspace-member-token-0000";
-const PUBLIC_HOST: &str = "solo.krnl.cloud";
+const PUBLIC_HOST: &str = "solo.krnlcloud.app";
 
 fn workspace(db: &Path, s3: &MockS3, initialise: bool) -> Arc<App> {
     configured_workspace(db, KEY, s3.config(&format!("workspaces/{ID}")), Some(ID), initialise)

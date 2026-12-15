@@ -25,13 +25,20 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/012-removal-started.sql"),
     include_str!("../migrations/013-export-delete.sql"),
     include_str!("../migrations/014-device-grants.sql"),
+    include_str!("../migrations/015-ops-alerts.sql"),
+    include_str!("../migrations/016-open-attempts.sql"),
 ];
 pub(crate) const RESERVATION_SECS: i64 = 60 * 60;
 pub(crate) const WORKSPACE_PAGE_SIZE: usize = 20;
 pub(crate) const OWNER_ATTEMPTS: i64 = 10;
 pub(crate) const GLOBAL_ATTEMPTS: i64 = 60;
+/// Attempts without an invite, across every owner, under open sign-up. They count apart from invited ones.
+pub(crate) const GLOBAL_OPEN_ATTEMPTS: i64 = 60;
 pub(crate) const ATTEMPT_WINDOW_SECS: i64 = 60;
 const MAX_HOLDS: i64 = 3;
+/// Unpaid reservations held without an invite, across every owner, under open sign-up. Each lasts an hour,
+/// so this stops one person with many accounts from sitting on slugs.
+pub(crate) const MAX_OPEN_HOLDS: i64 = 200;
 const RESERVED: &[&str] = &[
     "admin",
     "api",
@@ -428,6 +435,8 @@ pub(crate) enum Reservation {
     SignedOut,
     InviteRequired,
     HoldLimit,
+    /// Too many open sign-up reservations are waiting for checkout right now.
+    Busy,
 }
 
 #[derive(Clone, Copy)]
@@ -435,6 +444,52 @@ pub(crate) enum InviteSource {
     Session,
     Provided([u8; 32]),
     Unusable,
+}
+
+/// Who may reserve a workspace: only holders of an invite, or anyone signed in with a verified email.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Admission {
+    #[default]
+    Invite,
+    Open,
+}
+
+/// Whether this session may reserve a workspace now, and with which invite. `Some(None)` is open
+/// sign-up: no invite, a verified email.
+fn admitted(
+    conn: &Connection,
+    digest: [u8; 32],
+    invite: InviteSource,
+    admission: Admission,
+    now: i64,
+) -> Result<Option<Option<String>>> {
+    if let Some(id) = usable_invite(conn, digest, invite, now)? {
+        return Ok(Some(Some(id)));
+    }
+    // A malformed invite is refused outright; a used or expired one falls back to open sign-up.
+    if admission == Admission::Invite || matches!(invite, InviteSource::Unusable) {
+        return Ok(None);
+    }
+    let verified: bool = conn
+        .query_row(
+            "SELECT verified_email IS NOT NULL FROM dashboard_sessions
+             WHERE digest = ?1 AND expires_at > ?2 AND access_until > ?2",
+            params![digest, now],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(verified.then_some(None))
+}
+
+/// Whether the owner has started a checkout with the free trial, so a new checkout offers none.
+pub(crate) fn trial_claimed(conn: &Connection, owner: &str) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM owner_trials WHERE owner_id = ?1)", [owner], |row| row.get(0))?)
+}
+
+/// Whether the dashboard should offer this session the reservation form.
+pub(crate) fn may_reserve(conn: &Connection, digest: [u8; 32], admission: Admission, now: i64) -> Result<bool> {
+    Ok(admitted(conn, digest, InviteSource::Session, admission, now)?.is_some())
 }
 
 pub(crate) enum WorkspaceAttempt {
@@ -448,6 +503,7 @@ pub(crate) fn record_workspace_attempt(
     conn: &mut Connection,
     digest: [u8; 32],
     invite: InviteSource,
+    admission: Admission,
     clock: impl FnOnce() -> i64,
 ) -> Result<WorkspaceAttempt> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -461,20 +517,31 @@ pub(crate) fn record_workspace_attempt(
     if owner_count >= OWNER_ATTEMPTS {
         return Ok(WorkspaceAttempt::Limited);
     }
-    let invited = usable_invite(&tx, digest, invite, now)?.is_some();
-    if invited {
-        let global: i64 =
-            tx.query_row("SELECT count(*) FROM workspace_attempts WHERE invited = 1", [], |row| row.get(0))?;
-        if global >= GLOBAL_ATTEMPTS {
+    // Attempts with an invite and attempts without one have separate global caps, so traffic under open
+    // sign-up, which anyone with a verified email can make, never holds back an invited owner.
+    // A refused attempt counts towards neither, so accounts that cannot reserve never hold back those that can.
+    let admitted = admitted(&tx, digest, invite, admission, now)?;
+    let invited = matches!(admitted, Some(Some(_)));
+    let without_invite = matches!(admitted, Some(None));
+    let counted = if invited {
+        Some((GLOBAL_ATTEMPTS, "SELECT count(*) FROM workspace_attempts WHERE invited = 1"))
+    } else if without_invite {
+        Some((GLOBAL_OPEN_ATTEMPTS, "SELECT count(*) FROM workspace_attempts WHERE without_invite = 1"))
+    } else {
+        None
+    };
+    if let Some((cap, count)) = counted {
+        let global: i64 = tx.query_row(count, [], |row| row.get(0))?;
+        if global >= cap {
             return Ok(WorkspaceAttempt::Limited);
         }
     }
     tx.execute(
-        "INSERT INTO workspace_attempts (owner_id, attempted_at, invited) VALUES (?1, ?2, ?3)",
-        params![owner, now, invited],
+        "INSERT INTO workspace_attempts (owner_id, attempted_at, invited, without_invite) VALUES (?1, ?2, ?3, ?4)",
+        params![owner, now, invited, without_invite],
     )?;
     tx.commit()?;
-    Ok(if invited { WorkspaceAttempt::Allowed } else { WorkspaceAttempt::InviteRequired })
+    Ok(if admitted.is_some() { WorkspaceAttempt::Allowed } else { WorkspaceAttempt::InviteRequired })
 }
 
 pub(crate) fn usable_invite(
@@ -506,6 +573,7 @@ pub(crate) fn reserve_workspace(
     conn: &mut Connection,
     digest: [u8; 32],
     invite: InviteSource,
+    admission: Admission,
     request: NewWorkspace,
 ) -> Result<Reservation> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -513,7 +581,7 @@ pub(crate) fn reserve_workspace(
     let Some(owner) = session_owner(&tx, digest, now)? else {
         return Ok(Reservation::SignedOut);
     };
-    let Some(invite) = usable_invite(&tx, digest, invite, now)? else {
+    let Some(invite) = admitted(&tx, digest, invite, admission, now)? else {
         return Ok(Reservation::InviteRequired);
     };
     tx.execute(
@@ -529,6 +597,17 @@ pub(crate) fn reserve_workspace(
     )?;
     if holds >= MAX_HOLDS {
         return Ok(Reservation::HoldLimit);
+    }
+    if invite.is_none() {
+        let open: i64 = tx.query_row(
+            "SELECT count(*) FROM slug_reservations r JOIN workspaces w ON w.id = r.workspace_id
+              WHERE r.invite_id IS NULL AND w.slug IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        if open >= MAX_OPEN_HOLDS {
+            return Ok(Reservation::Busy);
+        }
     }
     let taken: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM workspaces WHERE slug = ?1)
@@ -551,7 +630,9 @@ pub(crate) fn reserve_workspace(
         "INSERT INTO slug_reservations (slug, workspace_id, expires_at, invite_id) VALUES (?1, ?2, ?3, ?4)",
         params![request.slug, id, now + RESERVATION_SECS, invite],
     )?;
-    tx.execute("UPDATE workspace_invites SET used_at = ?1 WHERE id = ?2", params![now, invite])?;
+    if let Some(invite) = &invite {
+        tx.execute("UPDATE workspace_invites SET used_at = ?1 WHERE id = ?2", params![now, invite])?;
+    }
     audit(&tx, &owner, Some(&id), "workspace.reserved", now)?;
     let workspace = workspace_status(&tx, &owner, &id, now)?.context("reservation has no workspace")?;
     tx.commit()?;
