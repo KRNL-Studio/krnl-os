@@ -8,7 +8,9 @@ import { localDay } from '../shared/databases';
 const zone = process.env.TZ;
 afterEach(() => {
   vi.useRealTimers();
-  process.env.TZ = zone;
+  // Unset stays unset: assigning undefined would leave the string "undefined".
+  if (zone === undefined) delete process.env.TZ;
+  else process.env.TZ = zone;
 });
 
 test("the viewer's day is their own zone's, not UTC's", () => {

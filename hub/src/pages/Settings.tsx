@@ -373,6 +373,8 @@ export function Members({ onInvite }: { onInvite: () => void }) {
   // The dialog follows the member's live row, so access saved or removed in it shows when you pick that place again.
   const [editingId, setEditingId] = useState<Row['member']['_id'] | null>(null);
   const editing = editingId ? rows?.find((r) => r.member._id === editingId) : undefined;
+  // They left: let go of them, so the dialog does not open again by itself if they come back with a code.
+  if (editingId && rows && !editing) setEditingId(null);
   const [removing, setRemoving] = useState<Row | null>(null);
   const admin = isAdmin(w);
   // An owner or admin ticks people and agents to change their role or remove them together (KOB-147); never

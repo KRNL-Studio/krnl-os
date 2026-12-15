@@ -62,3 +62,25 @@ test('the access dialog follows the member as the server changes them, not the c
   expect(document.body.textContent).toContain('Sam Guest');
   expect(note()).toBeUndefined();
 });
+
+test('the access dialog closes when the member leaves, and stays closed if they come back', () => {
+  state.rows = [guest([{ perms }])];
+  const host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+  const render = () =>
+    act(() => root!.render(createElement(MemoryRouter, null, createElement(Members, { onInvite: () => undefined }))));
+  render();
+  const row = [...host.querySelectorAll<HTMLElement>('[data-slot=list-row]')].find((el) =>
+    el.textContent?.includes('Sam Guest'),
+  );
+  act(() => row!.click());
+  const dialog = () => document.querySelector('[role=dialog]');
+  expect(dialog()).not.toBeNull();
+  state.rows = [];
+  render();
+  expect(dialog()).toBeNull();
+  // A room code lets them back in as the same member: nobody asked to edit them this time.
+  state.rows = [guest([{ perms }])];
+  render();
+  expect(dialog()).toBeNull();
+});
