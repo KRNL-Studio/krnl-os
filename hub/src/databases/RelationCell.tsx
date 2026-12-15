@@ -9,6 +9,9 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import type { CellValue, DatabaseRow, Property } from '../../shared/databases';
 import { Hint } from '@/components/Hint';
+import { useDebounced } from '@/lib/useDebounced';
+
+const SEARCH_PAUSE_MS = 250;
 
 export function RelationCell({
   property,
@@ -26,11 +29,22 @@ export function RelationCell({
   const [editing, setEditing] = useState(false);
   const [search, setSearch] = useState('');
   const [cursor, setCursor] = useState<string>();
+  // The server is asked once typing pauses, not on every key, and a new search starts from its first page.
+  const settled = useDebounced(search, SEARCH_PAUSE_MS);
+  const [searched, setSearched] = useState(settled);
+  if (searched !== settled) {
+    setSearched(settled);
+    setCursor(undefined);
+  }
   const databaseId = property.settings?.relation?.databaseId as Id<'databases'> | undefined;
-  const page = useQuery(
+  const loaded = useQuery(
     api.databaseRelations.pick,
-    editing && editable && databaseId ? { databaseId, search, cursor } : 'skip',
+    editing && editable && databaseId ? { databaseId, search: settled, cursor } : 'skip',
   );
+  // While the next search or page loads, the last rows stay rather than the list emptying.
+  const [last, setLast] = useState(loaded);
+  if (loaded !== undefined && loaded !== last) setLast(loaded);
+  const page = loaded ?? (editing ? last : undefined);
   const links = Array.isArray(value) ? value : [];
   return (
     <div className="relative flex w-full min-w-0 items-center gap-1">
@@ -73,10 +87,7 @@ export function RelationCell({
                   placeholder="Search rows"
                   aria-label="Search related rows"
                   value={search}
-                  onChange={(e) => {
-                    setSearch(e.target.value);
-                    setCursor(undefined);
-                  }}
+                  onChange={(e) => setSearch(e.target.value)}
                 />
                 <div className="max-h-60 overflow-auto">
                   {page?.rows.map((row: { id: string; title: string }) => (
