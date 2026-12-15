@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::protocol::{read_frame, write_frame, Code, Frame, Machine, ProtoError, Viewer, VERSION};
+use crate::protocol::{read_frame, write_frame, Code, Frame, Machine, ProtoError, ReadError, Viewer, VERSION};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -21,7 +21,15 @@ pub enum ClientError {
     Garbled(String),
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
+/// Requests waiting for their reply, and whether the connection has closed. Once it has, no reply
+/// can come, so a new request is refused at once instead of waiting forever.
+#[derive(Default)]
+struct Replies {
+    waiting: HashMap<u64, oneshot::Sender<Value>>,
+    closed: bool,
+}
+
+type Pending = Arc<Mutex<Replies>>;
 
 /// Frames received and not yet taken with `next`. Kept small so a viewer that stops reading backs
 /// up to krnld, which then sends one fresh screen instead of every byte it missed.
@@ -64,10 +72,20 @@ impl Client {
         let (deliver, incoming) = mpsc::channel::<Frame>(INBOX);
         let replies = pending.clone();
         tokio::spawn(async move {
-            while let Ok(Some(frame)) = read_frame(&mut r).await {
+            loop {
+                let frame = match read_frame(&mut r).await {
+                    Ok(Some(frame)) => frame,
+                    // One frame this client cannot read (a kind from a newer krnld, say). The
+                    // next one still can be, as the protocol promises, so keep reading.
+                    Err(ReadError::Garbled(e)) => {
+                        tracing::debug!("skipped a frame krnld sent: {e}");
+                        continue;
+                    }
+                    Ok(None) | Err(ReadError::Io(_)) => break,
+                };
                 if let Frame::Json(v) = &frame {
                     if let Some(re) = v.get("re").and_then(Value::as_u64) {
-                        if let Some(tx) = replies.lock().unwrap_or_else(|e| e.into_inner()).remove(&re) {
+                        if let Some(tx) = replies.lock().unwrap_or_else(|e| e.into_inner()).waiting.remove(&re) {
                             let _ = tx.send(v.clone());
                         }
                         continue;
@@ -77,7 +95,9 @@ impl Client {
                     break;
                 }
             }
-            replies.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let mut replies = replies.lock().unwrap_or_else(|e| e.into_inner());
+            replies.closed = true;
+            replies.waiting.clear();
         });
         let mut c = Client {
             out,
@@ -119,7 +139,13 @@ impl Client {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         msg["id"] = json!(id);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.closed {
+                return Err(ClientError::Closed);
+            }
+            pending.waiting.insert(id, tx);
+        }
         self.out.send(Frame::Json(msg)).await.map_err(|_| ClientError::Closed)?;
         let answer = rx.await.map_err(|_| ClientError::Closed)?;
         match answer.get("error") {
@@ -152,4 +178,54 @@ pub async fn connect_local(socket: &std::path::Path) -> anyhow::Result<tokio::ne
         anyhow::bail!("the socket at {} belongs to another user", socket.display());
     }
     Ok(io)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncWriteExt, DuplexStream};
+
+    use super::*;
+
+    /// The krnld end of a connection: answers the client's hello and hands back the stream.
+    async fn hello(mut io: DuplexStream) -> DuplexStream {
+        let Ok(Some(Frame::Json(v))) = read_frame(&mut io).await else { panic!("expected a hello") };
+        let machine = json!({ "id": "m", "name": "box", "os": "linux", "arch": "x86_64" });
+        write_frame(&mut io, &Frame::Json(json!({ "re": v["id"], "machine": machine, "krnld": "test" })))
+            .await
+            .unwrap();
+        io
+    }
+
+    async fn connected() -> (Client, tokio::task::JoinHandle<DuplexStream>) {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let krnld = tokio::spawn(hello(far));
+        let viewer = Viewer { name: "test".into(), device: String::new() };
+        let c = Client::over(near, viewer, "test").await.unwrap();
+        (c, krnld)
+    }
+
+    #[tokio::test]
+    async fn a_request_after_the_connection_closed_is_refused_not_left_waiting() {
+        let (mut c, krnld) = connected().await;
+        drop(krnld.await.unwrap());
+        assert!(c.next().await.is_none(), "the connection should read as closed");
+        let answer = tokio::time::timeout(Duration::from_secs(5), c.request(json!({ "t": "sessions" })))
+            .await
+            .expect("a request on a closed connection should end, not wait forever");
+        assert!(matches!(answer, Err(ClientError::Closed)), "{answer:?}");
+    }
+
+    #[tokio::test]
+    async fn a_frame_the_client_cannot_read_is_skipped_and_reading_goes_on() {
+        let (mut c, krnld) = connected().await;
+        let mut io = krnld.await.unwrap();
+        // A frame of a kind this client does not know, as a newer krnld might send.
+        io.write_all(&2u32.to_be_bytes()).await.unwrap();
+        io.write_all(&[0x09, 0x00]).await.unwrap();
+        let event = Frame::Json(json!({ "t": "event", "what": "ended" }));
+        write_frame(&mut io, &event).await.unwrap();
+        assert_eq!(c.next().await, Some(event));
+    }
 }
