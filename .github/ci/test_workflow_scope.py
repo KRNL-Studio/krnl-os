@@ -421,5 +421,80 @@ class CloudImageWorkflowTests(unittest.TestCase):
                 self.assertTrue(matches_paths(path, patterns))
 
 
+class CloudCorePublishWorkflowTests(unittest.TestCase):
+    NAME = "krnl-cloud-core-publish"
+
+    def setUp(self):
+        self.text = (WORKFLOWS / f"{self.NAME}.yml").read_text()
+        self.workflow = read_workflow(self.NAME)
+        self.job = self.workflow["jobs"]["publish"]
+        self.steps = self.job["steps"]
+
+    def test_runs_only_by_hand_from_main(self):
+        self.assertEqual(self.workflow["on"], {"workflow_dispatch": ""})
+        self.assertEqual(self.job["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(self.workflow["concurrency"]["cancel-in-progress"], "false")
+
+    def test_pushes_the_core_image_to_fly_and_deploys_nothing(self):
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertNotIn("permissions", self.job)
+        self.assertEqual(self.job["runs-on"], ["self-hosted", "linux", "x64", "krnl-2604"])
+        self.assertEqual(self.job["environment"], "krnl-cloud-core")
+        self.assertEqual(self.job["env"]["REPOSITORY"], "registry.fly.io/krnl-cloud-core")
+        commands = "\n".join(step.get("run", "") for step in self.steps)
+        self.assertIn("--file krnl/Dockerfile.serve", commands)
+        self.assertIn("--push", commands)
+        self.assertNotIn("Dockerfile.cloud", commands)
+        deploy = re.compile(r"(^|[\s;&|(])(fly|flyctl)\s|\bdocker\s+(run|push)\b|\b(curl|wget)\b", re.MULTILINE)
+        self.assertIsNone(deploy.search(commands))
+        for step in self.steps:
+            self.assertNotIn("superfly", step.get("uses", ""))
+
+    def test_the_token_reaches_only_the_check_and_the_push(self):
+        self.assertEqual(re.findall(r"secrets\.[A-Z_]+", self.text), ["secrets.FLY_API_TOKEN"] * 2)
+        with_token = [step["name"] for step in self.steps if "FLY_API_TOKEN" in step.get("env", {})]
+        self.assertEqual(with_token, ["Check the token is set", "Build the image and push it"])
+        self.assertLess(
+            [step.get("name") for step in self.steps].index("Check the token is set"),
+            [step.get("uses", "") for step in self.steps].index("actions/checkout@v4"),
+        )
+        checkout = next(step for step in self.steps if step.get("uses") == "actions/checkout@v4")
+        self.assertEqual(checkout["with"]["persist-credentials"], "false")
+        push = next(step for step in self.steps if step.get("name") == "Build the image and push it")["run"]
+        self.assertIn("--password-stdin", push)
+        self.assertNotRegex(push, r"--password[ =]|-p ")
+        self.assertNotRegex(push, r"echo[^\n]*FLY_API_TOKEN")
+        sign_out = self.steps[-1]
+        self.assertEqual(sign_out["if"], "always()")
+        self.assertIn("docker logout registry.fly.io", sign_out["run"])
+        self.assertIn('rm -rf "$RUNNER_TEMP/docker-config"', sign_out["run"])
+
+    def test_records_a_checked_digest_reference(self):
+        record = next(step for step in self.steps if step.get("name") == "Record the digest")["run"]
+        self.assertIn('[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]', record)
+        self.assertIn('reference="$REPOSITORY@$digest"', record)
+        self.assertIn('imagetools inspect "$reference"', record)
+        self.assertIn("KRNL_CLOUD_FLY_IMAGE_DIGEST", record)
+
+    def test_the_digest_check_rejects_anything_but_one_sha256(self):
+        record = next(step for step in self.steps if step.get("name") == "Record the digest")["run"]
+        check = next(line.strip() for line in record.splitlines() if line.lstrip().startswith('[[ "$digest"'))
+        good = "sha256:" + "a1" * 32
+        for digest, accepted in {
+            good: True,
+            good + "0": False,
+            "sha256:" + "A1" * 32: False,
+            "sha256:" + "g1" * 32: False,
+            good + "\nsha256:" + "b2" * 32: False,
+            "": False,
+        }.items():
+            with self.subTest(digest=digest):
+                result = subprocess.run(
+                    ["bash", "-c", check], env={"digest": digest, "PATH": "/usr/bin:/bin"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

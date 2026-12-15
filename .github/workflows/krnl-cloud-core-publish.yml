@@ -1,0 +1,95 @@
+name: Publish the Cloud core image
+
+# Build the image every KRNL Cloud workspace runs (krnl/Dockerfile.serve, the same build fly.toml
+# names) and push it to Fly's registry as registry.fly.io/krnl-cloud-core. It is step 8.1 of
+# docs/cloud-deploy.md without the `fly deploy --build-only --push` run by hand.
+#
+# It runs only when someone starts it from main in Actions, never on a pull request or a push. It
+# pushes an image and nothing else: it deploys no app, starts no machine and changes no secret.
+# New workspaces get the image only once an operator sets KRNL_CLOUD_FLY_IMAGE_DIGEST to the digest
+# this run prints.
+#
+# It needs FLY_API_TOKEN, a deploy token for the krnl-cloud-core app only
+# (`fly tokens create deploy --app krnl-cloud-core`), stored as a secret of the krnl-cloud-core
+# environment. Until that secret exists the run stops at its first step and pushes nothing.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: krnl-cloud-core-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: core image (build, push to Fly)
+    if: github.ref == 'refs/heads/main'
+    # The release build needs this guest's larger memory allocation, as in krnl-cloud-image.yml.
+    runs-on: [self-hosted, linux, x64, krnl-2604]
+    timeout-minutes: 90
+    environment: krnl-cloud-core
+    env:
+      REPOSITORY: registry.fly.io/krnl-cloud-core
+    steps:
+      - name: Check the token is set
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          if [ -z "$FLY_API_TOKEN" ]; then
+            echo "FLY_API_TOKEN is not set on the krnl-cloud-core environment, so nothing was pushed." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The guests have no Docker. This one is thrown away after the job, so install it here.
+      - name: Install Docker in this guest
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends docker.io docker-buildx
+          sudo systemctl start docker
+          sudo docker buildx version
+      - name: Build the image and push it
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          short=$(git rev-parse --short=12 HEAD)
+          echo "TAG=$REPOSITORY:core-$short" >> "$GITHUB_ENV"
+          # The registry login lives in this run's own folder and is removed in the last step, so it
+          # never lands in root's home on the guest.
+          config="$RUNNER_TEMP/docker-config"
+          sudo install -d -m 700 "$config"
+          # Fly's registry takes any user name with an API token as the password.
+          printf '%s' "$FLY_API_TOKEN" | sudo DOCKER_CONFIG="$config" docker login registry.fly.io --username x --password-stdin
+          sudo DOCKER_CONFIG="$config" docker buildx build --push \
+            --file krnl/Dockerfile.serve \
+            --build-arg KRNL_BUILD_COMMIT="$GITHUB_SHA" \
+            --build-arg CARGO_BUILD_JOBS="$(nproc)" \
+            --metadata-file "$RUNNER_TEMP/metadata.json" \
+            --tag "$REPOSITORY:core-$short" .
+      - name: Record the digest
+        run: |
+          digest=$(sudo python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' "$RUNNER_TEMP/metadata.json")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected digest: $digest" >&2; exit 1; }
+          reference="$REPOSITORY@$digest"
+          # Read it back from the registry, so the digest recorded is one Fly holds.
+          sudo DOCKER_CONFIG="$RUNNER_TEMP/docker-config" docker buildx imagetools inspect "$reference" > /dev/null
+          echo "$reference"
+          {
+            echo "### Cloud core image"
+            echo
+            echo "Pushed \`$TAG\` from \`$GITHUB_SHA\`."
+            echo
+            echo "Set this as \`KRNL_CLOUD_FLY_IMAGE_DIGEST\` (docs/cloud-deploy.md, step 8):"
+            echo
+            echo '```'
+            echo "$reference"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Sign out of the registry
+        if: always()
+        run: |
+          sudo DOCKER_CONFIG="$RUNNER_TEMP/docker-config" docker logout registry.fly.io > /dev/null 2>&1 || true
+          sudo rm -rf "$RUNNER_TEMP/docker-config" "$RUNNER_TEMP/metadata.json"

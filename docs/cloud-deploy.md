@@ -317,8 +317,16 @@ no alert is raised.
 
 Only after every prerequisite above is in place, and the escrow canary drill has passed.
 
-1. Push the core image without deploying anything. `--build-only` never touches the pilot,
-   whose `fly.toml` supplies only the build settings here:
+1. Push the core image without deploying anything. The usual way is the **Publish the Cloud
+   core image** workflow (`.github/workflows/krnl-cloud-core-publish.yml`): start it from `main`
+   in Actions. It builds `krnl/Dockerfile.serve` on a self-hosted guest, pushes it as
+   `registry.fly.io/krnl-cloud-core:core-<short sha>`, reads it back, and prints the digest
+   reference in the run's summary. It needs a deploy token for the `krnl-cloud-core` app only
+   (`fly tokens create deploy --app krnl-cloud-core`), saved as the `FLY_API_TOKEN` secret of the
+   repository's `krnl-cloud-core` environment. Without it the run stops before it builds.
+
+   To push from your own machine instead, `--build-only` never touches the pilot, whose
+   `fly.toml` supplies only the build settings here:
 
    ```sh
    fly deploy --config fly.toml --app krnl-cloud-core --build-only --push \
