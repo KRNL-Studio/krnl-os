@@ -41,7 +41,7 @@ pub(crate) mod client_errors;
 mod colors;
 pub(crate) mod config_check;
 mod database_agent;
-mod database_computed;
+pub(crate) mod database_computed;
 mod database_csv;
 mod database_export;
 mod database_form_html;
