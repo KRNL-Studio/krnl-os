@@ -19,12 +19,14 @@ import { OptionSelect } from '@/components/OptionSelect';
 import { PageHeader } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
+import { useLocality } from '@/shell/locality';
 import { useWorkspace } from '@/shell/workspace';
 import { Markdown } from '@/chat/Markdown';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { composing } from '@/lib/keys';
 import { cn } from '@/lib/utils';
 import { AuthorMark, DestinationLogo } from './logos';
+import { NotInLocalApp } from './ReleasesPage';
 import { DELIVERY_LABEL, KIND_LABEL, KINDS, ago, authorOf, draftFrom, productLabel, releaseState, shortDate, useWhatChanged, webHref, type Kind, type Release, type WhatChanged } from './model';
 
 const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -36,6 +38,12 @@ const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
  * receipts sit in the 280 px column, as on an issue.
  */
 export function ReleaseDetail() {
+  // The local app has no changelog service (P04): an old address to a release is not found there.
+  const local = useLocality() === 'local';
+  return local ? <NotInLocalApp /> : <Detail />;
+}
+
+function Detail() {
   const { projectId, releaseId } = useParams();
   const w = useWorkspace();
   const wc = useWhatChanged(projectId as Id<'projects'>, `/w/${w.workspace._id}/p/${projectId}/releases`);

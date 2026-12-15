@@ -48,6 +48,7 @@ vi.mock('../src/chat/Composer', () => ({ useMentionables: () => [] }));
 vi.mock('../src/agents/useRunAvailability', () => ({ useRunAvailability: () => undefined }));
 
 const { DevmodePage } = await import('../src/devmode/DevmodePage');
+const { HomesContext } = await import('../src/homes/context');
 
 let root: Root;
 let host: HTMLElement;
@@ -62,12 +63,16 @@ afterEach(async () => {
   await act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+  Reflect.deleteProperty(window, '__KRNL_LOCAL__');
 });
 
-async function show(origin: string, signing: boolean | undefined) {
+/** The page at an address. `desktop` opens it in the desktop window's Local home, which carries `__KRNL_LOCAL__`. */
+async function show(origin: string, signing: boolean | undefined, desktop = false) {
   dom.happyDOM.setURL(`${origin}/w/ws1/p/p1/devmode`);
   ui.signing = signing;
-  await act(() => root.render(createElement(DevmodePage)));
+  if (desktop) Object.defineProperty(window, '__KRNL_LOCAL__', { value: { token: 't' }, configurable: true });
+  const home = { home: { id: desktop ? 'local' : 'hand', hostType: 'local', name: 'Local' } };
+  await act(() => root.render(createElement(HomesContext.Provider, { value: home as never }, createElement(DevmodePage))));
   return host.textContent ?? '';
 }
 
@@ -90,6 +95,20 @@ test('a server without keys still shows the banner, and a hosted address no loca
   expect(text).toContain(BANNER);
   expect(text).not.toContain(LOCAL);
   expect(text).not.toContain('works only here');
+});
+
+const DESKTOP = 'The desktop app cannot approve a browser yet.';
+
+test('the desktop app warns that Connect cannot be approved from it yet', async () => {
+  const text = await show('http://127.0.0.1:47107', true, true);
+  expect(text).toContain(LOCAL);
+  expect(text).toContain(DESKTOP);
+  expect(text).toContain('pins and the Test panel cannot start there');
+});
+
+test('a core started by hand on this computer, whose browser has the launch token, has no such warning', async () => {
+  expect(await show('http://127.0.0.1:47107', true)).not.toContain(DESKTOP);
+  expect(await show('https://os.krnl.studio', true)).not.toContain(DESKTOP);
 });
 
 test('nothing about signing shows while the answer is loading', async () => {

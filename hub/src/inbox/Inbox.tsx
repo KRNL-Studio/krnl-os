@@ -324,8 +324,8 @@ export function InboxBar({
 }
 
 /** The first five minutes: a new workspace has a #general and nothing else, so say what to do next. Three 32 px rows
- *  in one card, no orange (spec 7). A local workspace has no one to invite. */
-function GetStarted() {
+ *  in one card, no orange (spec 7). A local workspace has no one to invite, and its channel row does not say who is there. */
+export function GetStarted() {
   const w = useWorkspace();
   const local = useLocality() === 'local';
   const { newProject, invite } = useShellActions();
@@ -345,7 +345,7 @@ function GetStarted() {
             <ListRow
               lead={[icon(Hash)]}
               title={`Say hello in #${general.name}`}
-              meta="Everyone in the workspace is here"
+              meta={local ? undefined : 'Everyone in the workspace is here'}
               href={`/w/${w.workspace._id}/chat/${general._id}`}
             />
           )}
