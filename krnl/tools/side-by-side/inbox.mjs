@@ -114,4 +114,14 @@ export default [
   uma(m('issues:comment', (s) => ({ issueId: s.ship.id, body: 'Shipped' }))),
   tia(q('inbox:list', (s) => ({ workspaceId: s.nws }))),
   tia(q('inbox:unreadCount', (s) => ({ workspaceId: s.nws }))),
+  // A question Tia asks Uma waits on Uma, read or not, and on nobody else: the orange Inbox count.
+  tia(m('channels:create', (s) => ({ workspaceId: s.nws, name: 'budget' }), 'nchan')),
+  tia(m('messages:deliver', (s) => ({ channelId: s.nchan, body: `<@${umaId(s)}> can you sign off the budget?`, needsReply: true }))),
+  uma(q('inbox:waitingCount', (s) => ({ workspaceId: s.nws }))),
+  uma(q('inbox:unreadCount', (s) => ({ workspaceId: s.nws }))),
+  uma(q('inbox:list', (s) => ({ workspaceId: s.nws }), 'ulist')),
+  uma(m('inbox:markManyRead', (s) => ({ workspaceId: s.nws, ids: s.ulist.map((i) => i.n._id) }))),
+  uma(q('inbox:unreadCount', (s) => ({ workspaceId: s.nws }))),
+  uma(q('inbox:waitingCount', (s) => ({ workspaceId: s.nws }))),
+  tia(q('inbox:waitingCount', (s) => ({ workspaceId: s.nws }))),
 ];
