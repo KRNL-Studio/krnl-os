@@ -45,6 +45,13 @@ type Linked = { name: string; appUrl: string };
  */
 export function ProductDocsPage() {
   const { projectId } = useParams();
+  // One page per project: the route reuses this component from project to project, and an open set-up or unlink
+  // dialog, or the warning an unlink left, belongs to the project it was made for.
+  return <ProjectDocs key={projectId} />;
+}
+
+function ProjectDocs() {
+  const { projectId } = useParams();
   const w = useWorkspace();
   const entry = useProject(projectId)!;
   const pid = entry.project._id;
