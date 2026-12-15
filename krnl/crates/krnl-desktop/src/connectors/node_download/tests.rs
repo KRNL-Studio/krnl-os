@@ -79,7 +79,7 @@ async fn it_downloads_the_pinned_file_checks_it_and_keeps_only_the_program() {
     let got = fetch(&client(&base), &source, &root, |received, total| heard.lock().unwrap().push((received, total)))
         .await
         .unwrap();
-    assert_eq!(got, root.join("v22.99.0/bin/node"));
+    assert_eq!(got, program(&root, "22.99.0"));
     assert_eq!(std::fs::read(&got).unwrap(), PROGRAM_BYTES);
     #[cfg(unix)]
     {
@@ -180,6 +180,16 @@ fn every_computer_the_app_ships_for_has_a_pinned_release() {
     assert_eq!(release_for("freebsd", "x86_64"), None);
     // The pin meets the sidecar's own minimum.
     assert!(super::super::node::parse_version(VERSION).unwrap() >= super::super::node::MINIMUM);
+}
+
+#[test]
+fn a_version_folder_is_only_ever_one_of_the_apps_own() {
+    let root = Path::new("/data/node");
+    assert_eq!(version_folder(root, &program(root, "22.99.0")), Some(root.join("v22.99.0")));
+    // A Node the person installed is never this app's to remove.
+    assert_eq!(version_folder(root, Path::new("/usr/local/bin/node")), None);
+    assert_eq!(version_folder(root, &root.join("bin/node")), None);
+    assert_eq!(version_folder(root, root), None);
 }
 
 #[test]

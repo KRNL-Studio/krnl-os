@@ -342,10 +342,18 @@ impl Host {
             let fetched = node_download::fetch(&http, &host.node_source, &root, progress).await;
             let outcome = match fetched {
                 Ok(_) if matches!(host.node(true).await, node::Found::Ready { .. }) => node_download::Progress::Idle,
-                Ok(_) => node_download::Progress::Failed(format!(
-                    "The Node.js KRNL OS downloaded would not start. Install Node.js {} or newer yourself, then check again.",
-                    node::MINIMUM
-                )),
+                Ok(program) => {
+                    // fetch answers a program already in place without looking at it, so one that was
+                    // damaged (cut short by a power cut, changed by another program) would be answered
+                    // again on every Try again. Remove it, and the next try downloads it afresh.
+                    if let Some(folder) = node_download::version_folder(&root, &program) {
+                        let _ = tokio::fs::remove_dir_all(folder).await;
+                    }
+                    node_download::Progress::Failed(format!(
+                        "The Node.js KRNL OS downloaded would not start, so it was removed. Try again, or install Node.js {} or newer yourself, then check again.",
+                        node::MINIMUM
+                    ))
+                }
                 Err(message) => node_download::Progress::Failed(message),
             };
             let ready = outcome == node_download::Progress::Idle;

@@ -143,7 +143,7 @@ function RuntimeNotice({
           Connectors run on Node.js {minimumNode} or newer on this computer.{' '}
           {downloadVersion ? (
             <>
-              KRNL OS downloads Node.js {downloadVersion} for them the first time you turn a connector on.{' '}
+              KRNL OS downloads Node.js {downloadVersion} for connectors the first time you turn one on.{' '}
               {install('Or install')}
             </>
           ) : (

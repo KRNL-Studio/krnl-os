@@ -471,6 +471,7 @@ fn downloading_host(dir: &Path, base: String, release: node_download::Release) -
 }
 
 /// Asks for the status until the download is no longer running, and answers that status.
+#[cfg(unix)]
 async fn settled(h: &Host) -> Value {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -535,4 +536,34 @@ async fn a_failed_download_is_shown_and_tried_again_only_when_asked() {
     assert_eq!(settled(&h).await["runtime"]["download"]["state"], "failed");
     assert_eq!(asked.load(Ordering::SeqCst), 2);
     assert!(!node_download::program(&dir.path().join("krnl.db.connectors/node"), "22.99.0").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_downloaded_node_that_will_not_start_is_removed_so_try_again_downloads_it_afresh() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("connectors-node-damaged");
+    let (body, release) = fake_release();
+    let (base, asked) = node_download::tests::serve(200, body).await;
+    // What a power cut part way through the first download can leave: the program there, empty.
+    let damaged = node_download::program(&dir.path().join("krnl.db.connectors/node"), release.version);
+    std::fs::create_dir_all(damaged.parent().unwrap()).unwrap();
+    std::fs::write(&damaged, b"").unwrap();
+    std::fs::set_permissions(&damaged, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h = downloading_host(dir.path(), base, release);
+
+    save(&h, setup("github", github(), &[("pat", PAT)], true)).await.unwrap();
+    let status = settled(&h).await;
+    assert_eq!(status["runtime"]["download"]["state"], "failed");
+    assert!(status["runtime"]["download"]["message"].as_str().unwrap().contains("would not start"), "{status}");
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "the program in place was taken as it was");
+    assert!(!damaged.exists(), "the program that would not start is gone");
+
+    // So Try again downloads it, and this time it starts.
+    h.handle(HostRequest::InstallNode).await.unwrap();
+    let status = settled(&h).await;
+    assert_eq!(status["runtime"]["download"], Value::Null);
+    assert_eq!(status["runtime"]["node"], json!({ "state": "ready", "version": "22.99.0" }));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    h.shutdown().await;
 }

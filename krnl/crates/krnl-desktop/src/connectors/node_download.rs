@@ -128,6 +128,12 @@ pub(crate) enum Progress {
 
 const PROGRAM: &str = if cfg!(windows) { "node.exe" } else { "node" };
 
+/// The version's folder under `root` that holds `program`, if `program` is one of this app's own.
+pub(crate) fn version_folder(root: &Path, program: &Path) -> Option<PathBuf> {
+    let folder = root.join(program.strip_prefix(root).ok()?.components().next()?);
+    folder.file_name()?.to_str()?.starts_with('v').then_some(folder)
+}
+
 /// The downloaded program under `root` (`<data>/node`), whether or not it is there yet.
 pub(crate) fn program(root: &Path, version: &str) -> PathBuf {
     let dir = root.join(format!("v{version}"));
@@ -291,6 +297,10 @@ fn place(part: &Path, root: &Path, staging: &Path, release: Release, version: &s
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).map_err(disk)?;
     }
+    // On disk before it is moved into place, so a power cut cannot leave an empty program that
+    // looks installed.
+    // Opened for writing, as Windows needs to flush it.
+    std::fs::OpenOptions::new().write(true).open(&staged).and_then(|f| f.sync_all()).map_err(disk)?;
     let final_dir = root.join(format!("v{version}"));
     let _ = std::fs::remove_dir_all(&final_dir);
     std::fs::rename(staging.join(format!("v{version}")), &final_dir).map_err(disk)?;

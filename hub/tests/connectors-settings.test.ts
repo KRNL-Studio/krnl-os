@@ -231,7 +231,7 @@ test('without Node, the section says the app downloads it when a connector is fi
   );
   await rendered(async (host) => {
     expect(host.textContent).toContain(
-      'KRNL OS downloads Node.js 22.23.5 for them the first time you turn a connector on',
+      'KRNL OS downloads Node.js 22.23.5 for connectors the first time you turn one on',
     );
     expect(host.textContent).toContain('Or install Node.js 22.13.0 or newer');
   });
