@@ -303,6 +303,29 @@ async fn a_fenced_core_reads_no_body_from_a_caller_who_is_not_signed_in() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(crate::router(w.app.clone()).oneshot(req).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    // A batch of queries larger than `/api/rpc` itself takes is refused by the fence, which reads no
+    // more of it than `/api/rpc` would, sent whole or streamed without a length.
+    let mut big = calls("query", "documents:list", json!({}));
+    big["pad"] = json!("a".repeat(3 * 1024 * 1024));
+    let big = big.to_string();
+    for declared in [true, false] {
+        let chunks =
+            big.as_bytes().chunks(64 * 1024).map(|c| Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(c)));
+        let mut req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/rpc")
+            .header("host", "127.0.0.1:0")
+            .header("authorization", format!("Bearer {}", w.app.token));
+        if declared {
+            req = req.header("content-length", big.len().to_string());
+        }
+        let req = req.body(Body::from_stream(futures_util::stream::iter(chunks.collect::<Vec<_>>()))).unwrap();
+        assert_eq!(
+            crate::router(w.app.clone()).oneshot(req).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "declared: {declared}"
+        );
+    }
     w.app.set_read_only(false).unwrap();
 }
 

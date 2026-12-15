@@ -1,6 +1,6 @@
 //! lib/many.ts: one change to several people, keys, connections or runs (KOB-147).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use krnl_core::{AppError, AppResult};
 use serde_json::{json, Value};
@@ -42,9 +42,39 @@ pub(crate) fn each_once(
     Ok(json!({ "done": done, "skipped": skipped }))
 }
 
+/// Each item once by `id`, in the order each id was first named, holding the value it was last named
+/// with (as a JS `Map` set again keeps its place). One pass: a long list, which the `MANY_MAX` cap meets
+/// only after this, no longer costs a scan of everything kept so far per item while the write is held.
+pub(crate) fn last_of_each<T>(items: Vec<T>, id: impl Fn(&T) -> &str) -> Vec<T> {
+    let mut at: HashMap<String, usize> = HashMap::with_capacity(items.len());
+    let mut out: Vec<T> = Vec::with_capacity(items.len());
+    for item in items {
+        match at.get(id(&item)) {
+            Some(&i) => out[i] = item,
+            None => {
+                at.insert(id(&item).to_owned(), out.len());
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_id_keeps_its_first_place_and_its_last_value() {
+        let named = vec![("a", 1), ("b", 2), ("a", 3), ("c", 4), ("b", 5)];
+        assert_eq!(last_of_each(named, |x| x.0), vec![("a", 3), ("b", 5), ("c", 4)]);
+        assert!(last_of_each(Vec::<(&str, i32)>::new(), |x| x.0).is_empty());
+        // A long list with every id named twice still comes down to each id once, in order.
+        let long: Vec<(String, usize)> = (0..200_000).chain(0..200_000).map(|n| (format!("id{n}"), n)).collect();
+        let once = last_of_each(long, |x| x.0.as_str());
+        assert_eq!(once.len(), 200_000);
+        assert_eq!(once[123_456], ("id123456".to_owned(), 123_456));
+    }
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()

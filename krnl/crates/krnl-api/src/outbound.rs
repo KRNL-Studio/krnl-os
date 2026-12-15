@@ -68,6 +68,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
@@ -176,6 +177,8 @@ pub struct Request {
     pub limit: usize,
     bounded_success_body: bool,
     reject_redirects: bool,
+    /// Connect to this address instead of looking the host's name up again (`connect_to`).
+    connect_to: Option<IpAddr>,
 }
 
 impl fmt::Debug for Request {
@@ -190,6 +193,7 @@ impl fmt::Debug for Request {
             .field("timeout", &self.timeout)
             .field("limit", &self.limit)
             .field("reject_redirects", &self.reject_redirects)
+            .field("connect_to", &self.connect_to)
             .finish()
     }
 }
@@ -205,6 +209,7 @@ impl Request {
             limit: MAX_BODY,
             bounded_success_body: false,
             reject_redirects: false,
+            connect_to: None,
         }
     }
 
@@ -233,6 +238,13 @@ impl Request {
     /// `redirect: 'error'`: reject a redirect without reading its body.
     pub(crate) fn reject_redirects(mut self) -> Request {
         self.reject_redirects = true;
+        self
+    }
+
+    /// Connect to `address`, one the caller already looked the name up to and checked, so a second
+    /// lookup cannot send the request somewhere else. The certificate is still checked for the name.
+    pub(crate) fn connect_to(mut self, address: IpAddr) -> Request {
+        self.connect_to = Some(address);
         self
     }
 
@@ -483,7 +495,7 @@ const FETCH_DEFAULTS: [(&str, &str); 4] =
 fn network(request: &Request) -> Result<Response, ResponseFailure> {
     run(request, async {
         let url = target(request)?;
-        let tcp = connect(&url).await?;
+        let tcp = connect(&url, request.connect_to).await?;
         exchange(tcp, &url, request, &TLS).await
     })
 }
@@ -521,9 +533,12 @@ fn target(request: &Request) -> Result<Url, Failure> {
     Ok(url)
 }
 
-/// A connection to the URL's host, trying each address it resolves to in turn.
-async fn connect(url: &Url) -> Result<TcpStream, Failure> {
+/// A connection to the URL's host, trying each address it resolves to in turn, or to `pinned`.
+async fn connect(url: &Url, pinned: Option<IpAddr>) -> Result<TcpStream, Failure> {
     let port = url.port_or_known_default().unwrap_or(443);
+    if let Some(address) = pinned {
+        return TcpStream::connect((address, port)).await.map_err(failed);
+    }
     let host = match url.host() {
         Some(Host::Domain(name)) => name.to_owned(),
         Some(Host::Ipv4(address)) => address.to_string(),

@@ -470,6 +470,12 @@ async fn a_cycle_claims_only_its_own_agents_runs_and_no_more_than_it_may_run() {
                 { "id": "r4", "agent": "scout", "via": "helper@dev", "prompt": "p" },
                 { "id": "r5", "agent": "my-tool@dev", "prompt": "p" },
             ]);
+            // Ids that would name `runs/` itself or share another run's folder come first and
+            // are never claimed.
+            let mut runs = runs.as_array().unwrap().clone();
+            for id in ["", "r.2", "../r2", "r/2", &"r".repeat(129)] {
+                runs.insert(0, json!({ "id": id, "agent": "my-tool@dev", "prompt": "p" }));
+            }
             let cancelled = if n == 0 { json!([]) } else { json!(["r2"]) };
             Answer::Reply(200, json!({ "result": { "runs": runs, "cancelled": cancelled, "update": null } }))
         }

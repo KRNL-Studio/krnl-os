@@ -793,3 +793,52 @@ async fn the_loops_blocking_work_is_counted_until_it_ends() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
+
+#[test]
+fn an_interrupted_job_whose_import_cannot_stop_is_failed_and_the_others_still_recover() {
+    let (_app_dir, app) = app("recover-each");
+    let broken = app
+        .store
+        .write(|w| Ok(run_after(w, 0.0, "databaseImports:work", json!({ "importId": "not an id" }))?))
+        .unwrap();
+    let cut = schedule(&app, now_ms(), "schedulerTest:act", "cut short too");
+    for id in [&broken, &cut] {
+        set(&app, id, json!({ "state": { "kind": "inProgress" } }));
+    }
+    assert_eq!(recover(&app).unwrap(), 2);
+    assert_eq!(kind(&job(&app, &broken)), "failed");
+    assert_eq!(kind(&job(&app, &cut)), "failed");
+    // Nothing is left marked running, so a second recovery has nothing to do.
+    assert_eq!(recover(&app).unwrap(), 0);
+}
+
+#[test]
+fn a_job_is_never_scheduled_for_a_time_that_is_not_a_number() {
+    let (_app_dir, app) = app("nan-time");
+    for at in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(app.store.write(|w| Ok(run_at(w, at, "schedulerTest:count", json!({ "key": "never" }))?)).is_err());
+    }
+    assert_eq!(jobs(&app), 0);
+}
+
+#[test]
+fn an_interrupted_job_that_cannot_be_marked_failed_holds_back_no_other() {
+    let (_app_dir, app) = app("recover-unreadable");
+    let unreadable = schedule(&app, now_ms(), "schedulerTest:act", "unreadable");
+    let cut = schedule(&app, now_ms(), "schedulerTest:act", "cut short");
+    set(&app, &cut, json!({ "state": { "kind": "inProgress" } }));
+    // SQLite reads this row as JSON (JSON5 allows the trailing comma), so recovery finds it running,
+    // but the store cannot read it, so no write can mark it failed.
+    app.store
+        .write(|w| {
+            w.conn().execute(
+                "update _scheduled_functions set doc = '{\"state\":{\"kind\":\"inProgress\"},}' where id = ?1",
+                [&unreadable],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // Recovery succeeds, so the scheduler goes on to run due jobs, and the others are settled.
+    assert_eq!(recover(&app).unwrap(), 1);
+    assert_eq!(kind(&job(&app, &cut)), "failed");
+}

@@ -321,8 +321,13 @@ fn parse(input: &str, delim: u8, newline: &str, preview: Option<usize>) -> Parse
         if index == -1 {
             return 0;
         }
-        let between = text_of(substring(b, quote_search + 1, index));
-        if !between.is_empty() && js_trim(&between).is_empty() {
+        // Read in place, stopping at the first character that is not a space: a copy of the rest
+        // of the line for every closing quote made a long quoted line quadratic.
+        let clamp = |i: isize| i.clamp(0, len) as usize;
+        let (from, to) = (clamp(quote_search + 1), clamp(index));
+        let between = input.get(from.min(to)..from.max(to)).unwrap_or_default();
+        let spaces = !between.is_empty() && between.chars().all(js_space);
+        if spaces {
             between.len() as isize
         } else {
             0
@@ -374,7 +379,11 @@ fn parse(input: &str, delim: u8, newline: &str, preview: Option<usize>) -> Parse
                     row.push(unquote(substring(b, cursor, quote_search)));
                     cursor = quote_search + 1 + spaces + 1;
                     next_delim = index_of(b, &delim_bytes, cursor);
-                    next_newline = index_of(b, nl, cursor);
+                    // The newline found before is still the next one unless the field went past it:
+                    // looking again from every field made a long line of quoted cells quadratic.
+                    if next_newline != -1 && next_newline < cursor {
+                        next_newline = index_of(b, nl, cursor);
+                    }
                     break;
                 }
                 let spaces = extra_spaces(next_newline, quote_search);
@@ -385,7 +394,9 @@ fn parse(input: &str, delim: u8, newline: &str, preview: Option<usize>) -> Parse
                     cursor = after + nl_len;
                     data.push(std::mem::take(&mut row));
                     next_newline = index_of(b, nl, cursor);
-                    next_delim = index_of(b, &delim_bytes, cursor);
+                    if next_delim != -1 && next_delim < cursor {
+                        next_delim = index_of(b, &delim_bytes, cursor);
+                    }
                     if preview.is_some_and(|p| data.len() >= p) {
                         return Parsed { data, errors };
                     }

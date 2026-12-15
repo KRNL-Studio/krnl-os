@@ -727,8 +727,7 @@ impl Profile {
     /// This device's own changes in the store since the last sealing (those in the clock numbers
     /// it may send, `seal::clocks_of`), and the store's change number they run to.
     fn unsealed(&self, state: &State, card: &DeviceCard) -> Result<(Vec<Op>, i64)> {
-        let from =
-            self.db.kv_get("sealed_through")?.map_or(0, |b| i64::from_le_bytes(b[..].try_into().unwrap_or([0; 8])));
+        let from = sealed_through(self.db.kv_get("sealed_through")?.as_deref().map(|b| &b[..]))?;
         let clocks = seal::clocks_of(state, &self.device.id(), card);
         let Some(own) = clocks.first().map(|c| format!("{c:016x}")) else { return Ok((vec![], from)) };
         let also = clocks.get(1).map_or_else(|| own.clone(), |c| format!("{c:016x}"));
@@ -744,16 +743,11 @@ impl Profile {
                 .query_map(params![from, own, also], |row| {
                     let seq: i64 = row.get(0)?;
                     let value: Option<String> = row.get(5)?;
-                    Ok((
-                        seq,
-                        Op {
-                            hlc: row.get(1)?,
-                            table: row.get(2)?,
-                            id: row.get(3)?,
-                            field: row.get(4)?,
-                            value: value.and_then(|v| serde_json::from_str(&v).ok()),
-                        },
-                    ))
+                    // A value that does not read is refused: sealed as none, every peer would clear the field.
+                    let value = value.map(|v| serde_json::from_str(&v)).transpose().map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, e.into())
+                    })?;
+                    Ok((seq, Op { hlc: row.get(1)?, table: row.get(2)?, id: row.get(3)?, field: row.get(4)?, value }))
                 })?
                 .map(|r| {
                     r.map(|(seq, op)| {
@@ -2575,6 +2569,26 @@ mod v2 {
                 _ => bail!("unexpected v2 profile item"),
             }
             self.reconcile()
+        }
+    }
+}
+
+/// The store's change number this device has sealed through, as `seal_new` keeps it: none yet is 0.
+/// Anything but eight bytes is refused, as reading it as 0 would seal this device's whole history again.
+fn sealed_through(raw: Option<&[u8]>) -> Result<i64> {
+    let Some(raw) = raw else { return Ok(0) };
+    let bytes: [u8; 8] = raw.try_into().map_err(|_| anyhow!("the sealing mark is {} bytes, not 8", raw.len()))?;
+    Ok(i64::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+mod sealing_tests {
+    #[test]
+    fn a_sealing_mark_that_is_not_eight_bytes_is_refused_not_read_as_nothing_sealed() {
+        assert_eq!(super::sealed_through(None).unwrap(), 0);
+        assert_eq!(super::sealed_through(Some(&42i64.to_le_bytes())).unwrap(), 42);
+        for bad in [&[][..], &[1, 2, 3][..], &[0; 9][..]] {
+            assert!(super::sealed_through(Some(bad)).is_err(), "{bad:?}");
         }
     }
 }

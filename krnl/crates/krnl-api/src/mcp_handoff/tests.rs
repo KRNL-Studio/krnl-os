@@ -38,11 +38,25 @@ fn search() -> String {
 type Opened = Arc<std::sync::Mutex<Vec<String>>>;
 
 fn core(opener: Option<bool>) -> (TempDir, Arc<App>, Opened) {
+    let (dir, mut app) = bare();
+    let opened = Opened::default();
+    if let Some(shows) = opener {
+        let seen = opened.clone();
+        app.install_window_opener(move |path| {
+            seen.lock().unwrap().push(path);
+            std::future::ready(shows)
+        });
+    }
+    (dir, Arc::new(app), opened)
+}
+
+/// A core with its MCP client registered and no window opener yet.
+fn bare() -> (TempDir, App) {
     let dir = test_dir("krnl-mcp-handoff-");
     let store = Store::open_for_test(&dir.path().join("krnl.db"), &[7; 32]).unwrap();
     let identity =
         Identity { token_identifier: format!("local|{}", store.device()), name: "Native".into(), email: String::new() };
-    let mut app = App::new(store, identity, None);
+    let app = App::new(store, identity, None);
     app.port.set(12345).unwrap();
     app.set_mcp_origin(ORIGIN);
     app.store
@@ -55,15 +69,7 @@ fn core(opener: Option<bool>) -> (TempDir, Arc<App>, Opened) {
             )
         })
         .unwrap();
-    let opened = Opened::default();
-    if let Some(shows) = opener {
-        let seen = opened.clone();
-        app.install_window_opener(move |path| {
-            seen.lock().unwrap().push(path);
-            std::future::ready(shows)
-        });
-    }
-    (dir, Arc::new(app), opened)
+    (dir, app)
 }
 
 async fn send(app: &Arc<App>, method: Method, uri: &str, headers: &[(&str, &str)], body: &str) -> (u16, Value) {
@@ -236,6 +242,20 @@ async fn a_core_with_no_window_says_to_open_the_request_in_the_app() {
     assert_eq!(hand_over(&app, &search()).await, refused(503, "unavailable", NO_WINDOW));
     assert_eq!(opened.lock().unwrap().len(), 1);
     assert_eq!(pending(&app).await, (200, Value::Null));
+}
+
+#[tokio::test]
+async fn a_window_opener_that_panics_frees_the_request_for_the_next_start() {
+    let (_app_dir, mut app) = bare();
+    app.install_window_opener(|path: String| async move {
+        assert!(path.is_empty(), "the shell's opener panicked");
+        true
+    });
+    let app = Arc::new(app);
+    assert_eq!(hand_over(&app, &search()).await, refused(503, "unavailable", NO_WINDOW));
+    assert_eq!(pending(&app).await, (200, Value::Null));
+    // A second start is not told to finish a connection no window ever showed.
+    assert_eq!(hand_over(&app, &search()).await, refused(503, "unavailable", NO_WINDOW));
 }
 
 #[tokio::test]

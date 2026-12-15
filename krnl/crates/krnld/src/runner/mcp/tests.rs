@@ -360,3 +360,16 @@ fn links_from_the_home_resolve_against_its_address() {
     assert_eq!(server_url(None, "http://h:1").unwrap_err().to_string(), "The server answered no link");
     assert_eq!(encode_component("up/1 ä"), "up%2F1%20%C3%A4");
 }
+
+#[tokio::test]
+async fn a_line_that_is_not_utf8_is_skipped_and_the_next_is_answered() {
+    let s = server("http://127.0.0.1:1", "chat", vec![]);
+    let input: &[u8] = b"\xff\xfe not text\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+    let (writer, mut reader) = tokio::io::duplex(64 * 1024);
+    serve_on(s, input, writer).await.unwrap();
+    let mut said = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut said).await.unwrap();
+    let answer: Value = serde_json::from_str(said.trim()).unwrap();
+    assert_eq!(answer["id"], 1);
+    assert_eq!(answer["result"], json!({}));
+}

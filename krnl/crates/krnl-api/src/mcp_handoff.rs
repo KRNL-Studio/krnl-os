@@ -357,12 +357,16 @@ async fn start(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     // The fragment carries a separate review ID so desktop navigation cannot log the browser's
     // polling capability. Finish opening or clear the slot even if the browser leaves.
+    let review_path = review.clone();
     let opened = tokio::spawn(async move {
-        let opener = app.mcp_handoff.opener.as_deref().expect("checked before reserving");
-        if matches!(
-            tokio::time::timeout(OPEN_TIMEOUT, opener(format!("/connect/mcp#review-mcp={review}"))).await,
-            Ok(true)
-        ) {
+        // In a task of its own, so an opener that panics frees the slot like one that fails,
+        // instead of leaving it taken, and every new start refused, for the request's lifetime.
+        let shell = app.clone();
+        let shown = tokio::spawn(async move {
+            let opener = shell.mcp_handoff.opener.as_deref().expect("checked before reserving");
+            tokio::time::timeout(OPEN_TIMEOUT, opener(format!("/connect/mcp#review-mcp={review_path}"))).await
+        });
+        if matches!(shown.await, Ok(Ok(true))) {
             return true;
         }
         let mut slot = app.mcp_handoff.slot().await;

@@ -109,18 +109,10 @@ pub(crate) fn archive_many_for(
     targets: Vec<Archivable>,
     archived: bool,
 ) -> AppResult<Value> {
-    let mut by_id: Vec<Archivable> = Vec::new();
-    for t in targets {
-        match by_id.iter_mut().find(|x| x.id() == t.id()) {
-            Some(x) => *x = t,
-            None => by_id.push(t),
-        }
-    }
+    let by_id = super::many::last_of_each(targets, Archivable::id);
     let ids: Vec<String> = by_id.iter().map(|t| t.id().to_owned()).collect();
-    each_once(&ids, "things", |id| {
-        let t = by_id.iter().find(|t| t.id() == id).expect("each id is a target's");
-        archive_one(ctx, w, me, t, archived)
-    })
+    let target: std::collections::HashMap<&str, &Archivable> = by_id.iter().map(|t| (t.id(), t)).collect();
+    each_once(&ids, "things", |id| archive_one(ctx, w, me, target[id], archived))
 }
 
 #[derive(Deserialize)]

@@ -370,3 +370,23 @@ fn a_key_reaches_a_newcomer_admitted_before_it_was_made() {
     let rep = send(&a, &newcomer);
     assert_eq!(issue(&newcomer, &id).unwrap()["title"], "under the new key", "{rep:?}");
 }
+
+#[test]
+fn a_logged_change_whose_value_does_not_read_is_refused_not_sealed_as_a_clear() {
+    let a = owner("unreadable-value");
+    let b = join_direct(&a, Role::Member, "unreadable-peer");
+    let id = a.store.write(|w| w.insert(Table::Issues, obj(json!({"title": "keep me"})))).unwrap();
+    send(&a, &b);
+    a.store
+        .write(|w| {
+            w.patch(Table::Issues, &id, obj(json!({"title": "newer"})))?;
+            w.conn().execute("update ops set value = '{ damaged' where seq = (select max(seq) from ops)", [])?;
+            Ok(())
+        })
+        .unwrap();
+    // Sealed as no value, every peer would clear the title.
+    let err = a.seal_new().expect_err("a change whose value does not read is not sealed");
+    assert!(format!("{err:#}").contains("Conversion error"), "{err:#}");
+    b.receive(&a.pack_for(&b.hello().unwrap()).unwrap()).unwrap();
+    assert_eq!(issue(&b, &id).unwrap()["title"], "keep me");
+}
