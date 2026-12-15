@@ -155,11 +155,10 @@ fn export_zip(w: &World, who: &Identity, ws: &str, files: &[(&str, &[u8])]) -> (
 
 fn import_into(w: &World, who: &Identity, bytes: Vec<u8>) -> AppResult<Value> {
     let ctx = Ctx::new(&w.app, who);
-    w.app.store.write(|t| import(&ctx, t, bytes, LOCAL_LIMITS).map_err(anyhow::Error::from)).map_err(|e| {
-        match e.downcast() {
-            Ok(app) => app,
-            Err(e) => AppError::Internal(e),
-        }
+    let export = read_export(bytes, LOCAL_LIMITS)?;
+    w.app.store.write(|t| import(&ctx, t, export).map_err(anyhow::Error::from)).map_err(|e| match e.downcast() {
+        Ok(app) => app,
+        Err(e) => AppError::Internal(e),
     })
 }
 
@@ -608,9 +607,10 @@ fn the_tables_are_counted_as_read_against_the_limit() {
     let (a, b) = (rows(30), rows(30));
     let bytes =
         zip_of(&[("tables/workspaces.json", workspaces.as_str()), ("tables/a.json", &a), ("tables/b.json", &b)]);
-    let limit = (workspaces.len() + a.len() + b.len()) as u64;
+    let tables = (workspaces.len() + a.len() + b.len()) as u64;
+    let limit = Limits { tables, ..LOCAL_LIMITS };
     assert!(read_export(bytes.clone(), limit).is_ok());
-    let error = read_export(bytes, limit - 1).err().unwrap().to_string();
+    let error = read_export(bytes, Limits { tables: tables - 1, ..LOCAL_LIMITS }).err().unwrap().to_string();
     assert!(error.contains("too much to import here"), "{error}");
 
     // A ZIP that says each table is one byte but unpacks to more is refused, however high the limit: the
@@ -619,6 +619,25 @@ fn the_tables_are_counted_as_read_against_the_limit() {
     assert!(read_export(bytes.clone(), limit).is_ok());
     let error = read_export(declare_sizes(bytes, 1), limit).err().unwrap().to_string();
     assert!(error.contains("could not be read"), "{error}");
+}
+
+#[test]
+fn the_values_the_tables_hold_are_counted_against_the_limit() {
+    // Few bytes, many values: parsed, each `{}` takes far more room than its two bytes of text.
+    let ws = new_id(Table::Workspaces);
+    let workspaces = json!([{ "_id": ws, "name": "Small" }]).to_string();
+    let rows = format!("[{}]", vec!["{}"; 1000].join(","));
+    let bytes = zip_of(&[("tables/workspaces.json", workspaces.as_str()), ("tables/docs.json", &rows)]);
+    let values = values_in(&workspaces) + values_in(&rows);
+    assert!(values >= 1000, "{values}");
+    assert!(read_export(bytes.clone(), Limits { values, ..LOCAL_LIMITS }).is_ok());
+    let error = read_export(bytes, Limits { values: values - 1, ..LOCAL_LIMITS }).err().unwrap().to_string();
+    assert!(error.contains("too many to import here"), "{error}");
+
+    // Brackets and commas inside strings are text, not values.
+    assert_eq!(values_in(r#"[{"a":"[,{,\"[,"}]"#), 2);
+    // A hosted core parses at most a few million values, whatever the bytes allow.
+    const { assert!(HOSTED_LIMITS.values <= 4 * 1024 * 1024) };
 }
 
 fn zip_of_deflated(files: &[(&str, &str)]) -> Vec<u8> {
