@@ -20,6 +20,13 @@ const elsewhere = [
   '//evil.example',
   'https://evil.example',
   '/%E3%80%80/evil.example',
+  // Dot segments: the URL parser tidies each of these to //evil.example.
+  '/.//evil.example',
+  '/..//evil.example',
+  '/x/..//evil.example',
+  '/%2e%2e//evil.example',
+  '/%2e//evil.example',
+  '/.%2e//evil.example',
 ];
 
 const returnOf = (query: string) => returnPath(new URLSearchParams(query));
@@ -32,6 +39,12 @@ afterEach(() => {
 test.each(elsewhere)('return=%s goes home instead', (asked) => {
   window.history.replaceState(null, '', '/signin');
   expect(returnOf(`return=${asked}`)).toBe('/');
+});
+
+test('no return address ever starts with two slashes', () => {
+  window.history.replaceState(null, '', '/signin');
+  for (const asked of [...elsewhere, '/./x', '/a/../b', '/%2e/w/abc']) expect(returnOf(`return=${asked}`)).not.toMatch(/^\/\//);
+  expect(returnOf('return=/a/../w/abc')).toBe('/w/abc');
 });
 
 test('a path on this site comes back unchanged', () => {

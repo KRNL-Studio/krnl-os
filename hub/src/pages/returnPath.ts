@@ -9,7 +9,9 @@ export function sameSitePath(asked: string): string {
   try {
     const here = window.location.origin;
     const u = new URL(asked, here);
-    return u.origin === here ? u.pathname + u.search + u.hash : '/';
+    const path = u.pathname + u.search + u.hash;
+    // The parser drops dot segments, so `/.//evil.example` comes out as `//evil.example`: another site again.
+    return u.origin === here && !path.startsWith('//') ? path : '/';
   } catch {
     return '/';
   }

@@ -250,6 +250,15 @@ test('the return address stays on this site', () => {
     expect(safeReturn(bad)).toBe('/');
 });
 
+test('a return address with a tab, line break, backslash or other space in it goes home', () => {
+  // Each reached another site from the Location after a real Google sign-in: the browser drops the tab or line
+  // break, or reads the backslash as a slash, and is left with //evil.example.
+  for (const bad of ['/\t/evil.example', '/\n/evil.example', '/\r/evil.example', '/x/\\evil.example', '/\u3000/evil.example', ' /w/1', '/./api/auth/signout'])
+    expect(safeReturn(bad), JSON.stringify(bad)).toBe('/');
+  // Dot segments stay on this site in a Location, so a path with them is fine.
+  expect(safeReturn('/w/1/../2?x=1#y')).toBe('/w/1/../2?x=1#y');
+});
+
 test('Google and GitHub can come back to the address that finishes a hand-off to another app, and to no other under /api/', async () => {
   const resume = '/api/auth/sso/resume';
   const started = await get(`/api/auth/start?provider=google&return=${encodeURIComponent(resume)}`);

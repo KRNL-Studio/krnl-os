@@ -122,8 +122,11 @@ function sameOrigin(req: Request) {
  *  allowed but the one address that finishes a hand-off to what changed? or what's true?, spelt exactly. */
 export function safeReturn(raw: string | null) {
   if (raw === SSO_RESUME_PATH) return raw;
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\') || raw.startsWith('/api/'))
-    return '/';
+  // A browser reads a backslash as a slash and drops tabs and line breaks from a Location, so `/\tab/evil.example`
+  // would lead to another site. Any whitespace or control character is refused, wherever it is.
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || /[\\\s\u0000-\u001f\u007f]/.test(raw)) return '/';
+  const at = new URL(raw, 'https://here.invalid');
+  if (at.host !== 'here.invalid' || at.pathname.startsWith('//') || at.pathname.startsWith('/api/')) return '/';
   return raw.slice(0, 2000);
 }
 
