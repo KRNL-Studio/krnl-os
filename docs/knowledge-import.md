@@ -119,18 +119,18 @@ These are scoped document recovery archives. They omit private history, old
 revisions, unrelated boards/chats, inaccessible pages, external service
 configuration, and secrets. Concurrent edits may make export pages reflect
 different points in time. Recovery preserves original contents without redaction;
-store archives privately (created mode 0600). Large archives belong on the ROG's
-HDD under `/mnt/rog-data/Media`.
+store archives privately (created mode 0600), on a disk outside the checkout.
 
 ## Back up KRNL OS's database and prove recovery
 
 ```sh
 # Inject ATLAS_DATABASE_URL with Vault OS; do not paste it into a command.
-node hub/scripts/knowledge-backup.mjs --out /mnt/rog-data/Media/atlas/backup.dump
+node hub/scripts/knowledge-backup.mjs --out ~/krnl-backups/atlas/backup.dump
 ```
 
 An operator runs the script with `ATLAS_DATABASE_URL` in the environment. Output is
-restricted to `/mnt/rog-data/Media`, created privately, and never overwritten. Its
+restricted to the folder `ATLAS_BACKUP_DIR` names (`~/krnl-backups` when it is unset),
+created privately, and never overwritten. Its
 manifest records the dump checksum, table counts, and exact row fingerprints.
 The dump and fingerprints share one exported Postgres snapshot, so concurrent
 writes cannot make them describe different data. Fingerprints use explicit C

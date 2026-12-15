@@ -58,18 +58,18 @@ The machine-readable report is [performance-results.json](performance-results.js
 
 ## Scope
 
-These are ROG loopback measurements with a synthetic identity and the real engine, SQL and database UI. They omit WorkOS sign-in, the complete authenticated shell, Vercel and Supabase network delivery. The spec's production-from-India laptop gate remains unverified: this build brief explicitly prohibits production connections and deployment.
+These are loopback measurements on a development workstation with a synthetic identity and the real engine, SQL and database UI. They omit WorkOS sign-in, the complete authenticated shell, Vercel and Supabase network delivery. The spec's production-from-India laptop gate remains unverified: the Phase 1 build ruled out production connections and deployment.
 
 The original DOM grid missed the scroll target, so Phase 1 now uses a canvas body with typed DOM editors, accessible virtual rows, TanStack paging/navigation, and the existing resize/reorder/freeze headers. Query materialization retains only the fields used by sorting/grouping/totals, and a database-scoped GIN index supports title/text search. Bulk writes use validated transactional Postgres COPY; ID encoding remains compatible with existing Convex IDs.
 
 DDL adds the database indexes only. An earlier draft also switched `atlas.documents.id` to byte collation; it was dropped because a local insert benchmark showed no measurable gain and it would rebuild production indexes under an exclusive lock. The view query applies `collate "C"` itself.
 
 
-## Combined branch performance lane — 2026-10-09
+## Combined branch performance work, 9 October 2026
 
-Baseline supplied by Claude's quiet 20-sample run on `f3eaafe`: search **374.8 ms p95** against **300 ms**, 10,000-row CSV import **27,310 ms p95** against **15,000 ms**; all other budgets passed. The required browser fixture contains 10,000 database rows × 25 properties, plus about 210,000 history documents. A separate real-Postgres regression now checks search scope and keyset ordering against 100,000 rows across ten databases, each below the 50,000-row limit.
+Baseline from a quiet 20-sample run on `f3eaafe`: search **374.8 ms p95** against **300 ms**, 10,000-row CSV import **27,310 ms p95** against **15,000 ms**; all other budgets passed. The required browser fixture contains 10,000 database rows × 25 properties, plus about 210,000 history documents. A separate real-Postgres regression now checks search scope and keyset ordering against 100,000 rows across ten databases, each below the 50,000-row limit.
 
-The first board-coordinated diagnostic window ran from 21:27 to 21:30 UTC, after the Atlas lanes agreed and ten minutes elapsed without an objection from Vale. `--samples 2 --profile` reproduced imports of **27,236 / 26,948 ms**. This is a diagnostic run, not a substitute for the required twenty samples. The report is [performance-before-lane.json](performance-before-lane.json).
+A first diagnostic run, `--samples 2 --profile`, reproduced imports of **27,236 / 26,948 ms**. This is a diagnostic run, not a substitute for the required twenty samples. The report is [performance-before-lane.json](performance-before-lane.json).
 
 Search EXPLAIN found an order-index scan rebuilding full-text vectors for all 10,000 matches: **166.783 ms** total SQL execution, **150.577 ms** in the scan. Search already includes a database-specific lexeme in the full-text predicate; an additional scalar database predicate made the planner prefer the wrong index. Removing the redundant predicate selected the existing scoped GIN index; a diagnostic probe took **56.844 ms**. The scoped vector still enforces database membership. Hierarchy keys remain numeric arrays, root property sorts still use root values, and cursor comparisons use precisely the same native keys and ordering. Root-only hierarchy paths avoid JSONB construction/parsing; expansion checks match the existing JSONB database/parent index.
 
@@ -87,7 +87,7 @@ These changes add **no physical schema, index or collation migration**, require 
 
 ### Final quiet twenty-sample result
 
-The final run completed at **2026-10-08T23:11:39.617Z**, with profiling disabled. Claude and Vale explicitly held heavy work after polish's STOP; the board reserved this lane's window, and host one-minute load was **3.01** when the final benchmark started. No suite, lint or build overlapped browser timing. The command exited **0**. Every existing budget passes without changes.
+The final run completed at **2026-10-08T23:11:39.617Z**, with profiling disabled. Other heavy work on the machine was held for the run, and its one-minute load was **3.01** when the final benchmark started. No suite, lint or build overlapped browser timing. The command exited **0**. Every existing budget passes without changes.
 
 | Target | Before p95 (ms), `f3eaafe` | After p95 (ms) | Budget (ms) |
 | --- | ---: | ---: | ---: |
@@ -95,7 +95,7 @@ The final run completed at **2026-10-08T23:11:39.617Z**, with profiling disabled
 | CSV import, 10,000 rows | 27,310.00 | 8,913.91 | 15,000 |
 | Undo import, 10,000 rows | Not previously measured | 5,867.74 | 15,000 |
 
-The before numbers are Claude's supplied quiet twenty-sample measurements, rather than the separate two-sample diagnostic artifact. The final report retains every raw timing in [performance-after-lane.json](performance-after-lane.json).
+The before numbers are the baseline's quiet twenty-sample measurements, rather than the separate two-sample diagnostic artifact. The final report retains every raw timing in [performance-after-lane.json](performance-after-lane.json).
 
 | Action | Final p95 (ms) | Budget (ms) | Result |
 | --- | ---: | ---: | --- |
@@ -117,4 +117,4 @@ Table scroll and board drag both pass at **16.8 ms p95 per frame**. Table scroll
 
 The preceding profiled two-sample check measured import mutations at **4.0 / 4.3 s**, creation history at **0.575 / 0.671 s**, and no-op computed refresh at about **1.6 ms**. Baseline mutations took **21.9 s**, including **17.1 s** of history. Undo's archived-row SQL now uses the primary key; a separate engine probe completed all 10,000 rows in **5,199.5 ms**, including **4,176.2 ms** for the archive statement and **879.9 ms** for undo history. Logs: `/tmp/atlas-perf-final2-samples.log`, `/tmp/atlas-perf-undo-fixed.log`, `/tmp/atlas-perf-final20.log`.
 
-Final validation is green on port 54330: focused checks **8 files / 43 tests**; full suite **68 files / 477 passed / five existing systemd environment skips**, **220.75 s**, `--maxWorkers=2`; lint **0 errors / unchanged 37 warnings**; `flock /tmp/rog-bigbuild.lock npm run build` passes typecheck and both bundles. Tests cover scoped 100k search and nested keysets, batched SDK encoding and validation rollback, changed-cell upserts, later-write conflicts, legacy creation records, 10k creation undo, relation/computed refresh, template attachments and form authorship. Logs: `/tmp/atlas-perf-focused-final2.log`, `/tmp/atlas-perf-full-final3.log`, `/tmp/atlas-perf-lint-final2.log`, `/tmp/atlas-perf-build-final2.log`.
+Final validation is green on port 54330: focused checks **8 files / 43 tests**; full suite **68 files / 477 passed / five existing systemd environment skips**, **220.75 s**, `--maxWorkers=2`; lint **0 errors / unchanged 37 warnings**; `npm run build` passes typecheck and both bundles. Tests cover scoped 100k search and nested keysets, batched SDK encoding and validation rollback, changed-cell upserts, later-write conflicts, legacy creation records, 10k creation undo, relation/computed refresh, template attachments and form authorship. Logs: `/tmp/atlas-perf-focused-final2.log`, `/tmp/atlas-perf-full-final3.log`, `/tmp/atlas-perf-lint-final2.log`, `/tmp/atlas-perf-build-final2.log`.

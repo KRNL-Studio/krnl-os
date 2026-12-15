@@ -5,7 +5,7 @@
 //
 //   WHAT_CHANGED_CHECKOUT=/path/to/what-changed node .claude/skills/verify/features/releases/provision-roundtrip.mjs
 //
-// The checkout is rohit3a/what-changed at main (the provisioning route is there from PR 19) with its dependencies
+// The checkout is the what changed? repository at main (the provisioning route is there from PR 19) with its dependencies
 // installed. Run it from that checkout's directory: it uses that checkout's test harness and its TypeScript.
 // It prints one line per step and exits 1 on the first thing that is not as KRNL OS expects. See features/releases.md.
 import assert from 'node:assert/strict';

@@ -6,6 +6,7 @@ import tailwindcss from '@tailwindcss/vite';
 import { chromium } from '@playwright/test';
 import { readFile, mkdir, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
 import assert from 'node:assert/strict';
 import { jsonToConvex } from 'convex/values';
 import { fixture } from '../tests/database-browser/backend.ts';
@@ -14,7 +15,8 @@ import { benchmarkProperties } from './seed-databases.ts';
 if (!process.env.ATLAS_TEST_DATABASE_URL) throw new Error('Set ATLAS_TEST_DATABASE_URL to local test Postgres');
 const round = process.argv[2] ?? 'round-01';
 if (!/^[\w-]+$/.test(round)) throw new Error('Use a simple round folder name');
-const output = `/mnt/rog-data/Media/atlas-polish/${round}`;
+// Screenshots and the report go to ATLAS_TOUR_DIR, or a folder in the system's temporary directory.
+const output = `${process.env.ATLAS_TOUR_DIR || path.join(os.tmpdir(), 'atlas-polish')}/${round}`;
 const bundle = `${output}/app`;
 await mkdir(output, { recursive: true });
 const report = { round, shots: [], errors: [], checks: [], fixture: {} };
