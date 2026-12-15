@@ -267,6 +267,20 @@ test('copy restoration uploads bytes and remaps parents before resolving forward
   expect(result.idMap).toEqual({ parent: 'new-parent', child: 'new-child' });
 });
 
+test('restore preflight refuses a table wider than the core lays out before any page is written', async () => {
+  const cells = (colspan: number) => [1, 2].map(() => ({ type: 'tableCell', content: [], props: { colspan } }));
+  const table = (colspan: number) => [{ id: 't', type: 'table', content: { type: 'tableContent', rows: [{ cells: ['first'] }, { cells: cells(colspan) }] } }];
+  const fine = { _id: 'fine', title: 'Fine', blocks: table(500) };
+  const wide = { _id: 'wide', title: 'Wide sheet', parentId: 'fine', blocks: [{ id: 'p', type: 'paragraph', content: [], children: table(600) }] };
+  const calls: unknown[] = []; const call = async (_: string, args: any) => { calls.push(args); return { documentId: `new-${args.document._id}`, revision: 1, baseVersion: 0 }; };
+  await expect(restoreArchive(makeArchive([fine, wide]), call)).rejects.toThrow('"Wide sheet" has a table wider than 1,000 columns, so nothing was restored');
+  expect(calls).toEqual([]);
+  // A thousand columns, spans counted, and a single span past the limit (which the core refuses on its own) pass the preflight.
+  const single = { _id: 'single', title: 'Single', blocks: [{ id: 't', type: 'table', content: { type: 'tableContent', rows: [{ cells: [{ type: 'tableCell', content: [], props: { colspan: 1001 } }] }] } }] };
+  await restoreArchive(makeArchive([fine, single]), call);
+  expect(calls.length).toBe(4);
+});
+
 test('restore preflight refuses missing bytes and corruption before any mutation; dry run needs no server', async () => {
   const archive = makeArchive([{ id: 'd', attachments: [{ storageId: 'lost' }] }]);
   const calls: unknown[] = []; const call = async (...args: unknown[]) => { calls.push(args); return {}; };

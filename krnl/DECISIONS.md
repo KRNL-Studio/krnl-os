@@ -22,6 +22,25 @@ valid page, so each is now a refusal that says what is wrong, and nothing is wri
 The agent API's fallback for an action with no implementation (`Action::Unported`) is gone: every action in
 `ACTIONS` has its own arm, and a test fails if one is added without it.
 
+## 16 Dec 2026 · A stored table wider than 1,000 columns is named, not half moved
+
+Decided by the wave 2 core lead while Rohit was away, for his review. Since 11 Dec the core refuses a table
+wider than 1,000 grid columns, spans counted, when it turns blocks into a page (`krnl-docs` `document.rs`).
+The limit bounds the memory of the grid a table is laid out on and the time to place each cell, so it stays.
+Today's backend has no such limit, and the editor never checked it, so a stored page or an older archive can
+hold such a table. Where the core meets one it now refuses cleanly, before anything is written, and says
+which page and what to do:
+
+- The agent export (`knowledge_export`) refuses with "\"<title>\" has a table wider than 1,000 columns, so it
+  cannot be exported. Split the table into narrower ones, then export again". An export only reads.
+- Restoring a page from an archive (`knowledge_restore`) refuses with "... so it was not restored ..." before
+  the page is made. The device kit (`atlas-knowledge.mjs`) checks every page of an archive for such a table
+  before it restores the first one, so an archive is never left part restored for this reason.
+- Writing such a table as blocks gets "A table is wider than 1,000 columns, spans counted. Split it into
+  narrower tables". A single span past 1,000 keeps today's "Invalid table cell span".
+
+Today's backend exports and restores such pages. The page itself still opens and edits in the core.
+
 ## 16 Dec 2026 · The core's own agent API fields and actions
 
 Decided by Rohit in KOB-187 and written down here by the wave 2 core lead, so that each entry in

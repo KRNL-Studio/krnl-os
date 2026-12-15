@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use krnl_core::managed_refs::{parse_url, ManagedUrl, UNAVAILABLE_ATTACHMENT};
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};
-use krnl_docs::document::{blocks_node, document_blocks, parse_document};
+use krnl_docs::document::{blocks_node, document_blocks, is_table_too_wide, parse_document};
 use krnl_docs::knowledge::{review_date, tags, MAX_DOCUMENT_DEPTH, MAX_LINKS};
 use krnl_docs::revisions::RevisionKind;
 use krnl_store::{Doc, Read, Write};
@@ -799,6 +799,18 @@ fn guards(value: &mut Value, a: &RestoreArgs) {
         value["baseVersion"] = json!(version);
     }
 }
+/// An archive made before the core's table width limit (or by today's backend, which has none) can hold
+/// a table the core will not lay out. The refusal names the page and says what to do (DECISIONS.md,
+/// 16 Dec 2026). The kit checks a whole archive for such tables before it restores any page.
+fn not_restorable(d: &Value, error: AppError) -> AppError {
+    if !is_table_too_wide(&error) {
+        return error;
+    }
+    let title = text(d, "title").filter(|t| !t.trim().is_empty()).unwrap_or("Untitled");
+    bad(format!(
+        "\"{title}\" has a table wider than 1,000 columns, so it was not restored. Split the table into narrower ones where the archive came from, export again and restore the new archive"
+    ))
+}
 #[cfg(test)]
 type CommitHook = Box<dyn FnOnce(&ActionCtx)>;
 #[cfg(test)]
@@ -814,7 +826,8 @@ pub(crate) fn call(ctx: &ActionCtx, value: Value) -> AppResult<Value> {
     } else {
         json!({ "markdown": d.get("markdown") })
     };
-    let prepared = prepare_document(input)?;
+    // Before anything of this page is written: a refusal here leaves it as it was.
+    let prepared = prepare_document(input).map_err(|error| not_restorable(d, error))?;
     let content = prepared
         .get("content")
         .and_then(Value::as_str)

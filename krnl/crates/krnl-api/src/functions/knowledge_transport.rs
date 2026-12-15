@@ -7,7 +7,7 @@
 use std::sync::OnceLock;
 
 use krnl_core::{AppError, AppResult, Table};
-use krnl_docs::document::{blocks_node, document_markdown};
+use krnl_docs::document::{blocks_node, document_markdown, is_table_too_wide};
 use krnl_docs::revisions::{revision_content, RevisionKind};
 use krnl_store::{Doc, Index, Read, Write};
 use regex::Regex;
@@ -482,6 +482,19 @@ fn import_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResu
     Ok(result)
 }
 
+/// A page stored before the core's table width limit (or by today's backend, which has none) can hold
+/// a table the export cannot write as blocks. The export reads only, so refusing it leaves nothing
+/// behind; the refusal names the page and says what to do (DECISIONS.md, 16 Dec 2026).
+fn not_exportable(doc: &Value, error: AppError) -> AppError {
+    if !is_table_too_wide(&error) {
+        return error;
+    }
+    let title = doc["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or("Untitled");
+    bad(format!(
+        "\"{title}\" has a table wider than 1,000 columns, so it cannot be exported. Split the table into narrower ones, then export again"
+    ))
+}
+
 // TS: hub/convex/knowledgeTransport.ts:368-392 knowledge_export.
 fn export_call(ctx: &ActionCtx, req: &Request, c: &Context) -> AppResult<Value> {
     let auth = caller(req, &c.me);
@@ -506,7 +519,8 @@ fn export_call(ctx: &ActionCtx, req: &Request, c: &Context) -> AppResult<Value> 
         let mut doc = e["doc"].clone();
         doc["id"] = e["doc"]["_id"].clone();
         doc["documentId"] = e["doc"]["_id"].clone();
-        doc["markdown"] = json!(document_markdown(&blocks_node(&blocks)?)?);
+        let node = blocks_node(&blocks).map_err(|error| not_exportable(&e["doc"], error))?;
+        doc["markdown"] = json!(document_markdown(&node)?);
         doc["blocks"] = blocks;
         doc["revision"] = e["revision"].clone();
         doc["baseVersion"] = e["baseVersion"].clone();

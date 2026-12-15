@@ -100,8 +100,20 @@ fn inline_content(value: &Value, links: bool) -> AppResult<()> {
     Ok(())
 }
 
-/// The most grid columns a table may take, spans counted: as many as it may give widths for.
+/// The most grid columns a table may take, spans counted: as many as it may give widths for. The
+/// editor lays a table out on a grid as wide as its widest row, and finding each cell's place on it
+/// costs a scan of the row, so this bounds both the grid's memory and the time to lay it out.
 pub(crate) const MAX_TABLE_COLUMNS: u64 = 1000;
+
+/// The refusal for a table wider than `MAX_TABLE_COLUMNS`. A page stored before the limit (or by
+/// today's backend, which has none) can hold such a table, so callers that move a stored page name it
+/// with `is_table_too_wide` and say which page it is.
+pub const TABLE_TOO_WIDE: &str = "A table is wider than 1,000 columns, spans counted. Split it into narrower tables";
+
+/// Whether `e` is the refusal for a table wider than `MAX_TABLE_COLUMNS`.
+pub fn is_table_too_wide(e: &AppError) -> bool {
+    matches!(e, AppError::App { code: "bad_request", message } if message == TABLE_TOO_WIDE)
+}
 
 /// TS: lib/document.ts tableContent. Rust also refuses a row wider than `MAX_TABLE_COLUMNS`.
 fn table_content(value: &Value) -> AppResult<()> {
@@ -152,9 +164,13 @@ fn table_content(value: &Value) -> AppResult<()> {
         let mut row_width = 0;
         for cell in row_cells {
             let colspan = cell.get("props").and_then(|p| p.get("colspan")).and_then(Value::as_u64).unwrap_or(1);
+            if colspan > MAX_TABLE_COLUMNS {
+                // One span past the limit is today's own refusal, made with its message below.
+                break;
+            }
             row_width += colspan.max(1);
             if row_width > MAX_TABLE_COLUMNS {
-                return fail("Invalid table cell span");
+                return fail(TABLE_TOO_WIDE);
             }
         }
         for cell in row_cells {
@@ -552,8 +568,11 @@ mod tests {
         let mut rows = vec![json!({ "cells": [spanned(1000), spanned(1000)] })];
         rows.extend((0..600).map(|_| json!({ "cells": ["x"] })));
         let e = blocks_node(&table(rows)).unwrap_err();
-        assert_eq!(e.to_string(), "Invalid table cell span");
+        assert!(is_table_too_wide(&e), "{e}");
         let e = blocks_node(&table(vec![json!({ "cells": [spanned(999), "a", "b"] })])).unwrap_err();
+        assert!(is_table_too_wide(&e), "{e}");
+        // A single span past 1000 is today's own refusal, not this one.
+        let e = blocks_node(&table(vec![json!({ "cells": [spanned(1001)] })])).unwrap_err();
         assert_eq!(e.to_string(), "Invalid table cell span");
         // A thousand columns, spans counted, is still a table.
         blocks_node(&table(vec![json!({ "cells": [spanned(998), "a", "b"] })])).unwrap();

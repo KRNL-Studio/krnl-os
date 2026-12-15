@@ -271,11 +271,34 @@ export async function exportArchive(call, options = {}) {
   const archive = makeArchive(documents, { files, source: options.source }); validateArchive(archive); return archive;
 }
 
+/** The most grid columns a table may take, spans counted, as the core lays tables out (krnl-docs
+ *  MAX_TABLE_COLUMNS). An archive made before that limit, or by the legacy backend, can hold a wider one. */
+const MAX_TABLE_COLUMNS = 1000;
+function wideTable(blocks) {
+  for (const block of Array.isArray(blocks) ? blocks : []) {
+    for (const row of block?.type === 'table' && Array.isArray(block.content?.rows) ? block.content.rows : []) {
+      let width = 0;
+      for (const cell of Array.isArray(row?.cells) ? row.cells : []) {
+        const span = cell && typeof cell === 'object' ? cell.props?.colspan : undefined;
+        // One span past the limit is refused on its own, with its own message.
+        if (Number.isSafeInteger(span) && span > MAX_TABLE_COLUMNS) break;
+        width += Number.isSafeInteger(span) && span > 1 ? span : 1;
+        if (width > MAX_TABLE_COLUMNS) return true;
+      }
+    }
+    if (wideTable(block?.children)) return true;
+  }
+  return false;
+}
+
 export async function restoreArchive(archive, call, options = {}) {
   const documents = validateArchive(archive);
   const refs = references(documents);
   if (options.dryRun) return { documents: documents.length, attachments: archive.files?.length || 0, coverage: archive.coverage || { attachments: 'references' } };
   if (refs.size && !archive.coverage?.managedAttachmentsComplete) throw new Error('Archive is missing attachment bytes. Export --include-files before restoring documents with attachments');
+  // The core refuses such a page, so check every page before the first is written.
+  const wide = documents.find(d => wideTable(d.blocks));
+  if (wide) throw new Error(`"${wide.title || 'Untitled'}" has a table wider than 1,000 columns, so nothing was restored. Split the table into narrower ones where the archive came from, export again and restore the new archive`);
   const storageMap = {};
   if (archive.files?.length && !options.upload) throw new Error('Attachment restore requires the authenticated upload service');
   const pending = new Map(documents.map(d => [idOf(d), d])), restored = new Map();
