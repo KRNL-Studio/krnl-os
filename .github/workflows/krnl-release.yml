@@ -40,6 +40,7 @@ on:
       - 'krnl/tools/smoke.mjs'
       - 'krnl/tools/update-test.sh'
       - 'krnl/tools/verify-linux-deletion-packages.sh'
+      - 'krnl/tools/verify-linux-krnld-packages.sh'
       - '!krnl/crates/krnl-desktop/**/tests/**'
       - '!krnl/crates/krnl-desktop/**/tests.rs'
       - '!krnl/crates/krnl-desktop/**/*_test.rs'
@@ -196,6 +197,16 @@ jobs:
       - name: Build the connectors sidecar
         working-directory: packages/connectors
         run: npm ci && npm run build
+      # The app runs agents on this computer with krnld, which it looks for beside its own executable
+      # (krnl-desktop local_runner.rs). Tauri puts an externalBin there, named for the target, and only a
+      # build given tauri.krnld.conf.json takes it, so a development build without krnld still builds.
+      - name: Build krnld for the app
+        if: github.event_name != 'pull_request'
+        run: |
+          cargo build --release --locked -p krnld
+          triple=$(rustc -vV | sed -n 's/^host: //p')
+          mkdir -p crates/krnl-desktop/binaries
+          cp target/release/krnld "crates/krnl-desktop/binaries/krnld-$triple"
       # The update packages are the .deb and the AppImage themselves. Their signatures, by this
       # runner's own key, are left out: the sign job signs the packages again with the release key.
       - name: Build the .deb and the AppImage
@@ -210,7 +221,7 @@ jobs:
           npx --yes "$TAURI_CLI" signer generate --ci -f -p '' -w "$RUNNER_TEMP/build-only.key" > /dev/null
           for try in 1 2 3; do
             if TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build-only.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
-              npx --yes "$TAURI_CLI" build --ci --bundles deb,appimage --config "$UPDATER" -- --locked; then
+              npx --yes "$TAURI_CLI" build --ci --bundles deb,appimage --config "$UPDATER" --config tauri.krnld.conf.json -- --locked; then
               exit 0
             fi
             echo "::warning::Bundling failed on try $try of 3"
@@ -220,6 +231,11 @@ jobs:
       - name: Check the Linux deletion policy payloads
         if: github.event_name != 'pull_request'
         run: bash tools/verify-linux-deletion-packages.sh target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage
+      - name: Check krnld is in both packages, beside the app
+        if: github.event_name != 'pull_request'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: bash tools/verify-linux-krnld-packages.sh target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage
       - name: Collect the Linux packages
         if: github.event_name != 'pull_request'
         run: |
@@ -323,6 +339,15 @@ jobs:
       - name: Build the connectors sidecar
         working-directory: packages/connectors
         run: npm ci && npm run build
+      # krnld for both halves, joined into one universal program, as Tauri names a universal
+      # app's externalBin. It ends up in Contents/MacOS beside the app (see the Linux job).
+      - name: Build krnld for the app, for Apple silicon and Intel
+        run: |
+          cargo build --release --locked -p krnld --target aarch64-apple-darwin
+          cargo build --release --locked -p krnld --target x86_64-apple-darwin
+          mkdir -p crates/krnl-desktop/binaries
+          lipo -create -output crates/krnl-desktop/binaries/krnld-universal-apple-darwin \
+            target/aarch64-apple-darwin/release/krnld target/x86_64-apple-darwin/release/krnld
       # One app holding both builds, so one download works on any Mac, and its update package (the
       # .app as a .app.tar.gz), made with this runner's own key as on Linux and signed again by the
       # sign job.
@@ -332,7 +357,7 @@ jobs:
           df -Pk . | awk 'NR == 2 { exit ($4 < 30 * 1024 * 1024) }' || { echo "The Mac needs at least 30 GiB free before building"; exit 1; }
           npx --yes "$TAURI_CLI" signer generate --ci -f -p '' -w "$RUNNER_TEMP/build-only.key" > /dev/null
           TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build-only.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
-            npx --yes "$TAURI_CLI" build --ci --target universal-apple-darwin --bundles app,dmg --config "$UPDATER" -- --locked
+            npx --yes "$TAURI_CLI" build --ci --target universal-apple-darwin --bundles app,dmg --config "$UPDATER" --config tauri.krnld.conf.json -- --locked
       - name: Collect the Mac packages
         run: |
           mkdir -p "$RUNNER_TEMP/mac-packages"/{dmg,macos}
@@ -516,8 +541,11 @@ jobs:
           hdiutil detach "$RUNNER_TEMP/built-dmg"
           trap - EXIT
           app="$RUNNER_TEMP/stage/$name"
-          # The bundle contains one executable. Sign the app with the hardened runtime and a
-          # secure timestamp, then verify all of its contents before submitting it to Apple.
+          # The bundle holds two executables: the app and krnld beside it. Notarisation refuses an app
+          # with an unsigned program inside, and signing the app does not sign what it holds, so krnld is
+          # signed first. Both with the hardened runtime and a secure timestamp, then all of the app's
+          # contents verified before it goes to Apple.
+          codesign --force --options runtime --timestamp --keychain "$KC" --sign "$IDENTITY" "$app/Contents/MacOS/krnld"
           codesign --force --options runtime --timestamp --keychain "$KC" --sign "$IDENTITY" "$app"
           codesign --verify --deep --strict --verbose=2 "$app"
           if [ "$RELEASE" = true ]; then
@@ -688,6 +716,14 @@ jobs:
           lipo -verify_arch arm64 "$bin"
           lipo -verify_arch x86_64 "$bin"
           echo "checking as $(uname -m); the app holds: $(lipo -archs "$bin")"
+          # krnld beside it holds both halves too, and is the app's own version.
+          krnld="$app/Contents/MacOS/krnld"
+          lipo -verify_arch arm64 "$krnld"
+          lipo -verify_arch x86_64 "$krnld"
+          want="krnld $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          said=$("$krnld" version)
+          [ "$said" = "$want" ] || { echo "krnld says \"$said\", the app is \"$want\""; exit 1; }
+          echo "$said, beside the app"
           # Check both architectures of every Mach-O shipped in the app.
           while IFS= read -r -d '' shipped; do
             kind=$(file -b "$shipped")
