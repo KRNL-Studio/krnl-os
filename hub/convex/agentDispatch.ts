@@ -6,7 +6,8 @@ import { limiter } from './agentLimits';
 import { REVOKED_CONNECTION } from './lib/access';
 import { SESSION, validSessionId } from './lib/sessionRoute';
 import { isDocsTool } from './lib/whatsTrue';
-import { createTools, unknownApiArguments, unknownArgumentsError } from '../public/agent/atlas-tools.mjs';
+import { createTools, unknownApiArguments } from '../public/agent/atlas-tools.mjs';
+import { coreOnlyToolError, legacyArgumentsError, legacyTools } from '../shared/coreOnlyTools';
 
 export const AGENT_STATUS: Record<string, number> = {
   bad_request: 400,
@@ -18,8 +19,9 @@ export const AGENT_STATUS: Record<string, number> = {
   timeout: 504,
 };
 
-/** The tool behind each action, so a call over HTTP is held to the arguments its tool takes, as one over MCP is. */
-const TOOL_OF = new Map(createTools().map((t) => [t.action, t]));
+/** The tool behind each action, so a call over HTTP is held to the arguments its tool takes, as one over MCP is.
+ *  Only what this backend does: never a tool or argument that only the Rust core has (shared/coreOnlyTools.ts). */
+const TOOL_OF = new Map(legacyTools(createTools()).map((t) => [t.action, t]));
 
 // The GitHub tools that ask GitHub itself, so they run as an action (github.ts, KOB-140).
 const GITHUB = ['github_repos', 'github_link', 'github_import_issues'];
@@ -63,11 +65,14 @@ export const dispatch = internalAction({
       if (grantTokenHash !== undefined && !(await ctx.runQuery(internal.mcpOAuth.agentGrant, { grantTokenHash, keyTokenHash: tokenHash }))) {
         return { error: { code: 'forbidden', message: REVOKED_CONNECTION }, status: 403 };
       }
+      // A tool only the Rust core has is refused by name, not as an unknown action.
+      const coreOnly = coreOnlyToolError(action);
+      if (coreOnly) return { error: { code: 'bad_request', message: coreOnly }, status: 400 };
       // A misspelt field is refused before anything is done, never ignored (KOB-69): `archive: true` used to rename
       // a board and leave it unarchived.
       const tool = TOOL_OF.get(action);
       const unknown = tool && args && typeof args === 'object' && !Array.isArray(args) ? unknownApiArguments(tool, args) : [];
-      if (tool && unknown.length) return { error: { code: 'bad_request', message: unknownArgumentsError(tool, unknown) }, status: 400 };
+      if (tool && unknown.length) return { error: { code: 'bad_request', message: legacyArgumentsError(tool, unknown) }, status: 400 };
       if (session && !validSessionId(session.id)) return { error: { code: 'bad_request', message: 'session.id must be the CLI’s own session id' }, status: 400 };
       // Asked only once the call is within its limits, so a limited call runs nothing at all.
       const readOnlyRefusal = async (): Promise<Reply | null> =>
