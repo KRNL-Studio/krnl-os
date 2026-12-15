@@ -89,8 +89,42 @@ test('one failed file stops the other file workers before they fetch or save mor
   const reportsAtStop = progress.length;
   // Any fetch still open comes back after the export said it stopped.
   hold.forEach((go) => go());
-  await new Promise((r) => setTimeout(r, 10));
+  // Let every settled fetch run on through its saves and reports, if anything still would.
+  for (let i = 0; i < 50; i++) await Promise.resolve();
   expect(fetched).toHaveLength(3);
   expect(saves).toBe(savesAtStop);
   expect(progress).toHaveLength(reportsAtStop);
+});
+
+test('a Cancel while the file links are read fetches and saves no file', async () => {
+  const staging = stagedRun(4);
+  const fetched: string[] = [];
+  let saves = 0;
+  const save = staging.save.bind(staging);
+  staging.save = async (run, chunks) => {
+    saves++;
+    return save(run, chunks);
+  };
+  const cancel = new AbortController();
+  const running = runExport(
+    target,
+    {
+      // The person cancels while the links query is still on its way.
+      query: async (ref, args) => {
+        cancel.abort();
+        return links(ref, args);
+      },
+      staging,
+      paceMs: 0,
+      sleep: async () => {},
+      fetchFile: async (url) => {
+        fetched.push(url);
+        return new Blob(['bytes']);
+      },
+    },
+    cancel.signal,
+  );
+  await expect(running).rejects.toThrow();
+  expect(fetched).toEqual([]);
+  expect(saves).toBe(0);
 });

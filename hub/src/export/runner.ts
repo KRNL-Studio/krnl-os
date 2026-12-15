@@ -367,6 +367,8 @@ export async function runExport(
       const groupStop = new AbortController();
       const stop = () => groupStop.abort();
       signal.addEventListener('abort', stop, { once: true });
+      // A Cancel while the links were read has already fired: the listener above will not hear it.
+      if (signal.aborted) stop();
       let failure: { error: unknown } | null = null;
       const worker = async () => {
         try {
