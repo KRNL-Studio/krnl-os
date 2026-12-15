@@ -4,6 +4,24 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 16 Dec 2026 · Data fixes the TypeScript backend does not have
+
+Fixed in the core by the 11 Dec bug fixes (merge train E), with the TypeScript backend left as it is because
+it is legacy (AGENTS.md). Decided by the train's lead while Rohit was away, for his review. Each answers
+differently from `main` only on data that `main` mishandles:
+
+- Folders and views whose `order` is missing sort after those that have one, where the TypeScript sort leaves
+  them wherever its comparison happens to. A new folder, and the folders a removed one leaves behind, take
+  orders past the largest one there, not after the last sibling (`functions/folders.rs` `next_order`).
+- A board too deeply nested to read is found by its name in search, and its text is left out, where the
+  TypeScript search fails as a whole (`knowledge/search.rs`).
+- A copy of database rows that is refused part way (a parent gone, too many files, the storage limit) leaves
+  nothing behind, where the TypeScript keeps the rows it had copied (`database_row_copies.rs`).
+- The stale-issue digest finds yesterday's digest however full the owner's inbox is, where the TypeScript gives
+  up after their 500 oldest open items (`issue_aging.rs`).
+- An issue numbered past what JSON holds exactly is left out when the next issue number is chosen
+  (`krnl-store/src/numbers.rs`).
+
 ## 11 Dec 2026 · A hosted core's deep health check reads its own configuration
 
 Before os.krnl.studio moves onto `krnl-serve`, `/api/health?deep=1` on a hosted core lists the problems in

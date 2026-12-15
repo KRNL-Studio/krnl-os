@@ -361,10 +361,13 @@ impl Write<'_> {
     }
 
     fn shared_number_floor(&self, project: &str) -> Result<i64> {
+        // As in `number_floor`, a number past what JSON holds is left out rather than refusing every issue.
         let moved: Option<f64> = self
             .conn
-            .prepare_cached("select max(doc ->> '$.number') from issueMoves where doc ->> '$.projectId' = ?1")?
-            .query_row([project], |r| r.get(0))?;
+            .prepare_cached(
+                "select max(doc ->> '$.number') from issueMoves where doc ->> '$.projectId' = ?1 and doc ->> '$.number' <= ?2",
+            )?
+            .query_row(rusqlite::params![project, MAX_NUMBER], |r| r.get(0))?;
         Ok(self.number_floor(project)?.max(moved.map_or(0, |h| h.floor() as i64).saturating_add(1)))
     }
 

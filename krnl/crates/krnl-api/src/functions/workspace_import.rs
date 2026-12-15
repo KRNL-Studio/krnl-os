@@ -63,12 +63,14 @@ pub(crate) struct Limits {
     /// ten or more times the room of its text when it is mostly small values, as `[0,0,0]` or `[{},{}]`
     /// is, so the bytes alone do not bound the memory an import takes.
     pub values: u64,
+    /// A server's limits: it has the room of a small machine, where the desktop app has far more.
+    pub server: bool,
 }
 
 pub(crate) const LOCAL_LIMITS: Limits =
-    Limits { body: 512 * 1024 * 1024, tables: 1024 * 1024 * 1024, values: 64 * 1024 * 1024 };
+    Limits { body: 512 * 1024 * 1024, tables: 1024 * 1024 * 1024, values: 64 * 1024 * 1024, server: false };
 pub(crate) const HOSTED_LIMITS: Limits =
-    Limits { body: 256 * 1024 * 1024, tables: 128 * 1024 * 1024, values: 2 * 1024 * 1024 };
+    Limits { body: 256 * 1024 * 1024, tables: 128 * 1024 * 1024, values: 2 * 1024 * 1024, server: true };
 
 /// One import at a time on a core: each holds its export and its parsed tables in memory, so two at once
 /// would hold twice as much, and they would only wait on the write lock in turn anyway.
@@ -224,9 +226,8 @@ fn read_export(bytes: Vec<u8>, limits: Limits) -> AppResult<Export> {
                 .map_err(|_| bad(format!("{name} in this export could not be read.")))?;
             left = left.checked_sub(text.len() as u64).ok_or_else(too_large)?;
             values_left = values_left.checked_sub(values_in(&text)).ok_or_else(|| {
-                // A server has the room of a small machine. The desktop app has far more, and can move the
-                // workspace to the server once it is in.
-                let elsewhere = if limits.values < LOCAL_LIMITS.values {
+                // The desktop app can move the workspace to the server once it is in.
+                let elsewhere = if limits.server {
                     " Import it in the KRNL OS desktop app, which can hold more, and move it here from there."
                 } else {
                     ""
