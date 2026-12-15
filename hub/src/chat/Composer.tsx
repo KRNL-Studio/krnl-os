@@ -202,7 +202,8 @@ export const Composer = forwardRef<
   };
 
   const listId = useId();
-  // The list is a combobox popup on the box: a screen reader hears the person or agent the arrow keys move to.
+  // The list is the box's popup: a screen reader hears the person or agent the arrow keys move to. The box keeps its
+  // own role (a textarea may take no other), so it is still the message box, not a combo box, when no list is open.
   const listOpen = !!query && matches.length > 0;
   const optionId = (i: number) => `${listId}-opt-${i}`;
 
@@ -322,9 +323,7 @@ export const Composer = forwardRef<
         disabled={disabled}
         rows={1}
         aria-label={label ?? placeholder}
-        role="combobox"
         aria-autocomplete="list"
-        aria-expanded={listOpen}
         aria-controls={listOpen ? listId : undefined}
         aria-activedescendant={listOpen ? optionId(active) : undefined}
         className={cn(

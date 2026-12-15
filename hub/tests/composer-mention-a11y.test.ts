@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-// The @mention list is the chat box's combobox popup: arrow keys move an active option that a screen reader
+// The @mention list is the chat box's popup: arrow keys move an active option that a screen reader
 // is told about through aria-activedescendant.
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -47,15 +47,15 @@ const type = (area: HTMLTextAreaElement, value: string) =>
 test('the mention list is announced as the box’s popup, and the active option follows the arrow keys', async () => {
   await act(async () => root.render(createElement(Composer, { placeholder: 'Message', onSend: async () => {} })));
   const area = host.querySelector('textarea')!;
-  expect(area.getAttribute('role')).toBe('combobox');
-  expect(area.getAttribute('aria-expanded')).toBe('false');
+  // Still the message box: a textarea may take no role, and the chat and comment boxes are found by it.
+  expect(area.hasAttribute('role')).toBe(false);
+  expect(area.getAttribute('aria-autocomplete')).toBe('list');
   expect(area.hasAttribute('aria-controls')).toBe(false);
 
   await type(area, '@');
   const options = [...host.querySelectorAll<HTMLElement>('[role="option"]')];
   expect(options).toHaveLength(2);
   expect(options[0]!.textContent).toContain('Asha');
-  expect(area.getAttribute('aria-expanded')).toBe('true');
   expect(area.getAttribute('aria-controls')).toBe(host.querySelector('[role="listbox"]')!.id);
   expect(area.getAttribute('aria-activedescendant')).toBe(options[0]!.id);
   expect(options.every((o) => o.tabIndex === -1)).toBe(true);
@@ -68,7 +68,6 @@ test('the mention list is announced as the box’s popup, and the active option 
 
   // No matches: no popup to point at.
   await type(area, '@zzz');
-  expect(area.getAttribute('aria-expanded')).toBe('false');
   expect(area.hasAttribute('aria-controls')).toBe(false);
   expect(area.hasAttribute('aria-activedescendant')).toBe(false);
 });
