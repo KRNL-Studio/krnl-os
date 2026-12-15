@@ -11,13 +11,14 @@ Decided by the wave 2 core lead while Rohit was away, for his review. The core h
 valid page, so each is now a refusal that says what is wrong, and nothing is written:
 
 - A page whose content would not read back the same once stored (for example a mark on the document root,
-  which passes `check_document` but cannot be held by the Yjs fragment) is refused with `bad_request`
-  "This page has content that cannot be saved as written" (`functions/doc_content.rs`). Today's backend
-  stores it and silently loses the difference on the next read.
+  which passes `check_document`) is refused with `bad_request` "This page has content that cannot be saved as
+  written" (`functions/doc_content.rs`). Today's backend stores a page as ProseMirror JSON and keeps such a
+  mark. The core stores a page as Yjs data, whose root fragment cannot hold one.
 - A document block that is a bare string with a character outside the Basic Multilingual Plane (an emoji, say)
-  is refused with `bad_request` "A block must be an object" when mention names are filled in
-  (`functions/doc_mentions.rs`). Today's backend spreads the string into lone surrogates, which JSON in the
-  core cannot hold. A string block without such characters still answers as today's does.
+  is refused with `bad_request` "A block that is text cannot hold characters outside the Basic Multilingual
+  Plane" when mention names are filled in (`functions/doc_mentions.rs`). Today's backend spreads the string
+  into lone surrogates, which JSON in the core cannot hold. A string block without such characters still
+  answers as today's does.
 
 The agent API's fallback for an action with no implementation (`Action::Unported`) is gone: every action in
 `ACTIONS` has its own arm, and a test fails if one is added without it.
@@ -43,9 +44,11 @@ Today's backend exports and restores such pages. The page itself still opens and
 
 ## 16 Dec 2026 · The core's own agent API fields and actions
 
-Decided by Rohit in KOB-187 and written down here by the wave 2 core lead, so that each entry in
-`tools/side-by-side/gate/known.json` points at a decision. Each is additive: a caller that does not use it
-sees today's answers.
+Written down here by the wave 2 core lead, so that each entry in `tools/side-by-side/gate/known.json` points
+at a decision. The Intelligent UI actions, `schemaHash` and `expect` are the KOB-187 work that `known.json`
+names. `schema_hash` and `dedupe_key` came with the connectors integration (commits `ad98ecedf`, `7a434cf4c`
+and `fd2730cb5`). The doorbell actions have their own entry (3 Dec). Each is additive: a caller that does not
+use it gets today's behaviour, though `db_schema` always carries the extra field.
 
 - `db_schema` answers with `schemaHash`, a hash of the database's properties. `db_rows_update` takes it back as
   `schema_hash` and refuses the update with `conflict` if a property was added, removed or changed since, so an

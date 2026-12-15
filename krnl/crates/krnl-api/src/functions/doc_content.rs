@@ -475,8 +475,8 @@ fn insert(
     };
     let update = ydoc.write(doc, &mut mapping);
     // For example, a mark on the document root passes check_document, but the root is a Yjs
-    // fragment. Today's backend stores such a page and loses the difference on the next read; the
-    // core refuses it before anything is written (DECISIONS.md, 16 Dec 2026).
+    // fragment. Today's backend stores ProseMirror JSON and keeps such a mark; the core cannot, so
+    // it refuses the page before anything is written (DECISIONS.md, 16 Dec 2026).
     if !reads_back(&ydoc, doc) {
         return Err(not_storable());
     }
@@ -494,7 +494,7 @@ fn insert(
 }
 
 /// The refusal for a page that would not read back as it was sent.
-pub(crate) fn not_storable() -> AppError {
+fn not_storable() -> AppError {
     AppError::app("bad_request", "This page has content that cannot be saved as written")
 }
 

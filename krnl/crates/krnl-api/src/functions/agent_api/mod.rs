@@ -93,6 +93,7 @@ enum Action {
 }
 
 /// TS `Object.keys(ACTIONS)`, in its order, for the refusal that lists them.
+#[rustfmt::skip]
 const ACTIONS: [&str; 132] = [
     "db_list", "db_create", "db_templates", "db_forms", "db_schema", "db_query", "db_update", "db_rows_add",
     "db_rows_duplicate", "db_rows_update", "db_row_move", "db_row_page", "db_property_add", "db_property_update",

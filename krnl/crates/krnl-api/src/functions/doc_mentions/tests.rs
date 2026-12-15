@@ -423,7 +423,7 @@ fn malformed_null_blocks_fail_and_string_spreads_that_need_lone_surrogates_are_r
                 })
                 .unwrap();
         let named = matches!(&error, krnl_core::AppError::App { code: "bad_request", message }
-            if message == "A block must be an object");
+            if message == super::TEXT_BLOCK_OUTSIDE_BMP);
         assert_eq!(named, refused, "{error}");
     }
 }
