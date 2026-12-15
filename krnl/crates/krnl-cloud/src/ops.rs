@@ -39,7 +39,7 @@ impl Config {
             .filter(|token| !token.is_empty())
             .map(|token| Sha256::digest(token.as_bytes()).into());
         let backup = backup::Bucket::read(&get)?;
-        Ok(Self { token_hash, backup, alerting: alerts::Alerting::read(&get) })
+        Ok(Self { token_hash, backup, alerting: alerts::Alerting::read(&get)? })
     }
 }
 
@@ -78,6 +78,7 @@ impl Operations {
                 backup_configured: self.backup_configured,
                 latest_backup: self.latest_backup.clone(),
                 telemetry: self.telemetry.clone(),
+                started_at: now(),
             };
             tokio::runtime::Handle::try_current()
                 .context("KRNL Cloud operator alerts require a Tokio runtime")?

@@ -429,13 +429,19 @@ Ages and Unix timestamps are in seconds.
 | `control_db_backup_stale` | Operations backup is configured and the newest verified control backup is more than 30 minutes old or missing. |
 
 Set `KRNL_CLOUD_ALERT_EMAIL` to an operator address to have these alerts emailed through Resend,
-which also needs `KRNL_CLOUD_RESEND_API_KEY`. The control plane checks every minute. It sends one
-email when the list of alerts changes, a reminder every 24 hours while the same list stays open,
-and one when the last alert clears. It records what it sent in the control database, so a restart
-neither repeats a notice nor misses one. A send that Resend refuses is retried on the next check
-with the same idempotency key. Without the address, or without Resend, nothing is emailed and the
-alerts stay readable from the route above and `ops-status`. Usage alerts depend on telemetry, so
-`volume_high` is emailed only while workspaces report it.
+which also needs `KRNL_CLOUD_RESEND_API_KEY`. An address that is not one, or one without the Resend
+key, stops the service at start. The control plane checks every minute. It sends one email when
+the list of alerts changes, a reminder every 24 hours while the same list stays open, and one when
+the last alert clears. Emails go at most once every 15 minutes: a change inside that time waits,
+and the next email has the list as it is then, so an alert that comes and goes cannot flood the
+mailbox. It records what it sent in the control database, so a restart does not send the same list
+again. Live telemetry is held in memory only, so after a start it waits 15 minutes before its first
+check, to let workspaces report again. A workspace that has not reported by then can still add or
+drop an alert. A send that Resend refuses is retried on the next check with the same idempotency
+key. Each line names the alert and the workspace's slug and ID, never a name, an email address or
+workspace content. Without the address nothing is emailed, and the alerts stay readable from the
+route above and `ops-status`. Usage alerts depend on telemetry, so `volume_high` is emailed only
+while workspaces report it.
 
 ### Control database backup and restore drill
 

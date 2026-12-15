@@ -23,18 +23,40 @@ fn a_notice_goes_when_the_list_changes_each_day_it_stays_and_when_it_clears() {
     // Nothing before and nothing now: quiet, including on a fresh database.
     assert_eq!(decide(None, &none, NOW), None);
     assert_eq!(decide(Some((&none, NOW - 10 * REMIND_AFTER_SECS)), &none, NOW), None);
-    // New alerts are sent at once.
+    // New alerts are sent at once, unless the last email went out less than the gap ago.
     assert_eq!(decide(None, &one, NOW), Some(Notice::Raised(one.clone())));
-    assert_eq!(decide(Some((&none, NOW - 60)), &one, NOW), Some(Notice::Raised(one.clone())));
+    assert_eq!(decide(Some((&none, NOW - MIN_GAP_SECS)), &one, NOW), Some(Notice::Raised(one.clone())));
+    assert_eq!(decide(Some((&none, NOW - MIN_GAP_SECS + 1)), &one, NOW), None);
     // The same list stays quiet for a day, then gets a reminder.
     assert_eq!(decide(Some((&one, NOW - 60)), &one, NOW), None);
     assert_eq!(decide(Some((&one, NOW - REMIND_AFTER_SECS + 1)), &one, NOW), None);
     assert_eq!(decide(Some((&one, NOW - REMIND_AFTER_SECS)), &one, NOW), Some(Notice::Reminder(one.clone())));
     // Any change to the list is news, growing or shrinking.
-    assert_eq!(decide(Some((&one, NOW - 60)), &two, NOW), Some(Notice::Raised(two.clone())));
-    assert_eq!(decide(Some((&two, NOW - 60)), &one, NOW), Some(Notice::Raised(one.clone())));
+    assert_eq!(decide(Some((&one, NOW - MIN_GAP_SECS)), &two, NOW), Some(Notice::Raised(two.clone())));
+    assert_eq!(decide(Some((&two, NOW - MIN_GAP_SECS)), &one, NOW), Some(Notice::Raised(one.clone())));
     // The last one clearing is news too.
-    assert_eq!(decide(Some((&two, NOW - 60)), &none, NOW), Some(Notice::Cleared));
+    assert_eq!(decide(Some((&two, NOW - MIN_GAP_SECS)), &none, NOW), Some(Notice::Cleared));
+}
+
+#[test]
+fn an_alert_that_flaps_sends_at_most_one_email_per_gap() {
+    let none: Vec<String> = Vec::new();
+    let one = lines(&["volume_high on alice (ws)"]);
+    // Raised, then cleared and raised again within the gap: nothing more is sent.
+    assert_eq!(decide(Some((&one, NOW - 60)), &none, NOW), None);
+    assert_eq!(decide(Some((&one, NOW - 60)), &one, NOW), None);
+    // An hour of flapping every minute gives at most one email per gap.
+    let mut sent: (Vec<String>, i64) = (one.clone(), NOW);
+    let mut emails = 0;
+    for minute in 1..=60 {
+        let now = NOW + minute * 60;
+        let current = if minute % 2 == 0 { one.clone() } else { none.clone() };
+        if decide(Some((&sent.0, sent.1)), &current, now).is_some() {
+            emails += 1;
+            sent = (current, now);
+        }
+    }
+    assert!(emails <= 60 * 60 / MIN_GAP_SECS, "{emails} emails in an hour");
 }
 
 #[test]
@@ -46,11 +68,15 @@ fn alerts_need_an_address_and_resend() {
             _ => None,
         }
     };
-    assert!(Alerting::read(settings(None, Some(KEY))).is_none());
-    assert!(Alerting::read(settings(Some("  "), Some(KEY))).is_none());
-    assert!(Alerting::read(settings(Some("not an address"), Some(KEY))).is_none());
-    assert!(Alerting::read(settings(Some(TO), None)).is_none());
-    let alerting = Alerting::read(settings(Some(" Ops@Example.test "), Some(KEY))).unwrap();
+    // Unset or blank is off.
+    assert!(Alerting::read(settings(None, Some(KEY))).unwrap().is_none());
+    assert!(Alerting::read(settings(Some("  "), Some(KEY))).unwrap().is_none());
+    // Set but unusable stops the start, rather than leaving alerts off quietly.
+    let error = Alerting::read(settings(Some("not an address"), Some(KEY))).err().unwrap();
+    assert!(error.to_string().contains("KRNL_CLOUD_ALERT_EMAIL"), "{error:#}");
+    let error = Alerting::read(settings(Some(TO), None)).err().unwrap();
+    assert!(error.to_string().contains("KRNL_CLOUD_RESEND_API_KEY"), "{error:#}");
+    let alerting = Alerting::read(settings(Some(" Ops@Example.test "), Some(KEY))).unwrap().unwrap();
     assert_eq!(alerting.to, crate::invites::normalise_email(TO).unwrap());
 }
 
@@ -111,7 +137,12 @@ fn db() -> (tempfile::TempDir, ControlDb) {
 }
 
 fn evidence() -> Evidence {
-    Evidence { backup_configured: true, latest_backup: Arc::default(), telemetry: Arc::default() }
+    Evidence {
+        backup_configured: true,
+        latest_backup: Arc::default(),
+        telemetry: Arc::default(),
+        started_at: NOW - SETTLE_SECS,
+    }
 }
 
 fn recorded(db: &ControlDb) -> Option<(String, i64)> {
@@ -166,11 +197,14 @@ async fn the_operator_hears_once_when_alerts_start_and_once_when_they_clear() {
     let mut idle = metrics::WorkspaceTelemetry::default();
     idle.writer_active = Some(false);
     evidence.telemetry.write().unwrap().insert("ws".into(), idle);
-    assert_eq!(tick(&db, &evidence, &alerting, later + 60).await.unwrap(), Some(Notice::Cleared));
+    // Not until the gap since the reminder has passed.
+    assert_eq!(tick(&db, &evidence, &alerting, later + 60).await.unwrap(), None);
+    let cleared = later + MIN_GAP_SECS;
+    assert_eq!(tick(&db, &evidence, &alerting, cleared).await.unwrap(), Some(Notice::Cleared));
     assert_eq!(received.lock().unwrap()[2].1["subject"], "KRNL Cloud: operator alerts cleared");
-    assert_eq!(tick(&db, &evidence, &alerting, later + 120).await.unwrap(), None);
+    assert_eq!(tick(&db, &evidence, &alerting, cleared + 60).await.unwrap(), None);
     assert_eq!(received.lock().unwrap().len(), 3);
-    assert_eq!(recorded(&db), Some((String::new(), later + 60)));
+    assert_eq!(recorded(&db), Some((String::new(), cleared)));
     server.abort();
 }
 
@@ -199,4 +233,20 @@ async fn a_refused_send_is_retried_with_the_same_key_and_recorded_only_once_acce
 fn a_new_database_has_no_notice_recorded() {
     let (_dir, db) = db();
     assert_eq!(db.with_connection(|conn| read_previous(conn)).unwrap(), None);
+}
+
+#[tokio::test]
+async fn nothing_is_sent_until_the_start_has_settled() {
+    let (_dir, db) = db();
+    let (sender, received, server) = resend(Vec::new()).await;
+    let alerting = Alerting::for_test(TO, sender);
+    // Just started: the control database backup is stale, but telemetry may not have come back yet.
+    let evidence = Evidence { started_at: NOW, ..evidence() };
+    assert_eq!(tick(&db, &evidence, &alerting, NOW + 60).await.unwrap(), None);
+    assert_eq!(tick(&db, &evidence, &alerting, NOW + SETTLE_SECS - 1).await.unwrap(), None);
+    assert!(received.lock().unwrap().is_empty());
+    assert_eq!(recorded(&db), None);
+    let sent = tick(&db, &evidence, &alerting, NOW + SETTLE_SECS).await.unwrap();
+    assert_eq!(sent, Some(Notice::Raised(lines(&["control_db_backup_stale"]))));
+    server.abort();
 }

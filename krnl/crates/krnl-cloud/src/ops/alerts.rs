@@ -1,12 +1,14 @@
 //! Operator alerts by email: the alerts `GET /api/operator/ops` reports, sent to one address when the
-//! list changes, again each day while it stays the same, and once more when it clears.
+//! list changes, again each day while it stays the same, and once more when it clears. Changes are
+//! sent at most once every `MIN_GAP_SECS`, so an alert that flaps cannot flood the mailbox, and nothing
+//! is sent for `SETTLE_SECS` after a start, so workspaces can report the telemetry a restart forgot.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use krnl_store::rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
@@ -16,6 +18,11 @@ use crate::email::{send_operator, Resend};
 
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 pub(super) const REMIND_AFTER_SECS: i64 = 24 * 60 * 60;
+/// The least time between two emails. A change inside it waits, and the email then has the latest list.
+pub(super) const MIN_GAP_SECS: i64 = 15 * 60;
+/// How long after a start before the first check. Live telemetry is held in memory only, so until
+/// workspaces report again the list would lose their alerts or gain ones their reports had ruled out.
+pub(super) const SETTLE_SECS: i64 = 15 * 60;
 
 pub(crate) struct Alerting {
     to: String,
@@ -23,21 +30,21 @@ pub(crate) struct Alerting {
 }
 
 impl Alerting {
-    pub(super) fn read(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        let to = get("KRNL_CLOUD_ALERT_EMAIL")?;
+    /// Off when `KRNL_CLOUD_ALERT_EMAIL` is unset or blank. Set but unusable stops the start, so an
+    /// operator never believes alerts are on when they are not.
+    pub(super) fn read(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
+        let Some(to) = get("KRNL_CLOUD_ALERT_EMAIL") else { return Ok(None) };
         let to = to.trim();
         if to.is_empty() {
-            return None;
+            return Ok(None);
         }
         let Some(to) = crate::invites::normalise_email(to) else {
-            tracing::warn!("operator alerts are off because KRNL_CLOUD_ALERT_EMAIL is not an email address");
-            return None;
+            bail!("KRNL_CLOUD_ALERT_EMAIL is not an email address");
         };
         let Some(sender) = Resend::read(&get) else {
-            tracing::warn!("operator alerts are off until Resend is configured");
-            return None;
+            bail!("KRNL_CLOUD_ALERT_EMAIL needs KRNL_CLOUD_RESEND_API_KEY to send through Resend");
         };
-        Some(Self { to, sender })
+        Ok(Some(Self { to, sender }))
     }
 
     #[cfg(test)]
@@ -52,6 +59,8 @@ pub(super) struct Evidence {
     pub backup_configured: bool,
     pub latest_backup: Arc<AtomicI64>,
     pub telemetry: Arc<RwLock<HashMap<String, metrics::WorkspaceTelemetry>>>,
+    /// When this process started, in Unix seconds.
+    pub started_at: i64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -94,6 +103,9 @@ impl Notice {
 pub(super) fn decide(previous: Option<(&[String], i64)>, current: &[String], now: i64) -> Option<Notice> {
     let (sent, sent_at) = previous.unwrap_or((&[], 0));
     if sent != current {
+        if previous.is_some() && now.saturating_sub(sent_at) < MIN_GAP_SECS {
+            return None;
+        }
         return Some(if current.is_empty() { Notice::Cleared } else { Notice::Raised(current.to_vec()) });
     }
     (!current.is_empty() && now.saturating_sub(sent_at) >= REMIND_AFTER_SECS)
@@ -112,6 +124,9 @@ fn read_previous(conn: &Connection) -> Result<Option<(Vec<String>, i64)>> {
 /// One check: read the alerts, send a notice if one is due, and record it once Resend accepts it.
 /// The answer is the notice sent, if any.
 pub(super) async fn tick(db: &ControlDb, evidence: &Evidence, alerting: &Alerting, now: i64) -> Result<Option<Notice>> {
+    if now.saturating_sub(evidence.started_at) < SETTLE_SECS {
+        return Ok(None);
+    }
     let evidence = evidence.clone();
     let (previous, current) = db
         .run(move |conn| {
@@ -146,7 +161,7 @@ pub(super) async fn tick(db: &ControlDb, evidence: &Evidence, alerting: &Alertin
 
 pub(super) async fn run(db: ControlDb, evidence: Evidence, alerting: Alerting) {
     loop {
-        // Wait first, so a restart does not race the backup worker's first upload into a stale alert.
+        // Wait first. `tick` itself stays quiet until the start has settled.
         tokio::time::sleep(CHECK_EVERY).await;
         if let Err(error) = tick(&db, &evidence, &alerting, crate::now()).await {
             tracing::warn!("operator alert check failed: {error:#}");
