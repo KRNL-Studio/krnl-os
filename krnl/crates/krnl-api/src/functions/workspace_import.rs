@@ -224,7 +224,17 @@ fn read_export(bytes: Vec<u8>, limits: Limits) -> AppResult<Export> {
                 .map_err(|_| bad(format!("{name} in this export could not be read.")))?;
             left = left.checked_sub(text.len() as u64).ok_or_else(too_large)?;
             values_left = values_left.checked_sub(values_in(&text)).ok_or_else(|| {
-                bad(format!("This export's tables hold more than {} values, too many to import here.", limits.values))
+                // A server has the room of a small machine. The desktop app has far more, and can move the
+                // workspace to the server once it is in.
+                let elsewhere = if limits.values < LOCAL_LIMITS.values {
+                    " Import it in the KRNL OS desktop app, which can hold more, and move it here from there."
+                } else {
+                    ""
+                };
+                bad(format!(
+                    "This export's tables hold more than {} values, too many to import here.{elsewhere}",
+                    limits.values
+                ))
             })?;
             let rows: Vec<Value> = serde_json::from_str(&text)
                 .map_err(|_| bad(format!("{name} in this export is not a list of rows.")))?;

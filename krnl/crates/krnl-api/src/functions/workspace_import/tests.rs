@@ -633,6 +633,12 @@ fn the_values_the_tables_hold_are_counted_against_the_limit() {
     assert!(read_export(bytes.clone(), Limits { values, ..LOCAL_LIMITS }).is_ok());
     let error = read_export(bytes, Limits { values: values - 1, ..LOCAL_LIMITS }).err().unwrap().to_string();
     assert!(error.contains("too many to import here"), "{error}");
+    assert!(!error.contains("desktop app"), "{error}");
+    // A server's refusal says where the export can go instead.
+    let small = HOSTED_LIMITS.values.min(values - 1);
+    let bytes = zip_of(&[("tables/workspaces.json", workspaces.as_str()), ("tables/docs.json", &rows)]);
+    let error = read_export(bytes, Limits { values: small, ..HOSTED_LIMITS }).err().unwrap().to_string();
+    assert!(error.contains("desktop app"), "{error}");
 
     // Brackets and commas inside strings are text, not values.
     assert_eq!(values_in(r#"[{"a":"[,{,\"[,"}]"#), 2);
