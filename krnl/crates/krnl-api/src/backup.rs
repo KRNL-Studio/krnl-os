@@ -809,7 +809,17 @@ pub fn prune(client: &S3Client, retain: usize) -> Result<usize> {
     let mut checked = 0;
     let mut cutoff = None;
     for object in marked.iter().filter(|object| object.ends_with(V2_SUFFIX)) {
-        let info = read_marker(client, object)?;
+        // A damaged marker is not a recovery point, and it must not stop every later prune (the
+        // backup that just finished would then fail each time). An error that says nothing about
+        // the marker (the store did not answer) still stops pruning, as nothing is known yet.
+        let info = match read_marker(client, object) {
+            Ok(info) => info,
+            Err(e) if e.is::<BackupMismatch>() => {
+                tracing::warn!("[backup] {object} is not counted as a recovery point: {e:#}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if info.format == 2
             && info.recovery_checks == RECOVERY_CHECKS
             && sizes.get(object.as_str()) == Some(&info.bytes)
