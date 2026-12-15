@@ -482,17 +482,27 @@ fn import_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResu
     Ok(result)
 }
 
-/// A page stored before the core's table width limit (or by today's backend, which has none) can hold
-/// a table the export cannot write as blocks. The export reads only, so refusing it leaves nothing
-/// behind; the refusal names the page and says what to do (DECISIONS.md, 16 Dec 2026).
-fn not_exportable(doc: &Value, error: AppError) -> AppError {
-    if !is_table_too_wide(&error) {
+/// The Markdown of an exported page's blocks. A page stored before the core's table width limit (or by
+/// today's backend, which has none) can hold a table the core will not lay out as a page; its Markdown
+/// is made from its blocks directly, as a revision's is, so the export still holds it whole
+/// (DECISIONS.md, 16 Dec 2026).
+fn export_markdown(blocks: &Value) -> AppResult<String> {
+    match blocks_node(blocks) {
+        Ok(node) => document_markdown(&node),
+        Err(error) if is_table_too_wide(&error) => {
+            Ok(krnl_docs::blocknote::blocks_to_markdown(blocks.as_array().map(Vec::as_slice).unwrap_or_default()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A revision too wide to lay out as a page cannot be restored as it is, and cannot be edited either.
+fn historic_refusal(historic: bool, error: AppError) -> AppError {
+    if !historic || !is_table_too_wide(&error) {
         return error;
     }
-    let title = doc["title"].as_str().filter(|t| !t.trim().is_empty()).unwrap_or("Untitled");
-    bad(format!(
-        "\"{title}\" has a table wider than 1,000 columns, so it cannot be exported. Split the table into narrower ones, then export again"
-    ))
+    bad("This revision has a table wider than 1,000 columns, so it cannot be restored as it is. Copy what you \
+         need from it into the page instead")
 }
 
 // TS: hub/convex/knowledgeTransport.ts:368-392 knowledge_export.
@@ -519,8 +529,7 @@ fn export_call(ctx: &ActionCtx, req: &Request, c: &Context) -> AppResult<Value> 
         let mut doc = e["doc"].clone();
         doc["id"] = e["doc"]["_id"].clone();
         doc["documentId"] = e["doc"]["_id"].clone();
-        let node = blocks_node(&blocks).map_err(|error| not_exportable(&e["doc"], error))?;
-        doc["markdown"] = json!(document_markdown(&node)?);
+        doc["markdown"] = json!(export_markdown(&blocks)?);
         doc["blocks"] = blocks;
         doc["revision"] = e["revision"].clone();
         doc["baseVersion"] = e["baseVersion"].clone();
@@ -655,8 +664,9 @@ fn write_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResul
             content["markdown"] = json!(without_title_heading(markdown, title));
         }
     }
+    let historic = c.historic.is_some();
     let Some(doc) = &c.doc else {
-        let prepared = prepare_document(content)?;
+        let prepared = prepare_document(content).map_err(|error| historic_refusal(historic, error))?;
         #[cfg(test)]
         if let Some(hook) = BEFORE_CREATE.with(|h| h.borrow_mut().take()) {
             hook(ctx);
@@ -681,7 +691,8 @@ fn write_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResul
         content["kind"] = json!("restore");
         content["restoredFrom"] = h.get("revision").cloned().unwrap_or(Value::Null);
     }
-    Ok(written(id, &write_document(ctx, content)?, false))
+    let wrote = write_document(ctx, content).map_err(|error| historic_refusal(historic, error))?;
+    Ok(written(id, &wrote, false))
 }
 
 /// TS: hub/convex/knowledgeTransport.ts:169-249 context, restore branch (no current page required).

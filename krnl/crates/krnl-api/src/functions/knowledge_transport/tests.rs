@@ -2172,7 +2172,7 @@ fn wide_table(width: u64) -> krnl_docs::pm::model::Node {
 }
 
 #[test]
-fn a_stored_table_too_wide_to_export_is_named_and_restoring_one_writes_nothing() {
+fn a_stored_table_too_wide_to_lay_out_exports_whole_and_restoring_it_writes_nothing() {
     let f = Fx::new("wide-table-export");
     let page = f.create("Wide sheet", "Before");
     let id = page["id"].as_str().unwrap();
@@ -2184,37 +2184,60 @@ fn a_stored_table_too_wide_to_export_is_named_and_restoring_one_writes_nothing()
             Ok(())
         })
         .unwrap();
-    // The page still reads: only turning it into blocks for another place is refused.
+    // The page still reads, and the export holds it whole: its blocks as stored, its Markdown made
+    // from them without laying the table out.
     assert_eq!(f.read(&page["id"])["id"], page["id"]);
-    let message = "\"Wide sheet\" has a table wider than 1,000 columns, so it cannot be exported. Split the table \
-                   into narrower ones, then export again";
-    refusal(f.call("knowledge_export", json!({ "project": f.project })), 400, "bad_request", message);
+    let exported = result(f.call("knowledge_export", json!({ "project": f.project })));
+    let doc = exported["documents"].as_array().unwrap().iter().find(|d| d["_id"] == page["id"]).unwrap().clone();
+    let rows = &doc["blocks"][0]["content"]["rows"];
+    assert_eq!(rows[1]["cells"][0]["props"]["colspan"], 600, "{doc}");
+    assert!(doc["markdown"].as_str().unwrap().contains("atlas-block"), "{doc}");
 
-    // An archive made before the limit holds the same table as blocks. Restoring it is refused before
-    // the page is made, so no half restored page is left behind.
+    // Restoring it is refused before the page is made, so no half restored page is left behind.
     let docs = |f: &Fx| -> i64 {
         let sql = format!("select count(*) from {}", Table::Docs.name());
         f.w.app.store.read(|r| Ok(r.conn().query_row(&sql, [], |row| row.get(0))?)).unwrap()
     };
     let before = docs(&f);
+    let page_before = f.read(&page["id"]);
+    let mut archived = doc.clone();
+    archived["_id"] = json!("archivedWide");
+    archived["title"] = json!("Old wide sheet");
+    let message = "\"Old wide sheet\" has a table wider than 1,000 columns, so it was not restored. Split the table \
+                   into narrower ones where the archive came from, export again and restore the new archive";
+    // Before the page is made (content), and before anything of an existing page changes (links, or
+    // an update of the page itself).
+    let id_map = json!({ "archivedWide": page["id"] });
+    let mut update = archived.clone();
+    update["_id"] = page["id"].clone();
+    for a in [
+        json!({ "document": archived, "mode": "copy", "phase": "content" }),
+        json!({ "document": archived, "mode": "copy", "phase": "links", "idMap": id_map }),
+        json!({ "document": update, "mode": "update", "phase": "content" }),
+    ] {
+        let message = message.replace("Old wide sheet", a["document"]["title"].as_str().unwrap());
+        refusal(f.call("knowledge_restore", a), 400, "bad_request", &message);
+    }
+    assert_eq!(docs(&f), before);
+    assert_eq!(f.read(&page["id"]), page_before);
+    // An old revision holding such a table says what to do instead, and leaves the page as it is.
+    f.w.put(Table::DocRevisions, json!({ "docId": page["id"], "workspaceId": f.s.ws, "revision": 90, "blocks": doc["blocks"], "createdBy": f.s.owner, "createdAt": now_ms() }));
+    refusal(
+        f.call("doc_restore", json!({ "id": page["id"], "revision": 90, "expectedRevision": page_before["revision"] })),
+        400,
+        "bad_request",
+        "This revision has a table wider than 1,000 columns, so it cannot be restored as it is. Copy what you need \
+         from it into the page instead",
+    );
+    assert_eq!(f.read(&page["id"]), page_before);
+    // A thousand columns, spans counted, still restores.
     let cells = |n: u64| -> Vec<Value> {
         (0..2).map(|_| json!({ "type": "tableCell", "content": [], "props": { "colspan": n } })).collect()
     };
-    let archived = json!({ "_id": "archivedWide", "title": "Old wide sheet", "blocks": [{ "id": "t", "type": "table",
-        "content": { "type": "tableContent", "rows": [{ "cells": ["first"] }, { "cells": cells(600) }] } }] });
-    let message = "\"Old wide sheet\" has a table wider than 1,000 columns, so it was not restored. Split the table \
-                   into narrower ones where the archive came from, export again and restore the new archive";
-    refusal(
-        f.call("knowledge_restore", json!({ "document": archived, "mode": "copy", "phase": "content" })),
-        400,
-        "bad_request",
-        message,
-    );
-    assert_eq!(docs(&f), before);
-    // A thousand columns, spans counted, still restores.
-    let mut narrow = archived.clone();
-    narrow["blocks"][0]["content"]["rows"][1]["cells"] = json!(cells(500));
-    let restored = result(f.call("knowledge_restore", json!({ "document": narrow, "mode": "copy", "phase": "content" })));
+    let narrow = json!({ "_id": "archivedNarrow", "title": "Narrow sheet", "blocks": [{ "id": "t", "type": "table",
+        "content": { "type": "tableContent", "rows": [{ "cells": ["first"] }, { "cells": cells(500) }] } }] });
+    let restored =
+        result(f.call("knowledge_restore", json!({ "document": narrow, "mode": "copy", "phase": "content" })));
     assert!(restored["documentId"].is_string());
     assert_eq!(docs(&f), before + 1);
 }

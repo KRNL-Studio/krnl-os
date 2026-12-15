@@ -440,6 +440,24 @@ fn write_page(w: &Write, id: &str, ws: &str, blocks: Option<Value>, markdown: &s
     Ok(())
 }
 
+/// A page exported before the core's table width limit (or by today's backend, which has none) can hold
+/// a table the core will not lay out, in its blocks and in its Markdown's `atlas-block` fence. The import
+/// is one write, so refusing it leaves nothing behind; the refusal names the page and says what to do
+/// (DECISIONS.md, 16 Dec 2026).
+fn not_importable(title: &str, error: AppError) -> AppError {
+    if !krnl_docs::document::is_table_too_wide(&error) {
+        return error;
+    }
+    let title = if title.trim().is_empty() { "Untitled" } else { title };
+    AppError::app(
+        "bad_request",
+        format!(
+            "\"{title}\" has a table wider than 1,000 columns, so nothing was imported. Split the table into \
+             narrower ones, export again and import the new file"
+        ),
+    )
+}
+
 /// Imports `export` (`read_export`) as a new workspace of the caller. Returns its id, its name and what
 /// came in and what stayed out.
 fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
@@ -612,10 +630,12 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
             doc
         };
         let id = &map[&old];
-        let page = (table == "docs").then(|| (doc.get("blocks").cloned(), str_of(&doc, "markdown").to_owned()));
+        let page = (table == "docs").then(|| {
+            (doc.get("blocks").cloned(), str_of(&doc, "markdown").to_owned(), str_of(&doc, "title").to_owned())
+        });
         w.insert_fresh(t, id, created, doc)?;
-        if let Some((blocks, markdown)) = page {
-            write_page(w, id, &ws, blocks, &markdown)?;
+        if let Some((blocks, markdown, title)) = page {
+            write_page(w, id, &ws, blocks, &markdown).map_err(|error| not_importable(&title, error))?;
         }
         *report.imported.entry(table.to_owned()).or_default() += 1;
     }

@@ -240,7 +240,7 @@ fn occupancy_grid(rows: &[Vec<Value>]) -> PmResult<(Grid, Vec<Vec<usize>>)> {
         width = width.max(w);
     }
     if width as u64 > crate::document::MAX_TABLE_COLUMNS {
-        return fail("Invalid table cell span");
+        return fail(crate::document::TABLE_TOO_WIDE);
     }
     let mut grid: Vec<Vec<Option<(usize, usize)>>> = vec![vec![None; width]; height];
     let mut starts: Vec<Vec<usize>> = rows.iter().map(|cells| Vec::with_capacity(cells.len())).collect();

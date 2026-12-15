@@ -806,7 +806,8 @@ fn not_restorable(d: &Value, error: AppError) -> AppError {
     if !is_table_too_wide(&error) {
         return error;
     }
-    let title = text(d, "title").filter(|t| !t.trim().is_empty()).unwrap_or("Untitled");
+    // `archive` has checked that the page has a title.
+    let title = text(d, "title").unwrap_or_default();
     bad(format!(
         "\"{title}\" has a table wider than 1,000 columns, so it was not restored. Split the table into narrower ones where the archive came from, export again and restore the new archive"
     ))

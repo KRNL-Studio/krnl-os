@@ -29,18 +29,27 @@ Decided by the wave 2 core lead while Rohit was away, for his review. Since 11 D
 wider than 1,000 grid columns, spans counted, when it turns blocks into a page (`krnl-docs` `document.rs`).
 The limit bounds the memory of the grid a table is laid out on and the time to place each cell, so it stays.
 Today's backend has no such limit, and the editor never checked it, so a stored page or an older archive can
-hold such a table. Where the core meets one it now refuses cleanly, before anything is written, and says
-which page and what to do:
+hold such a table. What the core does with one now:
 
-- The agent export (`knowledge_export`) refuses with "\"<title>\" has a table wider than 1,000 columns, so it
-  cannot be exported. Split the table into narrower ones, then export again". An export only reads.
-- Restoring a page from an archive (`knowledge_restore`) refuses with "... so it was not restored ..." before
-  the page is made. The device kit (`atlas-knowledge.mjs`) checks every page of an archive for such a table
-  before it restores the first one, so an archive is never left part restored for this reason.
+- The agent export (`knowledge_export`) succeeds. It builds the page's Markdown straight from its blocks,
+  where the table goes whole into an `atlas-block` fence, so nothing is lost and nothing is written.
+- Restoring a page from an archive (`knowledge_restore`) refuses with "\"<title>\" has a table wider than
+  1,000 columns, so it was not restored. Split the table into narrower ones where the archive came from,
+  export again and restore the new archive", before the page is made or changed.
+- The device kit (`hub/public/agent/atlas-knowledge.mjs`) checks every page of an archive, blocks or the
+  `atlas-block` fences of a Markdown-only page, before it restores the first one. So an archive is never
+  left part restored for this reason. The kit says "... so nothing was restored ...".
+- A workspace import (`workspace_import`) names the page and imports nothing: it already runs in one write.
+- Restoring an old revision of a page (`doc_restore`) says "This revision has a table wider than 1,000
+  columns, so it cannot be restored as it is. Copy what you need from it into the page instead".
 - Writing such a table as blocks gets "A table is wider than 1,000 columns, spans counted. Split it into
-  narrower tables". A single span past 1,000 keeps today's "Invalid table cell span".
+  narrower tables". Today's own checks run first and keep their messages, so a single span past 1,000 still
+  gets "Invalid table cell span", as today's backend says.
 
-Today's backend exports and restores such pages. The page itself still opens and edits in the core.
+The page itself still opens and edits in the core. Today's backend restores such pages. The kit is served
+by whichever backend serves the hub, so a hub built from this tree refuses such an archive even against
+today's backend. That is deliberate: os.krnl.studio serves its own deployed kit until the cutover, and an
+archive the kit lets through must restore into the core after it.
 
 ## 16 Dec 2026 · The core's own agent API fields and actions
 

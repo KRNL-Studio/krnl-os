@@ -275,10 +275,15 @@ test('restore preflight refuses a table wider than the core lays out before any 
   const calls: unknown[] = []; const call = async (_: string, args: any) => { calls.push(args); return { documentId: `new-${args.document._id}`, revision: 1, baseVersion: 0 }; };
   await expect(restoreArchive(makeArchive([fine, wide]), call)).rejects.toThrow('"Wide sheet" has a table wider than 1,000 columns, so nothing was restored');
   expect(calls).toEqual([]);
+  // A page kept only as Markdown carries such a table in an atlas-block fence, indented under a list item here.
+  const fenced = (colspan: number) => `- Item\n\n  \`\`\`\`atlas-block\n  ${JSON.stringify(table(colspan)[0])}\n  \`\`\`\`\n`;
+  const markdownOnly = { _id: 'md', title: 'Markdown sheet', markdown: fenced(600) };
+  await expect(restoreArchive(makeArchive([fine, markdownOnly]), call)).rejects.toThrow('"Markdown sheet" has a table wider than 1,000 columns, so nothing was restored');
+  expect(calls).toEqual([]);
   // A thousand columns, spans counted, and a single span past the limit (which the core refuses on its own) pass the preflight.
   const single = { _id: 'single', title: 'Single', blocks: [{ id: 't', type: 'table', content: { type: 'tableContent', rows: [{ cells: [{ type: 'tableCell', content: [], props: { colspan: 1001 } }] }] } }] };
-  await restoreArchive(makeArchive([fine, single]), call);
-  expect(calls.length).toBe(4);
+  await restoreArchive(makeArchive([fine, single, { _id: 'narrow', title: 'Narrow', markdown: fenced(500) }]), call);
+  expect(calls.length).toBe(6);
 });
 
 test('restore preflight refuses missing bytes and corruption before any mutation; dry run needs no server', async () => {

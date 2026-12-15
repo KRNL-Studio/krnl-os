@@ -290,6 +290,19 @@ function wideTable(blocks) {
   }
   return false;
 }
+/** The blocks a page written only as Markdown keeps in its `atlas-block` fences, where a table that
+ *  standard Markdown cannot carry goes (krnl-docs blocknote.rs). A fence that does not parse is left to the core. */
+function fencedBlocks(markdown) {
+  const blocks = [], lines = typeof markdown === 'string' ? markdown.split('\n') : [];
+  for (let i = 0; i < lines.length; i++) {
+    const open = /^(\s*)(`{3,})atlas-block\s*$/.exec(lines[i]);
+    if (!open) continue;
+    const [, pad, fence] = open, body = [];
+    for (i++; i < lines.length && lines[i] !== pad + fence; i++) body.push(lines[i].startsWith(pad) ? lines[i].slice(pad.length) : lines[i]);
+    try { blocks.push(JSON.parse(body.join('\n'))); } catch { /* the core names a broken fence itself */ }
+  }
+  return blocks;
+}
 
 export async function restoreArchive(archive, call, options = {}) {
   const documents = validateArchive(archive);
@@ -297,7 +310,7 @@ export async function restoreArchive(archive, call, options = {}) {
   if (options.dryRun) return { documents: documents.length, attachments: archive.files?.length || 0, coverage: archive.coverage || { attachments: 'references' } };
   if (refs.size && !archive.coverage?.managedAttachmentsComplete) throw new Error('Archive is missing attachment bytes. Export --include-files before restoring documents with attachments');
   // The core refuses such a page, so check every page before the first is written.
-  const wide = documents.find(d => wideTable(d.blocks));
+  const wide = documents.find(d => wideTable(d.blocks ?? fencedBlocks(d.markdown)));
   if (wide) throw new Error(`"${wide.title || 'Untitled'}" has a table wider than 1,000 columns, so nothing was restored. Split the table into narrower ones where the archive came from, export again and restore the new archive`);
   const storageMap = {};
   if (archive.files?.length && !options.upload) throw new Error('Attachment restore requires the authenticated upload service');
