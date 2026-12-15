@@ -64,6 +64,9 @@ class HubTestGroupsTests(unittest.TestCase):
             "hub/server/handler.ts": both,
             "hub/shared/securityHeaders.ts": both,
             "packages/devmode/src/index.ts": ("legacy=true",),
+            # The screen tests in test-app start the app through the verify skill on postgres.sh's Postgres.
+            ".claude/skills/verify/atlas-verify.mjs": both,
+            ".github/ci/postgres.sh": both,
         }.items():
             with self.subTest(name=name):
                 self.write(name, "Changed\n")
