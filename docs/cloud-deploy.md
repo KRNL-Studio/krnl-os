@@ -238,10 +238,11 @@ history.
 
 ### 3. Deploy one machine
 
-The control plane does not make an empty control database on its own. Without its database it
-stops with "refusing to start: there is no control database", so a machine started on a fresh or
-unmounted volume never serves an empty control plane. On the first start only, tell it this is
-a new database:
+The control plane does not make an empty control database on its own. Without its database the
+machine starts but holds: the log says "there is no control database at /data/control.db, so
+krnl-cloud is not running", and the health check fails. So a machine started on a fresh or
+unmounted volume never serves an empty control plane, and an operator can still reach it to
+restore one. On the first start only, tell it this is a new database:
 
 ```sh
 fly secrets set --config fly.cloud.toml --stage KRNL_CLOUD_INIT=1

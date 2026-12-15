@@ -194,7 +194,8 @@ impl DatabaseConfig {
     /// Refuses a missing or empty control database unless `init` says this is the first start. A
     /// machine started on a fresh or unmounted volume would otherwise serve an empty control plane:
     /// every workspace host would answer "Workspace not found." and sign-ins would make new accounts.
-    fn check_existing(&self, init: bool) -> Result<()> {
+    /// The answer is true when `init` is set but the database is already there: the setting was left on.
+    fn check_existing(&self, init: bool) -> Result<bool> {
         let new = krnl_keys::database_is_new(&self.path)?;
         ensure!(
             !new || init,
@@ -204,7 +205,14 @@ impl DatabaseConfig {
              KRNL_CLOUD_INIT=1, and unset it once the control plane is running",
             path = self.path.display()
         );
-        Ok(())
+        let left_on = init && !new;
+        if left_on {
+            tracing::warn!(
+                "KRNL_CLOUD_INIT=1 is set, but the control database is already there. Unset it: a machine that \
+                 later starts on the wrong volume with it set would make a new, empty database there"
+            );
+        }
+        Ok(left_on)
     }
 }
 

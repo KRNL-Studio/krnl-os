@@ -1397,9 +1397,12 @@ async fn the_control_plane_starts_without_its_database_only_on_the_first_start()
 
     drop(router(read(Some("1"))).unwrap());
     assert!(path.metadata().unwrap().len() > 0);
-    // Once the database is there, a start needs nothing, and the setting left on changes nothing.
+    // Once the database is there, a start needs nothing, and the setting left on changes nothing but a warning.
     drop(router(read(None)).unwrap());
     drop(router(read(Some("1"))).unwrap());
+    let database = DatabaseConfig { path, key: Zeroizing::new([2; 32]) };
+    assert!(!database.check_existing(false).unwrap());
+    assert!(database.check_existing(true).unwrap(), "the setting left on is noticed");
 }
 
 #[test]
