@@ -146,6 +146,12 @@ fn siblings<'a>(all: &'a Folders, project_id: &str, parent_id: Option<&str>) -> 
     out
 }
 
+/// The order a folder added after `siblings` takes: one past the largest. Not the last one's: a folder
+/// with no order sorts last, so the new folder would take order 1 and land among the first.
+fn next_order(siblings: &[&Doc]) -> f64 {
+    siblings.iter().filter_map(|f| order_of(f)).filter(|o| o.is_finite()).reduce(f64::max).unwrap_or(0.0) + 1.0
+}
+
 /// The tree with one folder hung from another parent (None: the top of the project).
 fn hung_from(all: &Folders, folder_id: &str, parent_id: Option<&str>) -> Folders {
     let rows = all.iter().map(|f| if id(f) == folder_id { with_parent(f, parent_id) } else { f.clone() }).collect();
@@ -281,12 +287,12 @@ pub(crate) fn create_folder(
     if depth_of(&all, parent_id) >= MAX_DEPTH {
         return Err(bad("Folders go twenty deep at most"));
     }
-    let last = siblings(&all, id(&project), parent_id).last().and_then(|f| order_of(f));
+    let order = next_order(&siblings(&all, id(&project), parent_id));
     let mut doc = fields(json!({
         "workspaceId": me["workspaceId"],
         "projectId": project["_id"],
         "name": clean_name(name)?,
-        "order": js_number(last.unwrap_or(0.0) + 1.0),
+        "order": js_number(order),
     }));
     if let Some(p) = parent_id {
         doc.insert("parentId".into(), json!(p));
@@ -559,7 +565,7 @@ fn remove_batch(w: &Write, f: &Doc, all: &Folders) -> AppResult<usize> {
     let project_id = str_of(f, "projectId");
     let up = opt(f, "parentId");
     let mut moved = 0;
-    let mut order = siblings(all, project_id, up).last().and_then(|x| order_of(x)).unwrap_or(0.0) + 1.0;
+    let mut order = next_order(&siblings(all, project_id, up));
     for c in siblings(all, project_id, Some(id(f))) {
         let parent = up.map_or(Value::Null, |p| json!(p));
         w.patch(Table::Folders, id(c), fields(json!({ "parentId": parent, "order": js_number(order) })))?;
@@ -1076,6 +1082,9 @@ mod tests {
             &sorted[ordered.len()..],
             &["f0", "f3", "f6", "f9", "f12", "f15", "f18", "f21", "f24", "f27", "f30", "f33", "f36", "f39"]
         );
+        // A folder added after them goes past the largest order, not to 1 after the last (order-less) one.
+        assert_eq!(next_order(&siblings(&all, "p", None)), 40.0);
+        assert_eq!(next_order(&[]), 1.0);
     }
 
     fn put(app: &App, table: Table, v: Value) -> String {
