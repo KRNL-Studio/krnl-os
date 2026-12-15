@@ -536,7 +536,8 @@ function UserRow({ data }: { data: WorkspaceData }) {
           render={
             <Button
               variant="ghost"
-              aria-label="Your account and settings"
+              // The visible name leads the spoken one, so "click Rohit" works by voice (WCAG 2.5.3).
+              aria-label={`${data.me.name}: account and settings`}
               className="h-8 min-w-0 flex-1 justify-start gap-2 border-0 px-1.5 text-left font-normal data-popup-open:bg-fill-selected max-md:h-11"
             />
           }

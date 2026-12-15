@@ -34,7 +34,7 @@ export const screens = [
  ['settings-codes', `${w}/settings/codes`], ['invite', `${w}/settings/codes`, async page => { await page.getByRole('button', { name: 'New code' }).click(); }], ['settings-devices', `${w}/settings/agents`],
  ['navigation', `${w}/inbox`, async page => { await page.getByRole('button', { name: 'Open navigation' }).click(); }],
  ['workspace-menu', `${w}/inbox`, async page => { const nav=page.getByRole('button',{name:'Open navigation'});if(await nav.isVisible())await nav.click();await page.getByRole('button',{name:'Workspace: KRNL. Switch workspace'}).last().click(); }],
- ['account-menu', `${w}/inbox`, async page => { const nav=page.getByRole('button',{name:'Open navigation'});if(await nav.isVisible())await nav.click();await page.getByRole('button',{name:'Your account and settings'}).last().click(); }],
+ ['account-menu', `${w}/inbox`, async page => { const nav=page.getByRole('button',{name:'Open navigation'});if(await nav.isVisible())await nav.click();await page.getByRole('button',{name:/: account and settings$/}).last().click(); }],
  ['project-new', `${w}/inbox`, async page => { await page.getByRole('button', { name: 'Search', exact: true }).click(); await page.getByRole('option', { name: 'New project' }).click(); }],
  ['search', `${w}/inbox`, async page => { await page.getByRole('button', { name: 'Search', exact: true }).click(); }],
  ['search-results', `${w}/inbox`, async page => { const nav=page.getByRole('button',{name:'Open navigation'});if(await nav.isVisible()){await page.getByRole('button',{name:'Search',exact:true}).click();}else{await page.getByRole('button',{name:'Search or jump to…'}).click();}await page.getByRole('combobox').fill('Vale');await page.locator('.search-result').first().waitFor(); }],

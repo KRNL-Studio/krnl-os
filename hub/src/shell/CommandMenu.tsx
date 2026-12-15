@@ -637,6 +637,7 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
 
   return (
     <Command
+      label="Command menu"
       size="lg"
       loop
       value={selected}

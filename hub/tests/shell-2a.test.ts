@@ -152,7 +152,7 @@ describe('the sidebar', () => {
     expect(menu).toContain('Create a workspace');
     expect(menu).not.toMatch(/Join with a code|Invite|room code/);
     await act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
-    const account = await open('Your account and settings');
+    const account = await open('Maya Chen: account and settings');
     expect(account).toContain('Keyboard shortcuts');
     expect(account).not.toContain('Sign out');
   });
@@ -163,7 +163,7 @@ describe('the sidebar', () => {
     expect(menu).toContain('Join with a code');
     expect(menu).toContain('Invite people');
     await act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
-    expect(await open('Your account and settings')).toContain('Sign out');
+    expect(await open('Maya Chen: account and settings')).toContain('Sign out');
   });
 
   test('a hosted member who is not an admin is not offered Invite', async () => {
