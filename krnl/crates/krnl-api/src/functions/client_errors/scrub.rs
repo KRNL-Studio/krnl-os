@@ -62,6 +62,19 @@ fn replace_all(
     at: impl Fn(&[char], usize) -> Option<usize>,
     with: impl Fn(&[char], usize, usize) -> String,
 ) -> String {
+    replace_skipping(text, at, |_, i| i + 1, with)
+}
+
+/// As `replace_all`, where `miss` says how far a failed match from `i` lets the scan skip: every
+/// start before what it returns (and after `i`) must fail as well. It keeps a long run that never
+/// matches from being read again from each of its characters, which made one huge message take
+/// minutes inside the write that records it.
+fn replace_skipping(
+    text: &str,
+    at: impl Fn(&[char], usize) -> Option<usize>,
+    miss: impl Fn(&[char], usize) -> usize,
+    with: impl Fn(&[char], usize, usize) -> String,
+) -> String {
     let s: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -72,8 +85,9 @@ fn replace_all(
                 i = end;
             }
             _ => {
-                out.push(s[i]);
-                i += 1;
+                let next = miss(&s, i).clamp(i + 1, s.len());
+                out.extend(&s[i..next]);
+                i = next;
             }
         }
     }
@@ -103,6 +117,17 @@ fn email_at(s: &[char], i: usize) -> Option<usize> {
     (at + 2..end.saturating_sub(1)).any(|p| s[p] == '.').then_some(end)
 }
 
+/// The end of the run `email_at` failed on from `i`: from anywhere before it the run, the `@` after
+/// it and the part after that are the same, so there is no match from there either. Lets a scan
+/// skip the rest of a run instead of reading it again from every character of it.
+fn email_miss(s: &[char], i: usize) -> usize {
+    if in_address(s[i]) {
+        run(s, i, in_address)
+    } else {
+        i + 1
+    }
+}
+
 /// UUID, `/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi`. TS: lib/clientErrors.ts:11
 fn uuid_at(s: &[char], i: usize) -> Option<usize> {
     let end = i + 36;
@@ -128,6 +153,17 @@ fn opaque_at(s: &[char], i: usize) -> Option<usize> {
         return None;
     }
     (i + 20..=end).rev().find(|&p| boundary(s, p))
+}
+
+/// How far a failed `opaque_at` from `i` lets the scan skip. When `i` is a word boundary, a start
+/// inside the same run sees a shorter part of it, with no more digits and no later boundary to end
+/// on, so it fails too. (A run that opens with `-` is no boundary there, and may match one later.)
+fn opaque_miss(s: &[char], i: usize) -> usize {
+    if opaque(s[i]) && boundary(s, i) {
+        run(s, i, opaque)
+    } else {
+        i + 1
+    }
 }
 
 /// BEARER, `/\bBearer\s+\S+/gi`. TS: lib/clientErrors.ts:14
@@ -156,6 +192,21 @@ fn query_at(s: &[char], i: usize) -> Option<(usize, usize)> {
     Some((name, run(s, name + 1, |c| !(c == '&' || c == '#' || space(c)))))
 }
 
+/// How far a failed `query_at` from `i` lets the scan skip. A `?` inside a name that runs out
+/// without an `=` reaches the same end, so it fails too; `&` ends a name, so it is never skipped.
+fn query_miss(s: &[char], i: usize) -> usize {
+    if s[i] != '?' {
+        return i + 1;
+    }
+    let name = run(s, i + 1, |c| !(c == '=' || c == '&' || c == '#' || space(c)));
+    if s.get(name) == Some(&'=') {
+        // The name is empty here (a later start would see one), so only this start fails.
+        i + 1
+    } else {
+        name
+    }
+}
+
 /// REFUSED_VALUE, `/Value:[\s\S]*?(?=\s*Validator:)/g`: Convex's check message quotes the refused
 /// value between `Value:` and `Validator:`. The match ends where the space before the first
 /// `Validator:` after it begins. TS: lib/clientErrors.ts:17
@@ -164,6 +215,15 @@ fn refused_at(s: &[char], i: usize) -> Option<usize> {
         return None;
     }
     (i + 6..=s.len()).find(|&j| starts(s, run(s, j, space), "Validator:"))
+}
+
+/// A `Value:` with no `Validator:` after it fails to the end, and so does every later one.
+fn refused_miss(s: &[char], i: usize) -> usize {
+    if starts(s, i, "Value:") {
+        s.len()
+    } else {
+        i + 1
+    }
 }
 
 /// VALIDATION_ERROR, `/^(?:Argument|Returns)ValidationError:/`: the engine's check of a call's
@@ -191,7 +251,11 @@ fn without_quoted_data(message: &str) -> String {
     let found =
         (0..s.len()).find(|&i| boundary(&s, i) && starts(&s, i, "got") && s.get(i + 3).is_some_and(|c| space(*c)));
     let Some(i) = found else { return message.to_owned() };
-    let end = (i + 4..=s.len()).find(|&j| j == s.len() || function_tail(&s, j)).unwrap_or(s.len());
+    // A tail found inside a run of spaces is found from the run's first space already, so only the
+    // first place of each run is tried: from every place of a long run it read the run again.
+    let end = (i + 4..=s.len())
+        .find(|&j| j == s.len() || ((j == i + 4 || !space(s[j - 1])) && function_tail(&s, j)))
+        .unwrap_or(s.len());
     text(&s, 0, i) + "got [removed]" + &text(&s, end, s.len())
 }
 
@@ -199,16 +263,17 @@ fn without_quoted_data(message: &str) -> String {
 /// TS: lib/clientErrors.ts:24
 pub fn clean_message(message: &str) -> String {
     let message = if validation_error(message) { without_quoted_data(message) } else { message.to_owned() };
-    let message = replace_all(&message, refused_at, |_, _, _| "Value: [removed]".into());
+    let message = replace_skipping(&message, refused_at, refused_miss, |_, _, _| "Value: [removed]".into());
     let message = replace_all(&message, bearer_at, |_, _, _| "Bearer [removed]".into());
-    let message = replace_all(
+    let message = replace_skipping(
         &message,
         |s, i| query_at(s, i).map(|(_, end)| end),
+        query_miss,
         |s, i, _| text(s, i, query_at(s, i).map_or(i, |(name, _)| name)) + "=[removed]",
     );
-    let message = replace_all(&message, email_at, |_, _, _| "[email]".into());
+    let message = replace_skipping(&message, email_at, email_miss, |_, _, _| "[email]".into());
     let message = replace_all(&message, uuid_at, |_, _, _| "[id]".into());
-    let message = replace_all(&message, opaque_at, |_, _, _| "[id]".into());
+    let message = replace_skipping(&message, opaque_at, opaque_miss, |_, _, _| "[id]".into());
     js_slice(js_trim(&message), MESSAGE_LIMIT).to_owned()
 }
 
@@ -302,6 +367,34 @@ mod tests {
         assert_eq!(clean_route("/settings/notifications#top"), "/settings/notifications");
         assert_eq!(clean_route("/w/x/ab-cd-ef-gh/0"), "/w/x/ab-cd-ef-gh/:id");
         assert_eq!(clean_route(""), "");
+    }
+
+    #[test]
+    fn a_huge_message_is_scrubbed_in_one_pass() {
+        // Each shape kept every scan reading the rest of a long run again from each of its
+        // characters: a few hundred thousand of them took minutes, inside the write that keeps the
+        // report. Now they take one pass. (On the code before, this test was still running after
+        // five minutes.)
+        let n = 400_000;
+        let shapes = [
+            "a".repeat(n),
+            "a-".repeat(n / 2),
+            "?a".repeat(n / 2),
+            "Value: x ".repeat(n / 9),
+            format!("ArgumentValidationError: got {}x", " ".repeat(n)),
+        ];
+        for text in shapes {
+            assert!(crate::functions::js::js_len(&clean_message(&text)) <= MESSAGE_LIMIT);
+        }
+    }
+
+    #[test]
+    fn skipping_a_failed_run_still_finds_a_match_inside_it() {
+        // A run that opens with `-` is no word boundary there; the id after it still matches.
+        assert_eq!(clean_message("x -abcdefghij0123456789 y"), "x -[id] y");
+        // A `?` in a name that never reaches `=` is skipped; an `&` after it still starts one.
+        assert_eq!(clean_message("p?a?b&c=secret"), "p?a?b&c=[removed]");
+        assert_eq!(clean_message("long.name.no.at a@b.co"), "long.name.no.at [email]");
     }
 
     /// Cases today's code made (tools/scrub-cases.mjs): each comes out of the port the same.
