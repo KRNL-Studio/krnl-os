@@ -10,7 +10,7 @@ export type IntelligentUiHostProps = {
   /** Widgets from the workspace registry, beside the spec's own. */
   widgets?: UiWidgetDefinitionV1[];
   onExecuteAction?: UiExecuteAction;
-  onRepairBinding?: (repair: BindingRepair) => void;
+  onRepairBinding?: (repair: BindingRepair) => void | Promise<unknown>;
   /**
    * Where widgets' sandbox document is served. Default `/widget-sandbox.html`. `null` writes it into
    * srcdoc instead (tests and previews whose page policy allows inline scripts).

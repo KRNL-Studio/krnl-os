@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { ConvexError } from 'convex/values';
+import { toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { IntelligentUiBlock } from '../IntelligentUiBlock';
 import { IntelligentUiPage } from '../IntelligentUiPage';
@@ -323,6 +325,19 @@ describe('the sandboxed widget bridge in the page', () => {
     await act(settle);
     expect(onExecuteAction).toHaveBeenCalledWith(action, { source: 'widget', blockId: 'widget_runway', widgetSlug: 'burn-runway-gauge', widgetVersion: '1.0.0' });
     expect(inbox).toEqual([expect.objectContaining({ type: 'actionResult', requestId: 'a2', ok: true })]);
+  });
+
+  test('a granted action that fails after the yes says so in KRNL, not only to the widget', async () => {
+    const failed = vi.spyOn(toast, 'error').mockImplementation(() => '');
+    const { inbox, send } = await mountWidget(vi.fn().mockRejectedValue(new ConvexError({ message: 'You can only read Expenses.' })));
+    await ready(send, inbox);
+    const action = { type: 'db_row_create', databaseId: BURN_DB.expenses, values: { [P.item]: 'Printer ink', [P.amount]: 1200, [P.date]: TODAY } };
+    await send({ type: 'requestAction', requestId: 'a5', action });
+    const confirm = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Add row')!;
+    await act(async () => confirm.click());
+    await act(settle);
+    expect(failed).toHaveBeenCalledWith('You can only read Expenses.');
+    expect(inbox).toEqual([expect.objectContaining({ type: 'actionResult', requestId: 'a5', ok: false })]);
   });
 
   test('a second load closes the port, stops the widget and drops an open question', async () => {

@@ -14,23 +14,30 @@ export function TitleField({
 }: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { ref?: React.Ref<HTMLTextAreaElement> }) {
   const own = useRef<HTMLTextAreaElement | null>(null);
 
+  const fit = useRef(() => {
+    const el = own.current;
+    if (!el) return;
+    el.style.height = '0px';
+    el.style.height = `${el.scrollHeight}px`;
+  });
+
+  // Set up once: rebuilding the observer and font listener on every keystroke was layout work for nothing.
   useLayoutEffect(() => {
     const el = own.current;
     if (!el) return;
-    const fit = () => {
-      el.style.height = '0px';
-      el.style.height = `${el.scrollHeight}px`;
-    };
-    fit();
-    const ro = new ResizeObserver(fit);
+    const refit = () => fit.current();
+    const ro = new ResizeObserver(refit);
     ro.observe(el);
     // A web font arriving changes the wrapping without resizing the element.
-    document.fonts?.addEventListener('loadingdone', fit);
+    document.fonts?.addEventListener('loadingdone', refit);
     return () => {
       ro.disconnect();
-      document.fonts?.removeEventListener('loadingdone', fit);
+      document.fonts?.removeEventListener('loadingdone', refit);
     };
-  }, [value]);
+  }, []);
+
+  // A new value can wrap onto more or fewer lines.
+  useLayoutEffect(() => fit.current(), [value]);
 
   return (
     <textarea
