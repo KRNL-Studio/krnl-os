@@ -79,6 +79,8 @@ import { modalOpen, modifierShortcut, pageKey } from '@/lib/keys';
 import { looksLikeId } from '@/lib/ids';
 import { useTexture, type Texture } from '@/lib/texture';
 import { ShortcutSheet } from './ShortcutSheet';
+import { inboxBadge } from './inboxBadge';
+import { useOptionalQuery } from '@/appPages/useOptionalQuery';
 import { listenForDesktopMenu, rememberDesktopPlace } from '@/lib/desktopNavigation';
 import { OtherHomesWorkspaces } from '@/homes/OtherHomesWorkspaces';
 import { canMove } from '@/homes/move';
@@ -245,6 +247,8 @@ export function AppSidebar({ data }: { data: WorkspaceData }) {
   const base = `/w/${data.workspace._id}`;
   const { newProject: openNewProject } = useShellActions();
   const inboxCount = useQuery(api.inbox.unreadCount, { workspaceId: data.workspace._id }) ?? 0;
+  const waiting = useOptionalQuery(api.inbox.waitingCount, { workspaceId: data.workspace._id });
+  const inbox = inboxBadge(inboxCount, waiting.status === 'ok' ? waiting.value : undefined);
   const general = data.channels.find((c) => !c.projectId);
   const canCreateProject = data.me.role !== 'guest';
   const projects = listedProjects(data);
@@ -261,7 +265,7 @@ export function AppSidebar({ data }: { data: WorkspaceData }) {
           <SidebarGroupContent>
             <SidebarMenu>
               {/* Unread updates give a grey count; orange is kept for what waits on you (spec 2.4, 3.15). */}
-              <NavItem to={`${base}/inbox`} icon={InboxIcon} label="Inbox" badge={inboxCount || undefined} />
+              <NavItem to={`${base}/inbox`} icon={InboxIcon} label="Inbox" badge={inbox.count} waiting={inbox.waiting} badgeLabel={inbox.label} />
               <NavItem to={`${base}/my-issues`} icon={CircleDot} label="My issues" />
               {general && <NavItem to={`${base}/chat/${general._id}`} icon={Hash} label="Chat" />}
               {offersKnowledge(data) && <NavItem to={`${base}/docs`} icon={FileText} label="Knowledge" />}
@@ -358,7 +362,21 @@ function TitleRow({ data }: { data: WorkspaceData }) {
   );
 }
 
-function NavItem({ to, icon: Icon, label, badge }: { to: string; icon: typeof InboxIcon; label: string; badge?: number }) {
+function NavItem({
+  to,
+  icon: Icon,
+  label,
+  badge,
+  waiting = false,
+  badgeLabel,
+}: {
+  to: string;
+  icon: typeof InboxIcon;
+  label: string;
+  badge?: number;
+  waiting?: boolean;
+  badgeLabel?: string;
+}) {
   const { pathname } = useLocation();
   const active = navActive(pathname, to);
   return (
@@ -371,7 +389,11 @@ function NavItem({ to, icon: Icon, label, badge }: { to: string; icon: typeof In
         <Icon aria-hidden />
         <span>{label}</span>
       </SidebarMenuButton>
-      {badge ? <SidebarMenuBadge aria-label={`${badge} unread`}>{badge}</SidebarMenuBadge> : null}
+      {badge ? (
+        <SidebarMenuBadge waiting={waiting} aria-label={badgeLabel ?? `${badge} unread`}>
+          {badge}
+        </SidebarMenuBadge>
+      ) : null}
     </SidebarMenuItem>
   );
 }

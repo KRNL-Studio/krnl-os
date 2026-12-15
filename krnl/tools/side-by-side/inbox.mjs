@@ -23,6 +23,7 @@ const umaId = idIn('uma');
 export default [
   // The listings and the badge, as the shell and the inbox page ask for them.
   q('inbox:unreadCount', (s) => ({ workspaceId: s.ws })),
+  q('inbox:waitingCount', (s) => ({ workspaceId: s.ws })),
   q('inbox:list', (s) => ({ workspaceId: s.ws })),
   q('inbox:list', (s) => ({ workspaceId: s.ws, done: false })),
   q('inbox:list', (s) => ({ workspaceId: s.ws, done: true })),
@@ -30,12 +31,14 @@ export default [
   // A workspace that is not there: nothing, and no refusal.
   q('inbox:list', () => ({ workspaceId: NO_WORKSPACE })),
   q('inbox:unreadCount', () => ({ workspaceId: NO_WORKSPACE })),
+  q('inbox:waitingCount', () => ({ workspaceId: NO_WORKSPACE })),
   q('inbox:snoozed', () => ({ workspaceId: NO_WORKSPACE })),
   // Arguments the validators refuse.
   q('inbox:list', () => ({ workspaceId: 'nonsense' })),
   q('inbox:list', (s) => ({ workspaceId: s.ws, done: 'yes' })),
   q('inbox:list', (s) => ({ workspaceId: s.ws, done: null })),
   q('inbox:unreadCount', (s) => ({ workspaceId: s.ws, extra: 1 })),
+  q('inbox:waitingCount', (s) => ({ workspaceId: s.ws, extra: 1 })),
   q('inbox:snoozed', () => ({ workspaceId: NO_PROJECT })),
   q('inbox:snoozed', () => ({})),
 
@@ -77,6 +80,7 @@ export default [
   signIn('bea'),
   by('bea', q('inbox:list', (s) => ({ workspaceId: s.ws }))),
   by('bea', q('inbox:unreadCount', (s) => ({ workspaceId: s.ws }))),
+  by('bea', q('inbox:waitingCount', (s) => ({ workspaceId: s.ws }))),
   by('bea', q('inbox:snoozed', (s) => ({ workspaceId: s.ws }))),
   by('bea', m('inbox:markManyRead', (s) => ({ workspaceId: s.ws, ids: [] }))),
   by('bea', m('inbox:markManyDone', (s) => ({ workspaceId: s.ws, ids: [NO_NOTICE] }))),
