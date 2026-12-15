@@ -121,10 +121,18 @@ describe('with a valid pass', () => {
     });
   });
 
-  it('takes a pass from a KRNL OS whose clock is up to a minute ahead', async () => {
-    const { handler } = setup();
-    const res = await handler(await req('/krnl-devmode/', { token: await pass({}, { signedIn: 50 }) }));
-    expect(res.status).toBe(200);
+  it('takes a pass from a KRNL OS whose clock is up to a minute ahead, and no further', async () => {
+    // The clock is pinned, so signing and checking read the same time and the edge is exact.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-01T12:00:00Z'));
+    try {
+      const { handler } = setup();
+      const ahead = async (seconds: number) => (await handler(await req('/krnl-devmode/', { token: await pass({}, { signedIn: seconds }) }))).status;
+      expect(await ahead(60)).toBe(200);
+      expect(await ahead(61)).toBe(404);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('signs in as a test account and passes the app cookie through', async () => {
