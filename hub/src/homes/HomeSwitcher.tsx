@@ -178,7 +178,7 @@ function Switcher({ className, ctx }: { className?: string; ctx: Ctx }) {
           </DropdownMenuGroup>
           <DropdownMenuSeparator />
           <DropdownMenuItem onClick={() => choices.add()}>
-            <Plus aria-hidden /> Add remote home (VPS / Cloud)
+            <Plus aria-hidden /> Add a remote home
           </DropdownMenuItem>
           <DropdownMenuItem onClick={choices.manage}>
             <Settings2 aria-hidden /> Manage homes
