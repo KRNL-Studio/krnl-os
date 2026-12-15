@@ -402,7 +402,6 @@ describe('the overhaul rules hold everywhere', () => {
       'src/lib/utils.ts',
       'src/homes/HomeSwitcher.tsx',
       'src/app/App.tsx',
-      'src/folders/SidebarFolders.tsx',
       'src/devmode/embed/panel.ts',
       'desktop/authkit.tsx',
       'preview/fixtures.ts',

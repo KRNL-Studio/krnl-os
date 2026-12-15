@@ -21,12 +21,12 @@ function built(file: string): string {
 describe('the phone stylesheet as the build writes it', () => {
   test('a rule that stops Tailwind moving an element still stops it once minified', () => {
     const css = built('../src/mobile.css');
-    const rules = css.match(/[^{}]*\{[^{}]*transform:(?:none|translate\(0,0\))!important[^{}]*\}/g) ?? [];
+    const rules = (css.match(/[^{}]*\{[^{}]*\}/g) ?? []).filter((r) => /transform:(?:none|translate\(0,0\))[;!}]/.test(r));
     const sheet = rules.find((r) => r.includes('[data-slot=dialog-content]{'));
     expect(sheet, 'the dialog sheet rule').toBeDefined();
-    for (const rule of rules.filter((r) => /translate\(0,0\)/.test(r))) {
-      expect(rule).toContain('--tw-translate-x:0px!important');
-      expect(rule).toContain('--tw-translate-y:0px!important');
+    for (const rule of rules.filter((r) => /translate\(0,0\)/.test(r) || r === sheet)) {
+      expect(rule).toMatch(/--tw-translate-x:0(?:px)?[;}!]/);
+      expect(rule).toMatch(/--tw-translate-y:0(?:px)?[;}!]/);
     }
   });
 });

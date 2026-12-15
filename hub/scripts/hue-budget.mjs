@@ -5,13 +5,20 @@
  * area of at least 24 CSS px², and (2) orange pixels. A screen shows at most three families and, with nothing
  * waiting, no orange outside the mark and user content.
  *
- * Usage: node scripts/hue-budget.mjs [--check] [--max-families 3] [--json] shot.png [more.png …]
+ * Usage: node scripts/hue-budget.mjs [--check] [--max-families 3] [--waiting NAME …] [--json] shot.png|DIR …
+ * `npm run hue-budget -- DIR` is the check: every picture in DIR, failing on a fourth family or on orange. Give it the
+ * 1440 pictures: the spec sets the family limit at 1440. A folder stands for every .png in it. Only pictures with a
+ * boxes sidecar leave the mark out, so take them with `e2e/capture.mjs` (it writes one) or call `writeBoxes`; without
+ * one the mark's orange counts. Orange is for what waits on you, so a picture of a screen seeded with something waiting
+ * may show it: name it with `--waiting` (any part of its file name, such as `inbox`), and its orange is reported but
+ * allowed.
  *
  * Next to each picture an optional `shot.png.boxes.json` ({ dpr, exclude: [{ x, y, w, h, kind }] }, CSS px) names
  * what is left out: the mark (`[data-krnl-mark]`), avatars (`[data-slot=avatar]`) and user content
  * (`[data-user-content]`). A journey writes it with `writeBoxes(page, path)` right after its screenshot.
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
@@ -128,6 +135,26 @@ export async function writeBoxes(page, pngPath) {
   writeFileSync(`${pngPath}.boxes.json`, JSON.stringify(await collectBoxes(page), null, 2));
 }
 
+/** The pictures named: a file as it is, a folder as every .png in it, in name order. */
+export function pictures(paths, { isDir = (p) => statSync(p).isDirectory(), list = (p) => readdirSync(p) } = {}) {
+  return paths.flatMap((p) =>
+    isDir(p)
+      ? list(p)
+          .filter((name) => name.endsWith('.png'))
+          .sort()
+          .map((name) => join(p, name))
+      : [p],
+  );
+}
+
+/** Why a counted picture is over the budget, or an empty list. */
+export function overBudget({ file, families, orange }, { max = 3, waiting = [] } = {}) {
+  const why = [];
+  if (families.length > max) why.push(`${families.length} hue families, more than ${max}`);
+  if (orange > 0 && !waiting.some((name) => name && basename(file).includes(name))) why.push(`${orange} orange px with nothing waiting`);
+  return why;
+}
+
 function readPng(file) {
   const require = createRequire(import.meta.url);
   const { PNG } = require('playwright-core/lib/utilsBundle');
@@ -142,29 +169,37 @@ function readBoxes(file) {
   }
 }
 
-function main(argv) {
-  const files = [];
+export function main(argv) {
+  const paths = [];
+  const waiting = [];
   let check = false;
   let json = false;
   let max = 3;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--check') check = true;
     else if (argv[i] === '--json') json = true;
-    else if (argv[i] === '--max-families') max = Number(argv[++i]);
-    else files.push(argv[i]);
+    else if (argv[i] === '--max-families') max = Number(argv[++i]) || 3;
+    else if (argv[i] === '--waiting') waiting.push(argv[++i]);
+    else paths.push(argv[i]);
   }
+  const missing = paths.find((p) => { try { statSync(p); return false; } catch { return true; } });
+  if (missing) {
+    console.error(`No such file or folder: ${missing}`);
+    return 2;
+  }
+  const files = pictures(paths);
   if (!files.length) {
-    console.error('Usage: node scripts/hue-budget.mjs [--check] [--max-families 3] [--json] shot.png …');
+    console.error('Usage: node scripts/hue-budget.mjs [--check] [--max-families 3] [--waiting NAME …] [--json] shot.png|DIR …');
     return 2;
   }
   const results = files.map((file) => ({ file, ...analyse(readPng(file), readBoxes(file)) }));
   let failed = false;
   for (const r of results) {
-    const over = r.families.length > max || r.orange > 0;
-    failed ||= over;
+    const why = overBudget(r, { max, waiting });
+    failed ||= why.length > 0;
     if (json) continue;
     const list = r.families.map((f) => `h${f.from}-${f.to} (${f.pixels} px)`).join(', ') || 'none';
-    console.log(`${over ? 'OVER' : 'ok  '} ${r.file}: ${r.families.length} hue families [${list}], ${r.orange} orange px`);
+    console.log(`${why.length ? 'OVER' : 'ok  '} ${r.file}: ${r.families.length} hue families [${list}], ${r.orange} orange px${why.length ? ` (${why.join('; ')})` : ''}`);
   }
   if (json) console.log(JSON.stringify(results, null, 2));
   return check && failed ? 1 : 0;
