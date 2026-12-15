@@ -122,7 +122,7 @@ export function IssueTitle({
         onChange={(e) => onChange(e.target.value)}
         onBlur={onDone}
         onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
-        className="-mx-1 w-[calc(100%+0.5rem)] bg-transparent px-1 type-title outline-none focus-visible:bg-fill-hover"
+        className="-mx-1 w-[calc(100%+0.5rem)] bg-transparent px-1 type-title"
       />
     </>
   );

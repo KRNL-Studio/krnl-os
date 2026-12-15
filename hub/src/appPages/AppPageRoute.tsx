@@ -186,7 +186,7 @@ export function PageTitle({
     <TitleField
       id="app-page-title"
       aria-label="App page name"
-      className="w-full min-w-0 bg-transparent text-xl font-semibold tracking-display text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring read-only:cursor-default"
+      className="w-full min-w-0 bg-transparent type-title text-foreground read-only:cursor-default"
       value={draft}
       maxLength={TITLE_MAX}
       readOnly={readOnly}
