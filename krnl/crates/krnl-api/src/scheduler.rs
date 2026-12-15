@@ -255,8 +255,9 @@ async fn run(app: Arc<App>) {
             continue;
         }
         if !recovered {
-            // Tried again until it works: interrupted jobs left marked running are never purged
-            // and still count as live import workers.
+            // Tried again until the interrupted jobs can be read: left marked running, they are
+            // never purged and still count as live import workers. One job that cannot be settled
+            // is logged and left for the next start (`recover`), so it holds back no other job.
             match blocking(&app, |app| recover(app)).await {
                 Some(Ok(_)) => recovered = true,
                 failed => {
