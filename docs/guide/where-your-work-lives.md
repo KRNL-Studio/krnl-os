@@ -19,8 +19,9 @@ Docker and TLS. Your sign-in token is the `token` value in `KRNL_AUTH_TOKENS` in
 
 Then, in the desktop app:
 
-1. Open the workspace menu and choose **Add a remote home**.
-2. **Name**: anything, such as `Office server`. **Host type**: VPS (self-hosted).
+1. On first run, choose **Connect to a server**. Later, open the workspace menu and choose
+   **Add a remote home**.
+2. **Name**: anything, such as `Office server`. **Host type**, if the app shows it: VPS (self-hosted).
 3. **Server URL**: the server's address, such as `https://krnl.example.com`, with no path. Only
    `https://` addresses are accepted, apart from addresses on your own computer.
 4. **Invite or token**: your token, or the one the server's admin gave you.

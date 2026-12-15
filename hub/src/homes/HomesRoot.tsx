@@ -284,7 +284,13 @@ export function HomeGate({
               <p className="text-base text-muted-foreground" role="status">
                 {state.message}
               </p>
-              <CloudSignIn registry={registry} env={env} variant="primary" forCloudHome onSignedIn={() => void retry()} />
+              <CloudSignIn
+                registry={registry}
+                env={env}
+                variant="primary"
+                forCloudHome
+                onSignedIn={() => void retry()}
+              />
             </div>
           )}
           {state.status === 'unsupported' && <p className="mt-6 text-base text-muted-foreground">{state.message}</p>}

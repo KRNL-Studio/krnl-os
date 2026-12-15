@@ -24,7 +24,7 @@ export function AccountClosing({ at }: { at: number }) {
         {canCancel
           ? 'Until then it is locked and your agents are stopped. Keep it and everything comes back.'
           : 'The cancellation period has ended.'}
-        {native && ' Your accounts on other servers stay as they are.'}
+        {native && ' Your accounts on servers stay as they are.'}
       </AuthHeading>
       <div className="mt-8 flex flex-col items-center gap-3">
         {canCancel && (

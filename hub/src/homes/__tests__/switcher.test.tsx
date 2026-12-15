@@ -230,7 +230,7 @@ describe('Add remote home', () => {
   async function openAdd() {
     render(<Switcher client={{} as ConvexReactClient} />);
     await click(document.querySelector('[data-testid="home-switcher"]'));
-    await click(byText(/Add remote home \(VPS \/ Cloud\)/, '[role="menuitem"]'));
+    await click(byText(/Add a remote home/, '[role="menuitem"]'));
     expect(byText('Add remote home', 'h2')).toBeTruthy();
   }
 
@@ -723,10 +723,28 @@ describe("a local workspace's Sharing tab", () => {
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
     expect(dialog).toBeTruthy();
     // The host picker starts on KRNL Cloud, not on a VPS.
-    const host = [...dialog.querySelectorAll<HTMLElement>('button, [role="combobox"]')].find((b) =>
-      /VPS \(self-hosted\)|KRNL Cloud/.test(b.textContent ?? ''),
+    expect(document.getElementById('home-host')?.textContent).toContain('KRNL Cloud');
+  });
+
+  test('while KRNL Cloud does not answer, the dialog it opens is for a server only', async () => {
+    native.health.set(CLOUD_DASHBOARD, { ok: false, kind: 'unreachable', message: 'Could not reach the server.' });
+    const client = { close: async () => {} } as unknown as ConvexReactClient;
+    render(
+      <HomesContext.Provider value={{ registry, env, home: registry.active(), client }}>
+        <Sharing />
+      </HomesContext.Provider>,
     );
-    expect(host?.textContent).toContain('KRNL Cloud');
+    await settle();
+    await click(byText('Set up KRNL Cloud', 'button'));
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(document.getElementById('home-host')).toBeNull();
+    expect(dialog.textContent).not.toMatch(/KRNL Cloud/);
+    await type(document.getElementById('home-name'), 'Office');
+    await type(document.getElementById('home-url'), 'https://office.example.com');
+    await type(document.getElementById('home-token'), TOKEN);
+    await click(byText('Add home', 'button'));
+    await settle();
+    expect(registry.list()[1]).toMatchObject({ name: 'Office', hostType: 'vps', authMode: 'token' });
   });
 
   test('outside the desktop window there is no home to add, so no button', async () => {

@@ -13,7 +13,7 @@ import { Label } from '@/components/ui/label';
 import { OptionSelect } from '@/components/OptionSelect';
 import { cn } from '@/lib/utils';
 import { cloudHomeOf, openable } from './cloud';
-import { CloudSignIn } from './CloudSignIn';
+import { CloudSignIn, useCloudAnswers } from './CloudSignIn';
 import type { HomeEnv } from './connection';
 import { normalizeEndpoint } from './endpoint';
 import { deviceName, parseInvite } from './invite';
@@ -25,9 +25,6 @@ const HOSTS = [
   { value: 'vps', label: 'VPS (self-hosted)' },
   { value: 'cloud', label: 'KRNL Cloud' },
 ];
-// A home added by address connects with an invite or a bearer token, the one sign-in the desktop app has for a
-// server. KRNL Cloud workspaces are added by signing in to KRNL Cloud (above the form), which keeps no token on
-// the page.
 
 export type AddHost = NewHome['hostType'];
 
@@ -38,11 +35,17 @@ type Props = {
   env: HomeEnv;
   /** The host the form starts on: a VPS unless the caller asks for KRNL Cloud. */
   host?: AddHost;
+  /** Offer the KRNL Cloud sign-in above the form (when KRNL Cloud answers). False where the page offers it already. */
+  cloud?: boolean;
   /** After the home is saved, with it, so the caller can open it. */
   onAdded?: (home: WorkspaceHome) => void;
 };
 
-/** Add Remote Home: a VPS or KRNL Cloud core, by address, with how it signs in. */
+/**
+ * Add Remote Home: a server's core, by address, with an invite or a bearer token, the one sign-in the desktop app
+ * has for a server. KRNL Cloud is offered only while its dashboard answers: its workspaces are added by signing in
+ * (above the form), which keeps no token on the page, and only then is it a host type to choose.
+ */
 export function AddHomeDialog({ open, onOpenChange, ...rest }: Props) {
   // While a home is being added it cannot be called off: its token or invite is already on its way, and closing
   // the dialog then still added the home and switched to it. Escape, a click outside and Cancel wait for it.
@@ -64,9 +67,12 @@ function AddHomeForm({
   env,
   onAdded,
   host = 'vps',
+  cloud = true,
 }: Omit<Props, 'open'> & { onAdding: (adding: boolean) => void }) {
+  const cloudAnswers = useCloudAnswers(env.bridge) === true;
   const [name, setName] = useState('');
-  const [hostType, setHostType] = useState<NewHome['hostType']>(host);
+  const [chosenHost, setHostType] = useState<NewHome['hostType']>(host);
+  const hostType = cloudAnswers ? chosenHost : 'vps';
   const [endpoint, setEndpoint] = useState('');
   const [token, setToken] = useState('');
   const [urlError, setUrlError] = useState<string | null>(null);
@@ -147,26 +153,30 @@ function AddHomeForm({
     <form onSubmit={submit} noValidate>
       <DialogHeader>
         <DialogTitle>Add remote home</DialogTitle>
-        <DialogDescription>A KRNL OS server on your own VPS or on KRNL Cloud.</DialogDescription>
+        <DialogDescription>
+          {cloudAnswers ? 'A KRNL OS server on your own VPS or on KRNL Cloud.' : 'A KRNL OS server on your own VPS.'}
+        </DialogDescription>
       </DialogHeader>
       <div className="my-4 grid gap-4">
-        <CloudSignIn
-          registry={registry}
-          env={env}
-          className="grid gap-1 border-b border-border pb-4"
-          onSignedIn={(account, added) => {
-            // Open what the sign-in added, or the account's first workspace already listed.
-            const first =
-              added[0] ??
-              account.workspaces
-                .filter(openable)
-                .map((w) => cloudHomeOf(registry, w.id))
-                .find((h) => !!h);
-            if (!first) return;
-            onOpenChange(false);
-            onAdded?.(first);
-          }}
-        />
+        {cloud && (
+          <CloudSignIn
+            registry={registry}
+            env={env}
+            className="grid gap-1 border-b border-border pb-4"
+            onSignedIn={(account, added) => {
+              // Open what the sign-in added, or the account's first workspace already listed.
+              const first =
+                added[0] ??
+                account.workspaces
+                  .filter(openable)
+                  .map((w) => cloudHomeOf(registry, w.id))
+                  .find((h) => !!h);
+              if (!first) return;
+              onOpenChange(false);
+              onAdded?.(first);
+            }}
+          />
+        )}
         <div className="grid gap-1.5">
           <Label htmlFor="home-name">Name</Label>
           <Input
@@ -178,18 +188,20 @@ function AddHomeForm({
             autoComplete="off"
           />
         </div>
-        <div className="grid gap-1.5">
-          <Label htmlFor="home-host">Host type</Label>
-          <OptionSelect
-            id="home-host"
-            value={hostType}
-            options={HOSTS}
-            onChange={(v) => {
-              setHostType(v as NewHome['hostType']);
-              forgetProbe();
-            }}
-          />
-        </div>
+        {cloudAnswers && (
+          <div className="grid gap-1.5">
+            <Label htmlFor="home-host">Host type</Label>
+            <OptionSelect
+              id="home-host"
+              value={hostType}
+              options={HOSTS}
+              onChange={(v) => {
+                setHostType(v as NewHome['hostType']);
+                forgetProbe();
+              }}
+            />
+          </div>
+        )}
         <div className="grid gap-1.5">
           <Label htmlFor="home-url">Server URL</Label>
           <Input

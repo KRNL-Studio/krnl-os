@@ -18,6 +18,7 @@ import {
   CLOUD_CHECK_MS,
   CLOUD_DASHBOARD,
   cloudAccess,
+  cloudAnswered,
   cloudAnswers,
   whereDeleted,
   type CloudAccount,
@@ -328,7 +329,7 @@ describe('signing in to KRNL Cloud', () => {
 
 describe('KRNL Cloud is offered only while its dashboard answers', () => {
   test("signed out, the release build's dashboard is asked, and the sign-in shows when it answers", async () => {
-    await welcome();
+    welcome();
     await settle();
     expect(dashboardChecks().map((c) => c.args.endpoint)).toEqual([CLOUD_DASHBOARD]);
     expect(byText('Sign in to KRNL Cloud', 'button')).toBeTruthy();
@@ -336,7 +337,7 @@ describe('KRNL Cloud is offered only while its dashboard answers', () => {
 
   test('when it does not answer, first run, the add dialog and Settings here offer none of it', async () => {
     native.health.set(CLOUD_DASHBOARD, DOWN);
-    await welcome();
+    welcome();
     await settle();
     expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
     expect(document.body.textContent).not.toMatch(/KRNL Cloud/);
@@ -345,7 +346,7 @@ describe('KRNL Cloud is offered only while its dashboard answers', () => {
     await act(async () => root.unmount());
 
     root = createRoot(host);
-    await render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} />);
+    render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} />);
     await settle();
     expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
     expect(document.querySelector('#home-url')).toBeTruthy();
@@ -355,7 +356,7 @@ describe('KRNL Cloud is offered only while its dashboard answers', () => {
     host = document.body.appendChild(document.createElement('div'));
     root = createRoot(host);
     const client = { close: async () => {} } as unknown as ConvexReactClient;
-    await render(
+    render(
       <MemoryRouter>
         <HomesContext.Provider value={{ registry, env, home: registry.active(), client }}>
           <SettingsCloud workspaceId="w1" />
@@ -371,7 +372,7 @@ describe('KRNL Cloud is offered only while its dashboard answers', () => {
     native.cloudAccount = ACCOUNT;
     native.health.set(ACCOUNT.dashboard, DOWN);
     const client = { close: async () => {} } as unknown as ConvexReactClient;
-    await render(
+    render(
       <MemoryRouter>
         <HomesContext.Provider value={{ registry, env, home: registry.active(), client }}>
           <SettingsCloud workspaceId="w1" />
@@ -386,7 +387,7 @@ describe('KRNL Cloud is offered only while its dashboard answers', () => {
 
   test('a home on KRNL Cloud that needs the sign-in offers it without waiting on the dashboard', async () => {
     native.health.set(CLOUD_DASHBOARD, DOWN);
-    await render(<CloudSignIn registry={registry} env={env} forCloudHome />);
+    render(<CloudSignIn registry={registry} env={env} forCloudHome />);
     await settle();
     expect(byText('Sign in to KRNL Cloud', 'button')).toBeTruthy();
     expect(dashboardChecks()).toHaveLength(0);
@@ -395,7 +396,7 @@ describe('KRNL Cloud is offered only while its dashboard answers', () => {
     root = createRoot(host);
     const old = fakeNative();
     old.cloudCommands = false;
-    await render(<CloudSignIn registry={registry} env={createHomeEnv(old)} forCloudHome />);
+    render(<CloudSignIn registry={registry} env={createHomeEnv(old)} forCloudHome />);
     await settle();
     expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
   });
@@ -408,7 +409,12 @@ describe('KRNL Cloud is offered only while its dashboard answers', () => {
 
   test('one answer is kept for a minute, then the dashboard is asked again', async () => {
     native.health.set(CLOUD_DASHBOARD, DOWN);
-    expect(await cloudAnswers(native, 1_000)).toBe(false);
+    const first = cloudAnswers(native, 1_000);
+    // Nothing to show at once until the answer has come; then a page can show it without waiting.
+    expect(cloudAnswered(native, 1_000)).toBeUndefined();
+    expect(await first).toBe(false);
+    expect(cloudAnswered(native, 1_000)).toBe(false);
+    expect(cloudAnswered(native, 1_000 + CLOUD_CHECK_MS)).toBeUndefined();
     expect(await cloudAnswers(native, 1_000 + CLOUD_CHECK_MS - 1)).toBe(false);
     expect(dashboardChecks()).toHaveLength(1);
     native.health.delete(CLOUD_DASHBOARD);
@@ -419,10 +425,13 @@ describe('KRNL Cloud is offered only while its dashboard answers', () => {
 
 describe('first run in the desktop app', () => {
   test('Connect to a server opens Add remote home, and the home it adds opens', async () => {
-    await welcome();
+    welcome();
     await settle();
     await click(byText('Connect to a server', 'button'));
     expect(byText('Add remote home', 'h2')).toBeTruthy();
+    // KRNL Cloud answers, so it is a host to choose, but its sign-in is on the page behind, not here again.
+    expect(document.getElementById('home-host')).toBeTruthy();
+    expect(document.querySelector('[role="dialog"] [data-testid="cloud-sign-in"]')).toBeNull();
     await type(document.getElementById('home-name'), 'Work VPS');
     await type(document.getElementById('home-url'), 'https://vps.example.com');
     await type(document.getElementById('home-token'), 'vps-admin-token-0123456789abcdefghij');
@@ -434,9 +443,14 @@ describe('first run in the desktop app', () => {
   });
 
   test('a remote home has no first-run choices of homes', async () => {
-    const vps = registry.add({ name: 'Work VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    const vps = registry.add({
+      name: 'Work VPS',
+      hostType: 'vps',
+      endpointUrl: 'https://vps.example.com',
+      authMode: 'token',
+    });
     const client = { close: async () => {} } as unknown as ConvexReactClient;
-    await render(
+    render(
       <MemoryRouter>
         <HomesContext.Provider value={{ registry, env, home: vps, client }}>
           <Welcome />

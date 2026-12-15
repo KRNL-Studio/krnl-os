@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
-import { addCloudHomes, cloudAccess, cloudAnswers, openable, type CloudAccount } from './cloud';
+import { cn } from '@/lib/utils';
+import { addCloudHomes, cloudAccess, cloudAnswered, cloudAnswers, openable, type CloudAccount } from './cloud';
 import type { HomeEnv } from './connection';
 import type { NativeBridge } from './native';
 import type { HomeRegistry } from './registry';
@@ -9,7 +10,10 @@ import type { WorkspaceHome } from './types';
 /** Whether KRNL Cloud's dashboard answers from this app (`cloudAnswers`): null while it is asked, false in an app
  *  without the commands, and false when `ask` is false. */
 export function useCloudAnswers(bridge: NativeBridge | null, ask = true): boolean | null {
-  const [answers, setAnswers] = useState<boolean | null>(bridge && ask ? null : false);
+  // A kept answer shows at once, so nothing appears a moment after the page.
+  const [answers, setAnswers] = useState<boolean | null>(() =>
+    bridge && ask ? (cloudAnswered(bridge) ?? null) : false,
+  );
   useEffect(() => {
     if (!bridge || !ask) return;
     let live = true;
@@ -66,9 +70,40 @@ export function CloudSignIn({
   className,
   forCloudHome = false,
 }: Props) {
+  const sign = useCloudSignIn({ registry, env, onSignedIn, forCloudHome });
+  if (!sign.available) return null;
+  return (
+    <div className={className} data-testid="cloud-sign-in">
+      {sign.waiting ? (
+        <div className="flex items-center gap-2">
+          <p className="flex-1 text-sm text-muted-foreground" role="status">
+            Finish signing in in your browser…
+          </p>
+          <Button type="button" variant="ghost" size="sm" onClick={sign.cancel}>
+            Cancel
+          </Button>
+        </div>
+      ) : (
+        <Button type="button" variant={variant} className="w-full" onClick={sign.start}>
+          {label}
+        </Button>
+      )}
+      <CloudSignInMessages sign={sign} className="mt-2" />
+    </div>
+  );
+}
+
+export type CloudSignInState = ReturnType<typeof useCloudSignIn>;
+
+/** The sign-in without its look, for a page that shows it its own way (Welcome shows it as a quiet link). */
+export function useCloudSignIn({
+  registry,
+  env,
+  onSignedIn,
+  forCloudHome = false,
+}: Pick<Props, 'registry' | 'env' | 'onSignedIn' | 'forCloudHome'>) {
   const commands = useCloudCommands(env.bridge, forCloudHome);
   const answers = useCloudAnswers(env.bridge, !forCloudHome);
-  const available = forCloudHome ? commands : answers;
   const [waiting, setWaiting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
@@ -79,7 +114,6 @@ export function CloudSignIn({
     },
     [],
   );
-  if (!available) return null;
   const cloud = cloudAccess(env.bridge);
 
   const signIn = async () => {
@@ -103,32 +137,30 @@ export function CloudSignIn({
     }
   };
 
+  return {
+    available: !!(forCloudHome ? commands : answers),
+    waiting,
+    error,
+    note,
+    start: () => void signIn(),
+    cancel: () => void cloud.cancel().catch(() => {}),
+  };
+}
+
+/** What a sign-in came back with: why it failed, or that the account has nothing running yet. */
+export function CloudSignInMessages({ sign, className }: { sign: CloudSignInState; className?: string }) {
   return (
-    <div className={className} data-testid="cloud-sign-in">
-      {waiting ? (
-        <div className="flex items-center gap-2">
-          <p className="flex-1 text-sm text-muted-foreground" role="status">
-            Finish signing in in your browser…
-          </p>
-          <Button type="button" variant="ghost" size="sm" onClick={() => void cloud.cancel().catch(() => {})}>
-            Cancel
-          </Button>
-        </div>
-      ) : (
-        <Button type="button" variant={variant} className="w-full" onClick={() => void signIn()}>
-          {label}
-        </Button>
-      )}
-      {error && (
-        <p role="alert" className="mt-2 text-sm text-destructive">
-          {error}
+    <>
+      {sign.error && (
+        <p role="alert" className={cn('text-sm text-danger-fg', className)}>
+          {sign.error}
         </p>
       )}
-      {note && (
-        <p role="status" className="mt-2 text-sm text-muted-foreground">
-          {note}
+      {sign.note && (
+        <p role="status" className={cn('text-sm text-muted-foreground', className)}>
+          {sign.note}
         </p>
       )}
-    </div>
+    </>
   );
 }

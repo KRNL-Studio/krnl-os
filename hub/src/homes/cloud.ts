@@ -89,7 +89,13 @@ export const CLOUD_DASHBOARD = 'https://app.krnlcloud.app';
 /** How long one answer to `cloudAnswers` is kept: every place that offers the sign-in shares it. */
 export const CLOUD_CHECK_MS = 60_000;
 
-let checked: { bridge: NativeBridge; at: number; answer: Promise<boolean> } | null = null;
+let checked: { bridge: NativeBridge; at: number; answer: Promise<boolean>; known?: boolean } | null = null;
+
+/** The kept answer of `cloudAnswers`, if there is one and it has come: a page can show it at once. */
+export function cloudAnswered(bridge: NativeBridge | null, now: number = Date.now()): boolean | undefined {
+  if (!bridge) return false;
+  return checked && checked.bridge === bridge && now - checked.at < CLOUD_CHECK_MS ? checked.known : undefined;
+}
 
 /**
  * Whether KRNL Cloud can be signed in to from here now: this app has the commands, and the dashboard answers its
@@ -108,7 +114,11 @@ export function cloudAnswers(bridge: NativeBridge | null, now: number = Date.now
     const health = await testConnection({ endpointUrl: account?.dashboard ?? CLOUD_DASHBOARD }, { bridge });
     return health.ok;
   })();
-  checked = { bridge, at: now, answer };
+  const entry: NonNullable<typeof checked> = { bridge, at: now, answer };
+  void answer.then((known) => {
+    entry.known = known;
+  });
+  checked = entry;
   return answer;
 }
 
@@ -177,5 +187,5 @@ export function whereDeleted(hostType: HostType | undefined): string {
   if (hostType === 'cloud')
     return ' This deletes it on KRNL Cloud, where this home runs. To end its plan and billing, use the KRNL Cloud dashboard.';
   if (hostType && hostType !== 'local') return ' This deletes it on the server this home runs on.';
-  return ' This deletes it from this computer only. Workspaces on other servers are not touched.';
+  return ' This deletes it from this computer only. Workspaces on servers are not touched.';
 }
