@@ -375,9 +375,10 @@ async fn sixteen_slots_and_controller_deadline_bound_in_flight_requests() {
     let mut streams = Vec::new();
     for slot in 0..CONCURRENT {
         let mut stream = UnixStream::connect(ingress.socket_path()).await.unwrap();
-        // Spread over addresses: one address may hold only PER_ADDRESS_IN_FLIGHT of the slots.
+        // Spread over addresses in different networks: one address may hold only
+        // PER_ADDRESS_IN_FLIGHT of the slots, and one network PER_NETWORK_IN_FLIGHT.
         let request = start_request("GET", &format!("{FORM_PREFIX}{TOKEN}"))
-            .replace("192.0.2.1", &format!("198.51.100.{}", slot / PER_ADDRESS_IN_FLIGHT));
+            .replace("192.0.2.1", &format!("198.51.{}.1", slot / PER_ADDRESS_IN_FLIGHT));
         stream.write_all(format!("{request}\r\n").as_bytes()).await.unwrap();
         entering.recv().await.unwrap();
         streams.push(stream);
@@ -438,4 +439,29 @@ fn an_ipv6_slash_64_shares_one_budget() {
     assert_eq!(limiter.admit(now, budget_key(next_64)), Ok(()));
     let v4: IpAddr = "192.0.2.1".parse().unwrap();
     assert_eq!(budget_key(v4), v4);
+}
+
+/// A client with several /64s, or several IPv4 addresses side by side, still holds only its network's
+/// share of the slots.
+#[test]
+fn one_network_holds_only_its_share_of_the_slots() {
+    for (base, other_net) in [("2001:db8:1:{}::1", "2001:db8:2::1"), ("203.0.113.{}", "203.0.114.1")] {
+        let in_flight = InFlight::default();
+        let mut held = Vec::new();
+        for n in 0..PER_NETWORK_IN_FLIGHT / PER_ADDRESS_IN_FLIGHT {
+            let address: IpAddr = base.replace("{}", &(n + 1).to_string()).parse().unwrap();
+            for _ in 0..PER_ADDRESS_IN_FLIGHT {
+                held.push(AddressSlot::take(&in_flight, address).expect("within the address's share"));
+            }
+        }
+        let next: IpAddr = base.replace("{}", "99").parse().unwrap();
+        assert!(AddressSlot::take(&in_flight, next).is_none(), "{next} took more than its network's share");
+        let other: IpAddr = other_net.parse().unwrap();
+        assert!(AddressSlot::take(&in_flight, other).is_some(), "{other} is another network");
+        // A freed slot can be taken again, and nothing is left counted once all are dropped.
+        held.pop();
+        held.push(AddressSlot::take(&in_flight, next).expect("a freed slot"));
+        drop(held);
+        assert!(in_flight.lock().unwrap().is_empty());
+    }
 }

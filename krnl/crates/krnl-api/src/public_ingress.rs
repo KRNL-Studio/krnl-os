@@ -40,6 +40,10 @@ const PER_HOSTNAME: usize = 600;
 const CONCURRENT: usize = 16;
 /// Requests one address may have in flight at once, so one client cannot hold every slot.
 const PER_ADDRESS_IN_FLIGHT: usize = 4;
+/// Requests one network (an IPv4 /24 or an IPv6 /48) may have in flight at once. Most IPv6 sites are
+/// handed a /56 or a /48, and a host often has a few IPv4 addresses side by side: four /64s or four
+/// addresses would otherwise hold every slot.
+const PER_NETWORK_IN_FLIGHT: usize = 8;
 const SOCKET_NAME: &str = "public.sock";
 
 struct Publication {
@@ -62,31 +66,49 @@ struct Admitted {
     _slot: AddressSlot,
 }
 
-/// One of an address's in-flight requests. Dropping it frees the slot.
+/// In-flight requests, counted per address budget and per network (`InFlightKey`).
+type InFlight = Arc<Mutex<HashMap<InFlightKey, usize>>>;
+
+/// An address budget (`budget_key`) or a network (`network_key`). Kept apart, since a network's
+/// key can equal an address's.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum InFlightKey {
+    Address(IpAddr),
+    Network(IpAddr),
+}
+
+/// One of an address's in-flight requests, counted for its address and its network. Dropping it
+/// frees the slot in both.
 struct AddressSlot {
-    in_flight: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    key: IpAddr,
+    in_flight: InFlight,
+    keys: [InFlightKey; 2],
 }
 
 impl AddressSlot {
-    fn take(in_flight: &Arc<Mutex<HashMap<IpAddr, usize>>>, key: IpAddr) -> Option<Self> {
+    fn take(in_flight: &InFlight, client: IpAddr) -> Option<Self> {
+        let keys = [InFlightKey::Address(budget_key(client)), InFlightKey::Network(network_key(client))];
         let mut map = in_flight.lock().unwrap();
-        let count = map.entry(key).or_default();
-        if *count >= PER_ADDRESS_IN_FLIGHT {
-            return None;
+        for (key, cap) in keys.iter().zip([PER_ADDRESS_IN_FLIGHT, PER_NETWORK_IN_FLIGHT]) {
+            if map.get(key).is_some_and(|&count| count >= cap) {
+                return None;
+            }
         }
-        *count += 1;
-        Some(Self { in_flight: in_flight.clone(), key })
+        for key in keys {
+            *map.entry(key).or_default() += 1;
+        }
+        Some(Self { in_flight: in_flight.clone(), keys })
     }
 }
 
 impl Drop for AddressSlot {
     fn drop(&mut self) {
         let mut map = self.in_flight.lock().unwrap();
-        if let Some(count) = map.get_mut(&self.key) {
-            *count -= 1;
-            if *count == 0 {
-                map.remove(&self.key);
+        for key in &self.keys {
+            if let Some(count) = map.get_mut(key) {
+                *count -= 1;
+                if *count == 0 {
+                    map.remove(key);
+                }
             }
         }
     }
@@ -98,6 +120,14 @@ fn budget_key(client: IpAddr) -> IpAddr {
     match client {
         IpAddr::V4(_) => client,
         IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+    }
+}
+
+/// The network an address belongs to, for in-flight requests: its IPv4 /24 or its IPv6 /48.
+fn network_key(client: IpAddr) -> IpAddr {
+    match client {
+        IpAddr::V4(v4) => IpAddr::V4((u32::from(v4) & 0xffff_ff00).into()),
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !((1u128 << 80) - 1)).into()),
     }
 }
 
@@ -363,7 +393,7 @@ struct Ingress {
     profile: watch::Receiver<Option<Arc<Profile>>>,
     limit: Mutex<Rate>,
     active: Arc<Semaphore>,
-    in_flight: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    in_flight: InFlight,
 }
 
 impl Ingress {
@@ -421,7 +451,7 @@ impl Ingress {
             return unavailable();
         };
         let key = budget_key(client);
-        let Some(slot) = AddressSlot::take(&self.in_flight, key) else {
+        let Some(slot) = AddressSlot::take(&self.in_flight, client) else {
             return reply(StatusCode::TOO_MANY_REQUESTS, Some(1));
         };
         let Ok(permit) = self.active.clone().try_acquire_owned() else {
