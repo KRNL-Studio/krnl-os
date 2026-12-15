@@ -120,12 +120,14 @@ fn preview(stale: &[&Stale], now: f64) -> String {
 /// The day's digest replaces the one before, rather than stacking up: an owner's earlier ones are
 /// marked done, so a project with nothing stale today drops out of the inbox too. The open items are
 /// read first and marked after: marking one takes it out of the range, so the walk meets the same
-/// rows. TS: issueAging.ts:55
+/// rows. The walk goes newest first: yesterday's digest is among an owner's newest items, and oldest
+/// first it sat past the cap for anyone with a busy inbox, so a new one stacked up every day.
+/// TS: issueAging.ts:55 walks oldest first.
 fn clear_earlier(w: &Write, recipient_id: &str, now: f64) -> AppResult<()> {
     let range = Index::get(Table::Notifications, "by_recipientId_and_doneAt")?
         .eq("recipientId", recipient_id)
         .eq("doneAt", Value::Null);
-    for n in take_rows(w.walk(&range, Order::Asc, None)?, EARLIER_LOOKED) {
+    for n in take_rows(w.walk(&range, Order::Desc, None)?, EARLIER_LOOKED) {
         if str_of(&n, "kind") == "stale" {
             w.patch(Table::Notifications, str_of(&n, "_id"), fields(json!({ "doneAt": js_number(now) })))?;
         }

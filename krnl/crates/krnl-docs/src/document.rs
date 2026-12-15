@@ -100,7 +100,10 @@ fn inline_content(value: &Value, links: bool) -> AppResult<()> {
     Ok(())
 }
 
-/// TS: lib/document.ts tableContent.
+/// The most grid columns a table may take, spans counted: as many as it may give widths for.
+pub(crate) const MAX_TABLE_COLUMNS: u64 = 1000;
+
+/// TS: lib/document.ts tableContent. Rust also refuses a row wider than `MAX_TABLE_COLUMNS`.
 fn table_content(value: &Value) -> AppResult<()> {
     let Some(table) = object(value) else { return fail("Invalid table content") };
     let rows = match table.get("rows") {
@@ -144,6 +147,16 @@ fn table_content(value: &Value) -> AppResult<()> {
             return fail("Invalid table row");
         }
         fields(row, &["cells"])?;
+        // How many grid columns the row takes. The editor lays a table out on a grid as wide as its
+        // widest row, so a few wide spans could otherwise ask for gigabytes.
+        let mut row_width = 0;
+        for cell in row_cells {
+            let colspan = cell.get("props").and_then(|p| p.get("colspan")).and_then(Value::as_u64).unwrap_or(1);
+            row_width += colspan.max(1);
+            if row_width > MAX_TABLE_COLUMNS {
+                return fail("Invalid table cell span");
+            }
+        }
         for cell in row_cells {
             if cell.is_null() {
                 continue;
@@ -523,6 +536,28 @@ pub fn document_markdown(doc: &Node) -> AppResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn table(rows: Vec<Value>) -> Value {
+        json!([{ "type": "table", "content": { "type": "tableContent", "rows": rows } }])
+    }
+
+    fn spanned(colspan: u64) -> Value {
+        json!({ "type": "tableCell", "content": [], "props": { "colspan": colspan } })
+    }
+
+    #[test]
+    fn a_table_wider_than_its_column_limit_is_refused_before_it_is_laid_out() {
+        // Two cells each a thousand columns wide, over 600 rows: a grid of 1.2 million cells, where
+        // the same spans over a thousand rows would ask for gigabytes.
+        let mut rows = vec![json!({ "cells": [spanned(1000), spanned(1000)] })];
+        rows.extend((0..600).map(|_| json!({ "cells": ["x"] })));
+        let e = blocks_node(&table(rows)).unwrap_err();
+        assert_eq!(e.to_string(), "Invalid table cell span");
+        let e = blocks_node(&table(vec![json!({ "cells": [spanned(999), "a", "b"] })])).unwrap_err();
+        assert_eq!(e.to_string(), "Invalid table cell span");
+        // A thousand columns, spans counted, is still a table.
+        blocks_node(&table(vec![json!({ "cells": [spanned(998), "a", "b"] })])).unwrap();
+    }
 
     #[test]
     fn a_refused_block_is_named_by_its_position() {

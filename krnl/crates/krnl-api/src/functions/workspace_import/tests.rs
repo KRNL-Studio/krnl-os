@@ -155,11 +155,10 @@ fn export_zip(w: &World, who: &Identity, ws: &str, files: &[(&str, &[u8])]) -> (
 
 fn import_into(w: &World, who: &Identity, bytes: Vec<u8>) -> AppResult<Value> {
     let ctx = Ctx::new(&w.app, who);
-    w.app.store.write(|t| import(&ctx, t, bytes, LOCAL_LIMITS).map_err(anyhow::Error::from)).map_err(|e| {
-        match e.downcast() {
-            Ok(app) => app,
-            Err(e) => AppError::Internal(e),
-        }
+    let export = read_export(bytes, LOCAL_LIMITS)?;
+    w.app.store.write(|t| import(&ctx, t, export).map_err(anyhow::Error::from)).map_err(|e| match e.downcast() {
+        Ok(app) => app,
+        Err(e) => AppError::Internal(e),
     })
 }
 
@@ -608,9 +607,10 @@ fn the_tables_are_counted_as_read_against_the_limit() {
     let (a, b) = (rows(30), rows(30));
     let bytes =
         zip_of(&[("tables/workspaces.json", workspaces.as_str()), ("tables/a.json", &a), ("tables/b.json", &b)]);
-    let limit = (workspaces.len() + a.len() + b.len()) as u64;
+    let tables = (workspaces.len() + a.len() + b.len()) as u64;
+    let limit = Limits { tables, ..LOCAL_LIMITS };
     assert!(read_export(bytes.clone(), limit).is_ok());
-    let error = read_export(bytes, limit - 1).err().unwrap().to_string();
+    let error = read_export(bytes, Limits { tables: tables - 1, ..LOCAL_LIMITS }).err().unwrap().to_string();
     assert!(error.contains("too much to import here"), "{error}");
 
     // A ZIP that says each table is one byte but unpacks to more is refused, however high the limit: the
@@ -619,6 +619,31 @@ fn the_tables_are_counted_as_read_against_the_limit() {
     assert!(read_export(bytes.clone(), limit).is_ok());
     let error = read_export(declare_sizes(bytes, 1), limit).err().unwrap().to_string();
     assert!(error.contains("could not be read"), "{error}");
+}
+
+#[test]
+fn the_values_the_tables_hold_are_counted_against_the_limit() {
+    // Few bytes, many values: parsed, each `{}` takes far more room than its two bytes of text.
+    let ws = new_id(Table::Workspaces);
+    let workspaces = json!([{ "_id": ws, "name": "Small" }]).to_string();
+    let rows = format!("[{}]", vec!["{}"; 1000].join(","));
+    let bytes = zip_of(&[("tables/workspaces.json", workspaces.as_str()), ("tables/docs.json", &rows)]);
+    let values = values_in(&workspaces) + values_in(&rows);
+    assert!(values >= 1000, "{values}");
+    assert!(read_export(bytes.clone(), Limits { values, ..LOCAL_LIMITS }).is_ok());
+    let error = read_export(bytes, Limits { values: values - 1, ..LOCAL_LIMITS }).err().unwrap().to_string();
+    assert!(error.contains("too many to import here"), "{error}");
+    assert!(!error.contains("desktop app"), "{error}");
+    // A server's refusal says where the export can go instead.
+    let small = HOSTED_LIMITS.values.min(values - 1);
+    let bytes = zip_of(&[("tables/workspaces.json", workspaces.as_str()), ("tables/docs.json", &rows)]);
+    let error = read_export(bytes, Limits { values: small, ..HOSTED_LIMITS }).err().unwrap().to_string();
+    assert!(error.contains("desktop app"), "{error}");
+
+    // Brackets and commas inside strings are text, not values.
+    assert_eq!(values_in(r#"[{"a":"[,{,\"[,"}]"#), 2);
+    // A hosted core parses at most a few million values, whatever the bytes allow.
+    const { assert!(HOSTED_LIMITS.values <= 4 * 1024 * 1024) };
 }
 
 fn zip_of_deflated(files: &[(&str, &str)]) -> Vec<u8> {
@@ -672,4 +697,38 @@ fn links_in_text_to_things_that_did_not_come_in_are_counted() {
     let description = str_of(p, "description");
     assert!(description.contains(&format!("atlas://project/{}", str_of(p, "_id"))), "{description}");
     assert!(description.contains(&gone), "{description}");
+}
+
+fn issue_row(id: &str, parent: &str) -> (&'static str, Table, Doc) {
+    let row = json!({ "_id": id, "_creationTime": 1.0, "parentId": parent });
+    ("issues", Table::Issues, row.as_object().unwrap().clone())
+}
+
+#[test]
+fn a_long_chain_below_a_missing_parent_leaves_in_one_pass() {
+    // 3000 issues, each a sub-issue of the one before; the first one's parent is not in the export.
+    // Then a cycle of two with nothing missing, and one top-level issue: those come in.
+    let ids: Vec<String> = (0..3000).map(|_| new_id(Table::Issues)).collect();
+    let mut rows = vec![issue_row(&ids[0], &new_id(Table::Issues))];
+    rows.extend(ids.windows(2).map(|pair| issue_row(&pair[1], &pair[0])));
+    let (a, b, top) = (new_id(Table::Issues), new_id(Table::Issues), new_id(Table::Issues));
+    rows.push(issue_row(&a, &b));
+    rows.push(issue_row(&b, &a));
+    rows.push(issue_row(&top, ""));
+    let total = rows.len();
+
+    let mut report = Report::default();
+    let mut lookups = 0usize;
+    prune_orphans(&mut rows, &mut report, |table| {
+        lookups += 1;
+        parents(table)
+    });
+
+    let kept: Vec<&str> = rows.iter().map(|(_, _, row)| str_of(row, "_id")).collect();
+    assert_eq!(kept, [a.as_str(), b.as_str(), top.as_str()]);
+    assert_eq!(report.left_out["issues"].0, 3000);
+    assert_eq!(report.left_out["issues"].1, "Its parent is not in the export.");
+    // Each row's parents are read once. Pruning a level per pass read every row once per level: about
+    // 3000 * 3000 lookups, all inside the import's write.
+    assert_eq!(lookups, total);
 }

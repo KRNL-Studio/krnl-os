@@ -568,13 +568,21 @@ async fn health(State(app): State<Arc<App>>, req: Request) -> Response {
         "version": env!("CARGO_PKG_VERSION"),
         "blobs": if app.blobs.get().is_some() { "s3" } else { "sqlite" },
     });
+    // TS: hub/server/handler.ts:242-243. A hosted core with a problem in its configuration is not ok, and says
+    // what to fix (functions/config_check.rs). A local core has nothing to check.
+    let mut status = StatusCode::OK;
     if deep {
-        value["config"] = json!([]);
+        let config = functions::config_check::problems(app.mode() == "hosted", &|name| app.outbound.env(name));
+        if !config.is_empty() {
+            value["ok"] = json!(false);
+            status = StatusCode::SERVICE_UNAVAILABLE;
+        }
+        value["config"] = json!(config);
     }
     if SERVES_TEST_PEOPLE {
         value["people"] = json!(true);
     }
-    json_answer(StatusCode::OK, value)
+    json_answer(status, value)
 }
 
 /// A request naming a person this build cannot answer as.
@@ -1778,6 +1786,54 @@ mod tests {
             }
             assert_eq!(res.headers()["x-request-id"], "effective-route-test");
         }
+    }
+
+    // TS: hub/server/handler.ts:242-243. A hosted core's deep check lists what is wrong with its configuration,
+    // and is not ok until it is fixed (functions/config_check.rs has the problems themselves).
+    #[tokio::test]
+    async fn hosted_deep_health_lists_configuration_problems() {
+        use tower::ServiceExt;
+        let (_dir, mut hosted) = app("deep-health-hosted");
+        let tokens = json!([{ "token": "t".repeat(40), "id": "ada", "name": "Ada", "admin": true }]).to_string();
+        hosted.install_remote_auth(remote_auth::RemoteAuth::tokens(&tokens, None).unwrap());
+        let hosted = Arc::new(hosted);
+        let routes = router(hosted.clone());
+        let ask = || {
+            let req = Request::builder()
+                .uri("/api/health?deep=1")
+                .header(header::HOST, "127.0.0.1:0")
+                .header(header::AUTHORIZATION, "Bearer test-cron")
+                .body(Body::empty())
+                .unwrap();
+            let routes = routes.clone();
+            async move {
+                let res = routes.oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        hosted.outbound.set_env(&[("CRON_SECRET", "test-cron"), ("ATLAS_PUBLIC_URL", "http://os.krnl.studio")]);
+        let (status, value) = ask().await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["database"], "ok");
+        let config: Vec<String> = serde_json::from_value(value["config"].clone()).unwrap();
+        assert_eq!(config.len(), 2, "{config:?}");
+        assert!(config[0].starts_with("ATLAS_PUBLIC_URL must be an https address"));
+        assert!(config[1].starts_with("ATLAS_DEVMODE_KEYS is not set"));
+
+        let keys = functions::config_check::tests_key_set();
+        hosted.outbound.set_env(&[
+            ("CRON_SECRET", "test-cron"),
+            ("ATLAS_PUBLIC_URL", "https://os.krnl.studio"),
+            ("ATLAS_DEVMODE_KEYS", &keys),
+        ]);
+        let (status, value) = ask().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["config"], json!([]));
     }
 
     #[tokio::test]

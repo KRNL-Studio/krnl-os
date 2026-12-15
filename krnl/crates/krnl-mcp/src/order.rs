@@ -1,6 +1,7 @@
 //! The order an object's keys came in. JavaScript keeps it, and a refusal that names several
 //! arguments names them in that order (`unknownArguments`); the core reads JSON into sorted maps.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -58,6 +59,9 @@ impl<'de> Visitor<'de> for Seek<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut keys: Vec<String> = Vec::new();
+        // Looked up per key: `keys.contains` made a body of tens of thousands of keys (a 256 KB
+        // request holds about 37,000) quadratic, on the async worker that answers MCP.
+        let mut listed: HashSet<String> = HashSet::new();
         // JSON.parse keeps the last value of a key sent twice; so does the descent here.
         let mut found = None;
         while let Some(key) = map.next_key::<String>()? {
@@ -68,7 +72,8 @@ impl<'de> Visitor<'de> for Seek<'_> {
                 }
                 None => {
                     map.next_value::<IgnoredAny>()?;
-                    if !keys.contains(&key) {
+                    if !listed.contains(&key) {
+                        listed.insert(key.clone());
                         keys.push(key);
                     }
                 }
@@ -141,5 +146,16 @@ mod tests {
         assert_eq!(keys_in_order(br#"{"b":1,"a":2,"b":3}"#, &[]).unwrap(), ["b", "a"]);
         let raw = br#"{"args":{"x":1},"args":{"z":1,"y":2}}"#;
         assert_eq!(keys_in_order(raw, &["args"]).unwrap(), ["z", "y"]);
+    }
+
+    #[test]
+    fn a_body_of_many_keys_keeps_each_once_in_its_first_place() {
+        let keys: Vec<String> = (0..40_000).map(|n| format!("k{n}")).collect();
+        let mut raw = String::from("{");
+        for key in keys.iter().chain(keys.iter().rev()) {
+            raw.push_str(&format!("\"{key}\":1,"));
+        }
+        raw.push_str("\"k0\":2}");
+        assert_eq!(keys_in_order(raw.as_bytes(), &[]).unwrap(), keys);
     }
 }

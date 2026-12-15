@@ -276,9 +276,12 @@ fn keep_receipt(w: &Write, owner: &str, op: &str, path: &str, v: &Value) -> anyh
         "insert into receipts (owner, op_id, path, result, writes, at) values (?1, ?2, ?3, ?4, ?5, ?6)",
         krnl_store::rusqlite::params![owner, op, path, result.to_string(), serde_json::to_string(&writes)?, now],
     )?;
-    w.conn().execute("delete from receipts where at < ?1", [now - 24.0 * 3600.0 * 1000.0])?;
+    w.conn().execute(EXPIRE_RECEIPTS, [now - 24.0 * 3600.0 * 1000.0])?;
     Ok(())
 }
+
+/// Receipts are kept for a day. It runs with every change, so it goes by the receipts_by_at index.
+const EXPIRE_RECEIPTS: &str = "delete from receipts where at < ?1";
 
 /// Run a request's calls as the person the app was started for, and answer them.
 pub async fn handle(app: Arc<App>, body: Value) -> Value {
@@ -554,6 +557,20 @@ mod tests {
         });
         assert!(late.is_err());
         assert_eq!(users(&app).unwrap(), before);
+    }
+
+    #[test]
+    fn dropping_old_receipts_uses_their_index_instead_of_reading_every_receipt() {
+        let (_dir, app) = app("receipts-by-at");
+        let plan = app
+            .store
+            .read(|r| {
+                let mut q = r.conn().prepare(&format!("explain query plan {EXPIRE_RECEIPTS}"))?;
+                let rows = q.query_map([0.0], |row| row.get::<_, String>(3))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
+            })
+            .unwrap();
+        assert!(plan.contains("receipts_by_at"), "{plan}");
     }
 
     #[test]

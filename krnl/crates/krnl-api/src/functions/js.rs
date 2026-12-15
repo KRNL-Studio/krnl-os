@@ -161,10 +161,42 @@ pub fn to_iso_string(ms: f64) -> Option<String> {
     ))
 }
 
+/// Compares two `order` values, smallest first, with a missing one (NaN) after every number.
+/// The TypeScript sorts compared with `a - b`, which is NaN for a missing order; Rust's sort panics
+/// on a comparison that is not a total order, so a missing order needs a place of its own.
+pub fn order_cmp(a: f64, b: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+    }
+}
+
+/// As `order_cmp`, largest first, with a missing order still after every number.
+pub fn order_cmp_desc(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => order_cmp(b, a),
+        _ => order_cmp(a, b),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_missing_order_goes_after_every_number_either_way() {
+        let mut v = [2.0, f64::NAN, 1.0, f64::NAN, 3.0];
+        v.sort_by(|a, b| order_cmp(*a, *b));
+        assert_eq!(&v[..3], &[1.0, 2.0, 3.0]);
+        assert!(v[3..].iter().all(|n| n.is_nan()));
+        v.sort_by(|a, b| order_cmp_desc(*a, *b));
+        assert_eq!(&v[..3], &[3.0, 2.0, 1.0]);
+        assert!(v[3..].iter().all(|n| n.is_nan()));
+    }
 
     #[test]
     fn strings_trim_and_cut_as_javascript_counts() {

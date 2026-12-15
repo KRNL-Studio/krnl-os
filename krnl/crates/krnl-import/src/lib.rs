@@ -380,6 +380,16 @@ impl<'a, 'c> Run<'a, 'c> {
         let created = r["creationTime"].as_f64().with_context(|| format!("{table} {id} has no creation time"))?;
         let Some(Value::Object(mut doc)) = r.get("doc").cloned() else { bail!("{table} {id} has no fields") };
         let header = self.header.as_ref().expect("checked in take");
+        // A row that says it was made in this computer's future (as the export's own time may be, by a
+        // little) cannot be right. Taken, its time became the floor of every creation time this database
+        // gives out after (the store opens on the largest it holds), so every new row sorted as if made
+        // in that future, for good.
+        ensure!(
+            created.is_finite() && created >= 0.0 && created <= (self.now + AHEAD) as f64,
+            "{table} {id} says it was made at {created}, which is not a time it could have been made \
+             (this computer's clock says {})",
+            iso_of(self.now)
+        );
         let (workspace, digested) = (header.workspace.clone(), header.digested);
         ensure!(header.tables.contains(&table), "a row of {table}, which the header does not list");
         ensure!(self.ids.insert(id.clone(), table.clone()).is_none(), "{table} {id} is in the file twice");

@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use super::args::{args, id_arg};
 use super::delete_forever::stalled;
 use super::folders::MAX_DEPTH;
-use super::js::{js_number, truthy};
+use super::js::{js_number, order_cmp_desc, truthy};
 use super::{fields, str_of, Functions, Job, Jobs, Run};
 use crate::access::{access, is_admin, require_member, take, visible_project_ids, FOLDER_LIMIT};
 use crate::rpc::Ctx;
@@ -122,7 +122,7 @@ fn start(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     let mut roots: Vec<_> =
         all.iter().filter(|f| opt(f, "projectId") == Some(&to) && opt(f, "parentId").is_none()).collect();
-    roots.sort_by(|a, b| order(b).partial_cmp(&order(a)).unwrap_or(std::cmp::Ordering::Equal));
+    roots.sort_by(|a, b| order_cmp_desc(order(a), order(b)));
     let top = w.insert(
         Table::Folders,
         fields(json!({
