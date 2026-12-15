@@ -1579,6 +1579,13 @@ async fn the_owner_gets_export_and_delete_buttons_for_their_own_workspace_only()
     let workspace = create(&h, &alice, csrf(&page), solo("<Alice & co>", "alice-data")).await;
     let id = workspace["id"].as_str().unwrap();
     let path = format!("/workspaces/{id}/manage");
+    // An unpaid reservation has no assigned slug, so neither export nor delete could act on it.
+    assert!(!h.dashboard(&alice).await.contains("Export or delete"));
+    assert_eq!(h.request(get_request(&path, Some(&alice))).await.status(), StatusCode::NOT_FOUND);
+    // Through checkout, as the billing worker leaves it.
+    h.conn()
+        .execute("UPDATE workspaces SET slug = 'alice-data', access_state = 'active' WHERE id = ?1", [id])
+        .unwrap();
     assert!(h.dashboard(&alice).await.contains(&format!(r#"<a href="{path}">Export or delete</a>"#)));
 
     let response = h.request(get_request(&path, Some(&alice))).await;
@@ -1591,6 +1598,7 @@ async fn the_owner_gets_export_and_delete_buttons_for_their_own_workspace_only()
     let html = read_body(response).await;
     assert!(html.contains("&lt;Alice &amp; co&gt;") && !html.contains("<Alice"));
     assert!(html.contains("<code>alice-data</code>"));
+    assert!(html.contains("Deleting cannot be undone") && html.contains("cancels any export"));
     assert!(html.contains(&format!(r#"data-workspace="{id}""#)));
     let token = html.split_once(r#"data-csrf=""#).unwrap().1.split('"').next().unwrap();
     assert_eq!(token, csrf(&h.dashboard(&alice).await));
@@ -1611,9 +1619,14 @@ async fn the_owner_gets_export_and_delete_buttons_for_their_own_workspace_only()
     assert_eq!(script.status(), StatusCode::OK);
     assert_eq!(script.headers()[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
     let script = read_body(script).await;
-    for needed in
-        ["'X-CSRF-Token': csrf", "post('/export')", "post('/delete', { confirm_slug: confirmSlug })", "/reauth"]
-    {
+    for needed in [
+        "'X-CSRF-Token': csrf",
+        "post('/export')",
+        "post('/delete', { confirm_slug: confirmSlug })",
+        "/reauth",
+        // Delete waits while an export is being made, since deleting would cancel it.
+        "if (exporting)",
+    ] {
         assert!(script.contains(needed), "{needed}");
     }
     assert!(!script.contains("innerHTML"));

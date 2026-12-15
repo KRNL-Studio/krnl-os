@@ -12,8 +12,15 @@ use crate::{db, db_result, escape_html, now, page, session_digest, Dashboard, Ht
 
 const SCRIPT: &str = include_str!("manage.js");
 
+/// Whether the workspace has been through checkout and is not being deleted: the states the delete
+/// endpoint acts on. An unpaid reservation has no assigned slug yet, so neither button could work.
+fn manageable(workspace: &db::Workspace) -> bool {
+    workspace.slug.is_some()
+        && matches!(workspace.status.as_str(), "provisioning" | "ready" | "needs_attention" | "suspended" | "active")
+}
+
 pub(crate) fn link(workspace: &db::Workspace) -> String {
-    if workspace.slug.is_some() && workspace.status != "reservation_expired" {
+    if manageable(workspace) {
         format!(r#" <a href="/workspaces/{}/manage">Export or delete</a>"#, workspace.id)
     } else {
         String::new()
@@ -37,7 +44,9 @@ pub(crate) async fn page_for(
     };
     let workspace = db_result(state.db.run(move |conn| db::workspace_status(conn, &owner, &id, now())).await)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    let Some(slug) = workspace.slug.as_deref() else { return Err(StatusCode::NOT_FOUND) };
+    let Some(slug) = workspace.slug.as_deref().filter(|_| manageable(&workspace)) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
     let name = escape_html(&workspace.display_name);
     let slug = escape_html(slug);
     let csrf = state.csrf_token(&digest);
@@ -50,8 +59,9 @@ the unlock key shown with it: the export cannot be opened without it.</p>
 <p><button type="button" id="export">Export this workspace</button></p>
 <div id="export-status" role="status"></div>
 <h2>Delete</h2>
-<p>Deleting closes the workspace at once and removes its data. You may be asked to sign in again first. Type the
-workspace's address, <code>{slug}</code>, to confirm.</p>
+<p><strong>Deleting cannot be undone.</strong> It closes the workspace at once and removes its data. It also
+cancels any export still being made, and stops every export's download link working, so download what you need
+first. You may be asked to sign in again. Type the workspace's address, <code>{slug}</code>, to confirm.</p>
 <form id="delete"><p><label>Address <input name="confirm_slug" autocomplete="off" required></label>
 <button type="submit">Delete this workspace</button></p></form>
 <div id="delete-status" role="status"></div>

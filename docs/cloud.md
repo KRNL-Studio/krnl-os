@@ -250,10 +250,11 @@ endpoints and record the installed image digest.
 These routes are available on the dashboard host. They require the owner's dashboard session.
 Include the dashboard CSRF value in `X-CSRF-Token` on POST requests.
 
-The dashboard links each workspace to `/workspaces/{id}/manage`, a page with an export button
-and a delete form that call these routes and the deletion route below. It shows the download
-link, unlock key and SHA-256 when the export is ready, and sends the owner to `/reauth` when a
-deletion needs a fresh sign-in.
+The dashboard links each workspace past checkout to `/workspaces/{id}/manage`, a page with an
+export button and a delete form that call these routes and the deletion route below. It shows the
+download link, unlock key and SHA-256 when the export is ready, and sends the owner to `/reauth`
+when a deletion needs a fresh sign-in. It says that deletion cannot be undone and cancels exports,
+and the delete button waits while an export is being made.
 
 | Method and path | Result |
 | --- | --- |

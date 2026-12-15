@@ -3,6 +3,12 @@
 const root = document.getElementById('manage');
 const base = `/workspaces/${root.dataset.workspace}`;
 const csrf = root.dataset.csrf;
+// Deleting cancels an export still being made, so the delete button waits while one is.
+let exporting = false;
+
+function setDeleteEnabled(enabled) {
+  document.querySelector('#delete button').disabled = !enabled;
+}
 
 function say(id, text) {
   document.getElementById(id).textContent = text;
@@ -58,6 +64,8 @@ function showExport(result) {
 async function exportWorkspace() {
   const button = document.getElementById('export');
   button.disabled = true;
+  exporting = true;
+  setDeleteEnabled(false);
   say('export-status', 'Starting the export…');
   try {
     const started = await post('/export');
@@ -85,12 +93,18 @@ async function exportWorkspace() {
     say('export-status', 'Could not check the export. Reload this page to try again.');
   } finally {
     button.disabled = false;
+    exporting = false;
+    setDeleteEnabled(true);
   }
 }
 
 async function deleteWorkspace(event) {
   event.preventDefault();
   const form = event.target;
+  if (exporting) {
+    say('delete-status', 'Wait for the export to finish, and download it, before deleting.');
+    return;
+  }
   const confirmSlug = form.elements.confirm_slug.value.trim();
   form.querySelector('button').disabled = true;
   try {
