@@ -10,14 +10,16 @@
  * reads it, signed by the key the desktop app pins (tauri.conf.json, which krnld's PUBLIC_KEY equals),
  * over this very archive, for this version (release-signature.mjs). Then it copies them into DIR and
  * writes DIR/krnld.json naming each by
- * krnld's platform keys, `<os>-<arch>` as Tauri names them. URL is where the assets will be downloaded
+ * krnld's platform keys, `<os>-<arch>` as Tauri names them, and DIR/install.sh, krnld-install.sh with
+ * this release's version, address, key and each archive's SHA-256 filled in. URL is where the assets will be downloaded
  * from: a release's download address, ending in its tag. --pubkey FILE checks against another key
  * instead (a .pub file as `tauri signer generate` writes it), for release-files-test.sh.
  */
+import { createHash } from 'node:crypto';
 import { copyFileSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { krnldIn } from './krnld-archive.mjs';
-import { idOf, keyFrom, signatureOf } from './release-signature.mjs';
+import { idOf, keyFrom, signatureOf, strict } from './release-signature.mjs';
 
 // Each refusal is one line naming the file and what is wrong with it.
 process.on('uncaughtException', (e) => {
@@ -81,5 +83,30 @@ for (const a of archives) {
 }
 const manifest = { version, notes: `krnld ${version}`, pub_date: new Date().toISOString(), platforms };
 writeFileSync(join(out, 'krnld.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+
+// The install script names this release and pins each archive's SHA-256, and the key as minisign's -P
+// takes it: the second line of the public key file that the .pub (or tauri.conf.json) holds in base64.
+const pubkeyText = flags['--pubkey']
+  ? readFileSync(flags['--pubkey'], 'utf8')
+  : JSON.parse(readFileSync(new URL('../crates/krnl-desktop/tauri.conf.json', import.meta.url), 'utf8')).plugins.updater.pubkey;
+const values = {
+  VERSION: version,
+  BASE: base,
+  KEY_ID: idOf(pinned.id),
+  PUBLIC_KEY: strict(pubkeyText.trim(), 'the public key').toString('utf8').split('\n')[1],
+};
+for (const a of archives) {
+  values[`SHA256_${Object.keys(TARGETS).find((t) => TARGETS[t] === a.platform)}`] = createHash('sha256')
+    .update(readFileSync(join(out, a.to)))
+    .digest('hex');
+}
+const template = readFileSync(new URL('./krnld-install.sh', import.meta.url), 'utf8');
+const script = template.replace(/@([A-Za-z0-9_-]+)@/g, (all, key) => {
+  if (!(key in values)) throw new Error(`krnld-install.sh names @${key}@, which no release fills in`);
+  if (!/^[A-Za-z0-9+/=:._-]+$/.test(values[key])) throw new Error(`${key} cannot go in the install script: ${values[key]}`);
+  return values[key];
+});
+writeFileSync(join(out, 'install.sh'), script, { mode: 0o755 });
 for (const a of archives) console.log(`${a.to}  (${a.platform}, krnld ${a.size} bytes)  from ${a.from}`);
 console.log(`krnld.json: version ${version}, ${Object.keys(platforms).length} platform keys, each signed by the pinned key ${idOf(pinned.id)}`);
+console.log(`install.sh: krnld ${version} from ${base}, each archive's SHA-256 pinned`);
