@@ -18,8 +18,8 @@ beforeAll(async () => {
   publicJwk = await exportJWK(pair.publicKey);
 });
 
-const pass = (claims: Record<string, unknown> = {}, opts: { lifetime?: number; key?: CryptoKey | Uint8Array; alg?: string; audience?: string | string[]; jti?: string | null } = {}) => {
-  const now = Math.floor(Date.now() / 1000);
+const pass = (claims: Record<string, unknown> = {}, opts: { lifetime?: number; key?: CryptoKey | Uint8Array; alg?: string; audience?: string | string[]; jti?: string | null; signedIn?: number } = {}) => {
+  const now = Math.floor(Date.now() / 1000) + (opts.signedIn ?? 0);
   const jwt = new SignJWT({ scope: 'devmode', site: SITE, ...claims })
     .setProtectedHeader({ alg: opts.alg ?? 'ES256' })
     .setIssuer(KRNL)
@@ -81,6 +81,7 @@ describe('without a valid pass, dev mode does not exist', () => {
     ['an id too long to be one', () => pass({}, { jti: 'x'.repeat(201) })],
     ['expired', () => pass({}, { lifetime: -10 })],
     ['lives too long', () => pass({}, { lifetime: 3600 })],
+    ['signed a day from now, so good for a day', () => pass({}, { signedIn: 86_400 })],
     ['signed with a shared secret', () => pass({}, { key: new TextEncoder().encode('x'.repeat(32)), alg: 'HS256' })],
     ['signed by another key', async () => pass({}, { key: (await generateKeyPair('ES256')).privateKey })],
   ];
@@ -118,6 +119,12 @@ describe('with a valid pass', () => {
       scenarios: [{ id: 'reset', label: 'Reset to scratch' }],
       access: null,
     });
+  });
+
+  it('takes a pass from a KRNL OS whose clock is up to a minute ahead', async () => {
+    const { handler } = setup();
+    const res = await handler(await req('/krnl-devmode/', { token: await pass({}, { signedIn: 50 }) }));
+    expect(res.status).toBe(200);
   });
 
   it('signs in as a test account and passes the app cookie through', async () => {

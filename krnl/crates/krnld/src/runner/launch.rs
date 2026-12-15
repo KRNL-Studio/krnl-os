@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 
 use super::api::{AuthorityUpdate, Fence, Operation};
 use super::boxes::{self, RunBox, KILL_GRACE};
-use super::cwd::{inside, made, now_ms, scratch, scratch_name, touch_scratch};
+use super::cwd::{inside, made, now_ms, own_scratch, scratch, scratch_name, touch_scratch};
 use super::js::js_slice_end;
 use super::launches::Cleanup;
 use super::plan::{plan, tail_of, Plan};
@@ -411,8 +411,7 @@ impl Drop for StdinFile {
 
 async fn prompt_file(cfg: &Config, run: &Run, p: &Plan) -> anyhow::Result<StdinFile> {
     if let Some(text) = &p.stdin {
-        let root = scratch(cfg);
-        tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).await?;
+        let root = own_scratch(cfg).await?;
         let name = format!("{}.stdin", scratch_name(&run.id));
         let path = root.join(&name);
         // One left by a krnld that stopped mid-run would make every later start of this run fail.
