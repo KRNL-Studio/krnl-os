@@ -169,6 +169,8 @@ pub struct App {
     /// The MCP connection request a browser handed to the app's window (`mcp_handoff`), and the shell's way
     /// to show it there.
     pub(crate) mcp_handoff: mcp_handoff::Handoff,
+    /// The dev mode connection a browser handed to the app's window (`mcp_handoff::devmode`).
+    pub(crate) devmode_handoff: mcp_handoff::devmode::Handoff,
     /// How callers are told apart when the core is hosted (`install_remote_auth`); the launch token alone
     /// by default.
     pub remote_auth: remote_auth::RemoteAuth,
@@ -302,6 +304,7 @@ impl App {
             outbound: Default::default(),
             mcp: Default::default(),
             mcp_handoff: Default::default(),
+            devmode_handoff: Default::default(),
             remote_auth: Default::default(),
             cors: Default::default(),
             allowed_hosts: Vec::new(),
@@ -481,13 +484,16 @@ impl App {
 
     /// Install the shell's way to show one of this core's pages, named by its relative URL, in the app's
     /// window, brought to the front; false when it cannot open the page. Install before sharing or serving this
-    /// App. An MCP connection request a browser opens is shown there (`mcp_handoff`); with none installed,
-    /// as in a core started by hand, the browser is told to open the request in the app.
+    /// App. An MCP connection request or a dev mode approval a browser opens is shown there (`mcp_handoff`);
+    /// with none installed, as in a core started by hand, the browser is told to open the request in the app.
     pub fn install_window_opener<F: std::future::Future<Output = bool> + Send + 'static>(
         &mut self,
         opener: impl Fn(String) -> F + Send + Sync + 'static,
     ) {
-        self.mcp_handoff.install(opener);
+        let opener = Arc::new(opener);
+        let shared = opener.clone();
+        self.mcp_handoff.install(move |path| shared(path));
+        self.devmode_handoff.install(move |path| opener(path));
     }
 }
 
@@ -1276,6 +1282,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(pair::router())
         .merge(agent_kit::router())
         .merge(mcp_handoff::router())
+        .merge(mcp_handoff::devmode::router())
         .merge(side_by_side::router())
         .merge(functions::whats_true::events::router())
         .merge(functions::github_http::router())

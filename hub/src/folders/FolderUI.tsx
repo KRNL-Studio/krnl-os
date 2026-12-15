@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useNavigate } from 'react-router';
-import { Check, Folder as FolderIcon, FolderInput, FolderMinus, FolderPlus, Lock, MoreHorizontal, Pencil, Trash2, Users } from 'lucide-react';
+import { Check, Folder as FolderIcon, FolderInput, FolderMinus, FolderPlus, Lock, MoreHorizontal, Pencil, Trash2, Unlock, Users } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -19,6 +19,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { OptionSelect } from '@/components/OptionSelect';
 import { Avatar } from '@/shell/Avatar';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
+import { useLocality } from '@/shell/locality';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
@@ -327,30 +328,42 @@ export function FolderDeleteDialog({ folder, onClose }: { folder: Folder; onClos
   );
 }
 
-type Open = null | { kind: 'new' } | { kind: 'rename' } | { kind: 'access' } | { kind: 'delete' };
+type Open = null | { kind: 'new' } | { kind: 'rename' } | { kind: 'access' } | { kind: 'unrestrict' } | { kind: 'delete' };
 
 /**
  * Everything you can do to a folder, as one menu (MenuItemSpec[]) plus the dialogs it opens. A Knowledge row passes
  * `items` as its `menu`, so the "⋯", right click and the phone sheet are the same; the folder page shows them in its
  * header's "⋯". Render `dialogs` once, next to where the menu is used. `items` is empty for someone who may not
  * organise the project's folders.
+ *
+ * A local workspace has no one to keep a folder from (spec 4.2), so it offers no "Who can see it". A folder that
+ * came restricted from a server can still be opened to everyone, with "Remove restriction".
  */
 export function useFolderActions(folder: Folder | undefined, onDeleted?: () => void): { items: MenuItemSpec[]; dialogs: ReactNode } {
   const w = useWorkspace();
   const navigate = useNavigate();
   const tree = useFolders(folder?.projectId);
   const move = useMutation(api.folders.move);
+  const setAccess = useMutation(api.folders.setAccess);
   const canEdit = useCanOrganise(folder?.projectId ?? '');
   const admin = isAdmin(w);
+  const local = useLocality() === 'local';
   const [open, setOpen] = useState<Open>(null);
   if (!folder || (!canEdit && !admin)) return { items: [], dialogs: null };
   const inside = tree.within(folder._id);
   const moveTo = (parentId: Id<'folders'> | null) => void move({ folderId: folder._id, parentId }).catch((e) => toast.error(errorText(e)));
+  const access: MenuItemSpec[] = !admin
+    ? []
+    : !local
+      ? [{ id: 'access', label: 'Who can see it', icon: Users, onSelect: () => setOpen({ kind: 'access' }) }]
+      : folder.restrictedTo
+        ? [{ id: 'unrestrict', label: 'Remove restriction', icon: Unlock, onSelect: () => setOpen({ kind: 'unrestrict' }) }]
+        : [];
   const items: MenuItemSpec[] = [
     { id: 'new', label: 'New folder inside', icon: FolderPlus, onSelect: () => setOpen({ kind: 'new' }) },
     { id: 'rename', label: 'Rename', icon: Pencil, onSelect: () => setOpen({ kind: 'rename' }) },
     { id: 'move', label: 'Move to', icon: FolderInput, items: folderMoveItems(tree, folder.parentId, moveTo, inside) },
-    ...(admin ? [{ id: 'access', label: 'Who can see it', icon: Users, onSelect: () => setOpen({ kind: 'access' }) }] : []),
+    ...access,
     { separator: true },
     { id: 'delete', label: 'Delete folder', icon: Trash2, danger: true, onSelect: () => setOpen({ kind: 'delete' }) },
   ];
@@ -368,6 +381,17 @@ export function useFolderActions(folder: Folder | undefined, onDeleted?: () => v
       )}
       {open?.kind === 'rename' && <FolderNameDialog projectId={folder.projectId} folder={folder} onClose={() => setOpen(null)} />}
       {open?.kind === 'access' && <FolderAccessDialog folderId={folder._id} onClose={() => setOpen(null)} />}
+      {open?.kind === 'unrestrict' && (
+        <ConfirmDialog
+          open
+          onOpenChange={(o) => !o && setOpen(null)}
+          title={`Remove the restriction on ${folder.name}?`}
+          description="Everyone who can see the project, your agents too, can then see what is in it. The desktop app cannot restrict it again."
+          confirmLabel="Remove restriction"
+          destructive
+          onConfirm={() => setAccess({ folderId: folder._id, members: null })}
+        />
+      )}
       {open?.kind === 'delete' && (
         <FolderDeleteDialog
           folder={folder}
