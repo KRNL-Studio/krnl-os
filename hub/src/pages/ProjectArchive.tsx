@@ -74,7 +74,11 @@ export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
       restore: () => setChannelArchived({ channelId: c._id, archived: false }),
       mayDelete: true,
     }));
-  const loading = (entry.perms.docs !== 'none' && docs === undefined) || (entry.perms.boards !== 'none' && boards === undefined);
+  // Every list it asks for, channels included for an admin: otherwise "Nothing archived" shows before they arrive.
+  const loading =
+    (entry.perms.docs !== 'none' && docs === undefined) ||
+    (entry.perms.boards !== 'none' && boards === undefined) ||
+    (isAdmin(w) && channels === undefined);
   // Ticking several, across the sections, to restore or delete them together (KOB-146).
   const all = [...pages, ...boardItems, ...channelItems].filter((i) => i.restore || i.mayDelete);
   const ids = all.map((i) => i.target.id as string);
