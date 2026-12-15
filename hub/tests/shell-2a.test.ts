@@ -2,6 +2,7 @@
 // Wave 2a, the shell (docs/design/kernel-ui-spec.md 3.3, 3.4, 3.18, 4.1 to 4.4): the sidebar a person sees in a
 // local and a hosted workspace, the trail, the header, the title bar's room for a Mac's lights, not-found and the
 // error panel.
+import { readFileSync } from 'node:fs';
 import { act, createElement as h, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -241,6 +242,23 @@ describe('project tabs', () => {
     expect(after?.textContent).toContain('design');
     expect(after?.className).toContain('max-md:hidden');
     expect(after?.querySelector('h1')).not.toBeNull();
+  });
+
+  test('the channel switcher after the tabs is not clipped, as it is not in the trail', async () => {
+    // The trigger pulls its padding out over the crumb's, and its focus ring sits outside it. The crumb's text
+    // truncates (overflow hidden), so chat.css lets the switcher's crumb overflow, in the trail and after the tabs.
+    const switcher = h('button', { type: 'button', 'data-channel-switcher': '' }, 'design');
+    await header('/w/w1/p/p1/chat/c9', [
+      { label: 'Website relaunch', to: '/w/w1/p/p1' },
+      { label: 'Chat', to: '/w/w1/p/p1/chat' },
+      { label: switcher as unknown as string },
+    ]);
+    const css = readFileSync(new URL('../src/chat/chat.css', import.meta.url), 'utf8');
+    const rule = /([^{}]+)\{\s*overflow: visible;\s*\}/.exec(css.replace(/\/\*[\s\S]*?\*\//g, ''));
+    const selectors = rule![1].split(',').map((s) => s.trim());
+    const spans = [...host.querySelectorAll('[data-channel-switcher]')].map((b) => b.parentElement!);
+    expect(spans.map((s) => s.closest('[data-slot]')?.getAttribute('data-slot'))).toEqual(['breadcrumb', 'tab-control']);
+    for (const span of spans) expect(selectors.some((s) => span.matches(s))).toBe(true);
   });
 
   test('only the tabs the person may see', async () => {
