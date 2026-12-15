@@ -107,8 +107,10 @@ Four levels, no others. New Tailwind colours: `subtle-foreground`, `faint-foregr
 |---|---|---|---|
 | text-1 | `--foreground` (`ink-900`) | titles, row titles, values, active nav | 4.5:1 on every ground and fill |
 | text-2 | `--muted-foreground` (`ink-600`) | nav labels, secondary lines, descriptions | 4.5:1 on every ground and fill |
-| text-3 | `--subtle-foreground` (`ink-500`) | metadata: times, counts, keys, crumb parents and separators, group labels | 4.5:1 on every base ground |
-| text-4 | `--faint-foreground` (`ink-400`) | icons at rest, placeholders, disabled | 3:1 (non-text) on every base ground |
+| text-3 | `--subtle-foreground` (`ink-500`) | metadata: times, counts, keys, crumb parents and separators, group labels; an empty value's words (No due date, Add description…) | 4.5:1 on every base ground |
+| text-4 | `--faint-foreground` (`ink-400`) | icons at rest, a field's placeholder attribute, disabled | 3:1 (non-text) on every base ground |
+
+Words are never text-4: a control that shows an empty value in words shows them in text-3 (`tests/text-levels.test.ts`).
 
 **Lift rule.** Base grounds are chrome, panel, card, raised, popover and muted. Inside any row or item that
 carries a fill (hover, keyboard current, selected, pressed, active nav), text-3 and text-4 lift to text-2, and

@@ -426,6 +426,11 @@ function Loaded({
           </form>
         )}
       </Property>
+    </dl>
+  );
+  // After the list, not in it: a dl holds only its label and value pairs.
+  const facts = (
+    <>
       <p className="mt-4 text-xs text-subtle-foreground">
         Updated {formatDistanceToNowStrict(lastTouched, { addSuffix: true })}
         {issue.completedAt && <> · done {format(issue.completedAt, 'd MMM')}</>}
@@ -433,7 +438,7 @@ function Loaded({
       <PanelBoundary label="GitHub section">
         <IssueGitHub issueId={issue._id} />
       </PanelBoundary>
-    </dl>
+    </>
   );
 
   return (
@@ -563,7 +568,7 @@ function Loaded({
                   <Button
                     variant="ghost"
                     size="sm"
-                    className="-ml-2 font-normal text-faint-foreground"
+                    className="-ml-2 font-normal text-subtle-foreground"
                     onClick={() => editDescription('')}
                   >
                     Add description…
@@ -572,7 +577,12 @@ function Loaded({
               </IssueAttachments>
             </div>
 
-            {mobile && <div className="mt-4 border-y border-border py-2">{properties}</div>}
+            {mobile && (
+              <div className="mt-4 border-y border-border py-2">
+                {properties}
+                {facts}
+              </div>
+            )}
 
             <IssueChecklist issue={issue} tickers={data.tickers} canEdit={canEdit} />
 
@@ -707,6 +717,7 @@ function Loaded({
             aria-label="Properties"
           >
             {properties}
+            {facts}
           </aside>
         )}
       </div>

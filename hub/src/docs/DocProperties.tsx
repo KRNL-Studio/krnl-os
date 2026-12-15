@@ -308,7 +308,7 @@ function TagsEditor({
           </Badge>
         ))
       ) : (
-        <span className="text-faint-foreground">{canEdit ? 'Add tags' : 'None'}</span>
+        <span className="text-subtle-foreground">{canEdit ? 'Add tags' : 'None'}</span>
       )}
     </span>
   );
