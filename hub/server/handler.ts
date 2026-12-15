@@ -28,6 +28,7 @@ import { checkConfig } from './configCheck';
 import { deployedCommit } from './version';
 import { callersOwn, handleClientError, reportServerError } from './clientErrors';
 import { createTools } from '../public/agent/atlas-tools.mjs';
+import { legacyTools } from '../shared/coreOnlyTools';
 import { isDocsTool } from '../convex/lib/whatsTrue';
 import { githubSetupCookie } from '../convex/lib/github';
 import { appModules, moduleLoaders } from './modules';
@@ -162,7 +163,7 @@ let agentCatalog: McpTool[] | null = null;
 function agentTools(): McpTool[] {
   return (agentCatalog ??= [
     ...KNOWLEDGE_PAIR,
-    ...createTools()
+    ...legacyTools(createTools())
       .filter((tool) => !LOCAL_FILE_TOOLS.has(tool.action) && !/history/.test(tool.action))
       .map(withoutAgentArg),
   ]);
@@ -172,7 +173,7 @@ function agentTools(): McpTool[] {
  *  its device `agent` name. Built once per instance. */
 let remoteCatalog: McpTool[] | null = null;
 function remoteTools(): McpTool[] {
-  return (remoteCatalog ??= [...KNOWLEDGE_PAIR, ...createTools().map(withoutAgentArg).map(withoutPrepare)]);
+  return (remoteCatalog ??= [...KNOWLEDGE_PAIR, ...legacyTools(createTools()).map(withoutAgentArg).map(withoutPrepare)]);
 }
 
 /** A person's connection cannot store a query's formula and rollup values (agentApi.ts, remoteMember), so its

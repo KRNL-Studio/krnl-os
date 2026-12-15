@@ -52,6 +52,7 @@ import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/s
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportRow } from '@/export/ExportCard';
 import { ImportCard } from '@/export/ImportCard';
+import { useCanImport } from '@/export/importer';
 import { SettingsArchive } from '@/pages/SettingsArchive';
 import { SettingsServerDevices } from '@/pages/SettingsServerDevices';
 import { LocalRunner } from '@/agents/LocalRunner';
@@ -812,6 +813,8 @@ function Codes({ onNew }: { onNew: () => void }) {
 function Exports() {
   const w = useWorkspace();
   const userId = w.me.userId;
+  // Only where the server can import: never on the legacy hosted backend, which has no such route.
+  const canImport = useCanImport();
   return (
     <>
       <SettingsGroup>
@@ -832,15 +835,17 @@ function Exports() {
           />
         )}
       </SettingsGroup>
-      <SettingsList title="Import a workspace export">
-        <p className="mb-3 text-xs text-subtle-foreground">
-          Make a new workspace from a ZIP that Export workspace made, here or on another computer. You become its owner.
-          Everyone else comes in as a former member, and keys, codes, connections and other secrets stay out.
-        </p>
-        <div className="rounded-lg border border-border p-4">
-          <ImportCard />
-        </div>
-      </SettingsList>
+      {canImport && (
+        <SettingsList title="Import a workspace export">
+          <p className="mb-3 text-xs text-subtle-foreground">
+            Make a new workspace from a ZIP that Export workspace made, here or on another computer. You become its owner.
+            Everyone else comes in as a former member, and keys, codes, connections and other secrets stay out.
+          </p>
+          <div className="rounded-lg border border-border p-4">
+            <ImportCard />
+          </div>
+        </SettingsList>
+      )}
     </>
   );
 }
