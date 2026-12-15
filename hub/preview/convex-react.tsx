@@ -45,6 +45,13 @@ const snapshot = () => revision;
 
 // `?fail=inbox:list` makes that query fail until "Try again" (the error boundaries' tests).
 const failing = new Set(new URLSearchParams(window.location.search).getAll('fail'));
+// One error per name, as the real client keeps one: useOptionalQuery compares errors by identity, so a new
+// one on every read never settles and React renders forever.
+const failures = new Map<string, Error>();
+const failure = (name: string) => {
+  if (!failures.has(name)) failures.set(name, new Error(`Preview: ${name} failed`));
+  return failures.get(name)!;
+};
 
 export function useQuery(ref: Any, args?: Any): Any {
   useSyncExternalStore(subscribe, snapshot);
@@ -76,8 +83,17 @@ const previewClient = {
   prime: () => {},
   retryFailed: () => {
     failing.clear();
+    failures.clear();
     window.dispatchEvent(new Event('atlas-preview-update'));
   },
+  // The preview talks to no home: same-origin, as the hosted app is (BoardPage reads this for picture links).
+  transport: { remote: false, origin: '' },
+  // The real client's live reads (src/backend/client.ts), which useOptionalQuery and useIssueKeys call directly.
+  subscribe: (_name: string, _args: Any, onChange: () => void) => subscribe(onChange),
+  current: (name: string, args: Any) =>
+    failing.has(name)
+      ? { value: undefined, error: failure(name), loaded: true }
+      : { value: stableAnswer(name, args ?? {}), error: null, loaded: true },
   watchQuery: (ref: Any, args: Any) => ({
     localQueryResult: () => answer(getFunctionName(ref), args),
     onUpdate: () => () => {},
