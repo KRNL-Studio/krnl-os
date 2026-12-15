@@ -97,13 +97,12 @@ test('a server without keys still shows the banner, and a hosted address no loca
   expect(text).not.toContain('works only here');
 });
 
-const DESKTOP = 'The desktop app cannot approve a browser yet.';
+const DESKTOP = 'Connect on a site asks you to approve it here, in the KRNL OS window.';
 
-test('the desktop app warns that Connect cannot be approved from it yet', async () => {
+test('the desktop app says where Connect is approved', async () => {
   const text = await show('http://127.0.0.1:47107', true, true);
   expect(text).toContain(LOCAL);
   expect(text).toContain(DESKTOP);
-  expect(text).toContain('pins and the Test panel cannot start there');
 });
 
 test('a core started by hand on this computer, whose browser has the launch token, has no such warning', async () => {

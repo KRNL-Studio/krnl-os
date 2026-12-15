@@ -571,5 +571,8 @@ fn finish_failed() -> Response {
     refusal(StatusCode::INTERNAL_SERVER_ERROR, "unavailable", "KRNL OS could not finish this connection. Try again.")
 }
 
+/// The same hand-off for a dev mode connection.
+pub(crate) mod devmode;
+
 #[cfg(test)]
 mod tests;

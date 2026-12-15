@@ -102,8 +102,8 @@ export function DevmodePage() {
                   </p>
                   {local && (
                     <p>
-                      The desktop app cannot approve a browser yet. Connect on a site opens its approval in your browser,
-                      which is not signed in to this KRNL OS, so pins and the Test panel cannot start there.
+                      Connect on a site asks you to approve it here, in the KRNL OS window. Your browser is never signed
+                      in to this KRNL OS: it waits for your answer and then connects.
                     </p>
                   )}
                 </div>
