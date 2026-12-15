@@ -698,3 +698,25 @@ fn the_docs_tool_lists_a_projects_pages_with_their_folders_and_word_counts() {
     let only = a.read(agent::docs, json!({ "project": a.project, "folder": "Guides" })).unwrap();
     assert_eq!(ids(only.as_array().unwrap()), [filed]);
 }
+
+#[test]
+fn a_board_too_deep_to_read_is_found_by_name_and_does_not_break_search() {
+    let l = library("search-unreadable-board");
+    let w = &l.w;
+    l.page("Cobalt notes", "The cobalt survey, written up.", json!({}));
+    let board = w.ok(
+        &w.owner,
+        "boards:create",
+        json!({"workspaceId": w.ws, "projectId": l.project, "name": "Nickel board", "board": r#"{"cards":[]}"#}),
+    );
+    let board = board.as_str().unwrap();
+    // A legacy snapshot nested deeper than search reads: kept as it came, as boards:create would not make it.
+    let deep = format!(r#"{{"cards":[],"metadata":{}0{}}}"#, "[".repeat(240), "]".repeat(240));
+    w.patch(Table::Boards, board, json!({ "board": deep }));
+
+    // Before: every untyped search failed with "Content nesting is too deep to search".
+    let by = &w.owner;
+    assert_eq!(ids(&l.all(by, json!({"q": "cobalt"}))).len(), 1);
+    assert_eq!(ids(&l.all(by, json!({"q": "nickel"}))), [board]);
+    assert_eq!(ids(&l.all(by, json!({"q": "nickel", "type": "board"}))), [board]);
+}
