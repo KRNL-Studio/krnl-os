@@ -107,6 +107,9 @@ pub struct Session {
     /// Held while `session.json` is written, so saves never interleave and the last one written
     /// is the newest.
     saving: Mutex<()>,
+    /// Whether a background save is waiting to start (`save_soon`), so a burst of resizes queues
+    /// one save, not one each.
+    save_queued: AtomicBool,
     /// Whether the session has ended and that is saved: until then it counts as running, so a
     /// krnld is not replaced between its process exiting and its exit being kept.
     settled: AtomicBool,
@@ -234,6 +237,7 @@ impl Session {
             pty: Mutex::new(None),
             saving: Mutex::new(()),
             settled: AtomicBool::new(false),
+            save_queued: AtomicBool::new(false),
             tap: cmd.tap.clone(),
             on_end,
         });
@@ -394,6 +398,7 @@ impl Session {
             pty: Mutex::new(None),
             saving: Mutex::new(()),
             settled: AtomicBool::new(true),
+            save_queued: AtomicBool::new(false),
             tap: None,
             on_end: None,
         });
@@ -454,6 +459,20 @@ impl Session {
         if let Err(e) = self.persist() {
             tracing::warn!(session = %self.id, "could not save the session: {e}");
         }
+    }
+
+    /// Saves on a blocking thread, with at most one save waiting: a save syncs to disk, and dragging
+    /// a window sends a stream of resizes, which must not hold up the viewer's connection. A save
+    /// reads the view once it holds the lock, so the waiting one records the newest size.
+    fn save_soon(self: &Arc<Self>) {
+        if self.save_queued.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let session = self.clone();
+        tokio::task::spawn_blocking(move || {
+            session.save_queued.store(false, Ordering::SeqCst);
+            session.save();
+        });
     }
 
     /// Keeps and shows output. Returns false once the session has ended, since nothing is kept
@@ -589,7 +608,7 @@ impl Session {
 
     /// Resizes the PTY and the screen together, holding the session's lock so no output is fed
     /// to the screen between the two and two resizes cannot cross.
-    pub fn resize(&self, cols: u16, rows: u16, by: &str) -> Result<(), ProtoError> {
+    pub fn resize(self: &Arc<Self>, cols: u16, rows: u16, by: &str) -> Result<(), ProtoError> {
         let (cols, rows) = clamp_size(cols, rows);
         {
             let mut inner = lock(&self.inner);
@@ -605,7 +624,7 @@ impl Session {
             inner.view.rows = rows;
             let _ = self.events.send(Event::Resized { cols, rows, by: by.to_string() });
         }
-        self.save();
+        self.save_soon();
         let _ = self.changes.send(self.view());
         Ok(())
     }
@@ -840,6 +859,55 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(Session::load(dir, changes).is_some());
+    }
+
+    /// A resize never waits for a save: a save syncs to disk, and a drag sends many resizes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resize_does_not_wait_for_the_save() {
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temp = Temp(std::env::temp_dir().join(format!("krnld-test-resize-{}", uuid::Uuid::now_v7().simple())));
+        fs::create_dir(&temp.0).unwrap();
+        let cmd = Command {
+            kind: Kind::Shell,
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 30".into()],
+            cwd: temp.0.clone(),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            title: "test".into(),
+            run: None,
+            key: None,
+            cols: 80,
+            rows: 24,
+            tap: None,
+            keep_open: false,
+        };
+        let dir = temp.0.join("s_resized");
+        let session = Session::spawn("s_resized".into(), dir.clone(), cmd, broadcast::channel(8).0).unwrap();
+        {
+            // A save in progress holds this lock: the resize must still come back.
+            let _saving = lock(&session.saving);
+            for cols in [100, 101, 102] {
+                session.resize(cols, 30, "ada").unwrap();
+            }
+        }
+        let saved_cols = || {
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join("session.json")).unwrap()).unwrap();
+            saved["cols"].clone()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while saved_cols() != serde_json::json!(102) {
+            assert!(std::time::Instant::now() < deadline, "the newest size was never saved");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.signal(Signal::Kill).unwrap();
     }
 
     #[test]

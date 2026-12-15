@@ -108,6 +108,8 @@ impl Daemon {
                 file.sync_all()?;
                 drop(file);
                 fs::rename(&tmp, &id_file)?;
+                // And the rename itself, so the id is not lost with the folder's entry.
+                fs::File::open(state)?.sync_all()?;
                 id
             }
         };
