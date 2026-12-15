@@ -8,6 +8,7 @@ import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { Skeleton } from '@/components/ui/skeleton';
 import {
   Dialog,
   DialogContent,
@@ -130,39 +131,50 @@ export function DocumentDetails({ doc, canEdit }: { doc: Doc<'docs'>; canEdit: b
   );
 }
 
-/** Links to and from a page, and its child pages. Used by the page's Backlinks panel. */
+/**
+ * Links to and from a page, and its child pages. Used by the page's Backlinks panel. Each group has the one group label
+ * (spec 2.8) and is left out when it has nothing in it; with nothing in any, one line says so.
+ */
 export function DocumentLinks({ details }: { details: DocDetails | null | undefined }) {
-  if (details === undefined) return <p className="text-sm text-muted-foreground">Loading links…</p>;
-  if (details === null) return <p className="text-sm text-muted-foreground">Links are unavailable.</p>;
+  // The heading and two link rows, at their own 28 px heights.
+  if (details === undefined)
+    return (
+      <div aria-hidden className="px-2">
+        {['w-24', 'w-40', 'w-32'].map((width) => (
+          <div key={width} className="flex h-7 items-center">
+            <Skeleton className={`h-3 ${width}`} />
+          </div>
+        ))}
+      </div>
+    );
+  if (details === null) return <p className="px-2 text-sm text-muted-foreground">Links are unavailable.</p>;
   const groups = [
     { label: 'Links to this page', docs: details.backlinks, complete: details.backlinksComplete },
     { label: 'Child pages', docs: details.children, complete: details.childrenComplete },
     { label: 'Links from this page', docs: details.links, complete: details.outgoingComplete },
-  ];
+    // A group shows when it has a page, or when the first pages it found were all hidden from you.
+  ].filter((group) => group.docs.length > 0 || group.complete === false);
+  if (!groups.length) return <p className="px-2 text-sm text-muted-foreground">No links to or from this page</p>;
   return (
     <div className="space-y-5">
       {groups.map((group) => (
         <section key={group.label} aria-label={group.label} className="min-w-0">
-          <h3 className="mb-1 flex items-center justify-between px-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
+          <h3 className="mb-1 flex h-7 items-center gap-2 px-2 type-label">
             {group.label}
-            <span className="font-mono tabular-nums normal-case">{group.docs.length}</span>
+            {group.docs.length > 0 && <span className="font-normal tabular-nums">{group.docs.length}</span>}
           </h3>
-          {group.docs.length ? (
-            <ul>
-              {group.docs.map((item) => (
-                <li key={item._id}>
-                  <Link
-                    to={documentUrl(item)}
-                    className="flex min-w-0 items-center rounded-md px-2 py-1.5 text-sm break-words text-foreground hover:bg-fill-hover"
-                  >
-                    <span className="truncate">{item.title}</span>
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="px-2 py-1.5 text-sm text-muted-foreground">None</p>
-          )}
+          <ul>
+            {group.docs.map((item) => (
+              <li key={item._id}>
+                <Link
+                  to={documentUrl(item)}
+                  className="flex h-7 min-w-0 items-center rounded-md px-2 text-sm text-foreground hover:bg-fill-hover"
+                >
+                  <span className="truncate">{item.title}</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
           {group.complete === false && (
             <p className="px-2 pt-1 text-xs text-muted-foreground">
               Showing the first pages you can see. Search the library for more.
@@ -561,7 +573,10 @@ export function RevisionHistory({
   return (
     <div aria-label="Revision history" className="min-w-0">
       {revisions === undefined ? (
-        <p className="text-sm text-muted-foreground">Loading history…</p>
+        <div aria-hidden className="space-y-2">
+          <Skeleton className="h-4 w-40" />
+          <Skeleton className="h-4 w-32" />
+        </div>
       ) : revisions === null ? (
         <p className="text-sm text-muted-foreground">History is unavailable.</p>
       ) : !revisions.page.length ? (
