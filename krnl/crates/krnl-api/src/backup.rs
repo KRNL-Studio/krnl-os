@@ -1168,9 +1168,10 @@ fn restore_inner(
         };
         // The same holds for a stored file's check that the store did not answer.
         let restored = match restored {
-            Err(e) if e.is::<snapshot::StoreUnanswered>() => return Err(e.context(format!(
-                "{object}'s stored files could not be checked, so no older backup was tried and nothing was restored"
-            ))),
+            Err(e) if e.is::<snapshot::StoreUnanswered>() => {
+                let why = format!("{object}'s stored files could not be checked");
+                return Err(e.context(format!("{why}, so no older backup was tried and nothing was restored")));
+            }
             other => other,
         };
         // Identity drift and installation errors stop the restore.
