@@ -67,7 +67,8 @@ jobs:
     # The path filter above still skips it when the labelled PR cannot affect the comparison.
     if: >-
       github.event_name != 'pull_request' ||
-      (contains(github.event.pull_request.labels.*.name, 'side-by-side') &&
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'side-by-side') &&
       (github.event.action != 'labeled' || github.event.label.name == 'side-by-side'))
     # A Boat VM: Ubuntu 24.04, as the guest this used. postgres.sh installs PostgreSQL 17 there.
     runs-on: boat

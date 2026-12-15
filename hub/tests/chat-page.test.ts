@@ -9,6 +9,7 @@ import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { expect, test, vi } from 'vitest';
 import { api } from '../convex/_generated/api';
+import { appModules } from '../server/modules';
 import { AuthProvider } from '../src/auth';
 import { ConvexProvider, ConvexReactClient } from '../src/backend/react';
 import { ProjectChat, WorkspaceChat } from '../src/chat/ChatPage';
@@ -32,6 +33,12 @@ test('a channel says its name once, and a project chat is "Project / Chat"', asy
     const results = [];
     for (const { path, kind, args } of calls) {
       const a = jsonToConvex(args) as Record<string, any>;
+      // A function this backend lacks (the core's attachments:limits) answers as the server does (handler.ts):
+      // an error result, not a failed request, so the page can tell it apart and offer no attaching.
+      if (!(path.split(':')[0] in appModules)) {
+        results.push({ status: 'error', errorMessage: `Could not find public function for '${path}'` });
+        continue;
+      }
       const value = kind === 'mutation' ? await owner.mutation(makeFunctionReference<'mutation'>(path), a) : await owner.query(makeFunctionReference<'query'>(path), a);
       results.push({ status: 'success', value: convexToJson(value), deps: notice, writes: notice });
     }

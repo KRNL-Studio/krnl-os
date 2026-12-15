@@ -133,7 +133,7 @@ jobs:
 
   ui-pr:
     name: build (PR UI)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, krnl-2204]
     outputs:
       cache-attempt: ${{ github.run_attempt }}
@@ -141,6 +141,7 @@ jobs:
 
   linux:
     name: build (linux)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: ui
     permissions: *stage_permissions
     # Ubuntu 22.04 is the oldest supported system. The smoke matrix checks both formats on
@@ -266,7 +267,7 @@ jobs:
 
   linux-pr:
     name: build (PR update fixture)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     needs: ui-pr
     runs-on: [self-hosted, linux, x64, krnl-2204]
     outputs:
@@ -786,7 +787,7 @@ jobs:
   update-linux-pr:
     name: update (appimage, krnl-2404)
     needs: linux-pr
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, krnl-2404]
     env:
       UPDATE_CACHE_ATTEMPT: ${{ needs.linux-pr.outputs.cache-attempt }}

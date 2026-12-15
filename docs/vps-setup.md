@@ -44,7 +44,7 @@ It writes everything to `/srv/krnl` (`--dir` to change it):
 
 | File | What it is |
 |---|---|
-| `krnl.env` | The database key, your sign-in token and the admin token, mode 0600. Generated once and kept on every later run. **Back up `KRNL_DB_KEY_HEX` into VaultOS**: without it the workspace cannot be opened |
+| `krnl.env` | The database key, your sign-in token and the admin token, mode 0600. Generated once and kept on every later run. **Back up `KRNL_DB_KEY_HEX` somewhere safe, such as a password manager**: without it the workspace cannot be opened |
 | `.env` | The image and the domain. Nothing secret |
 | `compose.yaml`, `Caddyfile` | Copied from `krnl/deploy/vps/` |
 | `data/` | The workspace (`krnl.db`) |

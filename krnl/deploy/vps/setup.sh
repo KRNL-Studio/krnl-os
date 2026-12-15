@@ -20,7 +20,7 @@
 #   -h, --help            This text
 #
 # What it never does: install packages, change the firewall, or print a secret. The secrets stay in
-# DIR/krnl.env (mode 0600); keep a copy of the database key in VaultOS, as a backup cannot be opened
+# DIR/krnl.env (mode 0600); keep a copy of the database key in a password manager, as a backup cannot be opened
 # without it.
 set -euo pipefail
 
@@ -128,7 +128,7 @@ else
   tmp=$(mktemp "$dir/.krnl.env.XXXXXX")
   {
     printf '# KRNL OS settings and secrets, written by setup.sh. Mode 0600: keep it that way.\n'
-    printf '# Keep KRNL_DB_KEY_HEX in VaultOS too: no backup or export of this workspace opens without it.\n'
+    printf '# Keep KRNL_DB_KEY_HEX in a password manager too: no backup or export of this workspace opens without it.\n'
     printf 'KRNL_DB_KEY_HEX=%s\n' "$db_key"
     printf 'KRNL_PUBLIC_ORIGIN=https://%s\n' "$domain"
     printf 'KRNL_ALLOWED_HOSTS=%s\n' "$domain"
@@ -195,7 +195,7 @@ say "KRNL OS is running."
 say "  Open:      https://$domain/auth/sign-in"
 say "  Token:     KRNL_AUTH_TOKENS in $env_file (sudo grep KRNL_AUTH_TOKENS $env_file)"
 say "  Desktop:   Add Remote Home, VPS, https://$domain, the same token"
-say "  Back up:   KRNL_DB_KEY_HEX from $env_file into VaultOS now"
+say "  Back up:   KRNL_DB_KEY_HEX from $env_file into a password manager now"
 if [ "$caddy" = 1 ]; then
   say "  TLS:       Caddy gets the certificate on the first visit. Ports 80 and 443 must be open, and"
   say "             $domain must point at this server"
