@@ -11,12 +11,16 @@ const RELEASE: &str = "https://github.com/KRNL-Studio/krnl-os-releases/releases/
 /// agent's widget, say. It also runs first for a click on a link that opens in a new tab, and can't
 /// tell the two apart. So only the fixed download link leaves for the browser here. A click on a link
 /// to another site reaches `new_window` through `link_script` instead.
+///
+/// A `blob:` link the core's own page made passes too. The webview only starts a download (a board's PNG,
+/// an export) from a link it lets through, and `downloads.rs` then saves it. Shown instead, such a blob is
+/// the page's own content under the page's own origin and policy: nothing the page could not show itself.
 pub fn allow_navigation(url: &str, core: &str, open_release: impl FnOnce(&'static str)) -> bool {
     if url == RELEASE {
         open_release(RELEASE);
         return false;
     }
-    on_core(url, core)
+    on_core(url, core) || crate::downloads::is_core_blob(core, url)
 }
 
 /// Where a request for a new window goes: a link that opens in a new tab, or `window.open`.
@@ -166,6 +170,12 @@ mod tests {
             ("http://github.com/KRNL-Studio/krnl-os-releases/releases/latest", false),
             // A frame moving itself to another site is stopped, and nothing opens.
             ("https://example.com/", false),
+            // A file the core's page made, which the webview then downloads. Not one another origin made.
+            ("blob:http://127.0.0.1:8123/0b8e3a4c-6f2d-4c1a-9e57-2f7d0f1b9a11", true),
+            ("blob:http://127.0.0.1:9000/0b8e3a4c-6f2d-4c1a-9e57-2f7d0f1b9a11", false),
+            ("blob:https://example.com/0b8e3a4c-6f2d-4c1a-9e57-2f7d0f1b9a11", false),
+            ("blob:null/0b8e3a4c-6f2d-4c1a-9e57-2f7d0f1b9a11", false),
+            ("data:text/html,<p>hi</p>", false),
         ] {
             assert_eq!(allow_navigation(url, CORE, |url| opened.push(url)), stays_in_webview);
         }

@@ -30,10 +30,11 @@ use krnl_api::{App, Identity};
 use krnl_keys::KeySource;
 use krnl_store::{DbLock, Store};
 use startup::{At, Failure, Step};
-use tauri::webview::PageLoadEvent;
+use tauri::webview::{DownloadEvent, PageLoadEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod connectors;
+mod downloads;
 mod local_runner;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -197,6 +198,7 @@ impl Windows {
         let script = token_script(&self.origin, &self.token, &self.name, &label);
         let (windows, opener) = (self.clone(), app.clone());
         let allowed = self.origin.clone();
+        let core = self.origin.clone();
         let started = self.started;
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
             .title("KRNL OS")
@@ -261,6 +263,36 @@ impl Windows {
                     navigation::NewWindow::Refused => tracing::info!("refused a new window that is not a web page"),
                 }
                 tauri::webview::NewWindowResponse::Deny
+            })
+            // A file the page made itself (a board's PNG, an export) goes to Downloads; nothing else is saved.
+            // On Linux every window shares one webview context and the first window's handler decides for
+            // all of them. Tauri runs it only while that window is open, so once the first window closes,
+            // downloads from the others fail. A handler on the shared context is never asked where to save
+            // (WebKitGTK 2.52), so the fix is a native save command the page calls, as save_file.rs is.
+            .on_download(move |w, event| match event {
+                DownloadEvent::Requested { url, destination } => {
+                    let path = w.path();
+                    let folder = downloads::folder(path.download_dir().ok(), path.home_dir().ok());
+                    match downloads::destination(&core, url.as_str(), destination, folder.as_deref()) {
+                        Some(to) => {
+                            *destination = to;
+                            true
+                        }
+                        None => {
+                            tracing::warn!("refused a download: not a file the app made, or no Downloads folder");
+                            false
+                        }
+                    }
+                }
+                DownloadEvent::Finished { success, .. } => {
+                    if success {
+                        tracing::info!("saved a download in the Downloads folder");
+                    } else {
+                        tracing::warn!("a download failed");
+                    }
+                    true
+                }
+                _ => true,
             })
             .on_page_load(move |w, payload| {
                 // The page is going: the remote homes' sockets it opened go with it.
