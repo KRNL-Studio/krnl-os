@@ -39,9 +39,12 @@ const SCALED = /^(?:var\(--text-[\w-]+\)|\d*\.?\d+(?:em|%)|inherit)$/;
 /** A length in a font shorthand: `600 11px/16px`. */
 const LENGTH = /\d(?:px|rem|pt)\b/;
 
-/** Font sizes off the scale: a font-size that is not a step, or a shorthand with a length in it. */
+/** Font sizes off the scale: a font-size that is not a step, or a shorthand with a length in its size. The line height
+ * after the size's slash (`var(--text-sm)/22px`) is not a font size. */
 function fontSizes(css: string) {
-  return declarations(css, /font-size|font/).filter((d) => (d.property === 'font-size' ? !SCALED.test(d.value) : LENGTH.test(d.value)));
+  return declarations(css, /font-size|font/).filter((d) =>
+    d.property === 'font-size' ? !SCALED.test(d.value) : LENGTH.test(d.value.replace(/\/\s*\S+/, '')),
+  );
 }
 
 /** A weight of the three, a weight token, or the parent's. */
@@ -82,6 +85,11 @@ function check(name: string, found: Found[], allowed: Allowed[]) {
 const sizesAllowed: Allowed[] = [
   { file: 'pages/landing/landing.css', why: 'the public landing page keeps its own look' },
   { file: 'mobile.css', selector: /input:not\(\[type='checkbox'\], \[type='radio'\]\), textarea/, value: '16px', why: 'iOS zooms into a field under 16 px' },
+  { file: 'canvas/chrome.css', selector: /(?:^|\s)input, textarea, select, \[contenteditable\]$/, value: '16px', why: 'iOS zooms into a field under 16 px' },
+  // What people write on a board card has its own three sizes (small, medium, large) for each kind of text. They are
+  // content, not chrome (U39), so only the board's controls and labels keep to the scale.
+  { file: 'canvas/style.css', selector: /^\.cmp(?:\.(?:sz-[sl]|title|headline|quote|code))*$/, why: 'the text people write on a card' },
+  { file: 'canvas/style.css', selector: /^html$/, value: '16px', why: 'a rem is 16 px on a board, so every browser measures a card alike' },
 ];
 
 /** Weights and radii allowed off the tokens. The landing page is out of the overhaul (spec 8). */
@@ -105,7 +113,8 @@ const files = [...cssFiles(src).map((f) => ({ file: f, name: relative(src, f) })
 describe('the stylesheet checks find what they are meant to refuse', () => {
   it('sizes', () => {
     const found = fontSizes(`.a { font-size: 12.5px; } .b { font-size: var(--text-sm); } .c { font: 600 11px/16px var(--font-sans); }
-      .d { font-size: 0.875rem !important; } .e { font-size: 0.9em; } /* font-size: 40px */ .f { font: inherit; }`);
+      .d { font-size: 0.875rem !important; } .e { font-size: 0.9em; } /* font-size: 40px */ .f { font: inherit; }
+      .g { font: 600 var(--text-sm)/22px var(--font-sans); }`);
     expect(found.map((f) => f.value)).toEqual(['12.5px', '600 11px/16px var(--font-sans)', '0.875rem']);
     expect(found[0].selector).toBe('.a');
   });
@@ -127,7 +136,7 @@ describe('the stylesheet checks find what they are meant to refuse', () => {
 });
 
 describe('CSS font sizes are on the type scale', () => {
-  for (const { file, name } of files.filter((f) => !f.name.startsWith('canvas/'))) {
+  for (const { file, name } of files) {
     it(name, () => {
       expect(check(name, fontSizes(readFileSync(file, 'utf8')), sizesAllowed), 'use var(--text-2xs) to var(--text-2xl), em, % or inherit').toEqual([]);
     });
