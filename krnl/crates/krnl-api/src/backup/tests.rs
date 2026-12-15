@@ -1109,6 +1109,34 @@ fn a_store_error_on_the_newest_backup_stops_the_restore_instead_of_taking_an_old
 }
 
 #[test]
+fn a_store_error_on_an_attachment_of_the_newest_backup_stops_the_restore() {
+    let dir = scratch("attachment-store-error");
+    let dir = dir.path();
+    let s3 = mock_s3();
+    let db = database(dir, &["Ada"]);
+    let client = client(&s3);
+    let config = BackupConfig { attempts: 1, ..quick(2) };
+    backup_at(&db, &KEY, &client, &config, jiff::Timestamp::UNIX_EPOCH).unwrap();
+    let attachment = "vps/ws/k";
+    client.put(attachment, Bytes::from_static(b"abc")).unwrap();
+    {
+        let conn = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
+        conn.execute_batch(crate::storage::REMOTE_TABLES).unwrap();
+        conn.execute("insert into blobObjects values ('k', ?1, ?2, 3, 'x', 0)", [&s3.bucket, attachment]).unwrap();
+    }
+    let newer = backup_at(&db, &KEY, &client, &config, jiff::Timestamp::from_second(1).unwrap()).unwrap();
+    // The newest backup is whole, but the store does not answer once while its stored file is checked.
+    s3.state.lock().unwrap().fail_head_once = Some(attachment.into());
+    let fresh_dir = scratch("attachment-store-error-new");
+    let fresh = fresh_dir.path().join("krnl.db");
+    let err = restore_latest(&client, &fresh, &KEY, false).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("no older backup was tried"), "{text}");
+    assert!(!fresh.exists() || fresh.metadata().unwrap().len() == 0);
+    assert_eq!(restore_latest(&client, &fresh, &KEY, false).unwrap().object, newer.object);
+}
+
+#[test]
 fn a_missing_or_short_attachment_cannot_displace_the_last_complete_backup() {
     let dir = scratch("gone-object");
     let dir = dir.path();

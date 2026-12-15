@@ -1382,9 +1382,23 @@ fn record_attachment(checks: &mut AttachmentChecks, object: String, size: u64) -
     Ok(())
 }
 
+/// The object store did not answer while a stored file was checked. That says nothing about the
+/// backup being checked, so a restore stops on it rather than taking an older backup.
+#[derive(Debug)]
+pub(crate) struct StoreUnanswered(String);
+
+impl std::fmt::Display for StoreUnanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StoreUnanswered {}
+
 pub(crate) fn check_attachment(client: &S3Client, object: &str, size: u64) -> Result<()> {
     let found = client
-        .head(object)?
+        .head(object)
+        .map_err(|e| e.context(StoreUnanswered(format!("the bucket did not answer for object {object:?}"))))?
         .with_context(|| format!("the backup names object {object:?} the bucket no longer holds"))?;
     ensure!(
         found == size,
