@@ -34,8 +34,9 @@ test('the project pages open its overview, issues, chat, knowledge and boards', 
   const pages = page.getByRole('navigation', { name: 'Project pages' });
   await pages.getByRole('link', { name: 'Issues', exact: true }).click();
   await expect(page.getByRole('row').filter({ hasText: app.ids.issueKey }).first()).toBeVisible();
+  // The Chat tab opens the project's own chat, whose box is named after the project.
   await pages.getByRole('link', { name: 'Chat', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: 'Message #launch' })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Message Launch' })).toBeVisible();
   await pages.getByRole('link', { name: 'Knowledge', exact: true }).click();
   await expect(page.getByRole('link', { name: 'Launch plan' }).first()).toBeVisible();
   await pages.getByRole('link', { name: 'Boards', exact: true }).click();
