@@ -4,6 +4,7 @@ import postgres from 'postgres';
 import { startFakeR2, type FakeR2 } from './fake-r2';
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
 import { ddl } from './engine/sql';
+import { dropSchema } from './testing';
 
 const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
 const SCHEMA = `atlas_handler_r2_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
@@ -37,7 +38,7 @@ beforeAll(async () => {
 afterAll(async () => {
   delete process.env.ATLAS_SCHEMA;
   const sql = postgres(DB, { max: 1, onnotice: () => {} });
-  await sql.unsafe(`drop schema if exists ${SCHEMA} cascade`);
+  await dropSchema(sql, SCHEMA);
   await sql.end();
   await fake.close();
 });

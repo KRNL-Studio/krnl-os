@@ -1413,8 +1413,31 @@ async function setJob(tx: Tx, claim: JobClaim | string, state: Record<string, un
   );
 }
 
+/** One promise per job this process is running. Each resolves when its job ends, however it ends. */
+const runningJobs = new Set<Promise<void>>();
+
+/** Wait until every job this process started has finished, including jobs they started. A test calls
+ *  it before it drops its schema, as a job it scheduled may still be running. Roots made inside the
+ *  server, such as the cron sweeps, give a test no other way to wait. */
+export async function settleJobs(): Promise<void> {
+  while (runningJobs.size) await Promise.all(runningJobs);
+}
+
 /** Run a scheduled job once it is due. Jobs run without a user, as in Convex. */
 export async function runJob(id: string): Promise<void> {
+  // A separate promise, so the job's own promise rejects exactly as it would untracked.
+  let ended!: () => void;
+  const running = new Promise<void>((resolve) => { ended = resolve; });
+  runningJobs.add(running);
+  try {
+    await runDueJob(id);
+  } finally {
+    runningJobs.delete(running);
+    ended();
+  }
+}
+
+async function runDueJob(id: string): Promise<void> {
   const rows = (await cfg().sql.unsafe(`select doc from ${D()} where id = $1`, [id])) as unknown as { doc: any }[];
   const pending = rows[0]?.doc;
   if (!pending || pending.state?.kind !== 'pending') return;

@@ -15,6 +15,7 @@ import {
   runInlineMutation,
   runMutation,
   runQuery,
+  settleJobs,
   withEngineConfig,
   type EngineConfig,
   type Identity,
@@ -40,6 +41,14 @@ export type Harness = Omit<ConvexHarness, 'withIdentity' | 'withRequestMetadata'
   /** The same harness as seen from one network address (ctx.client.ip), for per-client limits. */
   withClient: (ip: string | null) => Harness;
 };
+
+/** Drop a test's schema once every engine job this process started has finished. A job left
+ *  running would wake against a schema that is gone and fail outside any test, which turns a
+ *  passing run red. Its own failures still surface: nothing here catches them. */
+export async function dropSchema(db: { unsafe: (query: string) => PromiseLike<unknown> }, schema: string): Promise<void> {
+  await settleJobs();
+  await db.unsafe(`drop schema if exists ${schema} cascade`);
+}
 
 export function pgTest(options: { currentRunner?: boolean } = {}): Harness {
   const db = (sql ??= postgres(URL_, { max: 6, onnotice: () => {}, prepare: false }));
