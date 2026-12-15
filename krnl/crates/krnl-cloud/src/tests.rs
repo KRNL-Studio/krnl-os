@@ -1604,9 +1604,7 @@ async fn the_owner_gets_export_and_delete_buttons_for_their_own_workspace_only()
     assert!(!h.dashboard(&alice).await.contains("Export or delete"));
     assert_eq!(h.request(get_request(&path, Some(&alice))).await.status(), StatusCode::NOT_FOUND);
     // Through checkout, as the billing worker leaves it.
-    h.conn()
-        .execute("UPDATE workspaces SET slug = 'alice-data', access_state = 'active' WHERE id = ?1", [id])
-        .unwrap();
+    h.conn().execute("UPDATE workspaces SET slug = 'alice-data', access_state = 'active' WHERE id = ?1", [id]).unwrap();
     assert!(h.dashboard(&alice).await.contains(&format!(r#"<a href="{path}">Export or delete</a>"#)));
 
     let response = h.request(get_request(&path, Some(&alice))).await;
