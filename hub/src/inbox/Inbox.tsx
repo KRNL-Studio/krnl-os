@@ -70,6 +70,14 @@ export function Inbox() {
   const entries = useMemo(() => rows.flatMap((r) => (r.entry ? [r.entry] : [])), [rows]);
   const keys = useMemo(() => entries.map((e) => e.key), [entries]);
   const { checked, toggle, clear, all } = useChecked();
+  // A tick goes with its row: a row marked done, snoozed or hidden leaves the list unticked, so Undo brings it back
+  // as it was before it was ticked, and Escape and the bar are not held by rows nobody can see.
+  const [ticksFor, setTicksFor] = useState(keys);
+  if (ticksFor !== keys) {
+    setTicksFor(keys);
+    const kept = keys.filter((k) => checked.has(k));
+    if (kept.length !== checked.size) all(kept);
+  }
   useEscapeClears(checked.size > 0, clear);
   const setTab = (t: Tab) => {
     clear();
