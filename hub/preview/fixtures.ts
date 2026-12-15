@@ -637,8 +637,8 @@ const answers: Record<string, (a: Any) => Any> = {
   }),
   'members:list': () => [...members, ...databaseMemberRows],
   'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
-  // A project's own pages (Overview, Apps, Releases, Product docs, Dev mode) read these. Without them every one of
-  // those pages crashed in the preview on a null answer the real backends never give.
+  // A project's own pages (Overview, Apps, Releases, Product docs, Dev mode) read these. Without them the preview
+  // answered null, and each of those pages crashed reading a field of the answer.
   'members:ofProject': () =>
     people.map((p) => ({ id: p._id, name: p.name, kind: p.kind, role: p.role, via: p.role === 'member' ? 'workspace' : 'admin' })),
   'devmode:signing': () => false,

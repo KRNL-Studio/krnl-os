@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { act, createElement as h, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { makeFunctionReference } from 'convex/server';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { looksLikeId as realShape } from '../src/lib/ids';
 import { looksLikeId as previewShape } from '../preview/ids';
 import { needsTerms, LEGAL_LIVE } from '../shared/legal';
@@ -133,6 +133,35 @@ describe('every query the app reads has sample data', () => {
     const { answer } = await import('../preview/fixtures');
     for (const name of ['members:ofProject', 'devmode:sites', 'github:forProject', 'github:proposals', 'whatChanged:status', 'whatsTrue:status', 'templates:list', 'uiPages:list']) {
       expect(answer(name, { projectId: 'p_vale', workspaceId: 'ws1' }), name).not.toBeNull();
+    }
+  });
+
+  test('Settings shows the owner the working rules and every member a role', async () => {
+    // With no rules answer, Working rules said "You cannot see these rules" to the owner. Three member rows had
+    // no role, so their role select was empty.
+    const { answer } = await import('../preview/fixtures');
+    for (const args of [{ workspaceId: 'ws1' }, { workspaceId: 'ws1', projectId: 'p_vale' }]) {
+      expect(answer('workingRules:get', args), JSON.stringify(args)).toMatchObject({ text: expect.any(String), canEdit: true });
+    }
+    const rows = answer('members:list', { workspaceId: 'ws1' }) as { member: { name: string; role?: string } }[];
+    expect(rows.length).toBeGreaterThan(3);
+    for (const { member } of rows) expect(member.role, member.name).toMatch(/\w/);
+  });
+
+  test('a query made to fail answers the same error each time, so a live read can settle', async () => {
+    // useOptionalQuery compares errors by identity: a new one on every read never settles and React loops.
+    // The client reads ?fail= when it loads, so load a fresh one with it set.
+    window.history.replaceState(null, '', '/?fail=templates:list');
+    vi.resetModules();
+    const { useConvex } = await import('../preview/convex-react');
+    const client = useConvex() as unknown as { current: (name: string, args: unknown) => { error: Error | null }; retryFailed: () => void };
+    try {
+      const first = client.current('templates:list', {}).error;
+      expect(first).toBeInstanceOf(Error);
+      expect(client.current('templates:list', {}).error).toBe(first);
+    } finally {
+      client.retryFailed();
+      window.history.replaceState(null, '', '/');
     }
   });
 });
