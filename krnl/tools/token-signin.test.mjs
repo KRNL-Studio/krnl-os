@@ -121,7 +121,13 @@ before(async () => {
 
 after(async () => {
   await browser?.close().catch(() => {});
-  core?.kill('SIGTERM');
+  // krnl-serve still writes its database on the way out (the final checkpoint), so its folder is removed only
+  // once it has exited, not while it may still be writing there.
+  if (core && core.exitCode === null && core.signalCode === null) {
+    const exited = new Promise((resolve) => core.once('exit', resolve));
+    core.kill('SIGTERM');
+    await exited;
+  }
   other?.close();
   if (work) fs.rmSync(work, { recursive: true, force: true });
 });

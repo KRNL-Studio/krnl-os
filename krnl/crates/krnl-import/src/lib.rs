@@ -77,6 +77,9 @@ const PER_MILLI: u64 = 1_000_000;
 const EARLIEST: u64 = 1_704_067_200_000;
 /// How far ahead of this device's clock an export's time may be: another computer's clock running fast.
 const AHEAD: u64 = 5 * 60 * 1000;
+/// How far apart rows dated after their export are placed, just after the export's time: more than the
+/// few units of precision a time this size has, so each keeps its own place.
+const FUTURE_STEP: f64 = 0.001;
 /// The table under which `importedRows` keeps an issue's open work queue job.
 pub const QUEUE_JOBS: &str = "issues.workQueue";
 /// The table under which `importedRows` notes, by database id, a database whose round of clock
@@ -102,6 +105,8 @@ pub struct Report {
     pub people_here: u64,
     /// Issues whose work queue job was still open, moved in without it (kept aside under `QUEUE_JOBS`).
     pub queue_jobs: u64,
+    /// Rows dated after the export was made, moved in just after its time, in their order.
+    pub future_dated: u64,
 }
 
 /// One table's rows: in the file, and where each went.
@@ -191,6 +196,24 @@ struct Header {
     /// Whether the header named compatible validators (`schemaDigest`). An older exporter names none.
     digested: bool,
     millis: u64,
+    /// The export's own time (`exportedAt`), in milliseconds, by the exporting computer's clock. The
+    /// export takes it once its transaction has found every row it carries, so a row dated later came
+    /// from a clock that ran ahead (or from a hosted server's clock a little ahead of the exporting
+    /// computer's).
+    exported: f64,
+}
+
+/// A row dated after its export (`Header::exported`), landed once every such row is known, so they can
+/// keep their order just after the export's time.
+struct LateRow {
+    place: Place,
+    table: String,
+    id: String,
+    created: f64,
+    /// The row itself, or `None` for a row staged in `sync_import_pending_refs_v2`, which lands there.
+    doc: Option<krnl_store::Doc>,
+    person_here: bool,
+    first_clock: u64,
 }
 
 /// A file whose bytes are arriving.
@@ -232,6 +255,7 @@ struct Run<'a, 'c> {
     needed: Vec<(String, String, Option<&'static str>)>,
     people_here: u64,
     queue_jobs: u64,
+    future: Vec<LateRow>,
     /// `_storage` rows: their size and SHA-256, for their bytes to match.
     storage: BTreeMap<String, (Option<u64>, Option<String>)>,
     files_seen: HashSet<String>,
@@ -265,6 +289,7 @@ impl<'a, 'c> Run<'a, 'c> {
             needed: Vec::new(),
             people_here: 0,
             queue_jobs: 0,
+            future: Vec::new(),
             storage: BTreeMap::new(),
             files_seen: HashSet::new(),
             pending: None,
@@ -368,6 +393,7 @@ impl<'a, 'c> Run<'a, 'c> {
             removed: removed.collect(),
             digested: digest.is_some(),
             millis: millis.min(self.now),
+            exported: millis as f64,
         });
         Ok(())
     }
@@ -380,16 +406,18 @@ impl<'a, 'c> Run<'a, 'c> {
         let created = r["creationTime"].as_f64().with_context(|| format!("{table} {id} has no creation time"))?;
         let Some(Value::Object(mut doc)) = r.get("doc").cloned() else { bail!("{table} {id} has no fields") };
         let header = self.header.as_ref().expect("checked in take");
-        // A row that says it was made in this computer's future (as the export's own time may be, by a
-        // little) cannot be right. Taken, its time became the floor of every creation time this database
-        // gives out after (the store opens on the largest it holds), so every new row sorted as if made
-        // in that future, for good.
         ensure!(
-            created.is_finite() && created >= 0.0 && created <= (self.now + AHEAD) as f64,
-            "{table} {id} says it was made at {created}, which is not a time it could have been made \
-             (this computer's clock says {})",
-            iso_of(self.now)
+            created.is_finite() && created >= 0.0,
+            "{table} {id} says it was made at {created}, which is not a time it could have been made"
         );
+        // A row dated after the export was made: the hosted data holds it so, from a clock that ran ahead.
+        // Taken as it is, its time would become the floor of every creation time this database gives out
+        // after (the store opens on the largest it holds), so every new row would sort as if made in that
+        // future, for good. Refused, the workspace could not move until that date. It is placed just after
+        // the export's time instead, once every such row is known, keeping its order among them and after
+        // every other row; the export's time is never more than a little ahead of this computer's clock
+        // (`header`). A row only seconds after it (the two clocks a little apart) moves by those seconds.
+        let future = created > header.exported;
         let (workspace, digested) = (header.workspace.clone(), header.digested);
         ensure!(header.tables.contains(&table), "a row of {table}, which the header does not list");
         ensure!(self.ids.insert(id.clone(), table.clone()).is_none(), "{table} {id} is in the file twice");
@@ -502,6 +530,18 @@ impl<'a, 'c> Run<'a, 'c> {
                  values (?1, ?2, ?3, ?4, ?5, ?6)",
                 )?
                 .execute(params![table, number, id, created, serde_json::to_string(&doc)?, first_clock])?;
+            if future {
+                let (table, id) = (table.clone(), id.clone());
+                self.future.push(LateRow { place, table, id, created, doc: None, person_here: false, first_clock });
+            }
+        } else if future {
+            // The clock readings landing it takes now, so later rows' readings stay as they were.
+            let first_clock = self.seq;
+            if matches!(place, Place::Store(_)) {
+                self.seq += doc.len() as u64 + 1;
+            }
+            let (table, id) = (table.clone(), id.clone());
+            self.future.push(LateRow { place, table, id, created, doc: Some(doc), person_here, first_clock });
         } else {
             self.land(place, &table, &id, created, doc, person_here)?;
         }
@@ -735,6 +775,7 @@ impl<'a, 'c> Run<'a, 'c> {
             header.workspace
         );
 
+        self.land_future()?;
         import_origin::record_archive(self.w, &workspace, &origin)?;
         let targets = import_origin::inventory(&workspace, &self.ids, &self.files_seen);
         let inventory = Inventory { workspace: &workspace, targets: &targets };
@@ -811,7 +852,48 @@ impl<'a, 'c> Run<'a, 'c> {
             missing_files: footer["missingFiles"].as_array().map_or(0, |m| m.len() as u64),
             people_here: self.people_here,
             queue_jobs: self.queue_jobs,
+            future_dated: self.future.iter().filter(|row| !row.person_here).count() as u64,
         })
+    }
+
+    /// Places each row dated after the export just after the export's time, in the order a table sorts
+    /// rows (creation time, then id), across all tables, so no two such rows change places. Then lands
+    /// each, or sets its time where it is staged. The times depend only on the file, so every device
+    /// that imports it gives the same.
+    fn land_future(&mut self) -> Result<()> {
+        if self.future.is_empty() {
+            return Ok(());
+        }
+        let exported = self.header.as_ref().expect("checked").exported;
+        let mut order: Vec<usize> = (0..self.future.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (a, b) = (&self.future[a], &self.future[b]);
+            a.created.total_cmp(&b.created).then_with(|| a.id.cmp(&b.id))
+        });
+        let mut at = vec![0.0; self.future.len()];
+        for (rank, &i) in order.iter().enumerate() {
+            at[i] = exported + (rank + 1) as f64 * FUTURE_STEP;
+        }
+        let end = self.seq;
+        for (i, created) in at.into_iter().enumerate() {
+            let (place, first_clock, person_here) =
+                (self.future[i].place, self.future[i].first_clock, self.future[i].person_here);
+            let (table, id) = (self.future[i].table.clone(), self.future[i].id.clone());
+            match self.future[i].doc.take() {
+                Some(doc) => {
+                    self.seq = first_clock;
+                    self.land(place, &table, &id, created, doc, person_here)?;
+                }
+                None => {
+                    self.w
+                        .conn()
+                        .prepare_cached("update sync_import_pending_refs_v2 set created = ?1 where id = ?2")?
+                        .execute(params![created, id])?;
+                }
+            }
+        }
+        self.seq = end;
+        Ok(())
     }
 
     /// Each form's actor is its own: an agent of the form's workspace, named for the form, and no other
@@ -1206,6 +1288,13 @@ impl fmt::Display for Report {
                 f,
                 "issues moved in without their open work queue job, kept aside so it never runs twice: {}",
                 self.queue_jobs
+            )?;
+        }
+        if self.future_dated > 0 {
+            writeln!(
+                f,
+                "rows dated after the export was made, moved in just after its time, in their order: {}",
+                self.future_dated
             )?;
         }
         writeln!(f, "every row accounted for: {} rows", self.rows())

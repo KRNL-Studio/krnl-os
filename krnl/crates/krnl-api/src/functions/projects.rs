@@ -103,17 +103,24 @@ fn is_hex_colour(c: &str) -> bool {
     c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|d| d.is_ascii_hexdigit())
 }
 
+/// Whether `me` may change a project at all: owners, admins and anyone who can edit its issues.
+/// TS: projects.ts assertMayChangeProject
+pub(crate) fn assert_may_change_project(ctx: &Ctx, w: &Write, me: &Doc, project: &Doc) -> AppResult<()> {
+    if truthy(project.get("deletingAt")) {
+        return Err(AppError::app("bad_request", "This project is being deleted for good"));
+    }
+    let p = perms_for(ctx, w, me, Some(str_of(project, "_id")))?;
+    if !is_admin(me) && p.issues != Level::Edit {
+        return Err(AppError::app("forbidden", "You cannot change this project"));
+    }
+    Ok(())
+}
+
 /// `updateProjectFor`: the one place a project's key changes (KOB-54). Owners, admins and anyone who
 /// can edit its issues may change a project.
 pub(crate) fn update_project_for(ctx: &Ctx, w: &Write, me: &Doc, project: &Doc, patch: ProjectPatch) -> AppResult<()> {
     let project_id = str_of(project, "_id");
-    if truthy(project.get("deletingAt")) {
-        return Err(AppError::app("bad_request", "This project is being deleted for good"));
-    }
-    let p = perms_for(ctx, w, me, Some(project_id))?;
-    if !is_admin(me) && p.issues != Level::Edit {
-        return Err(AppError::app("forbidden", "You cannot change this project"));
-    }
+    assert_may_change_project(ctx, w, me, project)?;
     let mut out = Doc::new();
     if let Some(name) = &patch.name {
         let name = js_slice(js_trim(name), 80);

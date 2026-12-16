@@ -90,6 +90,7 @@ import { useLocality } from './locality';
 import { useTitleBar, useWindowGround } from './desktopWindow';
 import { LostPage, notFoundLine } from './NotFound';
 import { OfflineBar } from './OfflineBar';
+import { NotAnsweringBar } from './NotAnsweringBar';
 import { routeTrail } from './routeTrail';
 
 const KnowledgeWebMcp = lazy(() => import('@/knowledge/KnowledgeWebMcp').then((m) => ({ default: m.KnowledgeWebMcp })));
@@ -194,6 +195,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
           <SidebarInset id={MAIN_ID} tabIndex={-1} className="min-w-0 outline-none">
             <PhoneDragStrip />
             <OfflineBar />
+            <NotAnsweringBar />
             <ClosingBanner />
             <AppPagesAvailableProvider workspaceId={data.workspace._id}>
               <PanelBoundary

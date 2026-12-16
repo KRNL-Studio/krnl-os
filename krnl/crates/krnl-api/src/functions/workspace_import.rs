@@ -16,7 +16,10 @@
 //! - The workspace's #general is the new workspace's own; the rows of the export's go into it.
 //! - Pages come in with their Markdown and revision history, and the editor's copy of each is made
 //!   from its blocks or Markdown. Attached files are stored again, counted against the workspace's
-//!   storage.
+//!   storage: those of issues, pages and boards (their media rows), and those on chat messages, each
+//!   claimed by its message again (`messageMedia`) as sending it claimed it. A file on a message that is
+//!   not in the export, or is larger than an attachment may be, is taken off the message and counted in
+//!   the report.
 //! - Rows keep their creation times.
 //!
 //! What stays out, and is reported: secrets and anything that lets someone or something in (device and
@@ -345,6 +348,38 @@ fn of_workspace(table: &str, t: Table, row: &Doc, old_ws: &str) -> bool {
             .any(|(field, _)| row.get(*field).and_then(Value::as_str).is_some_and(|p| !p.is_empty()))
 }
 
+/// The tables whose rows each claim one stored file, named by `storageId`.
+fn media(table: &str) -> bool {
+    matches!(table, "issueMedia" | "docMedia" | "boardMedia")
+}
+
+/// The files a chat message carries (`files`, as `attach_to_message` writes it): its stored id, and the
+/// rest of what the message shows of it.
+fn message_files(row: &Doc) -> impl Iterator<Item = &serde_json::Map<String, Value>> {
+    row.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object)
+}
+
+/// The type a file of the export is stored again with. A media row names it, except a board's image,
+/// whose name is its hash and its kind (`boards:attach` takes only these), and which the board shows only
+/// when it is stored as an image.
+fn content_type_of(row: &serde_json::Map<String, Value>) -> &str {
+    if let Some(t) = row.get("contentType").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+        return t;
+    }
+    let name = row.get("name").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+    match name.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Why a message's file is not on it after the import.
+const MESSAGE_FILE_MISSING: &str =
+    "These files on chat messages were not in the export, or were too large, so their messages came in without them.";
+
 fn created_of(row: &Doc) -> f64 {
     row.get("_creationTime").and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0).unwrap_or(f64::MAX)
 }
@@ -426,7 +461,7 @@ fn prune_orphans<'p>(
 /// The editor's copy of an imported page, made from its blocks when they read as a page and from its
 /// Markdown otherwise, as the page's first version. Its revision history came in with it
 /// (`docRevisions`), so no revision is recorded: the page reads as it was exported.
-fn write_page(w: &Write, id: &str, ws: &str, blocks: Option<Value>, markdown: &str) -> AppResult<()> {
+fn write_page(w: &Write, id: &str, ws: &str, blocks: Option<&Value>, markdown: &str) -> AppResult<()> {
     let from_blocks = blocks
         .filter(|b| b.as_array().is_some_and(|b| !b.is_empty()))
         .and_then(|blocks| super::docs_node::prepare_document(json!({ "blocks": blocks })).ok());
@@ -438,6 +473,25 @@ fn write_page(w: &Write, id: &str, ws: &str, blocks: Option<Value>, markdown: &s
     let node = krnl_docs::document::parse_document(content)?;
     super::doc_content::write_content(w, id, ws, None, &node, 1)?;
     Ok(())
+}
+
+/// An exported page can hold a table the core will not lay out as a page, in its blocks and in its
+/// Markdown, as the editor never checks a table's size. The import is one write, so refusing it leaves
+/// nothing behind; the refusal names the page and says what to do (DECISIONS.md, 16 Dec 2026).
+fn not_importable(title: &str, markdown: &str, error: AppError) -> AppError {
+    // Blocks that do not read as a page give way to the Markdown (`write_page`), so its refusal is the one.
+    if !super::docs_node::refused_for_oversized_table(&json!({ "markdown": markdown }), &error) {
+        return error;
+    }
+    let title = if title.trim().is_empty() { "Untitled" } else { title };
+    AppError::app(
+        "bad_request",
+        format!(
+            "\"{title}\" has {}, so nothing was imported. Split the table into smaller ones, export again and \
+             import the new file",
+            super::docs_node::OVERSIZED_TABLE
+        ),
+    )
 }
 
 /// Imports `export` (`read_export`) as a new workspace of the caller. Returns its id, its name and what
@@ -474,7 +528,6 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
     }
     let order = |table: &str| IMPORTED.iter().position(|t| *t == table).unwrap_or(usize::MAX);
     rows.sort_by(|a, b| order(a.0).cmp(&order(b.0)).then(created_of(&a.2).total_cmp(&created_of(&b.2))));
-    let media = |table: &str| matches!(table, "issueMedia" | "docMedia" | "boardMedia");
     rows.retain(|(table, t, row)| {
         let why = if table_number_of(str_of(row, "_id")) != Some(t.number()) {
             Some("Its id is not one of its table's.")
@@ -526,10 +579,11 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
         (mine.len() == 1).then(|| mine[0])
     };
     let old_me = by_account.or_else(by_name).map(|m| str_of(m, "_id").to_owned());
-    let old_general = rows
+    let old_general_row = rows
         .iter()
         .find(|(t, _, c)| *t == "channels" && c.get("projectId").is_none() && str_of(c, "name") == "general")
-        .map(|(_, _, c)| str_of(c, "_id").to_owned());
+        .map(|(_, _, c)| c);
+    let old_general = old_general_row.map(|c| str_of(c, "_id").to_owned());
 
     let mut map: HashMap<String, String> = HashMap::new();
     map.insert(old_ws.clone(), ws.clone());
@@ -560,20 +614,48 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
         }
     }
 
-    // The attached files, stored again.
+    // #general is the new workspace's own row, so what the export's says of it is copied over: its topic, with the
+    // ids in it changed as every text's are, and when its last message was sent, which orders the channel list and
+    // marks it unread.
+    if let Some(old) = old_general_row {
+        let mut patch = Doc::new();
+        if let Some(topic) = old.get("topic").filter(|t| t.is_string()) {
+            let mut topic = topic.clone();
+            if remap(&mut topic, &map, &mut report.unlinked) {
+                patch.insert("topic".into(), topic);
+            }
+        }
+        if let Some(at) = old.get("lastMessageAt").filter(|t| t.as_f64().is_some_and(f64::is_finite)) {
+            patch.insert("lastMessageAt".into(), at.clone());
+        }
+        if !patch.is_empty() {
+            w.patch(Table::Channels, &general, patch)?;
+        }
+    }
+
+    // The attached files, stored again: a media row's, and every file on a chat message.
     let mut stored = HashSet::new();
     for (table, _, row) in &rows {
-        let old = str_of(row, "storageId");
-        if !media(table) || map.contains_key(old) {
+        let files: Vec<&serde_json::Map<String, Value>> = if media(table) {
+            vec![row]
+        } else if *table == "messages" {
+            message_files(row).collect()
+        } else {
             continue;
+        };
+        for file in files {
+            let old = file.get("storageId").and_then(Value::as_str).unwrap_or_default();
+            if old.is_empty() || map.contains_key(old) {
+                continue;
+            }
+            let Some(bytes) = export.file(old)? else { continue };
+            let new = storage::store_imported(w, ctx.app, &ws, &me, content_type_of(file), &bytes)?;
+            map.insert(old.to_owned(), new);
+            stored.insert(old.to_owned());
         }
-        let Some(bytes) = export.file(old)? else { continue };
-        let content_type = row.get("contentType").and_then(Value::as_str).unwrap_or("application/octet-stream");
-        let new = storage::store_imported(w, ctx.app, &ws, &me, content_type, &bytes)?;
-        map.insert(old.to_owned(), new);
-        stored.insert(old.to_owned());
     }
     report.files = stored.len() as u64;
+    let mut message_files_missing = 0;
 
     // The rows.
     for id in &strangers {
@@ -612,14 +694,54 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
             doc
         };
         let id = &map[&old];
-        let page = (table == "docs").then(|| (doc.get("blocks").cloned(), str_of(&doc, "markdown").to_owned()));
+        // A message keeps only the files that came in, each claimed by it again, so it can be read through
+        // its channel and the file sweep keeps it. One left without its file would show a name that opens nothing.
+        let mut doc = doc;
+        let mut claims = Vec::new();
+        if table == "messages" {
+            let channel = str_of(&doc, "channelId").to_owned();
+            let author = doc.get("authorId").and_then(Value::as_str).unwrap_or(&me).to_owned();
+            if let Some(files) = doc.get_mut("files").and_then(Value::as_array_mut) {
+                let before = files.len();
+                // `remap` took the stored id off each file whose bytes did not come in.
+                files.retain(|f| f.get("storageId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
+                message_files_missing += (before - files.len()) as u64;
+                for f in files.iter() {
+                    // The file's own fields, as `attached_files` claims one: nothing else the export's object holds.
+                    let mut claim = Doc::new();
+                    for key in ["storageId", "name", "size", "contentType"] {
+                        if let Some(v) = f.get(key) {
+                            claim.insert(key.into(), v.clone());
+                        }
+                    }
+                    claim.extend(fields(json!({
+                        "workspaceId": ws,
+                        "channelId": channel,
+                        "messageId": id,
+                        "createdBy": author,
+                    })));
+                    claims.push(claim);
+                }
+            }
+            if doc.get("files").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+                doc.remove("files");
+            }
+        }
+        let page = (table == "docs").then(|| {
+            (doc.get("blocks").cloned(), str_of(&doc, "markdown").to_owned(), str_of(&doc, "title").to_owned())
+        });
         w.insert_fresh(t, id, created, doc)?;
-        if let Some((blocks, markdown)) = page {
-            write_page(w, id, &ws, blocks, &markdown)?;
+        for claim in claims {
+            w.insert_fresh(Table::MessageMedia, &new_id(Table::MessageMedia), created, claim)?;
+        }
+        if let Some((blocks, markdown, title)) = page {
+            write_page(w, id, &ws, blocks.as_ref(), &markdown)
+                .map_err(|error| not_importable(&title, &markdown, error))?;
         }
         *report.imported.entry(table.to_owned()).or_default() += 1;
     }
 
+    report.leave_out("messageMedia", message_files_missing, MESSAGE_FILE_MISSING);
     let left_out: Vec<Value> = report
         .left_out
         .iter()

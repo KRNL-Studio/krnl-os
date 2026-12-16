@@ -41,12 +41,16 @@ export type ProjectPatch = {
   description?: string;
   status?: Doc<'projects'>['status'];
 };
+/** Whether `me` may change a project at all: owners, admins and anyone who can edit its issues. */
+export async function assertMayChangeProject(ctx: MutationCtx, me: Doc<'members'>, project: Doc<'projects'>) {
+  if (project.deletingAt) fail('bad_request', 'This project is being deleted for good');
+  const p = await permsFor(ctx, me, project._id);
+  if (!isAdmin(me) && p.issues !== 'edit') fail('forbidden', 'You cannot change this project');
+}
 /** The one place a project's key changes (KOB-54). Owners, admins and anyone who can edit its issues may change it. */
 export async function updateProjectFor(ctx: MutationCtx, me: Doc<'members'>, project: Doc<'projects'>, patch: ProjectPatch) {
   const projectId = project._id;
-  if (project.deletingAt) fail('bad_request', 'This project is being deleted for good');
-  const p = await permsFor(ctx, me, projectId);
-  if (!isAdmin(me) && p.issues !== 'edit') fail('forbidden', 'You cannot change this project');
+  await assertMayChangeProject(ctx, me, project);
   const out: ProjectPatch = {};
   if (patch.name !== undefined) {
     out.name = patch.name.trim().slice(0, 80);

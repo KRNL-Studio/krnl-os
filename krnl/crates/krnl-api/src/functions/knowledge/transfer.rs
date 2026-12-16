@@ -391,8 +391,8 @@ fn import_source(
     }
     let (doc, result) = match doc {
         Some(found) => {
-            // A colliding inaccessible source responds just like a missing document: no
-            // title/id/revision leak.
+            // A source the caller cannot see fails as a page they cannot read does, with no title, id or
+            // revision.
             let doc = editable(ctx, w, me, str_of(&found, "_id"))?;
             let explicit = a.expected_revision.is_some() || a.base_version.is_some();
             if doc.get("sourceHash").and_then(Value::as_str) == Some(a.source_hash.as_str()) {

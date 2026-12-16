@@ -16,6 +16,8 @@ vi.mock('../src/backend/react', () => {
   const ensure = async () => {};
   return {
     useConvex: () => backend,
+    // The not-answering bar on the loading screen: the home answers here.
+    useHomeAnswering: () => ({ answering: true, retry: () => {} }),
     useConvexAuth: () => ({ isAuthenticated: auth.signedIn, isLoading: false }),
     useMutation: () => ensure,
     // An account that has never accepted any Terms.
@@ -38,7 +40,8 @@ vi.mock('../shared/legal', async (actual) => ({
 }));
 
 const { App } = await import('../src/app/App');
-const { LEGAL_PAGES } = await import('../shared/legal');
+const { HomesContext } = await import('../src/homes/context');
+const { HELD_PAGES, LEGAL_PAGES } = await import('../shared/legal');
 
 afterEach(() => {
   auth.signedIn = false;
@@ -47,22 +50,54 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function show(path: string) {
+/** `path` in the app: outside any home (os.krnl.studio), or in the desktop window on its Local home or a remote one. */
+async function visit(path: string, where: 'web' | 'local' | 'remote' = 'web') {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  if (where !== 'web') vi.stubGlobal('__KRNL_LOCAL__', { token: 't', platform: 'macos' });
+  const home = where === 'local' ? { id: 'local', hostType: 'local' } : { id: 'vps-1', hostType: 'vps' };
+  const app = createElement(MemoryRouter, { initialEntries: [path] }, createElement(App));
   const container = document.createElement('div');
   const root = createRoot(container);
-  await act(async () => root.render(createElement(MemoryRouter, { initialEntries: [path] }, createElement(App))));
+  await act(async () => {
+    root.render(where === 'web' ? app : createElement(HomesContext.Provider, { value: { home } as never }, app));
+    // The held pages' screen is loaded on demand: let it arrive.
+    await import('../src/pages/NotPublished');
+  });
   const text = container.textContent ?? '';
+  const hrefs = [...container.querySelectorAll('a')].map((a) => a.getAttribute('href'));
   await act(() => root.unmount());
-  return text;
+  return { text, hrefs };
 }
 
-test.each(LEGAL_PAGES.map((p) => `/${p.slug}`))('%s is not served, signed out or in', async (path) => {
-  expect(await show(path)).toBe('Sign in');
-  auth.signedIn = true;
-  const signedIn = await show(path);
-  expect(signedIn).not.toContain('Accept the Terms');
-  expect(signedIn).toContain('This page does not exist');
+const show = async (path: string, where?: 'web' | 'local' | 'remote') => (await visit(path, where)).text;
+
+const held = new Set<string>(HELD_PAGES);
+
+test.each(LEGAL_PAGES.filter((p) => !held.has(p.slug)).map((p) => `/${p.slug}`))(
+  '%s is not served, signed out or in',
+  async (path) => {
+    expect(await show(path)).toBe('Sign in');
+    auth.signedIn = true;
+    const signedIn = await show(path);
+    expect(signedIn).not.toContain('Accept the Terms');
+    expect(signedIn).toContain('This page does not exist');
+  },
+);
+
+test.each(HELD_PAGES.map((slug) => `/${slug}`))('%s says it is not published yet, signed out or in', async (path) => {
+  for (const signedIn of [false, true]) {
+    auth.signedIn = signedIn;
+    const text = await show(path);
+    expect(text).toContain('not published yet');
+    expect(text).toContain('Go to KRNL OS');
+    expect(text).not.toMatch(/Sign in|This page does not exist|Accept the Terms|Draft for review/);
+  }
+});
+
+test('the download page still points at the releases while it is held', async () => {
+  const { hrefs } = await visit('/download');
+  expect(hrefs).toContain('https://github.com/KRNL-Studio/krnl-os-releases/releases');
+  expect(hrefs).toContain('/');
 });
 
 test('nobody signed in is asked to accept the Terms while the switch is off, and everyone is once it is on', async () => {
@@ -71,5 +106,17 @@ test('nobody signed in is asked to accept the Terms while the switch is off, and
   expect(off).not.toContain('Accept the Terms');
   expect(off).toContain('This page does not exist');
   legal.live = true;
+  expect(await show('/no-such-page')).toBe('Accept the Terms');
+});
+
+test("the desktop app never asks its one local user to accept the Terms: they are the hosted service's", async () => {
+  auth.signedIn = true;
+  legal.live = true;
+  const local = await show('/no-such-page', 'local');
+  expect(local).not.toContain('Accept the Terms');
+  expect(local).toContain('This page does not exist');
+  // A remote home in the same window is a service, with its Terms.
+  expect(await show('/no-such-page', 'remote')).toBe('Accept the Terms');
+  vi.unstubAllGlobals();
   expect(await show('/no-such-page')).toBe('Accept the Terms');
 });

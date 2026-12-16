@@ -6,14 +6,16 @@
 //! prints a value, since several are secrets.
 //!
 //! Ported from the TS check, with these left out:
-//! - Variables only the TS backend reads (`ATLAS_DATABASE_URL`, Supabase, `WHAT_CHANGED_SECRET`,
-//!   `WHAT_CHANGED_ENCRYPTION_KEY`, which the core never unseals with in production).
+//! - Variables only the TS backend reads (`ATLAS_DATABASE_URL`, Supabase, `WHAT_CHANGED_SECRET`).
 //! - Asking each what changed? and what's true? origin whether it answers: health has a three second budget,
 //!   and the origin is checked when a project links to it.
 //! - The other "is not set" checks: krnl-serve refuses to start without what it needs. `ATLAS_PUBLIC_URL` is
 //!   the one kept, as the core starts without it but then refuses remote MCP.
 //! - `WHATS_TRUE_ENCRYPTION_KEY` unset while what's true? is in use: the core only opens links the TS
 //!   backend sealed with it, so a core with none of those has no need of it.
+//! - `WHAT_CHANGED_ENCRYPTION_KEY` unset in production: a hosted core seals and opens what changed? links with
+//!   it (what_changed/lib.rs `key`), but whether a deployment keeps those links is the owner's choice (D4 in
+//!   docs/cutover.md). Only a value set but unusable is named.
 //!
 //! A local core (the desktop) has none of these settings, so it lists nothing (krnl/DECISIONS.md, 21 Nov 2026,
 //! "desktop health checks the local store").
@@ -55,14 +57,14 @@ pub(crate) fn problems(hosted: bool, env: Env<'_>) -> Vec<String> {
         }
         Some(_) => {}
     }
-    // TS: configCheck.ts:96-99. The raw value, as Buffer reads it.
-    if env("WHATS_TRUE_ENCRYPTION_KEY")
-        .filter(|v| !js_trim(v).is_empty())
-        .is_some_and(|raw| whats_true::decode_node_base64(&raw).map_or(true, |key| key.len() != KEY_BYTES))
-    {
-        problems.push(
-            "WHATS_TRUE_ENCRYPTION_KEY is not 32 bytes in base64. Make one with: openssl rand -base64 32".to_owned(),
-        );
+    // TS: configCheck.ts:96-99, for each app in its order. The raw value, as Buffer reads it.
+    for name in ["WHAT_CHANGED_ENCRYPTION_KEY", "WHATS_TRUE_ENCRYPTION_KEY"] {
+        if env(name)
+            .filter(|v| !js_trim(v).is_empty())
+            .is_some_and(|raw| whats_true::decode_node_base64(&raw).map_or(true, |key| key.len() != KEY_BYTES))
+        {
+            problems.push(format!("{name} is not 32 bytes in base64. Make one with: openssl rand -base64 32"));
+        }
     }
     problems.extend(devmode_problems(env("ATLAS_DEVMODE_KEYS")));
 
@@ -265,6 +267,25 @@ mod tests {
             hosted(&[("WHATS_TRUE_ENCRYPTION_KEY", "AAEC")]),
             ["WHATS_TRUE_ENCRYPTION_KEY is not 32 bytes in base64. Make one with: openssl rand -base64 32"]
         );
+    }
+
+    // Work package 5: a hosted core seals what changed? links with this key, so one it cannot use is named,
+    // before the what's true? key as the TS lists them.
+    #[test]
+    fn the_what_changed_key_must_be_32_bytes() {
+        let good = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        assert!(hosted(&[("WHAT_CHANGED_ENCRYPTION_KEY", good)]).is_empty());
+        let pasted = format!("{good}\n");
+        assert!(hosted(&[("WHAT_CHANGED_ENCRYPTION_KEY", pasted.as_str())]).is_empty());
+        assert!(hosted(&[("WHAT_CHANGED_ENCRYPTION_KEY", " ")]).is_empty());
+        assert_eq!(
+            hosted(&[("WHAT_CHANGED_ENCRYPTION_KEY", "AAEC"), ("WHATS_TRUE_ENCRYPTION_KEY", "AAEC")]),
+            [
+                "WHAT_CHANGED_ENCRYPTION_KEY is not 32 bytes in base64. Make one with: openssl rand -base64 32",
+                "WHATS_TRUE_ENCRYPTION_KEY is not 32 bytes in base64. Make one with: openssl rand -base64 32",
+            ]
+        );
+        assert!(check(false, &[("WHAT_CHANGED_ENCRYPTION_KEY", "AAEC")]).is_empty());
     }
 
     #[test]

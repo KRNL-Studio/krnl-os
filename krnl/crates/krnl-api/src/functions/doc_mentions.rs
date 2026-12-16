@@ -185,6 +185,11 @@ fn block_text(blocks: &Value, block_id: &str) -> String {
     js_trim(&find(Some(blocks), block_id).unwrap_or_default()).into()
 }
 
+/// The refusal for a block that is text holding a character outside the Basic Multilingual Plane, which
+/// today's backend spreads into lone surrogates (DECISIONS.md, 16 Dec 2026).
+pub(crate) const TEXT_BLOCK_OUTSIDE_BMP: &str =
+    "A block that is text cannot hold characters outside the Basic Multilingual Plane";
+
 /// Tell someone only when their total count grew, linking to the first block whose count grew.
 // TS: hub/convex/lib/docMentions.ts:103 notifyMentions
 pub(crate) fn notify_mentions(
@@ -330,9 +335,11 @@ pub(crate) fn with_current_names(ctx: &Ctx, r: &Read, me: &Doc, blocks: Vec<Valu
                 let mut out = Doc::new();
                 for (i, unit) in s.encode_utf16().enumerate() {
                     // Spreading a primitive string splits surrogate pairs. serde_json strings
-                    // cannot hold the resulting lone surrogates. Valid document blocks are objects.
+                    // cannot hold the resulting lone surrogates, so the core refuses such a block
+                    // where today's backend answers with broken text. Valid document blocks are
+                    // objects (DECISIONS.md, 16 Dec 2026).
                     let Some(c) = char::from_u32(unit as u32) else {
-                        krnl_core::unported!("withCurrentNames: object spread of a string containing surrogate pairs");
+                        return Err(krnl_core::AppError::app("bad_request", TEXT_BLOCK_OUTSIDE_BMP));
                     };
                     out.insert(i.to_string(), json!(c.to_string()));
                 }
