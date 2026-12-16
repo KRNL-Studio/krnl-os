@@ -163,7 +163,7 @@ function DocumentPage() {
       if (known.current === undefined) return;
       const next = normalizeTitle(titleValue.current);
       const sent = sentTitles.current;
-      if (next === (sent.length ? sent[sent.length - 1] : known.current)) return savingTitle.current;
+      if (next === (sent.length ? sent[sent.length - 1] : known.current)) return;
       sent.push(next);
       // A closing page cannot wait for the answer: `keepalive` lets the request outlive it.
       const saving = backend
@@ -183,7 +183,6 @@ function DocumentPage() {
           if (savingTitle.current === saving) savingTitle.current = null;
         });
       savingTitle.current = saving;
-      return saving;
     },
     [backend, docId],
   );
@@ -314,8 +313,8 @@ function DocumentPage() {
   const exportMarkdown = async (copy: boolean) => {
     setBusy(true);
     try {
-      const titleSave = copy || remoteTitle !== null ? null : saveTitle();
-      const [saved] = await Promise.all([titleSave, editorHandle.current?.flush()]);
+      if (!copy && remoteTitle === null) saveTitle();
+      const [saved] = await Promise.all([copy ? null : savingTitle.current, editorHandle.current?.flush()]);
       if (saved === false) return;
       const exported = await readableExport({ docId: doc._id, images: !copy });
       const name = normalizeTitle(exported.doc.title);
