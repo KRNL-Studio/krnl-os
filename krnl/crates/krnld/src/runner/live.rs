@@ -34,7 +34,8 @@ const RENEW_BEFORE_MS: f64 = 120_000.0;
 /// The live socket.
 enum Socket {
     /// Over the network: a hosted KRNL OS (wss), or this computer's when it has no socket of its own.
-    Net(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>),
+    /// Boxed, as TLS makes it far larger than the other.
+    Net(Box<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>),
     /// The KRNL OS app's core, through its own socket (`crate::core_socket`).
     Core(tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>),
 }
@@ -43,7 +44,7 @@ impl Socket {
     /// Opens the socket at `url`: through `core` when the home has one, else over the network.
     async fn open(url: &str, core: Option<&Path>) -> anyhow::Result<Socket> {
         Ok(match core {
-            None => Socket::Net(tokio_tungstenite::connect_async(url).await?.0),
+            None => Socket::Net(Box::new(tokio_tungstenite::connect_async(url).await?.0)),
             Some(path) => {
                 let io = crate::core_socket::connect(path).await?;
                 Socket::Core(tokio_tungstenite::client_async(url, io).await?.0)
@@ -880,7 +881,7 @@ mod tests {
             say,
             watches: Vec::new(),
             topics: HashMap::from([("watched".into(), Topic { watches: 1, ..Topic::default() })]),
-            ws: Some(Socket::Net(ws)),
+            ws: Some(Socket::Net(Box::new(ws))),
             r#ref: 0,
             backoff: RECONNECT_FIRST,
             reconnect_at: None,

@@ -384,9 +384,11 @@ async fn a_line_that_is_not_utf8_is_skipped_and_the_next_is_answered() {
 async fn a_run_on_the_apps_core_calls_it_only_through_its_socket() {
     // Whatever holds the core's port, and the core itself on its socket in a folder of this account's.
     let (port_holder, squatter) = home().await;
-    let t = Temp::new();
-    let folder = t.0.join("core");
+    // A short folder: a socket's whole path must fit in 104 bytes on macOS.
+    let folder = std::env::temp_dir().join(format!("kmcp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
     std::fs::create_dir(&folder).unwrap();
+    let t = Temp(std::fs::canonicalize(&folder).unwrap());
+    let folder = t.0.clone();
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket = folder.join("core.sock");
     let (app, core) = home_routes();

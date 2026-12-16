@@ -153,7 +153,28 @@ mod tests {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     use super::*;
-    use crate::tests::Scratch;
+
+    /// A short folder of the test's own, as a socket's whole path must fit in 104 bytes on macOS.
+    struct Short(PathBuf);
+
+    impl Short {
+        fn new(name: &str) -> Short {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+            let dir = PathBuf::from(format!("/tmp/kcs-{name}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Short(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Short {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn mode(path: &Path) -> u32 {
         std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
@@ -173,7 +194,7 @@ mod tests {
 
     #[test]
     fn only_this_account_can_reach_the_socket_and_the_last_launchs_is_replaced() {
-        let dir = Scratch::new("core-socket");
+        let dir = Short::new("bind");
         let path = dir.path().join("krnld").join("core.sock");
         let first = bind(&path).unwrap();
         assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_socket());
@@ -193,7 +214,7 @@ mod tests {
 
     #[test]
     fn anything_else_in_the_sockets_place_is_refused() {
-        let dir = Scratch::new("core-socket-way");
+        let dir = Short::new("way");
         let path = dir.path().join("krnld").join("core.sock");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "not a socket").unwrap();

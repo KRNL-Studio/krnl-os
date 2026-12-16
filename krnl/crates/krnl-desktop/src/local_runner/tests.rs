@@ -401,3 +401,23 @@ fn starting_krnld_paired_without_the_socket_gives_it_the_socket_first() {
     wait_for(&r, "idle");
     r.stop().unwrap();
 }
+
+#[test]
+fn a_core_that_moved_port_and_has_a_socket_now_installs_the_service_once() {
+    let dir = Scratch::new("runner-move-pin");
+    paired_by_an_older_app(dir.path(), true);
+    runner_at(dir.path(), MOVED).resume();
+    assert_eq!(
+        calls(dir.path()),
+        [
+            format!("pair {ORIGIN}"),
+            "service install".into(),
+            format!("rehome {ORIGIN} {MOVED}"),
+            format!("pin-core {MOVED} {SOCKET}"),
+            "service install".into()
+        ]
+    );
+    let service = std::fs::read_to_string(dir.path().join("service")).unwrap();
+    assert!(service.contains(&format!("--home {MOVED} ")), "{service}");
+    runner_at(dir.path(), MOVED).stop().unwrap();
+}

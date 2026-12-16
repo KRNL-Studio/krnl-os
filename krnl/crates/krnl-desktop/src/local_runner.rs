@@ -263,13 +263,13 @@ impl LocalRunner {
     }
 
     /// The core moved to another port since krnld was paired with it: the pairing moves with it,
-    /// and a login service is installed again for the new address. Without this the card would
+    /// and `resume` installs a login service again for the new address. Without this the card would
     /// say Not installed, and the service would go on sending the device key to the old port, to
-    /// whatever listens there now.
-    fn follow_port(&self) -> Result<(), String> {
+    /// whatever listens there now. Says whether it moved.
+    fn follow_port(&self) -> Result<bool, String> {
         let mut c = self.choice();
         let Some(old) = c.origin.clone().filter(|o| o.trim_end_matches('/') != self.origin()) else {
-            return Ok(());
+            return Ok(false);
         };
         let old = old.trim_end_matches('/').to_owned();
         if self.home_at(&old).is_some() {
@@ -282,10 +282,7 @@ impl LocalRunner {
         }
         c.origin = Some(self.origin().to_owned());
         self.save_choice(&c)?;
-        if c.enabled && c.keep_running {
-            self.install_service()?;
-        }
-        Ok(())
+        Ok(true)
     }
 
     /// krnld is paired with this core, but not through its socket at the path the app has now: a
@@ -440,19 +437,21 @@ impl LocalRunner {
     /// runs krnld again if the person had it running with the app.
     pub fn resume(&self) {
         if self.krnld.is_some() {
-            if let Err(e) = self.follow_port() {
+            let moved = self.follow_port().unwrap_or_else(|e| {
                 tracing::warn!("could not move krnld's pairing to {}: {e}", self.origin());
-            }
-            // A service still runs the krnld it was installed with, which may not know the socket:
-            // installed again, it runs this app's.
-            match self.pin_core() {
-                Ok(true) if self.choice().enabled && self.choice().keep_running => {
-                    if let Err(e) = self.install_service() {
-                        tracing::warn!("could not install the {} service again: {e}", self.service);
-                    }
+                false
+            });
+            let pinned = self.pin_core().unwrap_or_else(|e| {
+                tracing::warn!("could not give krnld this core's socket: {e}");
+                false
+            });
+            // A service still runs the krnld and the address it was installed with, and that krnld may
+            // not know the socket: installed again, once, it runs this app's, for the core as it is now.
+            let c = self.choice();
+            if (moved || pinned) && c.enabled && c.keep_running {
+                if let Err(e) = self.install_service() {
+                    tracing::warn!("could not install the {} service again: {e}", self.service);
                 }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("could not give krnld this core's socket: {e}"),
             }
         }
         let c = self.choice();

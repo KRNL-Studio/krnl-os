@@ -950,9 +950,20 @@ async fn finish(owner: &LaunchState, entry: &Arc<Entry>) {
     entry.processes.finish().await;
 }
 
+/// What a run speaks to its home with: its own token, with any device key its environment inherited
+/// taken out; or, from a home that gives runs no token, the device key. Never the device key for the
+/// app's own core, which krnld reaches through its socket: the run's own tools would send it over TCP.
+fn run_secret(key: &str, through_socket: bool, token: Option<&str>) -> (Option<(String, String)>, Vec<String>) {
+    match token.filter(|t| !t.is_empty()) {
+        Some(token) => (Some(("ATLAS_RUN_TOKEN".into(), token.into())), vec!["ATLAS_KEY".into()]),
+        None if through_socket => (None, vec!["ATLAS_KEY".into()]),
+        None => (Some(("ATLAS_KEY".into(), key.into())), Vec::new()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{end, push_output, Arc, Claim, Entry, Hub, LaunchState, PathBuf, StdinFile};
+    use super::{end, push_output, run_secret, Arc, Claim, Entry, Hub, LaunchState, PathBuf, StdinFile};
 
     #[test]
     fn the_end_of_run_future_stays_below_sixteen_kibibytes() {
@@ -974,22 +985,6 @@ mod tests {
         }
         assert_eq!(ring, "RESULT\nnext\nlast\n\rprogress\r");
     }
-}
-
-/// What a run speaks to its home with: its own token, with any device key its environment inherited
-/// taken out; or, from a home that gives runs no token, the device key. Never the device key for the
-/// app's own core, which krnld reaches through its socket: the run's own tools would send it over TCP.
-fn run_secret(key: &str, through_socket: bool, token: Option<&str>) -> (Option<(String, String)>, Vec<String>) {
-    match token.filter(|t| !t.is_empty()) {
-        Some(token) => (Some(("ATLAS_RUN_TOKEN".into(), token.into())), vec!["ATLAS_KEY".into()]),
-        None if through_socket => (None, vec!["ATLAS_KEY".into()]),
-        None => (Some(("ATLAS_KEY".into(), key.into())), Vec::new()),
-    }
-}
-
-#[cfg(test)]
-mod run_secret_tests {
-    use super::run_secret;
 
     #[test]
     fn a_run_on_the_apps_own_core_never_gets_the_device_key() {

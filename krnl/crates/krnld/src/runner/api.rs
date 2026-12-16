@@ -300,7 +300,8 @@ mod tests {
         assert_eq!(e.status, Some(403));
     }
 
-    const RUN_FOR_YOU: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 67\r\n\r\n\
+    const RUN_FOR_YOU: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\
+                               content-length: 67\r\n\r\n\
                                {\"result\":{\"runs\":[{\"id\":\"r1\",\"agent\":\"claude@dev\",\"prompt\":\"x\"}]}}";
 
     #[tokio::test]

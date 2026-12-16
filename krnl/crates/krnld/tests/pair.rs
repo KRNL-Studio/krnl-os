@@ -629,15 +629,19 @@ async fn a_pairing_an_older_app_made_is_pinned_to_the_cores_socket() {
     assert_eq!(squatter.load(std::sync::atomic::Ordering::SeqCst), 0, "something reached the old port");
     assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 1, "a run nobody asked for ran");
 
-    // With the app closed, krnld reaches nothing, and still not the old port.
+    // SAFETY: kill(2) on the krnld this test started, which it has not reaped yet.
+    unsafe { libc::kill(serve.id().unwrap() as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(40), serve.wait()).await.unwrap().unwrap();
+    assert!(status.success(), "{status}");
+
+    // With the app closed, a krnld starting at login reaches nothing, and still not the old port.
     core.stop().await;
-    let status = t
-        .dir()
-        .join("state/homes")
-        .join(format!(".127.0.0.1-{}.json.krnld/status.json", paired_at.rsplit(':').next().unwrap()));
+    let mut serve = t.krnld(&["serve", "--runner", "--home", &paired_at]).spawn().unwrap();
+    let port = paired_at.rsplit(':').next().unwrap();
+    let status = t.dir().join(format!("state/homes/.127.0.0.1-{port}.json.krnld/status.json"));
     wait_for_state(&status, "error").await;
     assert_eq!(squatter.load(std::sync::atomic::Ordering::SeqCst), 0, "something reached the old port");
-    // SAFETY: kill(2) on the krnld this test started, which it has not reaped yet.
+    // SAFETY: as above.
     unsafe { libc::kill(serve.id().unwrap() as i32, libc::SIGTERM) };
     let status = tokio::time::timeout(Duration::from_secs(40), serve.wait()).await.unwrap().unwrap();
     assert!(status.success(), "{status}");
