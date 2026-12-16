@@ -172,6 +172,7 @@ const LEFT_OUT_LABELS: Record<string, string> = {
   boards: 'Boards',
   boardMedia: 'Board attachments',
   messages: 'Messages',
+  messageMedia: 'Chat attachments',
 };
 
 export function leftOutLabel(table: string) {

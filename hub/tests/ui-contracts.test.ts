@@ -335,10 +335,55 @@ describe('hue-budget', () => {
     ]);
   });
 
+  test('a chart leaves out only its own pixels: what sits over it still counts', () => {
+    const rect = (x: number, y: number, w: number, h: number) => () => DOMRect.fromRect({ x, y, width: w, height: h });
+    // The history map: a canvas that fills its page, its framed minimap, a see-through layer over all of it, a panel
+    // on the right with an orange button, and a line of text further down the page.
+    host.innerHTML =
+      '<div id="page"><canvas data-chart id="map"></canvas><div id="frame" style="background-color: rgb(255, 255, 255)"><canvas data-chart id="mini"></canvas></div><div id="veil"><aside id="panel" style="background-color: rgb(255, 255, 255)"><button id="go" style="background-color: rgb(234, 71, 17)">Go</button></aside></div><p id="below">Further down</p></div>';
+    host.querySelector<HTMLElement>('#page')!.getBoundingClientRect = rect(0, 0, 200, 100);
+    host.querySelector<HTMLElement>('#map')!.getBoundingClientRect = rect(0, 0, 200, 100);
+    host.querySelector<HTMLElement>('#frame')!.getBoundingClientRect = rect(10, 60, 40, 30);
+    host.querySelector<HTMLElement>('#mini')!.getBoundingClientRect = rect(12, 62, 36, 26);
+    host.querySelector<HTMLElement>('#veil')!.getBoundingClientRect = rect(0, 0, 200, 100);
+    host.querySelector<HTMLElement>('#panel')!.getBoundingClientRect = rect(119.5, 0, 80.5, 100);
+    host.querySelector<HTMLElement>('#go')!.getBoundingClientRect = rect(130, 10, 20, 20);
+    host.querySelector<HTMLElement>('#below')!.getBoundingClientRect = rect(0, 300, 200, 20);
+    const { exclude } = boxesIn(ALLOWED, document);
+    // The layer draws nothing, so it cuts nothing. The panel does, and its edge is taken to the whole px outside it.
+    // The minimap's frame cuts the map too. The minimap is a chart of its own: the map under it does not cut it.
+    const out = ['families', 'orange'];
+    expect(exclude).toEqual([
+      { kind: 'chart', x: 0, y: 0, w: 119, h: 60, out },
+      { kind: 'chart', x: 0, y: 90, w: 119, h: 10, out },
+      { kind: 'chart', x: 0, y: 60, w: 10, h: 30, out },
+      { kind: 'chart', x: 50, y: 60, w: 69, h: 30, out },
+      { kind: 'chart', x: 12, y: 62, w: 36, h: 26, out },
+    ]);
+    const orange = [0xea, 0x47, 0x11] as [number, number, number];
+    const within = (x: number, y: number, left: number) => x >= left && x < left + 20 && y >= 10 && y < 30;
+    const img = image(200, 100, (x, y) => (within(x, y, 10) || within(x, y, 130) ? orange : [20, 20, 19]));
+    // Orange on the map is the chart's own. The button's is not: it fails the budget as it would on any page.
+    expect(analyse(img, { dpr: 1, exclude }).orange).toBe(400);
+    expect(analyse(img, { dpr: 1, exclude }).families).toHaveLength(1);
+    // With the map's whole box left out, as it once was, the button would have passed.
+    expect(analyse(img, { dpr: 1, exclude: [{ x: 0, y: 0, w: 200, h: 100, out: ['families', 'orange'] }] })).toEqual({ families: [], orange: 0 });
+    // A chart with a panel in the middle of it is left in pieces round the panel, none of them overlapping.
+    host.querySelector('#frame')!.remove();
+    host.querySelector<HTMLElement>('#panel')!.getBoundingClientRect = rect(50, 20, 100, 60);
+    host.querySelector<HTMLElement>('#go')!.getBoundingClientRect = rect(60, 30, 20, 20);
+    expect(boxesIn(ALLOWED, document).exclude.map(({ x, y, w, h }: { x: number; y: number; w: number; h: number }) => [x, y, w, h])).toEqual([
+      [0, 0, 200, 20],
+      [0, 80, 200, 20],
+      [0, 20, 50, 60],
+      [150, 20, 50, 60],
+    ]);
+  });
+
   // Each entry leaves a colour out of checklist 3 and 5, so each needs the spec section that allows it. A new one
   // is added here and in the script together, with its section.
   test('leaves out only what the spec allows, each with its section', () => {
-    type Entry = { kind: string; selector: string; out: string[]; spec: string; why: string; grow?: number };
+    type Entry = { kind: string; selector: string; out: string[]; spec: string; why: string; grow?: number; own?: boolean };
     expect((ALLOWED as Entry[]).map((a) => [a.kind, a.selector, a.out.join(' ')])).toEqual([
       ['mark', '[data-krnl-mark]', 'families orange'],
       ['avatar', '[data-slot="avatar"]', 'families'],
@@ -356,6 +401,8 @@ describe('hue-budget', () => {
     }
     // Only avatars reach past their box: the presence ring, 2.5 px out (spec 2.5).
     expect((ALLOWED as Entry[]).filter((a) => a.grow).map((a) => [a.kind, a.grow])).toEqual([['avatar', 3]]);
+    // A chart can fill a page, so it is held to its own pixels: what is drawn over it counts.
+    expect((ALLOWED as Entry[]).filter((a) => a.own).map((a) => a.kind)).toEqual(['chart']);
   });
 
   // Checklist 3 and 5 (spec 9) as a command anyone can run on a folder of screenshots (U74).

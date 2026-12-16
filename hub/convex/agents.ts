@@ -80,6 +80,19 @@ export const createAgent = mutation({
   },
 });
 
+/** Who may change a named agent's instructions or device: an owner or admin, whoever made the agent, or whoever
+ *  connected the device it runs on now. Only an owner or admin may move it onto a device someone else connected. */
+async function assertMayChange(ctx: MutationCtx, me: Doc<'members'>, agent: Doc<'members'>, host: { agent: { keyId: Id<'apiKeys'> } } | null) {
+  if (isAdmin(me)) return;
+  const keyOwner = async (keyId: Id<'apiKeys'> | undefined) => (keyId ? (await ctx.db.get('apiKeys', keyId))?.createdBy : undefined);
+  if (agent.agent?.createdBy !== me._id && (await keyOwner(agent.agent?.keyId)) !== me._id) {
+    fail('forbidden', `Only an owner, an admin or whoever made ${agent.name} can change it`);
+  }
+  if (host && host.agent.keyId !== agent.agent?.keyId && (await keyOwner(host.agent.keyId)) !== me._id) {
+    fail('forbidden', 'Only an owner or an admin can move an agent onto a device someone else connected');
+  }
+}
+
 export const updateAgent = mutation({
   args: { memberId: v.id('members'), instructions: v.optional(v.string()), hostId: v.optional(v.id('members')) },
   returns: v.null(),
@@ -89,6 +102,7 @@ export const updateAgent = mutation({
     const me = await requireMember(ctx, agent.workspaceId);
     await assertCan(ctx, me, undefined, 'agents', 'edit');
     const host = hostId ? await hostFor(ctx, agent.workspaceId, hostId) : null;
+    await assertMayChange(ctx, me, agent, host);
     if (host && host.agent.keyId !== agent.agent.keyId) {
       // A run still held on the old device (its process, its token, its device hold) cannot follow the agent
       // to another device. Moving waits until it has ended and been let go of.

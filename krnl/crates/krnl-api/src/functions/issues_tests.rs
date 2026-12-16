@@ -365,3 +365,46 @@ fn keys_are_capped_per_call() {
     assert_eq!(w.ok(&w.owner, "issues:keys", json!({ "workspaceId": w.ws, "keys": keys })), json!([]));
     assert_eq!(found(&w, &w.owner, &["VAL-1"]).len(), 1);
 }
+
+// TS: hub/convex/issues.test.ts, "an issue's activity names only the mentioned members of its workspace whom the
+// reader may see"
+#[test]
+fn an_issues_activity_names_only_mentioned_members_of_its_workspace_the_reader_may_see() {
+    let (w, vale, _, _) = vale("activity-names");
+    let ops = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Ops" }));
+    // Gita is a guest of Vale, Olu a guest of Ops: neither sees the other in their directory.
+    let guest = |letters: &str, project: &Value| {
+        let who = super::world::person(letters);
+        w.ok(&who, "users:ensure", json!({}));
+        let code = w.ok(&w.owner, "rooms:createCode", json!({ "workspaceId": w.ws, "projectId": project }));
+        w.ok(&who, "rooms:enter", json!({ "code": code["display"] }));
+        who
+    };
+    let gita = guest("gita", &json!(vale));
+    guest("olu", &ops);
+    // Sam is a member of another workspace only.
+    let sam = super::world::person("sam");
+    w.ok(&sam, "users:ensure", json!({}));
+    let elsewhere = w.ok(&sam, "workspaces:create", json!({ "name": "Elsewhere" }));
+    let sam_id = w.ok(&sam, "workspaces:get", json!({ "workspaceId": elsewhere }))["me"]["_id"].clone();
+    let members = w.ok(&w.owner, "members:list", json!({ "workspaceId": w.ws }));
+    let id = |name: &str| {
+        let m = members.as_array().unwrap().iter().find(|m| m["member"]["name"] == name).unwrap();
+        m["member"]["_id"].as_str().unwrap().to_owned()
+    };
+    let (rohit, olu) = (id("Rohit"), id("Olu"));
+
+    let i = w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Launch" }));
+    let body = format!("<@{rohit}> <@{olu}> <@{}>", sam_id.as_str().unwrap());
+    w.ok(&gita, "issues:comment", json!({ "issueId": i["id"], "body": body }));
+    let names = |who: &Identity| {
+        let page = w.ok(
+            who,
+            "issues:activity",
+            json!({ "issueId": i["id"], "paginationOpts": { "numItems": 10, "cursor": null } }),
+        );
+        page["page"][0]["names"].clone()
+    };
+    assert_eq!(names(&gita), json!({ rohit.clone(): "Rohit" }));
+    assert_eq!(names(&w.owner), json!({ rohit: "Rohit", olu: "Olu" }));
+}

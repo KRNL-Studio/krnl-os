@@ -18,6 +18,7 @@
 // reuses the helpers exported below.
 import { createHash, randomBytes } from 'node:crypto';
 import { decodeJwt } from 'jose';
+import { signedSessionId } from './auth';
 import { githubSessionCookie, type SetupSession } from '../convex/lib/github';
 import { SSO_RESUME_PATH } from '../shared/sso';
 
@@ -422,8 +423,9 @@ export async function handleSession(req: Request, gate: SignInGate, started?: Se
     if (route === 'signout') {
       const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];
       try {
-        const sid = token ? decodeJwt(token).sid : undefined;
-        if (typeof sid === 'string') await workos(cfg, '/user_management/sessions/revoke', { session_id: sid });
+        // Only a session named in a token WorkOS signed is ended. Anything else only clears the cookie.
+        const sid = token ? await signedSessionId(token) : null;
+        if (sid) await workos(cfg, '/user_management/sessions/revoke', { session_id: sid });
       } catch {
         /* The cookie goes either way; the session also ends when its refresh token is never used again. */
       }

@@ -74,7 +74,11 @@ impl IdentityLock {
 impl Drop for IdentityLock {
     fn drop(&mut self) {
         let mut active = ACTIVE.lock().unwrap();
-        drop(self.handle.take());
+        // Unlock before the close, so a child process that holds a copy of the descriptor (as one
+        // started from another thread does until it runs its program) does not keep the lock.
+        if let Some(file) = self.handle.take() {
+            unlock(&file).ok();
+        }
         active.remove(&self.id);
     }
 }
@@ -105,14 +109,24 @@ fn lock(file: &File) -> io::Result<bool> {
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn unlock(file: &File) -> io::Result<()> {
+    file.unlock()
+}
+
+/// The byte `lock` takes on Darwin, of the given lock type.
+#[cfg(target_os = "macos")]
+fn ofd_range(kind: libc::c_short) -> libc::flock {
+    libc::flock { l_start: 1 << 62, l_len: 1, l_pid: 0, l_type: kind, l_whence: libc::SEEK_SET as _ }
+}
+
 #[cfg(target_os = "macos")]
 fn lock(file: &File) -> io::Result<bool> {
     use std::os::fd::AsRawFd;
 
     // On Darwin flock conflicts with SQLite's low byte-range locks. An open-file-description
     // lock on a high byte leaves those alone and survives closes of SQLite's descriptors.
-    let range =
-        libc::flock { l_start: 1 << 62, l_len: 1, l_pid: 0, l_type: libc::F_WRLCK as _, l_whence: libc::SEEK_SET as _ };
+    let range = ofd_range(libc::F_WRLCK);
     // The descriptor and range both remain valid for this synchronous call.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &range) } == 0 {
         return Ok(true);
@@ -122,6 +136,20 @@ fn lock(file: &File) -> io::Result<bool> {
         Ok(false)
     } else {
         Err(error)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn unlock(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let range = ofd_range(libc::F_UNLCK);
+    // The descriptor and range both remain valid for this synchronous call. Only this open file's
+    // own lock goes: SQLite's byte-range locks belong to the process, not to it.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &range) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -168,6 +196,13 @@ fn lock(file: &File) -> io::Result<bool> {
     } else {
         Err(error)
     }
+}
+
+// Windows passes a handle to a child process only when it is made inheritable, which this one is not,
+// so the close releases the lock as before.
+#[cfg(windows)]
+fn unlock(_file: &File) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
