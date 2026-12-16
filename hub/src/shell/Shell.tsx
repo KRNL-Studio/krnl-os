@@ -543,8 +543,8 @@ export function UserRow({ data }: { data: WorkspaceData }) {
   // The same menu as data, for a phone, where its ten rows open as a bottom sheet of 52 px rows (spec 3.10).
   const current = theme ?? 'system';
   const items: MenuItemSpec[] = tidyMenu([
-    { id: 'settings', label: 'Settings', icon: SettingsIcon, onSelect: () => navigate(`${base}/settings`) },
-    { id: 'connections', label: 'Connections', icon: Link2, onSelect: () => navigate(`${base}/connections`) },
+    { id: 'settings', label: 'Settings', icon: SettingsIcon, onSelect: () => void navigate(`${base}/settings`) },
+    { id: 'connections', label: 'Connections', icon: Link2, onSelect: () => void navigate(`${base}/connections`) },
     { id: 'shortcuts', label: 'Keyboard shortcuts', icon: Keyboard, onSelect: openShortcuts },
     { separator: true },
     { group: 'Theme' },
