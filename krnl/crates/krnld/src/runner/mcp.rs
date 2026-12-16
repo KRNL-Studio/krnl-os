@@ -66,6 +66,9 @@ pub struct Settings {
     pub level: Level,
     /// Folders whose files are never uploaded: those that hold a key.
     pub keep_out: Vec<PathBuf>,
+    /// The KRNL OS app's core's socket (`--core-socket`, which the runner gives when the run's home is
+    /// that core): every call goes through it and never over TCP (`crate::core_socket`).
+    pub core_socket: Option<PathBuf>,
 }
 
 impl Settings {
@@ -92,7 +95,16 @@ impl Settings {
         let level = if get("ATLAS_RUN_LEVEL") == Some("edit") { Level::Edit } else { Level::Chat };
         let mut folders = vec![PathBuf::from(super::config::homedir()).join(".atlas")];
         folders.extend(keep_out);
-        Ok(Settings { url, key, agent, level, keep_out: folders })
+        Ok(Settings { url, key, agent, level, keep_out: folders, core_socket: None })
+    }
+
+    /// These settings, reaching the run's home through the app's core's socket when given one. An
+    /// argument, not the environment, as Codex hands its MCP servers only the variables it is told of.
+    pub fn through(self, core_socket: Option<PathBuf>) -> anyhow::Result<Settings> {
+        if core_socket.is_some() && !crate::core_socket::may_have_socket(&self.url) {
+            bail!("--core-socket is only for the KRNL OS app on this computer, not {}", self.url);
+        }
+        Ok(Settings { core_socket, ..self })
     }
 }
 
@@ -110,8 +122,10 @@ pub struct Server {
 impl Server {
     pub fn new(s: Settings) -> anyhow::Result<Server> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        // As the runner: no proxy from the environment, and the token goes nowhere else.
-        let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build()?;
+        // As the runner: no proxy from the environment, and the token goes nowhere else. The app's own core
+        // only through its socket.
+        let builder = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none());
+        let client = crate::core_socket::client(builder, s.core_socket.as_deref()).build()?;
         let allowed = run_tools(s.level);
         let described = format!("Defaults to {}.", s.agent);
         let tools = krnl_mcp::kit_tools()
@@ -192,6 +206,10 @@ impl Server {
             Some(Value::String(a)) if !a.trim().is_empty() => a.trim().to_owned(),
             _ => self.s.agent.clone(),
         };
+        // Each request of the call goes through the app's core's socket, which is checked first.
+        if let Some(socket) = &self.s.core_socket {
+            crate::core_socket::check(socket)?;
+        }
         let result = match tool.action.as_str() {
             "board_image" => self.board_image(rest, &who).await?,
             "db_row_file" => self.row_file(rest, &who).await?,
