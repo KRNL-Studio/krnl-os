@@ -96,7 +96,7 @@ vi.mock('../src/components/ui/dialog', () => {
   };
 });
 
-const { DeleteAccount, DeleteWorkspace } = await import('../src/pages/SettingsDeletion');
+const { DeleteAccount, DeleteWorkspace, LINUX_AUTH_HELP } = await import('../src/pages/SettingsDeletion');
 
 let root: Root;
 let host: HTMLElement;
@@ -126,6 +126,8 @@ const dialog = () => document.querySelector('[role="dialog"]');
 const button = (text: string) =>
   [...(dialog() ?? document).querySelectorAll('button')].find((b) => b.textContent === text);
 const alert = () => dialog()?.querySelector('p[role="alert"]')?.textContent ?? null;
+/** A calm line in the dialog: the next step, or what to do about it. Never red. */
+const note = () => dialog()?.querySelector('p[role="status"]') ?? null;
 const input = () => dialog()!.querySelector('input')!;
 const label = () => dialog()!.querySelector('label')!.textContent;
 
@@ -206,7 +208,10 @@ test.each([workspace, account])(
     await type(c.value);
     await press(c.submit);
     expect(schedule).toHaveBeenCalledExactlyOnceWith(c.args);
-    expect(alert()).toBe('Use system authentication to confirm.');
+    // The system's own check is the next step, not a failure: a muted line, not a red alert.
+    expect(alert()).toBeNull();
+    expect(note()?.textContent).toMatch(/^Your (Mac|computer) confirms it is you next\.$/);
+    expect(note()?.className).not.toContain('danger');
     expect(button('Sign in again')).toBeUndefined();
     await press('Use system authentication');
     expect(os.fn).toHaveBeenCalledTimes(1);
@@ -282,13 +287,13 @@ test.each([
     ...workspace,
     code: 'linux_policy_missing',
     message: 'The KRNL OS polkit policy is missing.',
-    guidance: 'Install the .deb, or ask an administrator to install the policy from your verified AppImage',
+    guidance: 'The .deb sets that up; for an AppImage, an administrator sets it up once.',
   },
   {
     ...account,
     code: 'linux_auth_session_unavailable',
     message: 'System authentication is unavailable in this Linux session.',
-    guidance: 'Open KRNL OS in an active desktop session with a polkit authentication agent',
+    guidance: 'Open KRNL OS from your desktop login, then try again.',
   },
 ])('desktop $name: $code shows Linux guidance and does not schedule deletion', async (c) => {
   const os = prompt();
@@ -299,7 +304,11 @@ test.each([
   await press(c.submit);
   await press('Use system authentication');
   await os.fail(new ConvexError({ code: c.code, message: c.message }));
-  expect(alert()).toContain(c.guidance);
+  // Said calmly, with what to do and where it is explained: nothing went wrong that the person did.
+  expect(alert()).toBeNull();
+  expect(note()?.textContent).toContain('Nothing was deleted.');
+  expect(note()?.textContent).toContain(c.guidance);
+  expect(note()?.querySelector('a')?.getAttribute('href')).toBe(LINUX_AUTH_HELP);
   expect(button('Sign in again')).toBeUndefined();
   expect(schedule).toHaveBeenCalledExactlyOnceWith(c.args);
   await enter();
