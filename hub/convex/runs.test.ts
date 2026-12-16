@@ -40,6 +40,28 @@ test('a stranger cannot see or cancel runs', async () => {
   await expect(stranger.mutation(api.runs.cancel, { runId })).rejects.toThrow();
 });
 
+test('a run in a project of another workspace is refused', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const ours = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  // Rohit owns the other workspace too, so only the project's workspace tells the two apart.
+  const elsewhere = await owner.mutation(api.workspaces.create, { name: 'Elsewhere' });
+  const theirs = await owner.mutation(api.projects.create, { workspaceId: elsewhere, name: 'Secret' });
+  const ownerId = (await owner.query(api.members.list, { workspaceId }))[0].member._id;
+  const { id: keyId } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const agentId = await t.run(async (ctx) => ctx.db.insert('members', {
+    workspaceId, kind: 'agent', name: 'codex@test', role: 'member',
+    agent: { runtime: 'local', createdBy: ownerId, keyId },
+  }));
+
+  await expect(owner.action(api.runs.start, { agentId, prompt: 'Go', projectId: theirs })).rejects.toThrow(/No such project/);
+  expect(await owner.query(api.runs.list, { workspaceId })).toEqual([]);
+  // The workspace's own project still takes the run.
+  await owner.action(api.runs.start, { agentId, prompt: 'Go', projectId: ours });
+  expect((await owner.query(api.runs.list, { workspaceId })).map((r) => r.run.projectId)).toEqual([ours]);
+});
+
 /* Rohit owns the workspace and a device. Priya is a project editor who is not in the restricted Payroll
    folder; codex@mac is on the folder's list. A run is about an issue filed in Payroll. */
 async function restrictedRun() {

@@ -4,6 +4,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// The longest path a Unix socket can have. `sun_path` holds 104 bytes on macOS and 108 on Linux,
+/// and the last of them ends the path.
+pub const SOCKET_ROOM: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+
 #[derive(Debug, Clone)]
 pub struct Dirs {
     pub socket: PathBuf,
@@ -12,8 +16,9 @@ pub struct Dirs {
 
 impl Dirs {
     /// Everything under one folder, for tests and for running a second krnld beside the first.
+    /// The socket goes elsewhere when the folder's path is too long for it (`socket_in`).
     pub fn under(root: &Path) -> Dirs {
-        Dirs { socket: root.join("krnld.sock"), state: root.join("state") }
+        Dirs { socket: socket_in(root), state: root.join("state") }
     }
 
     /// The defaults: the runtime folder for the socket and the state folder for sessions on
@@ -42,6 +47,37 @@ impl Dirs {
         };
         Ok(Dirs { socket, state })
     }
+}
+
+/// The socket of a krnld kept in `root`: `root/krnld.sock`, unless that path is longer than a
+/// Unix socket's can be (`SOCKET_ROOM`). Then it is `/tmp/krnl-<uid>/<hash>.sock`, where the hash
+/// is of `root`'s absolute path, so the daemon and every client given the same `--dir` work out
+/// the same socket, with nothing to read or write first. /tmp, not the temp folder, as TMPDIR
+/// differs between a service and a shell. It is safe to share: the daemon makes the folder this
+/// user's alone, and refuses one that is a link or another user's (`private_dir`, from
+/// `daemon::listen`), and a client talks only to a krnld this user runs (`client::connect_local`).
+fn socket_in(root: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        // The absolute path decides, so a `--dir` given from another folder, or with a `.` or a
+        // trailing slash in it, finds the same socket.
+        let whole = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        let whole: PathBuf = whole.components().collect();
+        if whole.join("krnld.sock").as_os_str().len() > SOCKET_ROOM {
+            return short_socket(&whole);
+        }
+    }
+    root.join("krnld.sock")
+}
+
+/// `/tmp/krnl-<uid>/<hash>.sock` for the absolute folder `whole`: 16 hex digits of its SHA-256,
+/// which a different folder shares by chance once in 2^64.
+#[cfg(unix)]
+fn short_socket(whole: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    let hash = Sha256::digest(whole.as_os_str().as_bytes());
+    PathBuf::from(format!("/tmp/krnl-{}/{}.sock", uid(), hex::encode(&hash[..8])))
 }
 
 /// Opens `file` (made if need be, this user's alone) and waits until this process holds its
@@ -205,6 +241,44 @@ mod tests {
 
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("krnld-paths-{name}-{}-{:x}", std::process::id(), rand::random::<u64>()))
+    }
+
+    /// A folder under the temp folder whose path is `len` bytes long, or a little longer when the
+    /// temp folder's own path leaves no room. Nothing is made.
+    fn long(len: usize) -> PathBuf {
+        let base = temp("long");
+        let pad = len.saturating_sub(base.as_os_str().len() + 1).max(1);
+        base.join("d".repeat(pad))
+    }
+
+    #[test]
+    fn a_short_folder_keeps_its_socket_inside() {
+        let dirs = Dirs::under(Path::new("/srv/k"));
+        assert_eq!((dirs.socket, dirs.state), (PathBuf::from("/srv/k/krnld.sock"), PathBuf::from("/srv/k/state")));
+    }
+
+    #[test]
+    fn a_long_folder_has_its_socket_where_one_fits() {
+        let root = long(120);
+        assert!(root.join("krnld.sock").as_os_str().len() > SOCKET_ROOM, "the folder is too long for a socket");
+        let dirs = Dirs::under(&root);
+        assert!(dirs.socket.as_os_str().len() <= SOCKET_ROOM, "{} fits", dirs.socket.display());
+        let mine = PathBuf::from(format!("/tmp/krnl-{}", uid()));
+        assert_eq!(dirs.socket.parent(), Some(mine.as_path()), "in this user's own folder");
+        assert_eq!(dirs.state, root.join("state"), "the state stays in the folder");
+        assert_eq!(Dirs::under(&root).socket, dirs.socket, "it is worked out alike every time");
+        assert_ne!(Dirs::under(&long(120)).socket, dirs.socket, "another folder has another socket");
+    }
+
+    #[test]
+    fn a_long_folder_named_another_way_has_the_same_socket() {
+        let root = long(120);
+        let socket = Dirs::under(&root).socket;
+        let mut slashed = root.clone().into_os_string();
+        slashed.push("/");
+        assert_eq!(Dirs::under(Path::new(&slashed)).socket, socket, "with a trailing slash");
+        let dotted = root.parent().unwrap().join(".").join(root.file_name().unwrap());
+        assert_eq!(Dirs::under(&dotted).socket, socket, "with a . in it");
     }
 
     #[test]

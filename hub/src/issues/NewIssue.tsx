@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useMutation } from 'convex/react';
+import { X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -9,6 +10,7 @@ import { Kbd } from '@/components/ui/kbd';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
+import { Hint } from '@/components/Hint';
 import { useMentionables } from '@/chat/Composer';
 import { RunConfirm } from '@/chat/RunConfirm';
 import { asksBeforeAssigning, skipAgents, skippedAgents } from '@/chat/confirmAgents';
@@ -17,6 +19,8 @@ import { errorText } from '@/lib/errors';
 import { FolderPicker } from '@/folders/FolderUI';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import type { Status } from './meta';
+import { LABEL_MAX, LABELS_MAX } from './meta';
+import { withLabel } from './edit';
 import { composing, isMac } from '@/lib/keys';
 import { DateField } from '@/components/DateField';
 
@@ -50,6 +54,9 @@ export function NewIssueDialog({
   const [assignee, setAssignee] = useState<Id<'members'> | null>(null);
   const [due, setDue] = useState('');
   const [folderId, setFolderId] = useState<Id<'folders'> | null>(null);
+  const [labels, setLabels] = useState<string[]>([]);
+  // A label being typed. It goes with the issue too, so one typed and not yet added is not lost.
+  const [label, setLabel] = useState('');
   const [more, setMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [asking, setAsking] = useState<{ open: boolean; n: number } | null>(null);
@@ -66,6 +73,8 @@ export function NewIssueDialog({
       setAssignee(null);
       setDue('');
       setFolderId(defaults?.folderId ?? null);
+      setLabels([]);
+      setLabel('');
     }
   }
 
@@ -82,9 +91,16 @@ export function NewIssueDialog({
     else void create();
   };
 
+  const addLabel = () => {
+    const next = withLabel(labels, label);
+    if (next) setLabels(next);
+    setLabel('');
+  };
+
   const create = async () => {
     if (!title.trim() || busy) return;
     setBusy(true);
+    const withTyped = withLabel(labels, label) ?? labels;
     try {
       const r = await createIssue({
         projectId,
@@ -95,12 +111,15 @@ export function NewIssueDialog({
         priority,
         assigneeId: assignee ?? undefined,
         dueDate: due || undefined,
+        labels: withTyped.length ? withTyped : undefined,
         parentId: defaults?.parent?._id,
       });
       toast.success(`${r.key} created`);
       if (more) {
         setTitle('');
         setDescription('');
+        setLabels(withTyped);
+        setLabel('');
       } else onOpenChange(false);
     } catch (e) {
       toast.error(errorText(e));
@@ -171,6 +190,39 @@ export function NewIssueDialog({
               onChange={setFolderId}
               className="max-w-56"
             />
+            {labels.map((l) => (
+              <Hint key={l} label={`Remove label ${l}`}>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  aria-label={`Remove label ${l}`}
+                  className="border-border-strong text-muted-foreground"
+                  onClick={() => setLabels(labels.filter((x) => x !== l))}
+                >
+                  {l}
+                  <X />
+                </Button>
+              </Hint>
+            ))}
+            {labels.length >= LABELS_MAX ? (
+              <span className="px-1 text-xs text-subtle-foreground">{LABELS_MAX} at most</span>
+            ) : (
+              <Input
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                onKeyDown={(e) => {
+                  // Enter adds the label and does not create the issue. ⌘↵ still creates it, with this label.
+                  if (e.key !== 'Enter' || e.metaKey || e.ctrlKey || composing(e)) return;
+                  e.preventDefault();
+                  addLabel();
+                }}
+                maxLength={LABEL_MAX}
+                placeholder="Add label"
+                aria-label={`Add label, up to ${LABEL_MAX} characters`}
+                className="h-6 w-28 border-transparent bg-transparent px-2 text-sm hover:border-border-strong"
+              />
+            )}
           </div>
           {who?.kind === 'agent' && (
             <p className="px-5 pb-3 text-xs text-subtle-foreground">Assigning {who.name} hands it the work</p>

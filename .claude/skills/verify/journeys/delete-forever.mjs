@@ -48,16 +48,18 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       const now = await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 120) ?? 'nothing');
       assert.fail(`${what} does not have the focus; ${now} has it`);
     };
-    /** Types the name the dialog asks for and deletes, then waits for the dialog to close. `opened` is false when
-     * something was already done inside the question, so where the focus is now says nothing about how it opened. */
-    const confirm = async (name, picture, opened = true) => {
-      await ask.getByText('What goes with it').waitFor();
-      // Cancel comes first, not the name field, and keeps the focus once the count is in.
-      if (opened) await focused(ask.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
-      await ask.getByLabel(`Type ${name} to confirm`).fill(name);
-      await noSideways('the delete dialog');
+    /** Deletes once the count is in, then waits for the dialog to close. A project or a database asks for its name
+     * first (`typed`); anything else is a plain confirm with no name to type. `opened` is false when something was
+     * already done inside the question, so where the focus is now says nothing about how it opened. */
+    const confirm = async (name, picture, { opened = true, typed = false } = {}) => {
       const button = ask.getByRole('button', { name: 'Delete forever' });
-      assert.ok(await button.isEnabled(), 'Delete forever stays off with the name typed');
+      await button.waitFor();
+      // Cancel comes first, not the name field or Delete forever, and keeps the focus once the count is in.
+      if (opened) await focused(ask.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
+      if (typed) await ask.getByLabel(`Type ${name} to confirm`).fill(name);
+      else assert.equal(await ask.getByRole('textbox').count(), 0, `deleting ${name} asks for something to be typed`);
+      await noSideways('the delete dialog');
+      assert.ok(await button.isEnabled(), typed ? 'Delete forever stays off with the name typed' : 'Delete forever is off');
       // The button fades in over 150 ms; let the picture show it as a person sees it.
       await page.waitForTimeout(300);
       if (picture) await shot(`${picture}${tag}`);
@@ -136,7 +138,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await settle();
     await page.getByRole('button', { name: 'Database actions' }).first().click();
     await page.getByRole('menuitem', { name: 'Delete forever' }).click();
-    await confirm('Suppliers', 'delete-database-dialog');
+    await confirm('Suppliers', 'delete-database-dialog', { typed: true });
     await page.waitForURL((u) => u.pathname.endsWith('/docs'));
     assert.equal(await rpc('query', 'databases:get', { databaseId }).catch(() => null), null, 'the database is still there');
 
@@ -147,7 +149,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     const deleteIssue = page.getByRole('button', { name: 'Delete issue' });
     await deleteIssue.click();
     // Escape is Cancel: the question closes, nothing goes, and the focus is back on what opened it.
-    await ask.getByText('What goes with it').waitFor();
+    await ask.getByRole('button', { name: 'Delete forever' }).waitFor();
     await focused(ask.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
     await page.keyboard.press('Escape');
     await ask.waitFor({ state: 'detached' });
@@ -173,7 +175,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await shot(`settings-archive${tag}`);
     await main.getByRole('button', { name: 'Delete Spare forever' }).click();
     await ask.getByText('Keep its docs, databases and boards').waitFor();
-    await ask.getByText('What goes with it').waitFor();
+    await ask.getByRole('button', { name: 'Delete forever' }).waitFor();
     await focused(ask.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
     // The system Select: open it, then choose (selectOption works on a native select only).
     await ask.getByLabel('Move them to').click();
@@ -187,7 +189,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     }
     await ask.getByRole('status').filter({ hasText: 'Moved to Plans, in a folder named Spare.' }).waitFor();
     assert.equal(await ask.getByRole('button', { name: 'Move them' }).count(), 0, 'a finished move offers itself again');
-    await confirm('Spare', 'delete-project-dialog', false);
+    await confirm('Spare', 'delete-project-dialog', { opened: false, typed: true });
     for (let i = 0; i < 50; i++) {
       const left = (await rpc('query', 'workspaces:get', { workspaceId })).projects.some((p) => p.project._id === spare);
       if (!left) break;

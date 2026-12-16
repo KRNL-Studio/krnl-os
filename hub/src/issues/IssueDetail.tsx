@@ -192,7 +192,6 @@ function Loaded({
   const { issue, canEdit, canComment } = data;
   // Newest first, a page at a time; the page on screen is the latest activity.
   const activity = usePaginatedQuery(api.issues.activity, { issueId: issue._id }, { initialNumItems: 50 });
-  const runAvailability = useRunAvailability();
   const update = useUpdateIssue();
   const comment = useMutation(api.issues.comment);
   const moveIssue = useMutation(api.issueBulk.move);
@@ -288,7 +287,6 @@ function Loaded({
   };
 
   const canRun = atLeast(entry.perms.agents, 'edit');
-  const runAllowed = !!runAvailability?.some((a) => a.access.allowed);
   const others = w.projects.filter((p) => p.project._id !== entry.project._id && p.project.status !== 'archived');
   const more: MenuItemSpec[] = [
     {
@@ -482,22 +480,7 @@ function Loaded({
                 <GitBranch />
               </Button>
             </Hint>
-            {canRun && (
-              <Hint
-                label={runAllowed ? 'Assign agent' : (runAvailability?.[0]?.access.reason ?? 'Checking run access')}
-              >
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="Assign agent"
-                  aria-haspopup="dialog"
-                  onClick={() => setRunning(true)}
-                  disabled={!runAllowed}
-                >
-                  <Bot />
-                </Button>
-              </Hint>
-            )}
+            {canRun && <AssignAgentButton onOpen={() => setRunning(true)} />}
             <MoreMenu items={more} />
           </div>
         }
@@ -759,6 +742,34 @@ function Loaded({
         }
       />
     </div>
+  );
+}
+
+/**
+ * The header's Assign agent. It is ready at once: while run access is still being asked it is enabled and says
+ * nothing about access (F34). That is safe, because the Start a run dialog it opens asks again, keeps Start off
+ * until access is known and says why a run is refused. Once access is known and no agent may run, it is off and
+ * its hint says why.
+ */
+export function AssignAgentButton({ onOpen }: { onOpen: () => void }) {
+  const availability = useRunAvailability();
+  const refused =
+    availability && !availability.some((a) => a.access.allowed)
+      ? (availability[0]?.access.reason ?? 'No agent can be started now')
+      : null;
+  return (
+    <Hint label={refused ?? 'Assign agent'}>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        aria-label="Assign agent"
+        aria-haspopup="dialog"
+        onClick={onOpen}
+        disabled={!!refused}
+      >
+        <Bot />
+      </Button>
+    </Hint>
   );
 }
 
