@@ -68,4 +68,3 @@ export function useRemoveFiles<F extends AttachedFile>(
     dialog: <RemoveFileDialog file={removing} onClose={() => setRemoving(null)} onRemove={onRemove} />,
   };
 }
-
