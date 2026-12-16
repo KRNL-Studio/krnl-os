@@ -123,6 +123,17 @@ describe('the image panel from the keyboard', () => {
     expect(editor.getTextCursorPosition().block.id).toBe(after.id);
   });
 
+  test('the first image gives the editor focus before it places the caret in the next paragraph', async () => {
+    const editor = editorWith(PAGE.slice(1), async () => 'https://files.example/chart.png');
+    const [image, paragraph] = editor.document;
+    const panel = await open(image.id);
+    const focus = vi.spyOn(editor, 'focus');
+    const place = vi.spyOn(editor, 'setTextCursorPosition');
+    await choose(panel, png());
+    expect(focus).toHaveBeenCalledBefore(place);
+    expect(editor.getTextCursorPosition().block.id).toBe(paragraph.id);
+  });
+
   test('an upload that finishes after the panel closed leaves the caret where the person put it', async () => {
     let finish: (url: string) => void = () => {};
     const editor = editorWith(PAGE, () => new Promise<string>((done) => (finish = done)));

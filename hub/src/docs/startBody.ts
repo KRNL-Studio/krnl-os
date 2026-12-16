@@ -41,6 +41,8 @@ export function caretAfter(editor: DocumentEditor, blockId: string) {
     const last = editor.document[editor.document.length - 1];
     if (last) [next] = editor.insertBlocks([{ type: 'paragraph' }], last, 'after');
   }
-  if (next) editor.setTextCursorPosition(next, 'start');
+  // Focus first so the browser puts the new selection in an active editor.
+  // On a phone, placing it while the picker still has focus can lose the first keystrokes.
   editor.focus();
+  if (next) editor.setTextCursorPosition(next, 'start');
 }
