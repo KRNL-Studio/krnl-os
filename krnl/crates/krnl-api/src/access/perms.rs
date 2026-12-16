@@ -340,12 +340,21 @@ fn own_projects(r: &Read, m: &Doc) -> AppResult<Projects> {
     let mut ids: Vec<String> = Vec::new();
     // A grant of nothing shows no project, as workspace-wide (kob-451). TS: lib/access.ts:392-395
     let granted = |g: &Doc| Perms::of(&g["perms"]).is_ok_and(|p| p.any());
-    for g in take(r.walk(&scoped, Order::Asc, None)?, 500, granted) {
-        if let Some(p) = text(&g, "projectId") {
-            if !ids.iter().any(|x| x == p) {
-                ids.push(p.to_owned());
+    let mut after = None;
+    loop {
+        let batch = take(r.walk(&scoped, Order::Asc, after.as_ref())?, 500, granted);
+        for g in &batch {
+            if let Some(p) = text(g, "projectId") {
+                // This index groups all grants for the same project together.
+                if ids.last().is_none_or(|last| last != p) {
+                    ids.push(p.to_owned());
+                }
             }
         }
+        if batch.len() < 500 {
+            break;
+        }
+        after = batch.last().map(|g| scoped.index().cursor(g));
     }
     Ok(Projects::Only(ids))
 }

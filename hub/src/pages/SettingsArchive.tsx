@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
+import { useSearchParams } from 'react-router';
+import { ProjectArchive } from './ProjectArchive';
 import { Hash, RotateCcw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getFunctionName, makeFunctionReference, type FunctionReturnType } from 'convex/server';
@@ -32,6 +34,13 @@ type Deleting = { kind: 'project'; id: Id<'projects'> } | { kind: 'channel'; id:
  * In projects, with what it holds, so this page never points at an empty one.
  */
 export function SettingsArchive() {
+  const [params] = useSearchParams();
+  // A project beyond the sidebar limit has no project settings route in the shell.
+  const project = params.get('project');
+  return project ? <ProjectArchive projectId={project as Id<'projects'>} /> : <WorkspaceArchive />;
+}
+
+function WorkspaceArchive() {
   const w = useWorkspace();
   const update = useMutation(api.projects.update);
   const setChannelArchived = useMutation(api.channels.setArchived);
@@ -69,7 +78,7 @@ export function SettingsArchive() {
   if (!all.length)
     return (
       <>
-        <Empty line="No archived projects or channels" texture={false} />
+        <Empty line="No archived projects or workspace channels" texture={false} />
         <InEachProject />
       </>
     );
@@ -157,36 +166,41 @@ export function SettingsArchive() {
 const ASKED = 20;
 
 /** What one project holds archived, as `archive:projectCounts` answers (krnl-api functions/archive.rs). */
-type Held = { projectId: string; pages: number; boards: number; channels: number };
+type Held = {
+  projectId: Id<'projects'>;
+  name?: string;
+  color?: string;
+  pages: number;
+  boards: number;
+  channels: number;
+  cap?: number;
+};
 /** Only the core has it; the legacy hosted backend says it has no such function, and the page asks per project. */
 const PROJECT_COUNTS = makeFunctionReference<'query', { workspaceId: string }, Held[]>('archive:projectCounts');
 
-/**
- * Every project's archived counts in one call, asked once as the page opens (not watched: the core walks each
- * project's pages to count them). Undefined while asking; null where the backend has no such function, or could
- * not answer, so the page asks each project as before.
- */
-function useProjectCounts(workspaceId: string): Held[] | null | undefined {
+/** Only a missing function permits the legacy per-project requests. */
+function useProjectCounts(workspaceId: string, attempt: number): Held[] | Error | null | undefined {
   const client = useConvex();
   const name = getFunctionName(PROJECT_COUNTS);
   const missing = knownMissing(client, name);
-  const [answer, setAnswer] = useState<{ client: object; workspaceId: string; value: Held[] | null }>();
+  const [answer, setAnswer] = useState<{ client: object; workspaceId: string; attempt: number; value: Held[] | Error | null }>();
   useEffect(() => {
     if (missing) return;
     let live = true;
     client.query(PROJECT_COUNTS, { workspaceId }).then(
-      (value: Held[]) => live && setAnswer({ client, workspaceId, value }),
+      (value: Held[]) => live && setAnswer({ client, workspaceId, attempt, value }),
       (e: unknown) => {
-        if (isMissingFunction(e)) rememberMissing(client, name);
-        if (live) setAnswer({ client, workspaceId, value: null });
+        const absent = isMissingFunction(e);
+        if (absent) rememberMissing(client, name);
+        if (live) setAnswer({ client, workspaceId, attempt, value: absent ? null : new Error(e instanceof Error && /timed out|timeout/i.test(e.message) ? 'The request timed out.' : errorText(e)) });
       },
     );
     return () => {
       live = false;
     };
-  }, [client, name, workspaceId, missing]);
+  }, [client, name, workspaceId, missing, attempt]);
   if (missing) return null;
-  return answer?.client === client && answer.workspaceId === workspaceId ? answer.value : undefined;
+  return answer?.client === client && answer.workspaceId === workspaceId && answer.attempt === attempt ? answer.value : undefined;
 }
 
 /**
@@ -197,16 +211,27 @@ function useProjectCounts(workspaceId: string): Held[] | null | undefined {
 function InEachProject() {
   const w = useWorkspace();
   const all = listedProjects(w).filter((p) => !p.project.deletingAt);
-  const counts = useProjectCounts(w.workspace._id);
-  if (!all.length || counts === undefined) return null;
-  if (counts === null) return <AskEachProject all={all} />;
+  const [attempt, retry] = useState(0);
+  const counts = useProjectCounts(w.workspace._id, attempt);
+  if (counts === undefined) return null;
+  if (counts instanceof Error) return <ArchiveError error={counts} retry={() => retry(attempt + 1)} />;
+  if (counts === null) return all.length ? <AskEachProject all={all} /> : null;
+  const known = new Set(w.projects.map(({ project }) => project._id));
   const held = new Map(counts.map((c) => [c.projectId, c]));
   return (
     <ElsewhereSection>
       {all.map(({ project }) => {
         const c = held.get(project._id);
-        return c && <HoldsRow key={project._id} project={project} pages={c.pages} boards={c.boards} channels={c.channels} />;
+        return c && <HoldsRow key={project._id} project={project} {...c} />;
       })}
+      {counts.map((c) => c.name && !known.has(c.projectId) && (
+        <HoldsRow
+          key={c.projectId}
+          project={{ _id: c.projectId, name: c.name, color: c.color ?? w.workspace.color }}
+          outsideSidebar
+          {...c}
+        />
+      ))}
     </ElsewhereSection>
   );
 }
@@ -271,7 +296,8 @@ function ProjectHolds({
   const client = useConvex();
   // Pages are asked once, not watched: the listing walks every page of the project to find the archived ones, and a
   // live query would walk it again on each edit anywhere in the project. Boards have an index, so they stay live.
-  const [pages, setPages] = useState<number | undefined>(undefined);
+  const [pages, setPages] = useState<number | Error>();
+  const [attempt, retry] = useState(0);
   useEffect(() => {
     if (!docs) return;
     let live = true;
@@ -281,16 +307,27 @@ function ProjectHolds({
         const ids = new Set(r?.docs.map((d) => d._id));
         if (live) setPages((r?.docs ?? []).filter((d) => !d.parentId || !ids.has(d.parentId)).length);
       },
-      () => live && setPages(0),
+      (e: unknown) => live && setPages(new Error(e instanceof Error && /timed out|timeout/i.test(e.message) ? 'The request timed out.' : errorText(e))),
     );
     return () => {
       live = false;
     };
-  }, [client, docs, ws, project._id]);
+  }, [client, docs, ws, project._id, attempt]);
   const boarded = useQuery(api.boards.archived, boards ? { workspaceId: ws, projectId: project._id } : 'skip');
+  if (pages instanceof Error)
+    return <ArchiveError project={project.name} error={pages} retry={() => { setPages(undefined); retry(attempt + 1); }} />;
   // Nothing until every answer is in, so a row never grows as counts arrive.
   if ((docs && pages === undefined) || (boards && boarded === undefined) || channels === undefined) return null;
   return <HoldsRow project={project} pages={pages ?? 0} boards={boarded?.length ?? 0} channels={channels} />;
+}
+
+function ArchiveError({ error, retry, project }: { error: Error; retry: () => void; project?: string }) {
+  return (
+    <div role="alert" data-slot="list-row" className="flex flex-wrap items-center gap-2 py-2 text-sm">
+      <span>Could not read the archive{project ? ` for ${project}` : ''}. {error.message}</span>
+      <Button size="sm" variant="secondary" onClick={retry}>Try again</Button>
+    </div>
+  );
 }
 
 /** A project's row: what it holds archived, and the way to its Archive. Nothing when it holds none. */
@@ -299,7 +336,11 @@ function HoldsRow({
   pages,
   boards,
   channels,
+  cap,
+  outsideSidebar,
 }: {
+  cap?: number;
+  outsideSidebar?: boolean;
   project: Pick<Project, '_id' | 'name' | 'color'>;
   pages: number;
   boards: number;
@@ -311,14 +352,16 @@ function HoldsRow({
     [boards, 'board', 'boards'],
     [channels, 'channel', 'channels'],
   ] as const;
-  const held = counts.filter(([n]) => n > 0).map(([n, one, many]) => `${n} ${n === 1 ? one : many}`);
+  const held = counts.filter(([n]) => n > 0).map(([n, one, many]) => `${n.toLocaleString("en-GB")}${n === cap ? "+" : ""} ${n === 1 ? one : many}`);
   if (!held.length) return null;
   return (
     <ListRow
       title={project.name}
       lead={[<CrumbMark key="m" colour={project.color} />]}
       meta={held.join(' · ')}
-      href={`/w/${w.workspace._id}/p/${project._id}/settings/archive`}
+      href={outsideSidebar
+        ? `/w/${w.workspace._id}/settings/archive?project=${project._id}`
+        : `/w/${w.workspace._id}/p/${project._id}/settings/archive`}
     />
   );
 }

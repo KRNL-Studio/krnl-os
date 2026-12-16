@@ -8,7 +8,9 @@ import { getFunctionName, type FunctionReference } from 'convex/server';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 const answers = vi.hoisted(() => ({ channels: undefined as unknown }));
+vi.mock('../src/appPages/useOptionalQuery', () => ({ useOptionalQuery: () => ({ status: 'missing' }) }));
 vi.mock('../src/backend/react', () => ({
+  useConvex: () => ({}),
   useMutation: () => vi.fn(),
   useQuery: (ref: FunctionReference<'query'>, args: unknown) => {
     if (args === 'skip') return undefined;

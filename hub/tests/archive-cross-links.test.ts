@@ -20,17 +20,22 @@ const held = vi.hoisted(() => ({
 const client = vi.hoisted(() => ({
   asked: [] as string[],
   counted: 0,
-  counts: null as null | { projectId: string; pages: number; boards: number; channels: number }[],
+  failed: false,
+  failedPage: false,
+  counts: null as null | { projectId: string; name?: string; cap?: number; pages: number; boards: number; channels: number }[],
   query: async (ref: unknown, args: { projectId: string }) => {
     if (typeof ref === 'object' && ref && getFunctionName(ref as never) === 'archive:projectCounts') {
       client.counted += 1;
+      if (client.failed) throw new Error('Timed out');
       if (!client.counts) throw new Error("Could not find public function for 'archive:projectCounts'");
       return client.counts;
     }
     client.asked.push(args.projectId);
+    if (client.failedPage) throw new Error('Read failed');
     return { docs: held.docs[args.projectId] ?? [], canEdit: true };
   },
 }));
+vi.mock('../src/appPages/useOptionalQuery', () => ({ useOptionalQuery: () => ({ status: 'missing' }) }));
 vi.mock('../src/backend/react', () => ({
   useConvex: () => client,
   useMutation: () => vi.fn(),
@@ -76,6 +81,8 @@ beforeEach(() => {
   held.channels = [];
   client.asked = [];
   client.counted = 0;
+  client.failed = false;
+  client.failedPage = false;
   client.counts = null;
   forgetMissing();
   host = document.body.appendChild(document.createElement('div'));
@@ -103,7 +110,7 @@ const links = (el: Element | null) =>
 describe('Settings, Archive', () => {
   test('with nothing archived anywhere it says so once, and points at no project', async () => {
     const section = await show(workspace([project('p1', 'Website'), project('p2', 'Mobile')]), h(SettingsArchive));
-    expect(host.textContent).toContain('No archived projects or channels');
+    expect(host.textContent).toContain('No archived projects or workspace channels');
     // The section is there to fill, but has no row, so it does not show (its own CSS hides it).
     expect(section?.querySelectorAll('[data-slot="list-row"]')).toHaveLength(0);
     expect(section?.className).toContain('[&:not(:has([data-slot=list-row]))]:hidden');
@@ -152,6 +159,29 @@ describe('Settings, Archive', () => {
       '20 of 23 projects checked. Each project has its own Archive in its settings.',
     );
     expect(section?.className).not.toContain(':hidden');
+  });
+
+  test('a timeout offers retry without starting legacy reads, including projects beyond the sidebar', async () => {
+    client.failed = true;
+    await show(workspace([project('p1', 'Launch')]), h(SettingsArchive));
+    expect(host.textContent).toContain('The request timed out.');
+    expect(client.asked).toEqual([]);
+    client.failed = false;
+    client.counts = [{ projectId: 'p501', name: 'Finance', pages: 200, boards: 1, channels: 0, cap: 200 }];
+    await act(async () => host.querySelector<HTMLButtonElement>('[role=alert] button')!.click());
+    expect(client.counted).toBe(2);
+    expect(host.textContent).toContain('200+ pages · 1 board');
+    expect(links(host)).toContainEqual(['Finance', '/w/w1/settings/archive?project=p501']);
+  });
+
+  test('a failed legacy read is never called an empty archive', async () => {
+    client.failedPage = true;
+    const section = await show(workspace([project('p1', 'Launch')]), h(SettingsArchive));
+    expect(section?.textContent).toContain('Could not read the archive for Launch');
+    client.failedPage = false;
+    held.docs.p1 = [{ _id: 'doc' }];
+    await act(async () => host.querySelector<HTMLButtonElement>('[role=alert] button')!.click());
+    expect(section?.textContent).toContain('1 page');
   });
 
   test('a core counts every project in one call, past 20 too, and names only those that hold something', async () => {

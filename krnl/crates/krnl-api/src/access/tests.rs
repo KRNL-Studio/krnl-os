@@ -895,3 +895,28 @@ fn explicit_null_import_shape_is_not_a_workspace_grant() {
     assert_eq!(w.perms(&s.sam, Some(&s.p)), Perms::ALL_EDIT);
     assert_eq!(w.ask(|ctx, r| visible_project_ids(ctx, r, &member)).unwrap(), Projects::All);
 }
+
+#[test]
+fn a_scoped_grant_after_the_first_five_hundred_still_opens_its_project() {
+    let w = World::new("many-project-grants");
+    let s = w.studio();
+    let m = w.row(Table::Members, &s.sam);
+    let projects: Vec<_> = (0..501).map(|_| krnl_core::new_id(Table::Projects)).collect();
+    w.app
+        .store
+        .write(|wr| {
+            for project in &projects {
+                wr.insert(
+                    Table::Grants,
+                    crate::functions::fields(json!({
+                        "workspaceId": s.ws, "memberId": s.sam, "projectId": project, "perms": VIEW_CHAT
+                    })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let visible = w.ask(|ctx, r| visible_project_ids(ctx, r, &m)).unwrap();
+    assert!(projects.iter().all(|p| visible.has(p)));
+    assert!(!visible.has(&s.q));
+}
