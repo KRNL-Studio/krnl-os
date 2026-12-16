@@ -599,9 +599,11 @@
 
 /* The lift rule for edges (spec 2.2): inside a filled row or a highlighted item, a control's text-4 edge (a checkbox
    or radio's border, an off switch's track) lifts to text-3, so it keeps 3:1 on the fill. On every fill in both
-   themes text-4 falls to 2.36 at worst; text-3 keeps 3.67. Unlayered, so it wins over the controls' own classes. */
+   themes text-4 falls to 2.36 at worst; text-3 keeps 3.67. Unlayered, so it wins over the controls' own classes. A row
+   that draws its own fill around a control is a label (a dialog's choice of product), so a hovered label lifts too. */
 :is(
     [data-slot='list-row']:not([aria-disabled='true']):is(:hover, [data-current], [data-active], [aria-selected='true'], [data-menu-open], :focus-visible),
+    label:hover,
     [data-highlighted],
     [cmdk-item][data-selected='true']
   ) {

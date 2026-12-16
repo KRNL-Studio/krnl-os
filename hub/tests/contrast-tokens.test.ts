@@ -306,7 +306,11 @@ describe.each(['light', 'dark'] as const)('graphics a person must see, %s mode',
     expect(below('subtle-foreground')).toEqual([]);
     expect(below('faint-foreground').length).toBeGreaterThan(0);
     const css = readFileSync(new URL('../src/index.css', import.meta.url), 'utf8');
-    const rule = css.match(/:is\(\s*\[data-slot='list-row'\][^{]*\[data-highlighted\],\s*\[cmdk-item\]\[data-selected='true'\]\s*\) \{([\s\S]*?)\n\}/)?.[1] ?? '';
+    const found = css.match(/:is\(\s*\[data-slot='list-row'\]([^{]*)\[data-highlighted\],\s*\[cmdk-item\]\[data-selected='true'\]\s*\) \{([\s\S]*?)\n\}/);
+    const rule = found?.[2] ?? '';
+    // A row that draws its own fill around the control (a label with hover:bg-fill-hover, as a dialog's list of
+    // choices is) gets the lift too: in dark an unchecked radio on such a hovered popover row was 2.96:1.
+    expect(found?.[1] ?? '').toContain('label:hover,');
     expect(rule).toMatch(/\[data-slot='checkbox'\]:not\(\[data-checked\][^{]*\[data-slot='radio-group-item'\][^{]*\{\s*border-color: var\(--subtle-foreground\)/);
     expect(rule).toMatch(/\[data-slot='switch'\]\[data-unchecked\] \{\s*background-color: var\(--subtle-foreground\)/);
     // Unlayered (at the top level, not inside an @layer block), so it wins over the controls' own classes.
