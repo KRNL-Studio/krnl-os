@@ -624,7 +624,7 @@ export function McpConnectionsPage() {
             // in the "⋯" menu rather than a second bare icon.
             <PhoneHeaderActions
               action={{ label: 'Connect a client', icon: Plus, onClick: () => setConnecting(true), haspopup: 'dialog' }}
-              more={[{ id: 'copy', label: 'Copy server URL', icon: Copy, onSelect: copy }]}
+              more={[{ id: 'copy', label: 'Copy server URL', icon: Copy, onSelect: () => void copy() }]}
             />
           ) : (
             <>
