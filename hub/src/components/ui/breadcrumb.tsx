@@ -81,7 +81,7 @@ export function Breadcrumb({
           to={parentTo}
           data-slot="crumb-back"
           aria-label={typeof parent.label === 'string' ? `Back to ${parent.label}` : 'Back'}
-          className="hidden h-11 min-w-0 shrink items-center gap-1 rounded-md pr-2 pl-1 text-muted-foreground max-md:flex"
+          className="hidden h-11 min-w-11 shrink items-center gap-1 rounded-md pr-2 pl-1 text-muted-foreground max-md:flex"
         >
           <ChevronLeft className="size-5 shrink-0" aria-hidden />
           <span className="truncate text-sm max-[429px]:hidden">{parent.label}</span>

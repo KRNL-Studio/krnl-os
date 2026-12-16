@@ -196,7 +196,7 @@ export function AgentsPage() {
     run: canUse ? { onSelect: () => setSummon('pick'), blocked: runBlocked } : undefined,
     connect: admin ? () => setConnect(true) : undefined,
     history: `/w/${w.workspace._id}/history`,
-    navigate,
+    navigate: (to) => void navigate(to),
   });
   const phone =
     canUse || more.length > 1 ? (

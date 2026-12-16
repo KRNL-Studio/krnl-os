@@ -196,6 +196,9 @@ describe('the trail', () => {
     const back = host.querySelector<HTMLAnchorElement>('[data-slot="crumb-back"]')!;
     expect(back.getAttribute('href')).toBe('/b');
     expect(back.getAttribute('aria-label')).toBe('Back to B');
+    // Below 430 px only its chevron shows: the link still keeps the 44 px touch floor (spec 2.7).
+    expect(back.className).toContain('min-w-11');
+    expect(back.className).not.toContain('min-w-0');
   });
 
   test('a route names its section before any data', () => {
