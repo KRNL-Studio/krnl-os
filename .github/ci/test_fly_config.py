@@ -103,7 +103,8 @@ class ImageSignsTheKitTests(unittest.TestCase):
         with_key = [name for name, body in self.stages.items() if "ATLAS_KIT_SIGNING_KEY" in body]
         self.assertEqual(with_key, ["kit"])
         kit = self.stages["kit"]
-        for word in ("npm ", "npx ", "yarn", "pnpm", "corepack", "COPY --from", "from=", "apt-get", "curl", "wget"):
+        for word in ("npm ", "npx ", "yarn", "pnpm", "corepack", "COPY --from", "from=", "apt-get", "curl", "wget",
+                     "ADD ", "type=cache", "type=bind"):
             self.assertNotIn(word, kit)
         # One step runs anything: the one that signs.
         self.assertEqual([line.split()[0] for line in kit.splitlines() if line.startswith("RUN")], ["RUN"])
@@ -128,8 +129,9 @@ class ImageSignsTheKitTests(unittest.TestCase):
         self.assertTrue(all(name.startswith("node:") for name in imports), imports)
         # Every import is one of those: none in double quotes, none loaded at run time.
         self.assertEqual(len(re.findall(r"^import ", signer, re.MULTILINE)), len(imports))
-        for word in ("import(", "require(", "createRequire"):
+        for word in ("import(", "import (", "require(", "createRequire"):
             self.assertNotIn(word, signer)
+        self.assertNotRegex(signer, r"(?m)^export .* from ")
         self.assertIn("new URL('../public/agent/kit-files.json', import.meta.url)", signer)
 
 

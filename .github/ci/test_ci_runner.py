@@ -6,6 +6,7 @@ taking a job) is in runner/README.md.
 
 import base64
 import contextlib
+import email.message
 import http.client
 import importlib.util
 import io
@@ -166,7 +167,7 @@ class RegistrationTests(Case):
         self.assertEqual(self.slept, [5, 10, 20, 40])
         self.assertEqual(self.github.runners, {})
 
-    def test_a_token_without_the_permission_fails_at_once(self):
+    def test_a_token_without_the_permission_fails_after_one_wait(self):
         for status in (401, 403, 404):
             with self.subTest(status=status):
                 self.github.calls.clear()
@@ -174,15 +175,23 @@ class RegistrationTests(Case):
                 with self.assertRaisesRegex(RuntimeError, "Administration: Read and write"):
                     self.registrar().create()
                 self.assertEqual(len(self.github.calls), 1)
-        self.assertEqual(self.slept, [])
+        # One try, then a wait a stop cuts short, so the service does not ask every 12 seconds.
+        self.assertEqual(self.slept, [self.g["REFUSED_WAIT"]] * 3)
 
     def test_a_rate_limit_is_waited_out_not_taken_for_a_missing_permission(self):
-        for status in (403, 429):
-            with self.subTest(status=status):
-                self.github.failures.append(self.g["GitHubError"](status, "rate limit", limited=True))
+        for status, wait in ((403, 7), (429, None), (403, 10_000), (429, -3)):
+            with self.subTest(status=status, wait=wait):
+                self.github.failures.append(self.g["GitHubError"](status, "rate limit", limited=True, wait=wait))
                 runner_id, _ = self.registrar().create()
                 self.assertIn(runner_id, self.github.runners)
-        self.assertEqual(self.slept, [5, 5])
+        # As long as GitHub asked, a minute when it did not say, never more than LIMIT_WAIT_MAX.
+        self.assertEqual(self.slept, [7, 60, self.g["LIMIT_WAIT_MAX"], 1])
+
+    def test_settings_github_refuses_are_not_asked_for_again_at_once(self):
+        self.github.failures.append(self.g["GitHubError"](422, "GitHub answered 422"))
+        with self.assertRaisesRegex(RuntimeError, "refused the runner's settings"):
+            self.registrar().create()
+        self.assertEqual(self.slept, [self.g["REFUSED_WAIT"]])
 
     def test_stopping_the_service_ends_the_tries(self):
         stopping = []
@@ -311,18 +320,28 @@ class TokenTests(Case):
 
 
     def test_a_rate_limit_answer_is_told_apart_from_a_refusal(self):
-        def answer(status, headers):
-            def opener(request, timeout):
-                raise urllib.error.HTTPError(request.full_url, status, "x", headers, io.BytesIO(b"{}"))
-            return self.g["github_api"]("t", opener=opener)
+        def answer(status, headers, body=b"{}"):
+            message = email.message.Message()  # as urllib gives them: names in any case
+            for name, value in headers.items():
+                message[name] = value
 
-        for status, headers, limited in ((403, {"x-ratelimit-remaining": "0"}, True), (403, {"retry-after": "60"}, True),
-                                         (429, {}, True), (403, {"x-ratelimit-remaining": "4999"}, False),
-                                         (403, {}, False)):
-            with self.subTest(status=status, headers=headers):
+            def opener(request, timeout):
+                raise urllib.error.HTTPError(request.full_url, status, "x", message, io.BytesIO(body))
+            return self.g["github_api"]("t", opener=opener, clock=lambda: 1_765_000_000)
+
+        secondary = b'{"message": "You have exceeded a secondary rate limit."}'
+        for status, headers, body, limited, wait in (
+                (403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1765000120"}, b"{}", True, 120),
+                (403, {"Retry-After": "60"}, b"{}", True, 60),
+                (429, {}, b"{}", True, None),
+                (403, {}, secondary, True, None),
+                (403, {"X-RateLimit-Remaining": "4999"}, b'{"message": "Resource not accessible"}', False, None),
+                (403, {}, b"{}", False, None)):
+            with self.subTest(status=status, headers=headers, body=body):
                 with self.assertRaises(self.g["GitHubError"]) as caught:
-                    answer(status, headers)("POST", "/x", {})
-                self.assertEqual((caught.exception.status, caught.exception.limited), (status, limited))
+                    answer(status, headers, body)("POST", "/x", {})
+                self.assertEqual((caught.exception.status, caught.exception.limited, caught.exception.wait),
+                                 (status, limited, wait))
 
     def test_a_reply_cut_short_is_an_unreachable_github(self):
         def opener(request, timeout):
@@ -567,7 +586,20 @@ class BootstrapTests(unittest.TestCase):
         lines = self.bootstrap.split("\n")
         self.assertEqual(lines[1], "set -eu")
         self.assertTrue(lines[4].startswith("trap '"), lines[4])
-        self.assertIn("systemctl poweroff --force --force", lines[4])
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "systemctl"
+            calls = Path(tmp) / "calls"
+            stub.write_text(f"#!/bin/sh\necho \"$*\" >> '{calls}'\n")
+            stub.chmod(0o755)
+            env = {"PATH": f"{tmp}:/usr/bin:/bin"}
+            for step, code, powered_off in (("value=$(false)", 1, True), ("false", 1, True), ("true", 0, False)):
+                with self.subTest(step=step):
+                    calls.unlink(missing_ok=True)
+                    script = "\n".join([*lines[:5], step, ""])
+                    result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, code)
+                    self.assertEqual(calls.read_text() if calls.exists() else "",
+                                     "poweroff --force --force\n" if powered_off else "")
 
     def test_the_kept_runner_log_holds_no_registration(self):
         script = self.bootstrap.split("poweroff-after-job.sh <<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]

@@ -5,7 +5,7 @@ user units: `krnl-ci.target` starts `krnl-ci-vm@<guest>.service` for each guest 
 
 | Guest | Image | Labels | Takes | Build cache |
 |---|---|---|---|---|
-| `2204`, `2404`, `2604` | Ubuntu 22.04, 24.04, 26.04 | `krnl-<release>`, `krnl-linux` | what `job-gate.sh` admits: pushes, schedules, manual runs, the repository's own pull requests | yes, except for a release tag's build and a manual run on main |
+| `2204`, `2404`, `2604` | Ubuntu 22.04, 24.04, 26.04 | `krnl-<release>`, `krnl-linux` | what `job-gate.sh` admits: pushes, schedules, manual runs, the repository's own pull requests | yes, except for a release tag's build and any manual run on main |
 | `release` | Ubuntu 24.04 | `krnl-release` | only a push of an `app-v*` or `krnld-v*` tag and a manual run on main | none |
 
 Each guest runs one job on a fresh overlay of its image, then powers off, and its service starts the next.
@@ -42,18 +42,22 @@ Do this as the workstation's own user, from a checkout of the commit to install.
 
    ```sh
    python3 ~/krnl-build/ci/bin/ci-runner.py stop
+   test -e ~/krnl-build/ci/bin.pre-jit || cp -a ~/krnl-build/ci/bin ~/krnl-build/ci/bin.pre-jit
    rm -rf ~/krnl-build/ci/bin.previous && cp -a ~/krnl-build/ci/bin ~/krnl-build/ci/bin.previous
    units=$(dirname "$(systemctl --user show -P FragmentPath krnl-ci.target)")
    echo "$units"
    cp "$units/krnl-ci.target" ~/krnl-build/ci/krnl-ci.target.previous
    ```
 
-   `echo` prints the folder of the user units, such as `/home/<user>/.config/systemd/user`. If it prints
-   `.`, or `cp` fails, systemd does not know `krnl-ci.target`: stop and find where it was installed.
-4. Install the new code and the target, which now starts the release guest too. In the same shell as
-   step 3, so `units` is still set:
+   `bin.previous` is the code that ran until now, and `bin.pre-jit` the last code that registered runners
+   the old way, kept from the first install of this version on. `echo` prints the folder of the user
+   units, such as `/home/<user>/.config/systemd/user`. If it prints `.`, or `cp` fails, systemd does not
+   know `krnl-ci.target`: stop and find where it was installed.
+4. Install the new code and the target, which now starts the release guest too:
 
    ```sh
+   units=$(dirname "$(systemctl --user show -P FragmentPath krnl-ci.target)")
+   test -f "$units/krnl-ci.target" || echo "krnl-ci.target not found: stop here"
    install -m 755 .github/ci/runner/ci-runner.py .github/ci/runner/job-gate.sh ~/krnl-build/ci/bin/
    install -m 644 .github/ci/runner/krnl-ci.target "$units/krnl-ci.target"
    systemctl --user daemon-reload
@@ -75,6 +79,10 @@ Do this as the workstation's own user, from a checkout of the commit to install.
    - `GitHub's rate limit was reached`: the guests wait and try again. It passes within the hour.
    - `/dev/kvm is not available`, `xorriso is not installed` or `job-gate.sh is missing`: fix the host; no
      runner is registered meanwhile.
+   - `krnl-ci: the runner could not start` in a serial console log: the guest's boot script failed and the
+     guest switched itself off. Its service registers a new runner and tries again; the lines before it
+     say what failed.
+   - After `GitHub answered 401` or `403`, a guest waits five minutes before its service tries again.
    - `could not register a runner after 5 tries`: GitHub could not be reached. The service starts again
      after 12 seconds and keeps trying. Nothing is left registered.
 6. Check a job runs: re-run a short job on a build guest, for example the latest pull request run's
@@ -82,7 +90,8 @@ Do this as the workstation's own user, from a checkout of the commit to install.
    KRNL-Studio/krnl-os`. It passes, the journal shows the 2404 guest power off and register again, and the
    runner it used is gone from the list. The release guest is only proven by the next release tag: its
    `releases token` job is the first to run there.
-7. Once jobs run, remove the old registrations: **Settings → Actions → Runners → krnl-2204-rog → Remove
+7. Once jobs run, remove the old registrations, and any `krnl-token-check-…` runner a stopped
+   `check-token` left: **Settings → Actions → Runners → krnl-2204-rog → Remove
    runner**, and the same for `krnl-2404-rog` and `krnl-2604-rog`. Then `rm ~/krnl-build/ci/vol/state/krnl-*.tar`
    (start the volume with `systemctl --user start krnl-ci-volume.service` if it is stopped). Their
    credentials are dead once the runners are removed.
@@ -91,7 +100,8 @@ Do this as the workstation's own user, from a checkout of the commit to install.
 
 1. `python3 ~/krnl-build/ci/bin/ci-runner.py stop`. Stopping removes each guest's registration, unless
    GitHub cannot be reached at that moment (step 4 covers that).
-2. Put the old code back:
+2. Put the old code back. `bin.previous` is the code that ran before the last install; to go back to
+   registering runners the old way from a later version of this code, use `bin.pre-jit` in its place.
 
    ```sh
    rm -rf ~/krnl-build/ci/bin && mv ~/krnl-build/ci/bin.previous ~/krnl-build/ci/bin
@@ -102,7 +112,8 @@ Do this as the workstation's own user, from a checkout of the commit to install.
 
 3. If `krnl-2204-rog`, `krnl-2404-rog` and `krnl-2604-rog` are still listed under **Settings → Actions →
    Runners**, the old registrations still work: `python3 ~/krnl-build/ci/bin/ci-runner.py start`. If they
-   are gone (removed in step 7, or by GitHub after 14 days offline), register again first: `rm ~/krnl-build/ci/vol/state/krnl-*.tar`, then
+   are gone (removed in step 7, or by GitHub after 14 days offline), register again first:
+   `systemctl --user start krnl-ci-volume.service && rm -f ~/krnl-build/ci/vol/state/krnl-*.tar`, then
    `gh api -X POST repos/KRNL-Studio/krnl-os/actions/runners/registration-token --jq .token | python3 ~/krnl-build/ci/bin/ci-runner.py register`,
    then `start`.
 4. Remove any runner named `krnl-<guest>-<digits>-<hex>` still listed under **Settings → Actions → Runners**.

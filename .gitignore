@@ -12,3 +12,6 @@ legacy/share/.dev/
 
 # krnld, built into the desktop release (krnl-release.yml, tauri.krnld.conf.json)
 krnl/crates/krnl-desktop/binaries/
+
+# Python bytecode from running the .github/ci checks
+__pycache__/

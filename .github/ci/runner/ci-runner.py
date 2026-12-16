@@ -50,6 +50,11 @@ TOKEN_FILE = Path.home() / ".config/krnl-ci/github-token"
 RUNNER_GROUP = 1
 # Tries to register a guest before the service gives up and systemd starts it again (RestartSec).
 REGISTER_TRIES = 5
+# GitHub asks a client at its rate limit to wait; wait as asked, up to this long, before trying again.
+LIMIT_WAIT_MAX = 900
+# A token GitHub refuses: wait this long before the service stops and systemd starts it again, so the
+# guests do not ask every 12 seconds with a token that cannot work. A stop cuts the wait short.
+REFUSED_WAIT = 300
 RESERVE = 60 * 1024**3
 # 50 GiB, grown from 35 on 26 November 2026 to hold the build caches (CACHE_GIB). Its largest use
 # (three images, two job overlays and the caches, about 45 GiB) still leaves the SSD over RESERVE.
@@ -284,17 +289,31 @@ def seed(paths_for_guest, name, config):
 
 
 class GitHubError(RuntimeError):
-    def __init__(self, status, message, *, limited=False):
+    def __init__(self, status, message, *, limited=False, wait=None):
         super().__init__(message)
         self.status = status
         self.limited = limited  # GitHub's rate limit, not the token's permissions
+        self.wait = wait  # the seconds GitHub asked for, when it said
 
 
-def rate_limited(error):
-    """GitHub answers 403 or 429 when a rate limit is reached, and says so in its headers."""
+def rate_limit_wait(error, body, now):
+    """How long GitHub asks a client at its rate limit to wait (None if it did not say), or False when
+    the answer is not about a rate limit. GitHub answers 403 or 429, with headers or a message saying so."""
+    if error.code not in (403, 429):
+        return False
     headers = error.headers or {}
-    return error.code == 429 or error.code == 403 and (
-        headers.get("x-ratelimit-remaining") == "0" or headers.get("retry-after") is not None)
+    retry, remaining, reset = (headers.get(name) for name in
+                               ("Retry-After", "X-RateLimit-Remaining", "X-RateLimit-Reset"))
+    if not (error.code == 429 or retry is not None or remaining == "0" or b"rate limit" in body.lower()):
+        return False
+    try:
+        if retry is not None:
+            return int(retry)
+        if remaining == "0" and reset is not None:
+            return int(reset) - int(now)
+    except ValueError:
+        pass
+    return None
 
 
 def read_token(path=TOKEN_FILE):
@@ -315,7 +334,7 @@ def read_token(path=TOKEN_FILE):
     return token
 
 
-def github_api(token, *, opener=urllib.request.urlopen):
+def github_api(token, *, opener=urllib.request.urlopen, clock=time.time):
     """A function that calls GitHub's REST API with the host's token and returns the parsed reply."""
 
     def call(method, path, body=None):
@@ -330,9 +349,14 @@ def github_api(token, *, opener=urllib.request.urlopen):
             with opener(request, timeout=30) as response:
                 reply = response.read()
         except urllib.error.HTTPError as error:
-            if rate_limited(error):
+            try:
+                body = error.read(4096) or b""
+            except (OSError, http.client.HTTPException):
+                body = b""
+            wait = rate_limit_wait(error, body, clock())
+            if wait is not False:
                 raise GitHubError(error.code, f"GitHub's rate limit was reached for {method} {path}",
-                                  limited=True) from None
+                                  limited=True, wait=wait) from None
             raise GitHubError(error.code, f"GitHub answered {error.code} to {method} {path}") from None
         except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             reason = getattr(error, "reason", error)
@@ -395,7 +419,13 @@ class Registrar:
                                  {"name": name, "runner_group_id": RUNNER_GROUP, "labels": labels,
                                   "work_folder": "_work"})
             except GitHubError as error:
-                if error.status in (401, 403, 404) and not error.limited:
+                if error.limited:
+                    problem = str(error)
+                    if attempt + 1 < REGISTER_TRIES:
+                        self.sleep(min(max(error.wait or 60, 1), LIMIT_WAIT_MAX))
+                    continue
+                if error.status in (401, 403, 404):
+                    self.sleep(REFUSED_WAIT)
                     raise RuntimeError(
                         f"krnl-{self.name}: {error}. The token in {TOKEN_FILE} must be a fine-grained token for "
                         f"{REPO_SLUG} with the repository permission Administration: Read and write"
@@ -404,6 +434,7 @@ class Registrar:
                     problem = f"{error} (the name {name} is taken)"
                     continue
                 if error.status == 422:
+                    self.sleep(REFUSED_WAIT)
                     raise RuntimeError(f"krnl-{self.name}: {error}: GitHub refused the runner's settings") from None
                 problem = str(error)
                 if attempt + 1 < REGISTER_TRIES:
@@ -760,8 +791,13 @@ def check_token(api=None):
                    {"name": name, "runner_group_id": RUNNER_GROUP, "labels": ["krnl-token-check"],
                     "work_folder": "_work"})
     except GitHubError as error:
+        if error.limited:
+            raise RuntimeError(f"{error}. Try again once the limit has passed.") from None
         raise RuntimeError(f"{error}. The token can list runners but not register one. {needs}") from None
-    runner_id = made.get("runner", {}).get("id") if isinstance(made, dict) else None
+    runner = made.get("runner") if isinstance(made, dict) else None
+    runner_id = runner.get("id") if isinstance(runner, dict) else None
+    if not isinstance(runner_id, int):
+        raise RuntimeError(f"GitHub's reply did not name the runner {name}: remove it on GitHub if it is listed")
     try:
         api("DELETE", f"/repos/{REPO_SLUG}/actions/runners/{runner_id}")
     except GitHubError as error:

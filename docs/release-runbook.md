@@ -66,13 +66,20 @@ Open **Actions → Desktop release → Run workflow → main** and **Actions →
 
 ### Linux runners
 
-The Linux jobs run on guests on one workstation, one job per guest, each from a fresh copy of its Ubuntu image (`.github/ci/runner/`). The host registers each guest with GitHub for that one job only, so nothing a job can read in its guest lets anyone take the next job. Jobs that sign or publish run on their own guest, `krnl-release`, which takes only a release tag's push and a manual run on main, and has no build cache. A build guest building a release tag sets its shared build cache aside first. Installing and rolling back the runner code is in [`.github/ci/runner/README.md`](../.github/ci/runner/README.md).
+The Linux jobs run on guests on one workstation, one job per guest, each from a fresh copy of its Ubuntu image (`.github/ci/runner/`). The host registers each guest with GitHub for that one job only, so nothing a job can read in its guest lets anyone take the next job. Jobs that sign or publish run on their own guest, `krnl-release`, which takes only a release tag's push and a manual run on main, and has no build cache. A build guest building a release tag, or any manual run on main, sets its shared build cache aside first. Installing and rolling back the runner code is in [`.github/ci/runner/README.md`](../.github/ci/runner/README.md).
 
 ### Mac runner
 
 The Mac jobs use the repository runner `krnl-mac` for release tags and manual rehearsals. Keep the Mac awake and Rohit logged in while the jobs run. Intel builds use the x86-64 Rust target and checks run under Rosetta. Signing uses a temporary keychain. The runner checks the DMG and both slices of the app. It skips launches and updater tests because installed apps use the login keychain. Run those checks on a disposable Mac or VM.
 
-A workflow in any branch of this repository can target this runner. Only people with write access can push a branch here, and a pull request from a fork never reaches the runner: the release jobs skip one, and the runner refuses one itself through `.github/ci/runner/job-gate.sh`, which `ACTIONS_RUNNER_HOOK_JOB_STARTED` in `~/actions-runner-krnl/.env` must name by its full path. The gate takes no job without a role file beside it: when you copy a new `job-gate.sh` there, write `build` to `krnl-ci-role` in the same folder, or the runner refuses every job. Restrict access with a [runner group limited to trusted workflow refs](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) if the plan allows it.
+A workflow in any branch of this repository can target this runner. Only people with write access can push a branch here, and a pull request from a fork never reaches the runner: the release jobs skip one, and the runner refuses one itself through `.github/ci/runner/job-gate.sh`, which `ACTIONS_RUNNER_HOOK_JOB_STARTED` in `~/actions-runner-krnl/.env` must name by its full path. The gate takes no job without a role file beside it. To update the gate on `krnl-mac`, write the role first (the gate it has now ignores the file), then copy the new gate over the one `.env` names, from a checkout of main on the Mac's own account:
+
+```sh
+hook=$(sed -n 's/^ACTIONS_RUNNER_HOOK_JOB_STARTED=//p' ~/actions-runner-krnl/.env)
+case "$hook" in /*) printf 'build\n' > "$(dirname "$hook")/krnl-ci-role" && install -m 755 .github/ci/runner/job-gate.sh "$hook" ;; *) echo "not a full path: $hook" ;; esac
+```
+
+A role file of `build` keeps the jobs this runner takes today. Restrict access with a [runner group limited to trusted workflow refs](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) if the plan allows it.
 
 Use absolute paths to the runner's `rustup` and `cargo` directories for `RUSTUP_HOME` and `CARGO_HOME` in `~/actions-runner-krnl/.env`. Restart the service after editing that file. When the pinned Rust version changes and the runner is idle, list its toolchains with `rustup toolchain list` and uninstall versions that queued releases no longer need with `rustup toolchain uninstall <old-toolchain>`. Set both runner home variables for these commands.
 
