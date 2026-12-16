@@ -42,15 +42,19 @@ function SheetContent({
   children,
   side = "right",
   showCloseButton = true,
+  nestedScrim = false,
   ...props
 }: SheetPrimitive.Popup.Props & {
   side?: "top" | "right" | "bottom" | "left"
   showCloseButton?: boolean
+  /** Dim what is behind even when this sheet opens inside another dialog or sheet, where Base UI draws no
+   *  backdrop. A phone's menu sheet opens from the sidebar sheet, and the sidebar above it stayed at full strength. */
+  nestedScrim?: boolean
 }) {
   const swipe = useSwipeClose(side)
   return (
     <SheetPortal>
-      <SheetOverlay />
+      <SheetOverlay forceRender={nestedScrim} />
       <SheetPrimitive.Popup
         data-slot="sheet-content"
         data-side={side}

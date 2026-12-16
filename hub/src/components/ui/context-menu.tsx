@@ -229,6 +229,8 @@ export function MenuSheet({
   const [trail, setTrail] = useState<MenuItem[]>([]);
   const parent = trail[trail.length - 1];
   const shown = parent?.items ?? items;
+  // One left edge: when some rows have an icon, a row without one keeps its place, so its words line up.
+  const indent = shown.some((spec) => isMenuItem(spec) && !!spec.icon);
   const close = (v: boolean) => {
     onOpenChange(v);
     if (!v) setTrail([]);
@@ -238,6 +240,7 @@ export function MenuSheet({
       <SheetContent
         side="bottom"
         showCloseButton={false}
+        nestedScrim
         data-slot="menu-sheet"
         className="menu-sheet gap-0 px-2 pt-2 pb-[calc(8px+env(safe-area-inset-bottom))]"
       >
@@ -276,11 +279,13 @@ export function MenuSheet({
                       item.onSelect?.();
                     }}
                   >
-                    {Icon && (
+                    {Icon ? (
                       <Icon
                         aria-hidden
                         className={cn('size-4', item.danger ? 'text-danger-fg' : 'text-faint-foreground')}
                       />
+                    ) : (
+                      indent && <span aria-hidden data-slot="menu-sheet-indent" className="size-4 shrink-0" />
                     )}
                     <span className="flex-1 truncate text-left">{item.label}</span>
                     {item.checked && <Check aria-hidden className="size-3.5 text-foreground" />}

@@ -185,6 +185,12 @@ describe('the sidebar', () => {
       expect(choices.map((r) => r.textContent?.trim())).toEqual(['System', 'Light', 'Dark', 'None', 'Dither', 'Grain']);
       expect(choices.filter((r) => r.getAttribute('aria-checked') === 'true')).toHaveLength(2);
       expect(choices.filter((r) => r.getAttribute('aria-checked') === 'false')).toHaveLength(4);
+      // The texture rows have no icon of their own (one sparkle for all three told them apart from nothing), so they
+      // keep the icon's place and their words start where every other row's do.
+      for (const row of choices.slice(3)) {
+        expect(row.querySelector('[data-slot="menu-sheet-indent"]'), row.textContent ?? '').not.toBeNull();
+        expect(row.querySelectorAll('svg').length, row.textContent ?? '').toBe(row.getAttribute('aria-checked') === 'true' ? 1 : 0);
+      }
       expect(sheet!.textContent).toContain('Theme');
       expect(sheet!.textContent).toContain('Texture');
     } finally {
@@ -198,6 +204,18 @@ describe('the sidebar', () => {
     const css = readFileSync(join(__dirname, '../src/mobile.css'), 'utf8');
     expect(css).toMatch(/\.atlas-header \{[^}]*padding: env\(safe-area-inset-top\) 4px 0;/);
     expect(css).toMatch(/\[data-header-actions\] > \[data-slot='segmented'\]:last-child \{ margin-right: 12px; \}/);
+  });
+
+  test('a menu sheet opened inside another sheet still dims what is behind it', async () => {
+    // Base UI draws no backdrop for a dialog inside another; the account sheet opens from the phone's sidebar sheet.
+    const { Sheet, SheetContent, SheetTitle } = await import('../src/components/ui/sheet');
+    const { MenuSheet } = await import('../src/components/ui/context-menu');
+    const items = [{ id: 'a', label: 'Settings', onSelect: () => {} }];
+    await render(
+      h(Sheet, { open: true }, h(SheetContent, { side: 'left' }, h(SheetTitle, null, 'Sidebar'), h(MenuSheet, { items, open: true, onOpenChange: () => {} }))),
+    );
+    expect(document.querySelector('[data-slot="menu-sheet"]')).not.toBeNull();
+    expect(document.querySelectorAll('[data-slot="sheet-overlay"]')).toHaveLength(2);
   });
 
   test('the account menu has one left edge: the theme and texture choices start where the icon rows start', async () => {

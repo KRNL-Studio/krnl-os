@@ -21,7 +21,6 @@ import {
   Plus,
   Search,
   Settings as SettingsIcon,
-  Sparkles,
   SquarePen,
   Sun,
   UserPlus,
@@ -564,7 +563,7 @@ export function UserRow({ data }: { data: WorkspaceData }) {
         ['dither', 'Dither'],
         ['grain', 'Grain'],
       ] as const
-    ).map(([value, label]) => ({ id: `texture:${value}`, label, icon: Sparkles, checked: texture === value, onSelect: () => setTexture(value) })),
+    ).map(([value, label]) => ({ id: `texture:${value}`, label, checked: texture === value, onSelect: () => setTexture(value) })),
     ...(local ? [] : [{ separator: true } as const, { id: 'sign-out', label: 'Sign out', icon: LogOut, onSelect: () => void signOut() }]),
   ]);
   const asSheet = useMenuAsSheet(items);
