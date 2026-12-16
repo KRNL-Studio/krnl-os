@@ -13,19 +13,30 @@ vi.mock('@supabase/realtime-js', () => ({
 }));
 
 /** A home that is down until `up` is set, then answers every query with `{ n }`, n counting its requests. With
- *  `hang`, it takes a request and answers only when `release` is called, as a server behind a dropping network. */
+ *  `hang`, it takes a query and answers only when `release` is called: a slow query, or with `probeHangs` too, a
+ *  server behind a network that drops packets. The probe asks for `/api/config`. */
 function home() {
-  const state = { up: false, requests: 0, refused: false, hang: false, release: () => {}, tries: [] as number[] };
+  const state = { up: false, requests: 0, probes: 0, refused: false, hang: false, probeHangs: false, release: () => {}, tries: [] as number[] };
   const transport: HomeTransport = {
     homeId: 'local',
     remote: false,
     origin: '',
     realtime: () => null,
-    fetch: async (_path, init) => {
+    fetch: async (path, init) => {
       state.tries.push(Date.now());
       if (!state.up) throw new TypeError('Failed to fetch');
+      if (path === '/api/config') {
+        state.probes++;
+        if (state.probeHangs)
+          await new Promise<void>((_, fail) => init?.signal?.addEventListener('abort', () => fail(new DOMException('stopped', 'AbortError'))));
+        return Response.json({ realtime: null });
+      }
       state.requests++;
-      if (state.hang) await new Promise<void>((answer) => (state.release = answer));
+      if (state.hang)
+        await new Promise<void>((answer, fail) => {
+          state.release = answer;
+          init?.signal?.addEventListener('abort', () => fail(new DOMException('stopped', 'AbortError')));
+        });
       if (state.refused) return new Response('{}', { status: 401 });
       const { calls } = JSON.parse(String(init?.body)) as { calls: unknown[] };
       return Response.json({ results: calls.map(() => ({ status: 'success', value: { n: state.requests } })) });
@@ -117,14 +128,53 @@ test('a home that takes the request and never answers is said not to, long befor
   const { client, state } = home();
   state.up = true;
   state.hang = true;
+  state.probeHangs = true;
   client.subscribe('issues:list', {}, () => {});
-  await vi.advanceTimersByTimeAsync(14_000);
+  // After 15 s a probe asks whether the home is there, and gets no answer in 5 s either.
+  await vi.advanceTimersByTimeAsync(19_000);
   expect(client.isAnswering).toBe(true);
-  await vi.advanceTimersByTimeAsync(1_500);
+  expect(state.probes).toBe(1);
+  await vi.advanceTimersByTimeAsync(1_100);
   expect(client.isAnswering).toBe(false);
-  // The answer comes after all: the home is there, and the page has its data.
+  // The home comes back. The request that hung never answers, but within one probe pause the client hears the home,
+  // sends the query again, and the page has its data, long before that request would time out.
+  state.hang = false;
+  state.probeHangs = false;
+  await vi.advanceTimersByTimeAsync(2_100);
+  expect(client.isAnswering).toBe(true);
+  expect(client.current('issues:list', {})).toMatchObject({ loaded: true, error: null });
+});
+
+test('a slow query on a home that answers shows no bar', async () => {
+  const { client, state } = home();
+  state.up = true;
+  state.hang = true;
+  const seen: boolean[] = [];
+  client.onAnswering(() => seen.push(client.isAnswering));
+  client.subscribe('issues:list', {}, () => {});
+  await vi.advanceTimersByTimeAsync(40_000);
+  // The probe was answered at once, so the query is only slow.
+  expect(state.probes).toBe(1);
+  expect(seen).toEqual([]);
   state.release();
   await vi.advanceTimersByTimeAsync(10);
+  expect(client.current('issues:list', {})).toMatchObject({ loaded: true });
+});
+
+test('Try again probes at once while a request hangs, and the page recovers without waiting for it', async () => {
+  const { client, state } = home();
+  state.up = true;
+  state.hang = true;
+  state.probeHangs = true;
+  client.subscribe('issues:list', {}, () => {});
+  await vi.advanceTimersByTimeAsync(20_100);
+  expect(client.isAnswering).toBe(false);
+  state.hang = false;
+  state.probeHangs = false;
+  const probes = state.probes;
+  client.retryNow();
+  await vi.advanceTimersByTimeAsync(10);
+  expect(state.probes).toBe(probes + 1);
   expect(client.isAnswering).toBe(true);
   expect(client.current('issues:list', {})).toMatchObject({ loaded: true });
 });

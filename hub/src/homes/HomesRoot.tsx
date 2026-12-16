@@ -155,21 +155,23 @@ function RemoteHome({
   const state = useSyncExternalStore(auth.subscribe, auth.get, auth.get);
   useEffect(() => void auth.check(), [auth]);
   // One hook per connection, as ConvexProviderWithAuth needs a stable one.
-  const useHomeAuth = useMemo(
-    () =>
-      function useHomeAuth() {
-        const s = useSyncExternalStore(auth.subscribe, auth.get, auth.get);
-        return useMemo(
-          () => ({
-            isLoading: s.status === 'checking',
-            isAuthenticated: s.status === 'ready',
-            fetchAccessToken: auth.fetchAccessToken,
-          }),
-          [s],
-        );
-      },
-    [auth],
-  );
+  const useHomeAuth = useMemo(() => {
+    // The server refused the token: check it again, which shows the gate that asks for a new one. One function
+    // for the connection, so the provider does not sign in again each time the state is set.
+    const signedOut = () => void auth.check();
+    return function useHomeAuth() {
+      const s = useSyncExternalStore(auth.subscribe, auth.get, auth.get);
+      return useMemo(
+        () => ({
+          isLoading: s.status === 'checking',
+          isAuthenticated: s.status === 'ready',
+          fetchAccessToken: auth.fetchAccessToken,
+          signedOut,
+        }),
+        [s],
+      );
+    };
+  }, [auth]);
   if (state.status !== 'ready') return <HomeGate home={home} auth={auth} env={env} registry={registry} />;
   return (
     <ConvexProviderWithAuth client={client} useAuth={useHomeAuth}>

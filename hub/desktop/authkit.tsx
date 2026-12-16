@@ -312,6 +312,11 @@ const localAuth = {
 const hostedBase = {
   ...base,
   getAccessToken: ({ forceRefreshToken = false }: { forceRefreshToken?: boolean } = {}) => hostedToken(forceRefreshToken),
+  /** The core refused a token fetched afresh: the session has ended, so the page goes to the core's sign-in. */
+  expire: () => {
+    access = null;
+    publish(null);
+  },
   signIn: () => window.location.assign('/auth/sign-in'),
   signOut: hostedSignOut,
 };
