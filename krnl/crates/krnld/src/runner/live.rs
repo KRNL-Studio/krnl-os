@@ -34,10 +34,10 @@ const RENEW_BEFORE_MS: f64 = 120_000.0;
 /// The live socket.
 enum Socket {
     /// Over the network: a hosted KRNL OS (wss), or this computer's when it has no socket of its own.
-    /// Boxed, as TLS makes it far larger than the other.
+    /// Both are boxed: a websocket stream is a few hundred bytes, TLS makes one far larger.
     Net(Box<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>),
     /// The KRNL OS app's core, through its own socket (`crate::core_socket`).
-    Core(tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>),
+    Core(Box<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>>),
 }
 
 impl Socket {
@@ -47,7 +47,7 @@ impl Socket {
             None => Socket::Net(Box::new(tokio_tungstenite::connect_async(url).await?.0)),
             Some(path) => {
                 let io = crate::core_socket::connect(path).await?;
-                Socket::Core(tokio_tungstenite::client_async(url, io).await?.0)
+                Socket::Core(Box::new(tokio_tungstenite::client_async(url, io).await?.0))
             }
         })
     }
