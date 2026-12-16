@@ -148,10 +148,7 @@ export const olderQuestions = <T extends Waiting>(items: T[]): T[] => items.filt
 export const olderLine = (n: number) => `${n} older ${n === 1 ? 'question' : 'questions'} in Inbox`;
 
 // A name can end with a session and punctuation. A slash or a dot inside a word belongs to the question.
-const NAME_END = /^(?:#[a-z0-9]{4,40})?(?:[,:;]|[.!?]*(?=\s|$))/iu;
-/** A handle that names nobody here: name characters, maybe a device after an "@" and a session after a "#", then a
- *  space or the end. Anything else ("@types/react", "@2pm,") is part of what was said, and stays. */
-const UNKNOWN = /^@[\p{L}\p{N}_-]+(?:@[\p{L}\p{N}_.-]*[\p{L}\p{N}_-])?(?:#[a-z0-9]{4,40})?(?=\s|$)/iu;
+const NAME_END = /^(?:#[a-z0-9]{4,40})?(?:[,:;，：；、。！？،؛؟۔।]|[.!?]*(?=\s|$))/iu;
 
 /**
  * What an agent asked, in its own words. A question's preview is the message as written, so it opens with whoever it
@@ -165,19 +162,13 @@ export function questionText(item: Waiting, names: string[]): string {
   while (text.startsWith('@')) {
     const lower = text.slice(1).toLowerCase();
     const name = known.find((k) => lower.startsWith(k.toLowerCase()));
-    if (name) {
-      const rest = text.slice(name.length + 1);
-      // In "@Verify Owner's call" the name belongs to the sentence.
-      if (/^['’]\p{L}/u.test(rest)) return text.slice(1);
-      const end = NAME_END.exec(rest);
-      if (end) {
-        text = rest.slice(end[0].length).trimStart();
-        continue;
-      }
-    }
-    const handle = UNKNOWN.exec(text);
-    if (!handle) break;
-    text = text.slice(handle[0].length).trimStart();
+    if (!name) break;
+    const rest = text.slice(name.length + 1);
+    // In "@Verify Owner's call" the name belongs to the sentence.
+    if (/^['’]\p{L}/u.test(rest)) return text.slice(1);
+    const end = NAME_END.exec(rest);
+    if (!end) break;
+    text = rest.slice(end[0].length).trimStart();
   }
   return /[\p{L}\p{N}]/u.test(text) ? text : item.n.title;
 }

@@ -164,11 +164,28 @@ describe('the questions that wait on you', () => {
     expect(questionText(q('Should @Bea book it?'), ['Bea'])).toBe('Should @Bea book it?');
   });
 
-  test('a leading @ that names nobody here now goes as one word, and a name must end where the handle does', () => {
-    // Someone renamed or removed since the question was asked, or a handle that only starts with a member's name.
-    expect(questionText(q('@Beatrice can you?'), ['Bea'])).toBe('can you?');
-    expect(questionText(q('@Bea_bot can you?'), ['Bea'])).toBe('can you?');
-    expect(questionText(q('@someone is the venue booked?'), [])).toBe('is the venue booked?');
+  test.each([
+    '@media print or screen?',
+    '@2pm or 4pm?',
+    '@Maya Singh, time?',
+    '@Beatrice can you?',
+    '@Bea_bot can you?',
+    '@someone is the venue booked?',
+    '@claude-code@old-mac.local#7f3a is it done?',
+    '@Zoë can you?',
+  ])('keeps an uncertain leading handle in %s', (words) => {
+    expect(questionText(q(words), ['Bea', 'claude-code'])).toBe(words);
+    expect(questionText(q(`@Bea: ${words}`), ['Bea'])).toBe(words);
+  });
+
+  test('whole known names can end with punctuation from other scripts', () => {
+    expect(questionText(q('@李明，几点？'), ['李明'])).toBe('几点？');
+    expect(questionText(q('@雪：明日？'), ['雪'])).toBe('明日？');
+    expect(questionText(q('@سارة، متى؟'), ['سارة'])).toBe('متى؟');
+    expect(questionText(q('@Zoë、@李明。Which venue?'), ['Zoë', '李明'])).toBe('Which venue?');
+  });
+
+  test('a whole known name can include a session or a space', () => {
     // A session mention: the agent's name, then its session after a #.
     expect(questionText(q('@claude-code#7f3a is it done?'), ['claude-code'])).toBe('is it done?');
     expect(questionText(q('@VERIFY OWNER which one?'), ['Verify Owner'])).toBe('which one?');
@@ -181,9 +198,6 @@ describe('the questions that wait on you', () => {
     expect(questionText(q('@types/react 19 breaks the build: pin to 18?'), ['Verify Owner'])).toBe('@types/react 19 breaks the build: pin to 18?');
     expect(questionText(q('@2pm, or later?'), [])).toBe('@2pm, or later?');
     expect(questionText(q('@scope/pkg'), [])).toBe('@scope/pkg');
-    // A whole handle that names nobody here, with its device and session, still goes.
-    expect(questionText(q('@claude-code@old-mac.local#7f3a is it done?'), [])).toBe('is it done?');
-    expect(questionText(q('@Zoë can you?'), [])).toBe('can you?');
   });
 
   test('a package keeps its scope even when a member has the same name', () => {
@@ -195,7 +209,7 @@ describe('the questions that wait on you', () => {
 
   test('punctuation in the first word after a mention stays with the word', () => {
     expect(questionText(q('@Bea: .env or .env.local?'), ['Bea'])).toBe('.env or .env.local?');
-    expect(questionText(q('@Someone !important here?'), [])).toBe('!important here?');
+    expect(questionText(q('@Someone !important here?'), ['Someone'])).toBe('!important here?');
   });
 
   test('a name followed by punctuation still ends there, and a name the sentence uses keeps its words', () => {
