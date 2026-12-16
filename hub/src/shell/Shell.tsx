@@ -60,6 +60,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Button } from '@/components/ui/button';
 import { MenuSheet, tidyMenu, useMenuAsSheet, type MenuItemSpec } from '@/components/ui/context-menu';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { Hint, ShortcutKeys } from '@/components/Hint';
 import { CrumbMark } from '@/components/ui/breadcrumb';
 import { Loading, PageLoading, RouteHeader } from './Loading';
@@ -457,17 +458,50 @@ function WorkspaceTile({ name, className }: { name: string; className?: string }
  * The workspace menu (spec 4.2): the workspaces, with a check on this one; in the desktop window, the homes (this
  * machine's, then each remote home with its host icon), in place of a separate home switcher; "Create a
  * workspace"; and, hosted only, "Join with a code" and "Invite people".
+ *
+ * On a phone it opens as a bottom sheet of 52 px rows, as the account menu does: it opens from the navigation sheet,
+ * where a popup's 28 px rows were too small to touch. The desktop window keeps the popup at any width, for the homes
+ * and their workspaces it lists.
  */
-function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
+export function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
   const mine = useQuery(api.workspaces.mine) ?? [];
   const navigate = useNavigate();
   const local = useLocality() === 'local';
   const homes = useHomeChoices();
   const { invite } = useShellActions();
   const [open, setOpen] = useState(false);
+  const [sheet, setSheet] = useState(false);
+  const asSheet = useIsMobile() && !homes;
+  const move = isAdmin(data) && canMove();
+  const items: MenuItemSpec[] = tidyMenu([
+    { group: 'Workspaces' },
+    ...mine.map((w) => ({
+      id: `workspace:${w._id}`,
+      label: w.name,
+      checked: w._id === data.workspace._id,
+      onSelect: () => void navigate(`/w/${w._id}/inbox`),
+    })),
+    { id: 'create', label: 'Create a workspace', icon: Plus, onSelect: () => void navigate('/welcome') },
+    ...(move
+      ? [{ id: 'move', label: 'Move this workspace to…', icon: ArrowRightLeft, onSelect: () => void navigate(`/w/${data.workspace._id}/settings#move`) }]
+      : []),
+    ...(local
+      ? []
+      : [
+          { separator: true } as const,
+          { id: 'join', label: 'Join with a code', icon: KeyRound, onSelect: () => void navigate('/join') },
+          ...(isAdmin(data) ? [{ id: 'invite', label: 'Invite people', icon: UserPlus, onSelect: invite }] : []),
+        ]),
+  ]);
   return (
     <>
-      <DropdownMenu open={open} onOpenChange={setOpen}>
+      <DropdownMenu
+        open={open}
+        onOpenChange={(v) => {
+          if (v && asSheet) return setSheet(true);
+          setOpen(v);
+        }}
+      >
         <DropdownMenuTrigger
           render={
             <Button
@@ -495,7 +529,7 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
             <DropdownMenuItem onClick={() => navigate('/welcome')}>
               <Plus aria-hidden /> Create a workspace
             </DropdownMenuItem>
-            {isAdmin(data) && canMove() && (
+            {move && (
               <DropdownMenuItem onClick={() => navigate(`/w/${data.workspace._id}/settings#move`)}>
                 <ArrowRightLeft aria-hidden /> Move this workspace to…
               </DropdownMenuItem>
@@ -524,6 +558,7 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
           )}
         </DropdownMenuContent>
       </DropdownMenu>
+      {asSheet && <MenuSheet title="Workspaces" items={items} open={sheet} onOpenChange={setSheet} />}
       {homes?.dialogs}
     </>
   );

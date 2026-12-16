@@ -22,7 +22,7 @@ vi.mock('../src/backend/react', () => ({
 const signOut = vi.fn();
 vi.mock('../src/auth', () => ({ useAuth: () => ({ signOut, user: null }) }));
 
-const { AppSidebar, UserRow } = await import('../src/shell/Shell');
+const { AppSidebar, UserRow, WorkspaceSwitcher } = await import('../src/shell/Shell');
 const { ThemeProvider } = await import('../src/lib/theme');
 const { SidebarProvider } = await import('../src/components/ui/sidebar');
 const { HomesContext } = await import('../src/homes/context');
@@ -208,6 +208,26 @@ describe('the sidebar', () => {
       expect(groups).toEqual([
         { name: 'Theme', rows: ['System', 'Light', 'Dark'] },
         { name: 'Texture', rows: ['None', 'Dither', 'Grain'] },
+      ]);
+    } finally {
+      window.matchMedia = real;
+    }
+  });
+
+  test('on a phone the workspace menu opens as a bottom sheet too, not a popup of 28 px rows', async () => {
+    const real = window.matchMedia;
+    window.matchMedia = ((q: string) => Object.defineProperty(real.call(window, q), 'matches', { value: true })) as typeof window.matchMedia;
+    try {
+      const w = workspace();
+      await render(h(ThemeProvider, null, h(WorkspaceContext, { value: w }, h(WorkspaceSwitcher, { data: w }))));
+      await open(/^Workspace:/);
+      const sheet = document.querySelector('[data-slot="menu-sheet"]');
+      expect(sheet).not.toBeNull();
+      expect(document.querySelector('[data-slot="dropdown-menu-content"]')).toBeNull();
+      expect([...sheet!.querySelectorAll('[role^="menuitem"]')].map((r) => r.textContent?.trim())).toEqual([
+        'Create a workspace',
+        'Join with a code',
+        'Invite people',
       ]);
     } finally {
       window.matchMedia = real;
