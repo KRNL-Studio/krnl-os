@@ -1964,6 +1964,7 @@ fn burn_tracker_v4_preserves_edited_pages_and_repaired_bindings() {
                 let page = get();
                 let mut mine = page["spec"].clone();
                 mine["description"] = json!("Our figures");
+                mine["embeddable"]["blockIds"][1] = json!("our_balance");
                 let gauge = mine.pointer_mut(path).unwrap();
                 gauge["id"] = json!("our_balance");
                 gauge["bindings"]["cashInBank"]["value"] = json!(amount);

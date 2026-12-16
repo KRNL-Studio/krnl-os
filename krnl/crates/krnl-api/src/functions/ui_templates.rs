@@ -26,8 +26,7 @@
 //! conflict, and nothing is written. A widget still exactly as the earlier version shipped it takes the new
 //! version's markup; one a person has changed keeps theirs.
 //!
-//! A value a person set on a page (a widget binding or a card's cap) is kept the same way: the pages take the new
-//! version's specs, but a value that is no longer as the earlier version shipped it stays as the person set it.
+//! The burn tracker patches the stored spec. It keeps edits and asks before using an old sample balance.
 //!
 //! Built in: `burn-tracker@v1` (ui_templates/burn_tracker_v1.json, as first shipped), `burn-tracker@v2`
 //! (ui_templates/burn_tracker_v2.json, as shipped), `burn-tracker@v3` (ui_templates/burn_tracker_v3.json, as
@@ -1752,7 +1751,7 @@ fn upgradable(
 
 /// A built-in template's later version over an install of an earlier one: that install, upgraded in place.
 /// Every database, property, widget and page keeps its id, its rows and its name; what the new version adds is
-/// added; the pages take the new specs; the record on every page becomes the new version's. A property the new
+/// added. The record on every page becomes the new version's. A property the new
 /// version has with another type than the database's is a conflict, and nothing is written.
 ///
 /// Properties are matched in two passes, each property of the database taken at most once: first by the
@@ -1948,7 +1947,7 @@ fn upgrade(
         saved.push(json!({ "slug": base, "id": id }));
     }
 
-    // Pages: the earlier install's, in order, given the new specs; any more made.
+    // Patch the stored burn tracker. Any additional pages use the new specs.
     let earlier_pages: Vec<String> = ids(from, "pages").filter_map(Value::as_str).map(str::to_owned).collect();
     let mut page_ids = vec![];
     for (i, p) in list(bundle, "pages", MAX_PAGES, true)?.iter().enumerate() {
