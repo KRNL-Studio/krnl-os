@@ -741,14 +741,19 @@ const OPS = {
 /* Ids are written into markup unescaped (data-k, data-c, element ids, CSS
    selectors), and board.json and history.jsonl can be written by an agent or any
    editor. Every id that arrives from disk is forced into [A-Za-z0-9_-] first.
-   The rewrite is deterministic, so references between cards and arrows agree. */
+   The rewrite is deterministic, so references between cards and arrows agree.
+   An id that is not a string (a number, a list, an object) becomes one, so it
+   cannot turn into text later in a template. */
 const ID_OK = /^[A-Za-z0-9_-]{1,64}$/;
+const isIdKey = k => k === 'id' || k.endsWith('Id');
 function safeIds(x) {
   if (Array.isArray(x)) { for (const v of x) safeIds(v); return x; }
   if (!x || typeof x !== 'object') return x;
   for (const k of Object.keys(x)) {
     const v = x[k];
-    if (typeof v === 'string' && (k === 'id' || k.endsWith('Id')) && !ID_OK.test(v)) {
+    if (isIdKey(k) && v != null && typeof v !== 'string') {
+      x[k] = typeof v === 'number' && Number.isFinite(v) ? String(v).replace(/[^A-Za-z0-9_-]/g, '_') : '_';
+    } else if (typeof v === 'string' && isIdKey(k) && !ID_OK.test(v)) {
       x[k] = (v.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64)) || '_';
     } else if (v && typeof v === 'object') safeIds(v);
   }
@@ -761,7 +766,9 @@ function safeIds(x) {
    tag) would add styles or markup to every viewer's canvas. Every place and size from
    disk or from another person is forced to a finite number first. A missing one stays
    missing: cards with no place are laid out on open. A text field's `marks` is not a
-   place: its `h` is the text's print (a string), so the walk leaves it alone. */
+   place: its `h` is the text's print (a string), so the walk leaves it alone.
+   A card's width and height are objects ({ mode, value }); a part's (a widget's
+   height) is a bare number. Either way a size that is not a number is made one. */
 const PLACE_KEYS = new Set(['x', 'y', 'w', 'h']);
 const NOT_PLACES = new Set(['marks']);
 const SIZE_KEYS = new Set(['width', 'height']);
@@ -773,9 +780,10 @@ function safePlaces(x) {
     const v = x[k];
     if (NOT_PLACES.has(k)) continue;
     if (PLACE_KEYS.has(k) && v != null) x[k] = place(v);
-    else if (SIZE_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v) && v.value != null) {
-      v.value = place(v.value);
-    } else if (v && typeof v === 'object') safePlaces(v);
+    else if (SIZE_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v)) {
+      if (v.value != null) v.value = place(v.value);
+    } else if (SIZE_KEYS.has(k) && v != null) x[k] = place(v);
+    else if (v && typeof v === 'object') safePlaces(v);
   }
   return x;
 }
@@ -1846,7 +1854,7 @@ function cardHTML(c, nested = false, placed = !nested) {
 
   const style = [
     placed ? `left:${place(c.x)}px` : '', placed ? `top:${place(c.y)}px` : '',
-    `--fill:var(${FILLS[c.chrome.fill] || FILLS.white})`,
+    `--fill:var(${Object.hasOwn(FILLS, c.chrome.fill) ? FILLS[c.chrome.fill] : FILLS.white})`,
     c.width.mode === 'fixed' ? `width:${place(c.width.value)}px` : 'width:max-content;max-width:760px',
     c.height.mode === 'fixed' ? `height:${place(c.height.value)}px` : '',
   ].filter(Boolean).join(';');
@@ -3029,8 +3037,8 @@ function renderArrows(preview) {
     if (route.html === undefined || route.on !== on || route.label !== a.label) {
       const pts = route.pts, q = pts[pts.length - 1], cls = on ? ' on' : '';
       const mid = pts[Math.floor(pts.length / 2)];
-      route.html = `<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${a.id}"/>`
-                 + `<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${a.id}"/>`
+      route.html = `<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${attrEsc(a.id)}"/>`
+                 + `<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${attrEsc(a.id)}"/>`
                  + (a.label ? `<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>` : '');
       route.on = on; route.label = a.label;
     }
@@ -3776,7 +3784,7 @@ function selectionPanel() {
     <h3>Widget</h3>
     <button class="b wide" data-act="newWidget">${k.file ? 'Replace HTML' : 'Create starter HTML'}</button>
     <div class="field" style="margin-top:8px"><label>Height</label><div class="grow">
-      <input class="num" data-widgeth aria-label="Widget height in pixels" value="${k.height || 260}"></div></div>
+      <input class="num" data-widgeth aria-label="Widget height in pixels" value="${Number(k.height) || 260}"></div></div>
   </div>` : ''}
 
   <div class="sec row">

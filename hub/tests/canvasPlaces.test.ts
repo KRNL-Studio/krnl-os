@@ -88,3 +88,44 @@ describe('card places and sizes from disk or another person', () => {
     expect(board.cards[1].y).toBeUndefined();
   });
 });
+
+describe("a part's size and every id, from disk or another person", () => {
+  const HTML = '"><b id=pwn>x</b>';
+
+  test("a widget's height that is not a number is made one, in a board and in a patch", () => {
+    const board = safeStored({
+      cards: [{ id: 'c1', x: 0, y: 0, components: [{ id: 'w1', kind: 'widget', height: HTML, width: [HTML] }] }],
+    });
+    const [widget] = board.cards[0].components;
+    expect(widget.height).toBe(0);
+    expect(widget.width).toBe(0);
+    const op = safeStored({ type: 'patchComponent', cardId: 'c1', cmpId: 'w1', patch: { height: HTML } });
+    expect(op.patch.height).toBe(0);
+    const add = safeStored({ type: 'addComponent', cardId: 'c1', component: { id: 'w1', kind: 'widget', height: '300' } });
+    expect(add.component.height).toBe(0);
+  });
+
+  test("a widget's height that is a number is kept", () => {
+    const op = safeStored({ type: 'patchComponent', cardId: 'c1', cmpId: 'w1', patch: { height: 420 } });
+    expect(op.patch.height).toBe(420);
+  });
+
+  test('an id that is not a string becomes a safe one', () => {
+    const board = safeStored({
+      arrows: [{ id: [HTML], from: { cardId: { x: HTML } }, to: { cardId: 7 } }],
+      cards: [{ id: 'c1', parentId: null, components: [{ id: true, kind: 'text' }] }],
+    });
+    const [arrow] = board.arrows;
+    expect(arrow.id).toBe('_');
+    expect(arrow.from.cardId).toBe('_');
+    expect(arrow.to.cardId).toBe('7');
+    expect(board.cards[0].parentId).toBeNull();
+    expect(board.cards[0].components[0].id).toBe('_');
+    expect(JSON.stringify(board)).not.toContain('pwn');
+  });
+
+  test('ids written straight into markup are escaped where they are written', () => {
+    // An arrow's id once went into its SVG unescaped. Nothing in a template may write an id raw.
+    expect(app).not.toMatch(/="\$\{[A-Za-z_.]*\.id\}"/);
+  });
+});
