@@ -21,6 +21,9 @@ import type { HomeVault } from '../vault';
 import { rememberDesktopPlace } from '@/lib/desktopNavigation';
 import { asDesktopWindow, fakeNative, MemoryStorage, type FakeNative } from './fakes';
 import { LocalHomeOnly } from '../LocalHomeOnly';
+import { chatDraftKey, writeChatDraft } from '@/chat/drafts';
+import { draftPrefix } from '@/issues/newIssueDraft';
+import { writeBackup } from '@/docs/saveState';
 import { removeLine } from '../removeLine';
 import { STATUS_CHECKS_AT_ONCE } from '../status';
 import { useSaveGuard, type GuardedEditor } from '../../docs/saveGuard';
@@ -433,10 +436,10 @@ describe('Manage homes', () => {
     const change = { label: 'Move', op: '{}', inv: '{}' };
     localStorage.setItem(queued, JSON.stringify([{ ...change, hid: 'h1' }, { ...change, hid: 'h2' }]));
     localStorage.setItem('atlas.canvas.outbox.b1', '[]');
-    // A board whose queue has emptied holds nothing unsent; two pages hold typing not yet saved on the server.
+    // A board whose queue has emptied holds nothing unsent; two accounts hold typing not yet saved on the server.
     localStorage.setItem(homeScopedKey('atlas.canvas.outbox.b2', vps.id), '[]');
-    localStorage.setItem(homeScopedKey('atlas.unsaved.d1', vps.id), '{"blocks":[],"savedAt":1}');
-    localStorage.setItem(homeScopedKey('me.atlas.native-doc-draft.v1.d2.s1', vps.id), '{}');
+    writeBackup('d1', [], vps.id);
+    localStorage.setItem(homeScopedKey('me.atlas.native-doc-draft.v1.d1.s1', vps.id), '{}');
     localStorage.setItem(homeScopedKey('me.atlas.native-doc-draft.v1.d1.s2', vps.id), '{}');
     render(<Switcher client={{} as ConvexReactClient} />);
     await click(document.querySelector('[data-testid="home-switcher"]'));
@@ -458,9 +461,8 @@ describe('Manage homes', () => {
     // home, and counts what is unsent.
     const said = [...document.querySelectorAll('[data-slot$="description"]')].map((d) => d.textContent ?? '').join(' ');
     expect(said).toMatch(
-      /This (Mac|computer) forgets the home and any saved token\. It deletes drafts for 2 pages, 2 unsent changes to 1 board and any unfinished exports\. The server and its workspaces stay\./,
+      /This (Mac|computer) forgets the home and any saved token\. It deletes 2 page drafts, 2 unsent changes to 1 board and any unfinished exports\. This covers every account of this home on this device\. The server and its workspaces stay\./,
     );
-    expect(said).not.toContain('this device');
     expect(said).not.toContain('add it again');
     await click([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Remove').slice(-1)[0]);
     await settle();
@@ -470,6 +472,26 @@ describe('Manage homes', () => {
     expect(registry.active().id).toBe('local');
     expect(localStorage.getItem(queued)).toBeNull();
     expect(localStorage.getItem('atlas.canvas.outbox.b1')).toBe('[]');
+  });
+
+  test('counts each account and each valid draft without reviving expired backups', () => {
+    const vps = registry.add({ name: 'Work VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    const now = Date.UTC(2026, 11, 12);
+    const chat = { text: 'draft', question: false, mentions: [], unsent: [] };
+    for (const member of ['one', 'two']) {
+      writeChatDraft(chatDraftKey(vps.id, member, 'channel'), chat, now);
+      localStorage.setItem(homeScopedKey(`${member}.atlas.native-doc-draft.v1.d1.s1`, vps.id), '{}');
+    }
+    writeChatDraft(chatDraftKey(vps.id, 'one', 'channel', 'thread'), chat, now);
+    writeChatDraft(chatDraftKey(vps.id, 'two', 'old'), chat, 1);
+    writeChatDraft(chatDraftKey('another', 'two', 'channel'), chat, now);
+    writeBackup('expired', [], vps.id, 1);
+    const prefix = draftPrefix(vps.id, 'workspace', 'one');
+    localStorage.setItem(prefix + 'fresh', JSON.stringify({ projectId: 'p', title: 'draft', savedAt: now }));
+    localStorage.setItem(prefix + 'old', JSON.stringify({ projectId: 'p', title: 'draft', savedAt: 1 }));
+    localStorage.setItem(prefix + 'blank', JSON.stringify({ projectId: 'p', title: ' ', savedAt: now }));
+    expect(removeLine(vps, localStorage, now)).toContain('2 page drafts, 3 chat drafts, 1 New issue draft');
+    expect(removeLine(vps, null, now)).toContain('and any other drafts');
   });
 
   test('a Cloud home has no token of its own and counts only its own changes', () => {
@@ -490,7 +512,7 @@ describe('Manage homes', () => {
     // The Local home's own drafts are not the removed home's.
     localStorage.setItem('atlas.unsaved.d1', '{"blocks":[],"savedAt":1}');
     expect(removeLine(vps)).toMatch(
-      /^This (Mac|computer) forgets the home and any saved token\. It deletes any drafts, unsent changes and unfinished exports for this home\. The server and its workspaces stay\.$/,
+      /^This (Mac|computer) forgets the home and any saved token\. It deletes any drafts, unsent changes and unfinished exports\. This covers every account of this home on this device\. The server and its workspaces stay\.$/,
     );
   });
 });
