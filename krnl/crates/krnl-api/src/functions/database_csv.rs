@@ -198,11 +198,26 @@ fn phone_like(v: &str) -> bool {
     phone_shaped(v) && (v.contains(['+', ' ', '(', ')']) || v.matches('-').count() >= 2)
 }
 
-/// TS: hub/shared/databaseCsv.ts PHONE_NAME: a column whose name says it holds phone numbers.
-static PHONE_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"(?i)(^|[^a-z0-9_])(phone|mobile|tel|telephone|whatsapp)([^a-z0-9_]|$)")
-        .expect("a valid pattern")
-});
+/// TS: hub/shared/databaseCsv.ts phoneName: whether a column's name has the word Phone, Mobile, Tel,
+/// Telephone or WhatsApp. A word ends at the name's ends, at any byte but an ASCII letter or digit, or where
+/// a lower-case letter meets a capital (`PhoneNumber`). Only ASCII letters change case: the TS walks UTF-16
+/// units and this walks bytes, and every non-ASCII unit or byte is a break in both.
+fn phone_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    let lower = name.to_ascii_lowercase();
+    let at = |i: usize| b.get(i).copied();
+    let word_byte = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let lower_then_capital =
+        |x: Option<u8>, y: Option<u8>| x.is_some_and(|x| x.is_ascii_lowercase()) && y.is_some_and(|y| y.is_ascii_uppercase());
+    ["phone", "mobile", "tel", "telephone", "whatsapp"].iter().any(|word| {
+        lower.match_indices(word).any(|(start, _)| {
+            let end = start + word.len();
+            let before = start.checked_sub(1).and_then(at);
+            (!word_byte(before) || lower_then_capital(before, at(start)))
+                && (!word_byte(at(end)) || lower_then_capital(at(end - 1), at(end)))
+        })
+    })
+}
 
 // TS: hub/shared/databaseCsv.ts inferredProperty, as databaseSheets.ts calls it: never a title.
 pub(super) fn inferred_property(name: &str, cells: &[&str], id: &str) -> Value {
@@ -215,8 +230,13 @@ pub(super) fn inferred_property(name: &str, cells: &[&str], id: &str) -> Value {
         "email"
     } else if all(&|v| ["true", "false", "yes", "no"].iter().any(|w| v.eq_ignore_ascii_case(w))) {
         "checkbox"
-    } else if !values.is_empty() && PHONE_NAME.is_match(name) && values.iter().all(|v| phone_shaped(v)) {
-        "phone"
+    } else if phone_name(name) {
+        // A column named for phone numbers is Phone or text, never a guess that could change a number.
+        if all(&phone_shaped) {
+            "phone"
+        } else {
+            "text"
+        }
     } else if let Some(settings) = number_column(&values) {
         number = Some(settings);
         "number"

@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import { readCsv, inferredProperty, csvValues } from '../shared/databaseCsv';
-import { parseCell, type Property } from '../shared/databases';
+import { displayValue, parseCell, type Property } from '../shared/databases';
 
 test('CSV inference and mapping preserve quoted fields, Indian numbers, dates and keys', () => {
   const csv = readCsv('Name,Quote,Email,Date\r\n"Acme, Ltd","₹1,25,000",lead@acme.test,2026-10-08\r\n');
@@ -101,11 +101,38 @@ test('an imported phone column keeps the value as it was written', () => {
   expect(csvValues(csv.records[0], properties)).toEqual({ p0: 'Ada', p1: '+44 20 7946 0958', p2: 1200.5 });
 });
 
-test('a column named for phone numbers keeps plain digits as text', () => {
-  expect(inferredProperty('Mobile', ['9876543210', '9123456780'], 'p').type).toBe('phone');
-  expect(inferredProperty('WhatsApp number', ['919876543210'], 'p').type).toBe('phone');
-  expect(inferredProperty('Amount', ['9876543210'], 'p').type).toBe('number');
-  expect(inferredProperty('Hotel', ['9876543210'], 'p').type).toBe('number');
+// The same table is in database_csv/tests.rs. A word in a name ends at an underscore or where a lower-case letter
+// meets a capital, so phone_number and PhoneNumber are phone names; Hotel and Telegram are not. Only ASCII letters
+// change case: the Rust side once folded the long s (ſ) into an s, so "whatſapp" was a phone name there only.
+test.each([
+  ['Mobile', ['9876543210', '9123456780'], 'phone'],
+  ['WhatsApp number', ['919876543210'], 'phone'],
+  ['phone_number', ['9876543210'], 'phone'],
+  ['PhoneNumber', ['9876543210'], 'phone'],
+  ['mobile_no', ['9876543210'], 'phone'],
+  ['homePhone', ['9876543210'], 'phone'],
+  ['TEL', ['9876543210'], 'phone'],
+  ['Téléphone', ['9876543210'], 'phone'],
+  ['Amount', ['9876543210'], 'number'],
+  ['Hotel', ['9876543210'], 'number'],
+  ['HOTEL', ['9876543210'], 'number'],
+  ['Telegram', ['9876543210'], 'number'],
+  ['whatſapp', ['9876543210'], 'number'],
+  ['電話', ['9876543210'], 'number'],
+])('a column named %j with %j reads plain digits as %s', (name, cells, type) => {
+  expect(inferredProperty(name, cells, 'p').type).toBe(type);
+});
+
+// A column named for phone numbers holds Phone values or text. One value that is not phone shaped used to let the
+// whole column fall through to Number, which drops a leading zero and a plus sign.
+test.each([
+  [['9876543210', '12'], 'text'],
+  [['9876543210', 'n/a'], 'text'],
+  [['12', '15'], 'text'],
+  [['+44 20 7946 0958', '9876543210'], 'phone'],
+])('a column named Phone with %j is %s, never a Number', (cells, type) => {
+  expect(inferredProperty('Phone', cells, 'p').type).toBe(type);
+  expect(inferredProperty('phone_number', cells, 'p').type).toBe(type);
 });
 
 test('a phone cell is stored without the spaces round it', () => {
@@ -117,4 +144,22 @@ test('a phone cell is stored without the spaces round it', () => {
   );
   expect(phone.type).toBe('phone');
   expect(csvValues(csv.records[0], [null, phone])).toEqual({ p1: '+44 20 7946 0958' });
+});
+
+// A Number keeps the value, 1200.5, and a currency format shows it with its sign and two decimals wherever a cell,
+// card or list shows it (presentValue hands a Number to displayValue). A column with no currency sign is plain.
+test('an imported currency column shows two decimals; a plain one shows the number', () => {
+  const csv = readCsv('Name,Budget,Plain\nAda,"$1,200.50","1,200.50"\nBo,$300,300\n');
+  const [, budget, plain] = csv.headers.map((name, i) =>
+    inferredProperty(
+      name,
+      csv.records.map((r) => r[i]),
+      `p${i}`,
+      i === 0,
+    ),
+  );
+  const values = csvValues(csv.records[0], [null, budget, plain]);
+  expect(values).toEqual({ p1: 1200.5, p2: 1200.5 });
+  expect(displayValue(values.p1, budget)).toBe('$1,200.50');
+  expect(displayValue(values.p2, plain)).toBe('1200.5');
 });

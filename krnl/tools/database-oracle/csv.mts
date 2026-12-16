@@ -64,12 +64,22 @@ for (let i = 0; i < count; i++) csvCase(random() < 0.5 ? loose() : shaped());
 const VALUES = ['a@example.com', 'b@x.co', 'a@b', '@x.y', 'a@@b.c', 'a b@c.d', 'true', 'FALSE', 'Yes', 'no', 'maybe', '25', '₹1,25,000',
   '$4.50', '50%', ' 7 000 ', '0x1F', '1e3', '+44 20 7946 0958', '020 7946 0958', '(020) 7946-0958', '007', '1,200.50', '1200.50',
   '₹ 500', '12,34,567', '1,5', '12.5%', '-3', '1234567890123456', '-', '$', '', '  ', 'Infinity', '2026-10-08', '2026-02-30', '2026-13-01', '2026-10-08T10:00',
-  '2026-10-08T10:00:00Z', '2026-10-08Tlater', '2026-10-08T ', 'https://example.com', 'http://x', 'ftp://x', 'Red', 'Green', 'Blue'];
+  '2026-10-08T10:00:00Z', '2026-10-08Tlater', '2026-10-08T ', 'https://example.com', 'http://x', 'ftp://x', 'Red', 'Green', 'Blue',
+  '-$4.50', '$ 4.50', '0.50%', '1,23,45,678', '3.14159265358979323', '0.1234567890123456', '9876543210', '919876543210',
+  '020-7946-0958', '$4', '4'];
+// A column's name decides whether plain digits are a phone number (phoneName in shared/databaseCsv.ts).
+const NAMES = ['Column', 'Phone', 'phone_number', 'PhoneNumber', 'mobile_no', 'Hotel', 'Telegram', 'whatſapp', 'Téléphone'];
 for (let i = 0; i < count / 3; i++) {
+  const name = pick(NAMES);
   const choices = Array.from({ length: 1 + upTo(4) }, () => pick(VALUES));
   const cells = Array.from({ length: upTo(25) }, () => pick(choices));
-  cases.push({ fn: 'inferredProperty', cells, ok: inferredProperty('Column', cells, 'p_sheet_x') });
+  cases.push({ fn: 'inferredProperty', name, cells, ok: inferredProperty(name, cells, 'p_sheet_x') });
 }
+// And each name with columns that sit on the number rule's edges, so every one is met whatever the seed picks.
+const EDGES = [['9876543210'], ['9876543210', '12'], ['020-7946-0958'], ['-$4.50', '$1,200'], ['$ 4.50'], ['0.50%', '12.5%'],
+  ['1,23,45,678'], ['3.14159265358979323'], ['0.1234567890123456'], ['$4', '4'], ['$4.50', '6', '$1,200.50']];
+for (const name of NAMES) for (const cells of EDGES)
+  cases.push({ fn: 'inferredProperty', name, cells, ok: inferredProperty(name, cells, 'p_sheet_x') });
 
 const destination = new URL('../../crates/krnl-api/src/functions/database_csv/cases.json', import.meta.url);
 // One case per line, so a change to the TS shows as a readable diff.

@@ -72,14 +72,35 @@ function numberColumn(values: string[]): Property['settings'] | null {
  * A phone number: digits with an optional leading +, spaces, dashes or brackets, 7 to 15 digits in all,
  * at most 30 characters (what a Phone value may hold). Shapes that read as something else stay out: a
  * plain run of digits, or one dash between two runs (a range such as 2023-2024, or 12-10-2026), is a
- * phone number only in a column whose name says so (Phone, Mobile, Tel, WhatsApp). Dates are tried first.
+ * phone number only in a column whose name says so (phoneName). Dates are tried first.
  */
 function phoneShaped(v: string) {
   const digits = v.replace(/[^0-9]/g, '').length;
   return v.length <= 30 && /^\+?[0-9(][0-9 ()-]*[0-9]$/.test(v) && digits >= 7 && digits <= 15;
 }
 const phoneLike = (v: string) => phoneShaped(v) && (/[+ ()]/.test(v) || (v.match(/-/g)?.length ?? 0) >= 2);
-const PHONE_NAME = /(^|[^a-z0-9_])(phone|mobile|tel|telephone|whatsapp)([^a-z0-9_]|$)/i;
+const PHONE_WORDS = ['phone', 'mobile', 'tel', 'telephone', 'whatsapp'];
+const lowerThenCapital = (a: string | undefined, b: string | undefined) => !!a && !!b && /[a-z]/.test(a) && /[A-Z]/.test(b);
+const asciiWordChar = (c: string | undefined) => !!c && /[A-Za-z0-9]/.test(c);
+/**
+ * Whether a column's name says it holds phone numbers: it has the word Phone, Mobile, Tel, Telephone or
+ * WhatsApp, in any case. A word ends at the name's ends, at any character but an ASCII letter or digit
+ * (so `phone_number` and `Mobile no.` count), or where a lower-case letter meets a capital (`PhoneNumber`,
+ * `homePhone`). Inside a word it does not count: `Hotel` and `Telegram` are not phone names. Only ASCII
+ * letters change case for the match, as database_csv.rs does it.
+ */
+export function phoneName(name: string) {
+  const lower = name.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return PHONE_WORDS.some((word) => {
+    for (let at = lower.indexOf(word); at >= 0; at = lower.indexOf(word, at + 1)) {
+      const end = at + word.length;
+      const starts = !asciiWordChar(name[at - 1]) || lowerThenCapital(name[at - 1], name[at]);
+      const ends = !asciiWordChar(name[end]) || lowerThenCapital(name[end - 1], name[end]);
+      if (starts && ends) return true;
+    }
+    return false;
+  });
+}
 export function inferredProperty(name: string, cells: string[], id: string, title = false): Property {
   const values = cells.map((v) => v.trim()).filter(Boolean);
   const unique = [...new Set(values)];
@@ -88,7 +109,9 @@ export function inferredProperty(name: string, cells: string[], id: string, titl
   if (title) type = 'title';
   else if (values.length && values.every((v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v))) type = 'email';
   else if (values.length && values.every((v) => /^(true|false|yes|no)$/i.test(v))) type = 'checkbox';
-  else if (values.length && PHONE_NAME.test(name) && values.every(phoneShaped)) type = 'phone';
+  // A column named for phone numbers is Phone or text, never a guess that could change a number: a Number
+  // drops a leading zero or a plus sign, and a date or a choice would read a value as something else.
+  else if (phoneName(name)) type = values.length && values.every(phoneShaped) ? 'phone' : 'text';
   else if ((settings = numberColumn(values))) type = 'number';
   else if (values.length && values.every((v) => /^\d{4}-\d{2}-\d{2}(T.*)?$/.test(v) && Number.isFinite(Date.parse(v))))
     type = 'date';
