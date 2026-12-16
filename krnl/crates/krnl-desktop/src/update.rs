@@ -18,7 +18,10 @@
 //! new version starts at the next launch, or at once if the person says so. A .deb goes through the
 //! system's package tool, which asks for an administrator's password, so it asks first. So does the
 //! Windows installer: it closes KRNL OS while it installs (`plugins.updater.windows.installMode` is
-//! passive: a progress bar and no questions) and opens it again after.
+//! passive: a progress bar and no questions) and opens it again after. The updater starts it and
+//! ends this process at once, so nothing after `install` runs on Windows: the hand-over is logged
+//! first. The connectors sidecar stops by itself once this process has gone (its input closes), and
+//! there is no krnld beside the app on Windows, so nothing the app started holds the install folder.
 //!
 //! Every outcome goes to the log as an `update:` line, which the release workflow's update test
 //! waits for (krnl/tools/smoke.mjs --expect).
@@ -84,6 +87,9 @@ async fn check(handle: &AppHandle) -> Result<bool> {
     }
     // On Windows this hands over to the installer and does not return: the app closes, and the
     // installer opens the new version once it is done.
+    if hands_over(tauri::utils::platform::bundle_type()) {
+        tracing::info!(target: "krnl::update", "update: {version} goes to the installer, which closes KRNL OS and opens it again");
+    }
     update.install(&bytes).with_context(|| format!("installing {version}"))?;
     tracing::info!(target: "krnl::update", "update: {version} installed; it starts with the next launch");
     if ask(handle, format!("KRNL OS {version} is installed. Restart now to use it?"), "Restart now").await {
@@ -95,10 +101,19 @@ async fn check(handle: &AppHandle) -> Result<bool> {
 /// What to ask before installing, for the packages that cannot replace themselves quietly.
 fn before_installing(bundle: Option<BundleType>, version: &str) -> Option<String> {
     match bundle? {
-        BundleType::Deb => Some(format!("KRNL OS {version} is out. Installing it needs your computer's password.")),
-        BundleType::Nsis => Some(format!("KRNL OS {version} is out. Installing it closes KRNL OS and opens it again.")),
+        BundleType::Deb | BundleType::Rpm => {
+            Some(format!("KRNL OS {version} is out. Installing it needs your computer's password."))
+        }
+        BundleType::Nsis | BundleType::Msi => {
+            Some(format!("KRNL OS {version} is out. Installing it closes KRNL OS and opens it again."))
+        }
         _ => None,
     }
+}
+
+/// Whether installing hands over to a Windows installer, which ends this process.
+fn hands_over(bundle: Option<BundleType>) -> bool {
+    matches!(bundle, Some(BundleType::Nsis | BundleType::Msi))
 }
 
 /// A question in a window of its own, answered with `yes` or Later. Never on the main thread.
@@ -117,12 +132,19 @@ mod tests {
 
     #[test]
     fn asks_first_only_where_installing_interrupts() {
-        let deb = before_installing(Some(BundleType::Deb), "0.2.0").unwrap();
-        assert!(deb.contains("0.2.0") && deb.contains("password"), "{deb}");
-        let windows = before_installing(Some(BundleType::Nsis), "0.2.0").unwrap();
-        assert!(windows.contains("0.2.0") && windows.contains("closes KRNL OS"), "{windows}");
-        for quiet in [Some(BundleType::AppImage), Some(BundleType::App), None] {
-            assert_eq!(before_installing(quiet, "0.2.0"), None);
+        for system in [BundleType::Deb, BundleType::Rpm] {
+            let asked = before_installing(Some(system), "0.2.0").unwrap();
+            assert!(asked.contains("0.2.0") && asked.contains("password"), "{asked}");
         }
+        for windows in [BundleType::Nsis, BundleType::Msi] {
+            let asked = before_installing(Some(windows.clone()), "0.2.0").unwrap();
+            assert!(asked.contains("0.2.0") && asked.contains("closes KRNL OS"), "{asked}");
+            assert!(hands_over(Some(windows)));
+        }
+        for quiet in [Some(BundleType::AppImage), Some(BundleType::App), None] {
+            assert_eq!(before_installing(quiet.clone(), "0.2.0"), None);
+            assert!(!hands_over(quiet));
+        }
+        assert!(!hands_over(Some(BundleType::Deb)));
     }
 }
