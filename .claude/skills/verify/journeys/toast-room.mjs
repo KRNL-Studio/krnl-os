@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 
 /* No toast covers a button in an open dialog (KOB-118). On a phone a dialog is a bottom sheet with its buttons at
-   the bottom, and toasts once lay over them. Settings > Room codes > New code > An agent, then Make agent invite
+   the bottom, and toasts once lay over them. Settings > Room codes > New code > An agent, then Create agent invite
    with no name raises an error toast while the dialog stays open. Its box must not overlap any button in the
    dialog. On a computer toasts stay bottom right. On a phone they sit bottom centre, risen above the whole sheet
    (spec 3.17). Run it with and without --phone. */
@@ -21,8 +21,9 @@ export default async ({ page, url, state, settle, shot }) => {
   await page.getByRole("button", { name: "New code" }).first().click();
   const dialog = page.getByRole("dialog");
   await dialog.waitFor();
-  await dialog.getByRole("tab", { name: "An agent" }).click();
-  const make = dialog.getByRole("button", { name: "Make agent invite" });
+  // A segmented control: its choices are radios.
+  await dialog.getByRole("radio", { name: "An agent" }).click();
+  const make = dialog.getByRole("button", { name: "Create agent invite" });
 
   // Twice, so two toasts stack: the room taken grows with them.
   for (let i = 0; i < 2; i++) {
@@ -56,7 +57,7 @@ export default async ({ page, url, state, settle, shot }) => {
         })),
     );
   assert.ok(
-    buttons.some((b) => b.name === "Make agent invite"),
+    buttons.some((b) => b.name === "Create agent invite"),
     "the dialog keeps its main button",
   );
   for (const t of toasts)
