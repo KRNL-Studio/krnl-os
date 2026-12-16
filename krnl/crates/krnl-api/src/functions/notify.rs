@@ -9,9 +9,9 @@ use krnl_store::{Doc, Order, Read, Write};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::fields;
+use super::{fields, str_of};
 use super::js::{js_slice, truthy};
-use super::session_route::{session_for, About};
+use super::session_route::{push_key_of, recorded_run, session_for, About};
 use crate::access::{held_runs, sealed_run};
 use crate::rpc::Ctx;
 
@@ -76,23 +76,44 @@ pub(crate) struct Notice {
     /// The session acting. One session of an agent may name another of the same agent; nothing else reaches yourself.
     #[serde(skip)]
     pub actor_session_id: Option<String>,
-    /// The run the actor wrote in (`acting_run`). Kept only on an item routed to a session, where
-    /// its starters decide whether the item may be pushed (session_route.rs, `may_push`).
+    /// The runs the actor may have written in (`acting_runs`). Never stored: `notify_routed` records one of them.
+    #[serde(skip)]
+    pub actor_runs: ActingRuns,
+    /// The run it records the actor wrote in (session_route.rs, `recorded_run`). Kept only on an item routed to a
+    /// session, where its starters decide whether the item may be pushed (session_route.rs, `may_push`). Set there
+    /// alone: a caller leaves it out and gives `actor_runs`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor_run_id: Option<String>,
 }
 
-/// The run an item `actor` writes counts as coming from, for push (session_route.rs, `may_push`): a run someone
-/// else started that is held on the actor's device first, as its process can call with the device key
-/// (docs/folders.md), then the run whose token the actor is calling with. TS: lib/access.ts actingRun
-pub(crate) fn acting_run(ctx: &Ctx, r: &Read, actor: &Doc) -> AppResult<Option<String>> {
+/// Every run an item may have been written in (`acting_runs`).
+#[derive(Clone, Debug)]
+pub(crate) enum ActingRuns {
+    /// The run whose token made the call first, then each run someone else started held on the device.
+    Known(Vec<Doc>),
+    /// The device holds more runs someone else started than can be read, so which wrote it cannot be told.
+    Unreadable,
+}
+
+impl Default for ActingRuns {
+    fn default() -> Self {
+        ActingRuns::Known(Vec::new())
+    }
+}
+
+/// Every run an item `actor` writes may have been written in, for push (session_route.rs, `recorded_run`): the run
+/// whose token the actor is calling with, then each run someone else started that is held on the actor's device,
+/// as its process can read the device key and its runs' tokens (docs/folders.md). TS: lib/access.ts actingRuns
+pub(crate) fn acting_runs(ctx: &Ctx, r: &Read, actor: &Doc) -> AppResult<ActingRuns> {
+    let sealed = sealed_run(ctx, actor);
+    let sealed_id = sealed.as_ref().and_then(|run| run.get("_id").cloned());
+    let mut runs: Vec<Doc> = sealed.into_iter().collect();
     let key_id = actor.get("agent").and_then(|a| a.get("keyId")).and_then(Value::as_str).filter(|k| !k.is_empty());
-    let held = match key_id.filter(|_| actor.get("kind") == Some(&json!("agent"))) {
-        Some(key_id) => held_runs(ctx, r, key_id)?.and_then(|runs| runs.first().cloned()),
-        None => None,
-    };
-    let run = held.or_else(|| sealed_run(ctx, actor));
-    Ok(run.and_then(|run| run.get("_id").and_then(Value::as_str).map(str::to_owned)))
+    if let Some(key_id) = key_id.filter(|_| actor.get("kind") == Some(&json!("agent"))) {
+        let Some(held) = held_runs(ctx, r, key_id)? else { return Ok(ActingRuns::Unreadable) };
+        runs.extend(held.iter().filter(|run| sealed_id.is_none() || run.get("_id") != sealed_id.as_ref()).cloned());
+    }
+    Ok(ActingRuns::Known(runs))
 }
 
 /// `notify`: drop something in member `to`'s inbox. Never notifies you about yourself, or an
@@ -122,7 +143,7 @@ pub(crate) fn notify_routed(
     {
         return Ok(());
     }
-    let session_id = match target.get("kind").and_then(Value::as_str) {
+    let mut session_id = match target.get("kind").and_then(Value::as_str) {
         Some("agent") => {
             if let Some(session) = resolved {
                 session
@@ -137,13 +158,24 @@ pub(crate) fn notify_routed(
         }
         _ => None,
     };
+    // An item a run wrote is pushed into a session only when everyone the run answers to may push (may_push). Of the
+    // runs it may have been written in, it records one that may not push (recorded_run). When those runs cannot all be
+    // read, it goes to no one session, so it is pushed nowhere.
+    let mut actor_run_id: Option<String> = None;
+    if session_id.is_some() && n.actor_id.is_some() {
+        match &n.actor_runs {
+            ActingRuns::Unreadable => session_id = None,
+            ActingRuns::Known(runs) => {
+                let key = push_key_of(w, &target)?;
+                actor_run_id = recorded_run(key.as_ref(), runs).map(|run| str_of(run, "_id").to_owned());
+            }
+        }
+    }
     // A sibling session that has gone: the agent would only be telling itself.
     if actor_is_to && session_id.is_none() {
         return Ok(());
     }
     let preview = n.preview.as_deref().filter(|p| !p.is_empty()).map(|p| js_slice(p, PREVIEW_MAX).to_string());
-    // An item a run wrote is pushed into a session only when everyone the run answers to may push (may_push).
-    let actor_run_id = if session_id.is_some() && n.actor_id.is_some() { n.actor_run_id.clone() } else { None };
     let mut doc =
         fields(serde_json::to_value(Notice { session_id, preview, actor_run_id, ..n }).map_err(anyhow::Error::from)?);
     doc.insert("recipientId".into(), json!(to));
@@ -237,7 +269,7 @@ mod tests {
             kind: "mention",
             actor_id: Some(x.rohit.clone()),
             session_id: session.map(str::to_string),
-            actor_run_id: Some("run-1".into()),
+            actor_runs: ActingRuns::Known(vec![fields(json!({ "_id": "run-1" }))]),
             ..Notice::default()
         };
         tell(&db, &x.agent, n(Some(&x.session)));

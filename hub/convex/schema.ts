@@ -1592,7 +1592,7 @@ export default defineSchema({
     runId: v.optional(v.id('runs')),
     // For an agent: the one session it is for (lib/sessionRoute.ts). Without one, every session of the agent sees it.
     sessionId: v.optional(v.id('liveSessions')),
-    // For an item routed to a session: the run the actor wrote in (lib/access.ts, actingRun), whose starters decide
+    // For an item routed to a session: the run it records the actor wrote in (lib/sessionRoute.ts, recordedRun), whose starters decide
     // whether it may be pushed into the session (lib/sessionRoute.ts, mayPush).
     actorRunId: v.optional(v.id('runs')),
     channelId: v.optional(v.id('channels')),

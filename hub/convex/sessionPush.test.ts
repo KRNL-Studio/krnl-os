@@ -174,7 +174,9 @@ async function withRuns() {
     };
     /** Ends the run, so the agent is free for the next. */
     const end = () => mac('run_update', { id: runId, status: 'done', release: claimed.release });
-    return Object.assign(call, { end, runId });
+    /** Ends the run but leaves the device held, as a runner does while something the run started is still going. */
+    const stop = () => mac('run_update', { id: runId, status: 'done' });
+    return Object.assign(call, { end, stop, runId });
   };
   const waiting = async () => (await w.a('session_waiting')).waiting.map((x: { preview: string }) => x.preview);
   return { ...w, codex, inRun, waiting, mac };
@@ -248,4 +250,67 @@ test("while a run someone else started is held on a device, the device's own key
   expect(await w.pushed(A)).toEqual([]);
   await w.mac('post', { channel: 'general', project: 'Push', text: '@claude-code@rog#7f3a the key again' });
   expect(await w.pushed(A)).toEqual(['@claude-code@rog#7f3a the key again']);
+});
+
+/** Two runs someone else started, held on the Mac at once: Priya's, whom the owner does not let push, and Carol's,
+ *  whom the owner does. `first` says whose run was claimed first. */
+async function twoHeld(first: 'priya' | 'carol') {
+  const w = await withRuns();
+  const { display } = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.ws });
+  const carol = await signIn(w.t, 'Carol');
+  await carol.mutation(api.rooms.enter, { code: display });
+  const carolId = (await w.owner.query(api.members.list, { workspaceId: w.ws })).find((m) => m.member.name === 'Carol')!.member._id;
+  const devices = await w.owner.query(api.runLimits.devices, { workspaceId: w.ws });
+  const macKey = devices.find((d) => d.keyId !== w.keyId)!;
+  await w.owner.mutation(api.runLimits.update, { keyId: macKey.keyId, settings: { ...macKey.settings!, allowed: [w.priyaId, carolId] } });
+  const rog = devices.find((d) => d.keyId === w.keyId)!.settings!;
+  await w.owner.mutation(api.runLimits.update, { keyId: w.keyId, settings: { ...rog, push: [carolId] } });
+  const order = first === 'priya' ? [w.priya, carol] : [carol, w.priya];
+  const one = await w.inRun(order[0]);
+  await one.stop();
+  const two = await w.inRun(order[1]);
+  const [priyas, carols] = first === 'priya' ? [one, two] : [two, one];
+  const say = (text: string) => ({ channel: 'general', project: 'Push', text: `@claude-code@rog#7f3a ${text}` });
+  return { ...w, priyas, carols, say };
+}
+
+for (const first of ['priya', 'carol'] as const) {
+  test(`with two runs someone else started held on a device (${first}'s first), the device's words stay unpushed when either is let go of`, async () => {
+    const w = await twoHeld(first);
+    // Made with the device key, which both runs' processes can read.
+    await w.mac('post', w.say('from the device key'));
+    // Made with Carol's run's token, which Priya's run's process can read too.
+    await w.carols('post', w.say('from the token of a run that may push'));
+    expect(await w.pushed(A)).toEqual([]);
+    expect(await w.waiting()).toEqual([]);
+    // Priya's run is let go of first: what was written while it was held still counts as possibly hers.
+    await w.priyas.end();
+    expect(await w.pushed(A)).toEqual([]);
+    expect(await w.waiting()).toEqual([]);
+    await w.carols.end();
+    expect(await w.pushed(A)).toEqual([]);
+    // Both still wait in the session's inbox.
+    expect((await w.a('checkin')).waiting.map((x: any) => x.for)).toEqual(['this session', 'this session']);
+  });
+}
+
+test("a run of someone the owner lets push, held beside another such run, still pushes", async () => {
+  const w = await twoHeld('priya');
+  await w.priyas.end();
+  await w.carols('post', w.say('my branch is ready'));
+  expect(await w.pushed(A)).toEqual(['@claude-code@rog#7f3a my branch is ready']);
+});
+
+test('a run that answers to no one pushes nothing', async () => {
+  const w = await withRuns();
+  const owners = await w.inRun(w.owner);
+  await owners.end();
+  await w.t.run(async (ctx) => {
+    await ctx.db.patch('runs', owners.runId, { accountableStarterIds: [] });
+    const session = (await ctx.db.query('liveSessions').take(10)).find((s) => s.cliSessionId === A)!;
+    await ctx.db.insert('notifications', {
+      workspaceId: w.ws, recipientId: w.agentId, sessionId: session._id, kind: 'mention', actorId: w.codex, actorRunId: owners.runId, title: 'codex@mac', preview: 'from no one',
+    });
+  });
+  expect(await w.pushed(A)).toEqual([]);
 });

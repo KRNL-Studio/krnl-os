@@ -1,7 +1,7 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
-import { actingRun } from './access';
-import { sessionFor } from './sessionRoute';
+import { actingRuns } from './access';
+import { pushKeyOf, recordedRun, sessionFor } from './sessionRoute';
 
 type Kind = Doc<'notifications'>['kind'];
 
@@ -54,12 +54,16 @@ export async function notify(
   const target = await ctx.db.get('members', to);
   // An archived agent hears nothing until it is restored, however it was reached: a mention, an assignment or a thread.
   if (!target || target.removed || target.archivedAt || target.workspaceId !== n.workspaceId) return;
-  const sessionId = target.kind === 'agent' ? (resolved ? resolved.sessionId : await sessionFor(ctx, target._id, n)) : undefined;
+  let sessionId = target.kind === 'agent' ? (resolved ? resolved.sessionId : await sessionFor(ctx, target._id, n)) : undefined;
+  // An item a run wrote is pushed into a session only when everyone the run answers to may push (mayPush). Of the
+  // runs it may have been written in, it records one that may not push (recordedRun). When those runs cannot all be
+  // read, it goes to no one session, so it is pushed nowhere.
+  const actor = sessionId && n.actorId ? await ctx.db.get('members', n.actorId) : null;
+  const runs = actor ? await actingRuns(ctx, actor) : [];
+  if (!runs) sessionId = undefined;
+  const actorRun = sessionId && runs?.length ? recordedRun(await pushKeyOf(ctx, target), runs) : undefined;
   // A sibling session that has gone: the agent would only be telling itself.
   if (n.actorId === to && !sessionId) return;
-  // An item a run wrote is pushed into a session only when everyone the run answers to may push (mayPush).
-  const actor = sessionId && n.actorId ? await ctx.db.get('members', n.actorId) : null;
-  const actorRun = actor ? await actingRun(ctx, actor) : null;
   await ctx.db.insert('notifications', {
     recipientId: to,
     ...item,

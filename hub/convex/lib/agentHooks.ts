@@ -1,6 +1,6 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
-import { access, actingRun, atLeast, foldersOf, lets, permsFor, sealedRun } from './access';
+import { access, actingRuns, atLeast, foldersOf, lets, permsFor, sealedRun } from './access';
 import { BULK_MAX } from '../../shared/bulk';
 import { mentionIds, plain } from './mentions';
 import { comesBefore, orderOf, summon } from '../runs';
@@ -8,7 +8,7 @@ import { notify } from './notify';
 import { noteReply } from './threads';
 import { takeVisible } from './scan';
 import { deviceFor } from './runPolicy';
-import { mayPush } from './sessionRoute';
+import { mayPush, recordedRun } from './sessionRoute';
 import { RESUME_QUIET_MS } from './sessions';
 
 /** An agent was mentioned or given an issue. Put it to work:
@@ -54,7 +54,7 @@ export async function onAgentAddressed(
     const device = s && s.agentId === a.agent._id ? await deviceFor(ctx, a.agent) : null;
     // Issue comments already resolved the claim session with the inbox's liveness window.
     const there = a.comment !== undefined || (!!s && s.endedAt === undefined && Date.now() - s.lastSeenAt < RESUME_QUIET_MS);
-    if (there && s && device && (a.comment === undefined || s.keyId === device.key._id) && (await mayPush(ctx, device.key, { actorId: a.by._id, actorRunId: (await actingRun(ctx, a.by))?._id }))) return;
+    if (there && s && device && (a.comment === undefined || s.keyId === device.key._id) && (await pushesHere(ctx, device.key, a.by))) return;
   }
 
   const runsOn = a.agent.agent?.hostId ?? a.agent._id;
@@ -154,6 +154,13 @@ const JOINED_MAX = 40_000;
 
 /** This agent's runs waiting or going in a conversation: about one of these issues (as its first or another of a
  *  batch), or in this thread. Read by index, newest first, so however many other runs the agent has, none is missed. */
+/** Whether what `by` writes now may be pushed into the sessions on `key` (mayPush), counted as written in the run it
+ *  would record (lib/sessionRoute.ts, recordedRun). Not when the runs it may have been written in cannot be read. */
+async function pushesHere(ctx: MutationCtx, key: Doc<'apiKeys'>, by: Doc<'members'>) {
+  const runs = await actingRuns(ctx, by);
+  return !!runs && (await mayPush(ctx, key, { actorId: by._id, actorRunId: runs.length ? recordedRun(key, runs)._id : undefined }));
+}
+
 async function conversationRuns(
   ctx: MutationCtx,
   agentId: Id<'members'>,

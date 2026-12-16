@@ -16,12 +16,12 @@ use super::chat::note_reply;
 use super::doc_content::shared_workspace;
 use super::issue_bulk::BULK_MAX;
 use super::js::{js_len, js_number, js_number_text, js_space, js_trim, truthy};
-use super::notify::{acting_run, notify, Notice};
+use super::notify::{acting_runs, notify, ActingRuns, Notice};
 use super::people::mention_ids;
 use super::prosemirror::take_rows;
 use super::runs::{anyone, comes_before, id, order_of, summon, text, SummonArgs};
 use super::scan::take_visible;
-use super::session_route::{held_starters_may_push, may_push_from};
+use super::session_route::{held_starters_may_push, may_push_from, recorded_run};
 use super::sessions::RESUME_QUIET_MS;
 use super::{fields, now_ms, str_of};
 use crate::access::{access, device_for, folders_of, lets, perms_for, unique, viewer_for, Feature, Level, Place};
@@ -99,8 +99,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
                     a.comment.is_some() || (!s.contains_key("endedAt") && now_ms() - last_seen < RESUME_QUIET_MS);
                 if there
                     && (a.comment.is_none() || s.get("keyId") == device.key.get("_id"))
-                    && may_push_from(w, &device.key, Some(id(by)), [acting_run(ctx, w, by)?.as_deref(), None])?
-                    && held_starters_may_push(ctx, w, &device.key, Some(id(by)))?
+                    && pushes_here(ctx, w, &device.key, by)?
                 {
                     return Ok(false);
                 }
@@ -392,6 +391,15 @@ pub(crate) fn on_agent_given_issues(ctx: &Ctx, w: &Write, agent: &Doc, by: &Doc,
 /// Files the issues of a new batch run under it, besides its first, so the next mention of one finds it. A batch
 /// never joins another run, so a run covers at most the issues of one bulk change.
 // TS: hub/convex/lib/agentHooks.ts:212
+/// Whether what `by` writes now may be pushed into the sessions on `key` (`may_push`), counted as written in the run
+/// it would record (session_route.rs, `recorded_run`). Not when the runs it may have been written in cannot be read.
+/// TS: lib/agentHooks.ts pushesHere
+fn pushes_here(ctx: &Ctx, w: &Write, key: &Doc, by: &Doc) -> AppResult<bool> {
+    let ActingRuns::Known(runs) = acting_runs(ctx, w, by)? else { return Ok(false) };
+    let run = recorded_run(Some(key), &runs).map(|run| str_of(run, "_id"));
+    Ok(may_push_from(w, key, Some(id(by)), [run, None])? && held_starters_may_push(ctx, w, key, Some(id(by)))?)
+}
+
 fn cover(w: &Write, run_id: &str, batch: &[Doc]) -> AppResult<()> {
     let run = w.get(Table::Runs, run_id)?.expect("the run summon made exists");
     for issue in batch {

@@ -136,7 +136,7 @@ pub(crate) fn may_push_from(r: &Read, key: &Doc, actor_id: Option<&str>, runs: [
     let Some(actor_id) = given(actor_id) else { return Ok(false) };
     for run_id in runs.into_iter().filter_map(given) {
         let Some(run) = r.get(Table::Runs, run_id)? else { return Ok(false) };
-        if !answers_to(&run).iter().all(|id| pushes(key, id)) {
+        if !run_pushes(key, &run) {
             return Ok(false);
         }
     }
@@ -152,6 +152,39 @@ pub(crate) fn may_push_from(r: &Read, key: &Doc, actor_id: Option<&str>, runs: [
         None => None,
     };
     Ok(actor_key.is_some_and(|k| !truthy(k.get("invited")) && k.get("createdBy") == key.get("createdBy")))
+}
+
+/// Whether what a run wrote may be pushed into the sessions on `key`: it answers to someone, and everyone it
+/// answers to may push. A run that names no one answers to no one who may. TS: lib/sessionRoute.ts runPushes
+fn run_pushes(key: &Doc, run: &Doc) -> bool {
+    let people: Vec<String> = answers_to(run).into_iter().filter(|id| !id.is_empty()).collect();
+    !people.is_empty() && people.iter().all(|id| pushes(key, id))
+}
+
+/// Of the runs an item may have been written in (notify.rs, `acting_runs`), the one it records for push into the
+/// sessions on `key`: one whose people may not all push, when there is one, so that the check at push time can only
+/// err towards refusing, whichever of them wrote it and whichever is let go of first. Otherwise the run whose token
+/// made the call, which comes first. TS: lib/sessionRoute.ts recordedRun
+pub(crate) fn recorded_run<'a>(key: Option<&Doc>, runs: &'a [Doc]) -> Option<&'a Doc> {
+    key.and_then(|key| runs.iter().find(|run| !run_pushes(key, run))).or_else(|| runs.first())
+}
+
+/// The device key whose sessions an agent's items are pushed into: the key of the device agent it is, or runs on.
+/// TS: lib/sessionRoute.ts pushKeyOf
+pub(crate) fn push_key_of(r: &Read, agent: &Doc) -> AppResult<Option<Doc>> {
+    let host_id = given(agent.get("agent").and_then(|g| g.get("hostId")).and_then(Value::as_str));
+    let host = match host_id {
+        Some(host_id) => r.get(Table::Members, host_id)?,
+        None => Some(agent.clone()),
+    };
+    let key_id = host
+        .as_ref()
+        .filter(|h| h.get("kind") == Some(&json!("agent")))
+        .and_then(|h| given(h.get("agent").and_then(|g| g.get("keyId")).and_then(Value::as_str)).map(str::to_owned));
+    match key_id {
+        Some(key_id) => r.get(Table::ApiKeys, &key_id),
+        None => Ok(None),
+    }
 }
 
 /// The people a run answers to: its accountable starters, or for a run from before they were kept,

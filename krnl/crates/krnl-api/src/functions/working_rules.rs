@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::args::{args, id_arg, optional};
 use super::claims::CLAIM_LAPSE_MS;
 use super::js::{js_len, js_number_text, js_trim, truthy};
-use super::notify::{notify, Notice};
+use super::notify::{acting_runs, notify, Notice};
 use super::prosemirror::unique_row;
 use super::reviews::{clean_review_rules, review_defaults};
 use super::{fields, now_ms, str_of, Functions, Run};
@@ -242,6 +242,7 @@ fn tell_sessions(
                     workspace_id: workspace.into(),
                     kind: "rules",
                     actor_id: Some(str_of(me, "_id").into()),
+                    actor_runs: acting_runs(ctx, w, me)?,
                     title: format!("Working rules for {where_} changed (revision {})", js_number_text(revision)),
                     preview: Some(format!(
                         "{} changed them. Check in to read them: checkin returns the current rules.",
