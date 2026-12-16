@@ -205,18 +205,32 @@ test('one click opens the picker in an unfocused database block', async (t) => {
   await expect(page.getByRole('textbox', { name: 'Find a database' })).toBeFocused();
 });
 
-test('at phone width list properties show names and can scroll sideways', async (t) => {
+// A narrow list row names its first two set values on a second line; it no longer scrolls sideways (listFields.ts).
+// The rows' own line is looked for inside the Rows list, as the wide list's label row has the same class.
+test('at phone width a list row names its first two set values and never scrolls sideways', async (t) => {
   const page = await openToolbar(t, 390, 'properties');
-  const properties = page.locator('.db-list-properties');
-  await expect(properties.getByText('City', { exact: true })).toBeVisible();
-  await expect(properties.getByText('Venue', { exact: true })).toBeVisible();
-  await expect(properties.getByText('Two halls', { exact: true })).toBeVisible();
-  await expect(properties.getByText('Notes', { exact: true })).not.toBeInViewport({ ratio: 1 });
-  await properties.hover();
-  await page.mouse.wheel(400, 0);
-  // Not 1: the scroller's edge can fall a fraction of a pixel inside the last name.
-  await expect(properties.getByText('Notes', { exact: true })).toBeInViewport({ ratio: 0.99 });
+  const line = page.locator('[aria-label="Rows"] .db-list-properties');
+  await expect(line.getByText('Venue', { exact: true })).toBeVisible();
+  await expect(line.getByText('Two halls', { exact: true })).toBeVisible();
+  await expect(line.getByText('Notes', { exact: true })).toBeVisible();
+  await expect(line.getByText('Bring chairs', { exact: true })).toBeInViewport();
+  // City and Contact are empty, so they are left out, and the labels row is only for a wide list.
+  await expect(line.getByText('City', { exact: true })).toHaveCount(0);
+  await expect(page.locator('.db-list-head')).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});
+
+test('a wide list labels its columns once, and each value sits under its label', async (t) => {
+  const page = await openToolbar(t, 1100, 'properties');
+  const labels = page.locator('.db-list-head .db-list-properties > span');
+  const values = page.locator('[aria-label="Rows"] .db-list-properties > .db-fields');
+  await expect(labels).toHaveText(['City', 'Contact', 'Venue', 'Notes']);
+  await expect(values).toHaveCount(4);
+  for (let i = 0; i < 4; i++) {
+    const [label, value] = [await labels.nth(i).boundingBox(), await values.nth(i).boundingBox()];
+    expect(Math.abs(label.x - value.x)).toBeLessThan(1);
+  }
+  await expect(values.nth(2)).toContainText('Two halls');
 });
 
 test('both device run limit checkboxes extend their tap targets past the visible squares', async (t) => {
