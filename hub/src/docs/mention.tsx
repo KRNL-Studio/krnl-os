@@ -23,6 +23,7 @@ import { Avatar } from '@/shell/Avatar';
 import { isFormCandidate } from '@/lib/members';
 import { WorkspaceContext } from '@/shell/workspace';
 import { composing } from '@/lib/keys';
+import { hitPreview } from '@/knowledge/document';
 import type { DocumentEditor } from './databaseBlock';
 
 /** A mention in the page: the member's name now, or what they were called when named if this reader
@@ -252,8 +253,8 @@ function MenuOf({
           onClick={() => onItemClick?.(item)}
           item={{
             title: item.page.title.trim() || 'Untitled',
-            // A page with no text yet has its title as its snippet: said once is enough.
-            subtext: item.page.snippet && item.page.snippet !== item.page.title ? short(item.page.snippet) : undefined,
+            // The title is said once: a snippet that repeats it shows only what follows (F11).
+            subtext: short(hitPreview(item.page.title, item.page.snippet)) || undefined,
             icon: <FileText size={18} />,
           }}
         />,

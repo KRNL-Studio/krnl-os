@@ -42,7 +42,7 @@ import { ItemsBar, type Picked } from '@/components/ItemsBar';
 import { templates, type DocType } from '@/knowledge/templates';
 import { DocStatusTag } from '@/knowledge/DocBadges';
 import { useKnowledgeView, type KnowledgeView } from '@/knowledge/view';
-import { documentUrl, type KnowledgeHit, type KnowledgePage } from '@/knowledge/document';
+import { documentUrl, hitPreview, type KnowledgeHit, type KnowledgePage } from '@/knowledge/document';
 import { useImportDocument } from '@/knowledge/ImportDocument';
 import { FIELD, NO_FOLDER, STATUS_OPTIONS, TYPE_OPTIONS, keepRow, knowledgeArgs, narrows, type KnowledgeArgs } from '@/knowledge/filters';
 import { ItemIcon, type ItemKind, KEEP_STATUS, LEAD, Meta, TRAIL, Updated, copyLink, databaseUrl, placeOf } from '@/knowledge/rows';
@@ -357,7 +357,7 @@ function SearchResults({ workspaceId, projectId, q, projects, folders }: { works
               lead={[<ItemIcon key="i" kind={HIT_KIND[hit.type] ?? 'doc'} />]}
               title={hit.title || 'Untitled'}
               meta={[HIT_LABEL[hit.type] ?? hit.type, place].filter(Boolean).join(' · ')}
-              secondary={hit.snippet}
+              secondary={hitPreview(hit.title, hit.snippet) || undefined}
             />
           );
         })}
