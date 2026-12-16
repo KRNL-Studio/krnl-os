@@ -6332,6 +6332,13 @@ async function boot() {
   });
   Bridge.on('media', (map) => { Store.setMedia(map); pendingReflow = true; Atlas.emit(); });
   Bridge.on('command', (cmd) => { if (typeof cmd === 'string' && Object.hasOwn(MENU, cmd)) MENU[cmd](); });
+  /* One of the board's keys, pressed while the keyboard was on the page around the board (its name field had
+     just been left, say). It does what it does here (boardKeys.ts in the hub). */
+  Bridge.on('key', (k) => {
+    if (!onBoard() || Present.on || !k || typeof k.key !== 'string') return;
+    const bound = bindingFor({ key: k.key, code: String(k.code ?? ''), shiftKey: !!k.shiftKey, metaKey: false, ctrlKey: false, altKey: false });
+    if (bound && !bound.mod) runCommand(bound.cmd);
+  });
   Bridge.on('template', (tpl) => MENU.insertTemplate(tpl));
   Bridge.on('readonly', setReadonly);
   Bridge.on('people', (list) => {
