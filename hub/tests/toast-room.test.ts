@@ -286,6 +286,14 @@ describe('AppToaster on a phone', () => {
     expect(style('--toast-bottom')).toBe('72px');
   });
 
+  test('they rise above the bulk bar, 52 px tall at the foot of the screen', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    boxAt({ 'data-toast-clear': '', 'data-slot': 'selection-bar' }, 844 - 8 - 52, 52);
+    toast('Changed 3 issues');
+    await shown('Changed 3 issues');
+    expect(style('--toast-bottom')).toBe(`${8 + 52 + 8}px`);
+  });
+
   test('they rise above a dialog, which is a bottom sheet, and the sheet leaves them room at the top', async () => {
     await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
     boxAt({ 'data-slot': 'dialog-content' }, 500, 344);
@@ -391,6 +399,8 @@ test('the composers and the footers of dialogs and sheets keep toasts clear', ()
     'src/components/ui/dialog.tsx',
     'src/components/ui/alert-dialog.tsx',
     'src/components/ui/sheet.tsx',
+    // The bulk bar: "Changed 3 issues" with Undo landed on its actions at the foot of a phone.
+    'src/components/SelectionBar.tsx',
   ]) {
     expect(readFileSync(resolve(import.meta.dirname, '..', file), 'utf8'), file).toContain('data-toast-clear');
   }
