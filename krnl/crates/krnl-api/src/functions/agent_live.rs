@@ -193,9 +193,7 @@ fn session_push(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         .eq("doneAt", Value::Null)
         .gt("_creationTime", js_number(since));
     let walk = r.walk(&range, Order::Asc, None)?;
-    let rows = take_visible(walk, &viewer_for(&me), 20, 500, |n| {
-        Ok(ac.sees_notice(n)? && may_push(r, &key, n.get("actorId").and_then(Value::as_str))?)
-    })?;
+    let rows = take_visible(walk, &viewer_for(&me), 20, 500, |n| Ok(ac.sees_notice(n)? && may_push(ctx, r, &key, n)?))?;
     let out = rows
         .into_iter()
         .map(|row| {
