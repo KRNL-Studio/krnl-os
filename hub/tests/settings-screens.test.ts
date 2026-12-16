@@ -128,7 +128,10 @@ test('an export says where it is and how far along', () => {
     waiting: false,
   };
   expect(percent(p)).toBe(35);
-  expect(describeExport(p)).toBe('Table 6 of 10, 1,200 rows so far');
+  expect(describeExport(p)).toBe('Table 6 of 10 · 1,200 rows so far');
+  // Never a comma after the table count, which read as one number: "Table 9 of 42, 265 rows" as 42,265.
+  expect(describeExport({ ...p, tableIndex: 8, tables: 42, rows: 265 })).toBe('Table 9 of 42 · 265 rows so far');
+  expect(describeExport({ ...p, rows: 1 })).toBe('Table 6 of 10 · 1 row so far');
   expect(percent({ ...p, phase: 'files', files: 4, filesDone: 2 })).toBe(83);
   expect(percent({ ...p, phase: 'done' })).toBe(100);
   expect(describeExport({ ...p, waiting: true })).toMatch(/pause/);
