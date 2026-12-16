@@ -7,6 +7,7 @@
    not available, and the page offers it nowhere. Nothing here reaches KRNL Cloud until the person chooses it:
    KRNL Cloud is one of the hosts in the add dialog, and only once it is chosen is its dashboard asked whether
    it answers (`cloudAnswers`), so the sign-in is never a button that can only fail. */
+import { isMac } from '@/lib/keys';
 import { nativeError, type NativeBridge } from './native';
 import { deviceName } from './invite';
 import { testConnection } from './probe';
@@ -189,5 +190,5 @@ export function whereDeleted(hostType: HostType | undefined): string {
   if (hostType === 'cloud')
     return ' This deletes it on KRNL Cloud, where this home runs. To end its plan and billing, use the KRNL Cloud dashboard.';
   if (hostType && hostType !== 'local') return ' This deletes it on the server this home runs on.';
-  return ' This deletes it from this computer only. Workspaces on servers are not touched.';
+  return ` This deletes it from ${isMac ? 'this Mac' : 'this computer'} only. Workspaces on servers are not touched.`;
 }

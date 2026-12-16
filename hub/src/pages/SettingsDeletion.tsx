@@ -21,7 +21,7 @@ import {
 import { useWorkspace } from '@/shell/workspace';
 import { CancelWorkspaceDeletion } from '@/shell/ClosingBanner';
 import { errorText } from '@/lib/errors';
-import { composing } from '@/lib/keys';
+import { composing, isMac } from '@/lib/keys';
 import { deletionDay } from '../../shared/deletion';
 import { useAuth } from '@/auth';
 import localProfile from './localProfileConfirm.txt?raw';
@@ -81,7 +81,7 @@ export function DeleteWorkspace() {
       ? 'Deletes it on KRNL Cloud'
       : hostType && hostType !== 'local'
         ? 'Deletes it on the server this home runs on'
-        : 'Deletes it from this computer only';
+        : `Deletes it from ${isMac ? 'this Mac' : 'this computer'} only`;
   if (w.me.kind !== 'human' || w.me.role !== 'owner') return null;
   if (deletion)
     return (
@@ -107,8 +107,10 @@ export function DeleteWorkspace() {
         title={`Delete ${name}?`}
         description={
           <>
-            For 14 days it stays read-only: nothing new is written, device keys and invite codes stop, and any owner can
-            cancel. Then every message, issue, page, board, file and run in it is deleted.{!native && ` ${BACKUPS}`}
+            {hostType === 'local'
+              ? 'For 14 days it stays read-only: nothing new is written, its device keys stop, and you can cancel.'
+              : 'For 14 days it stays read-only: nothing new is written, device keys and invite codes stop, and any owner can cancel.'}{' '}
+            Then every message, issue, page, board, file and run in it is deleted.{!native && ` ${BACKUPS}`}
             {native && whereDeleted(hostType)}
           </>
         }

@@ -437,7 +437,7 @@ async fn the_invite_page_says_what_to_do_and_holds_no_script() {
     let res = crate::storage_s3::read_whole(res, 1024 * 1024).await.unwrap();
     let page = String::from_utf8(res.body).unwrap();
     assert_eq!(res.status, 200);
-    assert!(page.contains("Add remote home") && !page.contains("<script"), "{page}");
+    assert!(page.contains("Add a remote home") && !page.contains("<script"), "{page}");
     core.stop().await;
 }
 

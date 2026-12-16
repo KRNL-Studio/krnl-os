@@ -38,7 +38,7 @@ import { activeHomeClient, fetchOn } from '@/homes/active';
 import { HOME_BEARER } from '@/homes/transport';
 
 /*
- * Settings, Move: move this computer's home to a server it is signed in to, or bring it back (krnl-api moves.rs).
+ * Settings, Move: move this computer's home to a server it has added, or bring it back (krnl-api moves.rs).
  * The desktop app runs the move. Only its window shows this, and only where the open home's core answers
  * /api/admin/move for its admin. In a browser, on an older core or for someone else, nothing is drawn.
  */
@@ -398,7 +398,7 @@ export function MoveDialog({
         {lost && (
           <p className="text-base" role="alert">
             KRNL OS has not heard how the move stands for about a minute. It may still be running. You can close this
-            and open Move workspace again to see where it got to.
+            and open Move this home again to see where it got to.
           </p>
         )}
 
