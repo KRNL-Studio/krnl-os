@@ -7,6 +7,7 @@ import type { FunctionArgs } from 'convex/server';
 import type { api } from '../../convex/_generated/api';
 import { authPost, type User } from './api';
 import { forgetExports } from '../export/staging';
+import { forgetChatDrafts } from '../chat/drafts';
 
 export type { User };
 
@@ -141,6 +142,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       token.current = null;
       setState({ isLoading: false, user: null });
+      // Signing out on purpose leaves no half-written chat message on the device. A session that runs out keeps them.
+      forgetChatDrafts();
       await forgetExports();
       window.location.assign('/');
     }

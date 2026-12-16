@@ -23,7 +23,7 @@ vi.mock('../src/attachments/useUploads', () => ({
 vi.mock('../src/attachments/AttachUI', () => ({ AttachButton: () => null, UploadTray: () => null }));
 
 const { Composer } = await import('../src/chat/Composer');
-const { chatDraftKey, channelDrafts, clearChatDraft, readChatDraft, writeChatDraft } = await import('../src/chat/drafts');
+const { chatDraftKey, channelDrafts, clearChatDraft, forgetChatDrafts, readChatDraft, writeChatDraft } = await import('../src/chat/drafts');
 
 const DAY = 24 * 60 * 60 * 1000;
 let root: Root;
@@ -197,6 +197,227 @@ describe('the chat box keeps its draft', () => {
     };
     expect(() => writeChatDraft(design, { text: 'Kept on screen', question: false, mentions: [], unsent: [] }, Date.now(), full)).not.toThrow();
     expect(readChatDraft(design, Date.now(), null)).toBeNull();
+  });
+
+  test('full storage drops the older draft rather than keep it, so a sent message never comes back', () => {
+    // A draft kept before the storage filled up.
+    const kept = new Map([[design, JSON.stringify({ text: 'Booked the hall', question: false, mentions: [], unsent: [], savedAt: Date.now() })]]);
+    const full = {
+      getItem: (k: string) => kept.get(k) ?? null,
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+      removeItem: (k: string) => void kept.delete(k),
+      key: () => null,
+      length: 0,
+    };
+    expect(readChatDraft(design, Date.now(), full)?.text).toBe('Booked the hall');
+    // The message is sent: the box now holds the message on its way, which cannot be written.
+    const sending = { id: 's1', text: 'Booked the hall', question: false, mentions: [], sending: true as const };
+    writeChatDraft(design, { text: '', question: false, mentions: [], unsent: [sending] }, Date.now(), full);
+    expect(readChatDraft(design, Date.now(), full)).toBeNull();
+  });
+
+  test('a box in a page whose storage is full shows an empty box after a send and a reload', async () => {
+    await open(design);
+    await type('Booked the hall');
+    const proto = Object.getPrototypeOf(localStorage) as Storage;
+    const setItem = vi.spyOn(proto, 'setItem').mockImplementation(() => {
+      throw new Error('QuotaExceededError');
+    });
+    try {
+      await enter();
+      await reload(design);
+      expect(area().value).toBe('');
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
+  test('opening a box writes nothing, so it does not restart the 30 days', async () => {
+    const savedAt = Date.now() - 20 * DAY;
+    const raw = JSON.stringify({ text: 'From three weeks ago', question: false, mentions: [], unsent: [], savedAt });
+    localStorage.setItem(design, raw);
+    await open(design);
+    expect(area().value).toBe('From three weeks ago');
+    expect(localStorage.getItem(design)).toBe(raw);
+  });
+
+  test('signing out on purpose forgets every chat draft on this device, and nothing else', () => {
+    const now = Date.now();
+    const d = { text: 'Half written', question: false, mentions: [], unsent: [] };
+    writeChatDraft(chatDraftKey('local', 'me1', 'c1'), d, now);
+    writeChatDraft(chatDraftKey('local', 'me1', 'c1', 't1'), d, now);
+    writeChatDraft(chatDraftKey('studio', 'me2', 'c2'), d, now);
+    localStorage.setItem('atlas.unsaved.doc.d1', 'a page draft');
+    localStorage.setItem('krnl.home.studio:atlas.theme', 'dark');
+    forgetChatDrafts();
+    expect(Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).sort()).toEqual([
+      'atlas.unsaved.doc.d1',
+      'krnl.home.studio:atlas.theme',
+    ]);
+  });
+});
+
+/**
+ * Two tabs on one channel. Each tab is a box of its own on the same storage. A browser tells a tab about another tab's
+ * write with a `storage` event; here `tell()` sends that event for the draft as it is now, to both boxes, the way the
+ * other tab would get it (the tab that wrote it takes back only what it already holds).
+ */
+describe('two tabs on one channel', () => {
+  const design = 'atlas.unsaved.chat.me1.c-design';
+  type Tab = Awaited<ReturnType<typeof openTab>>;
+  const tabs: Tab[] = [];
+  afterEach(async () => {
+    for (const t of tabs.splice(0)) await t.close();
+  });
+
+  async function openTab(onSend: (body: string) => Promise<unknown> = async () => {}, feed?: { newest: number; mine: { body: string; at: number }[] }) {
+    const host = document.body.appendChild(document.createElement('div'));
+    let root = createRoot(host);
+    const props = { placeholder: 'Message #design', draft: design, onSend, feed };
+    await act(async () => root.render(createElement(Composer, props)));
+    const box = () => host.querySelector('textarea')!;
+    const tab = {
+      box,
+      text: () => box().value,
+      notSent: () => [...host.querySelectorAll('[aria-label="Messages not sent"] li')].map((li) => li.textContent),
+      type: (value: string) =>
+        act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box(), value);
+          box().setSelectionRange(value.length, value.length);
+          box().dispatchEvent(new Event('input', { bubbles: true }));
+        }),
+      enter: () => act(async () => void box().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))),
+      /** The feed loads, or changes. */
+      feed: (next: typeof feed) => act(async () => root.render(createElement(Composer, { ...props, feed: next }))),
+      /** The page goes (a reload, a crash, a closed tab). */
+      unmount: () => act(async () => root.unmount()),
+      /** The page comes back. */
+      reopen: async (next = feed) => {
+        root = createRoot(host);
+        await act(async () => root.render(createElement(Composer, { ...props, feed: next })));
+      },
+      close: async () => {
+        await act(async () => root.unmount());
+        host.remove();
+      },
+    };
+    tabs.push(tab);
+    return tab;
+  }
+  const tell = () =>
+    act(async () => void window.dispatchEvent(new StorageEvent('storage', { key: design, newValue: localStorage.getItem(design) })));
+  /** A send whose answer waits until the test lets it go. */
+  const held = () => {
+    const sends: { body: string; land: () => void; fail: () => void }[] = [];
+    const onSend = (body: string) =>
+      new Promise<void>((resolve, reject) => sends.push({ body, land: resolve, fail: () => reject(new Error('offline')) }));
+    return { sends, onSend };
+  };
+
+  test('a tab shows what the other tab types', async () => {
+    const a = await openTab();
+    const b = await openTab();
+    await a.type('Half a thought');
+    await tell();
+    expect(b.text()).toBe('Half a thought');
+    expect(a.text()).toBe('Half a thought');
+  });
+
+  test('a copy shown in another tab empties when the first tab sends it, so it cannot be sent twice', async () => {
+    const a = held();
+    localStorage.setItem(design, JSON.stringify({ text: 'Booked the hall', question: false, mentions: [], unsent: [], savedAt: Date.now() }));
+    const first = await openTab(a.onSend);
+    const second = await openTab();
+    expect(second.text()).toBe('Booked the hall');
+    await first.enter();
+    await tell();
+    expect(second.text()).toBe('');
+    // Another tab's message on its way is not offered as not sent.
+    expect(second.notSent()).toEqual([]);
+    a.sends[0].land();
+    await act(async () => {});
+    await tell();
+    expect(localStorage.getItem(design)).toBeNull();
+    expect(second.text()).toBe('');
+  });
+
+  test("a send that lands takes out only itself: typing in the other tab since stays", async () => {
+    const b = held();
+    const first = await openTab();
+    const second = await openTab(b.onSend);
+    await second.type('bar');
+    await tell();
+    await second.enter();
+    await tell();
+    expect(first.text()).toBe('');
+    expect(first.notSent()).toEqual([]);
+    // While "bar" is on its way, the person types in the first tab.
+    await first.type('foo');
+    await tell();
+    expect(second.text()).toBe('foo');
+    b.sends[0].land();
+    await act(async () => {});
+    expect(readChatDraft(design)).toMatchObject({ text: 'foo', unsent: [] });
+    await tell();
+    expect(first.text()).toBe('foo');
+    // A reload finds the typing, not the sent message.
+    await first.unmount();
+    await first.reopen();
+    expect(first.text()).toBe('foo');
+    expect(first.notSent()).toEqual([]);
+  });
+
+  test("a send that fails after its tab closed shows as not sent in the other tab", async () => {
+    const a = held();
+    const first = await openTab(a.onSend);
+    const second = await openTab();
+    await first.type('Booked the hall');
+    await tell();
+    await first.enter();
+    await tell();
+    await first.unmount();
+    await act(async () => a.sends[0].fail());
+    await tell();
+    expect(second.notSent()).toEqual([expect.stringContaining('Not sent: Booked the hall')]);
+  });
+
+  test('a message on its way when the page went shows as not sent, until the feed shows it was sent', async () => {
+    const a = held();
+    // The feed's newest message is at 1000 (the server's clock) when it is sent.
+    const tab = await openTab(a.onSend, { newest: 1000, mine: [] });
+    await tab.type('Booked the hall');
+    await tab.enter();
+    await tab.unmount();
+    // The page comes back before its feed has loaded: nothing can tell yet whether it was sent.
+    await tab.reopen(undefined);
+    expect(tab.notSent()).toEqual([expect.stringContaining('Not sent: Booked the hall')]);
+    // The feed loads. The same words from me, but from before the send: that is another message.
+    await tab.feed({ newest: 1000, mine: [{ body: 'Booked the hall', at: 900 }] });
+    expect(tab.notSent()).toHaveLength(1);
+    // A later message of mine with those words: it was sent after all.
+    await tab.feed({ newest: 1200, mine: [{ body: 'Booked the hall', at: 1200 }, { body: 'Booked the hall', at: 900 }] });
+    expect(tab.notSent()).toEqual([]);
+    expect(localStorage.getItem(design)).toBeNull();
+  });
+
+  test('a message set aside keeps its mentions, and matches the sent body with them written in', async () => {
+    const asha = { id: 'kd7asha00000000001', name: 'Asha', start: 0, end: 5 };
+    localStorage.setItem(
+      design,
+      JSON.stringify({
+        text: '',
+        question: false,
+        mentions: [],
+        unsent: [{ id: 's1', text: '@Asha can you book it?', question: false, mentions: [asha], after: 10, sending: true }],
+        savedAt: Date.now(),
+      }),
+    );
+    const tab = await openTab(undefined, { newest: 10, mine: [] });
+    expect(tab.notSent()).toHaveLength(1);
+    await tab.feed({ newest: 20, mine: [{ body: '<@kd7asha00000000001> can you book it?', at: 20 }] });
+    expect(tab.notSent()).toEqual([]);
   });
 });
 

@@ -11,7 +11,7 @@ import { cn } from '@/lib/utils';
 import { isFormCandidate } from '@/lib/members';
 import { useNoRun, useRunAvailability } from '@/agents/useRunAvailability';
 import { encodeMentions, mentionedIds, shiftMentions, type Mention } from './mentionText';
-import { landedChatDraft, readChatDraft, writeChatDraft, type Unsent } from './drafts';
+import { alreadySent, failedChatDraft, landedChatDraft, newSendId, parseChatDraft, readChatDraft, settled, writeChatDraft, type Aside, type ChatDraft, type Mine, type Unsent } from './drafts';
 import { NO_ONE_MENTIONED } from './feed';
 import { agentDevice, agentOwnName, matchMentions, type Candidate } from './mentionPicker';
 import { agentsToConfirm, skipAgents, skippedAgents } from './confirmAgents';
@@ -24,6 +24,13 @@ import { useAttachLimits, useFileDrop, useUploads } from '@/attachments/useUploa
 import type { FileArg } from '@/attachments/files';
 
 export type ComposerHandle = { focus: () => void; setText: (s: string) => void };
+
+/** What a chat box holds: its text, and the messages set aside (shown) or another tab is sending (not shown). */
+type Box = { text: string; question: boolean; mentions: Mention[]; unsent: Aside[]; away: Aside[] };
+
+/** The draft a box would keep, as text: what it shows, what it is sending, and what other tabs are sending. */
+const asKept = (b: Box, flying: Aside[]) =>
+  JSON.stringify({ text: b.text, question: b.question, mentions: b.mentions, unsent: [...b.unsent, ...flying, ...b.away] });
 
 /** Everyone who can be @mentioned or assigned in this workspace: not a database form's identity. */
 export function useMentionables(): Candidate[] {
@@ -56,10 +63,14 @@ export const Composer = forwardRef<
      *  offers no way to attach. */
     attach?: UploadTarget;
     /** Where the half-written message is kept on this device (drafts.ts), so a reload brings it back. Set it on the
-     *  box of a channel or thread; an edit or comment box keeps none. Read once, when the box opens. */
+     *  box of a channel or thread; an edit or comment box keeps none. Read when the box opens, and again when another
+     *  tab changes it while this box holds nothing of its own that is not kept yet. */
     draft?: string;
+    /** The feed the box posts to, once it has loaded: the server's time of its newest message, and my messages in it.
+     *  A message set aside that it shows as sent (a reload or another tab sent it after all) is dropped. */
+    feed?: { newest: number; mine: Mine[] };
   }
->(function Composer({ placeholder, onSend, disabled: readOnly, pending, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact, projectId, label, action, noRuns, attach, draft }, ref) {
+>(function Composer({ placeholder, onSend, disabled: readOnly, pending, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact, projectId, label, action, noRuns, attach, draft, feed }, ref) {
   const disabled = readOnly || pending;
   const limits = useAttachLimits();
   const uploads = useUploads(attach ?? null, attach ? limits : null);
@@ -72,7 +83,11 @@ export const Composer = forwardRef<
   const [question, setQuestion] = useState(kept?.question ?? false);
   const [query, setQuery] = useState<{ start: number; q: string } | null>(null);
   const [active, setActive] = useState(0);
-  const [unsent, setUnsent] = useState<Unsent[]>(kept?.unsent ?? []);
+  // Messages set aside and shown as "Not sent". One that was on its way when its page went is shown too: nothing
+  // can tell here whether it reached the server, until the feed shows it.
+  const [unsent, setUnsent] = useState<Aside[]>(() => kept?.unsent.map(settled) ?? []);
+  // Messages another tab is sending from this draft: kept in it, not shown here.
+  const [away, setAway] = useState<Aside[]>([]);
   // Agents this message would start a run of, while the person is asked. `n` makes each ask a fresh dialog.
   const [asking, setAsking] = useState<{ agents: Candidate[]; open: boolean; n: number } | null>(null);
   const mentions = useRef<Mention[]>(initial?.mentions ?? kept?.mentions ?? []);
@@ -92,13 +107,67 @@ export const Composer = forwardRef<
     latest.current = text;
   });
 
-  // Messages on their way. They stay in the kept draft, set aside, until they land: a reload, or a box that closes
-  // before a send fails, does not lose them.
-  const flying = useRef<Unsent[]>([]);
+  // Messages on their way from this box. They stay in the kept draft, set aside, until they land: a reload, or a box
+  // that closes before a send fails, does not lose them.
+  const flying = useRef<Aside[]>([]);
+  // Sends from this box that have landed, so a late word from another tab does not bring one back.
+  const landed = useRef(new Set<string>());
+  const box: Box = { text, question, mentions: mentionList, unsent, away };
+  // The box as last rendered, for the storage event and for a send that ends.
+  const current = useRef(box);
+  useEffect(() => {
+    current.current = { text, question, mentions: mentionList, unsent, away };
+  });
+  // The draft this box last read or wrote, as text. Opening the box writes nothing: only a change does, so opening a
+  // channel does not restart the draft's 30 days.
+  const [opened] = useState(() => asKept(box, []));
+  const keptAs = useRef(opened);
   // Keep the box on this device as it changes. A send that fails puts the text back (or aside), and so back into it.
   useEffect(() => {
-    if (draft) writeChatDraft(draft, { text, question, mentions: mentions.current, unsent: [...unsent, ...flying.current] });
-  }, [draft, text, question, unsent]);
+    if (!draft) return;
+    const next = asKept({ text, question, mentions: mentionList, unsent, away }, flying.current);
+    if (next === keptAs.current) return;
+    keptAs.current = next;
+    writeChatDraft(draft, JSON.parse(next) as Omit<ChatDraft, 'savedAt'>);
+  });
+
+  // Another tab changed this draft. This box takes it while it holds nothing of its own that is not kept yet: what the
+  // person typed here is never replaced.
+  useEffect(() => {
+    if (!draft) return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== draft && e.key !== null) return;
+      if (asKept(current.current, flying.current) !== keptAs.current) return;
+      const d = e.key === null ? null : parseChatDraft(e.newValue);
+      const mine = new Set(flying.current.map((f) => f.id));
+      const theirs = (d?.unsent ?? []).filter((u) => !mine.has(u.id) && !landed.current.has(u.id));
+      const next = {
+        text: d?.text ?? '',
+        question: d?.question ?? false,
+        mentions: d?.mentions ?? [],
+        unsent: theirs.filter((u) => !u.sending),
+        away: theirs.filter((u) => u.sending),
+      };
+      keptAs.current = asKept(next, flying.current);
+      setText(next.text);
+      setQuestion(next.question);
+      mentions.current = next.mentions;
+      setMentionList(next.mentions);
+      setUnsent(next.unsent);
+      setAway(next.away);
+      setQuery(null);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [draft]);
+
+  // A message set aside that the feed shows as sent after all is let go.
+  useEffect(() => {
+    if (!feed) return;
+    const gone = (a: Aside) => alreadySent(a, feed.mine, (u) => encodeMentions(u.text, u.mentions).trim());
+    setUnsent((list) => (list.some(gone) ? list.filter((u) => !gone(u)) : list));
+    setAway((list) => (list.some(gone) ? list.filter((u) => !gone(u)) : list));
+  }, [feed]);
 
   // Sized to its text, again when "Needs reply" takes room beside it and the same text wraps onto another line.
   useLayoutEffect(() => {
@@ -179,7 +248,7 @@ export const Composer = forwardRef<
     if ((!body && !files.length) || !filesSettled || sendingFiles) return;
     // Clear at once so the next message can be typed; put it back if sending fails. Files stay in the box
     // until the message carrying them has landed.
-    const sent: Unsent = { text, question, mentions: mentions.current };
+    const sent: Aside = { id: newSendId(), text, question, mentions: mentions.current, ...(feed ? { after: feed.newest } : {}), sending: true };
     if (body) flying.current = [...flying.current, sent];
     setText('');
     setQuestion(false);
@@ -189,16 +258,28 @@ export const Composer = forwardRef<
     try {
       await onSend(body, { needsReply: sent.question, files });
       if (files.length) uploads.clear();
-      if (draft && body) landedChatDraft(draft, sent);
+      if (body) landed.current.add(sent.id);
+      settle(sent, () => draft && landedChatDraft(draft, sent.id));
     } catch {
-      // A box that has closed cannot take it back: the kept draft still holds it, set aside.
       if (!body) return;
+      // Marked as not on its way in the kept draft too: a box that has closed cannot take it back, and another tab
+      // then shows it as not sent.
+      settle(sent, () => draft && failedChatDraft(draft, sent.id));
       if (!latest.current.trim()) restore(sent);
-      else setUnsent((list) => [...list, sent]);
+      else setUnsent((list) => [...list, settled(sent)]);
     } finally {
-      flying.current = flying.current.filter((x) => x !== sent);
       if (files.length) setSendingFiles(false);
     }
+  };
+
+  /** A send from this box is over: it leaves the kept draft by its id, whatever other tabs have written there since.
+   *  What this box last kept moves on with it, so the box still takes other tabs' changes. */
+  const settle = (sent: Aside, inDraft: () => unknown) => {
+    if (!flying.current.includes(sent)) return;
+    const clean = asKept(current.current, flying.current) === keptAs.current;
+    flying.current = flying.current.filter((x) => x !== sent);
+    inDraft();
+    if (clean) keptAs.current = asKept(current.current, flying.current);
   };
 
   /** Put a failed send back in the box. */
@@ -274,8 +355,8 @@ export const Composer = forwardRef<
       {/* Always there, so a screen reader hears the warning when it appears. */}
       <div role="status" className="w-full">
         {unasked && (
-          <p data-unasked className="flex items-center gap-1.5 px-3 pt-2 text-xs text-muted-foreground">
-            <CircleHelp className="size-3.5 shrink-0 text-warning-fg" aria-hidden />
+          <p data-unasked className="flex items-start gap-1.5 px-3 pt-2 text-xs text-muted-foreground">
+            <CircleHelp className="mt-px size-3.5 shrink-0 text-warning-fg" aria-hidden />
             <span>{NO_ONE_MENTIONED}. Mention someone with @ so the question reaches them.</span>
           </p>
         )}
@@ -326,8 +407,8 @@ export const Composer = forwardRef<
       )}
       {unsent.length > 0 && (
         <ul aria-label="Messages not sent" className={cn('mx-2 mt-2 space-y-1', !onCancel && 'absolute right-0 bottom-full left-0 mb-2')}>
-          {unsent.map((s, i) => (
-            <li key={i} className="flex items-center gap-2 rounded-md bg-warning-bg px-2 py-1 text-xs text-foreground">
+          {unsent.map((s) => (
+            <li key={s.id} className="flex items-center gap-2 rounded-md bg-warning-bg px-2 py-1 text-xs text-foreground">
               <span className="min-w-0 flex-1 truncate">Not sent: {s.text}</span>
               <Hint label={text.trim() ? 'Clear the box to restore this message' : null}>
                 <Button
@@ -337,13 +418,13 @@ export const Composer = forwardRef<
                   disabled={!!text.trim()}
                   onClick={() => {
                     restore(s);
-                    setUnsent((list) => list.filter((_, j) => j !== i));
+                    setUnsent((list) => list.filter((u) => u.id !== s.id));
                   }}
                 >
                   Restore
                 </Button>
               </Hint>
-              <Button type="button" size="xs" variant="ghost" onClick={() => setUnsent((list) => list.filter((_, j) => j !== i))}>
+              <Button type="button" size="xs" variant="ghost" onClick={() => setUnsent((list) => list.filter((u) => u.id !== s.id))}>
                 Discard
               </Button>
             </li>
@@ -365,7 +446,7 @@ export const Composer = forwardRef<
         aria-controls={listOpen ? listId : undefined}
         aria-activedescendant={listOpen ? optionId(active) : undefined}
         className={cn(
-          'max-h-60 min-w-0 px-3 py-3 max-md:py-2.5',
+          'max-h-60 min-w-0 px-3 py-3',
           onCancel ? 'w-full pb-1' : 'flex-1',
           compact && 'py-2',
         )}
