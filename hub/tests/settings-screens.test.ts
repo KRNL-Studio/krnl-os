@@ -25,8 +25,7 @@ const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
 vi.mock('sonner', () => ({ toast }));
 
 const { settingsTabs } = await import('../src/pages/Settings');
-const { projectSettingsTabs, accessOf, ACCESS_COLUMNS } = await import('../src/pages/ProjectSettings');
-const { PRESETS } = await import('../src/shell/access');
+const { projectSettingsTabs } = await import('../src/pages/ProjectSettings');
 const { AutosaveInput, SAVED_MS, SettingsFrame, SettingsGroup, SettingsRow } =
   await import('../src/pages/SettingsSection');
 const { MemoryRouter } = await import('react-router');
@@ -75,7 +74,10 @@ test('project settings: Members only when hosted, Danger only for an admin', () 
   expect(keys(projectSettingsTabs({ admin: false, local: true }))).toEqual(['general', 'tools', 'rules', 'archive']);
 });
 
-test("project members: where someone reaches and what they may do are two lines of one column, each line whole", () => {
+test("project members: where someone reaches and what they may do are two lines of one column, each line whole", async () => {
+  const { accessOf, ACCESS_COLUMNS } = await import('../src/pages/ProjectSettings');
+  const { PRESETS } = await import('../src/shell/access');
+
   // One 120 px line held both and cut them to "Whole workspace, f…". Geist at 12 px averages under 6.5 px a
   // character (the widest value, "Whole workspace", measures about 100 px), so 7 px each is a safe bound. One
   // column, since a phone keeps only a row's first trailing column and would drop a second.
