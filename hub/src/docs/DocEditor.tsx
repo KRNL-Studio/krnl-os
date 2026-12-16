@@ -18,7 +18,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { glideIntoView } from '@/lib/motion';
 import { errorText } from '@/lib/errors';
-import { saveDownload, savedText, saveProblem } from '@/lib/saveDownload';
+import { saveDownload, saveProblem, toastSaved } from '@/lib/saveDownload';
 import { confirmAction } from '@/lib/confirm';
 import {
   NativeDocDraft,
@@ -438,7 +438,8 @@ function NativeDocEditor({
     try {
       const blob = new Blob([draft.content], { type: 'application/json' });
       const saved = await saveDownload(blob, `document-draft-${docId}.json`);
-      if (saved.where === 'desktop') toast.success(savedText(saved));
+      // A browser shows its own download, as it always did; the app says where the file went.
+      if (saved.where === 'desktop') toastSaved(saved);
     } catch (error) {
       toast.error(saveProblem(error));
     }

@@ -3,7 +3,8 @@ import { indexedDbStaging, memoryStaging, type Run, type Staging } from './stagi
 import type { ConvexReactClient } from '../backend/client';
 import { activeHomeClient } from '@/homes/active';
 import { pathOn } from '@/homes/transport';
-import { saveDownload, savedText, saveProblem } from '@/lib/saveDownload';
+import { errorText } from '@/lib/errors';
+import { saveDownload, savedText, saveProblem, toastSaved, type Saved as SavedFile } from '@/lib/saveDownload';
 import { toast } from 'sonner';
 
 /*
@@ -31,7 +32,7 @@ export type View =
     };
 
 /** Whether the ZIP was saved, and what to say about it: where it went, or why it was not saved. */
-export type Download = { ok: boolean; text: string };
+export type Download = { ok: true; text: string; file: SavedFile } | { ok: false; text: string };
 
 /** An export that was stopped part way, found in staging. */
 export type Saved = { startedAt: number; tables: number; tableIndex: number; files: number };
@@ -102,9 +103,10 @@ export async function look(key: string) {
 /** Save the ZIP (src/lib/saveDownload.ts), and say how it went. */
 export async function saveBlob(blob: Blob, name: string): Promise<Download> {
   try {
-    return { ok: true, text: savedText(await saveDownload(blob, name)) };
+    const file = await saveDownload(blob, name);
+    return { ok: true, text: savedText(file), file };
   } catch (error) {
-    return { ok: false, text: `${name} was not saved. ${saveProblem(error)}` };
+    return { ok: false, text: saveProblem(error, (other) => `${name} was not saved. ${errorText(other)}`) };
   }
 }
 
@@ -115,18 +117,22 @@ async function saveDone(key: string) {
   if (view.kind !== 'done' || view.saving) return;
   set(key, { ...view, saving: true });
   const download = await saveBlob(view.blob, view.name);
+  const now = viewOf(key);
+  if (now.kind !== 'done' || now.blob !== view.blob) return;
+  // Said at once: a browser has already started the download, and the staged pages can go after.
+  const told: View = { ...now, download, saving: false };
+  set(key, told);
   if (download.ok) {
     const { staging } = await stagingOf();
     await staging.clear(key).catch(() => {});
   }
-  const now = viewOf(key);
-  if (now.kind !== 'done' || now.blob !== view.blob) return;
-  set(key, { ...now, download, saving: false });
-  if (listeners.get(key)?.size) return;
-  // Nothing shows it: say how it went here. A saved one is let go; one that was not is kept to save again.
+  // Anything since (Done, or Download again while the pages were cleared) is the newer word on this export.
+  if (viewOf(key) !== told || listeners.get(key)?.size) return;
+  // Nothing shows it: say how it went here. A saved one is let go; one that was not is kept to save again. A browser
+  // shows its own download, as it always did, so only the app says it saved one.
   if (download.ok) {
     views.delete(key);
-    toast.success(download.text);
+    if (download.file.where === 'desktop') toastSaved(download.file);
   } else {
     toast.error(download.text);
   }

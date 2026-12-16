@@ -106,6 +106,75 @@ test('Download again saves once at a time, and says how it went when no row show
     .__TAURI_INTERNALS__.invoke;
   const begins = invoke.mock.calls.filter(([command]) => command === 'save_page_file_begin');
   expect(begins).toHaveLength(2); // the failed first save, and one Download again
-  expect(toastSuccess).toHaveBeenCalledWith('Saved w1 (2).zip to your Downloads folder');
+  expect(toastSuccess).toHaveBeenCalledWith(
+    'Saved w1 (2).zip to your Downloads folder',
+    expect.objectContaining({ action: expect.objectContaining({ label: 'Show file' }) }),
+  );
+  expect(viewOf(key)).toEqual({ kind: 'idle', saved: null });
+});
+
+test('in a browser an export that finishes while no screen shows it is downloaded without a toast, as before', async () => {
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:x');
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  const clear = await exportWorkspace();
+  expect(click).toHaveBeenCalledTimes(1);
+  expect(toastSuccess).not.toHaveBeenCalled();
+  expect(toastError).not.toHaveBeenCalled();
+  expect(clear).toHaveBeenCalledTimes(2); // the fresh start's, and once downloaded
+  expect(viewOf(key)).toEqual({ kind: 'idle', saved: null });
+});
+
+test('in a browser the row says the export downloaded as soon as the download starts, not after the clean up', async () => {
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:x');
+  vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+  const stop = subscribe(key, () => {});
+  const { staging } = await stagingOf();
+  const real = staging.clear.bind(staging);
+  let cleaned = () => {};
+  const held = new Promise<void>((resolve) => (cleaned = resolve));
+  // The fresh start's clear goes through; the one after the download waits.
+  const clear = vi.spyOn(staging, 'clear').mockImplementation(async (k) => {
+    if (clear.mock.calls.length > 1) await held;
+    return real(k);
+  });
+  const started = start({ kind: 'workspace', workspaceId: 'w1' } as never, async () => null, { fresh: true });
+  await vi.waitFor(() => expect(clear).toHaveBeenCalledTimes(2));
+  expect(viewOf(key)).toMatchObject({ kind: 'done', saving: false, download: { ok: true } });
+  cleaned();
+  await started;
+  stop();
+});
+
+test('Download again while the first save cleans up is the one that says how it went', async () => {
+  enterDesktop();
+  room = true;
+  const stop = subscribe(key, () => {});
+  const { staging } = await stagingOf();
+  const real = staging.clear.bind(staging);
+  let cleaned = () => {};
+  const held = new Promise<void>((resolve) => (cleaned = resolve));
+  // The fresh start's clear goes through; the one after the first save waits.
+  const clear = vi.spyOn(staging, 'clear').mockImplementation(async (k) => {
+    if (clear.mock.calls.length === 2) await held;
+    return real(k);
+  });
+  const started = start({ kind: 'workspace', workspaceId: 'w1' } as never, async () => null, { fresh: true });
+  await vi.waitFor(() => expect(clear).toHaveBeenCalledTimes(2));
+  // Saved, and the row says so: Download again is pressed, and that save is held, then Settings is left.
+  let release = () => {};
+  hold = new Promise<void>((resolve) => (release = resolve));
+  const again = saveAgain(key);
+  expect(viewOf(key)).toMatchObject({ kind: 'done', saving: true });
+  stop();
+  cleaned();
+  await started;
+  // The first save's clean up ends: the export is still saving again, so nothing is said yet and it is kept.
+  expect(toastSuccess).not.toHaveBeenCalled();
+  expect(viewOf(key)).toMatchObject({ kind: 'done', saving: true });
+  release();
+  await again;
+  expect(toastSuccess).toHaveBeenCalledTimes(1);
   expect(viewOf(key)).toEqual({ kind: 'idle', saved: null });
 });

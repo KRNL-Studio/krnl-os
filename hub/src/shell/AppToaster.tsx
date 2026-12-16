@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { Toaster } from '@/components/ui/sonner';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { listenForAppNotices } from '@/shell/appNotices';
 
 /**
  * Toasts sit bottom right on a computer. On a phone a dialog is a bottom sheet with its main button at the bottom,
@@ -9,6 +10,8 @@ import { useIsMobile } from '@/hooks/use-mobile';
  */
 export function AppToaster() {
   const phone = useIsMobile();
+  // The desktop app's own words for this window, such as a link it held back (src/shell/appNotices.ts).
+  useEffect(() => listenForAppNotices(), []);
   useEffect(() => {
     const root = document.documentElement;
     if (!phone) {
