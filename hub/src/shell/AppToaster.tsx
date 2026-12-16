@@ -21,13 +21,22 @@ function keyboard(): number {
   return v ? Math.max(0, Math.round(window.innerHeight - v.offsetTop - v.height)) : 0;
 }
 
+/** The screen's safe areas, read off a hidden box padded by them (CSS has them; script does not). */
+function insets(probe: HTMLElement | null): { top: number; bottom: number } {
+  if (!probe) return { top: 0, bottom: 0 };
+  const s = getComputedStyle(probe);
+  return { top: parseFloat(s.paddingTop) || 0, bottom: parseFloat(s.paddingBottom) || 0 };
+}
+
 /** Where the toasts sit on a phone: the column they take (full width less 16 a side, or 360 centred on a wider
- *  phone), and 16 px above the keyboard when it is up. */
-function phonePlace(toasts: HTMLElement[]): Place {
+ *  phone), 16 px above the keyboard or the safe area, whichever is higher (as the CSS draws them), and at least 16 px
+ *  below the top of what shows, past the top safe area. */
+function phonePlace(toasts: HTMLElement[], safe: { top: number; bottom: number }): Place {
   const boxes = toasts.map((t) => t.getBoundingClientRect()).filter((r) => r.width > 0);
   const left = boxes.length ? Math.min(...boxes.map((r) => r.left)) : TOAST_EDGE_PHONE;
   const right = boxes.length ? Math.max(...boxes.map((r) => r.right)) : window.innerWidth - TOAST_EDGE_PHONE;
-  return { left, right, edge: TOAST_EDGE_PHONE + keyboard() };
+  const top = (window.visualViewport?.offsetTop ?? 0) + TOAST_EDGE_PHONE + safe.top;
+  return { left, right, edge: TOAST_EDGE_PHONE + Math.max(keyboard(), safe.bottom), top };
 }
 
 /**
@@ -48,6 +57,13 @@ export function AppToaster() {
     // While a toast shows, a box can arrive under it or move without changing size (a page opening, a row added
     // above a composer), so the page itself is watched then.
     const page = new MutationObserver(() => later());
+    // Made once, before the page is watched: adding it while a toast shows would wake the watcher again.
+    const probe = phone ? document.body.appendChild(document.createElement('div')) : null;
+    if (probe) {
+      probe.setAttribute('aria-hidden', 'true');
+      probe.style.cssText =
+        'position:fixed;top:0;left:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)';
+    }
     const clearAll = () => {
       root.style.removeProperty('--toast-bottom');
       root.style.removeProperty('--toast-room');
@@ -66,7 +82,8 @@ export function AppToaster() {
       const toasts = liveToasts(within);
       // A toast on its way out keeps the room it had until it has gone, so it never fades out on top of the box.
       if (!toasts.length) return;
-      page.observe(document.body, { childList: true, subtree: true });
+      // A dialog opening can put a box behind it without adding anything (`inert` or `aria-hidden` set later).
+      page.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['inert', 'aria-hidden'] });
       // The stack is open: up to three whole toasts, newest at the foot, 14 px apart.
       const shown = toasts.filter((t) => t.dataset.visible !== 'false').slice(0, VISIBLE);
       const band = shown.reduce((sum, t) => sum + t.offsetHeight, 0) + STACK_GAP * (shown.length - 1);
@@ -85,7 +102,8 @@ export function AppToaster() {
         watched.add(box);
         resized?.observe(box);
       }
-      const where = phone ? phonePlace(toasts) : corner(window.innerWidth);
+      const safe = insets(probe);
+      const where = phone ? phonePlace(toasts, safe) : corner(window.innerWidth);
       const bottom = toastBottom(
         { width: window.innerWidth, height: window.innerHeight },
         boxes.map((b) => b.getBoundingClientRect()),
@@ -95,7 +113,7 @@ export function AppToaster() {
       if (bottom === (phone ? TOAST_EDGE_PHONE : TOAST_EDGE)) root.style.removeProperty('--toast-bottom');
       else root.style.setProperty('--toast-bottom', `${Math.ceil(bottom)}px`);
       // A phone's dialog or sheet starts below the toasts' band, so rising above it leaves them on the screen.
-      if (phone) root.style.setProperty('--toast-room', `${Math.ceil(band + TOAST_EDGE_PHONE + TOAST_GAP)}px`);
+      if (phone) root.style.setProperty('--toast-room', `${Math.ceil(band + TOAST_EDGE_PHONE + safe.top + TOAST_GAP)}px`);
       else root.style.removeProperty('--toast-room');
     };
     const later = () => {
@@ -119,6 +137,7 @@ export function AppToaster() {
       window.removeEventListener('resize', later);
       window.visualViewport?.removeEventListener('resize', later);
       cancelAnimationFrame(frame);
+      probe?.remove();
       clearAll();
     };
   }, [phone]);

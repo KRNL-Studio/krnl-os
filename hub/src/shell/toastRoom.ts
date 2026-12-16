@@ -23,8 +23,10 @@ export const TOAST_GAP = 8;
 
 export type Box = { top: number; bottom: number; left: number; right: number };
 
-/** The column the toasts take, and how far above the window's bottom edge they sit when nothing is in the way. */
-export type Place = { left: number; right: number; edge: number };
+/** The column the toasts take, how far above the window's bottom edge they sit when nothing is in the way, and the
+ *  least room they keep above them (`edge` when not given). On a phone with the keyboard up `edge` takes the keyboard
+ *  in, and `top` does not, so toasts can still rise above a sheet that sits on the keyboard. */
+export type Place = { left: number; right: number; edge: number; top?: number };
 
 /** Bottom right on a computer. */
 export const corner = (width: number): Place => ({ left: width - TOAST_EDGE - TOAST_WIDTH, right: width - TOAST_EDGE, edge: TOAST_EDGE });
@@ -35,7 +37,7 @@ export const corner = (width: number): Place => ({ left: width - TOAST_EDGE - TO
  * brought them onto; they never rise past the top of the window.
  */
 export function toastBottom(view: { width: number; height: number }, clear: Box[], band: number, place: Place = corner(view.width)): number {
-  const { left, right, edge } = place;
+  const { left, right, edge, top = edge } = place;
   const inColumn = clear.filter(
     (b) =>
       b.bottom > b.top && b.right > b.left && b.right > left && b.left < right && b.bottom > 0 && b.top < view.height,
@@ -52,5 +54,5 @@ export function toastBottom(view: { width: number; height: number }, clear: Box[
       }
     }
   }
-  return Math.max(edge, Math.min(bottom, view.height - band - edge));
+  return Math.max(edge, Math.min(bottom, view.height - band - top));
 }

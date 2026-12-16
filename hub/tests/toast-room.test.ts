@@ -120,6 +120,19 @@ describe('AppToaster on a computer', () => {
     }
   });
 
+  test('a box put behind a dialog while a toast shows lets the toast back down', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    const page = document.createElement('div');
+    document.body.append(page);
+    page.append(composerAt(788));
+    toast('Saved');
+    await shown('Saved');
+    await vi.waitFor(() => expect(lift()).toBe(`${900 - 788 + 8}px`));
+    // Nothing is added or removed: the dialog only marks the page.
+    page.setAttribute('inert', '');
+    await vi.waitFor(() => expect(lift()).toBe(''));
+  });
+
   test('a toast on its way out keeps its room until it has gone', async () => {
     await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
     composerAt(788);
@@ -153,6 +166,15 @@ describe('toastBottom on a phone', () => {
 
   test('keeps above the keyboard', () => {
     expect(toastBottom(view, [], 52, { ...column, edge: TOAST_EDGE_PHONE + 300 })).toBe(316);
+  });
+
+  // iOS Safari: the keyboard (336) covers the layout viewport's foot and a sheet with a focused field sits on it. The
+  // keyboard is in `edge` but not in the room kept at the top, or the toasts could not rise above the sheet.
+  test('rises above a sheet on the keyboard, which is room at the foot, not the top', () => {
+    const keyboard = { ...column, edge: TOAST_EDGE_PHONE + 336, top: TOAST_EDGE_PHONE };
+    expect(toastBottom(view, [box(258, 508, 0, 390)], 52, keyboard)).toBe(844 - 258 + 8);
+    // Still never past the top.
+    expect(toastBottom(view, [box(10, 508, 0, 390)], 52, keyboard)).toBe(844 - 52 - TOAST_EDGE_PHONE);
   });
 });
 
@@ -241,6 +263,15 @@ describe('AppToaster on a phone', () => {
     for (const t of document.querySelectorAll('[data-sonner-toast]')) expect(t.getAttribute('data-expanded')).toBe('true');
     await vi.waitFor(() => expect(style('--toast-room')).toBe(`${52 + 14 + 52 + 16 + 8}px`));
   });
+});
+
+test('a dialog, a sheet and a menu sheet on a phone leave the toasts their room at the top', () => {
+  const css = readFileSync(resolve(import.meta.dirname, '../src/mobile.css'), 'utf8');
+  const rule = (slot: string) => new RegExp(`\\[data-slot='${slot}'\\] \\{[^}]*--toast-room`).test(css);
+  expect(rule('dialog-content')).toBe(true);
+  expect(rule('sheet-content')).toBe(true);
+  // The account menu is ten rows: on a short phone it reached 56 px from the top, under a toast.
+  expect(rule('menu-sheet')).toBe(true);
 });
 
 test('the composers and the footers of dialogs and sheets keep toasts clear', () => {
