@@ -40,6 +40,7 @@ import { MenuPopup, type MenuItemSpec } from '@/components/ui/context-menu';
 import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { SelectionDock } from '@/components/SelectionBar';
 import { PageHeader } from '@/shell/PageHeader';
+import { NotFound } from '@/shell/NotFound';
 import { QueryState } from '@/shell/QueryState';
 import { Avatar } from '@/shell/Avatar';
 import { InviteDialog } from '@/shell/InviteDialog';
@@ -123,9 +124,10 @@ const ADMIN_TABS = new Set(['codes', 'agents', 'archive', 'connectors']);
  */
 export function missingTabLine(key: string, w: Workspace, local: boolean): string {
   if (local && (key === 'members' || key === 'codes')) return 'This workspace is just you, so it has no such page';
-  if (key === 'sharing') return 'Sharing is for a workspace on one computer, and this one is not';
-  if (key === 'connectors' && isAdmin(w)) return "Connectors run only in this computer's own home, not on a server";
-  if (ADMIN_TABS.has(key)) return 'Only an admin of this workspace can open these settings';
+  if (key === 'sharing') return 'This workspace has no Sharing page';
+  // Before the admin rule: no one on a server can open Connectors, an admin included.
+  if (key === 'connectors') return "Connectors run only in the desktop app's Local home";
+  if (ADMIN_TABS.has(key) && !isAdmin(w)) return 'Only an admin of this workspace can open these settings';
   return 'This page does not exist';
 }
 
@@ -148,7 +150,14 @@ export function Settings() {
   const current = tabs.find((t) => t.key === key) ?? (asking ? { key, label: 'Connectors' } : undefined);
   const hrefOf = (k: string) => (k === 'general' && !phone ? base : `${base}/${k}`);
   // A tab this workspace does not have, or this person may not open: say so, never a silent jump to General.
-  if (!current) return <TabNotFound line={missingTabLine(key, w, local)} base={base} />;
+  if (!current)
+    return (
+      <NotFound
+        parent={[{ label: 'Settings', href: base }]}
+        back={{ label: 'Go to Settings', href: base }}
+        line={missingTabLine(key, w, local)}
+      />
+    );
   if (phone && !tab)
     return (
       <>
@@ -184,18 +193,6 @@ export function Settings() {
       </SettingsFrame>
       {!local && <InviteDialog open={dialog === 'invite'} onOpenChange={(o) => setDialog(o ? 'invite' : null)} />}
       {dialog === 'device' && <ConnectDevice onClose={() => setDialog(null)} />}
-    </>
-  );
-}
-
-/** Not found inside Settings (spec 3.18): the trail, one line saying why, and the way back to Settings. */
-function TabNotFound({ line, base }: { line: string; base: string }) {
-  return (
-    <>
-      <PageHeader trail={[{ label: 'Settings', href: base }, { label: 'Not found' }]} />
-      <div data-slot="not-found" className="relative flex-1">
-        <Empty line={line} action={{ label: 'Go to Settings', href: base }} />
-      </div>
     </>
   );
 }
@@ -817,9 +814,10 @@ function Codes({ onNew }: { onNew: () => void }) {
               <ListRow
                 key={c._id}
                 title={<span className={dead ? 'font-mono text-subtle-foreground' : 'font-mono'}>{c.display}</span>}
-                // A phone shows only the first trailing column, so when the code ends goes on its second line.
+                // A phone shows only the first trailing column, so when the code ends goes on its second line, first:
+                // a long project name and its access are what the line cuts off, never the date.
                 {...(phone
-                  ? { secondary: `${place} · ${describePerms(c.perms)} · ${ends}` }
+                  ? { secondary: `${ends} · ${place} · ${describePerms(c.perms)}` }
                   : { meta: `${place} · ${describePerms(c.perms)}` })}
                 trailing={[
                   <span key="u" className="tabular-nums">
@@ -888,8 +886,8 @@ function Exports() {
         <SettingsList title="Import a workspace export">
           <p className="mb-3 text-xs text-subtle-foreground">
             {local
-              ? 'A new workspace from a ZIP that Export workspace made. Keys and other secrets stay out.'
-              : 'A new workspace you own, from an export ZIP. Others come in as former members; secrets stay out.'}
+              ? 'Makes a new workspace from a ZIP that Export workspace made. Keys and other secrets stay out.'
+              : 'Makes a new workspace you own from an export ZIP. Others come in as former members; secrets stay out.'}
           </p>
           <div className="rounded-lg border border-border p-4">
             <ImportCard />

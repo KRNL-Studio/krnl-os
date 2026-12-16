@@ -64,16 +64,17 @@ test('a tab this workspace lacks says why, and a local one names no members or i
     expect(line).toBe('This workspace is just you, so it has no such page');
     expect(line).not.toMatch(/member|invite/i);
   }
-  expect(missingTabLine('connectors', as('owner'), false)).toBe(
-    "Connectors run only in this computer's own home, not on a server",
-  );
-  expect(missingTabLine('connectors', as('member'), false)).toBe(
-    'Only an admin of this workspace can open these settings',
-  );
+  // Shown in a browser on a server too, so it names the desktop app's home, not "this computer". No one on a server
+  // can open Connectors, so a member is told the same, not to ask an admin.
+  for (const role of ['owner', 'member']) {
+    const line = missingTabLine('connectors', as(role), false);
+    expect(line).toBe("Connectors run only in the desktop app's Local home");
+    expect(line).not.toMatch(/this computer|this Mac/);
+  }
   expect(missingTabLine('archive', as('member'), false)).toBe(
     'Only an admin of this workspace can open these settings',
   );
-  expect(missingTabLine('sharing', as('owner'), false)).toMatch(/^Sharing is for a workspace on one computer/);
+  expect(missingTabLine('sharing', as('owner'), false)).toBe('This workspace has no Sharing page');
   expect(missingTabLine('nowhere', as('owner'), true)).toBe('This page does not exist');
 });
 
