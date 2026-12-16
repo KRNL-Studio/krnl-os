@@ -490,16 +490,13 @@ function NativeDocEditor({
   );
 }
 
-function EditorSurface({
-  docId, workspaceId, projectId, editable, onReady, onOutline, editor, flush, status, retry, children,
-}: DocEditorProps & {
+// Keep this inside the same Suspense boundary as the view. Until it mounts there is
+// nowhere to put the caret if the reader has already pressed Enter in the title.
+function EditorReady({ editor, flush, onReady }: {
   editor: DocumentEditor;
   flush: () => Promise<void>;
-  status: SaveStatus;
-  retry: () => void;
-  children: ReactNode;
+  onReady: DocEditorProps['onReady'];
 }) {
-  const [open, setOpen] = useState(false);
   useEffect(() => {
     if (!onReady) return;
     onReady({
@@ -510,6 +507,19 @@ function EditorSurface({
     });
     return () => onReady(null);
   }, [editor, flush, onReady]);
+  return null;
+}
+
+function EditorSurface({
+  docId, workspaceId, projectId, editable, onReady, onOutline, editor, flush, status, retry, children,
+}: DocEditorProps & {
+  editor: DocumentEditor;
+  flush: () => Promise<void>;
+  status: SaveStatus;
+  retry: () => void;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
   useEffect(() => {
     if (!onOutline) return;
     let last = '';
@@ -549,6 +559,7 @@ function EditorSurface({
           onInsertLink={() => setOpen((value) => !value)}
           linkPickerOpen={open}
         />
+        <EditorReady editor={editor} flush={flush} onReady={onReady} />
       </Suspense>
     </DatabaseBlockContext.Provider>
   );

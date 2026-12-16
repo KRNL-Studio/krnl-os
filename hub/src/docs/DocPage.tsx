@@ -120,6 +120,8 @@ function DocumentPage() {
   const [panelOpen, setPanelOpen] = useState(readPanel);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [railTab, setRailTab] = useState<RailTab>('outline');
+  const titleRef = useRef<HTMLTextAreaElement>(null);
+  const startWhenReady = useRef(false);
   const editorHandle = useRef<DocEditorHandle | null>(null);
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
@@ -128,7 +130,12 @@ function DocumentPage() {
   const openAt = useRef(params.get('block'));
   const setHandle = useCallback((handle: DocEditorHandle | null) => {
     editorHandle.current = handle;
-    if (!handle || !openAt.current) return;
+    if (!handle) return;
+    if (startWhenReady.current) {
+      startWhenReady.current = false;
+      if (document.activeElement === titleRef.current) handle.startBody();
+    }
+    if (!openAt.current) return;
     handle.jump(openAt.current);
     openAt.current = null;
   }, []);
@@ -140,7 +147,6 @@ function DocumentPage() {
   const titleValue = useRef('');
   const known = useRef<string | undefined>(undefined);
   const [remoteTitle, setRemoteTitle] = useState<string | null>(null);
-  const titleRef = useRef<HTMLTextAreaElement>(null);
   const setTitleText = (value: string) => {
     titleValue.current = value;
     setTitle(value);
@@ -552,7 +558,7 @@ function DocumentPage() {
                   e.preventDefault();
                   saveTitle();
                   if (editorHandle.current) editorHandle.current.startBody();
-                  else document.querySelector<HTMLElement>('.bn-editor')?.focus();
+                  else startWhenReady.current = true;
                 }
               }}
               className="type-display w-full bg-transparent px-4 leading-tight max-sm:text-2xl! font-(family-name:--doc-heading-font) placeholder:text-faint-foreground sm:px-[54px]"
