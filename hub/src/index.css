@@ -597,6 +597,22 @@
   }
 }
 
+/* The lift rule for edges (spec 2.2): inside a filled row or a highlighted item, a control's text-4 edge (a checkbox
+   or radio's border, an off switch's track) lifts to text-3, so it keeps 3:1 on the fill. On every fill in both
+   themes text-4 falls to 2.36 at worst; text-3 keeps 3.67. Unlayered, so it wins over the controls' own classes. */
+:is(
+    [data-slot='list-row']:not([aria-disabled='true']):is(:hover, [data-current], [data-active], [aria-selected='true'], [data-menu-open], :focus-visible),
+    [data-highlighted],
+    [cmdk-item][data-selected='true']
+  ) {
+  & :is([data-slot='checkbox']:not([data-checked], [data-indeterminate], [aria-invalid='true']), [data-slot='radio-group-item']:not([aria-invalid='true'])) {
+    border-color: var(--subtle-foreground);
+  }
+  & [data-slot='switch'][data-unchecked] {
+    background-color: var(--subtle-foreground);
+  }
+}
+
 /* Identity: a person's or agent's hue (--h, from src/lib/identity.ts), drawn at the theme's lightness and chroma,
    as a tint behind their initials. In the components layer, so a ring-* utility (an avatar on a coloured ground,
    or a picked one) replaces the hairline instead of drawing a second line beside it. */

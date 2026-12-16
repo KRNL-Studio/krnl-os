@@ -296,6 +296,25 @@ describe.each(['light', 'dark'] as const)('graphics a person must see, %s mode',
     expect(read('switch.tsx')).toContain('data-unchecked:bg-faint-foreground');
     expect(read('switch.tsx')).toContain('data-unchecked:bg-card');
   });
+
+  // Spec 2.2's lift rule, for edges: on a hover, selected or pressed fill text-4 fell to 2.36:1 (dark, muted ground)
+  // and 2.77:1 (light, chrome), so a box, a radio or an off switch in a filled row lifts to text-3.
+  it('inside a filled row or a highlighted item, an edge lifts to text-3 and reaches 3:1 on every fill', () => {
+    const fills = ['fill-hover', 'fill-selected', 'fill-pressed'];
+    const below = (fg: string) =>
+      BASE_GROUNDS.flatMap((g) => fills.filter((f) => ratio(theme, fg, g, [[f, 1]]) < LINE).map((f) => `${g} + ${f}`));
+    expect(below('subtle-foreground')).toEqual([]);
+    expect(below('faint-foreground').length).toBeGreaterThan(0);
+    const css = readFileSync(new URL('../src/index.css', import.meta.url), 'utf8');
+    const rule = css.match(/:is\(\s*\[data-slot='list-row'\][^{]*\[data-highlighted\],\s*\[cmdk-item\]\[data-selected='true'\]\s*\) \{([\s\S]*?)\n\}/)?.[1] ?? '';
+    expect(rule).toMatch(/\[data-slot='checkbox'\]:not\(\[data-checked\][^{]*\[data-slot='radio-group-item'\][^{]*\{\s*border-color: var\(--subtle-foreground\)/);
+    expect(rule).toMatch(/\[data-slot='switch'\]\[data-unchecked\] \{\s*background-color: var\(--subtle-foreground\)/);
+    // Unlayered (at the top level, not inside an @layer block), so it wins over the controls' own classes.
+    const at = css.indexOf(rule);
+    const before = css.slice(0, at);
+    const depth = (before.match(/\{/g) ?? []).length - (before.match(/\}/g) ?? []).length;
+    expect(depth).toBe(1);
+  });
 });
 
 // The calendar's picked day (src/components/DateField.tsx) is an ink fill, and focus lands on it when the field has a
