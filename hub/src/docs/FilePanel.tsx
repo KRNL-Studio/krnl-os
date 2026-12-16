@@ -1,14 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { filenameFromURL } from '@blocknote/core';
 import { useBlockNoteEditor, type FilePanelProps } from '@blocknote/react';
-import { ConvexError } from 'convex/values';
 import { Loader2, Upload } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { SegmentedControl } from '@/components/ui/segmented';
-import { errorText } from '@/lib/errors';
 import type { DocumentEditor } from './databaseBlock';
-import { fileProblem, roomBelow, WEB_LINK } from './filePanelRoom';
+import { fileProblem, roomBelow, uploadError, WEB_LINK } from './filePanelRoom';
 import { caretAfter } from './startBody';
 
 type BlockUpdate = Parameters<DocumentEditor['updateBlock']>[1];
@@ -71,6 +69,14 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
     stops(box.current)[0]?.focus({ preventScroll: true });
   }, [present]);
 
+  const open = useRef(true);
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
+
   /** Tab past the last control comes back to the first, and Shift+Tab past the first goes to the last. */
   const keepFocus = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'Tab') return;
@@ -99,10 +105,10 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
       if (!editor.getBlock(blockId)) return;
       const update = typeof uploaded === 'string' ? { props: { name: file.name, url: uploaded } } : uploaded;
       editor.updateBlock(blockId, update as BlockUpdate);
-      caretAfter(editor, blockId);
+      // Only while the panel is still open: once the person has moved on (which closes it) the caret stays theirs.
+      if (open.current) caretAfter(editor, blockId);
     } catch (error) {
-      // The server's own words when it sent some; otherwise a network or storage failure, which a retry may fix.
-      setFailed(error instanceof ConvexError ? errorText(error) : 'Could not upload. Try again.');
+      setFailed(uploadError(error));
     } finally {
       setBusy(false);
     }

@@ -109,6 +109,44 @@ describe('the image panel from the keyboard', () => {
     expect(editor.getBlock(after.id)?.content).toEqual([{ type: 'text', text: 'Then After the image.', styles: {} }]);
   });
 
+  test('an image inside a list item: the caret goes on to the block after the list, and nothing is added', async () => {
+    const editor = editorWith(
+      [
+        { type: 'bulletListItem', content: 'Item', children: [{ type: 'image', props: { url: '' } }] },
+        { type: 'paragraph', content: 'After the list.' },
+      ],
+      async () => 'https://files.example/chart.png',
+    );
+    const [item, after] = editor.document;
+    const panel = await open(item.children[0].id);
+    await choose(panel, png());
+    expect(editor.document.map((b) => b.type)).toEqual(['bulletListItem', 'paragraph']);
+    expect(editor.getTextCursorPosition().block.id).toBe(after.id);
+  });
+
+  test('an upload that finishes after the panel closed leaves the caret where the person put it', async () => {
+    let finish: (url: string) => void = () => {};
+    const editor = editorWith(PAGE, () => new Promise<string>((done) => (finish = done)));
+    const [first, image] = editor.document;
+    const panel = await open(image.id);
+    const input = panel.querySelector<HTMLInputElement>('input[type=file]')!;
+    Object.defineProperty(input, 'files', { configurable: true, value: [png()] });
+    await act(async () => {
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    // The person clicks into the first line, which closes the panel, and goes on typing there.
+    await act(async () => root.render(null));
+    editor.setTextCursorPosition(first.id, 'end');
+    const focus = vi.spyOn(editor, 'focus');
+    await act(async () => {
+      finish('https://files.example/chart.png');
+      await new Promise((done) => setTimeout(done, 0));
+    });
+    expect(editor.getBlock(image.id)?.props).toMatchObject({ url: 'https://files.example/chart.png' });
+    expect(editor.getTextCursorPosition().block.id).toBe(first.id);
+    expect(focus).not.toHaveBeenCalled();
+  });
+
   test('an image at the end of the page gets a line after it to type on', async () => {
     const editor = editorWith(PAGE.slice(0, 2), async () => 'https://files.example/chart.png');
     const image = editor.document[1];
@@ -126,6 +164,15 @@ describe('the image panel from the keyboard', () => {
     expect(upload).not.toHaveBeenCalled();
     expect(panel.querySelector('[role=alert]')?.textContent).toBe('That file is not an image. Choose an image.');
     expect(editor.getBlock(editor.document[1].id)?.props).toMatchObject({ url: '' });
+  });
+
+  test("a failed upload keeps the server's own words", async () => {
+    const editor = editorWith(PAGE, async () => {
+      throw new Error('Sign in again to upload a file.');
+    });
+    const panel = await open(editor.document[1].id);
+    await choose(panel, png());
+    expect(panel.querySelector('[role=alert]')?.textContent).toBe('Sign in again to upload a file.');
   });
 
   test('a failed upload says so in a sentence, and the panel stays for another try', async () => {

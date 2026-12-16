@@ -1,3 +1,5 @@
+import { ConvexError } from 'convex/values';
+import { errorText } from '@/lib/errors';
 import { MAX_UPLOAD_BYTES, UPLOAD_EMPTY, UPLOAD_TOO_LARGE } from '@/lib/uploadLimits';
 
 /** The room left between the panel and the block after it: the panel's 8 px offset, then 8 px of air. */
@@ -39,4 +41,14 @@ export function fileProblem(file: File, accept: string | undefined, kind: string
   if (!file.size) return UPLOAD_EMPTY;
   if (file.size > MAX_UPLOAD_BYTES) return UPLOAD_TOO_LARGE;
   return '';
+}
+
+/**
+ * What a failed upload says: the server's own words when it sent some (a sign-in, quota or access message), and
+ * otherwise, for a dropped connection, that trying again may work.
+ */
+export function uploadError(error: unknown) {
+  if (error instanceof ConvexError) return errorText(error);
+  if (error instanceof Error && !(error instanceof TypeError) && error.name !== 'AbortError' && error.message) return error.message;
+  return 'Could not upload. Try again.';
 }

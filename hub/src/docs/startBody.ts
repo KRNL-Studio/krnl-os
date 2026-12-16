@@ -21,12 +21,22 @@ export function startBody(editor: DocumentEditor) {
 
 /**
  * After a file block gets its file (FilePanel.tsx) the caret goes on past it, as BlockNote's slash menu does: to the
- * start of the next block that takes text, or to a new paragraph at the end when none follows. The editor takes the
- * focus back from the panel, which is gone, so typing carries on.
+ * start of the next block that takes text, in page order (out of a list item when the block is its last child), or
+ * to a new paragraph at the end when none follows. The editor takes the focus back from the panel, which is gone, so
+ * typing carries on.
  */
 export function caretAfter(editor: DocumentEditor, blockId: string) {
-  let next = editor.getNextBlock(blockId);
-  while (next && editor.schema.blockSchema[next.type]?.content === 'none') next = editor.getNextBlock(next);
+  /** The block after `id` in page order, leaving its parents as needed, past blocks that take no text. */
+  const following = (id: string): ReturnType<DocumentEditor['getNextBlock']> => {
+    for (let at = id; ; ) {
+      const next = editor.getNextBlock(at);
+      if (next) return editor.schema.blockSchema[next.type]?.content === 'none' ? following(next.id) : next;
+      const parent = editor.getParentBlock(at);
+      if (!parent) return undefined;
+      at = parent.id;
+    }
+  };
+  let next = following(blockId);
   if (!next) {
     const last = editor.document[editor.document.length - 1];
     if (last) [next] = editor.insertBlocks([{ type: 'paragraph' }], last, 'after');
