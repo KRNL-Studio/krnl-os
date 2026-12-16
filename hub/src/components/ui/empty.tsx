@@ -4,6 +4,7 @@ import type { LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { TextureField } from '@/components/texture/TextureField';
 import { cn } from '@/lib/utils';
+import { offsetInPanel } from './emptyAt';
 import './states.css';
 
 /**
@@ -60,14 +61,6 @@ export function fieldBox(empty: DOMRect, line: DOMRect, panel: DOMRect, body: DO
 const sameBox = (a: Box | null, b: Box) =>
   !!a && a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
 
-/**
- * How far below the top of the panel's content an element starts, scrolled or not. A full-panel Empty writes it
- * into `--empty-at`, from which states.css puts the line at the same height in every panel (spec 3.14).
- */
-export function offsetInPanel(el: DOMRect, panel: DOMRect, scrollTop: number): number {
-  return Math.max(0, Math.round(el.top - panel.top + scrollTop));
-}
-
 /** Measures the field's box and keeps it current as the panel or the Empty changes size. */
 function useFieldBox(on: boolean, root: RefObject<HTMLDivElement | null>, line: RefObject<HTMLParagraphElement | null>) {
   const [box, setBox] = useState<Box | null>(null);
@@ -87,10 +80,28 @@ function useFieldBox(on: boolean, root: RefObject<HTMLDivElement | null>, line: 
     };
     measure();
     if (typeof ResizeObserver === 'undefined') return;
+    // The panel, the Empty, and everything above it in the panel: a filter row that wraps, a bar or a section that
+    // arrives above it moves the Empty down without changing its size, and --empty-at would go stale.
     const watch = new ResizeObserver(measure);
-    watch.observe(panel);
-    watch.observe(el);
-    return () => watch.disconnect();
+    const ancestors: Element[] = [];
+    for (let n = el.parentElement; n && n !== panel.parentElement; n = n.parentElement) ancestors.push(n);
+    const follow = () => {
+      watch.disconnect();
+      watch.observe(panel);
+      watch.observe(el);
+      for (let n: Element | null = el; n && n !== panel; n = n.parentElement)
+        for (let above = n.previousElementSibling; above; above = above.previousElementSibling) watch.observe(above);
+    };
+    follow();
+    const arrivals = new MutationObserver(() => {
+      follow();
+      measure();
+    });
+    for (const n of ancestors) arrivals.observe(n, { childList: true });
+    return () => {
+      watch.disconnect();
+      arrivals.disconnect();
+    };
   }, [on, root, line]);
   return box;
 }
