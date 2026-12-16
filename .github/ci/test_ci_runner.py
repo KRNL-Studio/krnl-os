@@ -227,8 +227,10 @@ class RemovalTests(Case):
 
     def test_sweep_reads_every_page(self):
         for number in range(150):
-            self.github.runners[number] = {"id": number, "name": f"krnl-mac-{number}", "status": "online"}
-        self.github.runners[150] = {"id": 150, "name": "krnl-2404-1764000000-abcdef", "status": "offline"}
+            self.github.runners[number] = {"id": number, "name": f"krnl-mac-{number}", "status": "online",
+                                           "busy": False}
+        self.github.runners[150] = {"id": 150, "name": "krnl-2404-1764000000-abcdef",
+                                    "status": "offline", "busy": False}
         self.registrar().sweep()
         self.assertNotIn(150, self.github.runners)
         pages = [path for method, path, _ in self.github.calls if method == "GET"]
