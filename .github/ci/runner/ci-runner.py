@@ -2,11 +2,13 @@
 """Operate the workstation's copy-on-write Ubuntu guests."""
 
 import argparse
+import base64
 import contextlib
 import fcntl
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -15,6 +17,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path.home() / "krnl-build/ci"
@@ -23,21 +27,43 @@ CONTROL = ROOT / "control"
 LOGS = ROOT / "logs"
 CONSOLE_LOG_COUNT = 20
 CONSOLE_LOG_BYTES = 4 * 1024**2
-RELEASES = ("2204", "2404", "2604")
-REPO = "https://github.com/KRNL-Studio/krnl-os"
+# The Ubuntu images. Each is booted by the guest of the same name, and 24.04's by the release guest too.
+IMAGES = ("2204", "2404", "2604")
+# Each guest the host runs, one at a time per guest (krnl-ci-vm@<name>.service): the image it boots, the
+# labels its runner takes and its role. A build guest takes any job the gate admits. The release guest
+# takes only a release tag's or main's jobs (job-gate.sh), and never gets the build cache disk.
+GUESTS = {
+    "2204": {"image": "2204", "labels": ("krnl-2204", "krnl-linux"), "role": "build"},
+    "2404": {"image": "2404", "labels": ("krnl-2404", "krnl-linux"), "role": "build"},
+    "2604": {"image": "2604", "labels": ("krnl-2604", "krnl-linux"), "role": "build"},
+    "release": {"image": "2404", "labels": ("krnl-release",), "role": "release"},
+}
+REPO_SLUG = "KRNL-Studio/krnl-os"
+REPO = f"https://github.com/{REPO_SLUG}"
+API = "https://api.github.com"
+# The host's own GitHub token, which registers each guest for one job. It stays on the host: no guest
+# ever sees it. A fine-grained token for KRNL-Studio/krnl-os only, with the repository permission
+# "Administration: Read and write", which GitHub requires to register and remove a runner.
+TOKEN_FILE = Path.home() / ".config/krnl-ci/github-token"
+# The repository's own runner group, "Default".
+RUNNER_GROUP = 1
+# Tries to register a guest before the service gives up and systemd starts it again (RestartSec).
+REGISTER_TRIES = 5
 RESERVE = 60 * 1024**3
 # 50 GiB, grown from 35 on 26 November 2026 to hold the build caches (CACHE_GIB). Its largest use
 # (three images, two job overlays and the caches, about 45 GiB) still leaves the SSD over RESERVE.
 CAP = 53_687_091_200
-# Each release's build cache disk (sccache, Cargo's registry and git checkouts, npm's cache), in GiB.
-# It outlives the job; a release runs one guest at a time, so it has one writer. 2604 runs most jobs.
+# Each build guest's cache disk (sccache, Cargo's registry and git checkouts, npm's cache), in GiB.
+# It outlives the job; a guest runs one job at a time, so it has one writer. 2604 runs most jobs.
+# The release guest has none: nothing another job wrote reaches a job that holds release secrets.
 CACHE_GIB = {"2204": 4, "2404": 6, "2604": 6}
 # Two vCPUs per guest, two guests admitted at once. Four were tried on 25 November 2026: with both
 # slots busy the workstation's 4 cores (8 threads) were the limit, so jobs were no faster (a cold
 # side-by-side build 11.5 minutes against 10.6) while the desktop's CPU pressure rose tenfold.
 GUEST_CPUS = 2
-# The Rust workspace runs on 26.04. Leave 1.5 GiB above its RAM for QEMU and host I/O.
-GUEST_MEMORY_MIB = {"2204": 5632, "2404": 5632, "2604": 8192}
+# The Rust workspace runs on 26.04. Leave 1.5 GiB above its RAM for QEMU and host I/O. The release
+# guest only signs and publishes what the builds made.
+GUEST_MEMORY_MIB = {"2204": 5632, "2404": 5632, "2604": 8192, "release": 4096}
 RUNNER_VERSION = "2.338.2"
 RUNNER_SHA256 = "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
 # The job-started hook that refuses a pull request from a fork (job-gate.sh). Install it beside this
@@ -48,11 +74,35 @@ BOOTSTRAP = """#!/bin/sh
 set -eu
 install -d -m 700 /run/krnl-ci-seed
 mount -o ro LABEL=CIDATA /run/krnl-ci-seed
-cd /opt/actions-runner
-umask 077
-tar -xf /run/krnl-ci-seed/runner-state.tar .runner .credentials .credentials_rsaparams
-chown ci:ci .runner .credentials .credentials_rsaparams
+# This guest's runner registration, made by the host for this guest alone. GitHub takes it back after
+# one job. Only the listener reads it, and removes it as it starts.
+install -d -o ci -g ci -m 700 /run/krnl-ci-jit
+install -o ci -g ci -m 600 /run/krnl-ci-seed/jit-config /run/krnl-ci-jit/config
 umount /run/krnl-ci-seed
+# The seed wrote this guest's role. job-gate.sh reads it beside itself.
+role=$(cat /usr/local/lib/krnl-ci/krnl-ci-role)
+case "$role" in
+  build | release) ;;
+  *) echo "krnl-ci: unknown guest role" >&2; exit 1 ;;
+esac
+install -d /etc/systemd/system/krnl-actions-runner.service.d
+cat > /usr/local/lib/krnl-ci/listen-once <<'EOF'
+#!/bin/sh
+set -eu
+cd /opt/actions-runner
+# The runner reads its registration from this variable and removes it from its environment, so no
+# step of the job inherits it.
+ACTIONS_RUNNER_INPUT_JITCONFIG=$(cat /run/krnl-ci-jit/config)
+export ACTIONS_RUNNER_INPUT_JITCONFIG
+rm -f /run/krnl-ci-jit/config
+exec ./run.sh
+EOF
+chmod 755 /usr/local/lib/krnl-ci/listen-once
+cat > /etc/systemd/system/krnl-actions-runner.service.d/listen.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/local/lib/krnl-ci/listen-once
+EOF
 # Give the listener time to report completion and exit. If it stays offline and holds the slot,
 # force the disposable guest off after 30 seconds.
 umask 022
@@ -78,7 +128,6 @@ sync
 exec systemctl poweroff --force --force
 EOF
 chmod 755 /usr/local/lib/krnl-ci/poweroff-after-job.sh
-install -d /etc/systemd/system/krnl-actions-runner.service.d
 cat > /etc/systemd/system/krnl-actions-runner.service.d/job-done.conf <<'EOF'
 [Service]
 Environment=ACTIONS_RUNNER_HOOK_JOB_COMPLETED=/usr/local/lib/krnl-ci/job-done.sh
@@ -89,6 +138,18 @@ cat > /etc/systemd/system/krnl-actions-runner.service.d/job-gate.conf <<'EOF'
 [Service]
 Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/krnl-ci/job-gate.sh
 EOF
+# A release tag's build on a build guest starts from empty caches on this guest's own disk, so nothing
+# an earlier job left on the cache disk reaches it. job-gate.sh runs this, as root, before any step.
+cat > /usr/local/lib/krnl-ci/drop-cache.sh <<'EOF'
+#!/bin/sh
+set -eu
+for dir in /home/ci/.cargo/registry /home/ci/.cargo/git /var/cache/krnl-ci; do
+  if mountpoint -q "$dir"; then umount "$dir"; fi
+done
+for dir in sccache npm cargo-registry cargo-git; do install -d -o ci -g ci "/var/cache/krnl-ci/$dir"; done
+! mountpoint -q /var/cache/krnl-ci
+EOF
+chmod 755 /usr/local/lib/krnl-ci/drop-cache.sh
 cat > /etc/systemd/system/krnl-ci-done.path <<'EOF'
 [Path]
 PathExists=/run/krnl-ci-done/job
@@ -125,7 +186,10 @@ cache_disk() {
     fi
   } > /etc/systemd/system/krnl-actions-runner.service.d/cache.conf
 }
-cache_disk || rm -f /etc/systemd/system/krnl-actions-runner.service.d/cache.conf
+# The release guest never mounts a cache disk, even if one were attached.
+if [ "$role" = build ]; then
+  cache_disk || rm -f /etc/systemd/system/krnl-actions-runner.service.d/cache.conf
+fi
 # The image's runner unit says CARGO_BUILD_JOBS=2. Follow the CPUs this guest was given (GUEST_CPUS
 # below) instead, so the image need not be rebuilt if that changes.
 cat > /etc/systemd/system/krnl-actions-runner.service.d/cpus.conf <<EOF
@@ -155,47 +219,211 @@ def require_volume(*, for_job=True):
         raise RuntimeError("CI stops below 60 GiB free on the workstation SSD")
 
 
-def paths(release):
-    stem = f"job-{release}"
+def paths(name):
+    stem = f"job-{name}"
+    image = GUESTS[name]["image"]
     return {
-        "base": VOLUME / f"images/ubuntu-{release}.qcow2",
-        "ready": VOLUME / f"images/ubuntu-{release}.ready",
-        "state": VOLUME / f"state/krnl-{release}.tar",
+        "base": VOLUME / f"images/ubuntu-{image}.qcow2",
+        "ready": VOLUME / f"images/ubuntu-{image}.ready",
         "disk": VOLUME / f"staging/{stem}.qcow2",
         "seed": VOLUME / f"staging/{stem}.iso",
         "cloud": VOLUME / f"staging/{stem}-user.yml",
         "meta": VOLUME / f"staging/{stem}-meta.yml",
         "network": VOLUME / f"staging/{stem}-net.yml",
+        "jit": VOLUME / f"staging/{stem}-jit",
         "qmp": CONTROL / f"{stem}-qmp.sock",
         "admit": CONTROL / f"{stem}-admit.sock",
         "known": CONTROL / f"{stem}-hosts",
-        "cache": VOLUME / f"cache/ubuntu-{release}.img",
+        # Only a build guest has one (CACHE_GIB).
+        "cache": VOLUME / f"cache/ubuntu-{name}.img" if name in CACHE_GIB else None,
     }
 
 
 def prune(paths_for_guest):
-    for key in ("disk", "seed", "cloud", "meta", "network", "qmp", "admit", "known"):
+    for key in ("disk", "seed", "cloud", "meta", "network", "jit", "qmp", "admit", "known"):
         paths_for_guest[key].unlink(missing_ok=True)
 
 
-def seed(paths_for_guest, release):
-    import base64
-
+def seed(paths_for_guest, name, config):
     p = paths_for_guest
     gate = JOB_GATE.read_bytes()
+    role = base64.b64encode(f"{GUESTS[name]['role']}\n".encode()).decode()
     p["cloud"].write_text(
         "#cloud-config\nwrite_files:\n"
         "  - path: /usr/local/sbin/krnl-ci-bootstrap\n    permissions: '0700'\n    encoding: b64\n"
         f"    content: {base64.b64encode(BOOTSTRAP.encode()).decode()}\n"
         "  - path: /usr/local/lib/krnl-ci/job-gate.sh\n    permissions: '0755'\n    encoding: b64\n"
         f"    content: {base64.b64encode(gate).decode()}\n"
+        "  - path: /usr/local/lib/krnl-ci/krnl-ci-role\n    permissions: '0644'\n    encoding: b64\n"
+        f"    content: {role}\n"
         "runcmd:\n  - [ /usr/local/sbin/krnl-ci-bootstrap ]\n"
     )
-    p["meta"].write_text(f"instance-id: krnl-ci-job-{release}\nlocal-hostname: krnl-{release}\n")
+    p["meta"].write_text(f"instance-id: krnl-ci-job-{name}\nlocal-hostname: krnl-{name}\n")
     p["network"].write_text(NETWORK)
+    p["jit"].write_text(config)
     run("xorriso", "-as", "mkisofs", "-quiet", "-volid", "CIDATA", "-joliet", "-rock", "-graft-points",
         "-output", p["seed"], f"user-data={p['cloud']}", f"meta-data={p['meta']}",
-        f"network-config={p['network']}", f"runner-state.tar={p['state']}", stdout=subprocess.DEVNULL)
+        f"network-config={p['network']}", f"jit-config={p['jit']}", stdout=subprocess.DEVNULL)
+
+
+class GitHubError(RuntimeError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def read_token(path=TOKEN_FILE):
+    """The host's GitHub token. Refuse one other users could read, so it never travels further."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"no GitHub token at {path}. Each guest is registered for one job with a fine-grained token for "
+            f"{REPO_SLUG} only, with the repository permission Administration: Read and write. Save it there "
+            "with mode 600"
+        ) from None
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError(f"{path} must belong to this user and be readable by no one else (chmod 600)")
+    token = path.read_text().strip()
+    if not token or any(char.isspace() for char in token):
+        raise RuntimeError(f"{path} must hold one GitHub token and nothing else")
+    return token
+
+
+def github_api(token, *, opener=urllib.request.urlopen):
+    """A function that calls GitHub's REST API with the host's token and returns the parsed reply."""
+
+    def call(method, path, body=None):
+        headers = {"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}",
+                   "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "krnl-ci-runner"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(API + path, data=data, method=method, headers=headers)
+        try:
+            with opener(request, timeout=30) as response:
+                reply = response.read()
+        except urllib.error.HTTPError as error:
+            raise GitHubError(error.code, f"GitHub answered {error.code} to {method} {path}") from None
+        except (urllib.error.URLError, OSError) as error:
+            reason = getattr(error, "reason", error)
+            raise GitHubError(None, f"GitHub could not be reached for {method} {path}: {reason}") from None
+        try:
+            return json.loads(reply) if reply else None
+        except ValueError:
+            raise GitHubError(None, f"GitHub's reply to {method} {path} is not JSON") from None
+
+    return call
+
+
+def without_updates(encoded):
+    """The registration with self-update turned off, as `config.sh --disableupdate` did: each guest keeps
+    the runner version checked into its image (RUNNER_VERSION). Anything unexpected passes unchanged,
+    and the runner then updates itself as GitHub asks."""
+    try:
+        files = json.loads(base64.b64decode(encoded, validate=True))
+        settings = json.loads(base64.b64decode(files[".runner"], validate=True))
+        if not isinstance(settings, dict):
+            raise ValueError("not an object")
+        for key in [key for key in settings if key.lower() == "disableupdate"]:
+            del settings[key]
+        settings["disableUpdate"] = True
+        files[".runner"] = base64.b64encode(json.dumps(settings).encode()).decode()
+        return base64.b64encode(json.dumps(files).encode()).decode()
+    except (ValueError, KeyError, TypeError) as error:
+        print(f"ci-runner: left the registration's update setting as GitHub made it ({type(error).__name__})",
+              file=sys.stderr, flush=True)
+        return encoded
+
+
+class Registrar:
+    """Registers a guest's runner for one job (GitHub's just-in-time runner configuration) and removes
+    the registration once the guest is gone. The configuration lets one runner take one job; GitHub
+    deletes the runner when that job ends, so nothing a job can read from its guest is any use after it.
+    """
+
+    def __init__(self, name, api, *, sleep=time.sleep, clock=time.time, stopping=lambda: False):
+        self.name = name
+        self.api = api
+        self.sleep = sleep
+        self.clock = clock
+        self.stopping = stopping
+        self.pattern = re.compile(rf"krnl-{re.escape(name)}-[0-9]+-[0-9a-f]{{6}}")
+
+    def runner_name(self):
+        return f"krnl-{self.name}-{int(self.clock())}-{os.urandom(3).hex()}"
+
+    def create(self):
+        """Returns the new runner's id and its configuration for `run.sh`."""
+        labels = ["self-hosted", "Linux", "X64", *GUESTS[self.name]["labels"]]
+        problem = "no attempt was made"
+        for attempt in range(REGISTER_TRIES):
+            if self.stopping():
+                raise RuntimeError(f"krnl-{self.name}: stopping before the guest was registered")
+            name = self.runner_name()
+            try:
+                reply = self.api("POST", f"/repos/{REPO_SLUG}/actions/runners/generate-jitconfig",
+                                 {"name": name, "runner_group_id": RUNNER_GROUP, "labels": labels,
+                                  "work_folder": "_work"})
+            except GitHubError as error:
+                if error.status in (401, 403, 404):
+                    raise RuntimeError(
+                        f"krnl-{self.name}: {error}. The token in {TOKEN_FILE} must be a fine-grained token for "
+                        f"{REPO_SLUG} with the repository permission Administration: Read and write"
+                    ) from None
+                if error.status == 409:
+                    problem = f"{error} (the name {name} is taken)"
+                    continue
+                if error.status == 422:
+                    raise RuntimeError(f"krnl-{self.name}: {error}: GitHub refused the runner's settings") from None
+                problem = str(error)
+                if attempt + 1 < REGISTER_TRIES:
+                    self.sleep(min(5 * 2**attempt, 60))
+                continue
+            runner = reply.get("runner") if isinstance(reply, dict) else None
+            config = reply.get("encoded_jit_config") if isinstance(reply, dict) else None
+            if (not isinstance(runner, dict) or not isinstance(runner.get("id"), int) or
+                    not isinstance(config, str) or not config):
+                raise RuntimeError(f"krnl-{self.name}: GitHub's registration reply is not what was expected")
+            print(f"krnl-{self.name}: registered {name} (runner {runner['id']}) for one job", flush=True)
+            return runner["id"], without_updates(config)
+        raise RuntimeError(f"krnl-{self.name}: could not register a runner after {REGISTER_TRIES} tries: {problem}")
+
+    def remove(self, runner_id):
+        """Removes a registration. It never raises: GitHub removes a runner itself after its job, and
+        sweep() takes any that are left the next time this guest starts."""
+        try:
+            self.api("DELETE", f"/repos/{REPO_SLUG}/actions/runners/{runner_id}")
+            print(f"krnl-{self.name}: removed runner {runner_id}", flush=True)
+        except GitHubError as error:
+            if error.status == 404:
+                return  # GitHub removed it when its job ended
+            print(f"krnl-{self.name}: could not remove runner {runner_id} yet: {error}", file=sys.stderr, flush=True)
+
+    def sweep(self):
+        """Removes this guest's earlier registrations that are offline: a guest the host stopped, or
+        one that stopped with the host, before its runner took a job. It never raises."""
+        try:
+            page = 1
+            stale = []
+            while True:
+                reply = self.api("GET", f"/repos/{REPO_SLUG}/actions/runners?per_page=100&page={page}")
+                runners = reply.get("runners") if isinstance(reply, dict) else None
+                if not isinstance(runners, list):
+                    raise GitHubError(None, "GitHub's list of runners is not what was expected")
+                stale += [runner["id"] for runner in runners
+                          if isinstance(runner, dict) and isinstance(runner.get("id"), int) and
+                          isinstance(runner.get("name"), str) and self.pattern.fullmatch(runner["name"]) and
+                          runner.get("status") == "offline"]
+                if len(runners) < 100:
+                    break
+                page += 1
+        except GitHubError as error:
+            print(f"krnl-{self.name}: could not list old registrations: {error}", file=sys.stderr, flush=True)
+            return
+        for runner_id in stale:
+            self.remove(runner_id)
 
 
 def powerdown(path):
@@ -228,12 +456,12 @@ def shutdown(process, path):
 
 
 @contextlib.contextmanager
-def console_log(release):
+def console_log(name):
     LOGS.mkdir(mode=0o700, exist_ok=True)
     with contextlib.ExitStack() as stack:
         with (LOGS / ".rotate.lock").open("a") as rotation:
             fcntl.flock(rotation, fcntl.LOCK_EX)
-            path = LOGS / f"job-{time.time_ns()}-{release}-console.log"
+            path = LOGS / f"job-{time.time_ns()}-{name}-console.log"
             log = stack.enter_context(path.open("x+b", buffering=0))
             fcntl.flock(log, fcntl.LOCK_EX)
             logs = sorted(LOGS.glob("job-*-console.log"))
@@ -271,44 +499,71 @@ def capture_console(output, log):
 
 
 @contextlib.contextmanager
-def guest(release, *, listening=False, maintenance=False):
-    require_volume()
-    p = paths(release)
-    if not p["ready"].is_file() or not p["base"].is_file():
-        raise RuntimeError(f"Ubuntu {release} has not been prepared")
-    if listening and not p["state"].is_file():
-        raise RuntimeError(f"krnl-{release} has not been registered")
+def lock(path, *, shared=False, what):
+    with path.open("a") as file:
+        try:
+            fcntl.flock(file, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"{what} is in use") from None
+        yield
 
-    with (CONTROL / f"{release}.lock").open("a") as lock, contextlib.ExitStack() as stack:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+def qemu_argv(name, p, disk, *, listening):
+    network = "user,model=virtio-net-pci,mac=52:54:00:72:01:01"
+    if not listening:
+        network += f",hostfwd=tcp:127.0.0.1:{31000 + int(name)}-:22"
+    argv = [
+        "qemu-system-x86_64", "-machine", "pc,accel=kvm", "-smbios", "type=1,serial=ds=nocloud",
+        "-cpu", "host", "-smp", str(GUEST_CPUS), "-m", str(GUEST_MEMORY_MIB[name]),
+        "-display", "none", "-serial", "stdio" if listening else "none",
+        "-nodefaults", "-monitor", "none", "-no-reboot",
+        "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+        "-qmp", f"unix:{p['qmp']},server=on,wait=off", "-nic", network,
+        "-drive", f"file={disk},if=virtio,format=qcow2,cache=writeback",
+        "-device", "virtio-serial-pci", "-chardev", f"socket,id=admit,path={p['admit']},server=on,wait=off",
+        "-device", "virtserialport,chardev=admit,name=krnl-ci-admit",
+    ]
+    if listening:
+        argv.extend(["-drive", f"file={p['seed']},if=virtio,format=raw,readonly=on"])
+        if p["cache"] is not None and p["cache"].is_file():
+            argv.extend(["-drive", f"file={p['cache']},if=virtio,format=raw,cache=writeback"])
+    return argv
+
+
+@contextlib.contextmanager
+def guest(name, *, registrar=None, maintenance=False):
+    """A guest from its image. With a registrar it listens for one job; without, it is a maintenance
+    guest reached over SSH (on the image itself with maintenance=True, else on a throwaway overlay)."""
+    require_volume()
+    listening = registrar is not None
+    p = paths(name)
+    image = GUESTS[name]["image"]
+    if not p["ready"].is_file() or not p["base"].is_file():
+        raise RuntimeError(f"Ubuntu {image} has not been prepared")
+
+    # One guest per name at a time. A listening guest's overlay reads the image, so changing an image
+    # waits until no guest uses it, the release guest included.
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(lock(CONTROL / f"{name}.lock", what=f"krnl-{name}"))
+        stack.enter_context(lock(CONTROL / f"image-{image}.lock", shared=not maintenance,
+                                 what=f"Ubuntu {image}'s image (stop its guests first)"))
         prune(p)
         process = None
         capture = None
+        runner = None
         try:
+            if listening:
+                registrar.sweep()
+                runner, config = registrar.create()
             disk = p["base"] if maintenance else p["disk"]
             if not maintenance:
                 run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", p["base"], disk)
-            network = "user,model=virtio-net-pci,mac=52:54:00:72:01:01"
-            if not listening:
-                network += f",hostfwd=tcp:127.0.0.1:{31000 + int(release)}-:22"
-            argv = [
-                "qemu-system-x86_64", "-machine", "pc,accel=kvm", "-smbios", "type=1,serial=ds=nocloud",
-                "-cpu", "host", "-smp", str(GUEST_CPUS), "-m", str(GUEST_MEMORY_MIB[release]),
-                "-display", "none", "-serial", "stdio" if listening else "none",
-                "-nodefaults", "-monitor", "none", "-no-reboot",
-                "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
-                "-qmp", f"unix:{p['qmp']},server=on,wait=off", "-nic", network,
-                "-drive", f"file={disk},if=virtio,format=qcow2,cache=writeback",
-                "-device", "virtio-serial-pci", "-chardev", f"socket,id=admit,path={p['admit']},server=on,wait=off",
-                "-device", "virtserialport,chardev=admit,name=krnl-ci-admit",
-            ]
+            argv = qemu_argv(name, p, disk, listening=listening)
             if listening:
-                seed(p, release)
-                argv.extend(["-drive", f"file={p['seed']},if=virtio,format=raw,readonly=on"])
-                if p["cache"].is_file():
-                    argv.extend(["-drive", f"file={p['cache']},if=virtio,format=raw,cache=writeback"])
-                log = stack.enter_context(console_log(release))
-                print(f"Ubuntu {release} serial console: {log.name}", flush=True)
+                seed(p, name, config)
+                p["jit"].unlink()
+                log = stack.enter_context(console_log(name))
+                print(f"krnl-{name} serial console: {log.name}", flush=True)
                 process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
                 stack.enter_context(process.stdout)
                 capture = threading.Thread(target=capture_console, args=(process.stdout, log))
@@ -321,8 +576,11 @@ def guest(release, *, listening=False, maintenance=False):
                 shutdown(process, p["qmp"])
             if capture is not None:
                 capture.join()
-                print(f"Ubuntu {release} QEMU exited with status {process.returncode}", flush=True)
+                print(f"krnl-{name} QEMU exited with status {process.returncode}", flush=True)
             prune(p)
+            if runner is not None:
+                registrar.remove(runner)
+                registrar.sweep()
 
 
 def broker(path, ended):
@@ -358,10 +616,11 @@ def broker(path, ended):
             ended.wait(2)
 
 
-def serve(release):
+def serve(name, api=None):
     ended = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: ended.set())
-    with guest(release, listening=True) as (process, p):
+    registrar = Registrar(name, api or github_api(read_token()), sleep=ended.wait, stopping=ended.is_set)
+    with guest(name, registrar=registrar) as (process, p):
         stopped = threading.Event()
         slots = threading.Thread(target=broker, args=(p["admit"], stopped), daemon=True)
         slots.start()
@@ -374,23 +633,23 @@ def serve(release):
             slots.join()
 
 
-def ssh_command(release, path):
+def ssh_command(image, path):
     return ("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "LogLevel=ERROR",
             "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=4", "-o", f"UserKnownHostsFile={path}",
-            "-p", str(31000 + int(release)), "-i", str(VOLUME / "staging/guest-proof-key"), "ci@127.0.0.1")
+            "-p", str(31000 + int(image)), "-i", str(VOLUME / "staging/guest-proof-key"), "ci@127.0.0.1")
 
 
-def connect_guest(process, release, path):
-    command = ssh_command(release, path)
+def connect_guest(process, image, path):
+    command = ssh_command(image, path)
     for _ in range(150):
         if process.poll() is not None:
-            raise RuntimeError(f"Ubuntu {release} guest exited while starting")
+            raise RuntimeError(f"Ubuntu {image} guest exited while starting")
         result = subprocess.run((*command, "true"), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if result.returncode == 0:
             return command
         time.sleep(2)
-    raise RuntimeError(f"Ubuntu {release} SSH did not start")
+    raise RuntimeError(f"Ubuntu {image} SSH did not start")
 
 
 def check_runner(command):
@@ -401,88 +660,77 @@ def check_runner(command):
     return version
 
 
-def refresh(release):
+def refresh(image):
     archive = VOLUME / f"staging/actions-runner-linux-x64-{RUNNER_VERSION}.tar.gz"
     with archive.open("rb") as data:
         digest = hashlib.file_digest(data, "sha256").hexdigest()
         if digest != RUNNER_SHA256:
             raise RuntimeError("runner archive checksum differs")
         data.seek(0)
-        with guest(release, maintenance=True) as (process, p):
-            command = connect_guest(process, release, p["known"])
+        with guest(image, maintenance=True) as (process, p):
+            command = connect_guest(process, image, p["known"])
             run(*command, "tar -xzf - -C /opt/actions-runner", stdin=data)
             version = check_runner(command)
-    print(f"krnl-{release}: verified Runner.Listener {version}")
+    print(f"krnl-{image}: verified Runner.Listener {version}")
 
 
-def make_cache(release):
+def make_cache(name):
     # A sparse ext4 image: it takes room on the volume only as the guest fills it.
-    p = paths(release)
+    p = paths(name)
+    if p["cache"] is None:
+        raise RuntimeError(f"krnl-{name} has no build cache")
     if p["cache"].exists():
-        print(f"krnl-{release}: {p['cache']} is already there")
+        print(f"krnl-{name}: {p['cache']} is already there")
         return
     p["cache"].parent.mkdir(mode=0o700, exist_ok=True)
     pending = p["cache"].with_suffix(".new")
     with pending.open("wb") as image:
-        image.truncate(CACHE_GIB[release] * 1024**3)
+        image.truncate(CACHE_GIB[name] * 1024**3)
     run("mkfs.ext4", "-q", "-F", "-m", "0", "-L", "KRNLCACHE", "-E", "root_owner=1000:1000", pending)
     pending.replace(p["cache"])
-    print(f"krnl-{release}: made a {CACHE_GIB[release]} GiB build cache")
+    print(f"krnl-{name}: made a {CACHE_GIB[name]} GiB build cache")
 
 
-def bake(release, toolchain, targets):
-    # Changes the base image itself, so its guest must be stopped: guest() takes the release's lock.
+def bake(image, toolchain, targets):
+    # Changes the base image itself, so its guests must be stopped: guest() takes the image's lock.
     script = Path(__file__).with_name("bake-guest.sh").read_bytes()
-    with guest(release, maintenance=True) as (process, p):
-        command = connect_guest(process, release, p["known"])
+    with guest(image, maintenance=True) as (process, p):
+        command = connect_guest(process, image, p["known"])
         run(*command, shlex.join(("sudo", "bash", "-s", "--", toolchain, *targets)), input=script)
-    print(f"krnl-{release}: baked Rust {toolchain} and sccache into the image")
+    print(f"krnl-{image}: baked Rust {toolchain} and sccache into the image")
 
 
-def register():
-    if subprocess.run(("systemctl", "--user", "is-active", "--quiet", "krnl-ci.target")).returncode == 0:
-        raise RuntimeError("stop the runners before registering")
-    token = sys.stdin.readline().strip()
-    if not token:
-        raise RuntimeError("supply the repository registration token on standard input")
-    run("systemctl", "--user", "start", "krnl-ci-volume.service")
-    for release in RELEASES:
-        state = paths(release)["state"]
-        if state.exists():
-            continue
-        with guest(release) as (process, p):
-            command = connect_guest(process, release, p["known"])
-            check_runner(command)
-            options = shlex.join(("--unattended", "--disableupdate", "--url", REPO,
-                                 "--name", f"krnl-{release}-rog", "--labels", f"krnl-{release},krnl-linux",
-                                 "--work", "_work", "--replace"))
-            code = f'cd /opt/actions-runner && read -r token && ./config.sh {options} --token "$token"'
-            run(*command, f"bash -c {shlex.quote(code)}", input=(token + "\n").encode(),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            data = run(*command, "tar -C /opt/actions-runner -cf - .runner .credentials .credentials_rsaparams",
-                       stdout=subprocess.PIPE).stdout
-            pending = state.with_suffix(".new")
-            pending.write_bytes(data)
-            pending.replace(state)
-        print(f"Registered krnl-{release}-rog")
+def check_token():
+    api = github_api(read_token())
+    try:
+        reply = api("GET", f"/repos/{REPO_SLUG}/actions/runners?per_page=100")
+    except GitHubError as error:
+        raise RuntimeError(f"{error}. The token in {TOKEN_FILE} must be a fine-grained token for {REPO_SLUG} "
+                           "with the repository permission Administration: Read and write") from None
+    for runner in reply.get("runners", []) if isinstance(reply, dict) else []:
+        print(f"{runner.get('name')}: {runner.get('status')}{' (busy)' if runner.get('busy') else ''}")
+    print(f"The token can list {REPO_SLUG}'s runners.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("status", "start", "stop", "register", "prune", "serve", "wait-volume",
-                                            "refresh", "cache", "bake"))
-    parser.add_argument("release", nargs="?", choices=RELEASES)
+    parser.add_argument("command", choices=("status", "start", "stop", "check-token", "prune", "serve",
+                                            "wait-volume", "refresh", "cache", "bake"))
+    # serve: a guest (GUESTS). refresh, cache and bake: an Ubuntu image (IMAGES).
+    parser.add_argument("guest", nargs="?", choices=tuple(GUESTS))
     # bake: the Rust toolchain (krnl/rust-toolchain.toml's channel), then any extra targets.
     parser.add_argument("toolchain", nargs="?")
     parser.add_argument("targets", nargs="*")
     args = parser.parse_args()
     os.umask(0o077)
     CONTROL.mkdir(mode=0o700, exist_ok=True)
+    if args.command in ("refresh", "cache", "bake") and args.guest not in IMAGES:
+        parser.error(f"{args.command} requires an Ubuntu label: {', '.join(IMAGES)}")
 
     if args.command == "serve":
-        if not args.release:
-            parser.error("serve requires an Ubuntu label")
-        serve(args.release)
+        if not args.guest:
+            parser.error("serve requires a guest")
+        serve(args.guest)
     elif args.command == "wait-volume":
         for _ in range(40):
             if os.path.ismount(VOLUME):
@@ -491,39 +739,35 @@ def main():
             time.sleep(0.25)
         raise RuntimeError("CI quota mount did not start")
     elif args.command == "refresh":
-        if not args.release:
-            parser.error("refresh requires an Ubuntu label")
-        refresh(args.release)
+        refresh(args.guest)
     elif args.command == "cache":
-        if not args.release:
-            parser.error("cache requires an Ubuntu label")
-        with (CONTROL / f"{args.release}.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            make_cache(args.release)
+        with lock(CONTROL / f"{args.guest}.lock", what=f"krnl-{args.guest}"):
+            make_cache(args.guest)
     elif args.command == "bake":
-        if not args.release or not args.toolchain:
+        if not args.toolchain:
             parser.error("bake requires an Ubuntu label and a Rust toolchain")
-        bake(args.release, args.toolchain, args.targets)
-    elif args.command == "register":
-        register()
+        bake(args.guest, args.toolchain, args.targets)
+    elif args.command == "check-token":
+        check_token()
     elif args.command == "start":
+        read_token()
         run("systemctl", "--user", "start", "krnl-ci-volume.service")
         require_volume()
-        for release in RELEASES:
-            p = paths(release)
-            if not p["ready"].is_file() or not p["state"].is_file():
-                raise RuntimeError(f"krnl-{release} needs a prepared image and registration")
+        for image in IMAGES:
+            p = paths(image)
+            if not p["ready"].is_file():
+                raise RuntimeError(f"Ubuntu {image} needs a prepared image")
         run("systemctl", "--user", "enable", "--now", "krnl-ci.target")
     elif args.command == "stop":
         run("systemctl", "--user", "disable", "--now", "krnl-ci.target")
         run("systemctl", "--user", "stop", "krnl-ci-volume.service")
     elif args.command == "status":
         run("df", "-h", ROOT)
+        print(f"GitHub token: {'present' if TOKEN_FILE.is_file() else f'missing ({TOKEN_FILE})'}")
         if os.path.ismount(VOLUME):
             run("df", "-h", VOLUME)
-            for release in RELEASES:
-                p = paths(release)
-                print(f"krnl-{release}: prepared={p['ready'].is_file()} registered={p['state'].is_file()}")
+            for image in IMAGES:
+                print(f"Ubuntu {image}: prepared={paths(image)['ready'].is_file()}")
         else:
             print("CI volume is stopped")
         run("systemctl", "--user", "list-units", "--all", "krnl-ci*.service", "krnl-ci.target", "--no-pager")
@@ -533,13 +777,13 @@ def main():
             run("systemctl", "--user", "start", "krnl-ci-volume.service")
         try:
             require_volume(for_job=False)
-            for release in RELEASES:
-                with (CONTROL / f"{release}.lock").open("a") as lock:
+            for name in GUESTS:
+                with (CONTROL / f"{name}.lock").open("a") as held:
                     try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
                         continue
-                    prune(paths(release))
+                    prune(paths(name))
             run("df", "-h", VOLUME)
         finally:
             if not mounted:
@@ -551,7 +795,7 @@ if __name__ == "__main__":
         main()
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         if isinstance(error, subprocess.CalledProcessError):
-            # In particular, never echo a failed registration command or any input to it.
+            # In particular, never echo a command whose input holds a credential.
             print(f"ci-runner action failed (exit {error.returncode})", file=sys.stderr)
         else:
             print(f"ci-runner: {error}", file=sys.stderr)
