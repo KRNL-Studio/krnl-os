@@ -644,7 +644,8 @@ Old sizes map until wave 5: `2xs`, `xs` to `xs`; `sm` to `sm`; `md`, `default` t
 sonner, bottom right 16 px from the panel edge (phone: bottom centre, 16 px above the safe area, and above
 the composer when one is focused), 360 max, popover ground, radius 8, `--elev-float`, padding 12, 13/400
 text-1, optional 16 px icon (success text-2 check, error `--danger-fg`), one optional ghost xs action ("Undo",
-"Open"). 4 s, 8 s with an action. A toast never covers what the reader is about to press: it rises above a box
+"Open"). 4 s, 8 s with an action. Several stack open, up to 3 whole toasts 14 px apart: a collapsed stack showed
+the ones behind as empty bars. A toast never covers what the reader is about to press: it rises above a box
 marked `data-toast-clear` (a composer, a dialog's or sheet's footer) that it would cover, 8 px clear of it
 (`shell/toastRoom.ts`). On a phone it also keeps above the keyboard and rises above a whole open dialog or sheet,
 which leaves the toast room at the top of the screen.

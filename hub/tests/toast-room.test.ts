@@ -226,6 +226,21 @@ describe('AppToaster on a phone', () => {
     expect(style('--toast-bottom')).toBe(`${844 - 500 + 8}px`);
     expect(style('--toast-room')).toBe('76px');
   });
+
+  // F53: collapsed, the toasts behind the front one showed as empty bars. The stack is open, so each one reads, and
+  // the room it takes counts every toast in it.
+  test('two toasts both show in full, and the room counts both', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    boxAt({ 'data-slot': 'dialog-content' }, 500, 344);
+    toast('Saved');
+    toast.error('Name the agent');
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(document.querySelectorAll('[data-sonner-toast]').length).toBe(2);
+    });
+    for (const t of document.querySelectorAll('[data-sonner-toast]')) expect(t.getAttribute('data-expanded')).toBe('true');
+    await vi.waitFor(() => expect(style('--toast-room')).toBe(`${52 + 14 + 52 + 16 + 8}px`));
+  });
 });
 
 test('the composers and the footers of dialogs and sheets keep toasts clear', () => {

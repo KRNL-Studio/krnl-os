@@ -10,8 +10,10 @@ const liveToasts = (within: Element) => [
 ];
 /** Content an open dialog has put out of reach. */
 const BEHIND = '[inert], [aria-hidden="true"]';
-/** Sonner's gap between toasts, of which a collapsed stack shows a strip per toast behind the front one. */
+/** Sonner's gap between toasts in a stack. */
 const STACK_GAP = 14;
+/** Sonner's default: the most toasts shown at once. */
+const VISIBLE = 3;
 
 /** How much of the layout viewport's foot the on-screen keyboard covers, in CSS px. */
 function keyboard(): number {
@@ -65,8 +67,9 @@ export function AppToaster() {
       // A toast on its way out keeps the room it had until it has gone, so it never fades out on top of the box.
       if (!toasts.length) return;
       page.observe(document.body, { childList: true, subtree: true });
-      // A collapsed stack shows the front toast and a strip of up to two behind it.
-      const band = Math.max(...toasts.map((t) => t.offsetHeight)) + STACK_GAP * (Math.min(toasts.length, 3) - 1);
+      // The stack is open: up to three whole toasts, newest at the foot, 14 px apart.
+      const shown = toasts.filter((t) => t.dataset.visible !== 'false').slice(0, VISIBLE);
+      const band = shown.reduce((sum, t) => sum + t.offsetHeight, 0) + STACK_GAP * (shown.length - 1);
       // A box behind an open dialog (the page's composer, made inert or hidden while the dialog is up) cannot be
       // pressed, so the toasts do not rise for it and land on the dialog's body.
       const boxes = [...document.querySelectorAll(phone ? TOAST_CLEAR_PHONE : TOAST_CLEAR)].filter(
@@ -120,15 +123,17 @@ export function AppToaster() {
     };
   }, [phone]);
   // Sonner reads `offset` from 600 px up and `mobileOffset` below; both are this app's phone below 768. On a phone the
-  // toasts keep 16 px above the safe area, unless they have risen higher than that.
+  // toasts keep 16 px above the safe area, unless they have risen higher than that. The stack is always open
+  // (`expand`): collapsed, the toasts behind the front one showed as empty bars, their words hidden.
   const phoneBottom = `max(var(--toast-bottom, ${TOAST_EDGE_PHONE}px), calc(${TOAST_EDGE_PHONE}px + env(safe-area-inset-bottom)))`;
   return phone ? (
     <Toaster
+      expand
       position="bottom-center"
       offset={{ bottom: phoneBottom }}
       mobileOffset={{ bottom: phoneBottom, left: TOAST_EDGE_PHONE, right: TOAST_EDGE_PHONE }}
     />
   ) : (
-    <Toaster position="bottom-right" offset={{ bottom: `var(--toast-bottom, ${TOAST_EDGE}px)` }} />
+    <Toaster expand position="bottom-right" offset={{ bottom: `var(--toast-bottom, ${TOAST_EDGE}px)` }} />
   );
 }
