@@ -24,7 +24,7 @@ const dom = await vi.hoisted(async () => {
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
 vi.mock('sonner', () => ({ toast }));
 
-const { missingTabLine, settingsTabs } = await import('../src/pages/Settings');
+const { missingTabLine, settingsTabs, usesText } = await import('../src/pages/Settings');
 const { projectSettingsTabs } = await import('../src/pages/ProjectSettings');
 const { AutosaveInput, SAVED_MS, SettingsFrame, SettingsGroup, SettingsRow } =
   await import('../src/pages/SettingsSection');
@@ -68,6 +68,14 @@ test('a tab this workspace lacks says why, and a local one names no members or i
   expect(missingTabLine('archive', as('member'), false)).toBe('Only an admin of this workspace can open these settings');
   expect(missingTabLine('sharing', as('owner'), false)).toMatch(/^Sharing is for a workspace on one computer/);
   expect(missingTabLine('nowhere', as('owner'), true)).toBe('This page does not exist');
+});
+
+test('an invite code says how often it was used, never a bare number', () => {
+  expect(usesText(0)).toBe('Not used yet');
+  expect(usesText(1)).toBe('Used once');
+  expect(usesText(4)).toBe('Used 4 times');
+  expect(usesText(0, 5)).toBe('Used 0 of 5');
+  expect(usesText(5, 5)).toBe('Used 5 of 5');
 });
 
 test('a member sees no admin tabs', () => {

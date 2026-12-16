@@ -177,7 +177,7 @@ export function Settings() {
         {key === 'sharing' && <Sharing />}
         {key === 'rules' && <WorkspaceRules />}
         {key === 'codes' && <Codes onNew={() => setDialog('invite')} />}
-        {key === 'agents' && <Keys onConnect={() => setDialog('device')} />}
+        {key === 'agents' && <Keys />}
         {key === 'archive' && <SettingsArchive />}
         {key === 'export' && <Exports />}
         {key === 'connectors' && <ConnectorsSettings state={connectorsState} />}
@@ -769,28 +769,42 @@ function RemoveMember({ row, onClose }: { row: Row; onClose: () => void }) {
 
 /* ---------- Invite codes ---------- */
 
+/** How often a code was used, said as a fact rather than a bare number: "Not used yet", "Used 2 of 5". */
+export function usesText(uses: number, maxUses?: number): string {
+  if (maxUses) return `Used ${uses} of ${maxUses}`;
+  if (uses === 0) return 'Not used yet';
+  return uses === 1 ? 'Used once' : `Used ${uses} times`;
+}
+
 function Codes({ onNew }: { onNew: () => void }) {
   const w = useWorkspace();
+  // On a phone the meta has no room beside the trailing facts, so it takes a line of its own.
+  const phone = useIsMobile();
   const codes = useQuery(api.rooms.listCodes, { workspaceId: w.workspace._id });
   const revoke = useMutation(api.rooms.revokeCode);
   const now = Date.now();
   return (
     <QueryState
       data={codes}
-      skeleton={<ListSkeleton density="compact" rows={4} trailingColumns={['48px', '120px']} />}
+      skeleton={<ListSkeleton density="compact" rows={4} trailingColumns={['96px', '120px']} />}
       empty={
         <Empty line="No invite codes yet" action={{ label: 'New code', icon: Plus, onClick: onNew }} texture={false} />
       }
     >
       {(all) => (
-        <List aria-label="Invite codes" density="compact" columns={[]} trailingColumns={['48px', '120px']}>
+        <List
+          aria-label="Invite codes"
+          density={phone ? 'two-line' : 'compact'}
+          columns={[]}
+          trailingColumns={['96px', '120px']}
+        >
           {all.map((c) => {
             const dead =
               c.revoked ||
               (c.expiresAt !== undefined && c.expiresAt < now) ||
               (c.maxUses !== undefined && c.uses >= c.maxUses);
             const place = c.projectName ?? 'Whole workspace';
-            const used = `${c.uses}${c.maxUses ? `/${c.maxUses}` : ''}`;
+            const used = usesText(c.uses, c.maxUses);
             const ends = c.revoked
               ? 'Revoked'
               : c.expiresAt
@@ -802,9 +816,11 @@ function Codes({ onNew }: { onNew: () => void }) {
               <ListRow
                 key={c._id}
                 title={<span className={dead ? 'font-mono text-subtle-foreground' : 'font-mono'}>{c.display}</span>}
-                meta={`${place} · ${describePerms(c.perms)}`}
+                {...(phone
+                  ? { secondary: `${place} · ${describePerms(c.perms)}` }
+                  : { meta: `${place} · ${describePerms(c.perms)}` })}
                 trailing={[
-                  <span key="u" className="tabular-nums" aria-label={`Used ${used}`}>
+                  <span key="u" className="tabular-nums">
                     {used}
                   </span>,
                   <span key="e">{ends}</span>,
@@ -842,6 +858,7 @@ function Codes({ onNew }: { onNew: () => void }) {
 
 function Exports() {
   const w = useWorkspace();
+  const local = useLocality() === 'local';
   const userId = w.me.userId;
   // Only where the server can import: never on the legacy hosted backend, which has no such route.
   const canImport = useCanImport();
@@ -868,8 +885,9 @@ function Exports() {
       {canImport && (
         <SettingsList title="Import a workspace export">
           <p className="mb-3 text-xs text-subtle-foreground">
-            Make a new workspace from a ZIP that Export workspace made, here or on another computer. You become its owner.
-            Everyone else comes in as a former member, and keys, codes, connections and other secrets stay out.
+            {local
+              ? 'A new workspace from a ZIP that Export workspace made. Keys and other secrets stay out.'
+              : 'A new workspace you own, from an export ZIP. Others come in as former members; secrets stay out.'}
           </p>
           <div className="rounded-lg border border-border p-4">
             <ImportCard />
@@ -900,7 +918,7 @@ const ONLINE_MS = 3 * 60_000;
 type Ticks = { checked: ReadonlySet<string>; onCheck: (id: string, range: boolean) => void };
 
 /** Device keys, and for an owner workspace API keys, ticked together to revoke several at once (KOB-147). */
-function Keys({ onConnect }: { onConnect: () => void }) {
+function Keys() {
   const w = useWorkspace();
   const devices = useQuery(api.keys.list, { workspaceId: w.workspace._id });
   const owner = w.me.role === 'owner';
@@ -918,11 +936,7 @@ function Keys({ onConnect }: { onConnect: () => void }) {
       <div className="mb-10 empty:hidden">
         <LocalRunner />
       </div>
-      <DeviceKeys
-        keys={devices}
-        ticks={ticks((devices ?? []).filter((k) => !k.revoked).map((k) => k._id))}
-        onConnect={onConnect}
-      />
+      <DeviceKeys keys={devices} ticks={ticks((devices ?? []).filter((k) => !k.revoked).map((k) => k._id))} />
       {owner && (
         <WorkspaceKeys keys={scoped} ticks={ticks((scoped ?? []).filter((k) => !k.revoked).map((k) => k._id))} />
       )}
@@ -1020,11 +1034,9 @@ const hintOf = (hint: string) => <span className="font-mono">…{hint}</span>;
 function DeviceKeys({
   keys,
   ticks,
-  onConnect,
 }: {
   keys: FunctionReturnType<typeof api.keys.list> | undefined;
   ticks: Ticks;
-  onConnect: () => void;
 }) {
   const w = useWorkspace();
   // Each key's runner (its kit, Update) and who may start runs on it (spec 7: devices live here, not on Agents).
@@ -1033,25 +1045,21 @@ function DeviceKeys({
   const latest = useLatestKit();
   const devices = useMemo(() => devicesOf((members ?? []).filter((m) => isAgent(m.member))), [members]);
   const [limits, setLimits] = useState<DevicePolicy | null>(null);
+  const phone = useIsMobile();
   const now = Date.now();
   return (
     <QueryState
       data={keys}
       skeleton={<ListSkeleton density="compact" rows={3} trailingColumns={['120px']} />}
-      empty={
-        <Empty
-          line="No devices connected"
-          action={{ label: 'Connect a device', icon: MonitorSmartphone, onClick: onConnect }}
-          texture={false}
-        />
-      }
+      // One line: Connect a device is the header's action, so it is not offered twice.
+      empty={<Empty line="No devices connected" texture={false} />}
     >
       {(all) => (
         <SettingsList>
           {/* A revoked key can be neither ticked nor revoked again: the list keeps both slots so the rows line up. */}
           <List
             aria-label="Devices"
-            density="compact"
+            density={phone ? 'two-line' : 'compact'}
             columns={[]}
             trailingColumns={['120px']}
             reserve={{ check: true, menu: true }}
@@ -1067,6 +1075,7 @@ function DeviceKeys({
                   latest={latest}
                   now={now}
                   ticks={ticks}
+                  phone={phone}
                   onLimits={policy && !k.revoked ? () => setLimits(policy) : undefined}
                 />
               );
@@ -1087,6 +1096,7 @@ function DeviceKeyRow({
   latest,
   now,
   ticks,
+  phone,
   onLimits,
 }: {
   k: FunctionReturnType<typeof api.keys.list>[number];
@@ -1095,6 +1105,8 @@ function DeviceKeyRow({
   latest: string | null;
   now: number;
   ticks: Ticks;
+  /** On a phone the key and its facts take a second line: beside the trailing fact they were cut to "……". */
+  phone: boolean;
   onLimits?: () => void;
 }) {
   const w = useWorkspace();
@@ -1109,6 +1121,13 @@ function DeviceKeyRow({
       : k.lastUsedAt
         ? `Seen ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}`
         : 'Never used';
+  const facts = (
+    <>
+      {hintOf(k.hint)}
+      {/* What needs doing comes first: a row's line is cut off at its end. */}
+      {[...runner.facts, ...(k.agents.length ? [k.agents.join(', ')] : [])].map((f) => ` · ${f}`).join('')}
+    </>
+  );
   const menu: MenuItemSpec[] = [
     ...runner.menu,
     ...(onLimits ? [{ id: 'limits', label: 'Who can start runs', icon: ShieldCheck, onSelect: onLimits }] : []),
@@ -1117,13 +1136,7 @@ function DeviceKeyRow({
   return (
     <ListRow
       title={k.label}
-      meta={
-        <>
-          {hintOf(k.hint)}
-          {/* What needs doing comes first: a row's line is cut off at its end. */}
-          {[...runner.facts, ...(k.agents.length ? [k.agents.join(', ')] : [])].map((f) => ` · ${f}`).join('')}
-        </>
-      }
+      {...(phone ? { secondary: facts } : { meta: facts })}
       trailing={[
         <span key="u" className={online ? 'text-muted-foreground' : undefined}>
           {used}
@@ -1153,7 +1166,7 @@ function WorkspaceKeys({
   const now = Date.now();
   return (
     <SettingsList
-      title="Workspace API keys"
+      title="Keys for bots and scripts"
       action={
         <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => setMaking(true)}>
           <Plus aria-hidden /> New key
@@ -1167,7 +1180,7 @@ function WorkspaceKeys({
       >
         {(all) => (
           <List
-            aria-label="Workspace API keys"
+            aria-label="Keys for bots and scripts"
             density="compact"
             columns={[]}
             trailingColumns={['120px']}
