@@ -790,23 +790,36 @@ jobs:
     steps: *open_mac_steps
 
   # Signing a Windows program and laying out the installer, tested on Linux with a throwaway key in
-  # a software HSM (krnl/tools/windows-release-test.sh). No Windows runner and no secret.
+  # a software HSM (krnl/tools/windows-release-test.sh), through the same PKCS#11 engine and the same
+  # osslsigncode build as windows-installer. No Windows runner and no secret.
   windows-pr:
     name: windows signing and layout (PR)
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, krnl-2404]
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
-      - name: Install NSIS, osslsigncode, SoftHSM and OpenSSL's PKCS#11 engine
+      - name: Install NSIS, SoftHSM, OpenSSL's PKCS#11 engine and what osslsigncode is built with
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q nsis osslsigncode softhsm2 libengine-pkcs11-openssl
+          sudo apt-get install -y -q nsis softhsm2 libengine-pkcs11-openssl cmake build-essential libssl-dev zlib1g-dev
+      # Ubuntu 24.04's osslsigncode crashes signing through the PKCS#11 engine, so the pinned one is
+      # built from its checked source (osslsigncode-install.sh) and kept in the Actions cache, keyed by
+      # that script. A pull request's runs share it. windows-installer, which has the signing key,
+      # never restores a cache: it builds its own.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .tools/osslsigncode
+          key: osslsigncode-krnl-2404-${{ hashFiles('krnl/tools/osslsigncode-install.sh') }}
+      - name: Build osslsigncode
+        run: |
+          krnl/tools/osslsigncode-install.sh .tools/osslsigncode
+          echo "$GITHUB_WORKSPACE/.tools/osslsigncode/bin" >> "$GITHUB_PATH"
       - name: Test Windows signing and the release layout
         run: krnl/tools/windows-release-test.sh "$RUNNER_TEMP"
 
@@ -814,8 +827,10 @@ jobs:
   # tag's release and a rehearsal once the repository variable KRNL_WINDOWS_RELEASE is `true`, set when
   # the code signing certificate is in place (docs/release-runbook.md). Until then no Windows job runs
   # and a release holds what it always has. The build and the open check run on GitHub's hosted
-  # Windows, billed by the minute on this private repository; the installer is made and signed on
-  # Linux, as is everything else that can be.
+  # Windows (windows-2025, billed by the minute; the owner has to approve that before the variable is
+  # set, AGENTS.md); the installer is made and signed on Linux, as is everything else that can be.
+  # Windows never holds Linux and the Mac back: sign and publish wait for windows-result, but run
+  # whatever it and the Windows jobs above it did, and take the installer only when all of them passed.
   windows-gate:
     name: windows (switched on)
     if: ${{ vars.KRNL_WINDOWS_RELEASE == 'true' && !github.event.deleted && github.event_name != 'pull_request' }}
@@ -826,6 +841,8 @@ jobs:
 
   # The app compiled for Windows, not yet packed: the installer is made in windows-installer, where the
   # certificate is, and this job has no secrets. The connectors sidecar goes with it, built here.
+  # krnld does not run on Windows yet (krnld's main.rs), so unlike Linux and the Mac there is no
+  # krnld beside the app, and the app does not look for one there (local_runner.rs find_krnld).
   windows:
     name: build (windows)
     needs: [ui, windows-gate]
@@ -840,7 +857,7 @@ jobs:
         working-directory: krnl
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           persist-credentials: false
       - name: Read the Rust version
@@ -862,7 +879,7 @@ jobs:
         with:
           workspaces: krnl
           save-if: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: Receive the UI
@@ -898,16 +915,19 @@ jobs:
 
   # The installer, packed and signed on a fresh Linux runner for the reason the apple job is apart: the
   # certificate's key could sign anything as KRNL Studio, so it never reaches a job where the app's
-  # build scripts run. Nothing is compiled here. Tauri's bundler, pinned and installed without install
-  # scripts, packs the build's program with the UI and the connectors (it makes Windows installers on
-  # Linux too), and calls krnl/tools/windows-sign.sh on each program as it packs it: the app, NSIS's
-  # plugins, the uninstaller and the installer itself. The NSIS plugin it downloads is checked against
-  # a hash built into the pinned bundler. The key stays in its hardware (an HSM, reached through its
-  # PKCS#11 module), and only the step that packs has what unlocks it.
+  # build scripts run. Nothing of the app is compiled here, only osslsigncode, from its pinned and
+  # checked source (krnl/tools/osslsigncode-install.sh). Tauri's bundler, pinned and installed
+  # without install scripts, packs the build's program with the UI and the connectors (it makes Windows
+  # installers on Linux too), and calls krnl/tools/windows-sign.sh on each program as it packs it: the
+  # app, NSIS's plugins, the uninstaller and the installer itself. The NSIS plugin it downloads is
+  # checked against a hash built into the pinned bundler. The key stays in its hardware (an HSM,
+  # reached through its PKCS#11 module), and only the step that packs has what unlocks it. These are
+  # the secrets of the environment windows-signing, which only main and app-v tags may use
+  # (docs/release-runbook.md), so no other branch's run can reach them:
   #   WINDOWS_CERTIFICATE     the code signing certificate and its chain up to the CA, as PEM
   #   WINDOWS_PKCS11_KEY      the key's PKCS#11 URI in the HSM
   #   WINDOWS_PKCS11_PIN      the key's PIN (empty for an HSM that has none)
-  # and the repository variables
+  # and its variables
   #   WINDOWS_PKCS11_MODULE   the HSM's PKCS#11 module, installed on the krnl-2404 runners
   #   WINDOWS_TIMESTAMP_URL   the CA's RFC 3161 time-stamping service (unset: DigiCert's)
   # With no certificate a rehearsal's installer is unsigned. A tag fails.
@@ -915,12 +935,13 @@ jobs:
     name: sign and pack (windows)
     needs: [ui, windows]
     if: ${{ !github.event.deleted && github.event_name != 'pull_request' }}
+    environment: windows-signing
     permissions: *stage_permissions
     runs-on: [self-hosted, linux, x64, krnl-2404]
     outputs:
       packages: ${{ steps.packages.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           persist-credentials: false
       # The bundler reads the workspace with `cargo metadata`. Nothing is built.
@@ -931,13 +952,18 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.version }}
           targets: x86_64-pc-windows-msvc
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
-      - name: Install NSIS, osslsigncode, OpenSSL's PKCS#11 engine and 7-Zip
+      - name: Install NSIS, OpenSSL's PKCS#11 engine, 7-Zip and what osslsigncode is built with
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q nsis osslsigncode libengine-pkcs11-openssl p7zip-full
+          sudo apt-get install -y -q nsis libengine-pkcs11-openssl p7zip-full cmake build-essential libssl-dev zlib1g-dev
+      # Built here from its checked source, never taken from a cache: this job can reach the key.
+      - name: Build osslsigncode
+        run: |
+          krnl/tools/osslsigncode-install.sh "$RUNNER_TEMP/osslsigncode"
+          echo "$RUNNER_TEMP/osslsigncode/bin" >> "$GITHUB_PATH"
       - name: Install the bundler
         run: npm install --prefix "$RUNNER_TEMP/tauri" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
       - name: Receive the UI
@@ -1036,7 +1062,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           persist-credentials: false
           sparse-checkout: .github/actions/release-transfer
@@ -1077,29 +1103,31 @@ jobs:
           $removed = Start-Process $uninstall -ArgumentList '/S' -Wait -PassThru
           if ($removed.ExitCode -ne 0) { throw "the uninstaller exited with $($removed.ExitCode)" }
 
-  # What a release has of Windows: nothing while KRNL_WINDOWS_RELEASE is off, and otherwise the checked
-  # installer, or this fails and so stops the release. The sign and publish jobs take Windows from here.
+  # What a run has of Windows, once Windows is switched on: the checked installer, when every Windows
+  # job passed. Otherwise this job fails, so the run shows it, and the release goes ahead without
+  # Windows: sign and publish take the installer from here and never wait on this job's success.
   windows-result:
     name: windows (result)
     needs: [windows-gate, windows-installer, open-windows]
-    if: ${{ !cancelled() && !github.event.deleted && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.windows-gate.result == 'success' }}
     runs-on: [self-hosted, linux, x64, krnl-2404]
     outputs:
       packages: ${{ steps.result.outputs.packages }}
     steps:
-      - name: Settle what this release has of Windows
+      - name: Settle what this run has of Windows
         id: result
         env:
-          GATE: ${{ needs.windows-gate.result }}
           INSTALLER: ${{ needs.windows-installer.result }}
           OPENED: ${{ needs.open-windows.result }}
           PACKAGES: ${{ needs.windows-installer.outputs.packages }}
         run: |
-          if [ "$GATE" = skipped ]; then echo "Windows is not in this run (KRNL_WINDOWS_RELEASE is off)"; exit 0; fi
-          [ "$GATE" = success ] && [ "$INSTALLER" = success ] && [ "$OPENED" = success ] && [ -n "$PACKAGES" ] ||
-            { echo "::error::Windows is switched on, and its installer was not built and checked (gate $GATE, installer $INSTALLER, open $OPENED)"; exit 1; }
-          echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
-          echo "the checked Windows installer is in this release"
+          if [ "$INSTALLER" = success ] && [ "$OPENED" = success ] && [[ "$PACKAGES" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
+            echo "The checked Windows installer is in this run."
+          else
+            echo "::error::Windows is switched on, but its installer was not built, signed and checked (installer: $INSTALLER, open: $OPENED). Linux and the Mac go ahead without it."
+            exit 1
+          fi
 
   # An installed app updates itself from a release signed with its pinned key, and refuses the same
   # release signed with any other key (krnl/tools/update-test.sh): an AppImage on a clean Linux
@@ -1161,9 +1189,17 @@ jobs:
   # signs has it in its environment. The runner holds the job's secrets for the whole job, though, so
   # any code here could reach the key: each action is pinned to a commit, and the job runs nothing
   # else but the signer.
+  #
+  # Its condition names each Linux and Mac job it waits for: with Windows off, the Windows jobs above
+  # windows-result are skipped, and GitHub would skip every job below a skipped one unless its
+  # condition says otherwise. Windows' own result is never asked for (windows-result).
   sign:
     name: sign
-    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') &&
+      needs.linux.result == 'success' && needs.mac.result == 'success' && needs.apple.result == 'success' &&
+      needs.open-linux.result == 'success' && needs.open-mac.result == 'success' &&
+      needs.open-mac-intel.result == 'success' && needs.update-linux.result == 'success' }}
     needs: [linux, mac, apple, open-linux, open-mac, open-mac-intel, update-linux, windows-result]
     runs-on: [self-hosted, linux, x64, krnl-2404]
     permissions: *stage_permissions
@@ -1177,7 +1213,7 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: .github/actions/release-transfer
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: Install the signer
@@ -1238,7 +1274,12 @@ jobs:
   # publishes has the token.
   publish:
     name: publish
-    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
+    # As sign's: every job it waits for but windows-result has passed.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') &&
+      needs.releases-token.result == 'success' && needs.linux.result == 'success' && needs.apple.result == 'success' &&
+      needs.open-linux.result == 'success' && needs.open-mac.result == 'success' &&
+      needs.open-mac-intel.result == 'success' && needs.update-linux.result == 'success' && needs.sign.result == 'success' }}
     needs: [releases-token, linux, apple, open-linux, open-mac, open-mac-intel, update-linux, windows-result, sign]
     permissions: *read_stage
     runs-on: [self-hosted, linux, x64, krnl-2404]
@@ -1250,7 +1291,7 @@ jobs:
       group: krnl-os-releases-publish
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -1258,7 +1299,7 @@ jobs:
             krnl/tools
             krnl/crates/krnl-desktop
             docs/release-notes
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: Receive the Linux packages
@@ -1309,18 +1350,18 @@ jobs:
           v=${TAG#app-v}
           # The release owner moves any approved optional entries above the draft-only heading.
           sed '1d; /^## Only if switched on at release$/,$d' "docs/release-notes/$v.md" > "$RUNNER_TEMP/notes.md"
+          windows=
+          [ -z "$WINDOWS_PACKAGES" ] || windows="- **Windows** (x86-64, Windows 10 and 11): \`krnl-os_x64-setup.exe\`, signed with KRNL Studio's code signing certificate."
           cat >> "$RUNNER_TEMP/notes.md" <<EOF
 
           ## Downloads
 
           - **Mac** (Apple silicon or Intel): \`krnl-os_universal.dmg\`, signed with KRNL Studio's Developer ID and notarised by Apple.
           - **Linux** (x86-64, Ubuntu 22.04, 24.04 and 26.04): \`krnl-os_amd64.deb\` or \`krnl-os_amd64.AppImage\`.
+          ${windows}
 
           An installed KRNL OS updates itself to this release. Each update package's \`.sig\` is its signature by KRNL's release key, minisign \`0D5AD7D70F58B556\`. Built from KRNL-Studio/krnl-os at ${GITHUB_SHA::12}.
           EOF
-          if [ -n "$WINDOWS_PACKAGES" ]; then
-            sed -i '/^- \*\*Linux\*\* /a - **Windows** (x86-64, Windows 10 and 11): `krnl-os_x64-setup.exe`, signed with KRNL Studio'"'"'s code signing certificate.' "$RUNNER_TEMP/notes.md"
-          fi
           krnl/tools/release-publish.sh "$TAG" "KRNL OS $v" "$RUNNER_TEMP/notes.md" release
 
   # An installed older build, as people get it (the pinned key, the real release channel), updates
@@ -1328,7 +1369,10 @@ jobs:
   # (krnl/tools/update-test.sh live). Run the Mac live fixture separately using the release runbook.
   update-live-linux:
     name: update from the release (appimage, krnl-2404)
-    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
+    # Spelt out, as sign's is: the Windows jobs above publish may have been skipped.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') &&
+      needs.linux.result == 'success' && needs.publish.result == 'success' }}
     needs: [linux, publish]
     permissions: *read_stage
     runs-on: [self-hosted, linux, x64, krnl-2404]
@@ -1359,7 +1403,7 @@ jobs:
 
   clean-staging:
     name: clean staging
-    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
+    if: ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') && needs.update-live-linux.result == 'success' }}
     needs: update-live-linux
     permissions: *stage_permissions
     runs-on: [self-hosted, linux, x64, krnl-2404]

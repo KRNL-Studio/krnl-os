@@ -11,12 +11,12 @@
 # a throwaway key, as a cloud HSM or USB token would hold the real one, a certificate made for it
 # stands in for the CA's, and osslsigncode's built-in time-stamping authority, with another
 # throwaway key, stands in for the CA's time-stamping service. NSIS makes a small Windows program
-# to sign. It needs osslsigncode, softhsm2, libengine-pkcs11-openssl, nsis, openssl and Node. It
-# checks:
+# to sign. It needs osslsigncode 2.16 or later (osslsigncode-install.sh), softhsm2,
+# libengine-pkcs11-openssl, nsis, openssl and Node. It checks:
 #   1. windows-sign.sh signs a program in place, by the certificate given, time-stamped, and the
 #      check below passes it;
-#   2. with a certificate that is not the key's, or the wrong PIN, it fails and leaves the program
-#      as it was;
+#   2. with a certificate that is not the key's, the wrong PIN, no PKCS#11 module or an osslsigncode
+#      older than 2.16, it fails and leaves the program as it was;
 #   3. the check refuses a program that is unsigned, signed by another certificate, signed with no
 #      time stamp, or changed after signing, and in a folder looks at every .exe and .dll;
 #   4. release-assets.mjs lays the installer out as krnl-os_X_x64-setup.exe with its signature, and
@@ -145,6 +145,10 @@ mkdir -p "$work/refused"
 unchanged "a certificate that is not the key's" "$work/refused/a.exe" WINDOWS_CERTIFICATE_FILE="$work/keys/other.pem"
 unchanged "the wrong PIN" "$work/refused/b.exe" WINDOWS_PKCS11_PIN_FILE="$work/hsm/wrong-pin"
 unchanged "no PKCS#11 module" "$work/refused/c.exe" WINDOWS_PKCS11_MODULE="$work/missing.so"
+mkdir -p "$work/old-osslsigncode"
+printf '#!/bin/sh\necho "osslsigncode 2.8, using:"\n' > "$work/old-osslsigncode/osslsigncode"
+chmod +x "$work/old-osslsigncode/osslsigncode"
+unchanged "an osslsigncode older than 2.16" "$work/refused/d.exe" PATH="$work/old-osslsigncode:$PATH"
 
 # 3. What the release's check refuses.
 refused() { # WHAT EXPECTED SERIAL FILE_OR_FOLDER...

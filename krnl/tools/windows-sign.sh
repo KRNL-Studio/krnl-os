@@ -28,6 +28,12 @@ timestamp=${WINDOWS_TIMESTAMP_URL:-http://timestamp.digicert.com}
 
 [ -f "$file" ] || { echo "windows-sign: no such file: $file" >&2; exit 1; }
 [ -f "$WINDOWS_PKCS11_MODULE" ] || { echo "windows-sign: no PKCS#11 module at $WINDOWS_PKCS11_MODULE" >&2; exit 1; }
+# Older osslsigncode crashes signing through the PKCS#11 engine (Ubuntu 24.04's 2.8 does), so the
+# release builds 2.16 (osslsigncode-install.sh) and this refuses anything older.
+said=$(osslsigncode --version 2> /dev/null || true)
+have=$(printf '%s\n' "$said" | sed -n '1s/^osslsigncode \([0-9][0-9.]*\),.*/\1/p')
+[ -n "$have" ] && [ "$(printf '%s\n' 2.16 "$have" | sort -V | head -n 1)" = 2.16 ] ||
+  { echo "windows-sign: osslsigncode ${have:-is not installed}: 2.16 or later is needed (krnl/tools/osslsigncode-install.sh)" >&2; exit 1; }
 
 # osslsigncode reaches the module through OpenSSL's PKCS#11 engine (the libengine-pkcs11-openssl
 # package), and crashes when it has to find the engine itself, so it is named.

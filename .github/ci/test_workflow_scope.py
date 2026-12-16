@@ -90,7 +90,9 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
         jobs = read_workflow(DESKTOP)["jobs"]
         for gate in ("sign", "publish"):
             self.assertIn("update-linux", jobs[gate]["needs"])
-            self.assertNotRegex(jobs[gate]["if"], r"(always|failure|cancelled)\(")
+            # They may run with a need skipped, but only by naming every need that must pass
+            # (DesktopReleaseOrderTests).
+            self.assertNotRegex(jobs[gate]["if"], r"(always|failure)\(")
 
         seen = set()
         pending = ["update-live-linux", "publish", "sign", "clean-staging"]
@@ -124,7 +126,9 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
             with self.subTest(workflow=workflow):
                 cleanup = read_workflow(workflow)["jobs"]["clean-staging"]
                 self.assertEqual(cleanup["needs"], consumer)
-                self.assertNotRegex(cleanup["if"], r"(always|failure|cancelled)\(")
+                self.assertNotRegex(cleanup["if"], r"(always|failure)\(")
+                if "cancelled(" in cleanup["if"]:
+                    self.assertIn(f"needs.{consumer}.result == 'success'", cleanup["if"])
                 self.assertEqual(cleanup["permissions"]["packages"], "write")
 
     def test_krnld_release_keeps_each_ubuntu_and_architecture_check(self):
@@ -542,6 +546,308 @@ class CloudCorePublishWorkflowTests(unittest.TestCase):
                     capture_output=True, text=True,
                 )
                 self.assertEqual(result.returncode == 0, accepted, result.stderr)
+
+
+# GitHub's rules for which jobs of a run start, enough to follow krnl-release.yml: a job runs when
+# its `if:` holds, and an `if:` with no status function is read as `success() && (...)`, where
+# success() means every job above it, however far up, succeeded. So a skipped job skips every job
+# below it unless their conditions say otherwise.
+TOKENS = re.compile(r"'(?:[^']|'')*'|&&|\|\||==|!=|!|[()]|,|[A-Za-z_][\w-]*(?:\.(?:\*|[\w-]+))*\s*\(?|\s+|.")
+STATUS = re.compile(r"\b(success|failure|cancelled|always)\s*\(")
+WINDOWS_JOBS = {"windows-gate", "windows", "windows-installer", "open-windows", "windows-result"}
+
+
+def normalized(expression):
+    expression = expression.strip()
+    if expression.startswith("${{") and expression.endswith("}}"):
+        expression = expression[3:-2]
+    return " ".join(expression.split())
+
+
+def needs_of(job):
+    needs = job.get("needs", [])
+    return [needs] if isinstance(needs, str) else list(needs)
+
+
+def run_jobs(jobs, event, windows=False, failing=(), fork=False):
+    """Each job's result in a run of these jobs: success, failure (those in `failing`) or skipped."""
+    pull_request = event == "pull_request"
+    context = {
+        "github.event_name": event,
+        "github.ref": {"push": "refs/tags/app-v0.4.2", "pull_request": "refs/pull/7/merge"}.get(event, "refs/heads/main"),
+        "github.event.deleted": False,
+        "github.repository": "KRNL-Studio/krnl-os",
+        "github.event.pull_request.head.repo.full_name":
+            ("someone/krnl-os" if fork else "KRNL-Studio/krnl-os") if pull_request else "",
+        "github.event.pull_request.labels.*.name": [],
+        "github.event.action": "synchronize" if pull_request else "",
+        "github.event.label.name": "",
+        "vars.KRNL_WINDOWS_RELEASE": "true" if windows else "",
+    }
+    results, above = {}, {}
+
+    def ancestors(name):
+        if name not in above:
+            above[name] = set()
+            for need in needs_of(jobs[name]):
+                above[name] |= {need} | ancestors(need)
+        return above[name]
+
+    def value(name):
+        if name in ("true", "false"):
+            return name == "true"
+        parts = name.split(".")
+        if parts[0] == "needs":
+            if parts[2] == "result":
+                return results[parts[1]]
+            return ""
+        return context[name]
+
+    def holds(name, condition):
+        expression = normalized(condition) if condition else ""
+        if not STATUS.search(expression):
+            expression = f"success() && ({expression})" if expression else "success()"
+        functions = {
+            "success": lambda: all(results[a] == "success" for a in ancestors(name)),
+            "failure": lambda: any(results[a] == "failure" for a in ancestors(name)),
+            "cancelled": lambda: False,
+            "always": lambda: True,
+            "startsWith": lambda text, start: str(text).lower().startswith(str(start).lower()),
+            "contains": lambda within, item: item in within,
+        }
+        python = []
+        for token in TOKENS.findall(expression):
+            if token.isspace():
+                continue
+            if token.startswith("'"):
+                python.append(repr(token[1:-1].replace("''", "'")))
+            elif token in ("&&", "||", "!"):
+                python.append({"&&": " and ", "||": " or ", "!": " not "}[token])
+            elif token in ("==", "!=", "(", ")", ","):
+                python.append(token)
+            elif re.match(r"[A-Za-z_]", token):
+                if token.rstrip().endswith("("):
+                    python.append(f"F[{token.rstrip()[:-1].strip()!r}](")
+                else:
+                    python.append(f"V({token!r})")
+            else:
+                raise ValueError(f"{name}: cannot read {token!r} in {expression!r}")
+        return bool(eval("".join(python), {"__builtins__": {}}, {"F": functions, "V": value}))
+
+    pending = list(jobs)
+    while pending:
+        name = next(n for n in pending if all(need in results for need in needs_of(jobs[n])))
+        pending.remove(name)
+        ran = holds(name, jobs[name].get("if", ""))
+        results[name] = ("failure" if name in failing else "success") if ran else "skipped"
+    return results
+
+
+class DesktopReleaseOrderTests(unittest.TestCase):
+    """Windows never decides whether Linux and the Mac are signed and published."""
+
+    def setUp(self):
+        self.jobs = read_workflow(DESKTOP)["jobs"]
+        # Every job a tag's release waits for, from clean-staging up.
+        self.release, pending = set(), ["clean-staging"]
+        while pending:
+            name = pending.pop()
+            if name not in self.release:
+                self.release.add(name)
+                pending.extend(needs_of(self.jobs[name]))
+        self.linux_and_mac = self.release - WINDOWS_JOBS
+        self.publishing = {"sign", "publish", "update-live-linux", "clean-staging"}
+
+    def below(self, name):
+        return {other for other in self.jobs if name in self.ancestors(other)}
+
+    def ancestors(self, name):
+        found, pending = set(), needs_of(self.jobs[name])
+        while pending:
+            need = pending.pop()
+            if need not in found:
+                found.add(need)
+                pending.extend(needs_of(self.jobs[need]))
+        return found
+
+    def test_the_release_waits_for_every_windows_job(self):
+        self.assertTrue(WINDOWS_JOBS <= self.release)
+        self.assertTrue(self.publishing <= self.linux_and_mac)
+
+    def test_a_tag_with_windows_off_signs_and_publishes_linux_and_the_mac(self):
+        results = run_jobs(self.jobs, "push")
+        for name in sorted(self.linux_and_mac):
+            self.assertEqual(results[name], "success", name)
+        for name in sorted(WINDOWS_JOBS | {"windows-pr"}):
+            self.assertEqual(results[name], "skipped", name)
+
+    def test_a_tag_with_windows_on_runs_every_windows_job(self):
+        results = run_jobs(self.jobs, "push", windows=True)
+        for name in sorted(self.release):
+            self.assertEqual(results[name], "success", name)
+
+    def test_a_failed_windows_job_never_holds_linux_and_the_mac_back(self):
+        for failing in sorted(WINDOWS_JOBS):
+            with self.subTest(failing=failing):
+                results = run_jobs(self.jobs, "push", windows=True, failing={failing})
+                for name in sorted(self.linux_and_mac):
+                    self.assertEqual(results[name], "success", name)
+
+    def test_any_other_failure_stops_signing_and_publishing(self):
+        for windows in (False, True):
+            for failing in sorted(self.linux_and_mac | {"ui"}):
+                with self.subTest(windows=windows, failing=failing):
+                    results = run_jobs(self.jobs, "push", windows=windows, failing={failing})
+                    for name in sorted(self.below(failing) - WINDOWS_JOBS):
+                        self.assertEqual(results[name], "skipped", name)
+                    self.assertTrue(any(results[name] != "success" for name in self.publishing))
+
+    def test_a_rehearsal_builds_but_never_signs_or_publishes(self):
+        for windows in (False, True):
+            with self.subTest(windows=windows):
+                results = run_jobs(self.jobs, "workflow_dispatch", windows=windows)
+                for name in ("linux", "mac", "apple", "open-linux", "open-mac", "update-linux"):
+                    self.assertEqual(results[name], "success", name)
+                for name in sorted(self.publishing | {"releases-token"}):
+                    self.assertEqual(results[name], "skipped", name)
+                for name in sorted(WINDOWS_JOBS):
+                    self.assertEqual(results[name], "success" if windows else "skipped", name)
+
+    def test_pull_requests_run_only_their_own_jobs_and_never_a_fork_s(self):
+        results = run_jobs(self.jobs, "pull_request", windows=True)
+        ran = {name for name, result in results.items() if result == "success"}
+        self.assertEqual(ran, {"ui-pr", "linux-pr", "update-linux-pr", "windows-pr"})
+        for name in sorted(ran):
+            self.assertIsNone(re.search(r"secrets\.", json.dumps(self.jobs[name])), name)
+        forked = run_jobs(self.jobs, "pull_request", windows=True, fork=True)
+        self.assertEqual({name for name, result in forked.items() if result == "success"}, set())
+
+    def test_the_reader_follows_github_s_skips(self):
+        # A job below a skipped job is skipped, however far down, unless its condition says otherwise.
+        jobs = {
+            "off": {"if": "vars.KRNL_WINDOWS_RELEASE == 'true'"},
+            "after": {"needs": "off", "if": "${{ !cancelled() }}"},
+            "plain": {"needs": "after"},
+            "spelt": {"needs": "after", "if": "${{ !cancelled() && needs.after.result == 'success' }}"},
+        }
+        results = run_jobs(jobs, "push")
+        self.assertEqual(results, {"off": "skipped", "after": "success", "plain": "skipped", "spelt": "success"})
+
+
+class WindowsReleaseWorkflowTests(unittest.TestCase):
+    SIGNING = {"windows-installer"}
+
+    def setUp(self):
+        self.jobs = read_workflow(DESKTOP)["jobs"]
+
+    def test_every_action_the_windows_jobs_and_the_release_use_is_pinned_to_a_commit(self):
+        for name in sorted(WINDOWS_JOBS | {"windows-pr", "sign", "publish"}):
+            for step in self.jobs[name]["steps"]:
+                uses = step.get("uses")
+                if uses and not uses.startswith("./"):
+                    with self.subTest(job=name, uses=uses):
+                        self.assertRegex(uses, r"@[0-9a-f]{40}$")
+        action = yaml.load((WORKFLOWS.parent / "actions/release-transfer/action.yml").read_text(), Loader=yaml.BaseLoader)
+        for step in action["runs"]["steps"]:
+            if "uses" in step:
+                self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+
+    def test_only_the_signing_job_has_the_signing_secrets_and_no_pull_request_starts_it(self):
+        for name, job in self.jobs.items():
+            text = json.dumps(job)
+            with self.subTest(job=name):
+                if name in self.SIGNING:
+                    self.assertRegex(text, r"secrets\.WINDOWS_")
+                else:
+                    self.assertNotRegex(text, r"secrets\.WINDOWS_")
+        job = self.jobs["windows-installer"]
+        self.assertIn("github.event_name != 'pull_request'", job["if"])
+        # The secrets are the environment's, which the owner limits to main and release tags.
+        self.assertEqual(job["environment"], "windows-signing")
+        with_secrets = [step["name"] for step in job["steps"] if re.search(r"secrets\.", json.dumps(step))]
+        self.assertEqual(with_secrets, [
+            "Check the Windows signing credentials",
+            "Pack the installer, each program in it signed",
+            "Check the installer and what it holds are signed and time-stamped",
+        ])
+        # Everything that runs before the key is reachable is in place first, and no cache is restored
+        # into the job that can reach it.
+        names = [step.get("name", step.get("uses", "")) for step in job["steps"]]
+        self.assertLess(names.index("Build osslsigncode"), names.index("Check the Windows signing credentials"))
+        self.assertFalse(any(step.get("uses", "").startswith("actions/cache") for step in job["steps"]))
+
+    def test_signing_uses_the_pinned_osslsigncode_never_ubuntu_s(self):
+        text = (WORKFLOWS / f"{DESKTOP}.yml").read_text()
+        self.assertNotRegex(text, r"apt-get install[^\n]*\bosslsigncode\b")
+        for name, before in (("windows-pr", "Test Windows signing and the release layout"),
+                             ("windows-installer", "Pack the installer, each program in it signed")):
+            with self.subTest(job=name):
+                steps = self.jobs[name]["steps"]
+                names = [step.get("name") for step in steps]
+                build = names.index("Build osslsigncode")
+                self.assertIn("krnl/tools/osslsigncode-install.sh", steps[build]["run"])
+                self.assertIn("GITHUB_PATH", steps[build]["run"])
+                self.assertLess(build, names.index(before))
+        cache = next(step for step in self.jobs["windows-pr"]["steps"] if step.get("uses", "").startswith("actions/cache@"))
+        self.assertIn("hashFiles('krnl/tools/osslsigncode-install.sh')", cache["with"]["key"])
+
+    def result_script(self, installer, opened, packages):
+        step = self.jobs["windows-result"]["steps"][0]
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "output"
+            output.touch()
+            env = {"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": str(output),
+                   "INSTALLER": installer, "OPENED": opened, "PACKAGES": packages}
+            done = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True, text=True)
+            return done.returncode, output.read_text(), done.stdout
+
+    def test_the_windows_result_offers_the_installer_only_when_every_windows_job_passed(self):
+        digest = "sha256:" + "ab" * 32
+        self.assertEqual(self.result_script("success", "success", digest)[:2], (0, f"packages={digest}\n"))
+        for installer, opened, packages in (("failure", "skipped", ""), ("success", "failure", digest),
+                                            ("success", "success", ""), ("success", "success", digest + "\nx=1")):
+            with self.subTest(installer=installer, opened=opened, packages=packages):
+                code, output, said = self.result_script(installer, opened, packages)
+                self.assertEqual((code, output), (1, ""))
+                self.assertIn("::error::", said)
+
+
+class OsslsigncodeInstallTests(unittest.TestCase):
+    SCRIPT = WORKFLOWS.parents[1] / "krnl/tools/osslsigncode-install.sh"
+
+    def install(self, root, curl):
+        tools = Path(root) / "tools"
+        tools.mkdir()
+        for name, body in {"curl": curl, "cmake": "echo cmake ran >&2; exit 1", "cc": "exit 1"}.items():
+            (tools / name).write_text(f"#!/bin/bash\n{body}\n")
+            (tools / name).chmod(0o755)
+        env = {"PATH": f"{tools}:/usr/bin:/bin", "HOME": root, "TMPDIR": root}
+        return subprocess.run(["bash", str(self.SCRIPT), str(Path(root) / "prefix")], env=env,
+                              capture_output=True, text=True)
+
+    def test_refuses_a_source_that_is_not_the_pinned_one(self):
+        with tempfile.TemporaryDirectory() as root:
+            # Writes a tarball that is not osslsigncode's to the -o path.
+            done = self.install(root, 'while [ $# -gt 0 ]; do [ "$1" = -o ] && { echo tampered > "$2"; exit 0; }; shift; done; exit 1')
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("is not the one pinned here", done.stderr)
+            self.assertNotIn("cmake ran", done.stderr)
+            self.assertFalse((Path(root) / "prefix/bin").exists())
+
+    def test_keeps_a_build_already_in_place(self):
+        text = self.SCRIPT.read_text()
+        version = re.search(r"^version=(\S+)$", text, re.M).group(1)
+        sha256 = re.search(r"^sha256=([0-9a-f]{64})$", text, re.M).group(1)
+        with tempfile.TemporaryDirectory() as root:
+            prefix = Path(root) / "prefix"
+            (prefix / "bin").mkdir(parents=True)
+            (prefix / "bin/osslsigncode").write_text(f"#!/bin/sh\necho 'osslsigncode {version}, using:'\n")
+            (prefix / "bin/osslsigncode").chmod(0o755)
+            (prefix / "source-sha256").write_text(sha256 + "\n")
+            done = self.install(root, "echo downloaded >&2; exit 1")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("already", done.stdout)
+            self.assertNotIn("downloaded", done.stderr)
 
 
 if __name__ == "__main__":
