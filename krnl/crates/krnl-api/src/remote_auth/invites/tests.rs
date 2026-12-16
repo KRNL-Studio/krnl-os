@@ -122,6 +122,18 @@ fn local() -> Identity {
     Identity { token_identifier: "local|spare".into(), name: String::new(), email: String::new() }
 }
 
+/// The UI asks for the admin routes only where `/api/config` says the core has invites: a token core does,
+/// signed in or not (agent_keys_tests.rs pins that a local core's answer has no such field).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_core_says_it_has_invites_in_its_public_config() {
+    let dir = new_dir("config");
+    let core = Core::start(&dir.0, &tokens(), Some(ADMIN)).await;
+    let (status, body) = core.call("GET", "/api/config", None, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["invites"], true);
+    core.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invite_gives_one_device_a_token_of_its_own_that_can_be_revoked() {
     let dir = new_dir("flow");
