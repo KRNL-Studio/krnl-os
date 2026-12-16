@@ -3,6 +3,7 @@
    canvas's own stylesheets, then draws that on a canvas: only the board, never the tool rail, the panel or the
    bars around it. A copy that carries the stylesheets looks exactly like the board, and stays quick on a big one
    where copying every element's computed style took a minute for 2,000 cards. Loaded only when someone exports. */
+import { saveDownload } from '@/lib/saveDownload';
 import { canvasFonts } from './canvasLook';
 import { imagePdf } from './pdf';
 
@@ -229,6 +230,11 @@ export async function drawBoard(win: CanvasWin, which: ExportWhich, home?: Image
     }
   }
   return { picture, scene };
+}
+
+/** Save the picture as a file of the format asked for, named for the board (src/lib/saveDownload.ts). */
+export async function saveBoard(picture: HTMLCanvasElement, scene: ExportScene, format: ExportFormat, title: string) {
+  return saveDownload(await exportFile(picture, scene, format, title), exportFileName(title, format));
 }
 
 /** The picture as a file of the format asked for. */
