@@ -77,6 +77,8 @@ const UNCERTAIN =
 /** A resent write refused because the sign-in ran out: the first attempt may still have been saved. */
 const SIGNED_OUT_UNCERTAIN =
   'You were signed out before the server confirmed this change, so it may or may not have been saved. Sign in again and check before trying again.';
+/** A pass fetched this recently is not asked for again when a join is refused: the refusal came before it. */
+const PASS_RETRY_MS = 5_000;
 /** While the home is not answering, how long to wait between tries: doubling from the first to the last. */
 const PROBE_FIRST_MS = 2_000;
 const PROBE_MAX_MS = 10_000;
@@ -253,7 +255,7 @@ export class ConvexReactClient {
 
   /** A pass for Realtime: kept until a minute before it expires, then fetched again, so
    *  someone removed from a workspace stops hearing it within the pass's lifetime. */
-  private pass: { token: string; expiresAt: number; workspaces: Set<string> } | null = null;
+  private pass: { token: string; expiresAt: number; workspaces: Set<string>; fetchedAt: number } | null = null;
   private passPromise: Promise<string | null> | null = null;
   /** The sign-in changed while nothing listened: the next topic joined hands Realtime a pass for the new one. */
   private renewPass = false;
@@ -272,6 +274,17 @@ export class ConvexReactClient {
     this.authing = authing;
   }
 
+  /** Realtime refused a join, or a channel dropped with its socket. The pass may be one the server no longer
+   *  takes: a core that restarted with another secret, or a server after a move or a restore. Ask for a new one
+   *  and hand it to Realtime, which rejoins the channel with it by itself. One request covers every channel that
+   *  failed together, so a pass fetched in the last few seconds is not asked for again. */
+  private passRefused() {
+    if (this.closed || !this.realtime || !this.fetchToken) return;
+    if (this.pass && Date.now() - this.pass.fetchedAt < PASS_RETRY_MS) return;
+    if (this.passPromise) return;
+    this.renewAuth(this.realtimePass(true));
+  }
+
   private realtimePass(force = false): Promise<string | null> {
     if (!force && this.pass && this.pass.expiresAt - Date.now() > 60_000) return Promise.resolve(this.pass.token);
     this.passPromise ??= (async () => {
@@ -282,7 +295,7 @@ export class ConvexReactClient {
         const pass = res.ok ? ((await res.json()) as { pass: { token: string; expiresAt: number } | null }).pass : null;
         if (!pass) return (this.pass = null);
         const claims = JSON.parse(atob(pass.token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))) as { atlas_workspaces?: Record<string, true> };
-        this.pass = { ...pass, workspaces: new Set(Object.keys(claims.atlas_workspaces ?? {})) };
+        this.pass = { ...pass, workspaces: new Set(Object.keys(claims.atlas_workspaces ?? {})), fetchedAt: Date.now() };
         return pass.token;
       } catch {
         return this.pass?.token ?? null;
@@ -652,6 +665,10 @@ export class ConvexReactClient {
         // A write made before this subscription was live was never broadcast to us, and after a reconnect
         // anything may have changed while we were away. Either way, refresh what depends on the topic.
         if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) this.changed(topic, null);
+        // Refused, or dropped with the socket: Realtime tries the join again by itself, with the pass it holds
+        // by then, so make sure that is one the server takes.
+        else if (status === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR && this.topics.get(topic)?.channel === channel)
+          this.passRefused();
       });
     this.topics.set(topic, { channel, count: 1 });
     if (!this.authing) subscribe();
