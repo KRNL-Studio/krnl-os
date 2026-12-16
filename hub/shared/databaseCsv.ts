@@ -82,21 +82,23 @@ const phoneLike = (v: string) => phoneShaped(v) && (/[+ ()]/.test(v) || (v.match
 const PHONE_WORDS = ['phone', 'mobile', 'tel', 'telephone', 'whatsapp'];
 const lowerThenCapital = (a: string | undefined, b: string | undefined) =>
   !!a && !!b && /[a-z]/.test(a) && /[A-Z]/.test(b);
-const asciiWordChar = (c: string | undefined) => !!c && /[A-Za-z0-9]/.test(c);
+const asciiLetter = (c: string | undefined) => !!c && /[A-Za-z]/.test(c);
 /**
  * Whether a column's name says it holds phone numbers: it has the word Phone, Mobile, Tel, Telephone or
- * WhatsApp, in any case. A word ends at the name's ends, at any character but an ASCII letter or digit
- * (so `phone_number` and `Mobile no.` count), or where a lower-case letter meets a capital (`PhoneNumber`,
- * `homePhone`). Inside a word it does not count: `Hotel` and `Telegram` are not phone names. Only ASCII
- * letters change case for the match, as database_csv.rs does it.
+ * WhatsApp, in any case. A word ends at the name's ends, at any character but an ASCII letter (so
+ * `phone_number`, `Mobile no.` and `Phone2` count), or where a lower-case letter meets a capital
+ * (`PhoneNumber`, `homePhone`). Inside a word it does not count: `Hotel` and `Telegram` are not phone names.
+ * Only ASCII letters change case for the match, as database_csv.rs does it, and any other letter is a break:
+ * that is what lets `Téléphone` count, and it makes `Hôtel` a phone name too. Its plain digits then read as
+ * phone numbers or text, never as a Number.
  */
 export function phoneName(name: string) {
   const lower = name.replace(/[A-Z]/g, (c) => c.toLowerCase());
   return PHONE_WORDS.some((word) => {
     for (let at = lower.indexOf(word); at >= 0; at = lower.indexOf(word, at + 1)) {
       const end = at + word.length;
-      const starts = !asciiWordChar(name[at - 1]) || lowerThenCapital(name[at - 1], name[at]);
-      const ends = !asciiWordChar(name[end]) || lowerThenCapital(name[end - 1], name[end]);
+      const starts = !asciiLetter(name[at - 1]) || lowerThenCapital(name[at - 1], name[at]);
+      const ends = !asciiLetter(name[end]) || lowerThenCapital(name[end - 1], name[end]);
       if (starts && ends) return true;
     }
     return false;

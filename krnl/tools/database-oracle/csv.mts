@@ -68,7 +68,7 @@ const VALUES = ['a@example.com', 'b@x.co', 'a@b', '@x.y', 'a@@b.c', 'a b@c.d', '
   '-$4.50', '$ 4.50', '0.50%', '1,23,45,678', '3.14159265358979323', '0.1234567890123456', '9876543210', '919876543210',
   '020-7946-0958', '$4', '4'];
 // A column's name decides whether plain digits are a phone number (phoneName in shared/databaseCsv.ts).
-const NAMES = ['Column', 'Phone', 'phone_number', 'PhoneNumber', 'mobile_no', 'Hotel', 'Telegram', 'whatſapp', 'Téléphone'];
+const NAMES = ['Column', 'Phone', 'phone_number', 'PhoneNumber', 'mobile_no', 'Hotel', 'Telegram', 'whatſapp', 'Téléphone', 'homePhone', 'iPhone', 'hoTel', 'HOTEL', 'TELephone', 'Phone2', 'hotel2', '😀tel', 'Hôtel'];
 for (let i = 0; i < count / 3; i++) {
   const name = pick(NAMES);
   const choices = Array.from({ length: 1 + upTo(4) }, () => pick(VALUES));

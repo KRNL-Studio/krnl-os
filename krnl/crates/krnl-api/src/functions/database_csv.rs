@@ -199,14 +199,14 @@ fn phone_like(v: &str) -> bool {
 }
 
 /// TS: hub/shared/databaseCsv.ts phoneName: whether a column's name has the word Phone, Mobile, Tel,
-/// Telephone or WhatsApp. A word ends at the name's ends, at any byte but an ASCII letter or digit, or where
-/// a lower-case letter meets a capital (`PhoneNumber`). Only ASCII letters change case: the TS walks UTF-16
-/// units and this walks bytes, and every non-ASCII unit or byte is a break in both.
+/// Telephone or WhatsApp. A word ends at the name's ends, at any byte but an ASCII letter (so `Phone2`
+/// counts), or where a lower-case letter meets a capital (`PhoneNumber`). Only ASCII letters change case: the
+/// TS walks UTF-16 units and this walks bytes, and every non-ASCII unit or byte is a break in both.
 fn phone_name(name: &str) -> bool {
     let b = name.as_bytes();
     let lower = name.to_ascii_lowercase();
     let at = |i: usize| b.get(i).copied();
-    let word_byte = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let word_byte = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphabetic());
     let lower_then_capital = |x: Option<u8>, y: Option<u8>| {
         x.is_some_and(|x| x.is_ascii_lowercase()) && y.is_some_and(|y| y.is_ascii_uppercase())
     };
