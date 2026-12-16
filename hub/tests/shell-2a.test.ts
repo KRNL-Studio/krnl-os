@@ -178,8 +178,13 @@ describe('the sidebar', () => {
       const sheet = document.querySelector('[data-slot="menu-sheet"]');
       expect(sheet).not.toBeNull();
       expect(document.querySelector('[data-slot="dropdown-menu-content"]')).toBeNull();
-      const rows = [...sheet!.querySelectorAll('[role="menuitem"]')].map((r) => r.textContent?.trim());
+      const rows = [...sheet!.querySelectorAll('[role^="menuitem"]')].map((r) => r.textContent?.trim());
       expect(rows).toEqual(['Settings', 'Connections', 'Keyboard shortcuts', 'System', 'Light', 'Dark', 'None', 'Dither', 'Grain', 'Sign out']);
+      // The theme and texture rows are choices: a screen reader hears which one is chosen, as on a computer.
+      const choices = [...sheet!.querySelectorAll('[role="menuitemradio"]')];
+      expect(choices.map((r) => r.textContent?.trim())).toEqual(['System', 'Light', 'Dark', 'None', 'Dither', 'Grain']);
+      expect(choices.filter((r) => r.getAttribute('aria-checked') === 'true')).toHaveLength(2);
+      expect(choices.filter((r) => r.getAttribute('aria-checked') === 'false')).toHaveLength(4);
       expect(sheet!.textContent).toContain('Theme');
       expect(sheet!.textContent).toContain('Texture');
     } finally {

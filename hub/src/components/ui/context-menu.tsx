@@ -264,7 +264,9 @@ export function MenuSheet({
                   <button
                     key={item.id}
                     type="button"
-                    role="menuitem"
+                    // A row with a check is one choice of several (a theme), so a screen reader hears which is chosen.
+                    role={item.checked === undefined ? 'menuitem' : 'menuitemradio'}
+                    aria-checked={item.checked}
                     disabled={item.disabled}
                     aria-haspopup={item.items?.length ? 'menu' : undefined}
                     className={cn('menu-sheet-row', item.danger ? 'text-danger-fg' : 'text-foreground')}
