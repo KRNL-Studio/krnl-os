@@ -5,6 +5,7 @@ from the pilot's volume and app, and otherwise match the pilot's fly.toml, whose
 checked on Fly. A change to one that is not made to the other fails here.
 """
 
+import re
 import tomllib
 import unittest
 from pathlib import Path
@@ -60,23 +61,58 @@ class ProductionFlyConfigTests(unittest.TestCase):
         self.assertEqual({k: v for k, v in self.prod["mounts"].items() if k != "source"}, mounts)
 
 
+def stages(text):
+    """Each build stage of a Dockerfile, by its name, with its instructions and no comments."""
+    found = {}
+    for block in text.split("\nFROM ")[1:]:
+        header, _, body = block.partition("\n")
+        lines = [line for line in body.splitlines() if not line.lstrip().startswith("#")]
+        found[header.split(" AS ")[-1].strip()] = "\n".join(lines) + "\n"
+    return found
+
+
 class ImageSignsTheKitTests(unittest.TestCase):
     # Production's devices need /agent/kit.json signed with KRNL OS's key (docs/cutover.md). The image signs
-    # it after the UI build, with the key as a BuildKit secret, only when asked: KRNL_SIGN_KIT is in the
-    # step's cache key, so a signed build never reuses an unsigned build's layer.
-    def test_the_image_signs_the_kit_it_built_only_when_asked(self):
-        text = (ROOT / "krnl/Dockerfile.serve").read_text()
-        build = text.index("RUN npm run build:desktop")
-        sign = text.index("RUN --mount=type=secret,id=ATLAS_KIT_SIGNING_KEY")
-        self.assertLess(build, sign, "the kit is signed after the build that makes it")
-        self.assertLess(text.index("ARG KRNL_SIGN_KIT=0"), sign)
-        step = text[sign : text.index("\n\n", sign)]
+    # it with the key as a BuildKit secret, only when asked: KRNL_SIGN_KIT is in the step's cache key, so a
+    # signed build never reuses an unsigned build's layer.
+    def setUp(self):
+        self.text = (ROOT / "krnl/Dockerfile.serve").read_text()
+        self.stages = stages(self.text)
+
+    def test_the_image_signs_the_kit_only_when_asked(self):
+        kit = self.stages["kit"]
+        sign = kit.index("RUN --mount=type=secret,id=ATLAS_KIT_SIGNING_KEY")
+        self.assertLess(kit.index("ARG KRNL_SIGN_KIT=0"), sign)
+        step = kit[sign:]
         self.assertIn('if [ "$KRNL_SIGN_KIT" = 1 ]', step)
-        self.assertIn(
-            "node scripts/kit-sign.mjs --dir dist-desktop/agent --key-file /run/secrets/ATLAS_KIT_SIGNING_KEY", step
-        )
+        self.assertIn("node scripts/kit-sign.mjs --dir public/agent --key-file /run/secrets/ATLAS_KIT_SIGNING_KEY", step)
         self.assertNotIn("--rotate", step)
-        self.assertLess(sign, text.index("FROM rust:"), "in the UI stage, before /srv/ui is copied from it")
+        # A kit.json from an earlier deploy in the checkout is removed before anything is signed.
+        self.assertLess(step.index("rm -f public/agent/kit.json public/agent/kit.sig"), step.index("kit-sign.mjs"))
+
+    def test_the_key_meets_no_package_s_code(self):
+        # Only the stage that signs mounts the key, and it installs and runs no package.
+        with_key = [name for name, body in self.stages.items() if "ATLAS_KIT_SIGNING_KEY" in body]
+        self.assertEqual(with_key, ["kit"])
+        kit = self.stages["kit"]
+        for word in ("npm ", "npx ", "yarn", "pnpm", "corepack", "COPY --from", "apt-get"):
+            self.assertNotIn(word, kit)
+        copies = [line.split()[1] for line in kit.splitlines() if line.startswith("COPY ")]
+        self.assertEqual(copies, ["hub/scripts/kit-sign.mjs", "hub/public/agent/"])
+        self.assertNotIn("ATLAS_KIT_SIGNING_KEY", self.stages["ui"])
+
+    def test_the_image_serves_the_kit_the_kit_stage_made(self):
+        self.assertIn("RUN npm run build:desktop && rm -rf dist-desktop/agent", self.stages["ui"])
+        serve = self.stages["serve"]
+        self.assertLess(serve.index("COPY --from=ui /src/hub/dist-desktop /srv/ui\n"),
+                        serve.index("COPY --from=kit /src/hub/public/agent /srv/ui/agent\n"))
+
+    def test_the_signer_needs_nothing_but_node(self):
+        signer = (ROOT / "hub/scripts/kit-sign.mjs").read_text()
+        imports = re.findall(r"^import .* from '([^']+)';", signer, re.MULTILINE)
+        self.assertTrue(imports)
+        self.assertTrue(all(name.startswith("node:") for name in imports), imports)
+        self.assertIn("new URL('../public/agent/kit-files.json', import.meta.url)", signer)
 
 
 if __name__ == "__main__":

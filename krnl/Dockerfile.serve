@@ -115,17 +115,29 @@ WORKDIR /src/hub
 COPY hub/package.json hub/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY hub/ ./
-RUN npm run build:desktop
-# The device kit, signed with KRNL OS's own key, for os.krnl.studio's image only (docs/cutover.md):
+# The device kit the build copied from public/agent is left out: the image takes it from the kit stage.
+RUN npm run build:desktop && rm -rf dist-desktop/agent
+
+# ----- The device kit: the committed kit files, signed in a stage of their own -----
+# Signed with KRNL OS's own key for os.krnl.studio's image only (docs/cutover.md):
 #   fly deploy ... --build-arg KRNL_SIGN_KIT=1 --build-secret ATLAS_KIT_SIGNING_KEY=<the key>
+# This stage holds only the kit files from the repository and the signer, which uses nothing but
+# Node's own modules. No npm install runs here and no package's code, so the key meets nothing but
+# Node and kit-sign.mjs, and what is signed is the committed kit, whatever the UI build did.
 # The key is a BuildKit secret, so it is in no layer and in no running process's environment, and
 # kit-sign.mjs refuses one that is not the key atlas-kit.mjs pins. The kit is stamped with this build's
 # time, so an older image brought back serves an older kit, which devices refuse to go back to.
-# KRNL_SIGN_KIT is in the cache key, so a signed build never reuses an unsigned build's layer.
+# KRNL_SIGN_KIT is in the cache key, so a signed build never reuses an unsigned build's layer. A
+# kit.json left in the checkout by an earlier deploy is never shipped: an unsigned image has none.
+FROM node:${NODE_VERSION}-bookworm-slim AS kit
+WORKDIR /src/hub
+COPY hub/scripts/kit-sign.mjs scripts/kit-sign.mjs
+COPY hub/public/agent/ public/agent/
 ARG KRNL_SIGN_KIT=0
 RUN --mount=type=secret,id=ATLAS_KIT_SIGNING_KEY \
-    if [ "$KRNL_SIGN_KIT" = 1 ]; then \
-      node scripts/kit-sign.mjs --dir dist-desktop/agent --key-file /run/secrets/ATLAS_KIT_SIGNING_KEY; \
+    rm -f public/agent/kit.json public/agent/kit.sig \
+ && if [ "$KRNL_SIGN_KIT" = 1 ]; then \
+      node scripts/kit-sign.mjs --dir public/agent --key-file /run/secrets/ATLAS_KIT_SIGNING_KEY; \
     fi
 
 # ----- The core -----
@@ -162,6 +174,7 @@ RUN apt-get update \
  && install -d -o krnl -g krnl -m 0700 /data
 COPY --from=core /out/krnl-serve /usr/local/bin/krnl-serve
 COPY --from=ui /src/hub/dist-desktop /srv/ui
+COPY --from=kit /src/hub/public/agent /srv/ui/agent
 # The core runs as krnl, never root. A volume a platform mounts on /data comes owned by root (Fly mounts
 # its volumes uid 0, mode 0755), so the entrypoint, started as root, gives /data and what is in it to
 # krnl and then runs the command as krnl. Started as any other user, it runs the command as it is.
