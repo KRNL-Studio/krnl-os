@@ -396,6 +396,42 @@ fn check_op_json(s: &str) -> AppResult<()> {
     }
     Ok(())
 }
+/// Why a board or a board change in a workspace export may not come in, or None when it may. These are the
+/// checks a board and a change pass when they are written here (create_board, save_snapshot, append_ops), so an
+/// imported board opens and replays as one saved here does. The workspace import (workspace_import.rs, `import`)
+/// leaves such a row out and reports it; the changes, pictures and comments of a board left out go with it.
+pub(crate) fn imported_row_problem(table: &str, row: &Doc) -> Option<&'static str> {
+    let text = |key: &'static str| row.get(key).and_then(Value::as_str);
+    match table {
+        "boards" => {
+            let Some(board) = text("board") else { return Some("Its board is not text.") };
+            if js_len(board) > MAX_BOARD {
+                return Some("Its board is too large.");
+            }
+            if assert_board_depth(board, None, "Board is not valid JSON").is_err() {
+                return Some("Its board is not valid JSON.");
+            }
+            match parse_board_snapshot(board, "Board is not valid JSON") {
+                Ok(parsed) if !matches!(parsed, Node::Scalar(Value::Null)) => {
+                    (!places_are_numbers(&parsed)).then_some("Its board has a place or size that is not a number.")
+                }
+                _ => Some("Its board is not valid JSON."),
+            }
+        }
+        "boardOps" => {
+            let (Some(op), Some(inv)) = (text("op"), text("inv")) else { return Some("Its change is not text.") };
+            if text("hid").is_none() || text("label").is_none() {
+                return Some("Its change is not text.");
+            }
+            if js_len(op) + js_len(inv) > MAX_OP {
+                return Some("Its change is too large.");
+            }
+            (check_op_json(op).is_err() || check_op_json(inv).is_err())
+                .then_some("Its change is not a board operation, or has a place that is not a number.")
+        }
+        _ => None,
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Op {
