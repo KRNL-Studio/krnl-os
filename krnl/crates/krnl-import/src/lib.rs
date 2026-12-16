@@ -882,8 +882,7 @@ impl<'a, 'c> Run<'a, 'c> {
             match self.future[i].doc.take() {
                 Some(doc) => {
                     self.seq = first_clock;
-                    self.land(place, &table, &id, created, doc, person_here)
-                        .with_context(|| format!("{table} {id}, dated after the export"))?;
+                    self.land(place, &table, &id, created, doc, person_here)?;
                 }
                 None => {
                     self.w
