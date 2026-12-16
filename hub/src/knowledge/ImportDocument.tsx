@@ -18,8 +18,8 @@ import {
 import { errorText } from '@/lib/errors';
 import { useAuth } from '@/auth';
 import { conflictDocId, documentUrl, isConflict, parseImportedDocument, readableError, separateDraftId } from './document';
-import { uploadDocumentAttachment } from './attachments';
-import { alreadyImported, importWithImages, TOO_MUCH_TEXT, tooMuchText, type ImportedPage } from './importImages';
+import { fileId, uploadDocumentAttachment } from './attachments';
+import { alreadyImported, importHash, importWithImages, TOO_MUCH_TEXT, tooMuchText, type ImportedPage } from './importImages';
 
 type PendingImport = ReturnType<typeof parseImportedDocument> & {
   sourceId: string;
@@ -140,6 +140,10 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
                 importDocument: (args) => importDocument({ ...rest, ...args }),
                 upload: async (docId, image) =>
                   `atlas://file/${(await uploadDocumentAttachment(docId, image, getAccessToken)).storageId}`,
+                detach: async (docId, address) => {
+                  const storageId = fileId(address);
+                  if (storageId) await backend.mutation(api.filesAccess.detach, { docId, storageId });
+                },
                 // A copy has a source of its own, which no page has yet.
                 find: () => (copy ? Promise.resolve(undefined) : findImported(file.sourceId)),
               },
@@ -164,7 +168,7 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
       } else if (failed) {
         // Importing the same file again finishes the page; a copy has a source of its own, so it cannot be.
         const next = copy ? 'Add them to the copy by hand.' : 'Import the file again to add them.';
-        toast.error(`The page was imported without its images. ${readableError(failed, errorText)} ${next}`);
+        toast.error(`Some images could not be imported. ${readableError(failed, errorText)} ${next}`);
       } else toast.success(result.changed ? 'Document imported as a draft' : 'This source is already up to date');
       open(result.docId);
     } catch (error) {
@@ -203,10 +207,7 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
           try {
             const text = await selected.text();
             const content = parseImportedDocument(text, selected.name);
-            const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-            const sourceHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join(
-              '',
-            );
+            const sourceHash = await importHash(text);
             await submit({
               ...content,
               filename: selected.name,

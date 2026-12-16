@@ -155,6 +155,7 @@ function DocumentPage() {
   // Titles sent that the server has not shown back yet. Saving while the reader types means an
   // earlier save can come back after later typing; it is ours, not someone else's rename.
   const sentTitles = useRef<string[]>([]);
+  const savingTitle = useRef<Promise<boolean> | null>(null);
   const titleTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const saveTitle = useCallback(
     (closing = false) => {
@@ -162,19 +163,27 @@ function DocumentPage() {
       if (known.current === undefined) return;
       const next = normalizeTitle(titleValue.current);
       const sent = sentTitles.current;
-      if (next === (sent.length ? sent[sent.length - 1] : known.current)) return;
+      if (next === (sent.length ? sent[sent.length - 1] : known.current)) return savingTitle.current;
       sent.push(next);
       // A closing page cannot wait for the answer: `keepalive` lets the request outlive it.
-      void backend
+      const saving = backend
         .mutation(
           api.docs.update,
           { docId: docId as Id<'docs'>, title: next },
           closing ? { keepalive: true } : undefined,
         )
+        .then(() => true)
         .catch((e: unknown) => {
-          sentTitles.current.splice(sentTitles.current.indexOf(next), 1);
+          const index = sentTitles.current.indexOf(next);
+          if (index >= 0) sentTitles.current.splice(index, 1);
           toast.error(errorText(e));
+          return false;
+        })
+        .finally(() => {
+          if (savingTitle.current === saving) savingTitle.current = null;
         });
+      savingTitle.current = saving;
+      return saving;
     },
     [backend, docId],
   );
@@ -305,9 +314,11 @@ function DocumentPage() {
   const exportMarkdown = async (copy: boolean) => {
     setBusy(true);
     try {
-      const name = normalizeTitle(titleValue.current);
-      await editorHandle.current?.flush();
+      const titleSave = copy || remoteTitle !== null ? null : saveTitle();
+      const [saved] = await Promise.all([titleSave, editorHandle.current?.flush()]);
+      if (saved === false) return;
       const exported = await readableExport({ docId: doc._id, images: !copy });
+      const name = normalizeTitle(exported.doc.title);
       if (copy) {
         await navigator.clipboard.writeText(exported.markdown);
         toast.success('Copied as Markdown');
@@ -552,7 +563,10 @@ function DocumentPage() {
                 clearTimeout(titleTimer.current);
                 titleTimer.current = setTimeout(() => saveTitle(), TITLE_SAVE_MS);
               }}
-              onBlur={(e) => blurSavesTitle(e.relatedTarget) && saveTitle()}
+              onBlur={(e) => {
+                startWhenReady.current = false;
+                if (blurSavesTitle(e.relatedTarget)) saveTitle();
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !composing(e)) {
                   e.preventDefault();

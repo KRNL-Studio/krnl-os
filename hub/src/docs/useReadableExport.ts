@@ -55,6 +55,8 @@ const NAMES: Record<LossKind, (n: number) => [string, boolean]> = {
   alignment: () => ['alignment', false],
   toggles: () => ['toggles', true],
   mergedCells: () => ['merged cells', true],
+  headerlessTable: () => ['the setting for tables without a header row', false],
+  listRestart: () => ['list restarts at one', true],
   headerColumn: () => ['a header column', false],
   columnWidths: () => ['column widths', true],
   lineBreaks: () => ['some line breaks', true],
@@ -86,7 +88,7 @@ export function lossMessage(losses: Losses, copied = false) {
  * (markdownExport.ts) instead of the page's stored form. Download JSON keeps calling `exportPage` itself. Pass
  * `images: false` for the clipboard, where megabytes of image text do not belong.
  */
-export function useReadableExport<T extends { markdown: string; blocks: unknown[] }>(
+export function useReadableExport<T extends { markdown: string; blocks: unknown[]; attachments: { storageId: string; name: string }[] }>(
   exportPage: (args: { docId: Id<'docs'> }) => Promise<T>,
 ) {
   const backend = useConvex();
@@ -95,8 +97,10 @@ export function useReadableExport<T extends { markdown: string; blocks: unknown[
       const exported = await exportPage(args);
       const resolve = async (storageId: Id<'_storage'>) =>
         (await backend.query(api.filesAccess.read, { storageId })) ?? undefined;
+      const names = new Map(exported.attachments.map((file) => [file.storageId, file.name]));
       const { markdown, losses } = await readableMarkdown(exported.blocks as ExportBlock[], {
         origin: location.origin,
+        fileName: (url) => names.get(fileId(url) ?? ''),
         own: (url) => fileId(url) !== undefined,
         image: images ? (url, room) => imageAsData(url, room, resolve) : undefined,
       });

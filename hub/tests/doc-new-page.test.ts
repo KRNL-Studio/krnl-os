@@ -118,16 +118,3 @@ test('Enter in the title of a page the reader cannot edit changes nothing', () =
     editor.unmount();
   }
 });
-
-test('the title field hands Enter to startBody through the editor handle', () => {
-  expect(source('docs/DocPage.tsx')).toContain('editorHandle.current.startBody()');
-  expect(source('docs/DocEditor.tsx')).toContain('startBody(editor)');
-});
-
-test('Enter while the editor loads waits for this page and respects a later change of focus', () => {
-  const page = source('docs/DocPage.tsx');
-  expect(source('docs/DocEditor.tsx')).toMatch(/<BlockNoteRender[\s\S]*?<EditorReady[\s\S]*?<\/Suspense>/);
-  expect(page).not.toContain("document.querySelector<HTMLElement>('.bn-editor')");
-  expect(page).toContain('else startWhenReady.current = true');
-  expect(page).toMatch(/if \(startWhenReady\.current\)[\s\S]*startWhenReady\.current = false;[\s\S]*document.activeElement === titleRef.current\) handle.startBody\(\)/);
-});

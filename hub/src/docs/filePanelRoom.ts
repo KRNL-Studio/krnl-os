@@ -16,7 +16,14 @@ export function roomBelow(blockId: string, height: number) {
 }
 
 /** Only a web address can be shown or played from a link; anything else (`javascript:`, `data:`) is refused. */
-export const WEB_LINK = /^https?:\/\/\S+$/i;
+export function webLink(value: string) {
+  if (!/^https?:\/\/\S+$/i.test(value)) return false;
+  try {
+    return !!new URL(value).hostname;
+  } catch {
+    return false;
+  }
+}
 
 /** Whether `file` is a kind the block takes, by its `accept` list (`image/*`, `.pdf`, `video/mp4`). */
 export function accepts(file: File, accept: string | undefined) {

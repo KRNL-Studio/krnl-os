@@ -25,9 +25,8 @@
  * put in (named instead), and marks dropped as above.
  *
  * Read back by Import (convex/lib/blocknote.ts `markdownToBlocks`, and krnl-docs in the core), the blocks come back
- * but for those and for: an image's file name, a header row on every table, a numbered list restarted at 1 (Import
- * keeps a list's first number only when it is not 1, so the list carries on), and an empty paragraph (it comes back
- * holding a no-break space).
+ * with a header row on every table. A list restarted at 1 carries on. Both changes are counted.
+ * An empty paragraph holds a no-break space.
  *
  * The escaping follows the stored form's (convex/lib/blocknote.ts), which this module cannot import from the client.
  */
@@ -51,6 +50,8 @@ export type ExportBlock = {
 export type MarkdownOptions = {
   /** The app's own address, which a page link drops. */
   origin: string;
+  /** A stored image may have its name on the attachment alone. */
+  fileName?: (url: string) => string | undefined;
   /**
    * An image's bytes as a `data:` address, or undefined when they cannot be read or would take more than `room`
    * characters. Without it no image is put in. Called one image at a time, in page order.
@@ -77,6 +78,8 @@ export type LossKind =
   | 'alignment'
   | 'toggles'
   | 'mergedCells'
+  | 'headerlessTable'
+  | 'listRestart'
   | 'headerColumn'
   | 'columnWidths'
   | 'lineBreaks'
@@ -410,11 +413,12 @@ const span = (value: unknown) => {
 
 function table(block: ExportBlock, ctx: Context): string[] {
   const content = block.content as
-    | { rows?: { cells: unknown[] }[]; headerCols?: number; columnWidths?: unknown[] }
+    | { rows?: { cells: unknown[] }[]; headerRows?: number; headerCols?: number; columnWidths?: unknown[] }
     | undefined;
   const rows = (content?.rows ?? []).map((row) =>
     row.cells.map((raw): TableCell => (typeof raw === 'string' || Array.isArray(raw) ? { content: raw } : (raw as TableCell))),
   );
+  if (rows.length && !content?.headerRows) lose(ctx, 'headerlessTable');
   if (content?.headerCols) lose(ctx, 'headerColumn');
   if (content?.columnWidths?.some((width) => width !== null && width !== undefined)) lose(ctx, 'columnWidths');
   // Where each cell sits. A merged cell takes the first place it covers; the others are null, written empty, so the
@@ -458,7 +462,7 @@ function table(block: ExportBlock, ctx: Context): string[] {
 type Rendered = { lines: string[]; list?: string };
 
 /** The page's own files: which addresses are its own, and the bytes read for each image (undefined: not put in). */
-type Files = { own: (url: string) => boolean; inside: (string | undefined)[] };
+type Files = { fileName?: MarkdownOptions['fileName']; own: (url: string) => boolean; inside: (string | undefined)[] };
 
 const WEB = /^https?:\/\//i;
 /** A signed file link of any KRNL OS server, this one or another (an earlier desktop launch, another home): it
@@ -494,6 +498,7 @@ function render(blocks: ExportBlock[], ctx: Context, page = false): string[] {
         delimiter = '.';
       } else if (given) {
         // A list restarted part way: Markdown starts a new list where the delimiter changes.
+        if (start === 1) lose(ctx, 'listRestart');
         ordinal = start;
         delimiter = delimiter === '.' ? ')' : '.';
       } else ordinal++;
@@ -597,7 +602,7 @@ const quoteTitle = (value: string) => `"${value.replace(/["\\]/g, '\\$&').replac
 function media(block: ExportBlock, ctx: Context): string[] {
   const props = block.props ?? {};
   const url = text(props.url);
-  const name = text(props.name).replace(/[\r\n]+/g, ' ');
+  const name = (text(props.name) || ctx.files.fileName?.(url) || '').replace(/[\r\n]+/g, ' ');
   const caption = text(props.caption).replace(/[\r\n]+/g, ' ');
   const own = !!url && ctx.files.own(url);
   const description = [name, caption !== name && caption].filter(Boolean).join(' · ');
@@ -674,7 +679,7 @@ export async function readableMarkdown(blocks: ExportBlock[], options: MarkdownO
   const own = (url: string) => ownFile(url, options.own);
   // Read each file once. Every occurrence still uses space and a place in the import queue.
   const cache = new Map<string, string | undefined>();
-  const files: Files = { own, inside: [] };
+  const files: Files = { own, inside: [], fileName: options.fileName };
   let room = options.budget ?? IMAGE_BUDGET;
   let svgRoom = SVG_BUDGET;
   let count = 0;

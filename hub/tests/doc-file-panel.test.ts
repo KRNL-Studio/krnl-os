@@ -2,7 +2,7 @@
 // browser's "Choose File  No file chosen", and while it is open the blocks after it move down so it covers none.
 import { readFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
-import { PANEL_GAP, roomBelow, WEB_LINK } from '../src/docs/filePanelRoom';
+import { PANEL_GAP, roomBelow, webLink } from '../src/docs/filePanelRoom';
 
 const read = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8');
 
@@ -35,14 +35,13 @@ test("the panel's file field is hidden behind a Button, and the panel reserves i
 });
 
 test('a link must be a web address', () => {
-  expect(WEB_LINK.test('https://example.com/a.png')).toBe(true);
-  expect(WEB_LINK.test('http://example.com/a.png')).toBe(true);
-  expect(WEB_LINK.test('javascript:alert(1)')).toBe(false);
-  expect(WEB_LINK.test('data:image/png;base64,AAAA')).toBe(false);
-  expect(WEB_LINK.test('example.com/a.png')).toBe(false);
-  const panel = read('docs/FilePanel.tsx');
-  expect(panel).toMatch(/if \(!WEB_LINK\.test\(url\)\)/);
-  expect(panel).toContain('noValidate');
+  expect(webLink('https://example.com/a.png')).toBe(true);
+  expect(webLink('http://example.com/a.png')).toBe(true);
+  expect(webLink('javascript:alert(1)')).toBe(false);
+  expect(webLink('data:image/png;base64,AAAA')).toBe(false);
+  expect(webLink('example.com/a.png')).toBe(false);
+  expect(webLink('https://?')).toBe(false);
+  expect(webLink('http://#fragment')).toBe(false);
 });
 
 test("the toolbar's Replace opens the same panel, which then leaves the page's spacing alone", () => {

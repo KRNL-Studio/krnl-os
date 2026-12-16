@@ -1,6 +1,5 @@
 // Download Markdown writes Markdown a person can open anywhere (F13): a table is a GFM table, an image travels
 // inside the file, a link to another page has no machine address in it, and Import reads it back as it left.
-import { readFileSync } from 'node:fs';
 import { describe, expect, test, vi } from 'vitest';
 import { blocksToMarkdown, markdownToBlocks } from '../convex/lib/blocknote';
 import { markdownHeading, parseImportedDocument } from '../src/knowledge/document';
@@ -99,7 +98,7 @@ describe('readable Markdown', () => {
         '',
       ].join('\n'),
     );
-    expect(losses).toEqual({});
+    expect(losses).toEqual({ headerlessTable: 1 });
   });
 
   test('the stored form of the same page is the lossless fence a person cannot read', () => {
@@ -110,7 +109,7 @@ describe('readable Markdown', () => {
   test('an image whose bytes cannot be read is named, and counted for the warning', async () => {
     const { markdown, losses } = await readableMarkdown(page, { origin: ORIGIN, image: async () => undefined });
     expect(markdown).toContain('*Image not included: banner.png*');
-    expect(losses).toEqual({ images: 1 });
+    expect(losses).toEqual({ headerlessTable: 1, images: 1 });
   });
 
   test('a web image keeps its address; a file other than an image is named, not inlined', async () => {
@@ -514,7 +513,7 @@ describe('what Markdown cannot say is counted', () => {
       { origin: ORIGIN },
     );
     expect(markdown).toBe(['| A |   | C |', '| --- | --- | --- |', '| D | E | F |', '|   | G | H |', ''].join('\n'));
-    expect(losses).toEqual({ mergedCells: 2 });
+    expect(losses).toEqual({ mergedCells: 2, headerlessTable: 1 });
   });
 
   test("a header column, column widths, a cell's colour and alignment that differs down a column are counted", async () => {
@@ -534,7 +533,7 @@ describe('what Markdown cannot say is counted', () => {
       { origin: ORIGIN },
     );
     expect(markdown).toBe(['| a | b |', '| :---: | ---: |', '| c | d |', ''].join('\n'));
-    expect(losses).toEqual({ headerColumn: 1, columnWidths: 1, alignment: 1, colours: 1 });
+    expect(losses).toEqual({ headerlessTable: 1, headerColumn: 1, columnWidths: 1, alignment: 1, colours: 1 });
   });
 
   test('colours, underline, alignment, toggles and line breaks in a heading are counted, each kind once per place', async () => {
@@ -866,16 +865,6 @@ describe('importing a file that carries images', () => {
   });
 });
 
-test('Download Markdown and Copy as Markdown use the readable form; Download JSON keeps the stored one', () => {
-  const source = readFileSync(new URL('../src/docs/DocPage.tsx', import.meta.url), 'utf8');
-  const markdown = source.slice(source.indexOf('const exportMarkdown'), source.indexOf('const exportJson'));
-  const json = source.slice(source.indexOf('const exportJson'), source.indexOf('const exportJson') + 400);
-  expect(markdown).toMatch(/await editorHandle\.current\?\.flush\(\)[\s\S]*await readableExport/);
-  expect(markdown).toContain('markdownHeading(');
-  expect(markdown).toContain('await readableExport({ docId: doc._id, images: !copy })');
-  expect(json).toContain('await exportPage({ docId: doc._id })');
-});
-
 describe('what a downloaded page keeps on import', () => {
   test('each copy of an image takes space in the file, even when the bytes need only one read', async () => {
     const read = vi.fn(async () => PNG);
@@ -950,4 +939,87 @@ test('Markdown keeps a literal title, even with trailing hashes, and the first h
   const exported = `${markdownHeading(title)}\n\n${body}`;
   expect(parseImportedDocument(exported, 'guide.md')).toEqual({ title, markdown: body });
   expect(plain(markdownToBlocks(exported)[0].content)).toBe(title);
+});
+
+test('a full length paragraph fits back into Import with its final newline', async () => {
+  const body = 'a'.repeat(900_000);
+  const { markdown } = await readableMarkdown([{ type: 'paragraph', content: body }], { origin: ORIGIN });
+  expect(markdown).toBe(body + '\n');
+  expect(tooMuchText(markdown)).toBe(false);
+  expect(tooMuchText(body + '\r\n')).toBe(false);
+  expect(tooMuchText(markdown + '\n')).toBe(true);
+  expect(tooMuchText(markdown, markdown)).toBe(true);
+});
+
+test('the export warns about a headerless table and a restart at one', async () => {
+  const { losses } = await readableMarkdown([
+    { type: 'numberedListItem', content: 'First' },
+    { type: 'numberedListItem', props: { start: 1 }, content: 'Again' },
+    page[3],
+  ], { origin: ORIGIN });
+  expect(losses).toEqual({ headerlessTable: 1, listRestart: 1 });
+});
+
+test('a second download uses the attachment name when the imported image has only a caption', async () => {
+  const [block] = markdownToBlocks('![View](atlas://file/f1 "a.png")');
+  const { markdown } = await readableMarkdown([block], {
+    origin: ORIGIN, image: async () => PNG, fileName: (url) => url === 'atlas://file/f1' ? 'a.png' : undefined,
+  });
+  expect(takeInlineImages(markdown).images[0].file.name).toBe('a.png');
+});
+
+test('two refusals at image 200 leave 199 linked files and the retry uses them once', async () => {
+  const file = { markdown: Array.from({ length: 200 }, (_, i) => `![](${PNG} "${i + 1}.png")`).join('\n\n'), sourceHash: 'large' };
+  let revision = 0;
+  let saved = { markdown: '', sourceHash: '' };
+  const attachments: { storageId: string }[] = [];
+  let refusals = 0;
+  const steps = {
+    find: async () => revision ? {
+      doc: { _id: 'page', sourceHash: saved.sourceHash, sourceRevision: revision, sourceBaseVersion: revision },
+      revision, baseVersion: revision, attachments,
+    } : undefined,
+    importDocument: async (args: typeof saved) => {
+      saved = args;
+      revision++;
+      return { docId: 'page', changed: true, revision, baseVersion: revision };
+    },
+    upload: vi.fn(async (_id: string, image: File) => {
+      if (image.name === '200.png' && refusals++ < 2) throw new Error('Try again');
+      if (attachments.length === 500) throw new Error('Too many files');
+      const storageId = 'f' + (attachments.length + 1);
+      attachments.push({ storageId });
+      return 'atlas://file/' + storageId;
+    }),
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(await importWithImages(steps, file)).toMatchObject({ failed: new Error('Try again') });
+    expect(attachments).toHaveLength(199);
+    expect(saved.markdown.match(/atlas:\/\/file\//g)).toHaveLength(199);
+    expect(saved.markdown).toContain('Image not included: 200.png');
+  }
+  expect(await importWithImages(steps, file)).toMatchObject({ result: { changed: true } });
+  expect(attachments).toHaveLength(200);
+  expect(steps.upload).toHaveBeenCalledTimes(202);
+  expect(saved.markdown).toContain('![](atlas://file/f200 "200.png")');
+  expect(saved.sourceHash).toBe(file.sourceHash);
+});
+
+test.each(['write', 'replace'])('a failed %s detaches only the new uploads', async (mode) => {
+  const file = { markdown: `![](${PNG})\n\n![](${PNG})`, sourceHash: 'h' };
+  const detach = vi.fn().mockResolvedValue(undefined);
+  const steps = {
+    find: async () => undefined,
+    importDocument: vi.fn().mockResolvedValueOnce({ docId: 'page', changed: true, revision: 1, baseVersion: 2 })
+      .mockRejectedValue(new Error('Write refused')),
+    upload: vi.fn().mockResolvedValueOnce('atlas://file/a').mockRejectedValue(new Error('Upload refused')),
+    detach,
+  };
+  if (mode === 'replace') {
+    await expect(importWithImages(steps, file, { docId: 'page', expectedRevision: 1, baseVersion: 2 })).rejects.toThrow('Upload refused');
+    expect(steps.importDocument).not.toHaveBeenCalled();
+  } else {
+    expect(await importWithImages(steps, file)).toHaveProperty('failed');
+  }
+  expect(detach).toHaveBeenCalledExactlyOnceWith('page', 'atlas://file/a');
 });

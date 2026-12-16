@@ -1,15 +1,22 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { filenameFromURL } from '@blocknote/core';
 import { useBlockNoteEditor, type FilePanelProps } from '@blocknote/react';
 import { Loader2, Upload } from 'lucide-react';
+import { useMutation } from 'convex/react';
+import { api } from '../../convex/_generated/api';
+import { fileId } from '@/knowledge/attachments';
+import { DatabaseBlockContext } from './blockContext';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { SegmentedControl } from '@/components/ui/segmented';
 import type { DocumentEditor } from './databaseBlock';
-import { fileProblem, roomBelow, uploadError, WEB_LINK } from './filePanelRoom';
+import { fileProblem, roomBelow, uploadError, webLink } from './filePanelRoom';
 import { caretAfter } from './startBody';
 
 type BlockUpdate = Parameters<DocumentEditor['updateBlock']>[1];
+
+// A choice outlives its panel. Reopening the same block must supersede a pending upload.
+const choices = new WeakMap<DocumentEditor, Map<string, symbol>>();
 
 /** The panel's Tab stops, in order: its controls that take the focus (a tab group's chosen tab only). */
 function stops(panel: HTMLElement | null) {
@@ -43,6 +50,8 @@ export function DocumentFilePanel({ blockId, reserveRoom = true }: FilePanelProp
 
 function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean }) {
   const editor = useBlockNoteEditor() as unknown as DocumentEditor;
+  const page = useContext(DatabaseBlockContext);
+  const detach = useMutation(api.filesAccess.detach);
   const block = editor.getBlock(blockId);
   const present = block !== undefined;
   const canUpload = editor.uploadFile !== undefined;
@@ -98,12 +107,22 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
       setFailed(problem);
       return;
     }
+    const pending = choices.get(editor) ?? new Map<string, symbol>();
+    choices.set(editor, pending);
+    const choice = Symbol();
+    pending.set(blockId, choice);
     setBusy(true);
     setFailed('');
     try {
       // The panel shows progress. Passing the block id also replaces its button with a
       // permanent loader in BlockNote, so a retry would try to remove the same button twice.
       const uploaded = await editor.uploadFile(file);
+      if (pending.get(blockId) !== choice) {
+        // An upload is attached before the editor receives it. Release the unused file.
+        const storageId = typeof uploaded === 'string' && fileId(uploaded);
+        if (page && storageId) await detach({ docId: page.docId, storageId });
+        return;
+      }
       const current = editor.getBlock(blockId);
       if (!current || current.type !== block.type) return;
       if ('url' in current.props && 'url' in block.props && current.props.url !== block.props.url) return;
@@ -112,8 +131,9 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
       // Only while the panel is still open: once the person has moved on (which closes it) the caret stays theirs.
       if (open.current) caretAfter(editor, blockId);
     } catch (error) {
-      setFailed(uploadError(error));
+      if (pending.get(blockId) === choice) setFailed(uploadError(error));
     } finally {
+      if (pending.get(blockId) === choice) pending.delete(blockId);
       setBusy(false);
     }
   };
@@ -122,10 +142,11 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
     event.preventDefault();
     const url = link.trim();
     if (busy || !url || !editor.getBlock(blockId)) return;
-    if (!WEB_LINK.test(url)) {
-      setFailed('Paste a link that starts with https:// or http://.');
+    if (!webLink(url)) {
+      setFailed('Enter a full web address, such as https://example.com/photo.png.');
       return;
     }
+    choices.get(editor)?.delete(blockId);
     editor.updateBlock(blockId, { props: { name: filenameFromURL(url), url } } as BlockUpdate);
     caretAfter(editor, blockId);
   };

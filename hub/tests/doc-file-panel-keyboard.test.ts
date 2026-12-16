@@ -7,8 +7,15 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { BlockNoteEditor } from '@blocknote/core';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { DatabaseBlockContext } from '../src/docs/blockContext';
 import { accepts, fileProblem } from '../src/docs/filePanelRoom';
 import { MAX_UPLOAD_BYTES, UPLOAD_EMPTY, UPLOAD_TOO_LARGE } from '../src/lib/uploadLimits';
+
+const detach = vi.fn().mockResolvedValue(null);
+vi.mock('../src/backend/react', async (original) => ({
+  ...(await original<typeof import('../src/backend/react')>()),
+  useMutation: () => detach,
+}));
 
 /** The editor the panel is given, as BlockNote's own context would give it. */
 let current: { unmount: () => void } | undefined;
@@ -25,6 +32,7 @@ let host: HTMLDivElement;
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  detach.mockClear();
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
@@ -51,7 +59,10 @@ const PAGE = [
 ];
 
 async function open(blockId: string) {
-  await act(async () => root.render(createElement(DocumentFilePanel, { blockId } as never)));
+  const value = { docId: 'page', workspaceId: 'workspace', editable: true };
+  await act(async () => root.render(createElement(DatabaseBlockContext.Provider, { value: value as never },
+    createElement(DocumentFilePanel, { blockId } as never))));
+
   return document.querySelector<HTMLElement>('[data-slot=file-panel]')!;
 }
 
@@ -255,4 +266,69 @@ test('an old upload cannot overwrite the image chosen after closing its panel', 
   editor.updateBlock(image.id, { props: { url: 'https://files.example/new.png' } });
   await act(async () => pending.resolve('https://files.example/old.png'));
   expect(editor.getBlock(image.id)?.props).toMatchObject({ url: 'https://files.example/new.png' });
+});
+
+test.each(['first', 'last'])('the latest image wins when the earlier upload finishes %s', async (order) => {
+  const a = Promise.withResolvers<string>();
+  const b = Promise.withResolvers<string>();
+  const editor = editorWith(PAGE, vi.fn().mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise));
+  const id = editor.document[1].id;
+  await choose(await open(id), png());
+  await act(async () => root.render(null));
+  await choose(await open(id), new File(['b'], 'b.png', { type: 'image/png' }));
+  const update = vi.spyOn(editor, 'updateBlock');
+  if (order === 'first') {
+    await act(async () => a.resolve('atlas://file/old'));
+    expect(update).not.toHaveBeenCalled();
+  }
+  await act(async () => b.resolve('https://files.example/b.png'));
+  if (order === 'last') await act(async () => a.resolve('atlas://file/old'));
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(detach).toHaveBeenCalledExactlyOnceWith({ docId: 'page', storageId: 'old' });
+  expect(editor.getBlock(id)?.props).toMatchObject({ name: 'b.png', url: 'https://files.example/b.png' });
+});
+
+async function press(key: string) {
+  await act(async () => {
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  });
+}
+
+test('arrows switch tabs and a link without a host leaves the panel open', async () => {
+  const editor = editorWith(PAGE, async () => '');
+  const id = editor.document[1].id;
+  const panel = await open(id);
+  await press('ArrowRight');
+  expect(document.activeElement?.textContent).toBe('Link');
+  await press('ArrowLeft');
+  expect(document.activeElement?.textContent).toBe('Upload');
+  await press('ArrowRight');
+  const field = panel.querySelector<HTMLInputElement>('input[type=url]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'https://?');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => panel.querySelector<HTMLButtonElement>('button[type=submit]')!.click());
+  expect(panel.querySelector('[role=alert]')).not.toBeNull();
+  expect(editor.getBlock(id)?.props).toMatchObject({ url: '' });
+});
+
+test('Escape closes the panel and returns focus to the editor', async () => {
+  const { BlockNoteContext, FilePanelController } = await import('@blocknote/react');
+  const { FilePanelExtension } = await import('@blocknote/core/extensions');
+  const editor = editorWith(PAGE, async () => '');
+  const focus = vi.spyOn(editor, 'focus');
+  const extension = editor.getExtension(FilePanelExtension)!;
+  await act(async () => {
+    root.render(createElement(BlockNoteContext.Provider, { value: { editor: editor as never } },
+      createElement(FilePanelController, { filePanel: DocumentFilePanel })));
+    extension.showMenu(editor.document[1].id);
+  });
+  expect(document.activeElement?.textContent).toBe('Upload');
+  const panel = document.querySelector('[data-slot=file-panel]')!;
+  await press('Escape');
+  // BlockNote keeps a copy for the closing animation.
+  expect(panel.isConnected).toBe(false);
+  expect(extension.store.state).toBeUndefined();
+  expect(focus).toHaveBeenCalled();
 });

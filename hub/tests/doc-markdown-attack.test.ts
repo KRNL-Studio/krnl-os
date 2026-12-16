@@ -212,7 +212,7 @@ describe('tables', () => {
     // cell divider (its documented difference from GitHub), so the cell splits and the code span is broken.
     // No way of writing it reads back as code, so it is written as text and the code counted as lost.
     const { losses } = await roundTrip([table([[[text('Pattern')]], [[text("grep 'a\\|b'", CODE)]]])]);
-    expect(losses).toEqual({ formatting: 1 });
+    expect(losses).toEqual({ formatting: 1, headerlessTable: 1 });
   });
 
   test('20. an address with a pipe in a cell', async () => {

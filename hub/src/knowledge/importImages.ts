@@ -4,6 +4,7 @@
  * it as the page's own file, so the page comes back as it left rather than holding megabytes of text.
  */
 
+import { markdownLength } from '../../shared/markdownLength';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
@@ -106,8 +107,9 @@ export const tooManyImages = (count: number) =>
  * the characters of `JSON.stringify(blocks)`). `sent` is how it travels in the call: Markdown as a JSON string, blocks
  * as they are.
  */
-export function tooMuchText(content: string, sent = JSON.stringify(content)) {
-  return content.length > MAX_IMPORT_CHARACTERS || new TextEncoder().encode(sent).length > MAX_IMPORT_BYTES;
+export function tooMuchText(content: string, sent?: string) {
+  const length = sent === undefined ? markdownLength(content) : content.length;
+  return length > MAX_IMPORT_CHARACTERS || new TextEncoder().encode(sent ?? JSON.stringify(content)).length > MAX_IMPORT_BYTES;
 }
 
 /** The address an uploaded image gets, as long as one can be: what the text of an import is measured with. */
@@ -118,6 +120,7 @@ type ImportArgs = { markdown: string; sourceHash: string; expectedRevision?: num
 
 /** A page already imported from this file, as `knowledge.exportPage` describes it. */
 export type ImportedPage<Id> = {
+  attachments?: { storageId: string }[];
   doc: { _id: Id; sourceHash?: string; sourceRevision?: number; sourceBaseVersion?: number };
   revision: number;
   baseVersion: number;
@@ -125,10 +128,21 @@ export type ImportedPage<Id> = {
 
 /**
  * What importing Markdown whose images travel inside it came to:
- * - `result`: the page written or found unchanged; with `failed`, written but its images are not in it yet.
+ * - `result` gives the saved or unchanged page. With `failed`, some images are still missing.
  * - `existing`: a page imported from this file before has changed since, so the person must look at it first.
  */
 export type ImageImport<Id> = { result: Imported<Id>; failed?: unknown } | { existing: Id };
+
+export async function importHash(text: string) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/** Both servers list the files in upload order. Only resume if the same files are still there in that order. */
+async function pendingHash(hash: string, addresses: string[]) {
+  if (!addresses.length) return hash + ':images';
+  return hash + ':images:' + await importHash(addresses.join('\n'));
+}
 
 /**
  * Imports Markdown whose images travel inside it. The images become the page's own files, so the page needs an id
@@ -140,7 +154,7 @@ export type ImageImport<Id> = { result: Imported<Id>; failed?: unknown } | { exi
  *   call can ask that: the core saves a separate draft when an import collides with a changed page). Past the
  *   lookup limit the first write can still return a conflict for review.
  *   - Unchanged since this very file: nothing to do.
- *   - Made by an earlier import of this file whose images never arrived, and untouched since: they are added now.
+ *   - A partial import still at its saved revision keeps its uploaded images. Only the rest are sent.
  *   - Changed since: `existing`, for the person to review.
  * - With no such page one is made, its images as notes, under a hash of its own (`<hash>:images`), so a page left
  *   that way is never taken for the finished import. The images go up and the page is written again with them in
@@ -152,6 +166,7 @@ export async function importWithImages<Id>(
   steps: {
     importDocument: (args: ImportArgs) => Promise<Imported<Id>>;
     upload: (docId: Id, file: File) => Promise<string>;
+    detach?: (docId: Id, address: string) => Promise<void>;
     /**
      * The page imported from this file before, read without writing; undefined when there is none, and 'unknown' when
      * the library was too large to read to the end.
@@ -167,46 +182,60 @@ export async function importWithImages<Id>(
   const longest = new Map(inline.images.map((image) => [image.marker, LONGEST_ADDRESS]));
   if (tooMuchText(placeImages(inline.markdown, longest))) throw new Error(TOO_MUCH_TEXT);
   if (!inline.images.length) return { result: await steps.importDocument({ ...file, ...versions }) };
-  const uploadAll = async (docId: Id) => {
-    const addresses = new Map<string, string>();
-    for (const image of inline.images) addresses.set(image.marker, await steps.upload(docId, image.file));
-    return placeImages(inline.markdown, addresses);
-  };
-  const complete = async (docId: Id, page: { revision: number; baseVersion: number }) => {
-    const markdown = await uploadAll(docId);
-    return steps.importDocument({
-      markdown,
-      sourceHash: file.sourceHash,
-      expectedRevision: page.revision,
-      baseVersion: page.baseVersion,
-    });
-  };
-  if (existing)
-    return {
-      result: await complete(existing.docId, { revision: existing.expectedRevision, baseVersion: existing.baseVersion }),
-    };
-  const found = await steps.find();
-  if (found && found !== 'unknown') {
-    const id = found.doc._id;
-    const here = { docId: id, changed: false, revision: found.revision, baseVersion: found.baseVersion };
-    if (alreadyImported(found, file.sourceHash)) return { result: here };
-    if (!alreadyImported(found, `${file.sourceHash}:images`)) return { existing: id };
-    try {
-      return { result: await complete(id, found) };
-    } catch (failed) {
-      return { result: here, failed };
+  const previous: string[] = [];
+  let page: Imported<Id>;
+  if (existing) {
+    page = { docId: existing.docId, changed: false, revision: existing.expectedRevision, baseVersion: existing.baseVersion };
+  } else {
+    const found = await steps.find();
+    if (found && found !== 'unknown') {
+      const docId = found.doc._id;
+      page = { docId, changed: false, revision: found.revision, baseVersion: found.baseVersion };
+      if (alreadyImported(found, file.sourceHash)) return { result: page };
+      for (const attachment of found.attachments ?? []) previous.push('atlas://file/' + attachment.storageId);
+      if (!alreadyImported(found, await pendingHash(file.sourceHash, previous))) return { existing: docId };
+    } else {
+      page = await steps.importDocument({
+        markdown: withPendingNotes(inline.markdown, longest),
+        sourceHash: await pendingHash(file.sourceHash, []),
+      });
     }
   }
-  // Even past the lookup limit, use the pending hash. Both servers skip a second write
-  // with the same hash. If the first write found an untouched pending page, finish it too.
-  const first = await steps.importDocument({
-    markdown: withPendingNotes(inline.markdown, longest),
-    sourceHash: `${file.sourceHash}:images`,
-  });
+
+  const { docId, revision: expectedRevision, baseVersion } = page;
+  const addresses = new Map<string, string>();
+  const added: string[] = [];
   try {
-    return { result: await complete(first.docId, first) };
+    let failed: unknown;
+    for (const [index, image] of inline.images.entries()) {
+      if (index < previous.length) {
+        addresses.set(image.marker, previous[index]);
+        continue;
+      }
+      try {
+        const address = await steps.upload(docId, image.file);
+        added.push(address);
+        addresses.set(image.marker, address);
+      } catch (error) {
+        // Never replace an existing page with half an import.
+        if (existing || !added.length) throw error;
+        failed = error;
+        break;
+      }
+    }
+    const markdown = placeImages(inline.markdown, addresses);
+    const result = await steps.importDocument({
+      markdown: failed ? withPendingNotes(markdown, longest) : markdown,
+      sourceHash: failed ? await pendingHash(file.sourceHash, [...addresses.values()]) : file.sourceHash,
+      expectedRevision,
+      baseVersion,
+    });
+    return failed ? { result, failed } : { result };
   } catch (failed) {
-    return { result: first, failed };
+    // The server refuses to detach a file that a page still uses. Keep the original error.
+    for (const address of added) await steps.detach?.(docId, address).catch(() => undefined);
+    if (existing) throw failed;
+    return { result: page, failed };
   }
 }
 

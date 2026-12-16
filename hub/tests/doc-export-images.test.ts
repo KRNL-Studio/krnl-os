@@ -83,6 +83,13 @@ describe('what was left out is said once', () => {
     expect(lossMessage({ colours: 1 }, true)).toBe('Some formatting does not fit in Markdown: colours were left out.');
   });
 
+  test('the same warning names changes to table headers and numbered lists', () => {
+    const warning = lossMessage({ headerlessTable: 1, listRestart: 1, underline: 1 });
+    expect(warning).toContain('tables without a header row');
+    expect(warning).toContain('list restarts at one');
+    expect(warning).toContain('underline');
+  });
+
   test('nothing left out, nothing said', () => {
     expect(lossMessage({})).toBeUndefined();
     expect(lossMessage({ images: 0 })).toBeUndefined();
