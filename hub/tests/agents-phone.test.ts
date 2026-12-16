@@ -26,6 +26,7 @@ const answers: Record<string, unknown> = {
 vi.mock('../src/backend/react', () => ({
   useMutation: () => vi.fn(),
   useQuery: (ref: unknown, args: unknown) => (args === 'skip' ? undefined : (answers[getFunctionName(ref as never)] ?? [])),
+  usePaginatedQuery: () => ({ results: [], status: 'Exhausted', loadMore: vi.fn() }),
   useConvex: () => ({ refresh: vi.fn() }),
 }));
 vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
