@@ -159,7 +159,7 @@ export default async ({ page, url, state, rpc, shot }) => {
     await button.isVisible(),
     "the view bar has a Find on this board button",
   );
-  const title = await button.getAttribute("title");
+  const title = await button.getAttribute("data-tip");
   expect(
     title === `Find on this board (${mod === "Meta" ? "⌘ F" : "Ctrl+F"})`,
     "its tooltip names the key",

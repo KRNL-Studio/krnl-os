@@ -172,7 +172,11 @@ export default async ({ page, url, state, rpc, shot }) => {
     c.fillRect(0, 0, 1, 1);
     return [...c.getImageData(0, 0, 1, 1).data];
   });
+  /* The ring is a neutral grey in the app's look, close to the ink of words and arrows, so
+     counting its colour counted the board's own text. For this check the ring is a colour nothing on the
+     board is drawn in: a selection outline or handle that reached the file shows up as that colour. */
   const ring = await f.evaluate(() => {
+    document.documentElement.style.setProperty('--ring', '#ff00ff');
     const c = document.createElement('canvas').getContext('2d');
     c.fillStyle = getComputedStyle(document.body).getPropertyValue('--ring').trim();
     c.fillRect(0, 0, 1, 1);

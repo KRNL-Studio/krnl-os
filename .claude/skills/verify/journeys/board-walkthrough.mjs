@@ -23,6 +23,10 @@ export default async ({ page: first, url, state, rpc, person }) => {
 
   const context = await first.context().browser().newContext({ viewport: { width: 1365, height: 900 }, recordVideo: { dir, size: { width: 1365, height: 900 } } });
   const page = await context.newPage();
+  /* Playwright catches a file chooser only while something listens for one, and starting to catch them takes a
+     round trip to the browser. Listening from the start means the chooser the I key opens is always caught: a
+     listener added just before the key could miss it. */
+  page.on('filechooser', () => {});
   await page.goto(link);
   let f;
   for (let i = 0; i < 300; i++) {
