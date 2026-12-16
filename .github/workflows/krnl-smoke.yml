@@ -102,7 +102,7 @@ jobs:
         run: bash ../.github/ci/with-memory-report.sh cargo build -p krnl-desktop --features smoke --locked
       - name: Smoke test
         run: |
-          node --test tools/smoke.test.mjs
+          node --test tools/smoke.test.mjs tools/screens.test.mjs
           node tools/smoke.mjs --bin target/debug/krnl-desktop
       # An unbundled app reads its UI from a `ui` folder beside it when it sits in a cargo output
       # folder (target/debug), and otherwise from this checkout's path, which the keychain job's
