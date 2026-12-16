@@ -18,7 +18,9 @@ function slice(from: string, to: string): string {
   return app.slice(a, b + to.length);
 }
 
-const sandbox: Record<string, unknown> = { URL };
+// The canvas's own change types (OPS), by which safeShapes tells a change from a board, and no board open.
+const opNames = new Set([...slice('const OPS = {', '\n};').matchAll(/^ {2}(\w+)[(:]/gm)].map((m) => m[1]));
+const sandbox: Record<string, unknown> = { URL, Atlas: { board: null }, opFor: (t: string) => (opNames.has(t) ? {} : null) };
 runInNewContext(safety, sandbox, { filename: 'safety.js' });
 runInNewContext(
   slice('const ID_OK =', 'function safeStored(x) { return safeShapes(safePlaces(safeIds(x))); }') +

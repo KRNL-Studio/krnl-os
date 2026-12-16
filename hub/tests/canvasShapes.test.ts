@@ -20,7 +20,9 @@ function slice(from: string, to: string): string {
   return app.slice(a, b + to.length);
 }
 
-const sandbox: Record<string, unknown> = { URL };
+// The canvas's own change types (OPS), by which safeShapes tells a change from a board, and no board open.
+const opNames = new Set([...slice('const OPS = {', '\n};').matchAll(/^ {2}(\w+)[(:]/gm)].map((m) => m[1]));
+const sandbox: Record<string, unknown> = { URL, Atlas: { board: null }, opFor: (t: string) => (opNames.has(t) ? {} : null) };
 runInNewContext(safety, sandbox, { filename: 'safety.js' });
 runInNewContext(
   slice('const ID_OK =', 'function safeStored(x) { return safeShapes(safePlaces(safeIds(x))); }') +
@@ -112,8 +114,39 @@ describe('a board with values of the wrong type', () => {
     expect(new Set(one.cards.map((c: { id: string }) => c.id)).size).toBe(2);
   });
 
+  test("a card with no id is never given another card's id", () => {
+    const board = safeStored({ cards: [{ id: '_card1' }, { x: 0, y: 0, children: [{ id: '_card2' }, {}] }] });
+    const ids = [board.cards[0].id, board.cards[1].id, ...board.cards[1].children.map((c: { id: string }) => c.id)];
+    expect(new Set(ids).size).toBe(4);
+    expect(ids.slice(0, 1)).toEqual(['_card1']);
+  });
+
   test('a board name that is not words is made words', () => {
     expect(safeStored({ name: ['Plan'], cards: [] }).name).toBe('Plan');
+  });
+
+  test('a board that holds a field named type is still read as a board', () => {
+    for (const type of ['board', 'createCard', 'setBoard']) {
+      const board = safeStored({ type, cards: [{ id: 'a', x: 0, y: 0 }], arrows: 'none' });
+      expect(board.cards[0].children, type).toEqual([]);
+      expect(board.cards[0].components, type).toEqual([]);
+      expect(board.arrows, type).toEqual([]);
+    }
+    // A type that is no change of the canvas's is a board too, whatever else it holds.
+    expect(safeStored({ type: 'nope' }).cards).toEqual([]);
+  });
+
+  test('a key named __proto__ is dropped, wherever it is', () => {
+    const op = safeStored(JSON.parse('{"type":"patchComponent","cardId":"c1","cmpId":"k1","patch":{"__proto__":{"title":5},"text":"a"}}'));
+    expect(Object.keys(op.patch)).toEqual(['text']);
+    expect(Object.getPrototypeOf(op.patch)).toBe(Object.getPrototypeOf({}));
+    const board = safeStored(JSON.parse('{"cards":[{"id":"c1","chrome":{"__proto__":{"fill":"x"}},"components":[]}]}'));
+    expect(Object.keys(board.cards[0].chrome)).toEqual([]);
+  });
+
+  test("a part's title that is not words is made words", () => {
+    const board = safeStored({ cards: [{ id: 'c1', components: [{ id: 'k1', kind: 'link', title: 5 }] }] });
+    expect(board.cards[0].components[0].title).toBe('5');
   });
 });
 
@@ -126,8 +159,9 @@ describe('a change of the wrong shape', () => {
     });
     expect(safeStored({ type: 'addComponent', cardId: 'c1', component: { id: 'k', kind: 'bullets', items: 3 } }).component.items).toEqual([]);
     expect(safeStored({ type: 'createArrow', arrow: { id: 'w', from: null, to: null } }).arrow).toBeNull();
-    // A card that is not an object is left for the op to refuse, as the server does.
+    // A card that is not an object, or names no id, is left for the op to refuse, as the server does.
     expect(safeStored({ type: 'createCard', card: 'c9' }).card).toBe('c9');
+    expect(safeStored({ type: 'createCard', card: { x: 0 } }).card).toEqual({ x: 0 });
   });
 
   test('the arrows a removed card takes back with it are checked too', () => {

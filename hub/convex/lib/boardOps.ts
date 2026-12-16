@@ -30,6 +30,9 @@ function assign(target: BoardNode, patch: unknown) {
   if (patch === null || patch === undefined) return;
   for (const [key, value] of Object.entries(patch)) setField(target, key, value);
 }
+/** An arrow joins two cards: an object with two ends, each naming a card. The canvas's arrowOk is the same. */
+const arrowOk = (arrow: unknown): arrow is BoardNode =>
+  isObject(arrow) && [arrow.from, arrow.to].every((end) => isObject(end) && typeof end.cardId === 'string');
 /** The canvas's clamp for an insertion point: `null` or absent means the end. */
 const clampAt = (index: unknown, length: number) =>
   index == null ? length : Math.max(0, Math.min(index as number, length));
@@ -233,17 +236,18 @@ const APPLY: Record<string, (board: BoardNode, op: BoardNode) => BoardOp | null>
   createCard(board, op) {
     const cards = op.parentId ? cardOf(board, op.parentId)?.children : board.cards;
     if (!Array.isArray(cards)) return noop();
-    if (!isObject(op.card)) return null;
+    if (!isObject(op.card) || typeof op.card.id !== 'string' || !op.card.id) return null;
     // Where it goes, not simply last: undoing a delete gives back the board that was there.
     cards.splice(clampAt(op.index, cards.length), 0, op.card);
     if (Array.isArray(op.arrows) && op.arrows.length) {
       if (!Array.isArray(board.arrows)) board.arrows = [];
       const arrows = board.arrows as unknown[];
       for (const entry of op.arrows as unknown[]) {
-        // History written before an arrow carried its place holds bare arrows.
-        if (isObject(entry) && entry.arrow)
-          arrows.splice(Math.max(0, Math.min(entry.index as number, arrows.length)), 0, entry.arrow);
-        else arrows.push(entry);
+        // History written before an arrow carried its place holds bare arrows. One that does not join two
+        // cards is left out.
+        if (isObject(entry) && entry.arrow) {
+          if (arrowOk(entry.arrow)) arrows.splice(Math.max(0, Math.min(entry.index as number, arrows.length)), 0, entry.arrow);
+        } else if (arrowOk(entry)) arrows.push(entry);
       }
     }
     return { type: 'deleteCard', cardId: op.card.id };
@@ -269,7 +273,7 @@ const APPLY: Record<string, (board: BoardNode, op: BoardNode) => BoardOp | null>
     return { type: 'createCard', parentId: found.parent?.id ?? null, index, card: found.card, arrows: orphaned };
   },
   createArrow(board, op) {
-    if (!isObject(op.arrow)) return null;
+    if (!arrowOk(op.arrow)) return null;
     if (!Array.isArray(board.arrows)) board.arrows = [];
     const arrows = board.arrows as unknown[];
     arrows.splice(clampAt(op.index, arrows.length), 0, op.arrow);

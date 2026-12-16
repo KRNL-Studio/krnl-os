@@ -48,6 +48,8 @@ runInNewContext(
     block('function allCmps('),
     block('function unsetting('),
     app.slice(app.indexOf('const plain ='), app.indexOf('\n', app.indexOf('const plain ='))),
+    app.slice(app.indexOf('const endOk ='), app.indexOf('\n', app.indexOf('const endOk ='))),
+    app.slice(app.indexOf('const arrowOk ='), app.indexOf('\n', app.indexOf('const arrowOk ='))),
     `const Atlas = { board: null, sel: { cardId: null, cmpId: null, arrowId: null }, picked: new Set(),
       ${block('  find(id, list = this.board.cards, parent = null) {').trim()},
       ${block('  card(id) {').trim()},
@@ -438,6 +440,32 @@ describe('the server applies board ops exactly as the canvas does', () => {
       expect(both(canvasBoard, serverBoard, { type: 'createArrow', arrow: bad })).toBeNull();
       expect(serverBoard).toEqual(start);
     }
+  });
+
+  test('a card with no id, and an arrow that does not join two cards, are skipped on both sides', () => {
+    const start = { cards: [{ id: 'c1', chrome: {}, components: [], children: [] }], arrows: [] };
+    for (const card of [{}, { id: '' }, { id: 7 }]) {
+      const canvasBoard = copy(start) as BoardNode;
+      const serverBoard = copy(start) as BoardNode;
+      expect(both(canvasBoard, serverBoard, { type: 'createCard', card })).toBeNull();
+      expect(serverBoard).toEqual(start);
+    }
+    for (const arrow of [{ id: 'a9' }, { id: 'a9', from: { cardId: 'c1' } }, { id: 'a9', from: 'c1', to: 'c1' }, { id: 'a9', from: { cardId: 1 }, to: { cardId: 'c1' } }]) {
+      const canvasBoard = copy(start) as BoardNode;
+      const serverBoard = copy(start) as BoardNode;
+      expect(both(canvasBoard, serverBoard, { type: 'createArrow', arrow })).toBeNull();
+      expect(serverBoard).toEqual(start);
+    }
+    // A card that comes back with its arrows: one that does not join two cards stays out, on both sides.
+    const good = { id: 'a1', from: { cardId: 'c1' }, to: { cardId: 'c2' } };
+    const canvasBoard = copy(start) as BoardNode;
+    const serverBoard = copy(start) as BoardNode;
+    both(canvasBoard, serverBoard, {
+      type: 'createCard',
+      card: { id: 'c2', chrome: {}, components: [], children: [] },
+      arrows: [{ index: 0, arrow: good }, { index: 0, arrow: { id: 'a2' } }, { id: 'a3' }, null],
+    });
+    expect(serverBoard.arrows).toEqual([good]);
   });
 
   test('only op names the canvas defines run: a name every object has is not an op', () => {

@@ -664,7 +664,7 @@ const OPS = {
   createCard(A, op) {
     const list = op.parentId ? A.card(op.parentId)?.children : A.board.cards;
     if (!list) return { type: 'noop' };
-    if (!plain(op.card)) throw new Error('Not a card');
+    if (!plain(op.card) || typeof op.card.id !== 'string' || !op.card.id) throw new Error('Not a card');
     // Where it goes, not simply last. Undoing a delete has to give back the
     // board that was there, and a board holding the same cards in a different
     // order is a different board — it draws in a different order, it saves to a
@@ -674,9 +674,10 @@ const OPS = {
     if (op.arrows?.length) {
       const arrows = A.board.arrows = A.board.arrows || [];
       for (const a of op.arrows) {
-        // History written before an arrow carried its place holds bare arrows.
-        if (a && a.arrow) arrows.splice(Math.max(0, Math.min(a.index, arrows.length)), 0, a.arrow);
-        else arrows.push(a);
+        // History written before an arrow carried its place holds bare arrows. One that does not join two
+        // cards is left out, as the server leaves it out.
+        if (a && a.arrow) { if (arrowOk(a.arrow)) arrows.splice(Math.max(0, Math.min(a.index, arrows.length)), 0, a.arrow); }
+        else if (arrowOk(a)) arrows.push(a);
       }
     }
     A.sel = { cardId: op.card.id, cmpId: null };
@@ -712,7 +713,7 @@ const OPS = {
     return { type: 'batch', ops: op.ops.map(o => runOp(A, o)).reverse() };
   },
   createArrow(A, op) {
-    if (!plain(op.arrow)) throw new Error('Not an arrow');
+    if (!arrowOk(op.arrow)) throw new Error('Not an arrow');
     const list = A.board.arrows = A.board.arrows || [];
     // Its place, as with a card: undoing a removal has to give back the board
     // that was there, not one holding the same arrows in a different order.
@@ -775,6 +776,8 @@ function safeIds(x) {
   if (Array.isArray(x)) { for (const v of x) safeIds(v); return x; }
   if (!x || typeof x !== 'object') return x;
   for (const k of Object.keys(x)) {
+    // A key named __proto__ is not data the canvas keeps: assigned, it would set what the object inherits.
+    if (k === '__proto__') { delete x[k]; continue; }
     const v = x[k];
     if (isIdKey(k) && v != null && typeof v !== 'string') {
       x[k] = typeof v === 'number' && Number.isFinite(v) ? String(v).replace(/[^A-Za-z0-9_-]/g, '_') : '_';
@@ -825,10 +828,22 @@ function safePlaces(x) {
    are. A change whose card, part or arrow is not an object is left for OPS to refuse, as the server does. */
 const plain = v => !!v && typeof v === 'object' && !Array.isArray(v);
 const words = v => (typeof v === 'string' ? v : v == null ? '' : String(v));
-let shapeCount = 0;
+/* A card with no id gets the first of _card1, _card2… that no card in what arrived, or on the board, has. */
+let shapeCount = 0, shapeTaken = new Set();
+function freeCardId() {
+  let id;
+  do id = `_card${++shapeCount}`; while (shapeTaken.has(id));
+  shapeTaken.add(id);
+  return id;
+}
+function cardIdsIn(list, into, depth = 0) {
+  if (!Array.isArray(list) || depth > 100) return into;
+  for (const c of list) if (plain(c)) { if (typeof c.id === 'string') into.add(c.id); cardIdsIn(c.children, into, depth + 1); }
+  return into;
+}
 function shapePart(k, depth = 0) {
   if (!plain(k) || depth > 100) return null;
-  for (const key of ['text', 'body']) if (key in k && typeof k[key] !== 'string') k[key] = words(k[key]);
+  for (const key of ['text', 'body', 'title']) if (key in k && typeof k[key] !== 'string') k[key] = words(k[key]);
   if ('items' in k || k.kind === 'bullets' || k.kind === 'checklist') k.items = Array.isArray(k.items) ? k.items.map(words) : [];
   if ('done' in k && !Array.isArray(k.done)) k.done = [];
   if ('children' in k) {
@@ -840,7 +855,7 @@ function shapePart(k, depth = 0) {
 function shapeCard(c, depth = 0) {
   if (!plain(c) || depth > 100) return null;
   // A card with no id gets one from its place in what arrived, so every copy of the board names it alike.
-  if (typeof c.id !== 'string' || !c.id) c.id = `_card${++shapeCount}`;
+  if (typeof c.id !== 'string' || !c.id) c.id = freeCardId();
   if (!plain(c.chrome)) c.chrome = { background: true, border: true, fill: 'white' };
   // A size written as a bare number is that fixed size (safePlaces has made it a number within bound).
   if (!plain(c.width)) c.width = typeof c.width === 'number' ? { mode: 'fixed', value: c.width } : { mode: 'fixed', value: 380 };
@@ -850,8 +865,10 @@ function shapeCard(c, depth = 0) {
   return c;
 }
 const endOk = e => plain(e) && typeof e.cardId === 'string';
+/** An arrow joins two cards: an object with two ends, each naming a card. */
+const arrowOk = a => plain(a) && endOk(a.from) && endOk(a.to);
 function shapeArrow(a) {
-  if (!plain(a) || !endOk(a.from) || !endOk(a.to)) return null;
+  if (!arrowOk(a)) return null;
   if ('label' in a && typeof a.label !== 'string') delete a.label;
   return a;
 }
@@ -870,7 +887,8 @@ function shapeOp(op, depth = 0) {
   if (!plain(op) || depth > 100) return op;
   switch (op.type) {
     case 'createCard':
-      if (plain(op.card)) shapeCard(op.card);
+      // A card made by a change names itself: one with no id is left for OPS to refuse, as the server does.
+      if (plain(op.card) && typeof op.card.id === 'string' && op.card.id) shapeCard(op.card);
       // An arrow the card's removal took with it comes back with it: each one, with its place, or bare.
       if ('arrows' in op) op.arrows = Array.isArray(op.arrows)
         ? op.arrows.filter(a => (plain(a) && 'arrow' in a ? shapeArrow(a.arrow) : shapeArrow(a))) : [];
@@ -883,11 +901,14 @@ function shapeOp(op, depth = 0) {
   }
   return op;
 }
-/** A board (it has cards) or a change (it has a type), made into the shapes the canvas reads. */
+/** A board or a change, made into the shapes the canvas reads. A change is named by one of the canvas's own
+    types and holds no list of cards; anything else is read as a board, whatever else it holds. */
 function safeShapes(x) {
   if (!plain(x)) return x;
   shapeCount = 0;
-  return typeof x.type === 'string' ? shapeOp(x) : shapeBoard(x);
+  const change = typeof x.type === 'string' && !!opFor(x.type) && !('cards' in x);
+  shapeTaken = change ? cardIdsIn(Atlas.board?.cards, new Set()) : cardIdsIn(x.cards, new Set());
+  return change ? shapeOp(x) : shapeBoard(x);
 }
 
 /** Everything that arrives from disk or from another person, before it is used. */
