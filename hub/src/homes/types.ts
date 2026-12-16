@@ -27,7 +27,7 @@ export const HISTORY_HOME = 'krnlHome';
 
 export const HOST_LABEL: Record<HostType, string> = { local: 'Local', vps: 'VPS', cloud: 'Cloud' };
 export const AUTH_LABEL: Record<HomeAuthMode, string> = {
-  local: 'This device',
+  local: 'Launch token',
   token: 'Bearer token',
   workos: 'WorkOS',
   cloud: 'KRNL Cloud account',

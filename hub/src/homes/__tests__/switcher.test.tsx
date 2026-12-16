@@ -187,6 +187,8 @@ describe('the sidebar switcher', () => {
     ]);
     // A badge only where the name does not already say where the home runs.
     expect(items.map((i) => i.querySelector('[data-host]')?.textContent ?? null)).toEqual([null, null, null, 'VPS']);
+    // A quiet tag in sentence case and the sans face: no uppercase label, no mono (spec 2.8).
+    expect(items[3].querySelector('[data-host]')?.className).not.toMatch(/uppercase|font-mono/);
     // Remote homes were asked whether they answer, by the native side.
     expect(probes().map((p) => p.endpoint)).toEqual(
       expect.arrayContaining(['https://vps.example.com', 'https://me.krnlcloud.app']),
@@ -447,7 +449,8 @@ describe('Manage homes', () => {
     await click([...row().querySelectorAll('button')].find((b) => b.textContent === 'Remove'));
     // An invite works once, so the confirm promises nothing about adding it back, in one sentence.
     const said = [...document.querySelectorAll('[data-slot$="description"]')].map((d) => d.textContent ?? '').join(' ');
-    expect(said).toContain('Only this device forgets how to reach it; the server and its workspaces stay.');
+    expect(said).toMatch(/Only this (Mac|computer) forgets how to reach it; the server and its workspaces stay\./);
+    expect(said).not.toContain('this device');
     expect(said).not.toContain('add it again');
     await click([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Remove').slice(-1)[0]);
     await settle();

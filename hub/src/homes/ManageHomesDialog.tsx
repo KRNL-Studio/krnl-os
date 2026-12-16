@@ -10,6 +10,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { isMac } from '@/lib/keys';
 import type { HomeEnv } from './connection';
 import { switchHome, useHomeList } from './context';
 import { homeLabel, HostBadge, StatusDot } from './HomeBadge';
@@ -164,7 +165,7 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
         open={!!removing}
         onOpenChange={(o) => !o && setRemoving(null)}
         title={removing ? `Remove ${removing.name}?` : 'Remove home?'}
-        description="Only this device forgets how to reach it; the server and its workspaces stay."
+        description={`Only ${isMac ? 'this Mac' : 'this computer'} forgets how to reach it; the server and its workspaces stay.`}
         confirmLabel="Remove"
         destructive
         onConfirm={() => (removing ? remove(removing) : undefined)}
