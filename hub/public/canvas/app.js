@@ -4516,35 +4516,33 @@ function putCaret(el, start, end = start) {
   sel.removeAllRanges(); sel.addRange(r);
 }
 
-/* The caret typeIn has promised and not yet placed.
- *
- * Chrome runs waiting input before waiting timers. Double-click an empty board
- * and type "New" at once, and the N reached the canvas before typeIn's timeout:
- * N made a second card, the rest went into that, and the first card stayed
- * empty (F36). So the first character typed places the caret itself, before any
- * shortcut sees it, and lands in the card it was meant for. */
+/* The caret typeIn could not place at once: the card was not drawn yet. The first
+ * character typed places it then, before any shortcut sees it, and lands in the
+ * card it was meant for (F36). */
 let caretDue = null;
 
-/* Put the caret in a card's first piece of writing.
+/* Put the caret at the end of a card's writing: the piece given, when it is one,
+ * or else the card's first. Says whether the card has any writing to go to.
  *
  * Making a card and being able to write in it are one intention. Needing a
- * second key between them — select the card, press ↩, then type over what the
- * card came with — is three of the steps this app was accused of having. */
-function typeIn(cardId) {
+ * second key between them (select the card, press Enter, then type over what the
+ * card came with) is three of the steps this app was accused of having.
+ *
+ * It is placed now, not after the press that asked for it. The render is done
+ * by the time this runs, and a double-click that calls this cancels its own
+ * press (ownPress in wire), so the browser does not move the focus after it. A
+ * caret left for a timeout came after keys typed at once, and those keys ran as
+ * board shortcuts. */
+function typeIn(cardId, cmpId) {
   const card = Atlas.card(cardId);
-  if (!card) return;
-  const first = allCmps(card).map(x => x.cmp).find(x => isTextKind(x.kind));
-  if (!first) return;
+  if (!card) return false;
+  const texts = allCmps(card).map(x => x.cmp).filter(x => isTextKind(x.kind));
+  const first = texts.find(x => x.id === cmpId) ?? texts[0];
+  if (!first) return false;
   Atlas.select(cardId, first.id);
-  /* The render is done by now, but maybe not the press that made the card: a
-     double-click calls typeIn inside a pointerdown, and the browser's own focus
-     handling once that handler returns would take the caret back. So after it, in a timeout rather
-     than a frame, because a window that is not drawing gets no frames and losing
-     the caret is a way to lose what is typed next. A key that arrives first
-     places it itself (caretFirst). */
   const due = { cardId, cmpId: first.id };
-  caretDue = due;
-  setTimeout(() => { if (caretDue === due) placeCaret(due); });
+  if (!placeCaret(due)) caretDue = due;
+  return true;
 }
 
 function placeCaret(due) {
@@ -4993,7 +4991,16 @@ function wire() {
     return n;
   };
 
+  /* A press that has put the caret somewhere itself (a double-click that makes a card,
+     or starts writing in one) is cancelled, so the browser does not move the focus to
+     where it landed, or select a word there, once the handler returns. Cancelling the
+     pointerdown does that in Chrome and Safari. The mousedown is cancelled too, for a
+     browser that still sends one. */
+  let ownPress = false;
+  addEventListener('mousedown', e => { if (ownPress) { ownPress = false; e.preventDefault(); } }, true);
+
   stage.addEventListener('pointerdown', e => {
+    ownPress = false;
     if (!onBoard()) return;
     // A frame's name is a button of its own, and the field that renames it is for typing in.
     // So is a card's comment badge.
@@ -5089,6 +5096,16 @@ function wire() {
         Atlas.pick([...now]);
         return;
       }
+      /* A double-click on a card, away from its words, is for writing in it: the caret
+         goes to the end of the piece of writing under the pointer, or of the card's first.
+         Left selected, the card took the keys typed next as its shortcuts. */
+      if (presses === 2 && !Present.on && !window.READONLY && !e.target.closest('[contenteditable], input, textarea, select')
+          && typeIn(cardId, e.target.closest('[data-k]')?.dataset.k)) {
+        e.preventDefault();
+        ownPress = true;
+        mode = null;
+        return;
+      }
       // Pressing on one of several selected cards picks them all up together.
       if (Atlas.picked.has(top)) {
         target = Atlas.card(top);
@@ -5148,6 +5165,8 @@ function wire() {
       const fresh = blankCard(p.x - DEFAULT_W / 2, p.y - 30);
       Atlas.apply({ type: 'createCard', parentId: null, card: fresh });
       typeIn(fresh.id);
+      e.preventDefault();
+      ownPress = true;
       mode = null;
       return;
     }
