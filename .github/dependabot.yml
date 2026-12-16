@@ -35,8 +35,11 @@ updates:
         applies-to: security-updates
         patterns: ['*']
 
+  # / covers .github/workflows; the local composite actions pin actions of their own.
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /.github/actions/*
     schedule:
       interval: weekly
     open-pull-requests-limit: 0
