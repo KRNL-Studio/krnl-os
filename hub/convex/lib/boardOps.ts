@@ -269,9 +269,9 @@ const APPLY: Record<string, (board: BoardNode, op: BoardNode) => BoardOp | null>
     return { type: 'createCard', parentId: found.parent?.id ?? null, index, card: found.card, arrows: orphaned };
   },
   createArrow(board, op) {
+    if (!isObject(op.arrow)) return null;
     if (!Array.isArray(board.arrows)) board.arrows = [];
     const arrows = board.arrows as unknown[];
-    if (!isObject(op.arrow)) return null;
     arrows.splice(clampAt(op.index, arrows.length), 0, op.arrow);
     return { type: 'deleteArrow', arrowId: op.arrow.id };
   },

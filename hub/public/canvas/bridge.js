@@ -7,7 +7,8 @@
 (() => {
   const pending = new Map();
   let seq = 0;
-  const handlers = {};
+  // A Map, so only the names the canvas registered are handlers: never a name every object has.
+  const handlers = new Map();
 
   addEventListener('message', (e) => {
     if (e.source !== parent || e.origin !== location.origin) return;
@@ -18,8 +19,8 @@
       if (!p) return;
       pending.delete(m.id);
       m.ok ? p.resolve(m.value) : p.reject(new Error(m.error || 'failed'));
-    } else if (m.type === 'push' && handlers[m.name]) {
-      handlers[m.name](m.value);
+    } else if (m.type === 'push' && typeof m.name === 'string' && handlers.has(m.name)) {
+      handlers.get(m.name)(m.value);
     }
   });
 
@@ -35,7 +36,7 @@
       parent.postMessage({ atlas: 1, type: 'tell', name, value }, location.origin);
     },
     on(name, fn) {
-      handlers[name] = fn;
+      handlers.set(name, fn);
     },
   };
 

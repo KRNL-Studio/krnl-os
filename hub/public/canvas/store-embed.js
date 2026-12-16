@@ -5,7 +5,8 @@
 const Store = {
   path: null, // the board id
   name: 'Untitled board',
-  media: {}, // media name -> URL, kept current by the page
+  // Media name -> URL, kept current by the page (setMedia). A Map, so a name is only ever one the page sent.
+  media: new Map(),
 
   async call(method, params) {
     return Bridge.call(method, params);
@@ -138,13 +139,25 @@ const Store = {
   // ---------------------------------------------------------- media
   async writeMedia(base64, ext) {
     const r = await Bridge.call('media.write', { data: base64, ext });
-    if (r && r.url) this.media[r.name] = r.url;
+    if (r && typeof r.name === 'string' && typeof r.url === 'string') this.media.set(r.name, r.url);
     return r;
   },
+  /** Take the page's media names and links: a plain object of name -> link. */
+  setMedia(map) {
+    if (!map || typeof map !== 'object') return;
+    for (const [name, link] of Object.entries(map)) if (typeof link === 'string') this.media.set(name, link);
+  },
+  /** The address a picture part shows, or null. Whether it is inline or a stored file's link, it is a
+   *  picture address (Safe.image): an inline raster image, or an http(s) address. A link the page sent
+   *  as a path is read against this page first. */
   mediaSrc(name) {
-    if (!name) return null;
-    if (name.startsWith('data:')) return name;
-    return this.media[name] || null;
+    if (typeof name !== 'string' || !name) return null;
+    if (name.startsWith('data:')) return Safe.image(name) || null;
+    const link = this.media.get(name);
+    if (typeof link !== 'string') return null;
+    let href;
+    try { href = new URL(link, location.href).href; } catch { return null; }
+    return Safe.image(href) || null;
   },
   get relPath() { return null; },
 

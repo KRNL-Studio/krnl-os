@@ -12,6 +12,10 @@
 // ---------------------------------------------------------------- constants
 
 const DEFAULT_W = 380;          // every new card starts the same width
+
+/* View only is the page's own flag (setReadonly). It is set here before anything reads it, so the name is
+   always this flag and never an element of the page. */
+window.READONLY = false;
 const MIN_ZOOM = 0.15, MAX_ZOOM = 4;   // how far a person zooms; Fit may go below the floor
 const FAR_ZOOM = 0.2;   // below this, body text is 3px tall: cards are drawn as their boxes (KOB-83)
 const MIN_W = 180, MIN_H = 60;
@@ -22,6 +26,8 @@ const FILLS = {
   white: '--note-white', butter: '--note-yellow', sage: '--note-green',
   sky: '--note-blue', blush: '--note-pink', paper: '--note-grey', ink: '--note-grey',
 };
+/** A card's colour token: one of FILLS's own names, or white. Never a name every object has (constructor). */
+const fillVar = fill => (typeof fill === 'string' && Object.hasOwn(FILLS, fill) ? FILLS[fill] : FILLS.white);
 const NOTE_COLOURS = [['white', 'White'], ['butter', 'Yellow'], ['sage', 'Green'], ['sky', 'Blue'], ['blush', 'Pink'], ['paper', 'Grey']];
 
 /* Shapes for diagrams (KOB-104). A shape is a card drawn as its outline, with its words in the middle, so it
@@ -242,7 +248,7 @@ const Atlas = {
   apply(op, { label, record = true, reflow = true, by = 'user', coalesce = null, quiet = false } = {}) {
     if (window.READONLY) { flash('View only: you cannot change this board'); return null; }
     safePlaces(op);
-    const inverse = OPS[op.type](this, op);
+    const inverse = runOp(this, op);
     if (record) {
       // Holding an arrow key, or typing, is one undo step, and one durable operation
       // carrying the latest state. The run is written when it ends (settleRun).
@@ -260,7 +266,7 @@ const Atlas = {
         return inverse;
       }
       this.settleRun();
-      const entry = { label: label || LABELS[op.type] || op.type, inverse, time: Date.now(), by, coalesce };
+      const entry = { label: label || (Object.hasOwn(LABELS, op.type) ? LABELS[op.type] : op.type), inverse, time: Date.now(), by, coalesce };
       if (op.type === 'createCard' && !op.parentId && op.card?.id) this.recentCards.set(op.card.id, Date.now());
       this.log.push(entry);
       // History lives in the file. Memory only needs enough to undo comfortably.
@@ -327,7 +333,7 @@ const Atlas = {
        still in the sentence you were writing appeared to do nothing at all. */
     pending = null;
     safePlaces(e.inverse);
-    const back = OPS[e.inverse.type](this, e.inverse);
+    const back = runOp(this, e.inverse);
     const redo = { label: e.label, inverse: back, time: Date.now() };
     this.redoStack.push(redo);
     // An undo is itself an operation in the record. Nothing is ever erased from
@@ -344,7 +350,7 @@ const Atlas = {
     if (!e) return false;
     pending = null;                       // as undo, for the same reason
     safePlaces(e.inverse);
-    const back = OPS[e.inverse.type](this, e.inverse);
+    const back = runOp(this, e.inverse);
     const again = { label: e.label, inverse: back, time: Date.now() };
     this.log.push(again);
     this.appendOwn({ t: Date.now(), by: 'user', label: 'Redo ' + e.label, op: e.inverse, inv: back }, again);
@@ -403,10 +409,11 @@ const Atlas = {
     let unreadable = 0;
     const sel = this.sel, picked = [...this.picked];
     for (const e of entries) {
-      if (!e) continue;
+      if (!e || typeof e !== 'object') continue;
       // Every entry, ours included, is now folded into the board: the cursor says so.
       if (typeof e.t === 'number' && e.t > this.cursor) this.cursor = e.t;
       if (e.op) { safeStored(e.op); safeStored(e.inv); }
+      e.label = historyLabel(e.label);
     }
     // What is unconfirmed, oldest first. An open run of typing is the newest of it.
     const run = this.run;
@@ -417,8 +424,8 @@ const Atlas = {
     const done = Rebase.fold({
       pending,
       entries,
-      valid: (op) => !!OPS[op.type],
-      apply: (op) => OPS[op.type](this, op),
+      valid: (op) => !!opFor(op?.type),
+      apply: (op) => runOp(this, op),
       // The inverse of a change that went back on is relative to the board it now sits on.
       reapplied: (item, inverse) => {
         safePlaces(inverse);
@@ -517,7 +524,7 @@ const Atlas = {
       if (!QUIET.has(cmd)) UI.toast('Open a board first');
       return;
     }
-    MENU[cmd]?.();
+    if (Object.hasOwn(MENU, cmd)) MENU[cmd]();
   },
 };
 
@@ -545,6 +552,15 @@ function unsetting(op, extra = []) {
   for (const [key, v] of Object.entries(op.patch || {})) if (v === undefined) { delete op.patch[key]; gone.add(key); }
   if (gone.size) op.unset = [...gone]; else delete op.unset;
   return op;
+}
+
+/** The change named `type`, if it is one of the canvas's own: never a name every object has (constructor). */
+const opFor = type => (typeof type === 'string' && Object.hasOwn(OPS, type) ? OPS[type] : null);
+/** Apply a change, or throw when it is not one: the callers skip it (rebase.js) or stop (replayedInverses). */
+function runOp(A, op) {
+  const run = opFor(op?.type);
+  if (!run) throw new Error('Not a board operation');
+  return run(A, op);
 }
 
 const OPS = {
@@ -582,6 +598,7 @@ const OPS = {
   addComponent(A, op) {
     const c = A.card(op.cardId);
     if (!c) return { type: 'noop' };
+    if (!plain(op.component) || !Array.isArray(c.components)) throw new Error('Not a part');
     // A toggle is a container, so a component can be added inside one.
     const parent = op.parentCmpId ? findCmp(c, op.parentCmpId)?.cmp : null;
     const list = parent ? (parent.children ||= []) : c.components;
@@ -647,6 +664,7 @@ const OPS = {
   createCard(A, op) {
     const list = op.parentId ? A.card(op.parentId)?.children : A.board.cards;
     if (!list) return { type: 'noop' };
+    if (!plain(op.card)) throw new Error('Not a card');
     // Where it goes, not simply last. Undoing a delete has to give back the
     // board that was there, and a board holding the same cards in a different
     // order is a different board — it draws in a different order, it saves to a
@@ -691,9 +709,10 @@ const OPS = {
   },
   /** Several changes as one undo step. Only this canvas sees it whole: appendOwn stores the parts. */
   batch(A, op) {
-    return { type: 'batch', ops: op.ops.map(o => OPS[o.type](A, o)).reverse() };
+    return { type: 'batch', ops: op.ops.map(o => runOp(A, o)).reverse() };
   },
   createArrow(A, op) {
+    if (!plain(op.arrow)) throw new Error('Not an arrow');
     const list = A.board.arrows = A.board.arrows || [];
     // Its place, as with a card: undoing a removal has to give back the board
     // that was there, not one holding the same arrows in a different order.
@@ -797,8 +816,82 @@ function safePlaces(x) {
   return x;
 }
 
+/* Shapes. The canvas reads every card as having its chrome, its two sizes, its parts and its cards inside
+   it, every part's lists as lists of words, and every arrow as joining two cards. A board, a change or a
+   history line that says otherwise (an editor's or an agent's mistake, or a board written by hand) still
+   draws: each value arriving is given the shape the canvas reads:
+   a card or part that is not an object is left out, a missing chrome or size is the new card's, a list that
+   is not one is empty, and an arrow without two ends is left out. Values that are right are kept as they
+   are. A change whose card, part or arrow is not an object is left for OPS to refuse, as the server does. */
+const plain = v => !!v && typeof v === 'object' && !Array.isArray(v);
+const words = v => (typeof v === 'string' ? v : v == null ? '' : String(v));
+let shapeCount = 0;
+function shapePart(k, depth = 0) {
+  if (!plain(k) || depth > 100) return null;
+  for (const key of ['text', 'body']) if (key in k && typeof k[key] !== 'string') k[key] = words(k[key]);
+  if ('items' in k || k.kind === 'bullets' || k.kind === 'checklist') k.items = Array.isArray(k.items) ? k.items.map(words) : [];
+  if ('done' in k && !Array.isArray(k.done)) k.done = [];
+  if ('children' in k) {
+    if (Array.isArray(k.children)) k.children = k.children.map(x => shapePart(x, depth + 1)).filter(Boolean);
+    else delete k.children;
+  }
+  return k;
+}
+function shapeCard(c, depth = 0) {
+  if (!plain(c) || depth > 100) return null;
+  // A card with no id gets one from its place in what arrived, so every copy of the board names it alike.
+  if (typeof c.id !== 'string' || !c.id) c.id = `_card${++shapeCount}`;
+  if (!plain(c.chrome)) c.chrome = { background: true, border: true, fill: 'white' };
+  // A size written as a bare number is that fixed size (safePlaces has made it a number within bound).
+  if (!plain(c.width)) c.width = typeof c.width === 'number' ? { mode: 'fixed', value: c.width } : { mode: 'fixed', value: 380 };
+  if (!plain(c.height)) c.height = typeof c.height === 'number' ? { mode: 'fixed', value: c.height } : { mode: 'hug' };
+  c.components = Array.isArray(c.components) ? c.components.map(k => shapePart(k)).filter(Boolean) : [];
+  c.children = Array.isArray(c.children) ? c.children.map(x => shapeCard(x, depth + 1)).filter(Boolean) : [];
+  return c;
+}
+const endOk = e => plain(e) && typeof e.cardId === 'string';
+function shapeArrow(a) {
+  if (!plain(a) || !endOk(a.from) || !endOk(a.to)) return null;
+  if ('label' in a && typeof a.label !== 'string') delete a.label;
+  return a;
+}
+const shapeCards = list => (Array.isArray(list) ? list.map(c => shapeCard(c)).filter(Boolean) : []);
+const shapeArrows = list => (Array.isArray(list) ? list.map(shapeArrow).filter(Boolean) : []);
+/** A board, or the fields a setBoard change puts on one. */
+function shapeBoard(b, only = null) {
+  const has = key => (only ? key in b : true);
+  if (has('cards')) b.cards = shapeCards(b.cards);
+  if (has('arrows')) b.arrows = shapeArrows(b.arrows);
+  if (has('links')) b.links = Array.isArray(b.links) ? b.links : [];
+  if ('name' in b && typeof b.name !== 'string') b.name = words(b.name);
+  return b;
+}
+function shapeOp(op, depth = 0) {
+  if (!plain(op) || depth > 100) return op;
+  switch (op.type) {
+    case 'createCard':
+      if (plain(op.card)) shapeCard(op.card);
+      // An arrow the card's removal took with it comes back with it: each one, with its place, or bare.
+      if ('arrows' in op) op.arrows = Array.isArray(op.arrows)
+        ? op.arrows.filter(a => (plain(a) && 'arrow' in a ? shapeArrow(a.arrow) : shapeArrow(a))) : [];
+      break;
+    case 'addComponent': if (plain(op.component)) shapePart(op.component); break;
+    case 'createArrow': if (plain(op.arrow) && !shapeArrow(op.arrow)) op.arrow = null; break;
+    case 'patchComponent': if (plain(op.patch)) shapePart(op.patch); break;
+    case 'setBoard': if (plain(op.patch)) shapeBoard(op.patch, true); break;
+    case 'batch': if (Array.isArray(op.ops)) op.ops.forEach(o => shapeOp(o, depth + 1)); break;
+  }
+  return op;
+}
+/** A board (it has cards) or a change (it has a type), made into the shapes the canvas reads. */
+function safeShapes(x) {
+  if (!plain(x)) return x;
+  shapeCount = 0;
+  return typeof x.type === 'string' ? shapeOp(x) : shapeBoard(x);
+}
+
 /** Everything that arrives from disk or from another person, before it is used. */
-function safeStored(x) { return safePlaces(safeIds(x)); }
+function safeStored(x) { return safeShapes(safePlaces(safeIds(x))); }
 
 // ---------------------------------------------------------------- persistence
 //
@@ -814,6 +907,8 @@ const placesOnly = op => op.type === 'moveCard' || op.type === 'moveCards'
   || (op.type === 'batch' && op.ops.every(placesOnly));
 
 /** The group a stored change belongs to: the parts of one batch share it (appendOwn). */
+/** A history line's name as the history list shows it: text, or "Change". */
+const historyLabel = label => (typeof label === 'string' && label ? label : 'Change');
 const groupOf = hid => typeof hid === 'string' && hid.includes('~') ? hid.slice(0, hid.indexOf('~')) : null;
 
 /** Changes that were stored one by one, as undo steps: the parts of one batch
@@ -824,7 +919,7 @@ function logChanges(changes) {
   for (const c of changes) {
     const group = groupOf(c.hid);
     if (group && last?.group === group) { last.inverse.ops.unshift(c.inverse); continue; }
-    last = { label: c.label || 'Change', inverse: group ? { type: 'batch', ops: [c.inverse] } : c.inverse,
+    last = { label: historyLabel(c.label), inverse: group ? { type: 'batch', ops: [c.inverse] } : c.inverse,
              time: c.time || Date.now(), by: c.by };
     if (c.theirs) last.theirs = true;   // someone else's: Undo leaves it be
     if (group) Object.defineProperty(last, 'group', { value: group, enumerable: false });
@@ -852,13 +947,10 @@ function replayedInverses(entries, board) {
   try {
     for (let i = entries.length - 1; i >= 0; i--) {
       const inv = entries[i].inv;
-      if (!OPS[inv.type]) return null;
-      OPS[inv.type](sim, structuredClone(inv));
+      if (!opFor(inv.type)) return null;
+      runOp(sim, structuredClone(inv));
     }
-    const out = entries.map(e => {
-      if (!OPS[e.op.type]) throw new Error('unknown');
-      return OPS[e.op.type](sim, structuredClone(e.op));
-    });
+    const out = entries.map(e => runOp(sim, structuredClone(e.op)));
     return sameValue(sim.board, board) ? out : null;
   } catch {
     return null;
@@ -873,7 +965,7 @@ function historySteps(text, board) {
   // A step the tail cuts through is left out whole, or undo would take back only part of it.
   const cut = usable.length > recent.length ? groupOf(usable[usable.length - recent.length - 1].hid) : null;
   while (cut && recent.length && groupOf(recent[0].hid) === cut) recent.shift();
-  for (const e of recent) { safeStored(e.inv); if (e.op) safeStored(e.op); }
+  for (const e of recent) { safeStored(e.inv); if (e.op) safeStored(e.op); e.label = historyLabel(e.label); }
   // Nothing to replay is common (the hub sends the history after the board): a whole-board clone and compare for nothing.
   const replayed = board && recent.length > 0 && recent.every(e => e.op && typeof e.op === 'object') ? replayedInverses(recent, board) : null;
   const steps = logChanges(recent.map((e, i) =>
@@ -1848,6 +1940,24 @@ function componentHTML(k, selected, selectedId, editable = false) {
 const showsFar = (c) => allCmps(c).some(({ cmp }) => cmp.kind === 'image' || cmp.kind === 'title' || (cmp.kind === 'link' && cmp.image))
   || c.children.some(showsFar);
 
+/* Every state is designed. A card no clean-up foresaw (a value the drawing cannot read) is drawn as a
+   quiet placeholder where it stands, and every other card draws as normal. The placeholder is still the
+   card: it can be selected, moved and deleted, and its data is kept as it is. */
+function cardMarkup(c, nested = false, placed = !nested) {
+  try { return cardHTML(c, nested, placed); }
+  catch (err) {
+    console.warn('A card could not be drawn', err);
+    const style = [placed ? `left:${place(c?.x)}px` : '', placed ? `top:${place(c?.y)}px` : ''].filter(Boolean).join(';');
+    const id = typeof c?.id === 'string' ? c.id : '';
+    return `<div class="card bg bd unshown" data-c="${attrEsc(id)}" style="${attrEsc(style)}">`
+      + '<div class="unshown-note">This card could not be shown</div></div>';
+  }
+}
+/** A card's size key, or none for a card the drawing cannot read: it is measured every time. */
+function sizeKeyOf(c) {
+  try { return sizeKey(c); } catch { return null; }
+}
+
 function cardHTML(c, nested = false, placed = !nested) {
   const chrome = c.chrome.background || c.chrome.border;
   const shape = shapeOf(c);
@@ -1863,13 +1973,13 @@ function cardHTML(c, nested = false, placed = !nested) {
 
   const style = [
     placed ? `left:${place(c.x)}px` : '', placed ? `top:${place(c.y)}px` : '',
-    `--fill:var(${Object.hasOwn(FILLS, c.chrome.fill) ? FILLS[c.chrome.fill] : FILLS.white})`,
+    `--fill:var(${fillVar(c.chrome.fill)})`,
     c.width.mode === 'fixed' ? `width:${place(c.width.value)}px` : 'width:max-content;max-width:760px',
     c.height.mode === 'fixed' ? `height:${place(c.height.value)}px` : '',
   ].filter(Boolean).join(';');
 
   const selected = Atlas.sel.cardId === c.id;
-  const kids = c.children.length ? `<div class="kids">${c.children.map(k => cardHTML(k, true)).join('')}</div>` : '';
+  const kids = c.children.length ? `<div class="kids">${c.children.map(k => cardMarkup(k, true)).join('')}</div>` : '';
   const adder = `<div class="adder">
       <button data-add="text">+ Text</button>
       <button data-add="title">+ Title</button>
@@ -1889,7 +1999,7 @@ function cardHTML(c, nested = false, placed = !nested) {
   // An ellipse or a diamond is drawn behind the card's words; a rectangle is the card's own box.
   const outline = shape === 'ellipse' ? '<ellipse cx="50" cy="50" rx="49.5" ry="49.5"/>'
     : shape === 'diamond' ? '<path d="M50 .5 99.5 50 50 99.5 .5 50Z"/>' : '';
-  return `<div id="${attrEsc(c.id)}" class="${cls}" data-c="${attrEsc(c.id)}" style="${attrEsc(style)}">
+  return `<div class="${cls}" data-c="${attrEsc(c.id)}" style="${attrEsc(style)}">
     ${outline ? `<svg class="shapebg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${outline}</svg>` : ''}
     ${c.height.mode === 'fixed' ? '<div class="cbody">' : ''}${c.components.map(k =>
       componentHTML(k, selected && Atlas.sel.cmpId === k.id, selected ? Atlas.sel.cmpId : null, selected && !window.READONLY)).join('')}
@@ -1919,6 +2029,11 @@ const KEEP_MARGIN = 2600;      // and do not unmount until this far out
 const virtualising = () => Atlas.board && Atlas.board.cards.length > VIRTUALISE_ABOVE;
 const sizeCache = new Map();   // cardId -> { key, w, h }
 const mountedEls = new Map();  // cardId -> element
+
+/* A card's element is found by its data-c attribute inside #viewport. No element on the board takes its id
+   from the board, so the page's own element ids (#hint, #side) and named globals (window.READONLY) are
+   always the page's. */
+const cardElement = id => document.querySelector(`#viewport [data-c="${CSS.escape(String(id))}"]`);
 let pinned = new Set();   // cards that must stay mounted regardless of the camera
 
 /** Bump when a stylesheet change moves how big a card measures. */
@@ -1986,7 +2101,7 @@ addEventListener('pagehide', () => { clearTimeout(sizesTimer); saveSizes(); });
 const mountedHtml = new Map();
 
 function mountCard(c, vp) {
-  const html = cardHTML(c, false, false);
+  const html = cardMarkup(c, false, false);
   let el = mountedEls.get(c.id);
   if (!el || !el.isConnected || mountedHtml.get(c.id) !== html) {
     const tmp = document.createElement('div');
@@ -2057,9 +2172,9 @@ function measureAll() {
   const vp = document.getElementById('viewport');
   const todo = [];
   for (const c of Atlas.board.cards) {
-    const key = sizeKey(c);
+    const key = sizeKeyOf(c);
     const hit = sizeCache.get(c.id);
-    if (hit && hit.key === key) { c._w = hit.w; c._h = hit.h; continue; }
+    if (key && hit && hit.key === key) { c._w = hit.w; c._h = hit.h; continue; }
     todo.push({ c, key });
   }
   if (!todo.length) return;
@@ -2069,12 +2184,12 @@ function measureAll() {
   vp.appendChild(scratch);
   for (let i = 0; i < todo.length; i += 150) {
     const batch = todo.slice(i, i + 150);
-    scratch.innerHTML = batch.map(({ c }) => cardHTML(c)).join('');
+    scratch.innerHTML = batch.map(({ c }) => cardMarkup(c)).join('');
     const els = scratch.children;
     for (let j = 0; j < batch.length; j++) {
       const { c, key } = batch[j], el = els[j];
       c._w = el.offsetWidth; c._h = el.offsetHeight;
-      sizeCache.set(c.id, { key, w: c._w, h: c._h });
+      if (key) sizeCache.set(c.id, { key, w: c._w, h: c._h });
     }
   }
   scratch.remove();
@@ -2488,7 +2603,7 @@ function drawTalk() {
     if (!found.parent) { x = found.card.x + (found.card._w || 0); y = found.card.y; }
     else {
       // A card inside another is placed by its parent's layout: read where it ended up.
-      const el = document.querySelector(`#viewport [data-c="${CSS.escape(cardId)}"]`);
+      const el = cardElement(cardId);
       if (!el) continue;
       const r = el.getBoundingClientRect();
       ({ x, y } = camera.toBoard(r.right, r.top));
@@ -2535,7 +2650,7 @@ function cardBox(id) {
     const c = found.card;
     return c._w ? { x: c.x, y: c.y, w: c._w, h: c._h || 0 } : null;
   }
-  const el = document.querySelector(`#viewport [data-c="${CSS.escape(id)}"]`);
+  const el = cardElement(id);
   if (!el) return null;
   const r = el.getBoundingClientRect();
   const a = camera.toBoard(r.left, r.top), b = camera.toBoard(r.right, r.bottom);
@@ -3589,11 +3704,11 @@ function cardFramesHTML(cards) {
   const frames = framesOf();
   return `<div class="sec">
     <h3>Frames</h3>
-    ${frames.map(f => {
+    ${frames.map((f, i) => {
       const ids = new Set(memberIds(f));
       const on = cards.every(c => ids.has(c.id));
-      return `<div class="field"><label for="in-${attrEsc(f.id)}" class="wide">In ${esc(frameName(f))}</label>
-        ${switchHTML(on, `id="in-${attrEsc(f.id)}" data-framein="${attrEsc(f.id)}"`, `In ${frameName(f)}`)}</div>`;
+      return `<div class="field"><label for="in-${i}" class="wide">In ${esc(frameName(f))}</label>
+        ${switchHTML(on, `id="in-${i}" data-framein="${attrEsc(f.id)}"`, `In ${frameName(f)}`)}</div>`;
     }).join('')}
     <button class="b wide" data-act="frame">${cards.length === 1 ? 'Frame this card' : `Frame these ${cards.length} cards`}</button>
   </div>`;
@@ -3930,7 +4045,7 @@ function wireSidebar() {
     setFrameMembers(b.dataset.framein, actedOn(), b.getAttribute('aria-checked') !== 'true'));
 
   body.querySelectorAll('[data-revert]').forEach(r => r.onclick = () => Atlas.revertTo(+r.dataset.revert));
-  body.querySelectorAll('[data-act]').forEach(b => b.onclick = () => MENU[b.dataset.act]?.());
+  body.querySelectorAll('[data-act]').forEach(b => b.onclick = () => { if (Object.hasOwn(MENU, b.dataset.act)) MENU[b.dataset.act](); });
 }
 
 // ---------------------------------------------------------------- commands
@@ -4077,7 +4192,7 @@ const MENU = {
   },
   /** A shape with the caret in it, ready for its label (KOB-104). */
   addShape: (shape) => {
-    if (!SHAPE_SIZE[shape]) return;
+    if (typeof shape !== 'string' || !Object.hasOwn(SHAPE_SIZE, shape)) return;
     const [w, h] = SHAPE_SIZE[shape];
     const { x, y } = newCardPlace(w);
     const card = blankCard(x, y);
@@ -4272,8 +4387,7 @@ function editList(cardId, cmpId, change) {
 /** Put the caret in a list line, once the card has re-rendered. */
 function focusListLine(cardId, cmpId, i, atStart = false) {
   setTimeout(() => {
-    const el = document.querySelector(
-      `#${CSS.escape(cardId)} [data-k="${cmpId}"] [data-edit="items.${i}"]`);
+    const el = cardElement(cardId)?.querySelector(`[data-k="${cmpId}"] [data-edit="items.${i}"]`);
     if (!el) return;
     el.focus();
     const r = document.createRange(); r.selectNodeContents(el); r.collapse(atStart);
@@ -4346,7 +4460,7 @@ function markedHTML(k) {
   const m = k.marks;
   if (!m || m.h !== textPrint(text) || !Array.isArray(m.r)) return esc(text);
   const cuts = new Set([0, text.length]);
-  const ranges = m.r.filter(r => Array.isArray(r) && MARK_TAGS[r[2]] && r[0] >= 0 && r[1] <= text.length && r[0] < r[1]);
+  const ranges = m.r.filter(r => Array.isArray(r) && Object.hasOwn(MARK_TAGS, r[2]) && r[0] >= 0 && r[1] <= text.length && r[0] < r[1]);
   for (const [a, b] of ranges) { cuts.add(a); cuts.add(b); }
   const at = [...cuts].sort((x, y) => x - y);
   let out = '';
@@ -4437,7 +4551,7 @@ function placeCaret(due) {
   caretDue = null;
   // A card that has lost the selection since does not take the caret back.
   if (Atlas.sel.cardId !== due.cardId || Atlas.sel.cmpId !== due.cmpId) return false;
-  const el = document.querySelector(`#${CSS.escape(due.cardId)} [data-k="${due.cmpId}"] [contenteditable]`);
+  const el = cardElement(due.cardId)?.querySelector(`[data-k="${due.cmpId}"] [contenteditable]`);
   if (!el) return false;
   el.focus({ preventScroll: true });
   const r = document.createRange();
@@ -4573,8 +4687,7 @@ function caretFromPoint(x, y) {
 
 function restoreCaret(c) {
   if (!c) return;
-  const el = document.querySelector(
-    `#${CSS.escape(c.cardId)} [data-k="${c.cmpId}"] [data-edit="${c.field}"]`);
+  const el = cardElement(c.cardId)?.querySelector(`[data-k="${c.cmpId}"] [data-edit="${c.field}"]`);
   if (!el || !el.hasAttribute('contenteditable')) return;
   // The same element still has the focus: the selection is untouched, leave it be.
   if (el === c.el && document.activeElement === el) return;
@@ -5585,7 +5698,7 @@ function wire() {
       if (!target) return;
       if (!cmp) Atlas.select(card.id, target.id);
       requestAnimationFrame(() => {
-        const el = document.querySelector(`#${CSS.escape(card.id)} [data-k="${target.id}"] [contenteditable]`);
+        const el = cardElement(card.id)?.querySelector(`[data-k="${target.id}"] [contenteditable]`);
         if (el) { el.focus(); document.getSelection()?.selectAllChildren(el); }
       });
       return;
@@ -5617,7 +5730,7 @@ function wire() {
     tab = b.dataset.tab; drawSidebar();
   };
   document.getElementById('toggleSide').onclick = () => setSidebar(!sidebarHidden());
-  document.querySelectorAll('#status [data-act]').forEach(b => b.onclick = () => MENU[b.dataset.act]?.());
+  document.querySelectorAll('#status [data-act]').forEach(b => b.onclick = () => { if (Object.hasOwn(MENU, b.dataset.act)) MENU[b.dataset.act](); });
 
   // resizable sidebar
   const grab = document.getElementById('grab'), side = document.getElementById('side');
@@ -5697,7 +5810,7 @@ async function insertImage(file, at) {
 
 function insertionTarget(px, py) {
   if (!dragCmpState) return null;
-  const cardEl = document.getElementById(dragCmpState.cardId);
+  const cardEl = cardElement(dragCmpState.cardId);
   if (!cardEl) return null;
   const card = Atlas.card(dragCmpState.cardId);
 
@@ -6198,8 +6311,8 @@ async function boot() {
     list.initial = !!initial;
     Atlas.receive(list);
   });
-  Bridge.on('media', (map) => { Object.assign(Store.media, map); pendingReflow = true; Atlas.emit(); });
-  Bridge.on('command', (cmd) => { if (MENU[cmd]) MENU[cmd](); });
+  Bridge.on('media', (map) => { Store.setMedia(map); pendingReflow = true; Atlas.emit(); });
+  Bridge.on('command', (cmd) => { if (typeof cmd === 'string' && Object.hasOwn(MENU, cmd)) MENU[cmd](); });
   Bridge.on('template', (tpl) => MENU.insertTemplate(tpl));
   Bridge.on('readonly', setReadonly);
   Bridge.on('people', (list) => {
@@ -6233,7 +6346,7 @@ async function boot() {
   Store.snapshotMeta = () => ({ at: Atlas.cursor, pending: Atlas.unconfirmed() });
 
   const hello = await Bridge.call('hello');
-  Object.assign(Store.media, hello.media || {});
+  Store.setMedia(hello.media);
   UI.lib.index = hello.boards || [];
   setReadonly(!hello.canEdit);
   if (typeof hello.dark === 'boolean') setDark(hello.dark);

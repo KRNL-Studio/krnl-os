@@ -47,6 +47,7 @@ runInNewContext(
     block('function findCmp('),
     block('function allCmps('),
     block('function unsetting('),
+    app.slice(app.indexOf('const plain ='), app.indexOf('\n', app.indexOf('const plain ='))),
     `const Atlas = { board: null, sel: { cardId: null, cmpId: null, arrowId: null }, picked: new Set(),
       ${block('  find(id, list = this.board.cards, parent = null) {').trim()},
       ${block('  card(id) {').trim()},
@@ -421,6 +422,35 @@ describe('the server applies board ops exactly as the canvas does', () => {
       both(canvasBoard, serverBoard, undoB);
       expect(text()).toBe('Original');
     }
+  });
+
+  test('a card, a part or an arrow that is not an object is skipped on both sides', () => {
+    for (const bad of [null, 'card', 3, ['c9'], true]) {
+      const start = {
+        cards: [{ id: 'c1', chrome: {}, components: [{ id: 'k1', kind: 'text', text: 'a' }], children: [] }],
+      };
+      const canvasBoard = copy(start) as BoardNode;
+      const serverBoard = copy(start) as BoardNode;
+      expect(both(canvasBoard, serverBoard, { type: 'createCard', card: bad })).toBeNull();
+      expect(both(canvasBoard, serverBoard, { type: 'createCard', parentId: 'gone', card: bad })).toEqual({ type: 'noop' });
+      expect(both(canvasBoard, serverBoard, { type: 'addComponent', cardId: 'c1', component: bad })).toBeNull();
+      expect(both(canvasBoard, serverBoard, { type: 'addComponent', cardId: 'gone', component: bad })).toEqual({ type: 'noop' });
+      expect(both(canvasBoard, serverBoard, { type: 'createArrow', arrow: bad })).toBeNull();
+      expect(serverBoard).toEqual(start);
+    }
+  });
+
+  test('only op names the canvas defines run: a name every object has is not an op', () => {
+    const at = app.indexOf('const opFor =');
+    const own = runInNewContext(`${app.slice(at, app.indexOf('\n', at))}\n({ opFor })`, { OPS: canvas.OPS }) as {
+      opFor: (t: unknown) => unknown;
+    };
+    for (const name of ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf']) {
+      expect(own.opFor(name), name).toBeNull();
+      expect(() => applyBoardOp({ cards: [] }, { type: name }), name).toThrow();
+    }
+    expect(own.opFor(3)).toBeNull();
+    expect(own.opFor('createCard')).toBe(canvas.OPS.createCard);
   });
 
   test('a field named __proto__ stays a field', () => {

@@ -35,14 +35,21 @@ function board() {
     isTextKind: (kind: string) => kind === 'text',
     CSS: { escape: (s: string) => s },
     document: {
-      querySelector: (q: string) => (q === '#c1 [data-k="k1"] [contenteditable]' ? editable : null),
+      // The card is found by its data-c attribute (cardElement), then its part inside it.
+      querySelector: (q: string) =>
+        q === '#viewport [data-c="c1"]'
+          ? { querySelector: (r: string) => (r === '[data-k="k1"] [contenteditable]' ? editable : null) }
+          : null,
       createRange: () => ({ selectNodeContents() {}, collapse() {} }),
     },
     getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
     setTimeout: (f: () => void) => { timers.push(f); },
   };
+  const at = app.indexOf('const cardElement =');
   runInNewContext(
-    slice('let caretDue = null;', 'return placeCaret(caretDue);\n}') +
+    app.slice(at, app.indexOf('\n', at)) +
+      '\n' +
+      slice('let caretDue = null;', 'return placeCaret(caretDue);\n}') +
       '\nglobalThis.typeIn = typeIn; globalThis.caretFirst = caretFirst;',
     sandbox,
     { filename: 'app.js (typeIn)' },

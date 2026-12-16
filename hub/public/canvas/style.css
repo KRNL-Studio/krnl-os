@@ -139,6 +139,9 @@ body.dragging .card { transition: none; }
 .card.bg { background: var(--fill); }
 .card.bd { border: 1px solid var(--input); }
 .card.bare { padding: 4px 6px; }
+/* A card the canvas could not draw (cardMarkup in app.js): a quiet box in its place. */
+.card.unshown { width: 240px; background: var(--muted); border-style: dashed; }
+.unshown-note { color: var(--muted-foreground); font-size: var(--text-sm); }
 /* Until a card is selected it is one object: an arrow pointer, and a drag moves it. */
 .card:not(.sel) { user-select: none; -webkit-user-select: none; cursor: default; }
 

@@ -375,7 +375,7 @@ const Present = {
         const units = revealUnits(card);
         units.forEach((u, idx) => {
           if (idx < this.revealed) return;
-          const cmp = document.querySelector(`#${CSS.escape(card.id)} [data-k="${u.cmpId}"]`);
+          const cmp = cardElement(card.id)?.querySelector(`[data-k="${u.cmpId}"]`);
           if (!cmp) return;
           if (u.item == null) cmp.classList.add('hidden-unit');
           else cmp.querySelectorAll('li')[u.item]?.classList.add('hidden-unit');
