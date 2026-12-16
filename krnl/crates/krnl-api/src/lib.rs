@@ -1389,7 +1389,9 @@ pub fn serve_on(
 /// `serve_on` until `shutdown` resolves or the app shuts down (`App::begin_shutdown`, which `shutdown`
 /// resolving also starts): then no new connection is taken, the realtime sockets, the scheduler and
 /// the offloader are told to stop, and the task ends once the requests in flight have been answered
-/// (krnl-serve bounds how long it waits, with `App::finish_shutdown`).
+/// (krnl-serve bounds how long it waits, with `App::finish_shutdown`). By then no copy of the router, in a
+/// connection or a request, still holds the app. Work that holds the app outside the router (a realtime
+/// socket, a scheduled action) is what `App::finish_shutdown` waits for.
 pub fn serve_on_until(
     app: Arc<App>,
     listener: tokio::net::TcpListener,
@@ -1400,7 +1402,12 @@ pub fn serve_on_until(
     scheduler::start(&app);
     storage::start_offloader(&app);
     functions::github_poll::start(&app);
-    let router = router(app.clone());
+    // axum's graceful shutdown ends once each connection has been answered, which is just before that
+    // connection's task drops its copy of the router, and the router holds the app. So the router is
+    // wrapped with a sender that is dropped after it, wherever a copy goes, and the task ends only once
+    // the last sender has gone.
+    let (serving, mut released) = tokio::sync::mpsc::channel::<()>(1);
+    let router = Router::new().fallback_service(router(app.clone())).layer(axum::Extension(Serving(serving)));
     let stopping = async move {
         tokio::select! {
             _ = shutdown => app.begin_shutdown(),
@@ -1413,9 +1420,17 @@ pub fn serve_on_until(
         if let Err(e) = axum::serve(listener, router).with_graceful_shutdown(stopping).await {
             tracing::error!("server stopped: {e}");
         }
+        // No one sends: this resolves once every copy of the router, and with it each hold on the app,
+        // has been dropped.
+        released.recv().await;
     });
     Ok((port, task))
 }
+
+/// Held by every copy of the served router, and dropped after the router in it (axum's `AddExtension`
+/// drops what it wraps first), for `serve_on_until` to wait on.
+#[derive(Clone)]
+struct Serving(#[allow(dead_code)] tokio::sync::mpsc::Sender<()>);
 
 #[cfg(test)]
 mod tests {
@@ -1510,6 +1525,64 @@ mod tests {
         s.read_to_string(&mut out).await.unwrap();
         let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
         (out[9..12].parse().unwrap(), body)
+    }
+
+    /// Once serving has ended, no connection still holds the app, so the database is free to open again,
+    /// as a core that restarts on the same folder does. Each round leaves connections open after their
+    /// answer, for the shutdown to close: that is when axum's shutdown ends just before a connection's
+    /// task lets go of the router.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn once_serving_has_ended_no_connection_holds_the_app() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for round in 0..100 {
+            let (_dir, app) = app("let-go");
+            let app = Arc::new(app);
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let (port, task) = serve_on_until(app.clone(), bind(0).await.unwrap(), async {
+                stopped.await.ok();
+            })
+            .unwrap();
+            let mut open = Vec::new();
+            for _ in 0..4 {
+                let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let request = format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+                s.write_all(request.as_bytes()).await.unwrap();
+                // Wait for the whole answer, so the connection is idle, not mid-request.
+                let mut answer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !answered(&answer) {
+                    // A bound on a hang, should a change break this: an answer here takes milliseconds.
+                    let n = tokio::time::timeout(std::time::Duration::from_secs(10), s.read(&mut chunk))
+                        .await
+                        .expect("the answer never came")
+                        .unwrap();
+                    assert!(n > 0, "round {round}: the connection closed before its answer");
+                    answer.extend_from_slice(&chunk[..n]);
+                }
+                open.push(s);
+            }
+            stop.send(()).ok();
+            // As above: a copy of the router that is never let go would otherwise hang the test.
+            tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: serving never ended"))
+                .unwrap();
+            let left = app.finish_shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10)).await;
+            assert!(left.is_empty(), "round {round}: {left:?}");
+            assert_eq!(Arc::strong_count(&app), 1, "round {round}: something served still holds the app");
+            drop(open);
+        }
+    }
+
+    /// Whether `bytes` hold a whole HTTP answer with a `content-length`.
+    fn answered(bytes: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(bytes);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else { return false };
+        let length = head
+            .lines()
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+        length.is_some_and(|length| body.len() >= length)
     }
 
     async fn status_of(served: &Served, path: &str, person: &[&str]) -> u16 {
