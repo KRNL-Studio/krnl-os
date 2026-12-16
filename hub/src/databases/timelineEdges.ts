@@ -21,3 +21,13 @@ const TICK_CHAR = 7;
 export function ticksInView<T extends { left: number; label: string }>(ticks: T[], view: TimelineView): T[] {
   return ticks.filter((tick) => tick.left >= view.left && tick.left + tick.label.length * TICK_CHAR <= view.right);
 }
+
+/**
+ * The control of a row's bar that the edge chip hands the focus to: the bar's move handle, or on a phone, where the
+ * handle is not shown (databases.css), the button that opens the row. Focus on a hidden control falls to the page.
+ */
+export function shownBarControl(row: Element | null) {
+  return [...(row?.querySelectorAll<HTMLElement>('.db-timeline-move, .db-timeline-phone') ?? [])].find(
+    (control) => getComputedStyle(control).display !== 'none',
+  );
+}

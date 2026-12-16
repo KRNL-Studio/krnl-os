@@ -22,7 +22,7 @@ import { displayValue, localDay, type DatabaseRow, type ViewRequest } from '../.
 import { glideTo } from '@/lib/motion';
 import { Hint } from '@/components/Hint';
 import { NoDateProperty } from './NoDateProperty';
-import { barEdge, ticksInView } from './timelineEdges';
+import { barEdge, shownBarControl, ticksInView } from './timelineEdges';
 
 const ReadOnlyCell = memo(function ReadOnlyCell({
   row,
@@ -111,8 +111,6 @@ const UNDATED = '__undated';
 const MIN_BAR = 96;
 /** Space between the property pane and day one, kept clear as the timeline scrolls (databases.css). */
 const PANE_GAP = 8;
-/** How far the timeline scrolls before what depends on the scroll position is worked out again. */
-const SCROLL_STEP = 8;
 export function Timeline(props: ViewProps) {
   const settings = props.config.settings ?? {};
   const property =
@@ -140,10 +138,10 @@ export function Timeline(props: ViewProps) {
       )
     : 0;
   const tableWidth = showTable ? paneWidth + PANE_GAP : 0;
-  const leftDay = Math.floor(scrollX / scale);
-  // What shows of the dates, from the pane's far side to the scroller's right edge, in the bars' own pixels. scrollX
-  // is up to a step short, so the view is narrowed by a step: a tick it shows is never cut.
-  const view = { left: scrollX + SCROLL_STEP + tableWidth, right: scrollX + viewportWidth };
+  // What shows of the dates at a scroll position, from the pane's far side to the scroller's right edge, in the bars'
+  // own pixels.
+  const viewAt = (left: number) => ({ left: left + tableWidth, right: left + viewportWidth });
+  const view = viewAt(scrollX);
   const panes = useRef(new Map<string, HTMLDivElement>());
   const propertyScroll = useRef(0);
   const [firstColumn, setFirstColumn] = useState(0);
@@ -239,37 +237,38 @@ export function Timeline(props: ViewProps) {
     overscan: 8,
     paddingStart: 40,
   });
+  // Every tick of the window, worked out once per zoom, so a scroll only picks the ones in view.
   const ticks = useMemo(() => {
-    const first = Math.max(0, leftDay - (zoom === 'quarter' ? 92 : zoom === 'month' ? 31 : 7));
-    const last = Math.min(totalDays - 1, leftDay + Math.ceil(viewportWidth / scale) + 1);
-    const date = new Date(`${shiftDay(start, first)}T00:00:00Z`);
+    const label = new Intl.DateTimeFormat('en-IN', {
+      ...(zoom === 'day' || zoom === 'week' ? { day: 'numeric' as const } : { year: 'numeric' as const }),
+      month: 'short',
+      timeZone: 'UTC',
+    });
+    const date = new Date(`${start}T00:00:00Z`);
     if (zoom === 'week') date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
     if (zoom === 'month' || zoom === 'quarter') date.setUTCDate(1);
     if (zoom === 'quarter') date.setUTCMonth(Math.floor(date.getUTCMonth() / 3) * 3);
     const result: { day: string; left: number; label: string }[] = [];
-    while (dayNumber(date.toISOString()) <= dayNumber(start) + last) {
+    while (dayNumber(date.toISOString()) < dayNumber(start) + totalDays) {
       const day = date.toISOString().slice(0, 10);
       result.push({
         day,
         left: tableWidth + (dayNumber(day) - dayNumber(start)) * scale,
         label:
-          zoom === 'quarter'
-            ? `Q${Math.ceil((date.getUTCMonth() + 1) / 3)} ${date.getUTCFullYear()}`
-            : date.toLocaleDateString('en-IN', {
-                ...(zoom === 'day' || zoom === 'week' ? { day: 'numeric' as const } : { year: 'numeric' as const }),
-                month: 'short',
-                timeZone: 'UTC',
-              }),
+          zoom === 'quarter' ? `Q${Math.ceil((date.getUTCMonth() + 1) / 3)} ${date.getUTCFullYear()}` : label.format(date),
       });
       if (zoom === 'month' || zoom === 'quarter') date.setUTCMonth(date.getUTCMonth() + (zoom === 'quarter' ? 3 : 1));
       else date.setUTCDate(date.getUTCDate() + (zoom === 'week' ? 7 : 1));
     }
     return result;
-  }, [leftDay, viewportWidth, scale, start, totalDays, zoom, tableWidth]);
+  }, [scale, start, totalDays, zoom, tableWidth]);
   useEffect(() => {
     const element = scroll.current;
     if (!element) return;
-    const observer = new ResizeObserver((entries) => setViewportWidth(entries[0].contentRect.width));
+    const observer = new ResizeObserver((entries) => {
+      setViewportWidth(entries[0].contentRect.width);
+      setScrollX(element.scrollLeft);
+    });
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
@@ -288,6 +287,26 @@ export function Timeline(props: ViewProps) {
     if (element) element.scrollLeft = Math.max(0, (dayNumber(props.anchor) - dayNumber(start)) * scale - 200);
   }, [start, scale, props.anchor]);
   const name = (row: DatabaseRow) => displayValue(row.values[titleId]) || 'Untitled';
+  /** A bar's dates and its place: days from the window's start, and its width in pixels. */
+  const barOf = (values: DatabaseRow['values']) => {
+    const dates = property && timelineDates(values, property.id, endProperty?.id);
+    if (!dates) return undefined;
+    const left = Math.max(0, dayNumber(dates.start) - dayNumber(start));
+    const right = Math.min(totalDays, dayNumber(dates.end) - dayNumber(start) + 1);
+    return { dates, left, width: Math.max(MIN_BAR, (right - left) * scale) };
+  };
+  // What a scroll position shows that depends on it: the ticks whose labels fit and each bar's edge chip. A scroll
+  // renders the timeline again only when that changes, not at every step.
+  const shownAt = (left: number) =>
+    [
+      ticksInView(ticks, viewAt(left))
+        .map((tick) => tick.day)
+        .join(),
+      ...props.rows.map((row) => {
+        const bar = barOf(row.values);
+        return (bar && barEdge({ left: tableWidth + bar.left * scale, width: bar.width }, viewAt(left))) ?? '';
+      }),
+    ].join('|');
   const pointerDown = (event: PointerEvent<HTMLButtonElement>, row: DatabaseRow, mode: 'move' | 'start' | 'end') => {
     if (!props.editable || event.button !== 0) return;
     event.preventDefault();
@@ -395,8 +414,10 @@ export function Timeline(props: ViewProps) {
       <div className="db-timeline-layout">
         <div
           ref={scroll}
-          // In steps of 8 px, so a scroll redraws the rows a few times, not at every pixel.
-          onScroll={(event) => setScrollX(Math.floor(event.currentTarget.scrollLeft / SCROLL_STEP) * SCROLL_STEP)}
+          onScroll={(event) => {
+            const left = event.currentTarget.scrollLeft;
+            if (shownAt(left) !== shownAt(scrollX)) setScrollX(left);
+          }}
           className="db-timeline-scroll"
           tabIndex={0}
           role="region"
@@ -499,8 +520,8 @@ export function Timeline(props: ViewProps) {
                 );
               const row = entry.row;
               const values = preview?.id === row._id ? { ...row.values, ...preview.values } : row.values;
-              const dates = timelineDates(values, property.id, endProperty?.id);
-              if (!dates)
+              const bar = barOf(values);
+              if (!bar)
                 return (
                   <div
                     key={row._id}
@@ -523,9 +544,7 @@ export function Timeline(props: ViewProps) {
                     <span className="db-timeline-undated-note">No date set</span>
                   </div>
                 );
-              const left = Math.max(0, dayNumber(dates.start) - dayNumber(start));
-              const right = Math.min(totalDays, dayNumber(dates.end) - dayNumber(start) + 1);
-              const width = Math.max(MIN_BAR, (right - left) * scale);
+              const { dates, left, width } = bar;
               const label = name(row);
               const edge = barEdge({ left: tableWidth + left * scale, width }, view);
               return (
@@ -592,10 +611,7 @@ export function Timeline(props: ViewProps) {
                       aria-label={`Scroll to ${label}`}
                       onClick={(event) => {
                         // The chip goes once its bar is in view, so the bar takes the focus first.
-                        event.currentTarget
-                          .closest('.db-timeline-row')
-                          ?.querySelector<HTMLElement>('.db-timeline-move')
-                          ?.focus({ preventScroll: true });
+                        shownBarControl(event.currentTarget.closest('.db-timeline-row'))?.focus({ preventScroll: true });
                         glideTo(scroll.current, { left: Math.max(0, left * scale - 40) });
                       }}
                     >
