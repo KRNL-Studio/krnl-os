@@ -105,6 +105,18 @@ describe('AppToaster on a computer', () => {
     await vi.waitFor(() => expect(lift()).toBe('120px'));
   });
 
+  test("a toast's action is a ghost xs button, not an ink fill", async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    toast('Page archived', { action: { label: 'Undo', onClick: () => {} } });
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(document.querySelector('[data-sonner-toast] [data-button]')).not.toBeNull();
+    });
+    const undo = document.querySelector<HTMLElement>('[data-sonner-toast] [data-button]')!;
+    expect(undo.textContent).toBe('Undo');
+    for (const c of ['touch-face', 'h-6!', 'bg-transparent!', 'text-xs!', 'hover:bg-fill-hover!']) expect(undo.classList.contains(c), c).toBe(true);
+  });
+
   test('a box behind an open dialog does not lift the toasts', async () => {
     await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
     for (const hide of [['inert', ''], ['aria-hidden', 'true']]) {

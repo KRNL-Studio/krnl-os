@@ -43,6 +43,10 @@ const Toaster = ({ ...props }: ToasterProps) => {
         classNames: {
           // Popover ground, radius 8, the float shadow, 12 px in, 13/400 (spec 3.17).
           toast: "cn-toast shadow-float! p-3! text-sm! font-normal",
+          // The one action ("Undo", "Open") is a ghost xs button (spec 3.17), not sonner's ink fill. On a phone it
+          // keeps a 44 px target with a 36 px face (touch-face, src/mobile.css).
+          actionButton:
+            "touch-face h-6! bg-transparent! bg-clip-padding px-2! text-xs! font-medium! text-foreground! transition-colors hover:bg-fill-hover! active:bg-fill-pressed!",
         },
       }}
       {...props}

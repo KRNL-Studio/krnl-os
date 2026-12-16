@@ -100,6 +100,8 @@
   /* A 44px target with a 36px face: the transparent border takes the difference, and the fill stops at the padding box.
      The face keeps the control radius (spec 2.6). */
   [data-header-actions] [data-slot='button'], .touch-face { border: 4px solid transparent; box-shadow: none; padding-inline: 8px; border-radius: calc(var(--radius-md) + 4px); }
+  /* A toast's action (sonner.tsx): sonner's own rule sets its corner, which would square the 36 px face. */
+  [data-sonner-toast] [data-button].touch-face { border-radius: calc(var(--radius-md) + 4px); }
   /* The one inset ring (spec 2.10): 2 px inside the visible face, so inside the 4 px transparent border too. */
   [data-header-actions] [data-slot='button']:focus-visible, .touch-face:focus-visible { outline: 2px solid var(--ring); outline-offset: -6px; }
   [data-mobile='true'] {
