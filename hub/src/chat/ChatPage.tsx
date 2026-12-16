@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { useConvex, useMutation } from 'convex/react';
+import { useConvex, useMutation, useQuery } from 'convex/react';
 import { useNavigate, useParams } from 'react-router';
 import { Check, ChevronDown, Copy, Hash, Plus, Settings2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -23,7 +23,9 @@ import { Label } from '@/components/ui/label';
 import { PageHeader, type Crumb } from '@/shell/PageHeader';
 import { NotFound } from '@/shell/NotFound';
 import { homeCrumb } from '@/shell/crumbs';
-import { useProject, useWorkspace } from '@/shell/workspace';
+import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { looksLikeId } from '@/lib/ids';
 import { errorText } from '@/lib/errors';
 import { copyText } from '@/lib/clipboard';
 import { useFolders, type FolderTree } from '@/folders/model';
@@ -47,6 +49,7 @@ export function WorkspaceChat() {
       <ChannelGone
         key={channelId}
         channelId={channelId}
+        trail={(name) => [{ icon: Hash, label: name }]}
         back={general ? { label: 'Go to #general', href: `${base}/${general._id}` } : { label: 'Go to Inbox', href: `/w/${w.workspace._id}/inbox` }}
       />
     );
@@ -72,30 +75,62 @@ export function ProjectChat() {
   const pid = projectId as Id<'projects'>;
   const channels = w.channels.filter((c) => c.projectId === projectId);
   const project = homeCrumb(w, entry.project._id);
-  // A link names its channel. One that is not here (deleted, archived, or never was) is not found: it never opens
-  // the project's chat instead, where a message meant for it would land (QH-03).
+  const isMobile = useIsMobile();
+  // A link names its channel. One that is not here (deleted, archived, or never was) never opens the project's chat
+  // instead, where a message meant for it would land (QH-03).
   if (channelId && !channels.some((c) => c._id === channelId))
-    return <ChannelGone key={channelId} channelId={channelId} parent={[project, { label: 'Chat', to: base }]} back={{ label: 'Go to chat', href: base }} />;
+    return (
+      <ChannelGone
+        key={channelId}
+        channelId={channelId}
+        projectId={pid}
+        parent={[project, { label: 'Chat', to: base }]}
+        trail={(name) => [project, { label: 'Chat', to: base }, { icon: Hash, label: name }]}
+        back={{ label: 'Go to chat', href: base }}
+      />
+    );
   const channel = channels.find((c) => c._id === channelId) ?? channels.find((c) => c.name === 'general') ?? channels[0];
   if (!channel) return <NoChannels project={project} projectId={pid} base={base} />;
   const isGeneral = channel.name === 'general';
   const switcher = (label: string) => (
     <ChannelSwitcher channels={channels} current={channel._id} base={base} projectId={pid} context={entry.project.name} leaveTo={base} label={label} />
   );
+  // On a phone the project's tabs already say Chat, so the switcher names the channel.
   const trail: Crumb[] = isGeneral
-    ? [project, { label: switcher('Chat') }]
+    ? [project, { label: switcher(isMobile ? channel.name : 'Chat') }]
     : [project, { label: 'Chat', to: base }, { icon: Hash, label: switcher(channel.name) }];
   return <ChatView key={channel._id} channelId={channel._id} trail={trail} name={isGeneral ? entry.project.name : undefined} />;
 }
 
 /**
- * A channel that is not here: Not found, with no box to type in (spec 3.18). Someone may have been typing in it when it
- * was deleted: what they had not sent stays on this device (drafts.ts), so it is shown here, to copy, rather than
- * posted anywhere else or lost without a word.
+ * A channel that is not here. One that was archived says so, as an archived page or board does: Restore for whoever
+ * may restore it, and for anyone else who can. One that was deleted, or never was, is Not found (spec 3.18). Neither
+ * has a box to type in. Someone may have been typing in it when it went: what they had not sent stays on this device
+ * (drafts.ts), so it is shown here, to copy, rather than posted anywhere else or lost without a word.
  */
-function ChannelGone({ channelId, parent, back }: { channelId?: string; parent?: Crumb[]; back: { label: string; href: string } }) {
+function ChannelGone({
+  channelId,
+  projectId,
+  parent,
+  trail,
+  back,
+}: {
+  channelId?: string;
+  /** The project whose chat the link is in; none for a workspace channel. */
+  projectId?: Id<'projects'>;
+  parent?: Crumb[];
+  /** The trail of the channel's own page, for one that is archived. */
+  trail: (name: string) => Crumb[];
+  back: { label: string; href: string };
+}) {
   const w = useWorkspace();
   const client = useConvex();
+  const wellFormed = looksLikeId(channelId);
+  const info = useQuery(api.messages.channel, wellFormed ? { channelId: channelId as Id<'channels'> } : 'skip');
+  const setArchived = useMutation(api.channels.setArchived);
+  const [busy, setBusy] = useState(false);
+  // Archived, and linked where it lives: a channel of another project, or of the workspace, is not found here.
+  const archived = info?.channel.archivedAt !== undefined && info?.channel.projectId === projectId ? info.channel : null;
   // A channel that still exists, linked under the wrong place, keeps its drafts for its own box.
   const [left, setLeft] = useState(() =>
     channelId && !w.channels.some((c) => c._id === channelId) ? channelDrafts(client.homeId, w.me._id, channelId) : [],
@@ -105,10 +140,42 @@ function ChannelGone({ channelId, parent, back }: { channelId?: string; parent?:
     for (const { key } of left) clearChatDraft(key);
     setLeft([]);
   };
+  const restore = async (id: Id<'channels'>, name: string) => {
+    setBusy(true);
+    try {
+      await setArchived({ channelId: id, archived: false });
+      // The channel is back in the workspace's list, so this page becomes the channel.
+      toast.success(`#${name} is restored`);
+    } catch (e) {
+      toast.error(errorText(e));
+      setBusy(false);
+    }
+  };
+  // While it is asked whether the channel was archived, the page keeps its header and says nothing yet.
+  const asking = wellFormed && info === undefined;
   return (
     <div className="flex h-(--shell-h) flex-col">
-      <NotFound kind="record" noun="channel" parent={parent} back={back} />
-      {texts.length > 0 && (
+      {asking ? (
+        <PageHeader trail={parent ?? []} />
+      ) : archived ? (
+        <>
+          <PageHeader trail={trail(archived.name)} />
+          <div data-slot="archived" className="relative flex-1">
+            <Empty
+              line="This channel is archived"
+              hint={
+                isAdmin(w)
+                  ? undefined
+                  : `An owner or admin can restore it in ${projectId ? 'the project’s settings' : 'Settings'}, under Archive.`
+              }
+              action={isAdmin(w) ? { label: 'Restore', onClick: () => void (busy || restore(archived._id, archived.name)) } : back}
+            />
+          </div>
+        </>
+      ) : (
+        <NotFound kind="record" noun="channel" parent={parent} back={back} />
+      )}
+      {!asking && texts.length > 0 && (
         <section aria-label="Not sent" className="shrink-0 px-4 pb-4 max-md:px-2 max-md:pb-2">
           <div className="max-w-184 px-2 max-md:px-0">
             <div data-unsent-draft className="space-y-2 rounded-lg border border-input bg-card p-3">

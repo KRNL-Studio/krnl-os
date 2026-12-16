@@ -6,7 +6,6 @@ tests/boardOpsParity.test.ts
 tests/branch-name.test.ts
 tests/build-commit.test.ts
 tests/canvas-versions.test.ts
-tests/chat-channel-gone.test.ts
 tests/chat-edited-marker.test.ts
 tests/chat-page.test.ts
 tests/chat-sent-row.test.ts

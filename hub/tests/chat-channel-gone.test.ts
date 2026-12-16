@@ -1,78 +1,46 @@
 // @vitest-environment happy-dom
-// A link to a channel that is not here (deleted, archived, never was) shows Not found with no box to type in (spec
-// 3.18). It used to open the project's main chat, where a message meant for the lost channel then landed (QH-03).
-// When the channel goes while someone is typing in it, what they typed is shown to copy, not posted elsewhere.
-import { makeFunctionReference } from 'convex/server';
-import { convexToJson, jsonToConvex, type JSONValue } from 'convex/values';
+// A link to a channel that is not here never opens another channel, where a message meant for it would land (QH-03).
+// One that was deleted, or never was, is Not found with no box to type in (spec 3.18). One that was archived says so,
+// as an archived page or board does: Restore for an owner or admin, and for anyone else where it can be restored. An
+// inbox item about a message in an archived channel links to that channel's page, so it lands here too. When a channel
+// goes while someone is typing in it, what they typed is shown to copy, not posted elsewhere. The server's answers come
+// from a hand-written stand-in (tests/chatServer.ts).
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router';
-import { expect, test, vi } from 'vitest';
-import { api } from '../convex/_generated/api';
+import { afterEach, expect, test, vi } from 'vitest';
 import { AuthProvider } from '../src/auth';
-import { ConvexProvider, ConvexReactClient } from '../src/backend/react';
-import { ProjectChat } from '../src/chat/ChatPage';
+import { ConvexProvider } from '../src/backend/react';
+import { ProjectChat, WorkspaceChat } from '../src/chat/ChatPage';
 import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
-import { setup, signIn } from './setup';
+import { chatServer } from './chatServer';
 
-test('a link to a missing channel is Not found with no composer, and a deleted channel keeps what was typed in it', async () => {
-  const owner = await signIn(setup(), 'Rohit');
-  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Chat' });
-  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Website relaunch' });
-  const designId = await owner.mutation(api.channels.create, { workspaceId, projectId, name: 'design' });
-  let workspace: WorkspaceData = (await owner.query(api.workspaces.get, { workspaceId }))!;
-  const general = workspace.channels.find((c) => c.projectId === projectId && c.name === 'general')!;
-  await owner.mutation(api.messages.send, { channelId: general._id, body: 'Project chat says hello' });
-
-  const notice = [{ topic: 'test', tables: ['messages', 'channels'] }];
-  const respond = async (url: string, init: RequestInit) => {
-    if (url.endsWith('/api/auth/token')) return Response.json({ user: null });
-    const { calls } = JSON.parse(String(init.body)) as { calls: { path: string; kind: string; args: JSONValue }[] };
-    const results = [];
-    for (const { path, kind, args } of calls) {
-      const a = jsonToConvex(args) as Record<string, any>;
-      try {
-        const value =
-          kind === 'mutation'
-            ? await owner.mutation(makeFunctionReference<'mutation'>(path), a)
-            : await owner.query(makeFunctionReference<'query'>(path), a);
-        results.push({ status: 'success', value: convexToJson(value), deps: notice, writes: notice });
-      } catch (error) {
-        results.push({ status: 'error', errorMessage: error instanceof Error ? error.message : String(error) });
-      }
-    }
-    return Response.json({ results });
-  };
-  const pending = new Set<Promise<Response>>();
-  vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
-    const response = respond(url, init);
-    pending.add(response);
-    const done = () => pending.delete(response);
-    void response.then(done, done);
-    return response;
-  });
-  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+const notFound = 'This channel does not exist or was deleted';
+let close: (() => Promise<void>) | undefined;
+afterEach(async () => {
+  await close?.();
+  close = undefined;
   localStorage.clear();
-  const client = new ConvexReactClient('', { realtimeUrl: '', realtimeKey: '' });
+});
+
+async function mount() {
+  const server = chatServer();
+  server.post(server.projectGeneral, 'Project chat says hello');
+  localStorage.clear();
   const host = document.createElement('div');
   document.body.append(host);
   const root = createRoot(host);
-  const settle = async () => {
-    do {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      if (!pending.size) return;
-      await Promise.all(pending);
-    } while (true);
-  };
+  let as = (w: WorkspaceData) => w;
   const render = (path: string) =>
     act(() =>
       root.render(
         createElement(AuthProvider, null,
-          createElement(ConvexProvider, { client },
+          createElement(ConvexProvider, { client: server.client },
             createElement(MemoryRouter, { initialEntries: [path], key: path },
-              createElement(WorkspaceContext, { value: workspace },
+              createElement(WorkspaceContext, { value: as(server.workspace()) },
                 createElement(Routes, null,
                   createElement(Route, { path: '/w/:workspaceId/p/:projectId/chat/:channelId?', element: createElement(ProjectChat) }),
+                  createElement(Route, { path: '/w/:workspaceId/chat/:channelId', element: createElement(WorkspaceChat) }),
                 ),
               ),
             ),
@@ -80,58 +48,129 @@ test('a link to a missing channel is Not found with no composer, and a deleted c
         ),
       ),
     );
-  const base = `/w/${workspaceId}/p/${projectId}/chat`;
-  const box = () => host.querySelector<HTMLTextAreaElement>('textarea');
-  const notFound = 'This channel does not exist or was deleted';
-  try {
-    // A made-up channel: Not found, the way back to the project's chat, and nowhere to type.
-    await render(`${base}/kd7aaaaaaaaaaaaaaaaaaaaaaaaaaaaa`);
-    await act(settle);
-    expect(host.textContent).toContain(notFound);
-    expect(host.textContent).not.toContain('Project chat says hello');
-    expect(box()).toBeNull();
-    expect(host.querySelector<HTMLAnchorElement>('[data-slot="not-found"] a')?.getAttribute('href')).toBe(base);
-
-    // The project's chat with no channel named still opens its #general.
-    await render(base);
-    await vi.waitFor(async () => {
-      await act(settle);
-      expect(host.textContent).toContain('Project chat says hello');
-    });
-
-    // Typing in #design when someone deletes it.
-    await render(`${base}/${designId}`);
-    await vi.waitFor(async () => {
-      await act(settle);
-      expect(box()?.disabled).toBe(false);
-    });
-    const setText = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
-    await act(() => {
-      setText.call(box()!, 'Half written for design');
-      box()!.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    await owner.mutation(api.channels.remove, { channelId: designId, confirm: '#design' });
-    workspace = (await owner.query(api.workspaces.get, { workspaceId }))!;
-    await render(`${base}/${designId}`);
-    await act(settle);
-    expect(host.textContent).toContain(notFound);
-    expect(box()).toBeNull();
-    const kept = host.querySelector('[data-unsent-draft]');
-    expect(kept?.textContent).toContain('Half written for design');
-    expect(kept?.textContent).toContain('It was not posted anywhere');
-    // Nothing reached the project's chat.
-    const sent = await owner.query(api.messages.list, { channelId: general._id, paginationOpts: { numItems: 20, cursor: null } });
-    expect(sent.page.map((r) => r.message.body)).toEqual(['Project chat says hello']);
-
-    // Let it go: it is gone from this device too.
-    const discard = [...kept!.querySelectorAll('button')].find((b) => b.textContent === 'Discard')!;
-    await act(async () => discard.click());
-    expect(host.querySelector('[data-unsent-draft]')).toBeNull();
-    expect(localStorage.length).toBe(0);
-  } finally {
+  close = async () => {
     await act(() => root.unmount());
     host.remove();
-    localStorage.clear();
-    vi.unstubAllGlobals();
-  }
+    document.body.innerHTML = '';
+    server.close();
+  };
+  const box = () => host.querySelector<HTMLTextAreaElement>('textarea');
+  const type = (text: string) =>
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box()!, text);
+      box()!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  const button = (name: string) => [...host.querySelectorAll<HTMLElement>('button, a')].find((b) => b.textContent?.trim() === name);
+  return {
+    server,
+    host,
+    box,
+    type,
+    button,
+    render,
+    /** Draw the workspace as a member who is not an owner or admin sees it. */
+    asMember: () => (as = (w) => ({ ...w, me: { ...w.me, role: 'member' } }) as WorkspaceData),
+    base: `/w/${server.workspaceId}/p/${server.projectId}/chat`,
+    open: async (path: string) => {
+      await render(path);
+      await server.settle();
+    },
+  };
+}
+
+test('a link to a channel that never was is Not found, with no box and the way back to the project chat', async () => {
+  const chat = await mount();
+  await chat.open(`${chat.base}/kd7aaaaaaaaaaaaaaaaaaaaaaaaaaaaa`);
+  expect(chat.host.textContent).toContain(notFound);
+  expect(chat.host.textContent).not.toContain('Project chat says hello');
+  expect(chat.box()).toBeNull();
+  expect(chat.host.querySelector<HTMLAnchorElement>('[data-slot="not-found"] a')?.getAttribute('href')).toBe(chat.base);
+  // A link with the wrong shape is Not found without asking the server.
+  await chat.open(`${chat.base}/not-a-channel`);
+  expect(chat.host.textContent).toContain(notFound);
+
+  // The project's chat with no channel named still opens its #general.
+  await chat.open(chat.base);
+  await vi.waitFor(async () => {
+    await chat.server.settle();
+    expect(chat.host.textContent).toContain('Project chat says hello');
+  });
+});
+
+test('a channel deleted while someone types in it is Not found, and keeps what was typed to copy', async () => {
+  const chat = await mount();
+  const design = chat.server.addChannel('design', true);
+  await chat.open(`${chat.base}/${design}`);
+  await vi.waitFor(async () => {
+    await chat.server.settle();
+    expect(chat.box()?.disabled).toBe(false);
+  });
+  await chat.type('Half written for design');
+  chat.server.channels.splice(chat.server.channels.findIndex((c) => c._id === design), 1);
+  await chat.open(`${chat.base}/${design}`);
+  expect(chat.host.textContent).toContain(notFound);
+  expect(chat.box()).toBeNull();
+  const kept = chat.host.querySelector('[data-unsent-draft]');
+  expect(kept?.textContent).toContain('Half written for design');
+  expect(kept?.textContent).toContain('It was not posted anywhere');
+  // Nothing reached the project's chat.
+  expect(chat.server.bodies(chat.server.projectGeneral)).toEqual(['Project chat says hello']);
+
+  // Let it go: it is gone from this device too.
+  await act(async () => chat.button('Discard')!.click());
+  expect(chat.host.querySelector('[data-unsent-draft]')).toBeNull();
+  expect(localStorage.length).toBe(0);
+});
+
+test('an archived channel says so, and an owner or admin restores it there, typing and all', async () => {
+  const chat = await mount();
+  const design = chat.server.addChannel('design', true);
+  await chat.open(`${chat.base}/${design}`);
+  await vi.waitFor(async () => {
+    await chat.server.settle();
+    expect(chat.box()?.disabled).toBe(false);
+  });
+  await chat.type('Half written for design');
+  await chat.server.archive(design);
+  // An inbox item about a message in it links here, as every link to the channel does.
+  await chat.open(`${chat.base}/${design}`);
+  expect(chat.host.textContent).toContain('This channel is archived');
+  expect(chat.host.textContent).not.toContain(notFound);
+  // The trail names the channel, not "Not found".
+  expect(chat.host.querySelector('[data-slot="page-header"]')?.textContent).toContain('design');
+  expect(chat.host.querySelector('[data-slot="page-header"]')?.textContent).not.toContain('Not found');
+  expect(chat.box()).toBeNull();
+  expect(chat.host.querySelector('[data-unsent-draft]')?.textContent).toContain('Half written for design');
+
+  await act(async () => chat.button('Restore')!.click());
+  await chat.server.settle();
+  expect(chat.server.channels.find((c) => c._id === design)!.archivedAt).toBeUndefined();
+  // The workspace's channels now hold it again: the page is the channel, and the typing is back in its box.
+  await chat.open(`${chat.base}/${design}`);
+  await vi.waitFor(async () => {
+    await chat.server.settle();
+    expect(chat.box()?.value).toBe('Half written for design');
+  });
+});
+
+test('a member who cannot restore an archived channel is told who can, and where, with the way back', async () => {
+  const chat = await mount();
+  chat.asMember();
+  const old = chat.server.addChannel('old-launch');
+  chat.server.channels.find((c) => c._id === old)!.archivedAt = chat.server.tick();
+  await chat.open(`/w/${chat.server.workspaceId}/chat/${old}`);
+  expect(chat.host.textContent).toContain('This channel is archived');
+  expect(chat.host.textContent).toContain('An owner or admin can restore it in Settings, under Archive.');
+  expect(chat.button('Restore')).toBeUndefined();
+  expect(chat.button('Go to #general')?.getAttribute('href')).toBe(`/w/${chat.server.workspaceId}/chat/${chat.server.general}`);
+});
+
+test("an archived channel linked under another project's chat is Not found there", async () => {
+  const chat = await mount();
+  // A workspace channel, archived, linked as if it were the project's.
+  const old = chat.server.addChannel('old-launch');
+  chat.server.channels.find((c) => c._id === old)!.archivedAt = chat.server.tick();
+  await chat.open(`${chat.base}/${old}`);
+  expect(chat.host.textContent).toContain(notFound);
+  expect(chat.host.textContent).not.toContain('This channel is archived');
 });
