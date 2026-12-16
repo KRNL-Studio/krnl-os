@@ -309,6 +309,9 @@ test('the scheduled wake ends the snooze for the item, so an open page hears abo
   await w.t.withEngine(() => runDueJobs());
   expect((await row(first))!.snoozedUntil).toBe(until);
 
+  // Each snooze also started a run of its wake in the background, which reads the clock. Let those runs end
+  // first: one that read the moved clock woke the item beside the sweep, which then found nothing due.
+  await w.t.finishInProgressScheduledFunctions();
   vi.setSystemTime(until + 1);
   await w.t.withEngine(() => runDueJobs());
   const woken = (await row(first))!;
