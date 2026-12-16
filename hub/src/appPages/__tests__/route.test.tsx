@@ -259,7 +259,9 @@ describe('the App Page route', () => {
     await act(async () => root.unmount());
     root = createRoot(host);
     await open(`/w/${WS}/apps/other`);
-    expect(host.textContent).toContain('App pages need the KRNL OS core');
+    // A plain fact, with no talk of cores or copies (QH-26).
+    expect(host.textContent).toContain('App pages are not available in this workspace yet.');
+    expect(host.textContent).not.toMatch(/core|copy/);
   });
 
   test('a reader who cannot edit gets no rename, pin, delete or repair', async () => {

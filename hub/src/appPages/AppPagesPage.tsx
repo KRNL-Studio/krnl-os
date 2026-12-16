@@ -11,7 +11,7 @@ import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useShellActions, useWorkspace } from '@/shell/workspace';
 import { appPagePlaces } from './places';
-import { appPageUrl, knowledgePages, listAppPages, type AppPageSummary } from './core';
+import { APP_PAGES_UNAVAILABLE, appPageUrl, knowledgePages, listAppPages, type AppPageSummary } from './core';
 import { useAppPages } from './useAppPages';
 import { useOptionalQuery } from './useOptionalQuery';
 
@@ -48,7 +48,7 @@ export function AppPagesPage() {
             <ListSkeleton rows={4} columns={LEAD} trailingColumns={TRAIL} />
           ) : null
         ) : result.status === 'missing' ? (
-          <Empty line="App pages need the KRNL OS core, and this copy does not have it" />
+          <Empty line={APP_PAGES_UNAVAILABLE} />
         ) : result.status === 'error' ? (
           <Empty line={errorText(result.error)} />
         ) : pages.length ? (

@@ -23,7 +23,7 @@ import { useWorkspace, type WorkspaceData } from '@/shell/workspace';
 import { confirmAction } from '@/lib/confirm';
 import { errorText } from '@/lib/errors';
 import { AppPageBody } from './AppPageBody';
-import { getAppPage, removeAppPage, updateAppPage, type AppPage } from './core';
+import { APP_PAGES_UNAVAILABLE, getAppPage, removeAppPage, updateAppPage, type AppPage } from './core';
 import { useOptionalQuery } from './useOptionalQuery';
 
 /** The longest title the core keeps (ui_pages.rs TITLE_MAX). */
@@ -62,7 +62,7 @@ export function AppPageView({ pageId }: { pageId: string }) {
           line="This app page is not here"
           hint={
             result.status === 'missing'
-              ? 'App pages need the KRNL OS core, and this copy does not have it.'
+              ? `${APP_PAGES_UNAVAILABLE}.`
               : result.status === 'error'
                 ? errorText(result.error)
                 : 'It may have been deleted, or it is in a folder you cannot see.'

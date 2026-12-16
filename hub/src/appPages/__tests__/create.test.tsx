@@ -168,6 +168,18 @@ describe('making an App Page from the UI', () => {
     expect(newAppPage).toHaveBeenCalledWith({ projectId: 'project1' });
   });
 
+  test('on a backend without App Pages the Apps address says so plainly, with nothing to make', async () => {
+    const tab = (
+      <Routes>
+        <Route path="/w/:workspaceId/p/:projectId/apps" element={<AppPagesPage />} />
+      </Routes>
+    );
+    await render(workspace(EDIT), tab, '/w/w1/p/project1/apps');
+    expect(document.body.textContent).toContain('App pages are not available in this workspace yet');
+    expect(document.body.textContent).not.toMatch(/KRNL OS core|this copy/);
+    expect(button('New app page')).toBeUndefined();
+  });
+
   test('a search hit for an App Page opens its route', () => {
     const base = '/w/w1';
     expect(

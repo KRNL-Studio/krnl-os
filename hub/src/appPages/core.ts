@@ -135,6 +135,9 @@ export const installTemplate = makeFunctionReference<
   { installed: boolean; template: string; pages: { id: string; title: string; slug?: string }[] }
 >('templates:install');
 
+/** What a backend without App Pages says of them (the legacy hosted one): a plain fact, no talk of cores or copies. */
+export const APP_PAGES_UNAVAILABLE = 'App pages are not available in this workspace yet';
+
 /** The error code a backend refusal carries (`not_found`, `conflict`, …), if any. */
 export function errorCode(error: unknown): string | undefined {
   const data = error instanceof ConvexError ? (error.data as { code?: unknown } | null) : null;
