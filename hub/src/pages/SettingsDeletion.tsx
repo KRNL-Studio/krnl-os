@@ -45,7 +45,7 @@ export const LINUX_AUTH_HELP = 'https://github.com/KRNL-Studio/krnl-os/blob/main
 
 /** What stands between the typed name and the deletion. `step` is the system's own check, the normal next step;
  *  `help` is a Linux machine that cannot ask for it yet, with what to do; `error` is anything that went wrong. */
-type Problem = { text: string; reauth: boolean; tone: 'error' | 'step' | 'help' };
+type Problem = { text: string; reauth: boolean; tone: 'error' | 'step' | 'help'; link?: { label: string; href: string } };
 
 function systemAuthError(e: unknown): Problem {
   if (e instanceof ConvexError) {
@@ -55,6 +55,7 @@ function systemAuthError(e: unknown): Problem {
         reauth: true,
         tone: 'help',
         text: 'Nothing was deleted. Linux cannot confirm it is you for this copy of KRNL OS yet. The .deb sets that up; for an AppImage, an administrator sets it up once.',
+        link: { label: 'How to set it up', href: LINUX_AUTH_HELP },
       };
     }
     if (code === 'linux_auth_session_unavailable') {
@@ -62,6 +63,7 @@ function systemAuthError(e: unknown): Problem {
         reauth: true,
         tone: 'help',
         text: 'Nothing was deleted. This Linux session has no system password prompt. Open KRNL OS from your desktop login, then try again.',
+        link: { label: 'What to do', href: `${LINUX_AUTH_HELP}#when-settings-cannot-authenticate` },
       };
     }
     return { reauth: true, tone: 'error', text: errorText(e) };
@@ -295,7 +297,7 @@ function TypedConfirm({
       // In the desktop app the system's own check is the expected next step, not a failure.
       setError(
         reauth && reauthenticate
-          ? { reauth, tone: 'step', text: `${isMac ? 'Your Mac' : 'Your computer'} confirms it is you next.` }
+          ? { reauth, tone: 'step', text: 'Confirm it is you with system authentication.' }
           : { reauth, tone: 'error', text: errorText(e) },
       );
     } finally {
@@ -357,9 +359,11 @@ function TypedConfirm({
           {error?.tone === 'help' && (
             <p id={`${id}-error`} role="status" className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">
               {error.text}{' '}
-              <a href={LINUX_AUTH_HELP} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
-                How to set it up
-              </a>
+              {error.link && (
+                <a href={error.link.href} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
+                  {error.link.label}
+                </a>
+              )}
             </p>
           )}
           <DialogFooter className="mt-2">

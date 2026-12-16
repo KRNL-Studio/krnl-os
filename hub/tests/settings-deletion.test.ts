@@ -210,7 +210,7 @@ test.each([workspace, account])(
     expect(schedule).toHaveBeenCalledExactlyOnceWith(c.args);
     // The system's own check is the next step, not a failure: a muted line, not a red alert.
     expect(alert()).toBeNull();
-    expect(note()?.textContent).toMatch(/^Your (Mac|computer) confirms it is you next\.$/);
+    expect(note()?.textContent).toBe('Confirm it is you with system authentication.');
     expect(note()?.className).not.toContain('danger');
     expect(button('Sign in again')).toBeUndefined();
     await press('Use system authentication');
@@ -288,12 +288,14 @@ test.each([
     code: 'linux_policy_missing',
     message: 'The KRNL OS polkit policy is missing.',
     guidance: 'The .deb sets that up; for an AppImage, an administrator sets it up once.',
+    link: ['How to set it up', LINUX_AUTH_HELP],
   },
   {
     ...account,
     code: 'linux_auth_session_unavailable',
     message: 'System authentication is unavailable in this Linux session.',
     guidance: 'Open KRNL OS from your desktop login, then try again.',
+    link: ['What to do', `${LINUX_AUTH_HELP}#when-settings-cannot-authenticate`],
   },
 ])('desktop $name: $code shows Linux guidance and does not schedule deletion', async (c) => {
   const os = prompt();
@@ -308,7 +310,11 @@ test.each([
   expect(alert()).toBeNull();
   expect(note()?.textContent).toContain('Nothing was deleted.');
   expect(note()?.textContent).toContain(c.guidance);
-  expect(note()?.querySelector('a')?.getAttribute('href')).toBe(LINUX_AUTH_HELP);
+  const link = note()?.querySelector('a');
+  expect([link?.textContent, link?.getAttribute('href')]).toEqual(c.link);
+  // Guidance, not a mistake in what was typed: the field is not marked invalid, and it points at the note.
+  expect(input().getAttribute('aria-invalid')).toBe('false');
+  expect(input().getAttribute('aria-describedby')).toBe(note()?.id);
   expect(button('Sign in again')).toBeUndefined();
   expect(schedule).toHaveBeenCalledExactlyOnceWith(c.args);
   await enter();
@@ -388,7 +394,9 @@ test.each([
   ui.reauthenticate = os;
   // The app's client renders the write before the mutation's promise settles (backend/client.ts).
   let finish!: (result: { at: number }) => void;
-  const scheduled = new Promise<{ at: number }>((resolve) => { finish = resolve; });
+  const scheduled = new Promise<{ at: number }>((resolve) => {
+    finish = resolve;
+  });
   ui.calls[workspace.path] = vi.fn(() => {
     ui.setWorkspace({ ...ui.workspace(), deletion: { at: AT } });
     return scheduled;
@@ -411,7 +419,6 @@ test('workspace settings hide cancellation once the deadline has passed', async 
   expect(button('Cancel deletion')).toBeUndefined();
   expect(host.textContent).toContain('It can no longer be cancelled');
 });
-
 
 // Every page gets a home from HomesRoot, and outside the desktop window that home is called local too.
 const LOCAL_HOME = { id: 'local', hostType: 'local', authMode: 'local' };
