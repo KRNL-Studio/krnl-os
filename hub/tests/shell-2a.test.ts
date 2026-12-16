@@ -168,6 +168,14 @@ describe('the sidebar', () => {
     expect(await open('Maya Chen: account and settings')).toContain('Sign out');
   });
 
+  test('the account menu has one left edge: the theme and texture choices start where the icon rows start', async () => {
+    await sidebar('hosted');
+    await open('Maya Chen: account and settings');
+    const choices = [...document.querySelectorAll('[data-slot="dropdown-menu-radio-item"]')];
+    expect(choices.map((c) => c.textContent?.trim())).toEqual(['System', 'Light', 'Dark', 'None', 'Dither', 'Grain']);
+    for (const c of choices) expect(c.hasAttribute('data-inset'), c.textContent ?? '').toBe(true);
+  });
+
   test('a hosted member who is not an admin is not offered Invite', async () => {
     await sidebar('hosted', workspace('member'));
     const menu = await open(/^Workspace:/);

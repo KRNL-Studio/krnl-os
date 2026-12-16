@@ -567,14 +567,15 @@ function UserRow({ data }: { data: WorkspaceData }) {
           <DropdownMenuSeparator />
           <DropdownMenuGroup>
             <DropdownMenuLabel>Theme</DropdownMenuLabel>
+            {/* Inset, so each choice starts where the rows with an icon start: one left edge for the menu. */}
             <DropdownMenuRadioGroup value={theme ?? 'system'} onValueChange={(v) => setTheme(String(v))}>
-              <DropdownMenuRadioItem value="system">
+              <DropdownMenuRadioItem inset value="system">
                 System
               </DropdownMenuRadioItem>
-              <DropdownMenuRadioItem value="light">
+              <DropdownMenuRadioItem inset value="light">
                 Light
               </DropdownMenuRadioItem>
-              <DropdownMenuRadioItem value="dark">
+              <DropdownMenuRadioItem inset value="dark">
                 Dark
               </DropdownMenuRadioItem>
             </DropdownMenuRadioGroup>
@@ -583,9 +584,9 @@ function UserRow({ data }: { data: WorkspaceData }) {
           <DropdownMenuGroup>
             <DropdownMenuLabel>Texture</DropdownMenuLabel>
             <DropdownMenuRadioGroup value={texture} onValueChange={(v) => setTexture(v as Texture)}>
-              <DropdownMenuRadioItem value="none">None</DropdownMenuRadioItem>
-              <DropdownMenuRadioItem value="dither">Dither</DropdownMenuRadioItem>
-              <DropdownMenuRadioItem value="grain">Grain</DropdownMenuRadioItem>
+              <DropdownMenuRadioItem inset value="none">None</DropdownMenuRadioItem>
+              <DropdownMenuRadioItem inset value="dither">Dither</DropdownMenuRadioItem>
+              <DropdownMenuRadioItem inset value="grain">Grain</DropdownMenuRadioItem>
             </DropdownMenuRadioGroup>
           </DropdownMenuGroup>
           {!local && (
