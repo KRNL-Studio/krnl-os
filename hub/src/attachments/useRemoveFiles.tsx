@@ -40,7 +40,7 @@ function RemoveFileDialog<F extends AttachedFile>({
 /**
  * Taking a file off a message or comment that has been sent: from the post's own "⋯" menu, never from a "×" on the
  * file, which reads as the composer's "leave this out". One file gives "Remove <name>"; several give a "Remove a file"
- * submenu. Each is asked about first. Render `dialog` beside the menu.
+ * submenu. Each is asked about first. Render `dialog` beside the menu: it is null while no file can be removed.
  */
 export function useRemoveFiles<F extends AttachedFile>(
   files: F[],
@@ -65,6 +65,11 @@ export function useRemoveFiles<F extends AttachedFile>(
   return {
     items,
     ask: setRemoving,
-    dialog: <RemoveFileDialog file={removing} onClose={() => setRemoving(null)} onRemove={onRemove} />,
+    // Only where a file can be removed (or one is being asked about): a feed of messages without files mounts no
+    // dialog per message.
+    dialog:
+      removable.length > 0 || removing ? (
+        <RemoveFileDialog file={removing} onClose={() => setRemoving(null)} onRemove={onRemove} />
+      ) : null,
   };
 }

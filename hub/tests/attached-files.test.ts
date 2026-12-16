@@ -82,6 +82,7 @@ describe('SentFilesMenu', () => {
       h(SentFilesMenu, { files: [picture], onRemove: vi.fn(), canRemove: () => false, label: 'More actions' }),
     );
     expect(host.querySelector('button')).toBeNull();
+    expect(host.innerHTML).toBe('');
   });
 
   test('offers Remove for the file from the comment’s menu, asked about first', async () => {
@@ -131,6 +132,37 @@ describe('useRemoveFiles', () => {
     expect(await itemsFor([picture, notes], onRemove)).toEqual([
       { label: 'Remove a file', items: [{ label: 'launch-board.png' }, { label: 'launch-notes.txt' }] },
     ]);
+  });
+
+  test('mounts its dialog only where a file can be removed', async () => {
+    // Every chat message calls this hook: one with no file to remove mounts no dialog of its own.
+    const dialogFor = async (...args: Parameters<typeof useRemoveFiles<typeof notes>>) => {
+      let dialog: unknown = 'unset';
+      const Probe = () => {
+        dialog = useRemoveFiles(...args).dialog;
+        return null;
+      };
+      await render(h(Probe));
+      return dialog;
+    };
+    expect(await dialogFor([], onRemove)).toBeNull();
+    expect(await dialogFor([picture, notes], undefined)).toBeNull();
+    expect(await dialogFor([{ ...notes, sending: true }], onRemove)).toBeNull();
+    expect(await dialogFor([notes], onRemove, () => false)).toBeNull();
+    expect(await dialogFor([notes], onRemove)).not.toBeNull();
+  });
+
+  test('keeps its dialog while a file is asked about, even once that file has left the list', async () => {
+    let hook!: ReturnType<typeof useRemoveFiles<typeof notes>>;
+    const Probe = ({ files }: { files: (typeof notes)[] }) => {
+      hook = useRemoveFiles(files, onRemove);
+      return null;
+    };
+    await render(h(Probe, { files: [notes] }));
+    await act(async () => hook.ask(notes));
+    // Removed by someone else while the question is open: the question stays until it is answered.
+    await render(h(Probe, { files: [] }));
+    expect(hook.dialog).not.toBeNull();
   });
 
   test('leaves out files still sending and files the reader may not remove', async () => {
