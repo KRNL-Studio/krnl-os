@@ -96,7 +96,7 @@ test('touch sheet focus has no ring and keyboard focus remains visible',async({p
   await expect.poll(()=>page.evaluate(()=>!!document.activeElement?.closest('[role="dialog"]'))).toBe(true);
   expect(await hasRing()).toBe(true);
  }
- await loadPreview(page,'/w/ws1/history/map?s=ses_0_0');
+ await loadPreview(page,`/w/ws1/history/map?s=${'h0x0'.padEnd(32,'0')}`);
  const close=page.getByRole('button',{name:'Close',exact:true});await expect(close).toBeFocused();
  expect(await hasRing()).toBe(false);
  await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');await expect(close).toBeFocused();
