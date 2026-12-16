@@ -8,6 +8,8 @@ const region = () => document.querySelector('section[aria-live][data-react-aria-
 const liveToasts = (within: Element) => [
   ...within.querySelectorAll<HTMLElement>('[data-sonner-toast]:not([data-removed="true"])'),
 ];
+/** Content an open dialog has put out of reach. */
+const BEHIND = '[inert], [aria-hidden="true"]';
 /** Sonner's gap between toasts, of which a collapsed stack shows a strip per toast behind the front one. */
 const STACK_GAP = 14;
 
@@ -65,7 +67,11 @@ export function AppToaster() {
       page.observe(document.body, { childList: true, subtree: true });
       // A collapsed stack shows the front toast and a strip of up to two behind it.
       const band = Math.max(...toasts.map((t) => t.offsetHeight)) + STACK_GAP * (Math.min(toasts.length, 3) - 1);
-      const boxes = [...document.querySelectorAll(phone ? TOAST_CLEAR_PHONE : TOAST_CLEAR)];
+      // A box behind an open dialog (the page's composer, made inert or hidden while the dialog is up) cannot be
+      // pressed, so the toasts do not rise for it and land on the dialog's body.
+      const boxes = [...document.querySelectorAll(phone ? TOAST_CLEAR_PHONE : TOAST_CLEAR)].filter(
+        (box) => !box.closest(BEHIND),
+      );
       for (const box of watched) {
         if (boxes.includes(box)) continue;
         watched.delete(box);

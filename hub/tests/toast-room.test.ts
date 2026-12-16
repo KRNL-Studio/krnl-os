@@ -105,6 +105,21 @@ describe('AppToaster on a computer', () => {
     await vi.waitFor(() => expect(lift()).toBe('120px'));
   });
 
+  test('a box behind an open dialog does not lift the toasts', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    for (const hide of [['inert', ''], ['aria-hidden', 'true']]) {
+      const page = document.createElement('div');
+      page.setAttribute(hide[0], hide[1]);
+      document.body.append(page);
+      page.append(composerAt(788));
+      const id = toast(`Saved ${hide[0]}`);
+      await shown(`Saved ${hide[0]}`);
+      expect(lift(), hide[0]).toBe('');
+      act(() => void toast.dismiss(id));
+      page.remove();
+    }
+  });
+
   test('a toast on its way out keeps its room until it has gone', async () => {
     await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
     composerAt(788);
