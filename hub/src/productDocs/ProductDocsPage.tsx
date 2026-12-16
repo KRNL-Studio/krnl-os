@@ -28,6 +28,8 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { PageBody, PageHeader, PageSection, type Crumb } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
+import { useLocality } from '@/shell/locality';
+import { RouteNotFound } from '@/shell/NotFound';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
@@ -41,9 +43,21 @@ type Linked = { name: string; appUrl: string };
 /**
  * A project's product docs (spec 7, Product docs): the legal, support and changelog pages in its repository, kept true
  * by the linked docs service. This page reads it; approving a fix or answering a legal question happens in the docs
- * service. Before a product is linked the page is one line and "Set up product docs".
+ * service. Before a product is linked the page is one line and "Set up product docs". The local app has no docs
+ * service and offers no link here, so an old address leads to not found rather than to set-up it cannot finish.
  */
 export function ProductDocsPage() {
+  const { projectId } = useParams();
+  const w = useWorkspace();
+  const local = useLocality() === 'local';
+  if (local)
+    return <RouteNotFound parent={[homeCrumb(w, projectId)]} back={{ label: 'Go to the project', href: `/w/${w.workspace._id}/p/${projectId}` }} />;
+  // One page per project: the route reuses this component from project to project, and an open set-up or unlink
+  // dialog, or the warning an unlink left, belongs to the project it was made for.
+  return <ProjectDocs key={projectId} />;
+}
+
+function ProjectDocs() {
   const { projectId } = useParams();
   const w = useWorkspace();
   const entry = useProject(projectId)!;

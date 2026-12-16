@@ -1,40 +1,141 @@
 # Contributing to KRNL OS
 
-Thanks for helping improve KRNL OS. Please open an issue before a large change so
-we can agree on the behavior and scope.
+Thanks for helping improve KRNL OS. This guide covers how the code is laid out, how to build it
+and what a pull request needs. For a large change, please open an issue first so we can agree on
+the behaviour and scope before you spend time on it.
 
-## Local setup
+## Where things are
 
-KRNL OS's current web app is in `hub/`. The `legacy/` directory contains the
-retired desktop app and sharing service.
+[docs/VISION-AND-ARCHITECTURE.md](docs/VISION-AND-ARCHITECTURE.md) is the plan. Read it before
+any change bigger than a fix.
 
-1. Install Node.js 22 or newer.
-2. Run `cd hub && npm ci`.
-3. Copy `.env.local.example` to `.env.local` and fill it in: your own Postgres
-   (set up with `supabase/atlas-provision.sql`, then `npm run db:migrate`) and
-   your own WorkOS environment.
-4. Run `npm run dev` to start the web app and its API.
+| Path | What it is | Build on it? |
+|---|---|---|
+| `krnl/` | The Rust core: the server, the API, the encrypted store, the runner and the desktop app | Yes. New backend work goes here |
+| `hub/src/` | The React UI, served by both backends | Yes |
+| `packages/connectors/` | The connectors helper (MIT) | Yes |
+| `packages/devmode/` | The dev mode SDK (MIT) | Yes |
+| `hub/server/`, `hub/convex/` | The older TypeScript backend, being retired | No. Only fixes that keep it running |
+| `legacy/` | The retired desktop app and sharing service | No |
 
-For the tests, start a disposable Postgres:
-`docker run -d --name atlas-test-pg -p 54329:5432 -e POSTGRES_PASSWORD=postgres postgres:17-alpine`.
+A change to an API the UI calls goes in `krnl/` first. `krnl/tools/side-by-side` compares the two
+backends while both exist.
 
-Keep API keys and database credentials out of commits.
+## What you need
 
-## Before opening a pull request
+- **Rust**: the version in `krnl/rust-toolchain.toml`. With rustup it is picked up on its own.
+- **Node.js 22.13** or newer.
+- **Docker**, for the disposable Postgres the `hub/` tests use.
+- On Linux, the desktop app's system libraries:
 
-Run these checks from `hub/`:
+  ```sh
+  sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config
+  ```
+
+## Build and run
+
+The desktop app serves the UI from `hub/dist-desktop`, so build that first:
 
 ```sh
-npm run typecheck
+(cd hub && npm ci && npm run build:desktop)
+cd krnl
+cargo build -p krnld
+mkdir -p /tmp/krnl-dev && cargo run -p krnl-desktop -- --db /tmp/krnl-dev/krnl.db
+```
+
+`--db` keeps your test data apart from the home you use every day. [krnl/README.md](krnl/README.md)
+covers the server, the runner and the other crates.
+
+For the tests in `hub/`, start a disposable Postgres:
+
+```sh
+docker run -d --name atlas-test-pg -p 54329:5432 -e POSTGRES_PASSWORD=postgres postgres:17-alpine
+```
+
+## Checks
+
+Run the checks for each part you changed.
+
+**`krnl/`**
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --exclude krnl-desktop --all-targets --locked -- -D warnings
+cargo test --workspace --exclude krnl-desktop --locked
+```
+
+**`hub/`** (see also [hub/AGENTS.md](hub/AGENTS.md))
+
+```sh
+npm run lint
 npm test
 npm run build
 ```
 
-Include a short description of the change, how you checked its behavior, and
-screenshots for visible UI changes. Add focused tests for new backend behavior
-and bug fixes. PRs should target `main`.
+**`packages/connectors/`** or **`packages/devmode/`**
 
-KRNL OS is under the Functional Source License 1.1, ALv2 Future License (see
-[LICENSE](LICENSE)). The connectors and the dev mode SDK are under the MIT License.
-By submitting a contribution, you agree that it is released under the licence of
-the part of the repo it changes.
+```sh
+npm ci && npm run check
+```
+
+## Tests come with the change
+
+- A bug fix comes with a test that fails without it.
+- New behaviour comes with tests for it.
+- Don't make a test pass by sleeping, widening a timeout or reading the clock twice. Pin the time
+  or wait on the condition instead.
+- If people can see or touch the change, try it in the app and add screenshots to the pull request.
+
+## Writing
+
+Use plain British English and short sentences, in code comments, copy, commit messages and pull
+requests alike. Don't use em dashes. The product is **KRNL OS**. Some internal names still say
+`atlas` (packages, tables, the test database). Leave them as they are, but don't add new ones.
+
+`docs/agent-api.md` is generated from the code, so change the code, not the file.
+
+## Secrets
+
+Keep API keys, tokens, passwords and database credentials out of commits, issues, pull requests
+and test fixtures. To report a security problem, see [SECURITY.md](SECURITY.md) and don't open a
+public issue.
+
+## Pull requests
+
+Work on a branch and open a pull request against `main`. Keep it to one change, and say in the
+description what it changes for people and how you checked it.
+
+## CI for pull requests from forks
+
+Our full CI runs on paid VMs and on our own machines, and its jobs skip a pull request from a
+fork. A fork's pull request gets a smaller set of checks on GitHub's runners
+(`.github/workflows/fork-pr.yml`), once a maintainer has approved its workflows: lint, type
+checks, builds, the package checks and the CI policy, but not the hub and core test suites. Once a maintainer has read the change, they push it to a branch in this repository
+and open a pull request from that branch, which runs the full CI.
+
+## Licence and contributor licence agreement
+
+KRNL OS is source available, not open source. It is under the PolyForm Noncommercial License
+1.0.0 (see [LICENSE](LICENSE)): anyone may use, change and share it free of charge for a
+noncommercial purpose, and any commercial use needs a commercial licence, which the licensor,
+Rohit Goyal, sells. The connectors (`packages/connectors/`) and the dev mode SDK
+(`packages/devmode/`) are under the MIT License.
+
+Because KRNL OS is also sold under commercial licences, we need the right to include your work in
+those. Before we can merge your first pull request, you need to sign the
+[contributor licence agreement](CLA.md) (CLA). You keep the copyright in your work; the CLA gives
+us a licence to use it.
+
+To sign, read [CLA.md](CLA.md), then post this comment on your pull request,
+exactly as written:
+
+```text
+I have read the KRNL OS Contributor Licence Agreement and I sign it.
+```
+
+The CLA check records your GitHub account, the time and the pull request, and
+passes. You sign once: later pull requests from the same account pass straight
+away. Every person with a commit in the pull request needs to sign, so commit with
+an email address that is linked to your GitHub account. If you contribute for
+your employer, make sure they agree first (see section 5 of the CLA). If the check
+seems stuck, comment `recheck`.

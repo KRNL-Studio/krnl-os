@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableRow } from '@/components/ui/table';
 import { cloudAccess, planLabel, statusLabel, type CloudAccount, type CloudPage } from '@/homes/cloud';
-import { CloudSignIn } from '@/homes/CloudSignIn';
+import { CloudSignIn, useCloudAnswers } from '@/homes/CloudSignIn';
 import { homesEnabled } from '@/homes/connection';
 import { useHomesContext } from '@/homes/context';
 import { HostBadge } from '@/homes/HomeBadge';
@@ -16,7 +16,8 @@ import { SettingsList } from '@/pages/SettingsSection';
  * - On a Cloud home: which workspace this is, its plan and state, and links to its billing on the KRNL Cloud
  *   dashboard and to this workspace's export.
  * - On this computer's home: how to have a workspace on KRNL Cloud. A move into KRNL Cloud is not open yet (a
- *   KRNL Cloud workspace's core does not take a moved workspace), so this says so and offers the dashboard.
+ *   KRNL Cloud workspace's core does not take a moved workspace), so this says so and offers the dashboard. Shown
+ *   only while KRNL Cloud's dashboard answers, or to a device signed in already, so it can sign out.
  * An app without KRNL Cloud sign-in shows nothing here.
  */
 export function SettingsCloud({ workspaceId }: { workspaceId: string }) {
@@ -39,6 +40,7 @@ function CloudCard({
   const [loaded, setLoaded] = useState<Loaded>(null);
   const [loads, setLoads] = useState(0);
   const cloud = cloudAccess(env.bridge);
+  const answers = useCloudAnswers(env.bridge, home.hostType === 'local');
   useEffect(() => {
     let live = true;
     cloudAccess(env.bridge)
@@ -115,7 +117,7 @@ function CloudCard({
                 </Button>
               </>
             ) : (
-              <CloudSignIn registry={registry} env={env} onSignedIn={() => setLoads((n) => n + 1)} />
+              <CloudSignIn registry={registry} env={env} forCloudHome onSignedIn={() => setLoads((n) => n + 1)} />
             )}
           </div>
         </Card>
@@ -123,7 +125,7 @@ function CloudCard({
     );
   }
 
-  if (home.hostType !== 'local') return null;
+  if (home.hostType !== 'local' || (!account && !answers)) return null;
   return (
     <SettingsList title="Move to KRNL Cloud">
       <p className="mb-3 text-xs text-subtle-foreground">KRNL Cloud runs a workspace for you, with backups and billing in one place.</p>

@@ -401,7 +401,7 @@ const Atlas = {
       if (!e) continue;
       // Every entry, ours included, is now folded into the board: the cursor says so.
       if (typeof e.t === 'number' && e.t > this.cursor) this.cursor = e.t;
-      if (e.op) { safeIds(e.op); safeIds(e.inv); }
+      if (e.op) { safeStored(e.op); safeStored(e.inv); }
     }
     // What is unconfirmed, oldest first. An open run of typing is the newest of it.
     const run = this.run;
@@ -755,6 +755,34 @@ function safeIds(x) {
   return x;
 }
 
+/* Card places and sizes are written into markup too: the card's style attribute
+   (left, top, width, height) and the points of its arrows' SVG. They arrive from the
+   same places as ids, so a string there ("0;position:fixed;inset:0" or a quote and a
+   tag) would add styles or markup to every viewer's canvas. Every place and size from
+   disk or from another person is forced to a finite number first. A missing one stays
+   missing: cards with no place are laid out on open. A text field's `marks` is not a
+   place: its `h` is the text's print (a string), so the walk leaves it alone. */
+const PLACE_KEYS = new Set(['x', 'y', 'w', 'h']);
+const NOT_PLACES = new Set(['marks']);
+const SIZE_KEYS = new Set(['width', 'height']);
+const place = v => Safe.number(v, -1e7, 1e7, 0);
+function safePlaces(x) {
+  if (Array.isArray(x)) { for (const v of x) safePlaces(v); return x; }
+  if (!x || typeof x !== 'object') return x;
+  for (const k of Object.keys(x)) {
+    const v = x[k];
+    if (NOT_PLACES.has(k)) continue;
+    if (PLACE_KEYS.has(k) && v != null) x[k] = place(v);
+    else if (SIZE_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v) && v.value != null) {
+      v.value = place(v.value);
+    } else if (v && typeof v === 'object') safePlaces(v);
+  }
+  return x;
+}
+
+/** Everything that arrives from disk or from another person, before it is used. */
+function safeStored(x) { return safePlaces(safeIds(x)); }
+
 // ---------------------------------------------------------------- persistence
 //
 // board.json is a cache; history.jsonl is the durable record. Both go through
@@ -828,7 +856,7 @@ function historySteps(text, board) {
   // A step the tail cuts through is left out whole, or undo would take back only part of it.
   const cut = usable.length > recent.length ? groupOf(usable[usable.length - recent.length - 1].hid) : null;
   while (cut && recent.length && groupOf(recent[0].hid) === cut) recent.shift();
-  for (const e of recent) { safeIds(e.inv); if (e.op) safeIds(e.op); }
+  for (const e of recent) { safeStored(e.inv); if (e.op) safeStored(e.op); }
   // Nothing to replay is common (the hub sends the history after the board): a whole-board clone and compare for nothing.
   const replayed = board && recent.length > 0 && recent.every(e => e.op && typeof e.op === 'object') ? replayedInverses(recent, board) : null;
   const steps = logChanges(recent.map((e, i) =>
@@ -871,7 +899,7 @@ async function loadHistory(r, mine) {
   let board = null;
   try { board = JSON.parse(r.board); } catch {}
   if (!board || !Array.isArray(board.cards)) return;
-  safeIds(board);
+  safeStored(board);
   board.arrows = board.arrows || [];
   board.links = board.links || [];
   board.name = r.name || board.name;
@@ -910,7 +938,7 @@ async function openBoard(path) {
   let board = null;
   try { board = JSON.parse(r.board); } catch {}
   if (!board || !Array.isArray(board.cards)) board = starterBoard();
-  safeIds(board);
+  safeStored(board);
   board.arrows = board.arrows || [];
   board.links = board.links || [];
   board.name = r.name || board.name;
@@ -1817,10 +1845,10 @@ function cardHTML(c, nested = false, placed = !nested) {
   ].filter(Boolean).join(' ');
 
   const style = [
-    placed ? `left:${c.x}px` : '', placed ? `top:${c.y}px` : '',
+    placed ? `left:${place(c.x)}px` : '', placed ? `top:${place(c.y)}px` : '',
     `--fill:var(${FILLS[c.chrome.fill] || FILLS.white})`,
-    c.width.mode === 'fixed' ? `width:${c.width.value}px` : 'width:max-content;max-width:760px',
-    c.height.mode === 'fixed' ? `height:${c.height.value}px` : '',
+    c.width.mode === 'fixed' ? `width:${place(c.width.value)}px` : 'width:max-content;max-width:760px',
+    c.height.mode === 'fixed' ? `height:${place(c.height.value)}px` : '',
   ].filter(Boolean).join(';');
 
   const selected = Atlas.sel.cardId === c.id;
@@ -2568,7 +2596,7 @@ function sharePicked() {
 const GAP_ARROW = 10;
 const CLEAR = 10;          // how far a route stays off a card it is passing
 
-function rectOf(c) { return { x: c.x, y: c.y, w: c._w || 0, h: c._h || 0 }; }
+function rectOf(c) { return { x: place(c.x), y: place(c.y), w: c._w || 0, h: c._h || 0 }; }
 
 /* Every card near a run, without asking every card on the board.
  *
@@ -4353,6 +4381,15 @@ function putCaret(el, start, end = start) {
   sel.removeAllRanges(); sel.addRange(r);
 }
 
+/* The caret typeIn has promised and not yet placed.
+ *
+ * Chrome runs waiting input before waiting timers. Double-click an empty board
+ * and type "New" at once, and the N reached the canvas before typeIn's timeout:
+ * N made a second card, the rest went into that, and the first card stayed
+ * empty (F36). So the first character typed places the caret itself, before any
+ * shortcut sees it, and lands in the card it was meant for. */
+let caretDue = null;
+
 /* Put the caret in a card's first piece of writing.
  *
  * Making a card and being able to write in it are one intention. Needing a
@@ -4364,18 +4401,37 @@ function typeIn(cardId) {
   const first = allCmps(card).map(x => x.cmp).find(x => isTextKind(x.kind));
   if (!first) return;
   Atlas.select(cardId, first.id);
-  /* After the render that selection has just provoked, not during it: the
-     element being aimed at does not exist until the card has been rebuilt.
-     A timeout rather than a frame, because a window that is not drawing gets no
-     frames and losing the caret is a way to lose what is typed next. */
-  setTimeout(() => {
-    const el = document.querySelector(`#${CSS.escape(cardId)} [data-k="${first.id}"] [contenteditable]`);
-    if (!el) return;
-    el.focus({ preventScroll: true });
-    const r = document.createRange();
-    r.selectNodeContents(el); r.collapse(false);
-    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
-  });
+  /* The render is done by now, but maybe not the press that made the card: a
+     double-click calls typeIn inside a pointerdown, and the browser's own focus
+     handling once that handler returns would take the caret back. So after it, in a timeout rather
+     than a frame, because a window that is not drawing gets no frames and losing
+     the caret is a way to lose what is typed next. A key that arrives first
+     places it itself (caretFirst). */
+  const due = { cardId, cmpId: first.id };
+  caretDue = due;
+  setTimeout(() => { if (caretDue === due) placeCaret(due); });
+}
+
+function placeCaret(due) {
+  caretDue = null;
+  // A card that has lost the selection since does not take the caret back.
+  if (Atlas.sel.cardId !== due.cardId || Atlas.sel.cmpId !== due.cmpId) return false;
+  const el = document.querySelector(`#${CSS.escape(due.cardId)} [data-k="${due.cmpId}"] [contenteditable]`);
+  if (!el) return false;
+  el.focus({ preventScroll: true });
+  const r = document.createRange();
+  r.selectNodeContents(el); r.collapse(false);
+  const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+  return true;
+}
+
+/* A character typed while the caret is still on its way. Moving focus in
+   keydown sends the character to the new focus, so it goes into the card's text.
+   Space is left alone: held, it pans. */
+function caretFirst(e) {
+  if (!caretDue || e.metaKey || e.ctrlKey || e.altKey) return false;
+  if (e.isComposing || e.keyCode === 229 || e.key.length !== 1 || e.key === ' ') return false;
+  return placeCaret(caretDue);
 }
 
 /* The middle of the canvas you can actually see.
@@ -5392,6 +5448,9 @@ function wire() {
       return;
     }
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+
+    // A card just made with the caret still due: the character starts its text.
+    if (caretFirst(e)) return;
 
     /* A focused control (in the inspector, the status bar, the rail, the bar over the
        selection, or on a card) keeps its own keys: Enter and Space press it, Tab moves

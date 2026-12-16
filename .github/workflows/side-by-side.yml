@@ -67,7 +67,8 @@ jobs:
     # The path filter above still skips it when the labelled PR cannot affect the comparison.
     if: >-
       github.event_name != 'pull_request' ||
-      (contains(github.event.pull_request.labels.*.name, 'side-by-side') &&
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'side-by-side') &&
       (github.event.action != 'labeled' || github.event.label.name == 'side-by-side'))
     # A Boat VM: Ubuntu 24.04, as the guest this used. postgres.sh installs PostgreSQL 17 there.
     runs-on: boat
@@ -173,9 +174,14 @@ jobs:
           # And as it is now, read from git rather than the checkout, so a symlink committed there is
           # never followed.
           git show HEAD:krnl/tools/side-by-side/gate/known.json > "$work/known.json"
+          # The live updates the core is known not to send, read from git for the same reason.
+          git show HEAD:krnl/tools/side-by-side/gate/notices.json > "$work/notices.json"
+          git show HEAD^1:krnl/tools/side-by-side/gate/notices.json > "$work/notices-before.json" 2>/dev/null \
+            || echo '{"notices":{}}' > "$work/notices-before.json"
           status=0
           node krnl/tools/side-by-side/gate/gate.mjs "$report/side-by-side.json" --known "$work/known.json" \
-            --before "$work/known-before.json" --fixed "$work/known-fixed.json" || status=$?
+            --before "$work/known-before.json" --fixed "$work/known-fixed.json" --notices "$work/notices.json" \
+            --notices-before "$work/notices-before.json" || status=$?
           # A list with stale entries (two merges racing, say) becomes a patch that drops them, printed
           # here and in the summary and kept in the artifact: `git apply known.patch` is the fix.
           if [ -f "$work/known-fixed.json" ]; then

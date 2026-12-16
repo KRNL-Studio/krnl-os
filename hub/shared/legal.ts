@@ -1,8 +1,10 @@
 // The public pages and which version of the Terms a person must have accepted.
 
 /** Controls whether the pages and Terms acceptance are live in production. While off, production has no
- *  pages, no footer links and no Terms to accept; local development and verification show the pages. */
-export const LEGAL_LIVE = true;
+ *  pages, no footer links, no pricing section and no Terms to accept; local development shows the drafts.
+ *  Every page is still a draft (`status: draft`). Rohit turns this on, and only after the lawyer review in
+ *  docs/go-live.md: it then asks everyone signed in to accept the Terms, which is recorded on their account. */
+export const LEGAL_LIVE = false;
 
 /** Raise this when the Terms change in a way people must accept again. */
 export const TERMS_VERSION = 1;

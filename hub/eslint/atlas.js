@@ -425,7 +425,10 @@ const systemSelect = {
  * moved; since wave 5 eslint.config.js turns them on for the whole app, and the shims they replaced are gone.
  */
 
-/** `transition-all`, `font-bold`, `rounded-sm`, `tracking-[…]`, `rounded-[…]`, and `h-[…px]` or `w-[…px]`. */
+/**
+ * `transition-all`, `font-bold`, `rounded-sm`, `tracking-[…]`, `rounded-[…]`, `h-[…px]` or `w-[…px]` and their `min-` and
+ * `max-` forms, a second focus ring, and `text-white`.
+ */
 const CLASS_RULES = [
   { re: /(?<![\w-])(?:[\w-]+:)*transition-all(?![\w-])/g, why: 'animates layout and colour alike; name what moves (transition-colors, transition-opacity)' },
   { re: /(?<![\w-])(?:[\w-]+:)*font-(?:bold|extrabold|black)(?![\w-])/g, why: 'is off the weights; use font-medium (500) or font-semibold (600)' },
@@ -434,6 +437,12 @@ const CLASS_RULES = [
   { re: /(?<![\w-])(?:[\w-]+:)*(?:h|w|size)-\[[^\]]*\d(?:\.\d+)?px[^\]]*\]/g, why: 'is off the height grid; use the h-* steps (spec 2.7)' },
   { re: /(?<![\w-])(?:[\w-]+:)*hover:bg-muted\/\d+(?![\w-])/g, why: 'is a one-off hover; use hover:bg-fill-hover (spec 2.3)' },
   { re: /(?<![\w-])(?:[\w-]+:)*dark:bg-white(?:\/\d+)?(?![\w-])/g, why: 'is a dark-only patch; the fill tokens have a dark value already (spec 2.3)' },
+  // A column written as 828px or a menu as 280px: the audit found pages 720, 828, 896 and 1152 wide (U64, U72).
+  { re: /(?<![\w-])(?:[\w-]+:)*(?:min|max)-(?:h|w)-\[[^\]]*\d(?:\.\d+)?px[^\]]*\]/g, why: 'is a width or height in pixels; use a step, a PageBody width or calc(var(--spacing) * n) (spec 2.7)' },
+  // Five box-shadow rings and two hidden ones beside the one outline (U30): a keyboard user saw three looks, or none.
+  // Any focus variant counts, the group-, peer-, has- and keyboard- forms too; a shadow there is a popup's elevation.
+  { re: /(?<![\w-])(?:[\w-]+:)*(?:[\w-]+-)?focus(?:-visible|-within)?:(?:ring(?:-[\w/.-]+)?|outline-(?:none|hidden|0)|border-ring)(?![\w-])/g, why: 'draws a second focus ring or hides the one ring; index.css draws it, and a framed field takes data-field-frame (spec 2.10)' },
+  { re: /(?<![\w-])(?:[\w-]+:)*text-white(?:\/\d+)?(?![\w-])/g, why: 'is white in both themes; use a token (text-primary-foreground on an orange or brand fill)' },
 ];
 
 const classDiscipline = {
@@ -503,7 +512,7 @@ const noInteractiveTitle = {
 const noRawControls = {
   meta: {
     type: 'problem',
-    docs: { description: 'No raw <button> or <input> outside src/components.' },
+    docs: { description: 'No raw <button>, <input> or <textarea> outside src/components.' },
     messages: { found: 'A raw <{{name}}> has none of the sizes, focus ring or phone rules. Use Button, Input or a primitive from @/components/ui.' },
     schema: [],
   },
@@ -524,7 +533,7 @@ const noRawControls = {
     return {
       JSXOpeningElement(node) {
         const name = elementName(node);
-        if (node.name.type === 'JSXIdentifier' && (name === 'button' || name === 'input') && !namesElement(node))
+        if (node.name.type === 'JSXIdentifier' && (name === 'button' || name === 'input' || name === 'textarea') && !namesElement(node))
           context.report({ node, messageId: 'found', data: { name } });
       },
     };

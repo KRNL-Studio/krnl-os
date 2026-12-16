@@ -1,4 +1,4 @@
-import { useContext, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useLayoutEffect, useRef, useState } from 'react';
 import { useConvex } from 'convex/react';
 import { toast } from 'sonner';
 import { BlockNoteView } from '@blocknote/shadcn';
@@ -11,6 +11,7 @@ import {
 import { addRowAfter, addColumnAfter, deleteRow, deleteColumn } from '@tiptap/pm/tables';
 import { AppWindow, Database, LayoutGrid, Link2, Plus, Redo2, Undo2 } from 'lucide-react';
 import { useTheme } from '@/lib/theme';
+import { observeOncePerFrame } from '@/lib/frameObserver';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Button } from '@/components/ui/button';
 import {
@@ -20,6 +21,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { filterSuggestionItems } from '@blocknote/core';
+import { SuggestionMenu } from '@blocknote/core/extensions';
 import { errorText } from '@/lib/errors';
 import type { Id } from '../../convex/_generated/dataModel';
 import { createInlineDatabase, DatabaseBlockContext, insertDatabaseBlock, type DocumentEditor } from './databaseBlock';
@@ -27,7 +29,20 @@ import { insertAppPageBlock } from './appPageBlock';
 import { documentToolbarItems } from './documentToolbar';
 import { DocumentToolRow } from './DocumentToolRow';
 import { useAppPagesAvailable } from '@/appPages/useAppPages';
-import { insertMention, MentionMenu, mentionItems, useDocMentionables, type MentionItem } from './mention';
+import {
+  enterForInputMethod,
+  insertMention,
+  mentionAndPageItems,
+  MentionMenu,
+  NO_PAGES,
+  PageLinkMenu,
+  PagesSearchedFor,
+  pageItems,
+  usePageSearch,
+  useDocMentionables,
+  type MentionItem,
+} from './mention';
+import { useIssueKeyLinks } from './issueKeyLinks';
 import './blocknote.css';
 import { keyCaps } from './keyCaps';
 import './editor.css';
@@ -150,6 +165,21 @@ export function BlockNoteRender({
   const convex = useConvex();
   const context = useContext(DatabaseBlockContext);
   const mentionables = useDocMentionables(context?.docId, editable);
+  const searchPages = usePageSearch(editable ? context?.workspaceId : undefined, context?.docId);
+  // @ lists people and agents at once; pages join the list when their search answers, for what is typed then.
+  const [pagesFound, setPagesFound] = useState(NO_PAGES);
+  const mentionMenuItems = useCallback(
+    (typed: string) => mentionAndPageItems(mentionables, typed, pagesFound, searchPages, setPagesFound),
+    [mentionables, pagesFound, searchPages],
+  );
+  const pageLinkItems = useCallback(
+    async (typed: string) => {
+      const found = await searchPages(typed);
+      return found.typed === typed.trim() ? pageItems(found.pages) : [];
+    },
+    [searchPages],
+  );
+  useIssueKeyLinks(instance, context?.workspaceId);
   const appPages = useAppPagesAvailable(editable ? context?.workspaceId : undefined);
   // On a phone a menu keeps clear of the screen's edges and the keyboard.
   const menuOnPhone = mobile
@@ -223,10 +253,9 @@ export function BlockNoteRender({
     };
     const size = new ResizeObserver(update);
     size.observe(el);
-    const observer = new MutationObserver(() => {
+    const stopWatching = observeOncePerFrame(document.body, { childList: true, subtree: true }, () => {
       if (document.querySelector('.bn-mobile-formatting-toolbar') !== watched) update();
     });
-    observer.observe(document.body, { childList: true, subtree: true });
     const stopSelection = instance.onSelectionChange(update);
     const stopChange = instance.onChange(update);
     viewport?.addEventListener('resize', update);
@@ -236,7 +265,7 @@ export function BlockNoteRender({
     return () => {
       cancelAnimationFrame(frame);
       size.disconnect();
-      observer.disconnect();
+      stopWatching();
       stopSelection();
       stopChange();
       viewport?.removeEventListener('resize', update);
@@ -273,17 +302,16 @@ export function BlockNoteRender({
     const timer = setTimeout(label, 0);
     const resize = () => cueTables(instance.domElement ?? el);
     window.addEventListener('resize', resize);
-    const observer = new MutationObserver(label);
-    // The slash menu is portalled outside the editor container.
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['aria-expanded'],
-    });
+    // The slash menu is portalled outside the editor container, so this watches the page: once a frame, since every
+    // keystroke, menu and toast anywhere in the app is a mutation here, and label() reads every table.
+    const stopWatching = observeOncePerFrame(
+      document.body,
+      { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-expanded'] },
+      label,
+    );
     return () => {
       clearTimeout(timer);
-      observer.disconnect();
+      stopWatching();
       window.removeEventListener('resize', resize);
     };
   }, [instance]);
@@ -298,6 +326,10 @@ export function BlockNoteRender({
     <div
       ref={container}
       className="document-editor min-w-0"
+      onKeyDownCapture={(event) => {
+        const menuOpen = !!instance.getExtension(SuggestionMenu)?.shown();
+        if (enterForInputMethod(event.nativeEvent, instance.domElement, menuOpen)) event.stopPropagation();
+      }}
       onFocus={() => setFocused(true)}
       onBlur={(event) => {
         const next = event.relatedTarget;
@@ -420,10 +452,21 @@ export function BlockNoteRender({
           floatingUIOptions={menuOnPhone}
         />
         {editable && (
+          <PagesSearchedFor.Provider value={pagesFound.typed}>
+            <SuggestionMenuController<(query: string) => Promise<MentionItem[]>>
+              triggerCharacter="@"
+              getItems={mentionMenuItems}
+              suggestionMenuComponent={MentionMenu}
+              onItemClick={(item) => insertMention(instance, item)}
+              floatingUIOptions={menuOnPhone}
+            />
+          </PagesSearchedFor.Provider>
+        )}
+        {editable && (
           <SuggestionMenuController<(query: string) => Promise<MentionItem[]>>
-            triggerCharacter="@"
-            getItems={async (query) => mentionItems(mentionables, query)}
-            suggestionMenuComponent={MentionMenu}
+            triggerCharacter="[["
+            getItems={pageLinkItems}
+            suggestionMenuComponent={PageLinkMenu}
             onItemClick={(item) => insertMention(instance, item)}
             floatingUIOptions={menuOnPhone}
           />

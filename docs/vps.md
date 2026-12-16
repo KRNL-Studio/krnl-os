@@ -1,8 +1,8 @@
 # KRNL OS on your own server
 
 This guide runs `krnl-serve`, the KRNL OS core, on a Linux server you control (a VPS from Hetzner,
-DigitalOcean and the like), and connects the desktop app to it. It also moves a workspace from your
-laptop to the server and back, from the command line.
+DigitalOcean and the like), and connects the desktop app to it. It also says how to let more people and devices in with invites,
+and how to move a workspace from your laptop to the server and back.
 
 To set the server up with one command instead, see [vps-setup.md](vps-setup.md): `krnl/deploy/vps/setup.sh`
 checks the server, builds the image and starts the core behind Caddy.
@@ -15,7 +15,8 @@ does not apply here. [fly.md](fly.md) covers the same core on Fly.io.
 - One `krnl-serve` in Docker, listening on the server's loopback only (`127.0.0.1:8080`).
 - Caddy in front of it on ports 80 and 443, with a certificate it gets for you. The desktop app talks
   to remote servers over `https://` only.
-- Sign-in by static bearer tokens, listed in a tokens file.
+- Sign-in by bearer tokens: static ones listed in a tokens file, and a token of its own for each
+  device that joins with an invite.
 - One SQLite database on a Docker volume, encrypted with a key you keep.
 - Optionally, stored files and encrypted backups in any S3-compatible bucket.
 
@@ -28,7 +29,7 @@ core that has it open.
 - A domain name, with an `A` (and `AAAA`, if the server has IPv6) record for, say,
   `krnl.example.com` pointing at the server. This guide uses `krnl.example.com` throughout.
 - A checkout of this repository, to build the image.
-- A desktop build from `main` of 24 November 2026 or later. Older builds have no home switcher.
+- The KRNL OS desktop app, 0.1.0 or later.
 
 ## 1. Build the image
 
@@ -65,7 +66,9 @@ openssl rand -hex 32   # the admin token: KRNL_ADMIN_TOKEN
 - **The database key** encrypts the database and every backup made from it. Without it, neither can
   be opened. Nobody can recover it for you. Keep it somewhere other than the server and the bucket.
 - **A sign-in token** is how one person signs in. Make one per person.
-- **The admin token** opens `/api/admin/fence` (section 9) and nothing else. It signs no one in.
+- **The admin token** opens the server's admin routes: the fence and the move routes (section 8), and
+  invites and devices (section 6). With them it can export the whole database, so guard it as you
+  guard the database key. It signs no one in, so it cannot open a workspace or receive a move.
 
 Every token is at least 32 characters of letters, digits and `- . _ ~ + /`. `openssl rand -hex 32`
 gives 64.
@@ -94,7 +97,9 @@ printf %s "$MY_TOKEN" | sha256sum   # on macOS: shasum -a 256
 | `workspaceId` | Optional. Limits the token to one workspace |
 
 The core reads the file once, when it starts. To add or remove a person, edit it and restart the
-container. Unknown fields are refused, so a typo stops the start rather than being ignored.
+container. Unknown fields are refused, so a typo stops the start rather than being ignored. To let
+someone in without editing the file, send them an invite instead (section 6). With the admin token
+set, the file may even be empty (`[]`), and everyone joins by invite.
 
 ## 3. The settings file
 
@@ -193,30 +198,75 @@ would cross the network in clear.
 
 ## 6. Add the server to the desktop app
 
-1. In the sidebar header, open the home switcher (it says **Local**), then **Add remote home (VPS / Cloud)**.
-2. **Name**: anything, such as `My server`. **Host type**: VPS (self-hosted). **Auth mode**: Bearer token.
+1. On first run, choose **Connect to a server**. Later, open the workspace menu, then
+   **Add a remote home**.
+2. **Name**: anything, such as `My server`. **Host type**, if the app shows it: VPS (self-hosted).
 3. **Server URL**: `https://krnl.example.com`, with no path. The app refuses `http://` except for
    `127.0.0.1`, `localhost` and `[::1]`.
-4. **Token**: your sign-in token. The app keeps it in the system keychain, never in its own storage,
-   and sends it to that server only.
+4. **Invite or token**: an invite link or code (below), or your sign-in token. The app keeps the token
+   in the system keychain, never in its own storage, and sends it to that server only. An invite is
+   traded for a token of this device's own when you add the home, and works only once.
 5. **Test connection**, then **Add home**.
 
-The switcher then shows the server beside **Local**. One home is open at a time, and switching
+The home menu then shows the server beside **Local**. One home is open at a time, and switching
 reloads the app.
 
-**Known issue, a new server.** On a server started with `KRNL_INIT=1`, the first test says
-"The server refused this token." although the token is right: the app checks the token with
-`/api/realtime-token`, which answers 401 until the person's account exists, and the account is made
-only after the check passes. Until that is fixed, make the account once by hand:
+### Invite another person or device
+
+An invite lets one computer sign in to the server with a token of its own, so nobody edits the tokens
+file to let a new laptop in, and each device can be signed out on its own. An invite works once and
+runs out after an hour, a day or seven days (a day unless you say otherwise).
+
+**From the app.** Open the server's home as an admin, then **Settings → Devices**. **Invite a device**
+makes an invite for another device of yours, or for someone else (a new person, by name and email,
+and an admin of the server if you tick it). Copy the link it shows: it is shown only once. The person
+pastes it into **Add remote home**, which fills the server's address in from it. The same page lists
+the devices signed in with an invite, with **Revoke** to sign one out at once, and the invites not
+yet used, with **Withdraw**.
+
+**From the server's command line**, with the admin token. `krnl-serve invite` and `krnl-serve devices`
+call the running core:
 
 ```sh
-curl -s -H "Authorization: Bearer $MY_TOKEN" -H 'content-type: application/json' \
-  -d '{"calls":[{"kind":"mutation","path":"users:ensure","args":{}}]}' \
-  https://krnl.example.com/api/rpc
+# in the container, which already has KRNL_ADMIN_TOKEN and KRNL_LISTEN from the settings file
+docker exec krnl krnl-serve invite create --email ana@example.com --name Ana
+docker exec krnl krnl-serve invite create --id me            # another device of a person in the tokens file
+docker exec krnl krnl-serve invite list
+docker exec krnl krnl-serve invite withdraw inv_0123456789abcdef
+docker exec krnl krnl-serve devices list
+docker exec krnl krnl-serve devices revoke dev_0123456789abcdef
 ```
 
-Then test again. A server you moved a workspace onto (section 8) does not need this: the owner's
-account comes with the workspace.
+`invite create` takes `--email` or `--id` for the person, and optionally `--name`, `--admin`,
+`--note TEXT` and `--expires-in-secs N` (3600 to 604800). It prints the invite's code once, and its link
+(`https://krnl.example.com/auth/invite#<code>`) when `KRNL_PUBLIC_ORIGIN` is set. With the one-command
+setup ([vps-setup.md](vps-setup.md)) run the same commands as
+`docker compose --project-directory /srv/krnl exec krnl krnl-serve ...`. From another machine, pass
+`--server https://krnl.example.com` with `KRNL_ADMIN_TOKEN` in the environment; the command refuses to
+send the token over plain `http://` to anything but this machine.
+
+The routes underneath, for scripts, all with `Authorization: Bearer <admin token>` (or an admin's own
+sign-in):
+
+| Route | What it does |
+|---|---|
+| `POST /api/admin/invites` | Makes an invite: `{ "forSelf": true }` for another device of the caller's own, or `{ "id", "name", "email", "admin" }` for someone else, with `expiresInSecs` and `note`. Answers `code` and `link` once |
+| `GET /api/admin/invites` | The invites not yet used and not run out |
+| `DELETE /api/admin/invites/{id}` | Withdraws an invite |
+| `GET /api/admin/devices` | The device tokens: device name, person, when made, when last used |
+| `DELETE /api/admin/devices/{id}` | Revokes a device token: its next request is refused |
+
+What to know:
+
+- The server keeps only a hash of each code and token, never the secret, and logs neither.
+- A device signs in as the person its invite named. If the tokens file names that person, the device
+  has the rights the file gives them now (take `admin` away there, restart, and their devices follow).
+  Someone only ever invited keeps the rights the invite gave until their devices are revoked.
+- Revoking a device also withdraws the invites it made that nobody has used, so a lost admin laptop
+  leaves no invite behind.
+- A device token works with the API and the desktop app only. It does not sign a browser in.
+- Admin changes are limited to 30 a minute per admin, and failed invite codes to 10 a minute per
+  address.
 
 ## 7. Signing in from a browser
 
@@ -224,14 +274,23 @@ account comes with the workspace.
 `https://krnl.example.com` then works as in the app. Scripts and agents send the token itself as
 `Authorization: Bearer <token>`.
 
-**Known issue.** The sign-in page tells the browser to send no referrer, so its form arrives with
-`Origin: null`, and the core refuses it with "Sign in from this page." This was seen in Chromium;
-other browsers likely do the same. Until it is fixed, use the desktop app.
+Only a static token from the tokens file signs a browser in. A device token from an invite does not.
 
 ## 8. Move your laptop's workspaces to the server
 
 A move copies the **whole local database**: every workspace in the desktop app's **Local** home, with
-their files, history and members. It replaces whatever the destination held. There is no merge.
+their files, history and members. There is no merge.
+
+**The desktop app can do it for you.** Add the server as a home (section 6), signed in as one of its
+admins with your own token or an invite, not the admin token. Then, in the Local home, open
+**Settings → General → Move this home** (or **Move this workspace to…** in the workspace menu) and
+choose the server. The app pauses changes on both sides, sends a copy, checks it against the original, and
+marks the laptop's copy as moved: it stays read-only from then on. It moves only to a server that holds
+no workspace yet, so nothing there is overwritten, and it can bring the home back the same way. If a
+move is cut short, Settings shows **A move did not finish** with **Resume**.
+
+The rest of this section does the same by hand, from the command line. A command-line import replaces
+whatever the destination held.
 
 ### Only one copy may be written to
 
@@ -356,8 +415,10 @@ credential beside the database instead, and `krnl-serve` cannot read that yet.
    than `auto` here, since a server with more than one person has more than one.
 5. **Open KRNL OS.** The workspaces are in the Local home, as the server last had them.
 
-Settings → Export in the app makes a ZIP of JSON and Markdown to read elsewhere. It is not a move,
-and nothing imports it back.
+Settings → Export in the app makes a ZIP of one workspace. **Settings → Export → Import a workspace
+export**, on any KRNL OS, makes a new workspace from it with you as its owner. That is a copy, not a
+move: the other members come in as former members, and keys, codes, connections and other secrets stay
+out. The desktop app cannot import into a server's home: open the server in a browser to do that.
 
 ## 9. Backups to an S3-compatible bucket
 
@@ -469,8 +530,10 @@ Upgrade the desktop app too: a much newer server may expect a UI the app does no
 | (none) | `KRNL_BLOB_BACKEND=s3`, `KRNL_S3_*` | The bucket |
 | `--snapshot-key-hex HEX` | `KRNL_SNAPSHOT_KEY_HEX` | `snapshot export` / `import`: the move key |
 | `--rebind-owner FROM:TO` | `KRNL_REBIND_OWNER` | `snapshot import`: give the owner their sign-in on this machine |
+| `--server URL` | `KRNL_SERVER_URL` | `invite`, `devices`: the running server to call (this machine at `KRNL_LISTEN` by default) |
 
 Commands: `serve` (the default), `snapshot export`, `snapshot import`, `backup list`,
-`backup restore`, `auth sign-ins` (who signs in as what), `auth rebind-owner`. The comment at the top
+`backup restore`, `auth sign-ins` (who signs in as what), `auth rebind-owner`, `invite create`,
+`invite list`, `invite withdraw`, `devices list`, `devices revoke`. The comment at the top
 of `krnl/crates/krnl-api/src/bin/krnl-serve.rs` lists every one. `krnl-serve` has no `--help`: run
 with `--help`, it starts a server.

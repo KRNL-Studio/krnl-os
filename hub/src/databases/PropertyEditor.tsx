@@ -1,5 +1,5 @@
 import { FormulaEditor } from './FormulaEditor';
-import { useEffect, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { ArrowLeft, ChevronRight, GripVertical, Pencil, Plus, Search, Trash2, Type, X } from 'lucide-react';
@@ -11,8 +11,8 @@ import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
-import { useIsMobile } from '@/hooks/use-mobile';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { StatusGlyph } from '@/components/StatusGlyph';
 import { errorText } from '@/lib/errors';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { cn } from '@/lib/utils';
@@ -31,6 +31,18 @@ function colorInputValue(color: string) {
 }
 
 const newOptionId = () => `o_${crypto.randomUUID().replace(/-/g, '')}`;
+
+type Option = NonNullable<NonNullable<Property['settings']>['options']>[number];
+type StatusGroup = NonNullable<Option['group']>;
+/** A status property's groups, in the order the editor lists its options under them. */
+const STATUS_GROUPS: { value: StatusGroup; label: string }[] = [
+  { value: 'todo', label: 'To do' },
+  { value: 'in_progress', label: 'In progress' },
+  { value: 'done', label: 'Done' },
+];
+/** An option saved before groups existed, or with a group the editor does not know, is in To do, as a new one is. */
+const groupOf = (option: Option): StatusGroup =>
+  STATUS_GROUPS.find((g) => g.value === option.group)?.value ?? 'todo';
 
 type View = { step: 'list' } | { step: 'type' } | { step: 'edit' };
 
@@ -55,7 +67,7 @@ export function PropertyEditor({
   const [localOpen, setLocalOpen] = useState(false);
   const open = controlledOpen ?? localOpen;
   const setOpen = onOpenChange ?? setLocalOpen;
-  const mobile = useIsMobile();
+  const body = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<View>({ step: 'list' });
   const [draft, setDraft] = useState<Property | null>(null);
   const [isNew, setIsNew] = useState(false);
@@ -84,9 +96,9 @@ export function PropertyEditor({
     setDraft(null);
     setView({ step: 'list' });
   };
-  // The sheet is one scroll container, so each step starts at its top rather than where the last one ended.
+  // The dialog is one scroll container, so each step starts at its top rather than where the last one ended.
   useEffect(() => {
-    document.querySelector<HTMLElement>('[data-slot="sheet-content"]')?.scrollTo({ top: 0 });
+    body.current?.closest<HTMLElement>('[data-slot="dialog-content"]')?.scrollTo({ top: 0 });
   }, [view.step]);
   const save = async () => {
     const target = conversion?.target ?? draft;
@@ -145,20 +157,31 @@ export function PropertyEditor({
     if (draft) setDraft({ ...draft, settings: { ...settings, ...value } });
   };
   const options = settings.options ?? [];
-  const setOptions = (next: NonNullable<Property['settings']>['options']) => setSettings({ options: next });
-  const moveOption = (from: number, to: number) => {
+  const status = draft?.type === 'status';
+  // Saved in the order they came, which is the order of the board's columns: grouping them is only how the editor
+  // lists a status's options, so opening the editor and saving changes no column's place.
+  const setOptions = (next: Option[]) => setSettings({ options: next });
+  /** Moves an option to `to`. A status option dropped on another group's option joins that group. */
+  const moveOption = (from: number, to: number, group?: StatusGroup) => {
     if (to < 0 || to >= options.length || from === to) return;
     const next = [...options];
     const [item] = next.splice(from, 1);
-    next.splice(to, 0, item);
+    next.splice(to, 0, group ? { ...item, group } : item);
     setOptions(next);
+  };
+  /** Where Up or Down takes option `i`: the next option in `step`'s direction, in its own group for a status (its
+   *  group control moves it to another). -1 when there is none. */
+  const neighbour = (i: number, step: -1 | 1) => {
+    for (let j = i + step; j >= 0 && j < options.length; j += step)
+      if (!status || groupOf(options[j]) === groupOf(options[i])) return j;
+    return -1;
   };
   const [dragging, setDragging] = useState<number | null>(null);
   // The option Add option just made: its name field takes focus once it is on screen, ready to type over.
   const added = useRef<string | null>(null);
   const dropAt = (event: DragEvent, to: number) => {
     event.preventDefault();
-    if (dragging !== null) moveOption(dragging, to);
+    if (dragging !== null) moveOption(dragging, to, status ? groupOf(options[to]) : undefined);
     setDragging(null);
   };
   const pick = (type: PropertyType) => {
@@ -209,6 +232,91 @@ export function PropertyEditor({
       (typeMeta[type]?.hint ?? '').toLowerCase().includes(query.toLowerCase())
     );
   });
+  const optionRow = (option: Option, i: number) => {
+    const patch = (value: Partial<Option>) => setOptions(options.map((o, j) => (j === i ? { ...o, ...value } : o)));
+    return (
+      <li
+        key={option.id}
+        draggable
+        onDragStart={() => setDragging(i)}
+        onDragEnd={() => setDragging(null)}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => dropAt(e, i)}
+        className={cn('flex items-center gap-1.5 p-1.5 pl-1 max-md:flex-wrap', dragging === i && 'opacity-50')}
+      >
+        <span
+          className="grid size-8 shrink-0 cursor-grab place-items-center text-ink-400 max-md:size-11"
+          aria-hidden
+        >
+          <GripVertical className="size-4" />
+        </span>
+        <ColourPicker
+          name={option.name}
+          value={colorInputValue(option.color)}
+          onPick={(hex) => patch({ color: hex })}
+        />
+        <Input
+          ref={(input) => {
+            if (!input || added.current !== option.id) return;
+            added.current = null;
+            input.focus();
+            input.select();
+          }}
+          aria-label="Option name"
+          className="h-7 min-w-0 flex-1 max-md:min-h-11 max-md:basis-[calc(100%-6.5rem)]"
+          value={option.name}
+          onChange={(e) => patch({ name: e.target.value })}
+        />
+        {status && (
+          <OptionSelect
+            size="sm"
+            aria-label={`Group for ${option.name}`}
+            className="w-28 min-w-0 flex-none max-md:min-h-11"
+            value={groupOf(option)}
+            onChange={(value) => patch({ group: value as StatusGroup })}
+            options={STATUS_GROUPS}
+          />
+        )}
+        <span className="flex shrink-0 items-center">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`Move ${option.name} up`}
+            disabled={neighbour(i, -1) < 0}
+            className="text-subtle-foreground max-md:size-11"
+            onClick={() => moveOption(i, neighbour(i, -1))}
+          >
+            <ChevronRight className="size-4 -rotate-90" aria-hidden />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`Move ${option.name} down`}
+            disabled={neighbour(i, 1) < 0}
+            className="text-subtle-foreground max-md:size-11"
+            onClick={() => moveOption(i, neighbour(i, 1))}
+          >
+            <ChevronRight className="size-4 rotate-90" aria-hidden />
+          </Button>
+        </span>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label={`Remove option ${option.name}`}
+          className="text-subtle-foreground hover:text-danger-fg max-md:size-11"
+          onClick={() => void removeOption(option)}
+        >
+          <X className="size-4" aria-hidden />
+        </Button>
+      </li>
+    );
+  };
+  /** A new option, ready to type over. A status option starts in the group it was added to. */
+  const addOption = (group?: StatusGroup) => {
+    const id = newOptionId();
+    added.current = id;
+    setOptions([...options, { id, name: 'New option', color: nextOptionColour(options), ...(group ? { group } : {}) }]);
+  };
   return (
     <>
       {controlledOpen === undefined && (
@@ -216,22 +324,16 @@ export function PropertyEditor({
           Properties
         </Button>
       )}
-      <Sheet
+      {/* A form, so the 520 dialog (spec 3.11). On a phone every dialog is a bottom sheet (mobile.css). */}
+      <Dialog
         open={open}
         onOpenChange={(next) => {
           setOpen(next);
           if (!next) back();
         }}
       >
-        <SheetContent
-          side={mobile ? 'bottom' : 'right'}
-          finalFocus={returnFocus}
-          className={cn(
-            'overflow-y-auto',
-            mobile ? 'max-h-[92dvh] w-full rounded-t-2xl' : 'w-full! max-w-lg! sm:max-w-md!',
-          )}
-        >
-          <SheetHeader className="pr-12">
+        <DialogContent size="md" finalFocus={returnFocus}>
+          <DialogHeader className="gap-0.5 pr-8">
             <div className="flex items-center gap-2">
               {view.step !== 'list' && (
                 <Hint label={backToEdit ? 'Back to property' : 'Back to properties'}>
@@ -249,7 +351,7 @@ export function PropertyEditor({
                   </Button>
                 </Hint>
               )}
-              <SheetTitle>
+              <DialogTitle>
                 {view.step === 'list'
                   ? 'Properties'
                   : view.step === 'type'
@@ -257,17 +359,17 @@ export function PropertyEditor({
                     : isNew
                       ? 'New property'
                       : 'Edit property'}
-              </SheetTitle>
+              </DialogTitle>
             </div>
-            <SheetDescription>
+            <DialogDescription>
               {view.step === 'list'
                 ? 'Names can change. Row values keep their history.'
                 : view.step === 'type'
                   ? 'The type decides what a value can hold.'
                   : 'Changes apply to every row once saved.'}
-            </SheetDescription>
-          </SheetHeader>
-          <div className="space-y-4 px-4 pb-5 db-controls">
+            </DialogDescription>
+          </DialogHeader>
+          <div ref={body} className="min-w-0 space-y-4 db-controls">
             {conversion && (
               <Card variant="padded" className="space-y-2">
                 <p className="text-sm">
@@ -572,116 +674,49 @@ export function PropertyEditor({
                       <span className="text-sm font-medium">Options</span>
                       <span className="text-xs text-muted-foreground">{options.length} · drag to reorder</span>
                     </div>
-                    <Card variant="list" render={<ul />}>
-                      {options.map((option, i) => {
-                        const patch = (value: Partial<typeof option>) =>
-                          setOptions(options.map((o, j) => (j === i ? { ...o, ...value } : o)));
-                        return (
-                          <li
-                            key={option.id}
-                            draggable
-                            onDragStart={() => setDragging(i)}
-                            onDragEnd={() => setDragging(null)}
-                            onDragOver={(e) => e.preventDefault()}
-                            onDrop={(e) => dropAt(e, i)}
-                            className={cn(
-                              'flex items-center gap-1.5 p-1.5 pl-1 max-md:flex-wrap',
-                              dragging === i && 'opacity-50',
-                            )}
-                          >
-                            <span
-                              className="grid size-8 shrink-0 cursor-grab place-items-center text-ink-400 max-md:size-11"
-                              aria-hidden
-                            >
-                              <GripVertical className="size-4" />
-                            </span>
-                            <ColourPicker
-                              name={option.name}
-                              value={colorInputValue(option.color)}
-                              onPick={(hex) => patch({ color: hex })}
-                            />
-                            <Input
-                              ref={(input) => {
-                                if (!input || added.current !== option.id) return;
-                                added.current = null;
-                                input.focus();
-                                input.select();
-                              }}
-                              aria-label="Option name"
-                              className="h-7 min-w-0 flex-1 max-md:min-h-11 max-md:basis-[calc(100%-6.5rem)]"
-                              value={option.name}
-                              onChange={(e) => patch({ name: e.target.value })}
-                            />
-                            {draft.type === 'status' && (
-                              <OptionSelect
-                                size="sm"
-                                aria-label={`Group for ${option.name}`}
-                                className="w-28 min-w-0 flex-none max-md:min-h-11"
-                                value={option.group ?? 'todo'}
-                                onChange={(value) => patch({ group: value as 'todo' })}
-                                options={[
-                                  { value: 'todo', label: 'To do' },
-                                  { value: 'in_progress', label: 'In progress' },
-                                  { value: 'done', label: 'Done' },
-                                ]}
-                              />
-                            )}
-                            <span className="flex shrink-0 items-center">
-                              <Button
-                                variant="ghost"
-                                size="icon-sm"
-                                aria-label={`Move ${option.name} up`}
-                                disabled={i === 0}
-                                className="text-subtle-foreground max-md:size-11"
-                                onClick={() => moveOption(i, i - 1)}
-                              >
-                                <ChevronRight className="size-4 -rotate-90" aria-hidden />
-                              </Button>
-                              <Button
-                                variant="ghost"
-                                size="icon-sm"
-                                aria-label={`Move ${option.name} down`}
-                                disabled={i === options.length - 1}
-                                className="text-subtle-foreground max-md:size-11"
-                                onClick={() => moveOption(i, i + 1)}
-                              >
-                                <ChevronRight className="size-4 rotate-90" aria-hidden />
-                              </Button>
-                            </span>
-                            <Button
-                              variant="ghost"
-                              size="icon-sm"
-                              aria-label={`Remove option ${option.name}`}
-                              className="text-subtle-foreground hover:text-danger-fg max-md:size-11"
-                              onClick={() => void removeOption(option)}
-                            >
-                              <X className="size-4" aria-hidden />
-                            </Button>
-                          </li>
+                    {status ? (
+                      // A status lists its options under their groups, each group in the order the board shows its columns.
+                      STATUS_GROUPS.map((g) => {
+                        const rows = options.flatMap((option, i) =>
+                          groupOf(option) === g.value ? [optionRow(option, i)] : [],
                         );
-                      })}
-                    </Card>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      className="max-md:min-h-11"
-                      onClick={() => {
-                        const id = newOptionId();
-                        added.current = id;
-                        setOptions([
-                          ...options,
-                          {
-                            id,
-                            name: 'New option',
-                            color: nextOptionColour(options),
-                            ...(draft.type === 'status' ? { group: 'todo' as const } : {}),
-                          },
-                        ]);
-                      }}
-                    >
-                      <Plus />
-                      Add option
-                    </Button>
+                        return (
+                          <div key={g.value} role="group" aria-label={g.label} className="space-y-1.5">
+                            <div className="flex items-center gap-2 px-1 pt-1">
+                              <span aria-hidden>
+                                <StatusGlyph s={g.value} />
+                              </span>
+                              <span className="text-xs font-medium text-muted-foreground">{g.label}</span>
+                              <span className="text-xs text-subtle-foreground tabular-nums">{rows.length}</span>
+                            </div>
+                            {rows.length > 0 && (
+                              <Card variant="list" render={<ul />}>
+                                {rows}
+                              </Card>
+                            )}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="max-md:min-h-11"
+                              onClick={() => addOption(g.value)}
+                            >
+                              <Plus />
+                              Add option
+                            </Button>
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <>
+                        <Card variant="list" render={<ul />}>
+                          {options.map(optionRow)}
+                        </Card>
+                        <Button size="sm" variant="secondary" className="max-md:min-h-11" onClick={() => addOption()}>
+                          <Plus />
+                          Add option
+                        </Button>
+                      </>
+                    )}
                   </section>
                 )}
                 {draft.type !== 'title' && (
@@ -728,8 +763,8 @@ export function PropertyEditor({
               </p>
             )}
           </div>
-        </SheetContent>
-      </Sheet>
+        </DialogContent>
+      </Dialog>
       <ConfirmDialog
         open={!!removal}
         onOpenChange={(next) => !next && setRemoval(null)}
@@ -780,10 +815,35 @@ function ToggleRow({
   );
 }
 
-/** The ten named option colours. The swatch shows the colour the option's pills use: its tone's ink, in either theme. */
-function ColourPicker({ name, value, onPick }: { name: string; value: string; onPick: (hex: string) => void }) {
+/** Arrow keys in the five-column grid of swatches: Left and Right step, Up and Down move a row, Home and End jump. */
+const SWATCH_STEPS: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: 5, ArrowUp: -5 };
+
+/**
+ * The ten named option colours. The swatch shows the colour the option's pills use: its tone's ink, in either theme.
+ * The swatches are one Tab stop (the chosen one), and the arrows move between them (spec 3.7). Picking closes the
+ * popover, so the arrows only move focus and Enter or Space picks.
+ */
+export function ColourPicker({ name, value, onPick }: { name: string; value: string; onPick: (hex: string) => void }) {
   const [open, setOpen] = useState(false);
   const current = optionSwatch(value);
+  const at = Math.max(
+    0,
+    OPTION_COLOURS.findIndex((s) => s.hex === current.hex),
+  );
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    const radios = [...e.currentTarget.querySelectorAll<HTMLElement>('[role=radio]')];
+    const from = Math.max(0, radios.indexOf(document.activeElement as HTMLElement));
+    const last = radios.length - 1;
+    const step = SWATCH_STEPS[e.key];
+    let to: number;
+    if (e.key === 'Home') to = 0;
+    else if (e.key === 'End') to = last;
+    else if (step === undefined) return;
+    // Past the edge of the grid, focus stays where it is.
+    else to = from + step < 0 || from + step > last ? from : from + step;
+    e.preventDefault();
+    radios[to]?.focus();
+  };
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
@@ -798,8 +858,13 @@ function ColourPicker({ name, value, onPick }: { name: string; value: string; on
         />
       </PopoverTrigger>
       <PopoverContent align="start" className="w-auto p-2">
-        <div role="radiogroup" aria-label={`Colour for ${name}`} className="grid grid-cols-5 gap-2">
-          {OPTION_COLOURS.map((swatch) => {
+        <div
+          role="radiogroup"
+          aria-label={`Colour for ${name}`}
+          onKeyDown={onKeyDown}
+          className="grid grid-cols-5 gap-2"
+        >
+          {OPTION_COLOURS.map((swatch, i) => {
             const selected = swatch.hex === current.hex;
             return (
               <Hint key={swatch.hex} label={swatch.name}>
@@ -809,6 +874,7 @@ function ColourPicker({ name, value, onPick }: { name: string; value: string; on
                   role="radio"
                   aria-checked={selected}
                   aria-label={swatch.name}
+                  tabIndex={i === at ? 0 : -1}
                   onClick={() => {
                     onPick(swatch.hex);
                     setOpen(false);

@@ -240,9 +240,11 @@ export function WorkspaceRules() {
 /** Project settings > Rules: the project's working rules on top of the workspace's, and its review rounds. */
 export function ProjectRulesTab({ projectId, name }: { projectId: Id<'projects'>; name: string }) {
   const w = useWorkspace();
+  // Going from one project's rules to another's keeps this tab mounted (the project routes are not keyed), so the
+  // editors are keyed by project: a draft, its revision and its pending autosave never carry to the next project.
   return (
     <>
-      <RulesEditor workspaceId={w.workspace._id} projectId={projectId} label={`Working rules for ${name}`} />
+      <RulesEditor key={projectId} workspaceId={w.workspace._id} projectId={projectId} label={`Working rules for ${name}`} />
       <p className="mt-1 text-xs text-subtle-foreground">
         Added to the{' '}
         <Link to={`/w/${w.workspace._id}/settings/rules`} className="text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
@@ -251,7 +253,7 @@ export function ProjectRulesTab({ projectId, name }: { projectId: Id<'projects'>
         .
       </p>
       <div className="mt-8">
-        <ReviewRules workspaceId={w.workspace._id} projectId={projectId} />
+        <ReviewRules key={projectId} workspaceId={w.workspace._id} projectId={projectId} />
       </div>
     </>
   );

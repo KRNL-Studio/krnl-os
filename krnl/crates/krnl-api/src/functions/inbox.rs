@@ -24,6 +24,7 @@ pub const FUNCTIONS: Functions = &[
     ("inbox:list", Run::Query(list)),
     ("inbox:snoozed", Run::Query(snoozed)),
     ("inbox:unreadCount", Run::Query(unread_count)),
+    ("inbox:waitingCount", Run::Query(waiting_count)),
     ("inbox:markRead", Run::Mutation(mark_read)),
     ("inbox:setDone", Run::Mutation(set_done)),
     ("inbox:markManyDone", Run::Mutation(mark_many_done)),
@@ -342,6 +343,22 @@ pub fn unread_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         }
     }
     Ok(Visible::from_rows(rows).map(|_| json!(sources.len())))
+}
+
+/// How many questions wait on me: open, not snoozed and not moved to Older. The sidebar's Inbox count
+/// is orange while this is above nought (docs/design/kernel-ui-spec.md 2.4). TS: inbox.ts (waitingCount)
+pub fn waiting_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let workspace_id = workspace_args(a)?;
+    let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else {
+        return Ok(Visible::empty().map(|_: Value| json!(0)));
+    };
+    let now = now_ms();
+    let ac = access(ctx, r, me.get());
+    let range = index()?.eq("recipientId", me.get()["_id"].clone()).eq("doneAt", Value::Null);
+    let waits = |n: &Doc| str_of(n, "kind") == "question" && !is_snoozed(n, now) && !is_older(n, now);
+    let rows = visible(&ac, &viewer, r.walk(&range, Order::Desc, None)?, PAGE, waits)?;
+    let count = rows.len();
+    Ok(Visible::from_rows(rows).map(|_| json!(count)))
 }
 
 // TS: hub/convex/inbox.ts:190 (noticeVisibility).

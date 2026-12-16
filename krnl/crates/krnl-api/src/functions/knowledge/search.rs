@@ -433,7 +433,10 @@ pub(crate) fn describe(r: &Read, ac: &Access, cache: &Cache, kind: Kind, row: &D
                 return Ok(None);
             }
             let operations = pending.iter().map(|op| str_of(op, "op").to_owned()).collect::<Vec<_>>();
-            let contents = board_text(str_of(row, "board"), &operations)?;
+            // A board whose text cannot be read (a legacy snapshot nested past what search reads, or a
+            // pending change that makes it so) is still found by its name. Refusing it refused the whole
+            // search: every untyped search reads the 100 newest boards. TS boardText still throws.
+            let contents = board_text(str_of(row, "board"), &operations).unwrap_or_default();
             let title = str_of(row, "name");
             let project_id = opt(row, "projectId");
             Ok(Some(Described {

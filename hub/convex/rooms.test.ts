@@ -106,6 +106,30 @@ test('admins can narrow access and remove people; the last owner stays', async (
   expect(await priya.query(api.workspaces.get, { workspaceId: ws })).toBeNull();
 });
 
+test('access is granted only in a project of the member’s own workspace', async () => {
+  const { t, owner, ws, vale } = await world();
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  const priya = await signIn(t, 'Priya');
+  await priya.mutation(api.rooms.enter, { code: display });
+  const p = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === 'Priya')!;
+  // Rohit is an owner here too, so only the project's workspace tells the two apart.
+  const elsewhere = await owner.mutation(api.workspaces.create, { name: 'Elsewhere' });
+  const theirs = await owner.mutation(api.projects.create, { workspaceId: elsewhere, name: 'Secret' });
+  const perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' } as const;
+  const grant = async (projectId: typeof vale) =>
+    (await t.run((ctx) => ctx.db.query('grants').collect())).find((g) => g.memberId === p.member._id && g.projectId === projectId);
+
+  await expect(owner.mutation(api.members.setAccess, { memberId: p.member._id, projectId: theirs, perms })).rejects.toThrow(/No such project/);
+  expect(await grant(theirs)).toBeUndefined();
+  // Taking a grant away is allowed whatever it names, so one stored before this check can still go.
+  await t.run((ctx) => ctx.db.insert('grants', { workspaceId: ws, memberId: p.member._id, projectId: theirs, perms }));
+  expect(await grant(theirs)).toBeDefined();
+  await owner.mutation(api.members.setAccess, { memberId: p.member._id, projectId: theirs, perms: null });
+  expect(await grant(theirs)).toBeUndefined();
+  await owner.mutation(api.members.setAccess, { memberId: p.member._id, projectId: vale, perms });
+  expect((await grant(vale))?.perms).toEqual(perms);
+});
+
 test('signed-out callers get nothing', async () => {
   const { t, ws } = await world();
   expect(await t.query(api.workspaces.get, { workspaceId: ws })).toBeNull();

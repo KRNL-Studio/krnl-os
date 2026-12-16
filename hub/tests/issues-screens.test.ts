@@ -23,6 +23,7 @@ vi.mock('../src/shell/workspace', async (real) => ({
 vi.mock('../src/components/texture/TextureField', () => ({ TextureField: () => null }));
 
 const { MyIssues, groupMine } = await import('../src/issues/MyIssues');
+const { dueText, isClosed } = await import('../src/issues/meta');
 
 let root: ReturnType<typeof createRoot> | undefined;
 beforeAll(() => vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true));
@@ -73,4 +74,27 @@ test('groupMine puts open work first and orders a group by due date, then priori
   ] as never);
   expect(groups.map((g) => g.status)).toEqual(['in_review', 'todo']);
   expect(groups[1].rows.map((r) => r.issue._id)).toEqual(['c', 'b', 'a']);
+});
+
+test('groupMine puts done and cancelled after every open group', () => {
+  const groups = groupMine([row('a', 'done'), row('b', 'canceled'), row('c', 'triage'), row('d', 'todo')] as never);
+  expect(groups.map((g) => g.status)).toEqual(['todo', 'triage', 'done', 'canceled']);
+});
+
+test('a done or cancelled issue is never overdue; an open one past its date is', () => {
+  const now = new Date(2026, 11, 11, 12);
+  expect(dueText('2026-12-01', isClosed('canceled'), now).overdue).toBe(false);
+  expect(dueText('2026-12-01', isClosed('done'), now).overdue).toBe(false);
+  expect(dueText('2026-12-01', isClosed('in_review'), now).overdue).toBe(true);
+  expect(dueText('2026-12-11', isClosed('todo'), now)).toEqual({ label: 'Today', overdue: false });
+});
+
+test('My issues shows a cancelled issue past its date without Overdue', () => {
+  query.rows = [row('1', 'canceled', { dueDate: '2020-01-01' }), row('2', 'todo', { dueDate: '2020-01-01' })];
+  const host = draw();
+  const canceled = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Canceled'));
+  act(() => canceled?.click());
+  const text = host.textContent ?? '';
+  expect(text).toContain('Issue 1');
+  expect(text.match(/Overdue/g)).toHaveLength(1);
 });

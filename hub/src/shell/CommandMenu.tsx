@@ -195,23 +195,32 @@ export function CommandMenu({ open, onOpenChange, onNewProject, onInvite, onNewA
     if (issueHome) setIssueIn(issueHome);
     else if (issueProjects.length) openAt('new-issue');
   };
-  const newDoc = async () => {
-    if (!docHome) return;
+  // One new doc or board at a time: N pressed twice, or N and then "New doc", made two before the first one opened.
+  const making = useRef(false);
+  const makeOnce = async (make: () => Promise<void>) => {
+    if (making.current) return;
+    making.current = true;
     try {
-      const id = await createDoc({ workspaceId: w.workspace._id, ...docHome });
-      await navigate(`${base}${docHome.projectId ? `/p/${docHome.projectId}` : ''}/docs/${id}?new=1`);
+      await make();
     } catch (e) {
       toast.error(errorText(e));
+    } finally {
+      making.current = false;
     }
+  };
+  const newDoc = async () => {
+    if (!docHome) return;
+    await makeOnce(async () => {
+      const id = await createDoc({ workspaceId: w.workspace._id, ...docHome });
+      await navigate(`${base}${docHome.projectId ? `/p/${docHome.projectId}` : ''}/docs/${id}?new=1`);
+    });
   };
   const newBoard = async () => {
     if (!boardHome) return;
-    try {
+    await makeOnce(async () => {
       const id = await createBoard({ workspaceId: w.workspace._id, ...boardHome });
       await navigate(`${base}${boardHome.projectId ? `/p/${boardHome.projectId}` : ''}/boards/${id}`);
-    } catch (e) {
-      toast.error(errorText(e));
-    }
+    });
   };
 
   const pages = useMemo(() => goPages(w), [w]);
@@ -637,6 +646,7 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
 
   return (
     <Command
+      label="Command menu"
       size="lg"
       loop
       value={selected}

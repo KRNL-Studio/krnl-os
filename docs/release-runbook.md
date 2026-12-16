@@ -49,7 +49,7 @@ Open **Actions → Desktop release → Run workflow → main** and **Actions →
 
 The Mac jobs use the repository runner `krnl-mac` for release tags and manual rehearsals. Keep the Mac awake and Rohit logged in while the jobs run. Intel builds use the x86-64 Rust target and checks run under Rosetta. Signing uses a temporary keychain. The runner checks the DMG and both slices of the app. It skips launches and updater tests because installed apps use the login keychain. Run those checks on a disposable Mac or VM.
 
-A workflow in any branch can target this runner, which we accept because the repository is private and only Rohit, his cofounder and trusted agents that already run code on this Mac can push. Restrict access with a [runner group limited to trusted workflow refs](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) if the plan allows it.
+A workflow in any branch of this repository can target this runner. Only people with write access can push a branch here, and a pull request from a fork never reaches the runner: the release jobs skip one, and the runner refuses one itself through `.github/ci/runner/job-gate.sh`, which `ACTIONS_RUNNER_HOOK_JOB_STARTED` in `~/actions-runner-krnl/.env` must name. Restrict access with a [runner group limited to trusted workflow refs](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) if the plan allows it.
 
 Use absolute paths to the runner's `rustup` and `cargo` directories for `RUSTUP_HOME` and `CARGO_HOME` in `~/actions-runner-krnl/.env`. Restart the service after editing that file. When the pinned Rust version changes and the runner is idle, list its toolchains with `rustup toolchain list` and uninstall versions that queued releases no longer need with `rustup toolchain uninstall <old-toolchain>`. Set both runner home variables for these commands.
 
@@ -164,10 +164,13 @@ spctl --assess --type execute --verbose=4 "$app"
 exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
 /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
 lipo -archs "$app/Contents/MacOS/$exe"
+codesign -dvv "$app/Contents/MacOS/krnld" 2>&1 | grep '^Authority=Developer ID Application:'
+lipo -archs "$app/Contents/MacOS/krnld"
+"$app/Contents/MacOS/krnld" version
 open -na "$app" --args --db "$test_dir/krnl.db" --windows 2
 ```
 
-Expect Developer ID Application, valid staples, Gatekeeper acceptance, version `0.1.0` and `arm64` plus `x86_64`. Mark each item with the run ID and Mac/OS used.
+Expect Developer ID Application, valid staples, Gatekeeper acceptance, version `0.1.0` and `arm64` plus `x86_64`, for the app and for krnld beside it, which says `krnld 0.1.0`. Mark each item with the run ID and Mac/OS used.
 
 Quit the native instance before launching the Intel slice on Apple silicon with Rosetta.
 

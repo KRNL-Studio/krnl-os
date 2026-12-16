@@ -1,0 +1,45 @@
+name: Something is broken
+description: Report a bug in KRNL OS.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting this. For a security problem, please follow SECURITY.md instead of opening an issue.
+        Leave out keys, tokens, passwords and anything private from your workspace.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you saw instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      placeholder: |
+        1. Open ...
+        2. Choose ...
+        3. See ...
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where your home runs
+      options:
+        - The desktop app on macOS
+        - The desktop app on Linux
+        - My own server
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: On a Mac, KRNL OS → About KRNL OS. Otherwise the release you installed.
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or logs
+      description: Anything else that helps. Check logs for secrets first.

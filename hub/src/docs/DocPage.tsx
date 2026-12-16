@@ -53,7 +53,7 @@ import { errorText } from '@/lib/errors';
 import type { Crumb } from '@/components/ui/breadcrumb';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { DocProperties, type DocOwner } from './DocProperties';
-import { acknowledgeTitle, normalizeTitle, serverTitleChange, TITLE_SAVE_MS } from './saveState';
+import { acknowledgeTitle, blurSavesTitle, normalizeTitle, serverTitleChange, TITLE_SAVE_MS } from './saveState';
 import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
 import { composing } from '@/lib/keys';
@@ -252,7 +252,9 @@ function DocumentPage() {
               <DropdownMenu>
                 <Hint label="Page actions">
                   <DropdownMenuTrigger
-                    render={<Button variant="ghost" size="icon-sm" aria-label="Page actions" className="max-sm:size-11" />}
+                    render={
+                      <Button variant="ghost" size="icon-sm" aria-label="Page actions" className="max-sm:size-11" />
+                    }
                   >
                     <MoreHorizontal />
                   </DropdownMenuTrigger>
@@ -269,11 +271,14 @@ function DocumentPage() {
         <div className="relative flex-1">
           <Empty
             line="This page is archived"
-            action={canEdit ? { label: 'Restore', onClick: () => void restore() } : { label: 'Go to Knowledge', href: back }}
+            action={
+              canEdit ? { label: 'Restore', onClick: () => void restore() } : { label: 'Go to Knowledge', href: back }
+            }
           />
         </div>
         <DeleteForeverDialog
           target={{ kind: 'doc', id: doc._id }}
+          archived
           open={deleteOpen}
           onOpenChange={setDeleteOpen}
           onDeleted={() => navigate(back)}
@@ -448,7 +453,9 @@ function DocumentPage() {
             <DropdownMenu>
               <Hint label="Page actions">
                 <DropdownMenuTrigger
-                  render={<Button variant="ghost" size="icon-sm" aria-label="Page actions" className="max-sm:size-11" />}
+                  render={
+                    <Button variant="ghost" size="icon-sm" aria-label="Page actions" className="max-sm:size-11" />
+                  }
                 >
                   <MoreHorizontal />
                 </DropdownMenuTrigger>
@@ -471,7 +478,12 @@ function DocumentPage() {
                         ['serif', 'Serif', "'Source Serif 4 Variable', Georgia, serif"],
                       ] as const
                     ).map(([value, label, family]) => (
-                      <DropdownMenuRadioItem key={value} value={value} disabled={!canEdit} style={{ fontFamily: family }}>
+                      <DropdownMenuRadioItem
+                        key={value}
+                        value={value}
+                        disabled={!canEdit}
+                        style={{ fontFamily: family }}
+                      >
                         {label}
                       </DropdownMenuRadioItem>
                     ))}
@@ -511,7 +523,8 @@ function DocumentPage() {
       />
       <div className="flex min-w-0 flex-1 items-start">
         <div data-doc-font={doc.font ?? 'default'} className="min-w-0 flex-1 pt-6 pb-24 sm:pt-12 max-sm:pb-32">
-          <article className="mx-auto w-full max-w-[828px] min-w-0">
+          {/* The read column's 672 of text and BlockNote's 54 px gutter each side, where its drag handles sit (spec 2.7). */}
+          <article className="mx-auto w-full max-w-195 min-w-0">
             <h1 className="sr-only">{title || 'Untitled'}</h1>
             <label htmlFor="doc-title" className="sr-only">
               Title
@@ -528,7 +541,7 @@ function DocumentPage() {
                 clearTimeout(titleTimer.current);
                 titleTimer.current = setTimeout(() => saveTitle(), TITLE_SAVE_MS);
               }}
-              onBlur={() => saveTitle()}
+              onBlur={(e) => blurSavesTitle(e.relatedTarget) && saveTitle()}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !composing(e)) {
                   e.preventDefault();
@@ -536,27 +549,35 @@ function DocumentPage() {
                   document.querySelector<HTMLElement>('.bn-editor')?.focus();
                 }
               }}
-              className="type-display w-full bg-transparent px-4 leading-tight max-sm:text-2xl! font-(family-name:--doc-heading-font) placeholder:text-faint-foreground focus-visible:outline-none sm:px-[54px]"
+              className="type-display w-full bg-transparent px-4 leading-tight max-sm:text-2xl! font-(family-name:--doc-heading-font) placeholder:text-faint-foreground sm:px-[54px]"
             />
             {remoteTitle !== null && (
               <div
                 role="status"
                 className="mx-4 mt-2 flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-sm sm:mx-[54px]"
               >
-                <span className="min-w-0 flex-1 break-words">
-                  Someone else renamed it “{remoteTitle}”
-                </span>
+                <span className="min-w-0 flex-1 break-words">Someone else renamed it “{remoteTitle}”</span>
                 <Button
                   size="sm"
                   variant="secondary"
+                  data-take-title=""
                   onClick={() => {
                     setTitleText(remoteTitle);
                     setRemoteTitle(null);
+                    // Puts their title back if a browser saved the reader's on the way here (Safari gives no relatedTarget).
+                    saveTitle();
                   }}
                 >
                   Use new title
                 </Button>
-                <Button size="sm" variant="ghost" onClick={() => setRemoteTitle(null)}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setRemoteTitle(null);
+                    saveTitle();
+                  }}
+                >
                   Keep mine
                 </Button>
               </div>
@@ -603,7 +624,11 @@ function DocumentPage() {
             Revisions
           </Button>
           {canEdit && (
-            <Button variant="ghost" className="h-11 flex-col gap-0.5 px-3 text-xs" onClick={() => editorHandle.current?.focus()}>
+            <Button
+              variant="ghost"
+              className="h-11 flex-col gap-0.5 px-3 text-xs"
+              onClick={() => editorHandle.current?.focus()}
+            >
               <Pencil />
               Edit
             </Button>

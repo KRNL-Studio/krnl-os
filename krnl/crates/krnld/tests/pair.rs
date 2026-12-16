@@ -417,3 +417,44 @@ async fn a_core_that_moved_port_keeps_its_pairing_and_the_old_port_gets_nothing(
     let status = tokio::time::timeout(Duration::from_secs(40), serve.wait()).await.unwrap().unwrap();
     assert!(status.success(), "{status}");
 }
+
+/// A listener on 127.0.0.1 that answers every request with `answer` and counts the requests.
+async fn http_stub(answer: String) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = answer.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let _ = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
+                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (port, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_code_does_not_follow_a_redirect() {
+    let t = Temp::new();
+    let (elsewhere, seen) =
+        http_stub("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into()).await;
+    let (home, _) = http_stub(format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:{elsewhere}/api/pair\r\n\
+         content-length: 0\r\nconnection: close\r\n\r\n"
+    ))
+    .await;
+    let agent = t.script("stand-in", STAND_IN);
+    let agent_arg = format!("agent={}", agent.display());
+    let url = format!("http://127.0.0.1:{home}");
+    let (ok, _, err) = t.run(&["pair", &url, "SECRETCODE", "--agent", &agent_arg]).await;
+    assert!(!ok, "{err}");
+    assert!(err.contains("HTTP 307"), "{err}");
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "the code was sent on to the redirect");
+}

@@ -625,7 +625,7 @@ const answers: Record<string, (a: Any) => Any> = {
   }),
   'workspaces:mine': () => [
     { _id: 'ws1', name: 'KRNL', color: '#4f46e5', role: 'owner' },
-    { _id: 'ws2', name: 'Staffio', color: '#0e7490', role: 'member' },
+    { _id: 'ws2', name: 'Northwind', color: '#0e7490', role: 'member' },
   ],
   'workspaces:get': () => ({
     workspace,
@@ -637,6 +637,38 @@ const answers: Record<string, (a: Any) => Any> = {
   }),
   'members:list': () => [...members, ...databaseMemberRows],
   'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
+  // A project's own pages (Overview, Apps, Releases, Product docs, Dev mode) read these. Without them the preview
+  // answered null, and each of those pages crashed reading a field of the answer.
+  'members:ofProject': () =>
+    people.map((p) => ({ id: p._id, name: p.name, kind: p.kind, role: p.role, via: p.role === 'member' ? 'workspace' : 'admin' })),
+  'devmode:signing': () => false,
+  'devmode:sites': () => ({
+    sites: [{ _id: 'site1', name: 'ResumeGuru', origins: ['https://resumeguru.ai'], assigneeId: 'mclaude000', priority: 2 }],
+    canManage: true,
+  }),
+  'github:forProject': () => ({
+    configured: true,
+    canManage: true,
+    repos: [],
+    installations: [],
+    installed: false,
+    noRepository: false,
+    strays: [],
+  }),
+  'github:proposals': () => ({ canAccept: true, rows: [] }),
+  'whatChanged:status': () => ({ linked: false, products: [], canManage: true, role: 'publisher', provisioning: null }),
+  'whatsTrue:status': () => ({ product: null, canManage: true, available: true, provisioning: null }),
+  'workingRules:get': (a) => ({
+    text: a.projectId
+      ? 'Ship behind a flag until Maya signs off.\nEvery PR gets a before and after screenshot.'
+      : 'Plain British English in everything we write.\nNo force-pushes to a branch someone else is using.',
+    revision: 3,
+    updatedAt: NOW - 2 * day,
+    updatedBy: 'Rohit Goyal',
+    canEdit: true,
+  }),
+  'templates:list': () => [],
+  'uiPages:list': () => [],
   'inbox:list': (a) =>
     inbox
       .filter((i) => !!i.n.doneAt === !!a.done && (a.done || !asleep(i)))
@@ -945,17 +977,17 @@ const hRand = (() => {
 const HP: [string, number][] = [
   ['General', 44],
   ['ResumeGuru-Website', 29],
-  ['rohit_brain', 16],
-  ['marketing-os', 13],
+  ['notes', 16],
+  ['marketing-site', 13],
   ['krnl-studio', 10],
-  ['careerbubble', 6],
+  ['mobile-app', 6],
   ['krnl-os', 6],
-  ['rog-control', 3],
-  ['rohit-krnl-studio', 3],
-  ['staffio', 3],
+  ['home-server', 3],
+  ['studio-site', 3],
+  ['hiring-tool', 3],
   ['krnl', 2],
   ['atlas', 1],
-  ['smg-field-sales', 1],
+  ['field-sales', 1],
   ['after-dark', 1],
 ];
 const TOPICS = [

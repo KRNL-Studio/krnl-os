@@ -169,6 +169,8 @@ pub struct App {
     /// The MCP connection request a browser handed to the app's window (`mcp_handoff`), and the shell's way
     /// to show it there.
     pub(crate) mcp_handoff: mcp_handoff::Handoff,
+    /// The dev mode connection a browser handed to the app's window (`mcp_handoff::devmode`).
+    pub(crate) devmode_handoff: mcp_handoff::devmode::Handoff,
     /// How callers are told apart when the core is hosted (`install_remote_auth`); the launch token alone
     /// by default.
     pub remote_auth: remote_auth::RemoteAuth,
@@ -206,6 +208,8 @@ pub struct App {
     pub(crate) sockets: SocketLimits,
     /// A workspace moving in or out (moves.rs).
     pub(crate) moves: moves::Moves,
+    /// The address this core was at before its port moved, when it moved (`set_moved_from`).
+    moved_from: std::sync::OnceLock<String>,
 }
 
 /// The most realtime sockets a core holds open, and (on a hosted core) the most from one address.
@@ -302,6 +306,7 @@ impl App {
             outbound: Default::default(),
             mcp: Default::default(),
             mcp_handoff: Default::default(),
+            devmode_handoff: Default::default(),
             remote_auth: Default::default(),
             cors: Default::default(),
             allowed_hosts: Vec::new(),
@@ -321,6 +326,7 @@ impl App {
             shutdown: Default::default(),
             sockets: Default::default(),
             moves: Default::default(),
+            moved_from: Default::default(),
         };
         // A fence kept from before a restart is in force before anything else runs (hosted.rs).
         app.restore_fence();
@@ -437,6 +443,13 @@ impl App {
         self.mcp.serve_at(origin);
     }
 
+    /// The desktop found the port it used last taken and now listens at a new address, so the MCP connections
+    /// and device configs made at `origin` no longer reach it. `/api/config` says so, and the UI tells the
+    /// person to reconnect their clients (M10). Set once, before serving.
+    pub fn set_moved_from(&self, origin: &str) {
+        let _ = self.moved_from.set(origin.to_owned());
+    }
+
     /// Install a trusted OS verifier before sharing or serving this App. Headless Apps have none.
     /// This Rust-only boundary clears proof; no request or runtime setting can install a verifier.
     pub fn install_native_verifier(&mut self, verifier: impl native_auth::Verifier + 'static) {
@@ -481,13 +494,16 @@ impl App {
 
     /// Install the shell's way to show one of this core's pages, named by its relative URL, in the app's
     /// window, brought to the front; false when it cannot open the page. Install before sharing or serving this
-    /// App. An MCP connection request a browser opens is shown there (`mcp_handoff`); with none installed,
-    /// as in a core started by hand, the browser is told to open the request in the app.
+    /// App. An MCP connection request or a dev mode approval a browser opens is shown there (`mcp_handoff`);
+    /// with none installed, as in a core started by hand, the browser is told to open the request in the app.
     pub fn install_window_opener<F: std::future::Future<Output = bool> + Send + 'static>(
         &mut self,
         opener: impl Fn(String) -> F + Send + Sync + 'static,
     ) {
-        self.mcp_handoff.install(opener);
+        let opener = Arc::new(opener);
+        let shared = opener.clone();
+        self.mcp_handoff.install(move |path| shared(path));
+        self.devmode_handoff.install(move |path| opener(path));
     }
 }
 
@@ -568,13 +584,21 @@ async fn health(State(app): State<Arc<App>>, req: Request) -> Response {
         "version": env!("CARGO_PKG_VERSION"),
         "blobs": if app.blobs.get().is_some() { "s3" } else { "sqlite" },
     });
+    // TS: hub/server/handler.ts:242-243. A hosted core with a problem in its configuration is not ok, and says
+    // what to fix (functions/config_check.rs). A local core has nothing to check.
+    let mut status = StatusCode::OK;
     if deep {
-        value["config"] = json!([]);
+        let config = functions::config_check::problems(app.mode() == "hosted", &|name| app.outbound.env(name));
+        if !config.is_empty() {
+            value["ok"] = json!(false);
+            status = StatusCode::SERVICE_UNAVAILABLE;
+        }
+        value["config"] = json!(config);
     }
     if SERVES_TEST_PEOPLE {
         value["people"] = json!(true);
     }
-    json_answer(StatusCode::OK, value)
+    json_answer(status, value)
 }
 
 /// A request naming a person this build cannot answer as.
@@ -732,24 +756,33 @@ async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let https = app.remote_auth.is_remote()
         && headers.get("x-forwarded-proto").and_then(|h| h.to_str().ok()).is_some_and(|p| p.trim() == "https");
     let scheme = if https { "https" } else { "http" };
-    json_answer(StatusCode::OK, json!({ "realtime": { "url": format!("{scheme}://{host}"), "key": "local" } }))
+    let mut body = json!({ "realtime": { "url": format!("{scheme}://{host}"), "key": "local" } });
+    // Only a desktop core whose port moved says so (`set_moved_from`); every other answer is today's.
+    if let Some(from) = app.moved_from.get() {
+        body["movedFrom"] = json!(from);
+    }
+    json_answer(StatusCode::OK, body)
 }
 
 /// The realtime socket. A pass, not the launch token, says what it may hear, so an agent kit with a
 /// pass for its key's workspace (`realtime_token`) listens here as the UI does.
-/// Upgrades are bounded: at most `MAX_SOCKETS` open, and on a hosted core `MAX_SOCKETS_PER_ADDRESS` from
-/// one address and none past `SOCKET_AUTH_DEADLINE` without a good pass. None are taken once the core is
-/// shutting down.
+/// Upgrades are bounded: at most `MAX_SOCKETS` open, each message at most `realtime::MAX_MESSAGE`, and on a
+/// hosted core `MAX_SOCKETS_PER_ADDRESS` from one address and none past `SOCKET_AUTH_DEADLINE` without a
+/// good pass. None are taken once the core is shutting down.
 async fn websocket(
     State(app): State<Arc<App>>,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     RawQuery(query): RawQuery,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     if app.shutdown.is_set() {
         return json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "stopping" }));
     }
     let hosted = app.remote_auth.is_remote();
+    if !hosted && !local_socket_origin(app.port.get().copied().unwrap_or(0), &headers) {
+        return json_answer(StatusCode::FORBIDDEN, json!({ "error": "wrong_origin" }));
+    }
     let addr = peer.map(|p| p.0 .0.ip());
     let Some(slot) = app.sockets.take(addr, hosted) else {
         let mut res = json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "too_many_sockets" }));
@@ -758,11 +791,31 @@ async fn websocket(
     };
     let vsn = realtime::Vsn::of_query(query.as_deref());
     let deadline = hosted.then(|| app.sockets.auth_deadline());
+    // Clients only send passes, heartbeats and small presence beats. Without a cap the library
+    // takes a 64 MiB message, which is then parsed whole, before any pass is checked.
+    let ws = ws.max_message_size(realtime::MAX_MESSAGE).max_frame_size(realtime::MAX_MESSAGE);
     ws.on_upgrade(move |socket| async move {
         // The place taken above is held for the socket's life (an upgrade that fails gives it back).
         let _slot = slot;
         realtime::socket_until(app.clone(), socket, vsn, deadline).await
     })
+}
+
+/// Whether a socket opened on a core for one person comes from the app itself. A browser sends any page's
+/// own origin with a websocket upgrade, and the upgrade is not held back by CORS, so without this any site
+/// the person visits could hold this core's sockets open (and take every place `MAX_SOCKETS` allows). The
+/// desktop window is always `http://127.0.0.1:{port}` (or `localhost`, which the Host check also takes);
+/// krnld, the agent kit and other programs send no `Origin` at all. Anything else, `null` (an opaque
+/// sandbox frame) and a repeated `Origin` are refused.
+fn local_socket_origin(port: u16, headers: &HeaderMap) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    match (origins.next(), origins.next()) {
+        (None, _) => true,
+        (Some(origin), None) => origin
+            .to_str()
+            .is_ok_and(|o| o == format!("http://127.0.0.1:{port}") || o == format!("http://localhost:{port}")),
+        _ => false,
+    }
 }
 
 async fn rest_broadcast(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -1015,18 +1068,21 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
 /// answered there, since a redirect would drop their `Authorization` header (docs/go-live.md, "Domains").
 const OLD_HOST: &str = "atlas.krnl.studio";
 const NEW_ORIGIN: &str = "https://os.krnl.studio";
+/// Only ever a redirect to `NEW_ORIGIN`, of every path (a Vercel domain redirect, docs/go-live.md "Domains").
+const WWW_HOST: &str = "www.os.krnl.studio";
 
 // TS: hub/vercel.json:11-17, `/((?!api/|agent/|canvas/|assets/|connect/|callback|\.well-known/).*)` on the
-// old host, permanently (308), with the query kept.
+// old host, permanently (308), with the query kept. Every path on the www host, as Vercel redirects it.
 fn old_host_redirect(name: &str, uri: &Uri) -> Option<Response> {
-    if !name.eq_ignore_ascii_case(OLD_HOST) {
+    let www = name.eq_ignore_ascii_case(WWW_HOST);
+    if !www && !name.eq_ignore_ascii_case(OLD_HOST) {
         return None;
     }
     let rest = uri.path().strip_prefix('/').unwrap_or(uri.path());
     // Also kept here, unlike legacy: the realtime socket `/api/config` points devices at, and the health
     // probe the desktop runs before it trusts a remote home. Both answer the old host directly.
     let kept = ["api/", "agent/", "canvas/", "assets/", "connect/", "callback", ".well-known/", "realtime/"];
-    if rest == "healthz" || kept.iter().any(|p| rest.starts_with(p)) {
+    if !www && (rest == "healthz" || kept.iter().any(|p| rest.starts_with(p))) {
         return None;
     }
     let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
@@ -1244,6 +1300,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(pair::router())
         .merge(agent_kit::router())
         .merge(mcp_handoff::router())
+        .merge(mcp_handoff::devmode::router())
         .merge(side_by_side::router())
         .merge(functions::whats_true::events::router())
         .merge(functions::github_http::router())
@@ -1756,6 +1813,54 @@ mod tests {
         }
     }
 
+    // TS: hub/server/handler.ts:242-243. A hosted core's deep check lists what is wrong with its configuration,
+    // and is not ok until it is fixed (functions/config_check.rs has the problems themselves).
+    #[tokio::test]
+    async fn hosted_deep_health_lists_configuration_problems() {
+        use tower::ServiceExt;
+        let (_dir, mut hosted) = app("deep-health-hosted");
+        let tokens = json!([{ "token": "t".repeat(40), "id": "ada", "name": "Ada", "admin": true }]).to_string();
+        hosted.install_remote_auth(remote_auth::RemoteAuth::tokens(&tokens, None).unwrap());
+        let hosted = Arc::new(hosted);
+        let routes = router(hosted.clone());
+        let ask = || {
+            let req = Request::builder()
+                .uri("/api/health?deep=1")
+                .header(header::HOST, "127.0.0.1:0")
+                .header(header::AUTHORIZATION, "Bearer test-cron")
+                .body(Body::empty())
+                .unwrap();
+            let routes = routes.clone();
+            async move {
+                let res = routes.oneshot(req).await.unwrap();
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        hosted.outbound.set_env(&[("CRON_SECRET", "test-cron"), ("ATLAS_PUBLIC_URL", "http://os.krnl.studio")]);
+        let (status, value) = ask().await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["database"], "ok");
+        let config: Vec<String> = serde_json::from_value(value["config"].clone()).unwrap();
+        assert_eq!(config.len(), 2, "{config:?}");
+        assert!(config[0].starts_with("ATLAS_PUBLIC_URL must be an https address"));
+        assert!(config[1].starts_with("ATLAS_DEVMODE_KEYS is not set"));
+
+        let keys = functions::config_check::tests_key_set();
+        hosted.outbound.set_env(&[
+            ("CRON_SECRET", "test-cron"),
+            ("ATLAS_PUBLIC_URL", "https://os.krnl.studio"),
+            ("ATLAS_DEVMODE_KEYS", &keys),
+        ]);
+        let (status, value) = ask().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["config"], json!([]));
+    }
+
     #[tokio::test]
     async fn unauthenticated_deep_health_is_forbidden() {
         use tower::ServiceExt;
@@ -1924,6 +2029,42 @@ mod tests {
             assert_eq!(send(&app, "HEAD", path, &[]).await, (405, String::new()), "{path}");
         }
         assert_eq!(send(&app, "HEAD", "/api/rewritten?__path=missing-asset", &[]).await, (404, String::new()));
+    }
+
+    /// The status a websocket upgrade is answered with, sending `origins` as its `Origin` headers.
+    async fn upgrade_status(port: u16, origins: &[&str]) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let origin: String = origins.iter().map(|o| format!("Origin: {o}\r\n")).collect();
+        let request = format!(
+            "GET /realtime/v1/websocket?apikey=local&vsn=2.0.0 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).await.unwrap();
+        std::str::from_utf8(&head[9..12]).unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_local_socket_is_opened_only_by_the_app_or_a_program() {
+        let app = served("socket-origin").await;
+        let port = app.port;
+        let own = format!("http://127.0.0.1:{port}");
+        let named = format!("http://localhost:{port}");
+        assert_eq!(upgrade_status(port, &[]).await, 101);
+        assert_eq!(upgrade_status(port, &[&own]).await, 101);
+        assert_eq!(upgrade_status(port, &[&named]).await, 101);
+        let other_port = format!("http://127.0.0.1:{}", port.wrapping_add(1));
+        for origins in [
+            &["https://evil.example"][..],
+            &["null"],
+            &[&other_port],
+            &["https://127.0.0.1"],
+            &[&own, "https://evil.example"],
+            &[&own, &own],
+        ] {
+            assert_eq!(upgrade_status(port, origins).await, 403, "{origins:?}");
+        }
     }
 
     #[cfg(not(feature = "test-identities"))]

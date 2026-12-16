@@ -1,3 +1,4 @@
+import json
 import re
 import runpy
 import subprocess
@@ -16,6 +17,13 @@ SMOKE = "krnl-smoke"
 CORE_WORKFLOWS = {"krnl-ci", SMOKE}
 SCOPED = [HUB, *sorted(CORE_WORKFLOWS), DESKTOP, RUNNER]
 WILDCARDS = {"**/": r"(?:.*/)?", "**": r".*", "*": r"[^/]*"}
+# Self-hosted jobs skip pull requests from forks (check-runner-cost.py).
+SAME_REPO = "github.event.pull_request.head.repo.full_name == github.repository"
+PR_ONLY = f"github.event_name == 'pull_request' && {SAME_REPO}"
+
+
+def guarded(condition):
+    return f"(github.event_name != 'pull_request' || {SAME_REPO}) && ({condition})"
 
 
 def read_workflow(name):
@@ -64,7 +72,7 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
         self.assertEqual(jobs["linux-pr"]["steps"], linux_steps)
         self.assertEqual(jobs["linux-pr"]["needs"], "ui-pr")
         for job in ("ui-pr", "linux-pr", "update-linux-pr"):
-            self.assertEqual(jobs[job]["if"], "github.event_name == 'pull_request'")
+            self.assertEqual(jobs[job]["if"], PR_ONLY)
             self.assertNotIn("permissions", jobs[job])
         self.assertEqual(jobs["update-linux-pr"]["needs"], "linux-pr")
         self.assertEqual(jobs["update-linux-pr"]["steps"], jobs["update-linux"]["steps"])
@@ -127,7 +135,8 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
                 self.assertIn("github.event_name == 'workflow_dispatch'", jobs[job]["if"])
                 self.assertIn("startsWith(github.ref, 'refs/tags/krnld-v')", jobs[job]["if"])
                 self.assertNotIn("pull_request", jobs[job]["if"])
-        self.assertNotIn("pull_request", jobs["release-files"].get("if", ""))
+        # It runs for pull requests too, except a fork's.
+        self.assertEqual(jobs["release-files"]["if"], guarded("!github.event.deleted"))
         self.assertIn("check", jobs["publish"]["needs"])
         matrix = jobs["check"]["strategy"]["matrix"]["include"]
         x86 = "x86_64-unknown-linux-gnu"
@@ -295,11 +304,34 @@ class WorkflowScopeTests(unittest.TestCase):
             with self.subTest(suite=suite):
                 job = jobs[f"test-{suite}"]
                 self.assertEqual(job["runs-on"], "boat")
-                self.assertEqual(job["if"], f"needs.changes.outputs.{suite} == 'true'")
+                self.assertEqual(job["if"], guarded(f"needs.changes.outputs.{suite} == 'true'"))
                 commands = [step.get("run", "") for step in job["steps"]]
                 self.assertTrue(any(f"--project={suite}" in command for command in commands))
-                self.assertEqual(any("postgres.sh start" in command for command in commands), suite == "legacy")
+                tests = next(i for i, command in enumerate(commands) if f"--project={suite}" in command)
+                postgres = [i for i, command in enumerate(commands) if "postgres.sh start" in command]
+                self.assertEqual(len(postgres), 1)
+                # The app's unit tests run before any database exists, so none can come to need one.
+                # Only the screen tests after them use the Postgres this job starts.
+                if suite == "app":
+                    self.assertGreater(postgres[0], tests)
+                else:
+                    self.assertLess(postgres[0], tests)
         self.assertEqual(jobs["test-legacy"]["strategy"]["matrix"]["shard"], ["1", "2"])
+
+    def test_hub_screen_tests_ride_on_the_app_job(self):
+        # The screen tests add no Boat VM start: they run in test-app, after its unit tests, and stop
+        # their Postgres whatever happens.
+        jobs = read_workflow(HUB)["jobs"]
+        self.assertFalse(any("test:screens" in step.get("run", "") for name, job in jobs.items() if name != "test-app" for step in job.get("steps", [])))
+        steps = jobs["test-app"]["steps"]
+        commands = [step.get("run", "") for step in steps]
+        units = next(i for i, command in enumerate(commands) if "--project=app" in command)
+        screens = next(i for i, command in enumerate(commands) if "npm run test:screens" in command)
+        stop = next(i for i, command in enumerate(commands) if "postgres.sh stop" in command)
+        self.assertLess(units, screens)
+        self.assertLess(screens, stop)
+        self.assertTrue(steps[stop]["if"].startswith("always()"))
+        self.assertIn("--only-shell chromium", "".join(commands))
 
     def test_hub_app_tests_cannot_skip_the_scope_tests(self):
         job = read_workflow(HUB)["jobs"]["test-app"]
@@ -308,6 +340,18 @@ class WorkflowScopeTests(unittest.TestCase):
         setup = next(i for i, step in enumerate(steps) if "user-scopes.sh" in step.get("run", ""))
         tests = next(i for i, step in enumerate(steps) if "--project=app" in step.get("run", ""))
         self.assertLess(setup, tests)
+
+    def test_fork_checks_have_no_write_token_and_run_the_package_and_policy_checks(self):
+        workflow = read_workflow("fork-pr")
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        job = workflow["jobs"]["checks"]
+        self.assertEqual(job["steps"][0]["with"]["persist-credentials"], "false")
+        commands = "\n".join(step.get("run", "") for step in job["steps"])
+        self.assertIn("python3 -B .github/ci/check-runner-cost.py", commands)
+        self.assertIn("test_runner_cost.py", commands)
+        folders = [step.get("working-directory") for step in job["steps"] if "npm run check" in step.get("run", "")]
+        self.assertEqual(sorted(folders), ["packages/connectors", "packages/devmode"])
+        self.assertNotIn("secrets.", json.dumps(workflow))
 
     def test_smoke_keychain_fallback_runs_where_systemd_is_new_enough(self):
         jobs = read_workflow(SMOKE)["jobs"]
@@ -419,6 +463,85 @@ class CloudImageWorkflowTests(unittest.TestCase):
         for path in ("krnl/Cargo.lock", "krnl/rust-toolchain.toml", "krnl/crates/krnl-cloud/src/lib.rs"):
             with self.subTest(path=path):
                 self.assertTrue(matches_paths(path, patterns))
+
+
+class CloudCorePublishWorkflowTests(unittest.TestCase):
+    NAME = "krnl-cloud-core-publish"
+
+    def setUp(self):
+        self.text = (WORKFLOWS / f"{self.NAME}.yml").read_text()
+        self.workflow = read_workflow(self.NAME)
+        self.job = self.workflow["jobs"]["publish"]
+        self.steps = self.job["steps"]
+
+    def test_runs_only_by_hand_from_main(self):
+        self.assertEqual(self.workflow["on"], {"workflow_dispatch": ""})
+        self.assertEqual(self.job["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(self.workflow["concurrency"]["cancel-in-progress"], "false")
+
+    def test_pushes_the_core_image_to_fly_and_deploys_nothing(self):
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertNotIn("permissions", self.job)
+        self.assertEqual(self.job["runs-on"], ["self-hosted", "linux", "x64", "krnl-2604"])
+        self.assertEqual(self.job["environment"], "krnl-cloud-core")
+        self.assertEqual(self.job["env"]["REPOSITORY"], "registry.fly.io/krnl-cloud-core")
+        commands = "\n".join(step.get("run", "") for step in self.steps)
+        self.assertIn("--file krnl/Dockerfile.serve", commands)
+        self.assertIn("--push", commands)
+        self.assertNotIn("Dockerfile.cloud", commands)
+        deploy = re.compile(r"(^|[\s;&|(])(fly|flyctl)\s|\bdocker\s+(run|push)\b|\b(curl|wget)\b", re.MULTILINE)
+        self.assertIsNone(deploy.search(commands))
+        for step in self.steps:
+            self.assertNotIn("superfly", step.get("uses", ""))
+
+    def test_the_token_reaches_only_the_check_and_the_push(self):
+        self.assertEqual(re.findall(r"secrets\.[A-Z_]+", self.text), ["secrets.FLY_API_TOKEN"] * 2)
+        with_token = [step["name"] for step in self.steps if "FLY_API_TOKEN" in step.get("env", {})]
+        self.assertEqual(with_token, ["Check the token is set", "Build the image and push it"])
+        # A job that holds the token runs only actions pinned to a commit, never a tag that can move.
+        for step in self.steps:
+            if "uses" in step:
+                self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+        checkout_index = next(i for i, step in enumerate(self.steps) if step.get("uses", "").startswith("actions/checkout@"))
+        self.assertLess(
+            [step.get("name") for step in self.steps].index("Check the token is set"),
+            checkout_index,
+        )
+        self.assertEqual(self.steps[checkout_index]["with"]["persist-credentials"], "false")
+        push = next(step for step in self.steps if step.get("name") == "Build the image and push it")["run"]
+        self.assertIn("--password-stdin", push)
+        self.assertNotRegex(push, r"--password[ =]|-p ")
+        self.assertNotRegex(push, r"echo[^\n]*FLY_API_TOKEN")
+        sign_out = self.steps[-1]
+        self.assertEqual(sign_out["if"], "always()")
+        self.assertIn("docker logout registry.fly.io", sign_out["run"])
+        self.assertIn('rm -rf "$RUNNER_TEMP/docker-config"', sign_out["run"])
+
+    def test_records_a_checked_digest_reference(self):
+        record = next(step for step in self.steps if step.get("name") == "Record the digest")["run"]
+        self.assertIn('[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]', record)
+        self.assertIn('reference="$REPOSITORY@$digest"', record)
+        self.assertIn('imagetools inspect "$reference"', record)
+        self.assertIn("KRNL_CLOUD_FLY_IMAGE_DIGEST", record)
+
+    def test_the_digest_check_rejects_anything_but_one_sha256(self):
+        record = next(step for step in self.steps if step.get("name") == "Record the digest")["run"]
+        check = next(line.strip() for line in record.splitlines() if line.lstrip().startswith('[[ "$digest"'))
+        good = "sha256:" + "a1" * 32
+        for digest, accepted in {
+            good: True,
+            good + "0": False,
+            "sha256:" + "A1" * 32: False,
+            "sha256:" + "g1" * 32: False,
+            good + "\nsha256:" + "b2" * 32: False,
+            "": False,
+        }.items():
+            with self.subTest(digest=digest):
+                result = subprocess.run(
+                    ["bash", "-c", check], env={"digest": digest, "PATH": "/usr/bin:/bin"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
 
 if __name__ == "__main__":

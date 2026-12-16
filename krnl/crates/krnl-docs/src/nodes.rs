@@ -227,7 +227,9 @@ fn span(cell: &Value, name: &str) -> PmResult<usize> {
 /// Each grid cell's `(row, col)` in the table's rows, or `None` where no cell covers it.
 type Grid = Vec<Vec<Option<(usize, usize)>>>;
 
-fn occupancy_grid(rows: &[Vec<Value>]) -> PmResult<Grid> {
+/// The grid, and the grid column each relative cell starts at (as getAbsoluteTableCells finds it:
+/// the first grid cell it covers, row by row, is the top left of its span).
+fn occupancy_grid(rows: &[Vec<Value>]) -> PmResult<(Grid, Vec<Vec<usize>>)> {
     let height = rows.len();
     let mut width = 0;
     for row in rows {
@@ -237,7 +239,11 @@ fn occupancy_grid(rows: &[Vec<Value>]) -> PmResult<Grid> {
         }
         width = width.max(w);
     }
+    if width as u64 > crate::document::MAX_TABLE_COLUMNS {
+        return fail("Invalid table cell span");
+    }
     let mut grid: Vec<Vec<Option<(usize, usize)>>> = vec![vec![None; width]; height];
+    let mut starts: Vec<Vec<usize>> = rows.iter().map(|cells| Vec::with_capacity(cells.len())).collect();
     for (row, cells) in rows.iter().enumerate() {
         for (col, raw) in cells.iter().enumerate() {
             // mapTableCell gives every cell props, so a partial cell's own spans count here.
@@ -264,6 +270,7 @@ fn occupancy_grid(rows: &[Vec<Value>]) -> PmResult<Grid> {
             let Some((start_row, start_col)) = start else {
                 return fail("Unable to create occupancy grid for table, no more available cells");
             };
+            starts[row].push(start_col);
             for i in start_row..start_row + rowspan {
                 let Some(grid_row) = grid.get_mut(i) else {
                     return fail("Cannot read properties of undefined");
@@ -282,19 +289,18 @@ fn occupancy_grid(rows: &[Vec<Value>]) -> PmResult<Grid> {
             }
         }
     }
-    Ok(grid)
+    Ok((grid, starts))
 }
 
-/// TS: tables.ts getAbsoluteTableCells: the grid column of a relative cell.
-fn absolute_col(grid: &[Vec<Option<(usize, usize)>>], row: usize, col: usize) -> PmResult<usize> {
-    for grid_row in grid {
-        for (c, cell) in grid_row.iter().enumerate() {
-            if *cell == Some((row, col)) {
-                return Ok(c);
-            }
-        }
+/// TS: tables.ts getAbsoluteTableCells: the grid column of a relative cell. Read from where the
+/// grid placed it, rather than by scanning the whole grid for each cell.
+fn absolute_col(starts: &[Vec<usize>], row: usize, col: usize) -> PmResult<usize> {
+    match starts.get(row).and_then(|r| r.get(col)) {
+        Some(&c) => Ok(c),
+        None => fail(format!(
+            "Unable to resolve relative table cell indices for table, cell at {row},{col} is not occupied"
+        )),
     }
-    fail(format!("Unable to resolve relative table cell indices for table, cell at {row},{col} is not occupied"))
 }
 
 /// TS: blockToNode.ts tableContentToNodes.
@@ -305,13 +311,13 @@ pub fn table_content_to_nodes(table: &Value) -> PmResult<Vec<Node>> {
     let Some(Value::Array(row_values)) = table.get("rows") else { return fail("Invalid table rows") };
     let rows: Vec<Vec<Value>> =
         row_values.iter().map(|r| r.get("cells").and_then(Value::as_array).cloned().unwrap_or_default()).collect();
-    let grid = occupancy_grid(&rows)?;
+    let (_, starts) = occupancy_grid(&rows)?;
     let width_at = |i: usize| widths.get(i).cloned().unwrap_or(Value::Null);
     let mut row_nodes = Vec::new();
     for (row_index, cells) in rows.iter().enumerate() {
         let mut column_nodes = Vec::new();
         for (cell_index, cell) in cells.iter().enumerate() {
-            let abs = absolute_col(&grid, row_index, cell_index)?;
+            let abs = absolute_col(&starts, row_index, cell_index)?;
             let mut colwidth = if truthy(widths.get(abs)) { Value::Array(vec![width_at(abs)]) } else { Value::Null };
             let mut content: Vec<Node> = Vec::new();
             if !truthy(Some(cell)) {

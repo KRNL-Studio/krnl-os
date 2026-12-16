@@ -1,5 +1,5 @@
 -- One-time setup of Atlas in a Supabase project (run as `postgres`). Applied to the
--- KRNL OS project (Mumbai, jrlkifrwgcabqyfnwwvf) on 2026-10-05.
+-- KRNL OS project (Mumbai, <supabase-project-ref>; see docs/go-live.md) on 2026-10-05.
 --
 -- Atlas connects as atlas_app, which owns schema `atlas` and nothing else: it cannot
 -- read or write any other schema in the project. Its tables and indexes are created by

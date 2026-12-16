@@ -22,8 +22,12 @@ vi.mock('../src/backend/react', () => ({
     if (/acceptTerms/.test(name)) return acceptTerms;
     return create;
   },
-  useConvex: () => ({}),
+  useConvex: () => backend.client,
 }));
+/** The backend's client. Its `attachments:limits` answer says whether it is the core, which can take an import. */
+const backend = vi.hoisted(() => ({ client: {} as { query?: (name: string) => Promise<unknown>; transport?: { remote: boolean } } }));
+const LEGACY = () => Promise.reject(new Error('Could not find public function for attachments:limits'));
+const CORE = () => Promise.resolve({ maxBytes: 1, filesAtOnce: 1 });
 const signOut = vi.fn();
 vi.mock('../src/auth', () => ({ useAuth: () => ({ signOut, user: null }) }));
 // The texture paints on a canvas, which happy-dom does not draw: the field's own tests cover it.
@@ -42,6 +46,7 @@ let host: HTMLDivElement;
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  backend.client = { query: LEGACY };
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
 });
@@ -102,6 +107,30 @@ describe('first run', () => {
     expect(text()).not.toMatch(/room/i);
   });
 
+  test('offers the import only where the server can take it', async () => {
+    const again = async () => {
+      await act(() => root.unmount());
+      root = createRoot(host);
+      await render(h(Welcome));
+      await act(async () => {});
+    };
+    // The legacy hosted backend has no attachments:limits and no import route.
+    const query = vi.fn(LEGACY);
+    backend.client = { query };
+    await render(h(Welcome));
+    await act(async () => {});
+    expect(query).toHaveBeenCalledWith('attachments:limits', {});
+    expect(text()).not.toContain('Import a workspace export');
+    // The core has both.
+    backend.client = { query: CORE };
+    await again();
+    expect(text()).toContain('Import a workspace export');
+    // A remote home in the desktop app is a core, but the app cannot send it an import.
+    backend.client = { query: CORE, transport: { remote: true } };
+    await again();
+    expect(text()).not.toContain('Import a workspace export');
+  });
+
   test('hosted offers an invite code as a quiet link; local never does', async () => {
     await render(h(Welcome));
     expect(text()).toContain('Have an invite code?');
@@ -109,6 +138,15 @@ describe('first run', () => {
     root = createRoot(host);
     await render(h(Welcome), 'local');
     expect(text()).not.toMatch(/invite/i);
+  });
+
+  test('offers servers and KRNL Cloud only in the desktop app (src/homes/__tests__/cloud.test.tsx has those)', async () => {
+    for (const where of ['hosted', 'local'] as const) {
+      await render(h(Welcome), where);
+      expect(text()).not.toMatch(/Connect to a server|KRNL Cloud/);
+      await act(() => root.unmount());
+      root = createRoot(host);
+    }
   });
 });
 
@@ -143,6 +181,19 @@ describe('join with a code', () => {
     expect(host.querySelector('h1')?.textContent).toBe('Join with a code');
     expect(host.querySelector('#room-code-error')?.textContent).toBe('That code does not open anything.');
     expect(text()).not.toMatch(/room/i);
+  });
+
+  test('a refused code puts focus back in the code field', async () => {
+    // A browser takes focus from a field while it is disabled, as it is during the join.
+    enter.mockImplementationOnce(async () => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      return { ok: false, error: 'That code does not open anything.' };
+    });
+    await render(h(Routes, null, h(Route, { path: '/join/:code?', element: h(Join) })), 'hosted', '/join/abcd-1234');
+    expect(host.querySelector('#room-code-error')?.textContent).toBe('That code does not open anything.');
+    const input = host.querySelector<HTMLInputElement>('#room-code')!;
+    expect(input.disabled).toBe(false);
+    expect(document.activeElement).toBe(input);
   });
 
   test('a short code says how long a code is, in invite words', async () => {

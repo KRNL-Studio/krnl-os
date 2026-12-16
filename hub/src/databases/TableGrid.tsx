@@ -44,6 +44,7 @@ import {
   type ViewResult,
 } from '../../shared/databases';
 import { composing } from '@/lib/keys';
+import { toastError } from '@/lib/errors';
 
 /** Text width in the grid's font. The canvas painter and this measure use the same font, so a title wraps the same way in both. */
 function measureIn(font: string): TextMeasure {
@@ -454,7 +455,7 @@ export function TableGrid({
                 databaseId,
                 rowId: current._id as Id<'databaseRows'>,
                 parentId: rows[end.row - 1]._id as Id<'databaseRows'>,
-              }).catch((e) => toast.error((e as Error).message));
+              }).catch(toastError);
               return;
             }
             const next = { ...end };

@@ -9,15 +9,17 @@ every time an agent starts, live. MCP clients are listed on Connections (`/w/<ws
   nothing is connected, when the header shows no actions).
 - `agents-new` makes a named agent ("New agent").
 - `agents-run` starts a run ("Start a run"; disabled with no device).
-- `agents-mcp` is Connections: "Copy server URL" in its header, one row per MCP client, Revoke in the row menu.
+- `agents-mcp` is Connections: "Copy server URL" and "Connect a client" in its header, one row per MCP client,
+  Revoke in the row menu. "Connect a client" (also the Empty's action) is a dialog with a segmented choice of
+  Claude Code, Codex and Other apps, each with its command (`Claude Code command`, `Codex command`, `server URL`).
 - `agents-archive` puts an agent away and brings it back (KOB-3). Owners and admins only: each row
   has the menu "Actions for <name>" with "Archive"; the toast has "Undo". Archived agents are under the
   collapsible group "Archived" in the Agents list, each with "Restore" on its row.
 - `agents-ask-again` lists the agents this browser no longer asks about before a run (KOB-66), under the
   collapsible group "Started without asking", each with "Ask again" on its row. The list is local storage
   (`atlas.runConfirm.skip`), so it is per browser, and it is hidden when empty.
-- `agents-push` sets who can message the owner's running Claude Code sessions (KOB-15). Under a device,
-  "Who can start runs: <device>" opens the form; each other person has a checkbox "<name> can message your
+- `agents-push` sets who can message the owner's running Claude Code sessions (KOB-15). In Settings > Devices,
+  the device row's menu "Who can start runs" (or opening the row) opens the form; each other person has a checkbox "<name> can message your
   running sessions on <device>", saved by "Save run limits" and read back as `settings.push` from
   `runLimits:devices`. It needs a device key and a second person (`as-person.mts`, as in `journeys/leave.mjs`).
 - `agents-levels` sets how far each allowed person's runs reach on a device (KOB-11). In the same form,
@@ -27,14 +29,16 @@ every time an agent starts, live. MCP clients are listed on Connections (`/w/<ws
   the `combobox`, then the `option` by its label. Read back as `settings.levels`
   from `runLimits:devices`, which also lists the device's `agents` for its owner.
 - `agents-projects` asks a device's owner for a projects folder (KOB-11). When the runner polls with
-  `projects: false`, the device row says "No projects folder, so every run here works in an empty folder of
-  its own." and shows the `--projects <folder>` command; a poll with `projects: true` takes it away.
+  `projects: false`, the device's row in Settings > Devices says "No projects folder", ahead of its agents'
+  names; a poll with `projects: true` takes it away. No command for the Node kit's runner is offered.
 - `agents-idle` folds agents not about for 7 days under the collapsible group "Idle for a week". A named agent is
   about when the device agent it runs as is.
 
 ## How to get to it (user POV)
 
-- Sidebar "Agents". Devices are also under Settings, "Devices".
+- Sidebar "Agents". Devices are under Settings, "Devices", and only there (spec 7): each row carries its kit,
+  Update, and "Who can start runs". A new workspace API key ("New key") shows the MCP address, the
+  `Authorization: Bearer` header and the Claude Code and Codex commands that carry it.
 
 ## Driving it with atlas-verify
 
@@ -42,7 +46,7 @@ Preconditions: `doctor` is healthy; route `agents`.
 
 - **Open.** `page.goto(url(state.routes.agents))`, `settle()`. With nothing connected the page is one
   line, "No devices connected", and "Connect a device". With content, regions `Waiting on you`, `Running`,
-  `Queue`, `Recent`, `Agents`, `Your sessions`, `Devices` and `Held runs`, each only with items. A run row
+  `Queue`, `Recent`, `Agents`, `Your sessions` and `Held runs`, each only with items. A run row
   opens its details dialog (`?run=<id>`); live rows have a checkbox that takes the glyph's place on hover.
 - **MCP URL.** On Connections, the header's "Copy server URL" copies `<instance url>/api/mcp`.
 - **Proof.** `shot agents`.

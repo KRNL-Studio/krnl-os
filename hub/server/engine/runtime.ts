@@ -20,6 +20,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { actionGeneric, getFunctionAddress, httpActionGeneric, makeFunctionReference, mutationGeneric, queryGeneric } from 'convex/server';
 import { compareValues, ConvexError, convexToJson, jsonToConvex, type JSONValue, type Value } from 'convex/values';
+import { frozenError, keepsWriting, stillWriting, writableWhileFrozen, writeRefused, writesFrozen } from '../freeze';
 import type { Sql, TransactionSql } from 'postgres';
 import { newId, tableNumberOf } from './ids';
 import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry';
@@ -281,6 +282,9 @@ async function noteRangeRead(e: Exec, t: TableInfo, eqs: Map<string, Value | und
  *  workspace alone, so no one learns what changes in workspaces they are not in. (A read is noted
  *  as global only when it found nothing and named no workspace, user or document in one.) */
 async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | null)[]) {
+  // Every write passes here inside its transaction. Frozen for the move, a mutation that may still write
+  // (server/freeze.ts) writes only the tables no export carries; anything else rolls it back.
+  if (writesFrozen() && !writableWhileFrozen(t.component, t.name)) throw frozenError();
   if (silent(t)) return;
   if (t.key === 'boards' && quietBoardWrite(docs[0], docs[1])) return;
   if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId', 'storedComputed'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
@@ -552,6 +556,8 @@ export async function insertDocuments(table: string, documents: Record<string, a
   const e = current();
   const tx = needTx(e);
   const t = tableFor(e.component, table);
+  // Not every batch passes noteWrite (databaseChanges below), so the freeze is checked here too.
+  if (writesFrozen() && !writableWhileFrozen(t.component, t.name)) throw frozenError();
   if (documents.length > 50_000) throw new Error('Batch is too large');
   const mark = databaseProfiler(`insert.${table}`);
   const common: Record<string, any> = {};
@@ -1168,6 +1174,8 @@ const SERIALIZABLE_WRITE = 'isolation level serializable read write';
 const EXACT_FLOATS = 'set local extra_float_digits = 3';
 
 function transact<T>(options: string, run: (tx: Tx) => Promise<T>, sql: Sql<Record<string, never>> = cfg().sql): Promise<T> {
+  // The move to the Rust core freezes writes (server/freeze.ts): only a read-only transaction may start.
+  if (writeRefused() && !options.endsWith('read only')) return Promise.reject(frozenError());
   return sql.begin(options, (tx) => {
     // Not awaited: it goes out ahead of the first query on the same connection, so it costs no round
     // trip. If it fails, the transaction's own queries fail too and report it; caught here, so a dropped
@@ -1215,7 +1223,9 @@ export const RECEIPT_TTL_MS = 24 * 60 * 60_000;
 export async function runMutation(root: Root, path: FunctionPath, args: Record<string, any>, parent?: Exec, receipt?: WriteReceipt): Promise<any> {
   const r = await resolve(path, 'mutation');
   checkArgs(r.args, args, path);
-  const value = await mutate(root, path.component, r.handler, args, parent, receipt && !parent ? { ...receipt, path: path.udfPath } : undefined);
+  const run = () => mutate(root, path.component, r.handler, args, parent, receipt && !parent ? { ...receipt, path: path.udfPath } : undefined);
+  // Frozen for the move, a counter in a table no export carries still counts (server/freeze.ts).
+  const value = writesFrozen() && keepsWriting(path.component, path.udfPath) ? await stillWriting(run) : await run();
   checkReturn(r.returns, value, path);
   return value;
 }
@@ -1413,14 +1423,39 @@ async function setJob(tx: Tx, claim: JobClaim | string, state: Record<string, un
   );
 }
 
+/** One promise per job this process is running. Each resolves when its job ends, however it ends. */
+const runningJobs = new Set<Promise<void>>();
+
+/** Wait until every job this process started has finished, including jobs they started. A test calls
+ *  it before it drops its schema, as a job it scheduled may still be running. Roots made inside the
+ *  server, such as the cron sweeps, give a test no other way to wait. */
+export async function settleJobs(): Promise<void> {
+  while (runningJobs.size) await Promise.all(runningJobs);
+}
+
 /** Run a scheduled job once it is due. Jobs run without a user, as in Convex. */
 export async function runJob(id: string): Promise<void> {
+  // A separate promise, so the job's own promise rejects exactly as it would untracked.
+  let ended!: () => void;
+  const running = new Promise<void>((resolve) => { ended = resolve; });
+  runningJobs.add(running);
+  try {
+    await runDueJob(id);
+  } finally {
+    runningJobs.delete(running);
+    ended();
+  }
+}
+
+async function runDueJob(id: string): Promise<void> {
   const rows = (await cfg().sql.unsafe(`select doc from ${D()} where id = $1`, [id])) as unknown as { doc: any }[];
   const pending = rows[0]?.doc;
   if (!pending || pending.state?.kind !== 'pending') return;
-  const wait = pending.scheduledTime - Date.now();
-  if (wait > 0) {
-    if (wait > 25_000) return; // left for the sweeper
+  // Node counts a timer from the event loop's cached clock, so it can fire a few milliseconds before
+  // Date.now() reaches the time. The claim below takes only a due job, and a job it skipped waited
+  // for the next sweep (up to five minutes). So wait again until the job is due.
+  for (let wait = pending.scheduledTime - Date.now(); wait > 0; wait = pending.scheduledTime - Date.now()) {
+    if (wait > 25_000) return; // left for the sweeper (also if the clock went back meanwhile)
     await new Promise((res) => setTimeout(res, wait));
   }
   // Mutations lock their claim in the write transaction. Other jobs renew their lease while running.
@@ -1760,6 +1795,7 @@ export type UploadRecord = {
 
 /** Insert a `_storage` row for stored bytes (used by the upload endpoint and copies). */
 export async function recordUpload(meta: UploadRecord): Promise<string> {
+  if (writesFrozen()) throw frozenError();
   const active = als.getStore();
   const db = active?.kind === 'mutation' ? dbOf(active) : cfg().sql;
   const t = tableFor('', '_storage');

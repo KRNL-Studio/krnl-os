@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useQuery } from 'convex/react';
 import {
   DndContext,
@@ -27,11 +27,12 @@ import { Timeline } from './Timeline';
 import { NoDateProperty } from './NoDateProperty';
 import { Cell } from './Cell';
 import { nestedRows } from '../../shared/databaseHierarchy';
-import { SubitemToggle, RowMenu } from './Subitems';
+import { SubitemToggle, useRowMenuItems } from './Subitems';
 import { useRows } from './useRows';
 import { ChevronDown, ChevronLeft, ChevronRight, GripVertical, Plus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { List, ListRow } from '@/components/ui/list-row';
 import { Avatar } from '@/shell/Avatar';
 import { GroupChips } from './TableGrid';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
@@ -50,9 +51,11 @@ import {
   type ViewRequest,
   type ViewResult,
   type ViewType,
+  localDay,
 } from '../../shared/databases';
 import { glideTo } from '@/lib/motion';
 import { plural } from '@/lib/selection';
+import { cn } from '@/lib/utils';
 import { Hint } from '@/components/Hint';
 import { SegmentedControl } from '@/components/ui/segmented';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -179,14 +182,54 @@ function VirtualCards(props: ViewProps) {
     return () => observer.disconnect();
   }, []);
   const columns = gallery ? Math.max(1, Math.floor(width / (size + 16))) : 1;
+  // A narrow list puts a row's properties on a second line under its name, each name before its value.
+  const narrow = width < 640;
+  // The sub-item toggle's cell only where a row has sub-items or is one, so a flat list starts at the name.
+  const nested = props.type === 'list' && props.rows.some((r) => r.hasChildren || r.ancestors?.length);
+  const menuOf = useRowMenuItems(props.databaseId);
   // Atlas does not enable React Compiler; Virtual maintains its own measurements.
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtual = useVirtualizer({
     count: Math.ceil(rows.length / columns),
     getScrollElement: () => scroll.current,
-    estimateSize: () => (gallery ? 130 + props.properties.length * 28 : width < 640 ? 104 : 36),
+    estimateSize: () => (gallery ? 130 + props.properties.length * 28 : narrow ? 60 : 36),
     overscan: 5,
   });
+  /* A virtual List leaves the arrow keys to its owner, since only some rows are mounted: scroll the next row into
+     the window, then move the list's one tab stop to it. */
+  const moveFocus = (e: KeyboardEvent<HTMLDivElement>) => {
+    const row = e.target instanceof HTMLElement && e.target.matches('[data-slot=list-row]') ? e.target : null;
+    if (gallery || !row || e.defaultPrevented || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    const at = Number(row.dataset.index);
+    const last = rows.length - 1;
+    const next =
+      e.key === 'ArrowDown' || e.key === 'j'
+        ? Math.min(at + 1, last)
+        : e.key === 'ArrowUp' || e.key === 'k'
+          ? Math.max(at - 1, 0)
+          : e.key === 'Home'
+            ? 0
+            : e.key === 'End'
+              ? last
+              : null;
+    if (next === null || Number.isNaN(at)) return;
+    e.preventDefault();
+    if (next === at) return;
+    virtual.scrollToIndex(next);
+    const list = row.closest('[data-slot=list]');
+    let tries = 0;
+    const land = () => {
+      const target = list?.querySelector<HTMLElement>(`[data-slot=list-row][data-index="${next}"]`);
+      if (!target) {
+        if (++tries < 10) requestAnimationFrame(land);
+        return;
+      }
+      row.tabIndex = -1;
+      target.tabIndex = 0;
+      target.focus();
+    };
+    land();
+  };
   // Cards remain bounded by the live page cache; list rows are virtualized individually.
   return (
     <>
@@ -195,7 +238,7 @@ function VirtualCards(props: ViewProps) {
           <GroupChips metadata={props.metadata} group={group} collapsed={collapsed} setCollapsed={setCollapsed} />
         </div>
       )}
-      <div ref={scroll} className="db-card-scroll p-px">
+      <div ref={scroll} className="db-card-scroll @container p-px" onKeyDown={moveFocus}>
         {gallery ? (
           <div style={{ height: virtual.getTotalSize(), position: 'relative' }}>
             {virtual.getVirtualItems().map((v) => (
@@ -213,57 +256,80 @@ function VirtualCards(props: ViewProps) {
             ))}
           </div>
         ) : (
-          <div style={{ height: virtual.getTotalSize(), position: 'relative' }}>
+          <List
+            aria-label="Rows"
+            virtual
+            layout="flush"
+            density={narrow ? 'two-line' : 'default'}
+            style={{ height: virtual.getTotalSize(), position: 'relative' }}
+          >
             {virtual.getVirtualItems().map((v) => {
               const row = rows[v.index];
-              return (
+              const properties = (
                 <div
-                  key={row._id}
-                  ref={virtual.measureElement}
-                  data-index={v.index}
-                  className="db-list-row absolute right-0 left-0 flex items-center gap-3 px-1"
-                  style={{ top: v.start, height: v.size, opacity: row.contextOnly ? 0.5 : 1 }}
+                  className={cn(
+                    'db-list-properties flex items-center gap-4 overflow-x-auto',
+                    narrow && 'db-list-narrow',
+                  )}
                 >
-                  <SubitemToggle
-                    row={row}
-                    collapsed={collapsedItems.has(row._id)}
-                    toggle={() =>
-                      setCollapsedItems((old) => {
-                        const next = new Set(old);
-                        if (next.has(row._id)) next.delete(row._id);
-                        else next.add(row._id);
-                        return next;
-                      })
-                    }
-                  />
-                  <Button variant="ghost" size="sm" className="db-list-name" onClick={() => props.open(row)}>
-                    <span className="truncate">{title(row, props)}</span>
-                  </Button>
-                  <div className="db-list-properties flex items-center gap-4 max-w-[65%] overflow-x-auto">
-                    {props.properties
-                      .filter((p) => p.type !== 'title')
-                      .map((p) => (
-                        <div className="db-fields max-w-48 min-w-24 text-xs" key={p.id}>
-                          <span className="hidden truncate text-muted-foreground max-sm:block">{p.name}</span>
-                          <Cell
-                            property={p}
-                            value={row.values[p.id]}
-                            relations={row.relations?.[p.id]}
-                            error={row.computedErrors?.[p.id]}
-                            editable={props.editable}
-                            members={props.members}
-                            commit={(value) => props.edit(row, { [p.id]: value })}
-                            open={() => props.open(row)}
-                            upload={props.upload ? (files) => props.upload!(row, p, files) : undefined}
-                          />
-                        </div>
-                      ))}
-                  </div>
-                  {props.editable && <RowMenu databaseId={props.databaseId} row={row} />}
+                  {props.properties
+                    .filter((p) => p.type !== 'title')
+                    .map((p) => (
+                      <div className="db-fields max-w-48 min-w-24 text-xs" key={p.id}>
+                        <span className={narrow ? 'shrink-0 text-subtle-foreground' : 'sr-only'}>{p.name}</span>
+                        <Cell
+                          property={p}
+                          value={row.values[p.id]}
+                          relations={row.relations?.[p.id]}
+                          error={row.computedErrors?.[p.id]}
+                          editable={props.editable}
+                          members={props.members}
+                          commit={(value) => props.edit(row, { [p.id]: value })}
+                          open={() => props.open(row)}
+                          upload={props.upload ? (files) => props.upload!(row, p, files) : undefined}
+                        />
+                      </div>
+                    ))}
                 </div>
               );
+              return (
+                <ListRow
+                  key={row._id}
+                  ref={(el) => {
+                    if (!el) return;
+                    el.dataset.index = String(v.index);
+                    virtual.measureElement(el);
+                  }}
+                  style={{ position: 'absolute', top: v.start, right: 0, left: 0, opacity: row.contextOnly ? 0.5 : 1 }}
+                  lead={
+                    nested
+                      ? [
+                          <SubitemToggle
+                            key="toggle"
+                            row={row}
+                            collapsed={collapsedItems.has(row._id)}
+                            toggle={() =>
+                              setCollapsedItems((old) => {
+                                const next = new Set(old);
+                                if (next.has(row._id)) next.delete(row._id);
+                                else next.add(row._id);
+                                return next;
+                              })
+                            }
+                          />,
+                        ]
+                      : undefined
+                  }
+                  title={title(row, props)}
+                  onOpen={() => props.open(row)}
+                  secondary={narrow ? properties : undefined}
+                  trailing={narrow ? undefined : [properties]}
+                  menu={props.editable ? menuOf(row) : undefined}
+                  menuLabel="Row actions"
+                />
+              );
             })}
-          </div>
+          </List>
         )}
       </div>
       {props.editable && props.add && (
@@ -733,7 +799,7 @@ function Calendar(props: ViewProps) {
           }
         />
         {/* Today and the arrows, as on the timeline, so the bar fits one line on a phone. */}
-        <Button size="sm" variant="secondary" onClick={() => props.setAnchor(new Date().toISOString().slice(0, 10))}>
+        <Button size="sm" variant="secondary" onClick={() => props.setAnchor(localDay())}>
           Today
         </Button>
         <Hint label="Previous">
@@ -768,7 +834,7 @@ function Calendar(props: ViewProps) {
       >
         <div className="flex flex-col lg:flex-row gap-3">
           <div className="db-calendar-scroll min-w-0 flex-1 overflow-x-auto" tabIndex={0} aria-label="Calendar dates">
-            <div className="db-calendar-grid grid grid-cols-7 min-w-[700px]">
+            <div className="db-calendar-grid grid grid-cols-7 min-w-175">
               {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
                 <div key={d} className="db-calendar-weekday">
                   {d}

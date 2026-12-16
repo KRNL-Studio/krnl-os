@@ -15,6 +15,7 @@ import { configure, newRoot, recordUpload, runAction, runMutation, runQuery, run
 import { ddl } from './engine/sql';
 import { createBlobs, reserveStorage } from './blobs';
 import { moduleLoaders } from './modules';
+import { dropSchema } from './testing';
 import { ATTACHMENT_CHUNK_BYTES, ATTACHMENT_MAX_BYTES, DOWNLOAD_TTL_MS, cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
 
 const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
@@ -57,7 +58,7 @@ beforeEach(async () => {
     return null;
   });
 });
-afterEach(async () => { await sql.unsafe(`drop schema ${schema} cascade`); });
+afterEach(async () => { await dropSchema(sql, schema); });
 afterAll(async () => { await sql.end(); });
 
 function deps() {

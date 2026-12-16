@@ -102,7 +102,7 @@ export const databaseMembers = [
 
 /** The same people as members:list rows, for the members the database rows point at. */
 export const databaseMemberRows = databaseMembers.map((m) => ({
-  member: { _id: m.id, name: m.name, kind: 'human' },
+  member: { _id: m.id, name: m.name, kind: 'human', role: 'member' },
   email: undefined,
   status: undefined,
   grants: [],

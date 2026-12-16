@@ -35,6 +35,7 @@ environment and keep the keys in VaultOS.
 | `KRNL_WORKOS_API_KEY` | The server-side API key for AuthKit, Team organisations and owner memberships. |
 | `KRNL_CLOUD_DB_PATH` | Path to the control SQLCipher file on a persistent volume. |
 | `KRNL_CLOUD_DB_KEY_HEX` | 32 random bytes in hex for SQLCipher. |
+| `KRNL_CLOUD_INIT` | `1` on the very first start only. Without it, `krnl-cloud` and `krnl-cloud invite` refuse to make a new, empty control database at `KRNL_CLOUD_DB_PATH`, and the image's entrypoint holds the machine instead of starting it (docs/cloud-rollback.md). Unset it once the control plane runs. |
 | `KRNL_CLOUD_COOKIE_KEY_HEX` | A separate 32 random bytes in hex for session digests, CSRF and refresh-token encryption. |
 | `KRNL_CLOUD_LISTEN` | Local HTTP listener. Defaults to `127.0.0.1:8080`. |
 | `KRNL_CLOUD_TRUSTED_FLY_PROXIES` | Optional comma-separated proxy addresses or CIDRs. List only ingress peers trusted to set `Fly-Client-IP`. With no list, the gateway uses the TCP peer address. |
@@ -72,6 +73,17 @@ with the dashboard's database path, database key and callback URL. Share the pri
 privately with the recipient. Invites expire after 14 days by default. The recipient opens
 the link, signs in to WorkOS with the invited email verified, and submits the dashboard's
 reservation form. A successful reservation uses the invite once.
+
+Sign-up is invite-only unless `KRNL_CLOUD_SIGNUP=open`. With it open, anyone who signs in with a
+verified email can reserve a workspace without an invite, and the signed-out page offers
+"Create an account". A valid invite still works and is still used up. The usual limits hold: 10
+attempts a minute per owner, 60 a minute in all with an invite, three unpaid holds per owner, and
+one free trial per owner. Attempts without an invite have their own limit of 60 a minute in all,
+so open sign-up traffic never holds back someone with an invite. Open sign-up also caps unpaid
+holds made without an invite at 200 at once, across all owners. Past it, the form answers "try
+again in an hour", and invites still work. This bounds the slugs held, but someone with many
+verified accounts can still fill it, so watch the reservations while sign-up is open. Any other
+value of `KRNL_CLOUD_SIGNUP` stops the service at start.
 
 `POST /workspaces` accepts `display_name`, `slug`, `plan` (`solo` or `team`) and `seats`.
 JSON callers POST with the session cookie and the dashboard's hidden `csrf_token` value in the
@@ -237,6 +249,12 @@ endpoints and record the installed image digest.
 
 These routes are available on the dashboard host. They require the owner's dashboard session.
 Include the dashboard CSRF value in `X-CSRF-Token` on POST requests.
+
+The dashboard links each workspace past checkout to `/workspaces/{id}/manage`, a page with an
+export button and a delete form that call these routes and the deletion route below. It shows the
+download link, unlock key and SHA-256 when the export is ready, and sends the owner to `/reauth`
+when a deletion needs a fresh sign-in. It says that deletion cannot be undone and cancels exports,
+and while that page is making an export its delete button waits.
 
 | Method and path | Result |
 | --- | --- |
@@ -410,6 +428,21 @@ Ages and Unix timestamps are in seconds.
 | `volume_high` | Recorded volume usage exceeds 80%. |
 | `operator_review_required` | The workspace has a provisioning review or an open billing review. |
 | `control_db_backup_stale` | Operations backup is configured and the newest verified control backup is more than 30 minutes old or missing. |
+
+Set `KRNL_CLOUD_ALERT_EMAIL` to an operator address to have these alerts emailed through Resend,
+which also needs `KRNL_CLOUD_RESEND_API_KEY`. An address that is not one, or one without the Resend
+key, stops the service at start. The control plane checks every minute. It sends one email when
+the list of alerts changes, a reminder every 24 hours while the same list stays open, and one when
+the last alert clears. Emails go at most once every 15 minutes: a change inside that time waits,
+and the next email has the list as it is then, so an alert that comes and goes cannot flood the
+mailbox. It records what it sent in the control database, so a restart does not send the same list
+again. Live telemetry is held in memory only, so after a start it waits 15 minutes before its first
+check, to let workspaces report again. A workspace that has not reported by then can still add or
+drop an alert. A send that Resend refuses is retried on the next check with the same idempotency
+key. Each line names the alert and the workspace's slug and ID, never a name, an email address or
+workspace content. Without the address nothing is emailed, and the alerts stay readable from the
+route above and `ops-status`. Usage alerts depend on telemetry, so `volume_high` is emailed only
+while workspaces report it.
 
 ### Control database backup and restore drill
 

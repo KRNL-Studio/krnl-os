@@ -78,14 +78,16 @@ export function when(at: number, now = Date.now()): string {
   return new Date(at).getFullYear() === new Date(now).getFullYear() ? format(at, 'd MMM') : format(at, 'd MMM yyyy');
 }
 
-/** A snippet split on the search words, odd parts being the matches, so a row can set them in text-1. */
+/** A snippet split on the search words, odd parts being the matches, so a row can set them in text-1. A word
+ * starts and runs on in any script, not only in ASCII letters as `\b` and `\w` read them. */
 export function markParts(text: string, q: string): string[] {
   const terms = q
     .split(/\s+/)
     .filter((t) => t.length > 1)
     .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
   if (!terms.length) return [text];
-  return text.split(new RegExp(`\\b((?:${terms.join('|')})\\w*)`, 'ig'));
+  const word = '[\\p{L}\\p{M}\\p{N}_]';
+  return text.split(new RegExp(`(?<!${word})((?:${terms.join('|')})${word}*)`, 'giu'));
 }
 
 /*
@@ -126,7 +128,8 @@ export function filtersToParams(params: URLSearchParams, filters: ActiveFilter[]
 export const itemLabel = (i: { type: 'decision' | 'open'; state?: string }) =>
   `${i.type === 'decision' ? 'Decision' : 'Open'}${i.state ? ` · ${i.state}` : ''}`;
 
-/* The watcher (KOB-57): Claude Code and Codex history arrives from it, so its commands are in the import dialog. */
+/* The watcher (KOB-57): Claude Code and Codex history arrives from it, so its commands are in the import dialog. It is
+ * part of the device kit (public/agent/install.sh needs the kit's ~/.atlas/agent.json), and krnld has none yet. */
 export const WATCH_COMMAND = 'sh ~/.atlas/install.sh history';
 export const KEY_COMMAND = 'node ~/.atlas/atlas-history.mjs set-typesafe-key';
 
@@ -135,4 +138,32 @@ export function watcherLine(w: { claude: boolean; jev: boolean } | null | undefi
   if (!w) return undefined;
   if (!w.claude) return 'The watcher is on. It found no Claude Code on that computer, so sessions are not labelled.';
   return w.jev ? 'The watcher is on. Jev checks each session’s labels.' : 'The watcher is on. Your Claude labels each session.';
+}
+
+/**
+ * What the Claude Code tab asks for, in order (M13). Until the watcher has reported, the computer first needs the
+ * device kit, connected by this person: chats go to the history of whoever made the device's key (historyOwner in
+ * convex/history.ts), and only an owner or admin can make one. `connect` says so, and `canConnect` whether this
+ * person may follow the link to Connect a device. Once it has reported, the command is for another computer.
+ */
+export function watcherSteps(
+  w: { claude: boolean; jev: boolean } | null | undefined,
+  admin: boolean,
+): { connect?: string; canConnect: boolean; watch?: string } {
+  // Not known yet: nothing, rather than steps that may not apply.
+  if (w === undefined) return { canConnect: false };
+  if (w)
+    return {
+      canConnect: false,
+      watch: 'To bring in the chats from another computer with the device kit, run this there.',
+    };
+  return {
+    connect: admin
+      ? 'The history watcher comes with the device kit. First connect the computer you use Claude Code or Codex on, and choose the device kit command there, not krnld, which does not bring history yet:'
+      : 'The history watcher comes with the device kit, on a computer you connected yourself: chats go to the history of whoever connected it. Only an owner or admin can connect a computer here.',
+    canConnect: admin,
+    watch: admin
+      ? 'Then run this on that computer. Your chats arrive as you work, with passwords and keys taken out first.'
+      : undefined,
+  };
 }

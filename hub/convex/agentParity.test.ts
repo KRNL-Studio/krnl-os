@@ -1355,6 +1355,39 @@ test('a field a tool does not take is refused over HTTP as over MCP, before anyt
   expect(await send('checkin', { doing: 'runner check' })).toHaveProperty('result');
 });
 
+test('what only the Rust core does is refused by name over HTTP, before anything changes (shared/coreOnlyTools.ts)', async () => {
+  const t = setup();
+  const { owner, workspaceId, tokenHash, call } = await workspace(t, 'Rohit', 'KRNL');
+  const send = (action: string, args: object) =>
+    t.action(internal.agentDispatch.dispatch, { tokenHash, agent: 'codex@test', action, args }) as Promise<any>;
+  const refused = (message: RegExp) => ({ error: { code: 'bad_request', message: expect.stringMatching(message) }, status: 400 });
+  await call('codex@test', 'checkin', { doing: 'core-only check' });
+
+  // A retried post with a dedupe key would post twice here, so it is refused and nothing is posted.
+  expect(await send('post', { text: 'Once only', dedupe_key: 'k1' })).toEqual(
+    refused(/^post does not take "dedupe_key"\. It takes: .*This server does not have "dedupe_key" yet: only the KRNL OS core does\. Nothing was done\.$/),
+  );
+  const feed = await call('codex@test', 'messages', { limit: 20 });
+  expect(JSON.stringify(feed)).not.toContain('Once only');
+
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Leads' });
+  await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Acme' }] });
+  const [row] = (await call('codex@test', 'db_query', { database })).rows;
+  expect(await send('db_rows_add', { database, rows: [{ Name: 'Beta' }], by_id: true })).toEqual(refused(/"by_id" yet: only the KRNL OS core/));
+  for (const guard of [{ schema_hash: 'abc' }, { by_id: true }])
+    expect(await send('db_rows_update', { database, row_ids: [row.id], values: { Name: 'Changed' }, ...guard })).toEqual(
+      refused(/only the KRNL OS core does/),
+    );
+  // A precondition on one edit is refused by the edit's own check.
+  expect(
+    await send('db_rows_update', { database, edits: [{ id: row.id, values: { Name: 'Changed' }, expect: { Name: 'Acme' } }] }),
+  ).toEqual(refused(/An edit takes id, values, order, archived, archive_children; not expect/));
+  expect((await call('codex@test', 'db_query', { database })).rows.map((r: any) => r.values.Name)).toEqual(['Acme']);
+
+  for (const action of ['ui_page_create', 'ui_page_list', 'template_install', 'agent_wake'])
+    expect(await send(action, {})).toEqual(refused(new RegExp(`^${action} is not on this server yet: only the KRNL OS core has it\\.`)));
+});
+
 test('a template name, a conversion and an icon take what the app takes, and refuse what it refuses', async () => {
   const t = setup();
   const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');

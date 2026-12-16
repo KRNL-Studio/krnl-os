@@ -142,8 +142,9 @@ function Loaded({ page }: { page: AppPage }) {
           )
         }
       />
+      {/* An App Page is a dashboard of blocks: it takes the whole panel, as a database does (spec 2.7). */}
       <PageBody width="full">
-        <div className="mx-auto w-full max-w-6xl space-y-5" data-app-page={page._id}>
+        <div className="space-y-5" data-app-page={page._id}>
           <div className="flex items-start gap-3">
             <span className="mt-1 flex w-7 shrink-0 justify-center text-xl leading-none" aria-hidden>
               {page.icon ?? <AppWindow className="size-6 text-muted-foreground" />}
@@ -164,7 +165,8 @@ function Loaded({ page }: { page: AppPage }) {
   );
 }
 
-function PageTitle({
+/** The page's name in its header. Enter or leaving the field saves it; Escape puts the saved name back. */
+export function PageTitle({
   title,
   readOnly,
   onRename,
@@ -175,6 +177,8 @@ function PageTitle({
 }) {
   const [draft, setDraft] = useState(title);
   const editing = useRef(false);
+  // Escape blurs the field before React has re-rendered, so the blur still sees the typed draft: this says not to save it.
+  const cancelled = useRef(false);
   useEffect(() => {
     if (!editing.current) setDraft(title);
   }, [title]);
@@ -182,7 +186,7 @@ function PageTitle({
     <TitleField
       id="app-page-title"
       aria-label="App page name"
-      className="w-full min-w-0 bg-transparent text-xl font-semibold tracking-display text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring read-only:cursor-default"
+      className="w-full min-w-0 bg-transparent type-title text-foreground read-only:cursor-default"
       value={draft}
       maxLength={TITLE_MAX}
       readOnly={readOnly}
@@ -193,12 +197,17 @@ function PageTitle({
       onKeyDown={(e) => {
         if (e.key === 'Enter' && !composing(e)) e.currentTarget.blur();
         if (e.key === 'Escape') {
+          cancelled.current = true;
           setDraft(title);
           e.currentTarget.blur();
         }
       }}
       onBlur={() => {
         editing.current = false;
+        if (cancelled.current) {
+          cancelled.current = false;
+          return setDraft(title);
+        }
         const next = draft.trim();
         if (!next || next === title) return setDraft(title);
         onRename(next).catch((e) => {

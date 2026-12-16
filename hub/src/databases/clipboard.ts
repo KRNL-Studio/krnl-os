@@ -24,7 +24,14 @@ export function bounds(a: Coordinate, b: Coordinate) {
  * A copied cell keeps its typed value, so pasting inside Atlas never has to re-read labels.
  * Option and relation labels travel with it, so a paste into another database still resolves.
  */
-type CopiedCell = { type: Property['type']; value: CellValue | undefined; labels: string[]; relationDatabase?: string };
+type CopiedCell = {
+  type: Property['type'];
+  value: CellValue | undefined;
+  labels: string[];
+  relationDatabase?: string;
+  /** What the cell showed, in its own property's format: "29%", not 0.29. A paste into another type reads this. */
+  text?: string;
+};
 type Copied = { text: string; rows: CopiedCell[][] };
 
 /** The last range copied in this tab. Pasting the same text back uses the typed cells. */
@@ -87,9 +94,14 @@ export function copyRange(
   const columns = properties.slice(selection.left, selection.right + 1);
   const copied: CopiedCell[][] = [];
   for (let r = selection.top; r <= selection.bottom; r++)
-    copied.push(columns.map((p) => copiedCell(rows[r], p, members, databaseId)));
+    copied.push(
+      columns.map((p) => {
+        const cell = copiedCell(rows[r], p, members, databaseId);
+        return { ...cell, text: plainText(cell, p) };
+      }),
+    );
   const text = Papa.unparse(
-    copied.map((cells) => cells.map((cell, i) => spreadsheetSafe(plainText(cell, columns[i])))),
+    copied.map((cells) => cells.map((cell) => spreadsheetSafe(cell.text ?? ''))),
     { delimiter: '\t', newline: '\n', quotes: false },
   );
   lastCopy = { text, rows: copied };
@@ -100,7 +112,8 @@ export function copyRange(
 function fromCopy(cell: CopiedCell, target: Property, databaseId?: string): CellValue {
   if (cell.type !== target.type) {
     if (target.type === 'relation' && cell.labels.length) return cell.labels;
-    return parseCell(plainText(cell, target), target);
+    // The text as the source showed it: read with the target's property, a percent or currency would lose its format.
+    return parseCell(cell.text ?? plainText(cell, target), target);
   }
   if (['select', 'status', 'multi_select'].includes(target.type)) {
     const options = target.settings?.options ?? [];

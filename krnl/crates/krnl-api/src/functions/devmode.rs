@@ -274,7 +274,7 @@ fn assignee(ctx: &Ctx, r: &Read, ws: &str, place: &Place, aid: &str) -> AppResul
     Ok(access(ctx, r, &m).can(place, Feature::Issues, Level::View)?.then_some(m))
 }
 // TS: hub/convex/devmode.ts:238 (connectInfo)
-fn connect_info(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+pub(crate) fn connect_info(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let ConnectArgs { site_id: sid, origin: raw } = args(a)?;
     let site = if is_id_of(&sid, Table::Sites) { r.get(Table::Sites, &sid)? } else { None };
     let origin = clean_origin(&raw);
@@ -292,7 +292,7 @@ fn connect_info(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     )
 }
 // TS: hub/convex/devmode.ts:265 (connect)
-fn connect(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+pub(crate) fn connect(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let ConnectArgs { site_id: sid, origin: raw } = ConnectArgs::checked(a)?;
     let site = w.get(Table::Sites, &sid)?;
     let origin = clean_origin(&raw);

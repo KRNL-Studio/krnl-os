@@ -1,8 +1,23 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Navigate, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Cloud, Copy, KeyRound, Monitor, Moon, MonitorSmartphone, Plus, Sun, Trash2, UserCog, UserMinus, UserPlus, UserRoundCog } from 'lucide-react';
+import {
+  Cloud,
+  Copy,
+  KeyRound,
+  Monitor,
+  Moon,
+  MonitorSmartphone,
+  Plus,
+  ShieldCheck,
+  Sun,
+  Trash2,
+  UserCog,
+  UserMinus,
+  UserPlus,
+  UserRoundCog,
+} from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -37,9 +52,17 @@ import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/s
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { ExportRow } from '@/export/ExportCard';
 import { ImportCard } from '@/export/ImportCard';
+import { useCanImport } from '@/export/importer';
 import { SettingsArchive } from '@/pages/SettingsArchive';
 import { SettingsServerDevices } from '@/pages/SettingsServerDevices';
 import { LocalRunner } from '@/agents/LocalRunner';
+import { useDeviceDetails, useLatestKit } from '@/agents/Devices';
+import { RunLimitsDialog, type DevicePolicy } from '@/agents/DeviceRunLimits';
+import { devicesOf, type Device } from '@/agents/model';
+import { useQuotaQuery } from '@/agents/useRunAvailability';
+import { ClientRecipe } from '@/agents/ClientRecipe';
+import { homeAddress } from '@/agents/setupCommand';
+import { PortMovedNotice } from '@/agents/PortMoved';
 import { SettingsMoveWorkspace } from '@/pages/SettingsMoveWorkspace';
 import { SettingsCloud } from '@/pages/SettingsCloud';
 import { WorkspaceRules } from '@/rules/WorkingRules';
@@ -128,7 +151,10 @@ export function Settings() {
         trail={phone ? [{ label: 'Settings', href: base }, { label: current.label }] : [{ label: 'Settings' }]}
         actions={action ? <Toolbar action={action} /> : undefined}
       />
-      <SettingsFrame title={current.label} nav={<SettingsNav tabs={tabs} current={key} hrefOf={hrefOf} label="Settings sections" />}>
+      <SettingsFrame
+        title={current.label}
+        nav={<SettingsNav tabs={tabs} current={key} hrefOf={hrefOf} label="Settings sections" />}
+      >
         {key === 'general' && <General local={local} />}
         {key === 'members' && <Members onInvite={() => setDialog('invite')} />}
         {key === 'sharing' && <Sharing />}
@@ -208,11 +234,27 @@ function General({ local }: { local: boolean }) {
   return (
     <>
       <SettingsGroup>
-        <SettingsRow title="Your name" description={local ? 'How agents see you' : 'How people and agents see you'} htmlFor="my-name" wide>
-          <AutosaveInput id="my-name" value={w.me.name} maxLength={80} className="w-60 max-md:w-full" onSave={(name) => rename({ name })} />
+        <SettingsRow
+          title="Your name"
+          description={local ? 'How agents see you' : 'How people and agents see you'}
+          htmlFor="my-name"
+          wide
+        >
+          <AutosaveInput
+            id="my-name"
+            value={w.me.name}
+            maxLength={80}
+            className="w-60 max-md:w-full"
+            onSave={(name) => rename({ name })}
+          />
         </SettingsRow>
         {admin && (
-          <SettingsRow title="Workspace name" description={local ? 'Shown in the sidebar' : 'Shown to everyone in it'} htmlFor="ws-name" wide>
+          <SettingsRow
+            title="Workspace name"
+            description={local ? 'Shown in the sidebar' : 'Shown to everyone in it'}
+            htmlFor="ws-name"
+            wide
+          >
             <AutosaveInput
               id="ws-name"
               value={w.workspace.name}
@@ -225,19 +267,38 @@ function General({ local }: { local: boolean }) {
       </SettingsGroup>
       <SettingsGroup title="Appearance">
         <SettingsRow title="Theme" description="Follow the system, or stay light or dark" wide>
-          <SegmentedControl aria-label="Theme" value={theme ?? 'system'} onValueChange={(v) => setTheme(v)} items={THEMES} block={phone} />
+          <SegmentedControl
+            aria-label="Theme"
+            value={theme ?? 'system'}
+            onValueChange={(v) => setTheme(v)}
+            items={THEMES}
+            block={phone}
+          />
         </SettingsRow>
         <SettingsRow title="Texture" description="The faint print on the Inbox, empty pages and the sidebar" wide>
-          <SegmentedControl aria-label="Texture" value={texture} onValueChange={setTexture} items={TEXTURES} block={phone} />
+          <SegmentedControl
+            aria-label="Texture"
+            value={texture}
+            onValueChange={setTexture}
+            items={TEXTURES}
+            block={phone}
+          />
         </SettingsRow>
       </SettingsGroup>
       {admin && (
         <SettingsGroup title="Agents">
-          <SettingsRow title="Triage" description="Agents’ unassigned issues wait for a person to accept them" help={TRIAGE_HELP} htmlFor="agent-triage">
+          <SettingsRow
+            title="Triage"
+            description="Agents’ unassigned issues wait for a person to accept them"
+            help={TRIAGE_HELP}
+            htmlFor="agent-triage"
+          >
             <Switch
               id="agent-triage"
               checked={w.workspace.agentTriage === true}
-              onCheckedChange={(on) => void setTriage({ workspaceId: w.workspace._id, on }).catch((e) => toast.error(errorText(e)))}
+              onCheckedChange={(on) =>
+                void setTriage({ workspaceId: w.workspace._id, on }).catch((e) => toast.error(errorText(e)))
+              }
             />
           </SettingsRow>
         </SettingsGroup>
@@ -267,9 +328,19 @@ function LeaveWorkspace() {
   return (
     <SettingsRow
       title="Leave workspace"
-      description={soleOwner ? 'You are its only owner. Make someone else an owner first' : 'You lose access. What you wrote stays, under your name'}
+      description={
+        soleOwner
+          ? 'You are its only owner. Make someone else an owner first'
+          : 'You lose access. What you wrote stays, under your name'
+      }
     >
-      <Button variant="secondary" size="sm" aria-haspopup="dialog" disabled={!rows || soleOwner} onClick={() => setAsking(true)}>
+      <Button
+        variant="secondary"
+        size="sm"
+        aria-haspopup="dialog"
+        disabled={!rows || soleOwner}
+        onClick={() => setAsking(true)}
+      >
         Leave
       </Button>
       <ConfirmDialog
@@ -305,10 +376,14 @@ const ROLES: { value: Role; label: string }[] = [
 ];
 const roleLabel = (r: Role) => ROLES.find((x) => x.value === r)?.label ?? r;
 
-function Members({ onInvite }: { onInvite: () => void }) {
+export function Members({ onInvite }: { onInvite: () => void }) {
   const w = useWorkspace();
   const rows = useQuery(api.members.list, { workspaceId: w.workspace._id });
-  const [editing, setEditing] = useState<Row | null>(null);
+  // The dialog follows the member's live row, so access saved or removed in it shows when you pick that place again.
+  const [editingId, setEditingId] = useState<Row['member']['_id'] | null>(null);
+  const editing = editingId ? rows?.find((r) => r.member._id === editingId) : undefined;
+  // They left: let go of them, so the dialog does not open again by itself if they come back with a code.
+  if (editingId && rows && !editing) setEditingId(null);
   const [removing, setRemoving] = useState<Row | null>(null);
   const admin = isAdmin(w);
   // An owner or admin ticks people and agents to change their role or remove them together (KOB-147); never
@@ -321,7 +396,13 @@ function Members({ onInvite }: { onInvite: () => void }) {
       <QueryState
         data={rows}
         skeleton={<ListSkeleton density="two-line" rows={4} />}
-        empty={<Empty line="Nobody here yet" action={admin ? { label: 'Invite', icon: UserPlus, onClick: onInvite } : undefined} texture={false} />}
+        empty={
+          <Empty
+            line="Nobody here yet"
+            action={admin ? { label: 'Invite', icon: UserPlus, onClick: onInvite } : undefined}
+            texture={false}
+          />
+        }
       >
         {(all) => {
           const humans = all.filter((r) => r.member.kind === 'human');
@@ -334,8 +415,12 @@ function Members({ onInvite }: { onInvite: () => void }) {
                     key={r.member._id}
                     row={r}
                     selected={checked.has(r.member._id)}
-                    onSelectedChange={admin && r.member._id !== w.me._id ? (_, range) => toggle(tickable, tickable.indexOf(r.member._id), range) : undefined}
-                    onEdit={setEditing}
+                    onSelectedChange={
+                      admin && r.member._id !== w.me._id
+                        ? (_, range) => toggle(tickable, tickable.indexOf(r.member._id), range)
+                        : undefined
+                    }
+                    onEdit={(r) => setEditingId(r.member._id)}
                     onRemove={setRemoving}
                   />
                 ))}
@@ -351,7 +436,7 @@ function Members({ onInvite }: { onInvite: () => void }) {
         }}
       </QueryState>
       {admin && <MembersBar chosen={(rows ?? []).filter((r) => checked.has(r.member._id))} onClear={clear} />}
-      {editing && <AccessDialog row={editing} onClose={() => setEditing(null)} />}
+      {editing && <AccessDialog row={editing} onClose={() => setEditingId(null)} />}
       {removing && <RemoveMember row={removing} onClose={() => setRemoving(null)} />}
     </>
   );
@@ -380,7 +465,12 @@ function MemberRow({
   const canAccess = admin && !(me && (r.member.role === 'owner' || r.member.role === 'admin'));
   const menu: MenuItemSpec[] = [
     ...(canAccess ? [{ id: 'access', label: 'Edit access', icon: UserRoundCog, onSelect: () => onEdit(r) }] : []),
-    ...(admin && !me ? [{ separator: true } as const, { id: 'remove', label: 'Remove from workspace', icon: UserMinus, danger: true, onSelect: () => onRemove(r) }] : []),
+    ...(admin && !me
+      ? [
+          { separator: true } as const,
+          { id: 'remove', label: 'Remove from workspace', icon: UserMinus, danger: true, onSelect: () => onRemove(r) },
+        ]
+      : []),
   ];
   return (
     <ListRow
@@ -447,8 +537,10 @@ function MembersBar({ chosen, onClear }: { chosen: Row[]; onClear: () => void })
     id: value,
     label,
     onSelect: () =>
-      void act(chosen, () => setRoleMany({ workspaceId: w.workspace._id, memberIds, role: value }), (r) =>
-        r.done ? `${plural(r.done, 'member')} made ${label.toLowerCase()}` : 'No roles changed',
+      void act(
+        chosen,
+        () => setRoleMany({ workspaceId: w.workspace._id, memberIds, role: value }),
+        (r) => (r.done ? `${plural(r.done, 'member')} made ${label.toLowerCase()}` : 'No roles changed'),
       ),
   }));
   return (
@@ -461,7 +553,14 @@ function MembersBar({ chosen, onClear }: { chosen: Row[]; onClear: () => void })
             </DropdownMenuTrigger>
             <MenuPopup items={roleItems} width="sm" />
           </DropdownMenu>
-          <Button size="sm" variant="ghost" className="text-danger-fg hover:text-danger-fg" disabled={busy} aria-haspopup="dialog" onClick={() => setRemoving({ rows: chosen, open: true })}>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="text-danger-fg hover:text-danger-fg"
+            disabled={busy}
+            aria-haspopup="dialog"
+            onClick={() => setRemoving({ rows: chosen, open: true })}
+          >
             <UserMinus aria-hidden /> Remove
           </Button>
         </SelectionDock>
@@ -475,8 +574,10 @@ function MembersBar({ chosen, onClear }: { chosen: Row[]; onClear: () => void })
         destructive
         onConfirm={() =>
           removing &&
-          act(removing.rows, () => removeMany({ workspaceId: w.workspace._id, memberIds: removing.rows.map((r) => r.member._id) }), (r) =>
-            r.done ? `${plural(r.done, 'member')} removed` : 'Nobody removed',
+          act(
+            removing.rows,
+            () => removeMany({ workspaceId: w.workspace._id, memberIds: removing.rows.map((r) => r.member._id) }),
+            (r) => (r.done ? `${plural(r.done, 'member')} removed` : 'Nobody removed'),
           )
         }
       />
@@ -489,7 +590,11 @@ function summarize(r: Row, w: Workspace) {
   if (r.workspaceKey) return `Workspace key, ${keyReach(r.workspaceKey, w)}`;
   if (!r.grants.length) return r.member.kind === 'agent' ? 'Agent' : roleLabel(r.member.role);
   return r.grants
-    .map((g) => (g.projectId ? (w.projects.find((p) => p.project._id === g.projectId)?.project.name ?? 'A project') : 'Whole workspace'))
+    .map((g) =>
+      g.projectId
+        ? (w.projects.find((p) => p.project._id === g.projectId)?.project.name ?? 'A project')
+        : 'Whole workspace',
+    )
     .join(', ');
 }
 
@@ -527,12 +632,17 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
           <DialogTitle>{row.member.name}</DialogTitle>
         </DialogHeader>
         <div className="space-y-4">
-          {agent && deviceKey && note(`Never more than its device, ${deviceKey.label}, allows: ${describePerms(deviceKey.perms)}.`)}
+          {agent &&
+            deviceKey &&
+            note(`Never more than its device, ${deviceKey.label}, allows: ${describePerms(deviceKey.perms)}.`)}
           {row.workspaceKey &&
-            note(`Its workspace API key decides what it reaches: ${keyReach(row.workspaceKey, w)}, until ${keyDay(row.workspaceKey.expiresAt)}. An owner makes a new key under Devices to change it.`)}
+            note(
+              `Its workspace API key decides what it reaches: ${keyReach(row.workspaceKey, w)}, until ${keyDay(row.workspaceKey.expiresAt)}. An owner makes a new key under Devices to change it.`,
+            )}
           {row.member.role === 'guest' && grantFor('workspace') && (
             <p role="note" className="rounded-md bg-warning-bg px-3 py-2 text-sm text-warning-fg">
-              This guest still reaches the whole workspace. Pick Whole workspace below and remove it to keep them to their projects.
+              This guest still reaches the whole workspace. Pick Whole workspace below and remove it to keep them to
+              their projects.
             </p>
           )}
           {row.workspaceKey ? null : elevated ? (
@@ -547,7 +657,10 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
                   className="w-56"
                   value={place}
                   onChange={pick}
-                  options={[{ value: 'workspace', label: 'Whole workspace' }, ...w.projects.map((p) => ({ value: p.project._id, label: p.project.name }))]}
+                  options={[
+                    { value: 'workspace', label: 'Whole workspace' },
+                    ...w.projects.map((p) => ({ value: p.project._id, label: p.project.name })),
+                  ]}
                 />
               </div>
               {perms ? (
@@ -584,7 +697,13 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
               Close
             </Button>
             {perms && !elevated && !row.workspaceKey && (
-              <Button onClick={() => void run(() => setAccess({ memberId: row.member._id, projectId, perms }), 'Access saved')}>Save access</Button>
+              <Button
+                onClick={() =>
+                  void run(() => setAccess({ memberId: row.member._id, projectId, perms }), 'Access saved')
+                }
+              >
+                Save access
+              </Button>
             )}
           </div>
         </DialogFooter>
@@ -630,12 +749,17 @@ function Codes({ onNew }: { onNew: () => void }) {
     <QueryState
       data={codes}
       skeleton={<ListSkeleton density="compact" rows={4} trailingColumns={['48px', '120px']} />}
-      empty={<Empty line="No invite codes yet" action={{ label: 'New code', icon: Plus, onClick: onNew }} texture={false} />}
+      empty={
+        <Empty line="No invite codes yet" action={{ label: 'New code', icon: Plus, onClick: onNew }} texture={false} />
+      }
     >
       {(all) => (
         <List aria-label="Invite codes" density="compact" columns={[]} trailingColumns={['48px', '120px']}>
           {all.map((c) => {
-            const dead = c.revoked || (c.expiresAt !== undefined && c.expiresAt < now) || (c.maxUses !== undefined && c.uses >= c.maxUses);
+            const dead =
+              c.revoked ||
+              (c.expiresAt !== undefined && c.expiresAt < now) ||
+              (c.maxUses !== undefined && c.uses >= c.maxUses);
             const place = c.projectName ?? 'Whole workspace';
             const used = `${c.uses}${c.maxUses ? `/${c.maxUses}` : ''}`;
             const ends = c.revoked
@@ -666,7 +790,13 @@ function Codes({ onNew }: { onNew: () => void }) {
                           label: 'Revoke',
                           icon: Trash2,
                           danger: true,
-                          onSelect: () => void askThenRevoke(`code ${c.display}`, 'Nobody can join with it any more. People already in stay in.', () => revoke({ codeId: c._id }), 'Code revoked'),
+                          onSelect: () =>
+                            void askThenRevoke(
+                              `code ${c.display}`,
+                              'Nobody can join with it any more. People already in stay in.',
+                              () => revoke({ codeId: c._id }),
+                              'Code revoked',
+                            ),
                         },
                       ]
                 }
@@ -684,29 +814,39 @@ function Codes({ onNew }: { onNew: () => void }) {
 function Exports() {
   const w = useWorkspace();
   const userId = w.me.userId;
+  // Only where the server can import: never on the legacy hosted backend, which has no such route.
+  const canImport = useCanImport();
   return (
     <>
-    <SettingsGroup>
-      {isAdmin(w) && (
-        <ExportRow
-          target={{ scope: 'workspace', workspaceId: w.workspace._id }}
-          title="Export workspace"
-          description="A ZIP of every table, page, issue, channel and file. No keys"
-          action="Export workspace"
-        />
+      <SettingsGroup>
+        {isAdmin(w) && (
+          <ExportRow
+            target={{ scope: 'workspace', workspaceId: w.workspace._id }}
+            title="Export workspace"
+            description="A ZIP of every table, page, issue, channel and file. No keys"
+            action="Export workspace"
+          />
+        )}
+        {userId && (
+          <ExportRow
+            target={{ scope: 'personal', userId }}
+            title="Export my data"
+            description="Your profile, History, messages and comments"
+            action="Export my data"
+          />
+        )}
+      </SettingsGroup>
+      {canImport && (
+        <SettingsList title="Import a workspace export">
+          <p className="mb-3 text-xs text-subtle-foreground">
+            Make a new workspace from a ZIP that Export workspace made, here or on another computer. You become its owner.
+            Everyone else comes in as a former member, and keys, codes, connections and other secrets stay out.
+          </p>
+          <div className="rounded-lg border border-border p-4">
+            <ImportCard />
+          </div>
+        </SettingsList>
       )}
-      {userId && (
-        <ExportRow target={{ scope: 'personal', userId }} title="Export my data" description="Your profile, History, messages and comments" action="Export my data" />
-      )}
-    </SettingsGroup>
-    <SettingsList title="Import a workspace export">
-      <p className="mb-3 text-xs text-subtle-foreground">
-        Make a new workspace from a ZIP that Export workspace made, here or on another computer. You become its owner. Everyone else comes in as a former member, and keys, codes, connections and other secrets stay out.
-      </p>
-      <div className="rounded-lg border border-border p-4">
-        <ImportCard />
-      </div>
-    </SettingsList>
     </>
   );
 }
@@ -739,14 +879,24 @@ function Keys({ onConnect }: { onConnect: () => void }) {
   const { checked, toggle, clear } = useChecked();
   useEscapeClears(checked.size > 0, clear);
   const ticks = (live: string[]): Ticks => ({ checked, onCheck: (id, range) => toggle(live, live.indexOf(id), range) });
-  const named = [...(devices ?? []).map((k) => ({ id: k._id, name: k.label, live: !k.revoked })), ...(scoped ?? []).map((k) => ({ id: k._id, name: k.name, live: !k.revoked }))];
+  const named = [
+    ...(devices ?? []).map((k) => ({ id: k._id, name: k.label, live: !k.revoked })),
+    ...(scoped ?? []).map((k) => ({ id: k._id, name: k.name, live: !k.revoked })),
+  ];
   return (
     <>
+      <PortMovedNotice />
       <div className="mb-10 empty:hidden">
         <LocalRunner />
       </div>
-      <DeviceKeys keys={devices} ticks={ticks((devices ?? []).filter((k) => !k.revoked).map((k) => k._id))} onConnect={onConnect} />
-      {owner && <WorkspaceKeys keys={scoped} ticks={ticks((scoped ?? []).filter((k) => !k.revoked).map((k) => k._id))} />}
+      <DeviceKeys
+        keys={devices}
+        ticks={ticks((devices ?? []).filter((k) => !k.revoked).map((k) => k._id))}
+        onConnect={onConnect}
+      />
+      {owner && (
+        <WorkspaceKeys keys={scoped} ticks={ticks((scoped ?? []).filter((k) => !k.revoked).map((k) => k._id))} />
+      )}
       <KeysBar chosen={named.filter((k) => k.live && checked.has(k.id))} onClear={clear} />
       {/* A self-hosted server's own devices and invites, for its admin: shown only where the server answers. */}
       <SettingsServerDevices />
@@ -767,7 +917,15 @@ function KeysBar({ chosen, onClear }: { chosen: { id: string; name: string }[]; 
         <SelectionDock
           count={chosen.length}
           label="Selected keys"
-          actions={[{ id: 'revoke', label: 'Revoke', icon: KeyRound, danger: true, onSelect: () => setRevoking({ keys: chosen, open: true }) }]}
+          actions={[
+            {
+              id: 'revoke',
+              label: 'Revoke',
+              icon: KeyRound,
+              danger: true,
+              onSelect: () => setRevoking({ keys: chosen, open: true }),
+            },
+          ]}
           onClear={onClear}
         />
       )}
@@ -781,8 +939,15 @@ function KeysBar({ chosen, onClear }: { chosen: { id: string; name: string }[]; 
         onConfirm={async () => {
           if (!revoking) return;
           try {
-            const r = await revokeMany({ workspaceId: w.workspace._id, keyIds: revoking.keys.map((k) => k.id as Id<'apiKeys'>) });
-            manyToast(r, r.done ? `${plural(r.done, 'key')} revoked` : 'No keys revoked', (id) => revoking.keys.find((k) => k.id === id)?.name ?? 'one');
+            const r = await revokeMany({
+              workspaceId: w.workspace._id,
+              keyIds: revoking.keys.map((k) => k.id as Id<'apiKeys'>),
+            });
+            manyToast(
+              r,
+              r.done ? `${plural(r.done, 'key')} revoked` : 'No keys revoked',
+              (id) => revoking.keys.find((k) => k.id === id)?.name ?? 'one',
+            );
             onClear();
           } catch (e) {
             toast.error(errorText(e));
@@ -802,7 +967,8 @@ function revokeText(names: string[]) {
 
 /** Revoking a code or a key cannot be undone, so its row asks first, as the bulk Revoke does. */
 async function askThenRevoke(name: string, description: string, revoke: () => Promise<unknown>, done: string) {
-  if (!(await confirmAction({ title: `Revoke ${name}?`, description, confirmLabel: 'Revoke', destructive: true }))) return;
+  if (!(await confirmAction({ title: `Revoke ${name}?`, description, confirmLabel: 'Revoke', destructive: true })))
+    return;
   try {
     await revoke();
     toast.success(done);
@@ -822,60 +988,137 @@ const revokeItem = (name: string, onRevoke: () => Promise<unknown>): MenuItemSpe
 /** The last characters of a key's secret, the way a person tells two keys apart. */
 const hintOf = (hint: string) => <span className="font-mono">…{hint}</span>;
 
-function DeviceKeys({ keys, ticks, onConnect }: { keys: FunctionReturnType<typeof api.keys.list> | undefined; ticks: Ticks; onConnect: () => void }) {
-  const revoke = useMutation(api.keys.revoke);
+function DeviceKeys({
+  keys,
+  ticks,
+  onConnect,
+}: {
+  keys: FunctionReturnType<typeof api.keys.list> | undefined;
+  ticks: Ticks;
+  onConnect: () => void;
+}) {
+  const w = useWorkspace();
+  // Each key's runner (its kit, Update) and who may start runs on it (spec 7: devices live here, not on Agents).
+  const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
+  const policies = useQuotaQuery(api.runLimits.devices, { workspaceId: w.workspace._id });
+  const latest = useLatestKit();
+  const devices = useMemo(() => devicesOf((members ?? []).filter((m) => isAgent(m.member))), [members]);
+  const [limits, setLimits] = useState<DevicePolicy | null>(null);
   const now = Date.now();
   return (
     <QueryState
       data={keys}
       skeleton={<ListSkeleton density="compact" rows={3} trailingColumns={['120px']} />}
-      empty={<Empty line="No devices connected" action={{ label: 'Connect a device', icon: MonitorSmartphone, onClick: onConnect }} texture={false} />}
+      empty={
+        <Empty
+          line="No devices connected"
+          action={{ label: 'Connect a device', icon: MonitorSmartphone, onClick: onConnect }}
+          texture={false}
+        />
+      }
     >
       {(all) => (
         <SettingsList>
           {/* A revoked key can be neither ticked nor revoked again: the list keeps both slots so the rows line up. */}
-          <List aria-label="Devices" density="compact" columns={[]} trailingColumns={['120px']} reserve={{ check: true, menu: true }}>
+          <List
+            aria-label="Devices"
+            density="compact"
+            columns={[]}
+            trailingColumns={['120px']}
+            reserve={{ check: true, menu: true }}
+          >
             {all.map((k) => {
-              const online = !k.revoked && !!k.lastUsedAt && now - k.lastUsedAt < ONLINE_MS;
-              const used = k.revoked
-                ? 'Revoked'
-                : online
-                  ? 'Online'
-                  : k.lastUsedAt
-                    ? `Seen ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}`
-                    : 'Never used';
+              const policy = policies?.find((p) => p.keyId === k._id);
               return (
-                <ListRow
+                <DeviceKeyRow
                   key={k._id}
-                  title={k.label}
-                  meta={
-                    <>
-                      {hintOf(k.hint)}
-                      {k.agents.length ? ` · ${k.agents.join(', ')}` : ''}
-                    </>
-                  }
-                  trailing={[
-                    <span key="u" className={online ? 'text-muted-foreground' : undefined}>
-                      {used}
-                    </span>,
-                  ]}
-                  disabled={k.revoked}
-                  selected={ticks.checked.has(k._id)}
-                  onSelectedChange={k.revoked ? undefined : (_, range) => ticks.onCheck(k._id, range)}
-                  menuLabel={`Actions for ${k.label}`}
-                  menu={k.revoked ? undefined : [revokeItem(k.label, () => revoke({ keyId: k._id }))]}
+                  k={k}
+                  device={devices.find((d) => d.keyId === k._id)}
+                  policy={policy}
+                  latest={latest}
+                  now={now}
+                  ticks={ticks}
+                  onLimits={policy && !k.revoked ? () => setLimits(policy) : undefined}
                 />
               );
             })}
           </List>
+          {limits && <RunLimitsDialog device={limits} members={members ?? []} onClose={() => setLimits(null)} />}
         </SettingsList>
       )}
     </QueryState>
   );
 }
 
+/** One device: its key, when it was last seen, and its runner's kit, with Update and who can start runs on it. */
+function DeviceKeyRow({
+  k,
+  device,
+  policy,
+  latest,
+  now,
+  ticks,
+  onLimits,
+}: {
+  k: FunctionReturnType<typeof api.keys.list>[number];
+  device: Device | undefined;
+  policy: DevicePolicy | undefined;
+  latest: string | null;
+  now: number;
+  ticks: Ticks;
+  onLimits?: () => void;
+}) {
+  const w = useWorkspace();
+  const revoke = useMutation(api.keys.revoke);
+  const own = policy?.ownerId === w.me._id;
+  const runner = useDeviceDetails({ device: k.revoked ? undefined : device, latest, now, canUpdate: isAdmin(w) || own, own });
+  const online = !k.revoked && !!k.lastUsedAt && now - k.lastUsedAt < ONLINE_MS;
+  const used = k.revoked
+    ? 'Revoked'
+    : online
+      ? 'Online'
+      : k.lastUsedAt
+        ? `Seen ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}`
+        : 'Never used';
+  const menu: MenuItemSpec[] = [
+    ...runner.menu,
+    ...(onLimits ? [{ id: 'limits', label: 'Who can start runs', icon: ShieldCheck, onSelect: onLimits }] : []),
+    revokeItem(k.label, () => revoke({ keyId: k._id })),
+  ];
+  return (
+    <ListRow
+      title={k.label}
+      meta={
+        <>
+          {hintOf(k.hint)}
+          {/* What needs doing comes first: a row's line is cut off at its end. */}
+          {[...runner.facts, ...(k.agents.length ? [k.agents.join(', ')] : [])].map((f) => ` · ${f}`).join('')}
+        </>
+      }
+      trailing={[
+        <span key="u" className={online ? 'text-muted-foreground' : undefined}>
+          {used}
+        </span>,
+      ]}
+      persistentActions={runner.action}
+      disabled={k.revoked}
+      selected={ticks.checked.has(k._id)}
+      onSelectedChange={k.revoked ? undefined : (_, range) => ticks.onCheck(k._id, range)}
+      menuLabel={`Actions for ${k.label}`}
+      menu={k.revoked ? undefined : menu}
+      onOpen={onLimits}
+    />
+  );
+}
+
 /** Keys for an agent that runs off any device, such as a bot or a script (KOB-144). Owners only. */
-function WorkspaceKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.keys.workspaceKeys> | undefined; ticks: Ticks }) {
+function WorkspaceKeys({
+  keys,
+  ticks,
+}: {
+  keys: FunctionReturnType<typeof api.keys.workspaceKeys> | undefined;
+  ticks: Ticks;
+}) {
   const revoke = useMutation(api.keys.revoke);
   const [making, setMaking] = useState(false);
   const now = Date.now();
@@ -894,7 +1137,13 @@ function WorkspaceKeys({ keys, ticks }: { keys: FunctionReturnType<typeof api.ke
         empty={<p className="text-sm text-muted-foreground">No keys for bots or scripts yet</p>}
       >
         {(all) => (
-          <List aria-label="Workspace API keys" density="compact" columns={[]} trailingColumns={['120px']} reserve={{ check: true, menu: true }}>
+          <List
+            aria-label="Workspace API keys"
+            density="compact"
+            columns={[]}
+            trailingColumns={['120px']}
+            reserve={{ check: true, menu: true }}
+          >
             {all.map((k) => {
               const expired = k.expiresAt <= now;
               const reach = `${k.level === 'read' ? 'Read only' : 'Read and write'} in ${k.projects.map((p) => p.name).join(', ') || 'no project left'}`;
@@ -942,7 +1191,13 @@ function NewWorkspaceKey({ onClose }: { onClose: () => void }) {
     setBusy(true);
     try {
       const n = Number(days);
-      const { key } = await create({ workspaceId: w.workspace._id, name: name.trim(), projectIds: [...picked], level, days: n });
+      const { key } = await create({
+        workspaceId: w.workspace._id,
+        name: name.trim(),
+        projectIds: [...picked],
+        level,
+        days: n,
+      });
       setMade({ key, name: name.trim(), until: Date.now() + n * KEY_DAY });
     } catch (e) {
       toast.error(errorText(e));
@@ -959,22 +1214,44 @@ function NewWorkspaceKey({ onClose }: { onClose: () => void }) {
         </DialogHeader>
         {made ? (
           <div className="space-y-2">
-            <p className="text-sm text-muted-foreground">Copy it now: it is shown once. It works until {keyDay(made.until)}.</p>
+            <p className="text-sm text-muted-foreground">
+              Copy it now: it is shown once. It works until {keyDay(made.until)}.
+            </p>
             <div className="flex items-center gap-2">
-              <Input readOnly value={made.key} aria-label="The new key" className="font-mono text-sm" onFocus={(e) => e.currentTarget.select()} />
+              <Input
+                readOnly
+                value={made.key}
+                aria-label="The new key"
+                className="font-mono text-sm"
+                onFocus={(e) => e.currentTarget.select()}
+              />
               <Button
                 variant="secondary"
-                onClick={() => void navigator.clipboard.writeText(made.key).then(() => toast.success('Key copied'), () => toast.error('Copy it by hand'))}
+                onClick={() =>
+                  void navigator.clipboard.writeText(made.key).then(
+                    () => toast.success('Key copied'),
+                    () => toast.error('Copy it by hand'),
+                  )
+                }
               >
                 <Copy aria-hidden /> Copy
               </Button>
             </div>
+            {/* How to use it (M15): the MCP address and header, and the commands for Claude Code and Codex. */}
+            <p className="pt-4 text-sm font-medium">Connect with it</p>
+            <ClientRecipe api={homeAddress().api} apiKey={made.key} />
           </div>
         ) : (
           <div className="space-y-5">
             <div className="space-y-2">
               <Label htmlFor="key-name">Agent name</Label>
-              <Input id="key-name" value={name} maxLength={60} placeholder="release-bot" onChange={(e) => setName(e.target.value)} />
+              <Input
+                id="key-name"
+                value={name}
+                maxLength={60}
+                placeholder="release-bot"
+                onChange={(e) => setName(e.target.value)}
+              />
             </div>
             <fieldset className="space-y-1">
               <legend className="mb-1 text-sm font-medium">Projects</legend>

@@ -1,9 +1,11 @@
+import { useConvex } from 'convex/react';
+import { useAttachLimits } from '@/attachments/useUploads';
 import { activeHomeClient, fetchOn } from '@/homes/active';
 
 /*
  * Importing a workspace export: the ZIP that Export workspace made goes to the core in one request, and the core
  * makes a new workspace from it (krnl/crates/krnl-api/src/functions/workspace_import.rs). A server without that
- * route (the hosted app before the move) answers 404, and the person is told so.
+ * route (the legacy hosted app before the move) is not offered the import (useCanImport).
  */
 
 export const IMPORT_PATH = '/api/workspace-import';
@@ -40,9 +42,39 @@ export const welcomeHold = {
 };
 
 export const NOT_HERE = 'This server cannot import a workspace export. Import it in the KRNL OS desktop app.';
+
+/**
+ * Whether this home can take an import, asked the way the composer asks whether it can attach files: the core
+ * answers `attachments:limits` and has the import route, while the legacy hosted backend has neither (and its
+ * platform refuses a large upload with 413 before it is read). The answer comes over /api/rpc, so a backend
+ * without the function leaves no failed request in the console. A remote home in the desktop app is never offered
+ * it: the app sends it only the routes it lists, so an import cannot reach it from here. False while asking.
+ */
+export function useCanImport(): boolean {
+  const client = useConvex();
+  const core = useAttachLimits();
+  return !client.transport?.remote && !!core;
+}
+
 /** The desktop app's native side sends only a fixed list of routes to a remote home (remote_homes.rs `Route`). */
 export const NOT_REMOTE =
   'A remote home cannot take an import from the desktop app yet. Import it in the Local home, or open the home in a browser.';
+
+export const NO_REPORT =
+  'The server answered without a report, so KRNL OS cannot tell whether the import came in. Check your workspaces before you import again.';
+
+function isReport(body: unknown): body is ImportReport {
+  const b = body as Partial<ImportReport> | null;
+  return (
+    !!b &&
+    typeof b === 'object' &&
+    typeof b.workspaceId === 'string' &&
+    !!b.workspaceId &&
+    typeof b.imported === 'object' &&
+    b.imported !== null &&
+    Array.isArray(b.leftOut)
+  );
+}
 
 export async function importWorkspaceExport(
   file: File,
@@ -69,7 +101,10 @@ export async function importWorkspaceExport(
     const message = (body as { message?: unknown } | null)?.message;
     throw new Error(typeof message === 'string' && message ? message : `The import failed (${response.status}).`);
   }
-  return body as ImportReport;
+  // A proxy or an old server can answer 200 with no report. Without this the card showed nothing, and on the
+  // welcome screen it stayed held, so say what is known instead.
+  if (!isReport(body)) throw new Error(NO_REPORT);
+  return body;
 }
 
 /** Table names as a person reads them. */
@@ -103,13 +138,13 @@ export function summary(report: ImportReport) {
 /** What a left-out table holds, in plain words. A table this list does not know keeps its own name. */
 const LEFT_OUT_LABELS: Record<string, string> = {
   apiKeys: 'Device and agent keys',
-  roomCodes: 'Room codes',
+  roomCodes: 'Invite codes',
   grants: 'Permissions',
   githubInstallations: 'GitHub connections',
   githubRepos: 'GitHub repositories',
   githubLinks: 'GitHub links',
   releaseFeeds: 'Release feeds',
-  whatsTrueLinks: "What's true? links",
+  whatsTrueLinks: 'Product docs links',
   databaseForms: 'Public forms',
   runs: 'Agent runs',
   issueMoves: 'Issue moves',

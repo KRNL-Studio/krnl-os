@@ -9,7 +9,12 @@ Use the server URL `https://YOUR_ATLAS_ORIGIN/api/mcp` (for KRNL, `https://os.kr
 - **claude.ai / Claude Desktop:** Settings → Connectors → Add custom connector → paste the URL → Connect.
 - **ChatGPT:** Settings → Connectors (or Apps) → Create / Add custom connector → paste the URL, OAuth → Connect. ChatGPT's search and deep research use the `search` and `fetch` tools.
 - **Grok:** grok.com/connectors → New Connector → Custom → paste the URL → Connect.
-- **Claude Code:** `claude mcp add --transport http krnl-os-cloud https://YOUR_ATLAS_ORIGIN/api/mcp`, then `/mcp` to sign in. On a device with the KRNL OS kit, the local `krnl-os` server is already set up and also has chat, issues and private history.
+- **Claude Code:** `claude mcp add --transport http --scope user krnl-os https://YOUR_ATLAS_ORIGIN/api/mcp`, then `/mcp` to sign in. On a device with the KRNL OS kit, the kit's own `krnl-os` server is already set up and also has chat, issues and private history; `claude mcp add` then says the name is taken, and nothing more is needed.
+- **Codex:** `codex mcp add krnl-os --url https://YOUR_ATLAS_ORIGIN/api/mcp`. It opens the browser to sign in; `codex mcp login krnl-os` asks again.
+
+**Connections → Connect a client** shows these commands with the right address filled in, for KRNL OS on this computer too. A workspace on this computer (the desktop app, at 127.0.0.1) is reached only from this computer: claude.ai, ChatGPT and Claude Desktop's connectors connect from their own servers, so they need a workspace on KRNL Cloud.
+
+With a workspace API key instead of a sign-in (Settings → Devices; it shows these right after it is made): `claude mcp add --transport http --scope user krnl-os https://YOUR_ATLAS_ORIGIN/api/mcp --header "Authorization: Bearer <key>"`, or for Codex `export KRNL_OS_KEY=<key>` and `codex mcp add krnl-os --url https://YOUR_ATLAS_ORIGIN/api/mcp --bearer-token-env-var KRNL_OS_KEY`.
 
 ## Connect an assistant as an agent
 

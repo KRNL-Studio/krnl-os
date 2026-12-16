@@ -7,7 +7,10 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 const dom = await vi.hoisted(async () => {
   const { Window } = await import('happy-dom');
   const window = new Window({ url: 'http://localhost/settings' });
-  const names = new Set([...Object.getOwnPropertyNames(window), ...Object.getOwnPropertyNames(Object.getPrototypeOf(window))]);
+  const names = new Set([
+    ...Object.getOwnPropertyNames(window),
+    ...Object.getOwnPropertyNames(Object.getPrototypeOf(window)),
+  ]);
   for (const name of names) {
     if (name in globalThis || name === 'constructor') continue;
     const value: unknown = Reflect.get(window, name);
@@ -23,7 +26,8 @@ vi.mock('sonner', () => ({ toast }));
 
 const { settingsTabs } = await import('../src/pages/Settings');
 const { projectSettingsTabs } = await import('../src/pages/ProjectSettings');
-const { AutosaveInput, SAVED_MS, SettingsFrame, SettingsGroup, SettingsRow } = await import('../src/pages/SettingsSection');
+const { AutosaveInput, SAVED_MS, SettingsFrame, SettingsGroup, SettingsRow } =
+  await import('../src/pages/SettingsSection');
 const { MemoryRouter } = await import('react-router');
 const { ColourPicker, cleanKey, COLOUR_NAMES } = await import('../src/shell/ColourPicker');
 const { colourFor } = await import('../src/shell/NewProjectDialog');
@@ -36,7 +40,15 @@ const as = (role: string) => ({ me: { role } }) as unknown as W;
 const keys = (tabs: { key: string }[]) => tabs.map((t) => t.key);
 
 test('a hosted admin sees every workspace tab, in order', () => {
-  expect(keys(settingsTabs(as('owner'), false))).toEqual(['general', 'members', 'rules', 'codes', 'agents', 'archive', 'export']);
+  expect(keys(settingsTabs(as('owner'), false))).toEqual([
+    'general',
+    'members',
+    'rules',
+    'codes',
+    'agents',
+    'archive',
+    'export',
+  ]);
   expect(settingsTabs(as('owner'), false).find((t) => t.key === 'codes')?.label).toBe('Invite codes');
 });
 
@@ -51,7 +63,14 @@ test('a member sees no admin tabs', () => {
 });
 
 test('project settings: Members only when hosted, Danger only for an admin', () => {
-  expect(keys(projectSettingsTabs({ admin: true, local: false }))).toEqual(['general', 'tools', 'rules', 'members', 'archive', 'danger']);
+  expect(keys(projectSettingsTabs({ admin: true, local: false }))).toEqual([
+    'general',
+    'tools',
+    'rules',
+    'members',
+    'archive',
+    'danger',
+  ]);
   expect(keys(projectSettingsTabs({ admin: false, local: true }))).toEqual(['general', 'tools', 'rules', 'archive']);
 });
 
@@ -78,7 +97,16 @@ test('review rules: blocking lines are trimmed and unique, rounds stay in bounds
 });
 
 test('an export says where it is and how far along', () => {
-  const p = { phase: 'tables' as const, tables: 10, tableIndex: 5, table: 'issues', rows: 1200, files: 0, filesDone: 0, waiting: false };
+  const p = {
+    phase: 'tables' as const,
+    tables: 10,
+    tableIndex: 5,
+    table: 'issues',
+    rows: 1200,
+    files: 0,
+    filesDone: 0,
+    waiting: false,
+  };
   expect(percent(p)).toBe(35);
   expect(describeExport(p)).toBe('Table 6 of 10, 1,200 rows so far');
   expect(percent({ ...p, phase: 'files', files: 4, filesDone: 2 })).toBe(83);
@@ -123,7 +151,9 @@ async function key(k: string) {
 test('Enter saves the trimmed value and shows Saved for 1.5 s', async () => {
   vi.useFakeTimers();
   const onSave = vi.fn(async () => {});
-  await act(() => root.render(createElement(AutosaveInput, { id: 'n', value: 'Old', onSave, 'aria-label': 'Name' })));
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Old', onSave, 'aria-label': 'Name' })),
+  );
   await type('  New  ');
   await key('Enter');
   expect(onSave).toHaveBeenCalledWith('New');
@@ -135,7 +165,9 @@ test('Enter saves the trimmed value and shows Saved for 1.5 s', async () => {
 
 test('Escape puts the saved value back without saving', async () => {
   const onSave = vi.fn(async () => {});
-  await act(() => root.render(createElement(AutosaveInput, { id: 'n', value: 'Old', onSave, 'aria-label': 'Name' })));
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Old', onSave, 'aria-label': 'Name' })),
+  );
   await type('Changed');
   await key('Escape');
   expect(field().value).toBe('Old');
@@ -144,7 +176,9 @@ test('Escape puts the saved value back without saving', async () => {
 
 test('a declined save goes back quietly, a refused one goes back with a toast', async () => {
   const declined = vi.fn(async () => false as const);
-  await act(() => root.render(createElement(AutosaveInput, { id: 'n', value: 'KEY', onSave: declined, 'aria-label': 'Key' })));
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'KEY', 'onSave': declined, 'aria-label': 'Key' })),
+  );
   await type('NEW');
   await key('Enter');
   expect(declined).toHaveBeenCalledWith('NEW');
@@ -154,16 +188,120 @@ test('a declined save goes back quietly, a refused one goes back with a toast', 
   const refused = vi.fn(async () => {
     throw new Error('That key is taken');
   });
-  await act(() => root.render(createElement(AutosaveInput, { id: 'n', value: 'KEY', onSave: refused, 'aria-label': 'Key' })));
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'KEY', 'onSave': refused, 'aria-label': 'Key' })),
+  );
   await type('TAKEN');
   await key('Enter');
   expect(field().value).toBe('KEY');
   expect(toast.error).toHaveBeenCalledTimes(1);
 });
 
+test('an edit made while a save is on its way is saved after it, not dropped', async () => {
+  let finish = () => {};
+  const onSave = vi.fn((next: string) =>
+    next === 'First' ? new Promise<void>((done) => (finish = done)) : Promise.resolve(),
+  );
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Old', onSave, 'aria-label': 'Name' })),
+  );
+  await type('First');
+  await key('Enter');
+  expect(onSave).toHaveBeenCalledTimes(1);
+  // The server has not answered yet: the person types again and leaves the field.
+  await type('Second');
+  await key('Enter');
+  expect(field().value).toBe('Second');
+  await act(async () => finish());
+  expect(onSave).toHaveBeenLastCalledWith('Second');
+  expect(field().value).toBe('Second');
+});
+
+test('Escape while a save is on its way goes back to that save, and leaving then saves nothing more', async () => {
+  let finish = () => {};
+  const onSave = vi.fn((next: string) =>
+    next === 'First' ? new Promise<void>((done) => (finish = done)) : Promise.resolve(),
+  );
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Old', onSave, 'aria-label': 'Name' })),
+  );
+  await type('First');
+  await key('Enter');
+  await type('Typo');
+  await key('Escape');
+  expect(field().value).toBe('First');
+  await key('Enter');
+  await act(async () => finish());
+  // Before, Escape showed "Old", and that was queued and saved over "First" once it landed.
+  expect(onSave.mock.calls).toEqual([['First']]);
+  expect(field().value).toBe('First');
+});
+
+test('an edit queued after the field moved to another project saves to that project', async () => {
+  // Project settings can go from one project to another without a new field (the command menu does).
+  let finish = () => {};
+  const saveA = vi.fn((_: string) => new Promise<void>((done) => (finish = done)));
+  const saveB = vi.fn(async (_: string) => {});
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Alpha', 'onSave': saveA, 'aria-label': 'Name' })),
+  );
+  await type('Alpha two');
+  await key('Enter');
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Beta', 'onSave': saveB, 'aria-label': 'Name' })),
+  );
+  await type('Beta two');
+  await key('Enter');
+  await act(async () => finish());
+  expect(saveA.mock.calls).toEqual([['Alpha two']]);
+  expect(saveB.mock.calls).toEqual([['Beta two']]);
+  expect(field().value).toBe('Beta two');
+});
+
+test('Escape while a save is on its way, then a refusal, sends that save once and says so once', async () => {
+  let refuse = (_: Error) => {};
+  const onSave = vi.fn((_: string) => new Promise<void>((_done, fail) => (refuse = fail)));
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Old', onSave, 'aria-label': 'Name' })),
+  );
+  await type('First');
+  await key('Enter');
+  await type('Typo');
+  await key('Escape');
+  await key('Enter');
+  await act(async () => refuse(new Error('Network down')));
+  // Before, leaving the field queued "First" again, so a refused save went a second time with a second toast.
+  expect(onSave.mock.calls).toEqual([['First']]);
+  expect(toast.error).toHaveBeenCalledTimes(1);
+  expect(field().value).toBe('Old');
+});
+
+test('a value from the server that lands during a save stays the base, so typing the saved value again saves it', async () => {
+  let finish = () => {};
+  let calls = 0;
+  const onSave = vi.fn((_: string) => (++calls === 1 ? new Promise<void>((done) => (finish = done)) : Promise.resolve()));
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Old', onSave, 'aria-label': 'Name' })),
+  );
+  await type('Mine');
+  await key('Enter');
+  // Someone else's edit arrives after ours, then ours finishes.
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Theirs', onSave, 'aria-label': 'Name' })),
+  );
+  await act(async () => finish());
+  expect(field().value).toBe('Theirs');
+  await type('Mine');
+  await key('Enter');
+  // Without the guard the field took "Mine" as saved and sent nothing, leaving "Theirs" on the server.
+  expect(onSave.mock.calls).toEqual([['Mine'], ['Mine']]);
+});
+
 test('an empty required field is not saved', async () => {
   const onSave = vi.fn(async () => {});
-  await act(() => root.render(createElement(AutosaveInput, { id: 'n', value: 'Old', onSave, 'aria-label': 'Name' })));
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Old', onSave, 'aria-label': 'Name' })),
+  );
   await type('   ');
   await key('Enter');
   expect(onSave).not.toHaveBeenCalled();
@@ -202,6 +340,27 @@ test('the colour swatches are one Tab stop, and the arrows move and pick', async
   expect(onChange).toHaveBeenLastCalledWith(PROJECT_COLOURS[7]);
 });
 
+test('a colour save that fails after a later pick leaves the later pick showing', async () => {
+  const saves: { resolve: () => void; reject: (e: Error) => void }[] = [];
+  const onChange = vi.fn(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        saves.push({ resolve, reject });
+      }),
+  );
+  await act(() => root.render(createElement(ColourPicker, { value: PROJECT_COLOURS[0], onChange })));
+  const radios = () => [...host.querySelectorAll('[role="radio"]')] as HTMLButtonElement[];
+  await act(() => radios()[2].click());
+  await act(() => radios()[5].click());
+  // The first save fails while the second is still on its way: the second pick stays.
+  await act(async () => saves[0].reject(new Error('Network down')));
+  expect(radios()[5].getAttribute('aria-checked')).toBe('true');
+  expect(toast.error).toHaveBeenCalled();
+  // The latest save failing puts back the saved colour.
+  await act(async () => saves[1].reject(new Error('Network down')));
+  expect(radios()[0].getAttribute('aria-checked')).toBe('true');
+});
+
 test('a settings page starts its first group at the top of the content, with no margin above it', async () => {
   const row = createElement(SettingsRow, { title: 'Name' });
   const frame = createElement(SettingsFrame, { title: 'General', nav: null }, createElement(SettingsGroup, null, row));
@@ -213,7 +372,15 @@ test('a settings page starts its first group at the top of the content, with no 
 });
 
 test('Connectors shows only to an admin of a core that runs connectors', () => {
-  expect(keys(settingsTabs(as('owner'), true, true))).toEqual(['general', 'sharing', 'rules', 'agents', 'archive', 'export', 'connectors']);
+  expect(keys(settingsTabs(as('owner'), true, true))).toEqual([
+    'general',
+    'sharing',
+    'rules',
+    'agents',
+    'archive',
+    'export',
+    'connectors',
+  ]);
   expect(keys(settingsTabs(as('owner'), true, false))).not.toContain('connectors');
   expect(keys(settingsTabs(as('member'), true, true))).not.toContain('connectors');
 });

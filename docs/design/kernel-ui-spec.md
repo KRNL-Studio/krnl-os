@@ -107,8 +107,10 @@ Four levels, no others. New Tailwind colours: `subtle-foreground`, `faint-foregr
 |---|---|---|---|
 | text-1 | `--foreground` (`ink-900`) | titles, row titles, values, active nav | 4.5:1 on every ground and fill |
 | text-2 | `--muted-foreground` (`ink-600`) | nav labels, secondary lines, descriptions | 4.5:1 on every ground and fill |
-| text-3 | `--subtle-foreground` (`ink-500`) | metadata: times, counts, keys, crumb parents and separators, group labels | 4.5:1 on every base ground |
-| text-4 | `--faint-foreground` (`ink-400`) | icons at rest, placeholders, disabled | 3:1 (non-text) on every base ground |
+| text-3 | `--subtle-foreground` (`ink-500`) | metadata: times, counts, keys, crumb parents and separators, group labels; an empty value's words (No due date, Add description…) | 4.5:1 on every base ground |
+| text-4 | `--faint-foreground` (`ink-400`) | icons at rest, a field's placeholder attribute, disabled | 3:1 (non-text) on every base ground |
+
+Words are never text-4: a control that shows an empty value in words shows them in text-3 (`tests/text-levels.test.ts`).
 
 **Lift rule.** Base grounds are chrome, panel, card, raised, popover and muted. Inside any row or item that
 carries a fill (hover, keyboard current, selected, pressed, active nav), text-3 and text-4 lift to text-2, and
@@ -261,9 +263,14 @@ The panel moves from `rounded-xl` to `rounded-2xl` in `sidebar.tsx`. CSS may use
 | Width | Max | Used by |
 |---|---|---|
 | `narrow` | 400 | first run, welcome, sign-in, join, terms, account closing |
-| `read` | 720 | issue main column, doc text column, settings content, rules, release detail, history session |
-| `list` | 960 | inbox, my issues, knowledge, folders, boards list, releases list, agents, history, overview, connections |
-| `full` | none | project issues list and board, database, chat, board canvas |
+| `read` | 720 | issue main column, doc text column, rules, release detail, history session |
+| `list` | 960 | inbox, my issues, knowledge, folders, boards list, releases list, agents, history, overview, connections, settings (its nav and content centred in it as a pair, 7) |
+| `full` | none | project issues list and board, database, chat, board canvas, App Pages, database record (a body as wide as a `read` column's text and its 360 rail, centred) |
+
+The max includes the body padding, so a `read` page holds 672 of text. Every page sits in a `PageBody`; the one
+column that is not one is the doc page's, whose 672 of text has BlockNote's 54 px gutter each side (780), where its
+drag handles sit.
+`tests/page-layout.test.ts` refuses a hand-made centred column or a copy of the body padding.
 
 Body padding 24 left and right (16 below 768), 24 top, 64 bottom. Alignment: the header trail starts at 24 px
 from the panel edge. In `full` pages rows run edge to edge and their leading slot starts at 24 (16 padding + 8
@@ -700,8 +707,9 @@ with a "+" on hover (always on touch). From top:
    the header's foot. Apps lists the project's App Pages and shows only where the backend has them (the core, not
    the legacy hosted backend), to whoever can read the project's knowledge (decision 16). The tabs show on those
    pages only (any chat channel counts as Chat); an issue, a doc, an open App Page or settings keep the trail
-   alone. A last crumb that only repeats the tab's name is kept for screen readers and
-   phones, and hidden from 768 px. Below 768 px there are no tabs: the trail's back arrow and the command menu
+   alone. From 768 px only the project's crumb comes before the tabs, so they sit in the same place on every tab
+   page: crumbs that only repeat the tab's name are kept for screen readers and phones, and a channel's switcher
+   follows the tabs after a slash. Below 768 px there are no tabs: the trail's back arrow and the command menu
    reach every page. Folders, Product docs, Releases, Dev mode, Changelog, Rules and Archive are not tabs: set-up
    tools live in project settings > Tools, the project "⋯" menu and the command menu. Dropping a doc on a
    project row moves it out of its folder (`onDropRef`).

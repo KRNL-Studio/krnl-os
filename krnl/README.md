@@ -35,10 +35,10 @@ A path the core has not ported yet stops with `unported!("module:function")`, wh
 
 ## Run it
 
-Large build output goes to the data disk on the ROG:
+Large build output can go to a bigger disk:
 
 ```bash
-export CARGO_TARGET_DIR=/mnt/rog-data/Media/krnl-desktop/target
+export CARGO_TARGET_DIR=/path/to/big-disk/krnl-target
 ```
 
 Tests:
@@ -53,6 +53,23 @@ The desktop app, with two windows on one database (build the UI first):
 (cd ../hub && npm run build:desktop)
 cargo run -p krnl-desktop -- --windows 2
 ```
+
+To drive a real window without touching your own data, give it a profile of its own. A debug build
+shares your keychain profile and data folder; a profile never does:
+
+```bash
+cargo run -p krnl-desktop -- --profile agent
+```
+
+`--profile NAME` (lowercase letters, digits and hyphens) keeps the database key and every other key
+under the keychain profile NAME, the database, its port file, krnld and connectors in `profiles/NAME`
+inside the app's data folder, the start-up log in `profiles/NAME` inside its log folder, and the
+window's browser storage in the profile's folder (on a Mac, a store of its own, from macOS 14). A
+line in the log at start says which profile runs. It works in a release build too. `--profile default` is
+your own; another spelling of it is refused, and so is a `--db` in your own data folder. A profile still
+shares what belongs to the computer: the updater checks for and installs updates as usual, "keep agents
+running" installs a login service (named for the profile), files save to your Downloads folder, and
+sign-ins open your own browser. Before macOS 14 a Mac window shares your browser storage.
 
 When it can't start, it says why in a dialog, adds the details to `startup.log` in the app's log
 folder, and exits with code 1 once the dialog is answered. Unattended runs set `KRNL_NO_DIALOG=1`
@@ -157,7 +174,7 @@ cargo run -p krnl-api --bin krnl-serve -- --db /tmp/krnl/krnl.db --key-hex $(ope
 
   `--installed` checks a package instead, a release build without the feature: it opens the app once
   on a new database, waits for the first answer, and with `--shot FILE` saves a picture of the window.
-  The app keeps its key under the usual `default` profile, which on Linux is the throwaway keyring.
+  It launches the package with `--profile`, so the run keeps to a profile of its own.
 
   `--no-keyring` (Linux) runs the app with no Secret Service at all, so it keeps its key as a systemd
   credential beside the database, `krnl.db.key.cred` (krnl-keys' fallback, systemd 256 or newer); the

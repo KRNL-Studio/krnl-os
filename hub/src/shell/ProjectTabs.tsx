@@ -81,7 +81,8 @@ export function ProjectTabs({ tabs, current }: { tabs: ProjectTab[]; current: st
             onFocus={warm}
             className={cn(
               'relative flex items-center px-2.5 text-sm text-subtle-foreground transition-colors duration-(--dur-fast) hover:text-foreground hover:duration-0',
-              'focus-visible:rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+              // The ring sits inside the tab: the header is only as tall as the tabs.
+              'focus-visible:rounded-md focus-visible:-outline-offset-2',
               on &&
                 'font-medium text-foreground after:absolute after:inset-x-2.5 after:bottom-0 after:h-0.5 after:bg-foreground',
             )}

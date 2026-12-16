@@ -49,6 +49,10 @@
 //! KRNL_BLOB_DELETE_GRACE_SECS, KRNL_MAX_IMPORT_BYTES, KRNL_SHUTDOWN_GRACE_SECS, KRNL_TRUST_PROXY (1),
 //! KRNL_TRUST_PROXY_HEADER, KRNL_TRUSTED_PROXIES (comma separated), KRNL_INIT (1), KRNL_RESTORE (1), KRNL_WORKOS_ALLOWED_ORIGIN, KRNL_BACKUP_KEY, KRNL_CLOUD_WORKSPACE_ID, and the object store's KRNL_BLOB_BACKEND and KRNL_S3_*
 //! (storage_s3.rs).
+//! A hosted core whose ATLAS_PUBLIC_URL is unset takes it from an https:// public origin
+//! (KRNL_PUBLIC_ORIGIN), so remote MCP, dev mode passes and what changed? links are served at the address
+//! browsers use rather than answering "Configure ATLAS_PUBLIC_URL". A value that is set is kept as it is.
+//!
 //! The server defaults to two Tokio workers and up to 16 blocking threads. Set KRNL_WORKER_THREADS or
 //! TOKIO_WORKER_THREADS to change the worker count, and KRNL_MAX_BLOCKING_THREADS for the blocking pool.
 //!
@@ -199,8 +203,36 @@ fn main() -> Result<()> {
         (Some("invite" | "devices"), _) => {
             serve_runtime(|name| std::env::var(name).ok())?.block_on(admin_command(&args))
         }
-        _ => serve_runtime(|name| std::env::var(name).ok())?.block_on(serve(&args)),
+        _ => {
+            // It changes the environment, so it comes before the runtime starts any thread.
+            if let Some(url) = derived_public_url(&args, |name| std::env::var(name).ok()) {
+                tracing::info!("ATLAS_PUBLIC_URL is not set: using the public origin, {url}");
+                std::env::set_var("ATLAS_PUBLIC_URL", url);
+            }
+            serve_runtime(|name| std::env::var(name).ok())?.block_on(serve(&args))
+        }
     }
+}
+
+/// ATLAS_PUBLIC_URL for a hosted core that was given none: its https:// public origin. None for a core for
+/// one person, an http:// origin (remote MCP refuses one), or a value that is set already.
+fn derived_public_url(args: &[String], env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if env("ATLAS_PUBLIC_URL").is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    let configured = |name: &str, var: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1).cloned())
+            .or_else(|| env(var))
+            .filter(|v| !v.trim().is_empty())
+    };
+    let mode: AuthMode = configured("--auth-mode", "KRNL_AUTH_MODE").as_deref().unwrap_or("local").parse().ok()?;
+    if mode == AuthMode::Local {
+        return None;
+    }
+    let origin = krnl_api::storage::parse_public_origin(&configured("--public-origin", "KRNL_PUBLIC_ORIGIN")?).ok()?;
+    (origin.scheme() == "https").then(|| origin.origin().ascii_serialization())
 }
 
 /// Where `invite` and `devices` reach the running server, and the host they name (see the module's
@@ -938,6 +970,39 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    // Remote MCP answers 503 "Configure ATLAS_PUBLIC_URL" without it, so a hosted core takes it from the
+    // https:// origin browsers use; a value that is set is the operator's and is kept.
+    #[test]
+    fn a_hosted_core_takes_atlas_public_url_from_its_https_public_origin() {
+        fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+            move |name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+        }
+        let none = args(&["krnl-serve"]);
+        let hosted = [("KRNL_AUTH_MODE", "workos"), ("KRNL_PUBLIC_ORIGIN", "https://os.krnl.studio")];
+        assert_eq!(derived_public_url(&none, env(&hosted)).as_deref(), Some("https://os.krnl.studio"));
+        // From the flags as from the environment, with a port kept and the slash dropped.
+        let flags = args(&["krnl-serve", "--auth-mode", "token", "--public-origin", "https://Krnl.Example:8443/"]);
+        assert_eq!(derived_public_url(&flags, env(&[])).as_deref(), Some("https://krnl.example:8443"));
+        let set = [
+            ("KRNL_AUTH_MODE", "token"),
+            ("KRNL_PUBLIC_ORIGIN", "https://a.example"),
+            ("ATLAS_PUBLIC_URL", "https://b.example"),
+        ];
+        assert_eq!(derived_public_url(&none, env(&set)), None, "a value that is set is kept");
+        let blank =
+            [("KRNL_AUTH_MODE", "token"), ("KRNL_PUBLIC_ORIGIN", "https://a.example"), ("ATLAS_PUBLIC_URL", " ")];
+        assert_eq!(derived_public_url(&none, env(&blank)).as_deref(), Some("https://a.example"));
+        for vars in [
+            &[("KRNL_PUBLIC_ORIGIN", "https://a.example")][..],
+            &[("KRNL_AUTH_MODE", "local"), ("KRNL_PUBLIC_ORIGIN", "https://a.example")],
+            &[("KRNL_AUTH_MODE", "token"), ("KRNL_PUBLIC_ORIGIN", "http://a.example")],
+            &[("KRNL_AUTH_MODE", "token"), ("KRNL_PUBLIC_ORIGIN", "https://a.example/path")],
+            &[("KRNL_AUTH_MODE", "token")],
+        ] {
+            assert_eq!(derived_public_url(&none, env(vars)), None, "{vars:?}");
+        }
     }
 
     #[test]

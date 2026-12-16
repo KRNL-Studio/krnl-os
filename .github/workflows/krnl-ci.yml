@@ -59,7 +59,9 @@ env:
 jobs:
   core-checks:
     name: core checks (fmt, clippy)
-    if: github.event_name != 'schedule' && github.event.action != 'labeled'
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'schedule' && github.event.action != 'labeled')
     runs-on: boat
     outputs:
       sync: ${{ steps.scope.outputs.sync }}
@@ -93,6 +95,8 @@ jobs:
           node --test tools/check-release-version.test.mjs tools/gates.test.mjs
       - name: Check the VPS setup script
         run: node --test tools/vps-setup.test.mjs
+      - name: Check the cutover checks
+        run: node --test tools/cutover/check.test.mjs
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -116,7 +120,9 @@ jobs:
 
   core-tests:
     name: core tests
-    if: github.event_name != 'schedule' && (github.event.action != 'labeled' || github.event.label.name == 'ci-mold-benchmark')
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'schedule' && (github.event.action != 'labeled' || github.event.label.name == 'ci-mold-benchmark'))
     runs-on: boat
     env:
       # The workspace tests can outlast the compiler cache server's idle timeout.
@@ -183,7 +189,8 @@ jobs:
     name: sync and identity (clippy, test)
     needs: core-checks
     if: >-
-      !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       needs.core-checks.outputs.sync == 'true')
     runs-on: boat
     defaults:
@@ -209,7 +216,9 @@ jobs:
   # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job.
   desktop:
     name: desktop shell (clippy)
-    if: github.event_name != 'schedule' && github.event.action != 'labeled'
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'schedule' && github.event.action != 'labeled')
     runs-on: boat
     defaults:
       run:

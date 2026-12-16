@@ -271,3 +271,13 @@ fn a_socket_path_too_long_for_unix_goes_in_a_short_folder() {
     assert!(args[3].len() <= 100, "{}", args[3]);
     assert!(args[3].ends_with(".sock"));
 }
+
+#[test]
+fn a_launch_on_another_profile_names_a_service_of_its_own() {
+    assert_eq!(service_for("default"), "krnld-desktop");
+    assert_eq!(service_for("agent"), "krnld-desktop-agent");
+    let dir = Scratch::new("runner-profile");
+    let db = dir.path().join("krnl.db");
+    assert_eq!(LocalRunner::new(ORIGIN, &db, "default").service, "krnld-desktop");
+    assert_eq!(LocalRunner::new(ORIGIN, &db, "agent").service, "krnld-desktop-agent");
+}

@@ -818,6 +818,12 @@ pub fn has_workos_bearer(headers: &HeaderMap) -> bool {
 pub(crate) async fn layer(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
     req.headers_mut().remove(VERIFIED);
     req.headers_mut().remove(VERIFIED_DEVICE);
+    // One request, one credential. Sent twice, this layer reads neither (`bearer_token` reads them joined),
+    // while a route that reads the first (`bearer` in lib.rs) would take whatever came first, the launch
+    // token included, which only this layer may ever stand in. Both are dropped: the request has no sign-in.
+    if req.headers().get_all(header::AUTHORIZATION).iter().nth(1).is_some() {
+        req.headers_mut().remove(header::AUTHORIZATION);
+    }
     if let Some(token) = crate::functions::bearer_token(req.headers()) {
         if bool::from(token.as_bytes().ct_eq(app.token.as_bytes())) {
             // Never from outside: the launch token is only ever stood in by this layer.

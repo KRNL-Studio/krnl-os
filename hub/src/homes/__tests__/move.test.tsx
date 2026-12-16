@@ -208,6 +208,42 @@ describe('moving a home', () => {
     expect(opened).toHaveBeenCalledWith(vps);
   });
 
+  test('an app that stops answering is asked less often, and after about a minute the dialog says so', async () => {
+    desktop();
+    status = progress({
+      standing: 'running',
+      step: 'transfer',
+      total: 10,
+      sent: 5,
+      message: 'Sending a copy to Studio VPS.',
+    });
+    const closed = vi.fn();
+    vi.useFakeTimers();
+    try {
+      await act(async () =>
+        root.render(<MoveDialog direction="away" servers={[vps]} onClose={closed} onOpen={() => {}} />),
+      );
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+      // No move at all while one was running: the dialog keeps the last progress, never its first screen.
+      status = null;
+      const asks = () => calls.filter((c) => c.command === 'remote_home_move_status').length;
+      const before = asks();
+      for (let ms = 0; ms < 20_000; ms += 100) await act(async () => vi.advanceTimersByTimeAsync(100));
+      expect(document.body.textContent).toContain('Sending a copy to Studio VPS.');
+      expect(button('Move')).toBeUndefined();
+      // Backing off: 20 s at 400 ms would be 50 asks.
+      expect(asks() - before).toBeLessThan(10);
+      expect(document.querySelector('[role="alert"]')).toBeNull();
+
+      for (let ms = 0; ms < 60_000; ms += 500) await act(async () => vi.advanceTimersByTimeAsync(500));
+      expect(document.body.textContent).toContain('may still be running');
+      await act(async () => button('Close')!.click());
+      expect(closed).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test('a move that could not put things back never says this Mac takes changes again', async () => {
     desktop();
     status = progress({ standing: 'running', step: 'install' });

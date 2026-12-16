@@ -1,7 +1,7 @@
 {
   "name": "atlas-share",
   "private": true,
-  "license": "FSL-1.1-ALv2",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "type": "module",
   "description": "Atlas sharing: edge function, dev server, tests and the static viewer. No dependencies — `type: module` is here only so Node reads function/logic.js as ESM, which is how Deno reads it too.",
   "scripts": {

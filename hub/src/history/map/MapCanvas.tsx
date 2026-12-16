@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { format } from 'date-fns';
 import { subtree, type MNode, type Tree } from './layout';
+import { followPointer } from './drag';
 
 export type MapHandle = { fit: () => void; zoom: (factor: number) => void; show: (nodes: MNode[]) => void };
 
@@ -479,12 +480,8 @@ export const MapCanvas = forwardRef<MapHandle, Props>(function MapCanvas(props, 
       const R = live.current.tree.maxR + 60 || 1;
       const s = Math.min(m.width, m.height) / (R * 2);
       const set = (ev: PointerEvent) => { cam.cx = (ev.clientX - m.left - m.width / 2) / s; cam.cy = (ev.clientY - m.top - m.height / 2) / s; tween = null; ask(); };
-      try { mc.setPointerCapture(e.pointerId); } catch { /* synthetic */ }
       set(e);
-      const mv = (ev: PointerEvent) => set(ev);
-      const end = () => { mc.removeEventListener('pointermove', mv); mc.removeEventListener('pointerup', end); };
-      mc.addEventListener('pointermove', mv);
-      mc.addEventListener('pointerup', end);
+      followPointer(mc, e, set);
     };
 
     cv.addEventListener('pointerdown', down);

@@ -68,11 +68,22 @@ COPY --from=build /out/krnl-cloud /usr/local/bin/krnl-cloud
 # Hold: while /data/krnl-cloud.hold exists, the machine starts without the control plane, so an
 # operator can replace the control database with nothing holding it open
 # (docs/cloud-rollback.md). Other commands, such as `krnl-cloud ops-status`, still run.
+# It holds the same way when there is no control database and KRNL_CLOUD_INIT is not 1: krnl-cloud
+# would refuse to start, and a machine that stops cannot be reached to restore one onto a new volume.
 COPY --chmod=0755 <<'EOF' /usr/local/bin/krnl-entrypoint
 #!/bin/sh
 set -eu
-if [ "$*" = krnl-cloud ] && [ -e /data/krnl-cloud.hold ]; then
-  echo "krnl-entrypoint: /data/krnl-cloud.hold is present, so krnl-cloud is not running. Remove it and restart the machine to serve again." >&2
+hold=
+if [ "$*" = krnl-cloud ]; then
+  db=${KRNL_CLOUD_DB_PATH:-/data/control.db}
+  if [ -e /data/krnl-cloud.hold ]; then
+    hold="/data/krnl-cloud.hold is present, so krnl-cloud is not running. Remove it and restart the machine to serve again."
+  elif [ ! -s "$db" ] && [ "${KRNL_CLOUD_INIT:-}" != 1 ]; then
+    hold="there is no control database at $db, so krnl-cloud is not running. Attach the volume that holds it, or put a verified backup there and restart the machine (docs/cloud-rollback.md). On the very first start only, set KRNL_CLOUD_INIT=1."
+  fi
+fi
+if [ -n "$hold" ]; then
+  echo "krnl-entrypoint: $hold" >&2
   # Wait in this shell, not in `sleep`: as PID 1 under Docker, a process without its own handler
   # ignores SIGINT and SIGTERM, and every stop would wait for SIGKILL.
   trap 'exit 0' INT TERM

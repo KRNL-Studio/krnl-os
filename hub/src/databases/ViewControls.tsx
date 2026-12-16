@@ -71,7 +71,7 @@ function ChoiceMenu({
         render={<Button variant="secondary" size="sm" className={cn('db-choice', className)} disabled={disabled} />}
         aria-label={label}
       >
-        <span className={cn('min-w-0 truncate font-normal', !current && 'text-faint-foreground')}>
+        <span className={cn('min-w-0 truncate font-normal', !current && 'text-subtle-foreground')}>
           {current ? current.label : placeholder}
         </span>
         <ChevronDown aria-hidden className="ml-auto text-faint-foreground" />
@@ -152,7 +152,7 @@ function MultiChoiceMenu({
     <div className="flex min-w-40 grow basis-0 flex-wrap items-center gap-1">
       <DropdownMenu>
         <DropdownMenuTrigger render={<Button variant="secondary" size="sm" className="db-choice" />} aria-label={label}>
-          <span className={cn('min-w-0 truncate font-normal', !value.length && 'text-faint-foreground')}>
+          <span className={cn('min-w-0 truncate font-normal', !value.length && 'text-subtle-foreground')}>
             {value.length ? 'Change values' : 'Choose values'}
           </span>
           <ChevronDown aria-hidden className="ml-auto text-faint-foreground" />
@@ -359,6 +359,14 @@ function FilterGroup({
   remove?: () => void;
   depth?: number;
 }) {
+  // Rows are keyed by place, and a rule keeps an unfinished edit (a condition still waiting for its value) to
+  // itself. After a removal the rule below moved up into the removed one's place and showed its unfinished edit
+  // instead of its own saved rule. Each removal draws the rows afresh from what is saved.
+  const [removals, setRemovals] = useState(0);
+  const removeRule = (i: number) => {
+    setRemovals((n) => n + 1);
+    change({ ...filter, filters: filter.filters.filter((_, j) => j !== i) });
+  };
   return (
     <div className={cn('db-filter-group', depth > 0 && 'db-filter-group-nested')}>
       {depth > 0 && (
@@ -382,22 +390,22 @@ function FilterGroup({
       {filter.filters.map((f, i) =>
         'filters' in f ? (
           <FilterGroup
-            key={i}
+            key={`${removals}-${i}`}
             filter={f}
             properties={properties}
             members={members}
             depth={depth + 1}
             change={(next) => change({ ...filter, filters: filter.filters.map((x, j) => (j === i ? next : x)) })}
-            remove={() => change({ ...filter, filters: filter.filters.filter((_, j) => j !== i) })}
+            remove={() => removeRule(i)}
           />
         ) : (
           <ConditionRow
-            key={i}
+            key={`${removals}-${i}`}
             filter={f}
             properties={properties}
             members={members}
             change={(next) => change({ ...filter, filters: filter.filters.map((x, j) => (j === i ? next : x)) })}
-            remove={() => change({ ...filter, filters: filter.filters.filter((_, j) => j !== i) })}
+            remove={() => removeRule(i)}
           />
         ),
       )}

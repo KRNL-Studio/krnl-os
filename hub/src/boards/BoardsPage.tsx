@@ -46,6 +46,12 @@ type BoardMeta = {
  */
 export function BoardsPage() {
   const { projectId } = useParams();
+  // One project route stays mounted when you move to another project's Boards, so the list is keyed by its project:
+  // its filters, ticked boards and the template picker start empty in each project, as Docs does.
+  return <BoardsList key={projectId ?? ''} projectId={projectId} />;
+}
+
+function BoardsList({ projectId }: { projectId: string | undefined }) {
   const w = useWorkspace();
   const mobile = useIsMobile();
   const backend = useConvex();
@@ -75,7 +81,9 @@ export function BoardsPage() {
   const ids = boards.map((b) => b._id as string);
   const { checked, toggle, clear, all: selectAll } = useChecked();
   useEscapeClears(checked.size > 0, clear);
-  const picked = boards.filter((b) => checked.has(b._id)).map((b) => ({ kind: 'board' as const, id: b._id, name: b.name }));
+  const picked = boards
+    .filter((b) => checked.has(b._id))
+    .map((b) => ({ kind: 'board' as const, id: b._id, name: b.name }));
   const canEdit = !!data?.canEdit;
 
   const [choosing, setChoosing] = useState(false);
@@ -141,7 +149,12 @@ export function BoardsPage() {
           },
         ]
       : []),
-    ...(canEdit ? [{ separator: true } as const, { id: 'archive', label: 'Archive', icon: Archive, onSelect: () => void archive(b) }] : []),
+    ...(canEdit
+      ? [
+          { separator: true } as const,
+          { id: 'archive', label: 'Archive', icon: Archive, onSelect: () => void archive(b) },
+        ]
+      : []),
   ];
 
   const trail = [homeCrumb(w, projectId), { label: 'Boards' }];
@@ -153,10 +166,14 @@ export function BoardsPage() {
         actions={
           <Toolbar
             filter={{ fields, value: filters, onChange: setFilters, text }}
-            action={canEdit && !mobile ? { label: 'New board', icon: Plus, onClick: () => setChoosing(true) } : undefined}
+            action={
+              canEdit && !mobile ? { label: 'New board', icon: Plus, onClick: () => setChoosing(true) } : undefined
+            }
           />
         }
-        chips={filters.length ? <FilterChips fields={fields} value={filters} onChange={setFilters} text={text} /> : undefined}
+        chips={
+          filters.length ? <FilterChips fields={fields} value={filters} onChange={setFilters} text={text} /> : undefined
+        }
       />
       <PageBody width="list">
         <QueryState
@@ -169,7 +186,9 @@ export function BoardsPage() {
             ) : (
               <Empty
                 line="No boards yet"
-                action={canEdit && !mobile ? { label: 'New board', icon: Plus, onClick: () => setChoosing(true) } : undefined}
+                action={
+                  canEdit && !mobile ? { label: 'New board', icon: Plus, onClick: () => setChoosing(true) } : undefined
+                }
               />
             )
           }
@@ -193,7 +212,9 @@ export function BoardsPage() {
               </ul>
             ) : (
               <Empty
-                line={filters.every((f) => f.field === BOARD_FIELD.folder) ? 'No boards in this folder' : 'No boards match'}
+                line={
+                  filters.every((f) => f.field === BOARD_FIELD.folder) ? 'No boards in this folder' : 'No boards match'
+                }
                 action={{ label: 'Clear filters', onClick: () => setFilters([]) }}
                 texture={false}
               />

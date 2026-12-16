@@ -34,6 +34,13 @@
   --radius-lg: 8px;
   --radius-2xl: 12px;
 
+  /* The app's type scale (src/index.css): the steps the board's own controls and labels use. What people
+     write on a card keeps its own sizes (small, medium, large), which are content, not chrome. */
+  --text-2xs: 0.6875rem;
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-md: 0.9375rem;
+
   /* Note colours: the app's tinted fills, so a note reads like the rest of the app. */
   --ink-100: #eeeeeb;
   --warning-bg: #fbf0d6;
@@ -91,9 +98,12 @@
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
+/* A rem is 16 px here whatever the browser's default text size: a card measures the same for everyone, as the
+   measured sizes are shared (sizes.json) and the board picture is drawn from them. */
+html { font-size: 16px; }
 html, body { height: 100%; overflow: hidden; }
 body {
-  font: 13px/1.43 var(--font-sans);
+  font: var(--text-sm)/1.43 var(--font-sans);
   color: var(--foreground); background: var(--background);
   -webkit-font-smoothing: antialiased;
   -webkit-user-select: none; user-select: none;
@@ -230,7 +240,7 @@ body.dragging .card { transition: none; }
 .cmp.checklist .tick {
   flex: none; width: 16px; height: 16px; margin-top: calc(.75em - 8px);
   display: grid; place-items: center; cursor: pointer;
-  font-size: 11px; line-height: 1; font-weight: 600; color: transparent;
+  font-size: var(--text-2xs); line-height: 1; font-weight: 600; color: transparent;
   border: 1px solid var(--input); border-radius: var(--radius-xs); background: var(--card);
   transition: background var(--t-fast) linear, border-color var(--t-fast) linear;
 }
@@ -253,8 +263,8 @@ body.dragging .card { transition: none; }
   color: var(--muted-foreground); cursor: default;
   transition: border-color var(--t-fast) linear, background var(--t-fast) linear;
 }
-.cmp.image .ph span, .cmp.widget .ph span { font-size: 13px; font-weight: 500; color: var(--foreground); }
-.cmp.image .ph em, .cmp.widget .ph em { font-style: normal; font-size: 12px; }
+.cmp.image .ph span, .cmp.widget .ph span { font-size: var(--text-sm); font-weight: 500; color: var(--foreground); }
+.cmp.image .ph em, .cmp.widget .ph em { font-style: normal; font-size: var(--text-xs); }
 .cmp.image .ph:hover, .cmp.widget .ph:hover { border-color: var(--ring); background: color-mix(in oklch, var(--ring) 8%, transparent); }
 .cmp.widget iframe.widget { width: 100%; border: 0; border-radius: var(--radius-lg); display: block; }
 .cmp.widget .widgetph { aspect-ratio: auto; height: 130px; }
@@ -270,28 +280,28 @@ body.dragging .card { transition: none; }
 .cmp.link .linkbody { min-width: 0; flex: 1; }
 .cmp.link .urlin {
   flex: 1; min-width: 0; height: 32px; padding: 0 10px; border-radius: var(--radius-lg);
-  border: 1px solid var(--input); background: var(--card); font-size: 13px;
+  border: 1px solid var(--input); background: var(--card); font-size: var(--text-sm);
   -webkit-user-select: text; user-select: text;
 }
-.cmp.link .urlin:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 2px color-mix(in oklch, var(--ring) 30%, transparent); }
+.cmp.link .urlin:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .cmp.link .openlink {
   flex: none; width: 28px; height: 28px; border-radius: var(--radius-md); align-self: center;
   display: inline-flex; align-items: center; justify-content: center;
-  color: var(--muted-foreground); text-decoration: none; font-size: 14px;
+  color: var(--muted-foreground); text-decoration: none; font-size: var(--text-md);
 }
 .cmp.link .openlink:hover { background: var(--muted); color: var(--foreground); }
-.cmp.link b, .cmp.board b { display: block; font-size: 13px; font-weight: 500; line-height: 1.4; }
-.cmp.link .linkbody em { display: block; font-style: normal; font-size: 12px; color: var(--muted-foreground); margin-top: 2px; }
-.cmp.link span, .cmp.board span span { font-size: 12px; color: var(--muted-foreground); }
+.cmp.link b, .cmp.board b { display: block; font-size: var(--text-sm); font-weight: 500; line-height: 1.4; }
+.cmp.link .linkbody em { display: block; font-style: normal; font-size: var(--text-xs); color: var(--muted-foreground); margin-top: 2px; }
+.cmp.link span, .cmp.board span span { font-size: var(--text-xs); color: var(--muted-foreground); }
 .cmp.board .bicon {
   width: 28px; height: 28px; border-radius: var(--radius-md); flex: none; display: grid; place-items: center;
-  background: var(--accent); color: var(--primary); font-size: 14px;
+  background: var(--accent); color: var(--primary); font-size: var(--text-md);
 }
 
 .cmp.toggle .thead, .cmp.accordion .head { display: flex; align-items: baseline; gap: 6px; font-weight: 500; }
 .cmp.toggle .tchev, .cmp.accordion .chev {
   flex: none; width: 18px; height: 18px; border-radius: var(--radius-xs); align-self: flex-start; margin-top: calc(.75em - 9px);
-  display: grid; place-items: center; font-size: 9px; line-height: 1; color: var(--muted-foreground);
+  display: grid; place-items: center; font-size: var(--text-2xs); line-height: 1; color: var(--muted-foreground);
   transition: transform var(--t-base) var(--ease), background var(--t-fast) linear;
 }
 .cmp.toggle .tchev:hover { background: color-mix(in oklch, var(--foreground) 8%, transparent); color: var(--foreground); }
@@ -307,7 +317,7 @@ body.dragging .card { transition: none; }
 .cmp.toggle .tinner { padding-left: 24px; padding-right: 8px; }
 .cmp.toggle .tinner > .cmp:first-child { margin-top: 6px; }
 .cmp.toggle .tinner .cmp.selcmp::before { inset: -3px -5px; }
-.cmp.toggle .tempty { font-size: 13px; color: var(--muted-foreground); padding: 6px 0 2px; text-align: left; }
+.cmp.toggle .tempty { font-size: var(--text-sm); color: var(--muted-foreground); padding: 6px 0 2px; text-align: left; }
 .cmp.toggle .tempty:hover { color: var(--primary); }
 
 /* The part of a selected card being edited. */
@@ -331,7 +341,7 @@ body.dragging .card { transition: none; }
 body.dragging .frame, body.exporting .frame { transition: none; }
 .framename, .frameinput {
   position: absolute; left: 10px; top: 5px; height: 24px; max-width: calc(100% - 20px);
-  font: 600 13px/22px var(--font-sans); color: var(--muted-foreground); pointer-events: auto;
+  font: 600 var(--text-sm)/22px var(--font-sans); color: var(--muted-foreground); pointer-events: auto;
 }
 .framename {
   padding: 0 6px; border: 0; border-radius: var(--radius-md); background: none; cursor: pointer;
@@ -362,7 +372,7 @@ body.exporting .frame.out { display: none; }
   transform: translate(-60%, -40%) scale(var(--unzoom, 1)); transform-origin: 60% 40%;
   border: 2px solid var(--background); border-radius: 13px 13px 13px var(--radius-xs);
   background: var(--foreground); color: var(--background);
-  font: 600 12px/22px var(--font-sans); text-align: center; cursor: pointer; pointer-events: auto;
+  font: 600 var(--text-xs)/22px var(--font-sans); text-align: center; cursor: pointer; pointer-events: auto;
   transition: top var(--t-base) var(--ease), left var(--t-base) var(--ease);
 }
 .talk:hover { filter: brightness(1.1); }
@@ -383,7 +393,7 @@ body.exporting #talk, body.presenting #talk { display: none; }
 .person svg { width: 16px; height: 16px; fill: var(--who); stroke: #fff; stroke-width: 1.2; stroke-linejoin: round; flex: none; }
 .person span, .personring span {
   padding: 1px 6px; border-radius: var(--radius-md); background: var(--who); color: #fff;
-  font: 600 11px/16px var(--font-sans); white-space: nowrap;
+  font: 600 var(--text-2xs)/16px var(--font-sans); white-space: nowrap;
 }
 .person span { margin-top: 12px; }
 .personring {
@@ -397,7 +407,7 @@ body.dragging .personring { transition: none; }
 body.exporting #people, body.presenting #people { display: none; }
 
 @media (pointer: coarse) {
-  .talk { min-width: 32px; height: 32px; border-radius: 16px 16px 16px var(--radius-xs); line-height: 28px; font-size: 13px; }
+  .talk { min-width: 32px; height: 32px; border-radius: 16px 16px 16px var(--radius-xs); line-height: 28px; font-size: var(--text-sm); }
 }
 
 /* ---------------------------------------------------------------- arrows */
@@ -417,7 +427,7 @@ body.exporting #people, body.presenting #people { display: none; }
 .wirehead.on { fill: var(--ring); }
 /* A ring of the board's colour round each letter, so a label stays readable where its arrow runs through it. */
 .wirelabel {
-  fill: var(--muted-foreground); font: 500 12px var(--font-sans); text-anchor: middle;
+  fill: var(--muted-foreground); font: 500 var(--text-xs) var(--font-sans); text-anchor: middle;
   paint-order: stroke; stroke: var(--background); stroke-width: 4px; stroke-linejoin: round;
 }
 

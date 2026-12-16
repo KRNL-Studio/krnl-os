@@ -7,6 +7,7 @@ import { Avatar } from '@/shell/Avatar';
 import { useWorkspace } from '@/shell/workspace';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
+import { useMinute } from '@/lib/useMinute';
 import { noticeKind } from '../../shared/inbox';
 import { isWaiting, shortAgo, when, type Item } from './actions';
 import { KIND, rowMenu, type Actions, type Mode, type Tick } from './model';
@@ -43,7 +44,12 @@ function Quick({ items, mode, label, act }: { items: Item[]; mode: Mode; label: 
       )}
       {mode === 'snoozed' && (
         <Hint label="Bring back now">
-          <Button variant="ghost" size="icon-xs" aria-label={`Bring back now: ${label}`} onClick={() => act.wake(items)}>
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            aria-label={`Bring back now: ${label}`}
+            onClick={() => act.wake(items)}
+          >
             <Undo2 aria-hidden />
           </Button>
         </Hint>
@@ -93,7 +99,10 @@ export function InboxRow({ items, mode, act, current, tick, nested, expanded, on
   // Every control on a row says which row it is on, since a list of them is read control by control.
   const label = group ? `${source.name} (${items.length} items)` : n.title;
   const project = head.projectId ? w.projects.find((p) => p.project._id === head.projectId)?.project.name : undefined;
-  const time = mode === 'snoozed' && n.snoozedUntil ? `Back ${when(n.snoozedUntil)}` : shortAgo(n._creationTime);
+  // The shared minute clock re-renders the row, so "5m" keeps ageing while the inbox stays open.
+  const now = useMinute();
+  const time =
+    mode === 'snoozed' && n.snoozedUntil ? `Back ${when(n.snoozedUntil, now)}` : shortAgo(n._creationTime, now);
   const toggle = group && (
     <Hint label={expanded ? 'Show less' : `Show ${rest.length} more`}>
       <Button
@@ -105,7 +114,10 @@ export function InboxRow({ items, mode, act, current, tick, nested, expanded, on
         className="inbox-group-toggle h-4 gap-0.5 rounded-full bg-fill-selected px-1.5 text-2xs font-medium text-muted-foreground tabular-nums hover:bg-fill-pressed"
       >
         {items.length}
-        <ChevronDown aria-hidden className={cn('size-3 transition-transform duration-(--dur-fast)', expanded && 'rotate-180')} />
+        <ChevronDown
+          aria-hidden
+          className={cn('size-3 transition-transform duration-(--dur-fast)', expanded && 'rotate-180')}
+        />
       </Button>
     </Hint>
   );
@@ -128,7 +140,11 @@ export function InboxRow({ items, mode, act, current, tick, nested, expanded, on
       }
       secondary={n.preview || (n.title.toLowerCase().startsWith(k.label.toLowerCase()) ? undefined : k.label)}
       lead={[<Lead key="lead" item={head} />]}
-      trailing={[<span key="time" className="whitespace-nowrap">{time}</span>]}
+      trailing={[
+        <span key="time" className="whitespace-nowrap">
+          {time}
+        </span>,
+      ]}
       current={current}
       selected={tick?.checked}
       onSelectedChange={tick ? (_v, range) => tick.onCheck(range) : undefined}

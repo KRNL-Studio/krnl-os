@@ -61,7 +61,7 @@ async fn reads_identity_and_backup_receipt_over_the_private_connection() {
     )
     .await;
     let core = PrivateCore::new().unwrap();
-    let target = Target { address, host: "solo.krnl.cloud" };
+    let target = Target { address, host: "solo.krnlcloud.app" };
     assert_eq!(core.workspace_id(&target, TOKEN).await.unwrap(), WORKSPACE);
     let backup = core.bootstrap_and_backup(&target, TOKEN, purchased()).await.unwrap();
     assert_eq!(backup.reference, "workspaces/a/backups/first");
@@ -72,7 +72,7 @@ async fn reads_identity_and_backup_receipt_over_the_private_connection() {
 async fn reports_the_id_the_core_holds_even_if_it_is_a_different_workspace() {
     let address =
         listen(Router::new().route(IDENTITY_PATH, get(|| async { Json(json!({ "workspaceId": OTHER })) }))).await;
-    let target = Target { address, host: "solo.krnl.cloud" };
+    let target = Target { address, host: "solo.krnlcloud.app" };
     let attested = PrivateCore::new().unwrap().workspace_id(&target, TOKEN).await.unwrap();
     assert_eq!(attested, OTHER);
     assert_ne!(attested, WORKSPACE);
@@ -88,7 +88,7 @@ async fn definite_auth_rejections_need_operator_review() {
             .route(BOOTSTRAP_PATH, post(|| async { StatusCode::CONFLICT })),
     )
     .await;
-    let target = Target { address, host: "solo.krnl.cloud" };
+    let target = Target { address, host: "solo.krnlcloud.app" };
     let core = PrivateCore::new().unwrap();
     assert!(matches!(core.workspace_id(&target, TOKEN).await, Err(Error::OperatorReview(_))));
     assert!(matches!(core.bootstrap_and_backup(&target, TOKEN, purchased()).await, Err(Error::OperatorReview(_))));
@@ -104,7 +104,7 @@ async fn maps_other_rejections_and_bounds_success_bodies() {
             .route(BOOTSTRAP_PATH, post(|| async { "x".repeat(MAX_REPLY_BYTES + 1) })),
     )
     .await;
-    let target = Target { address, host: "solo.krnl.cloud" };
+    let target = Target { address, host: "solo.krnlcloud.app" };
     let core = PrivateCore::new().unwrap();
     assert!(matches!(core.workspace_id(&target, TOKEN).await, Err(Error::Http(404))));
     assert!(matches!(core.bootstrap_and_backup(&target, TOKEN, purchased()).await, Err(Error::Uncertain)));
@@ -125,7 +125,7 @@ async fn a_timeout_is_uncertain() {
     ))
     .await;
     let mut request = tokio::spawn(async move {
-        PrivateCore::new().unwrap().workspace_id(&Target { address, host: "solo.krnl.cloud" }, TOKEN).await
+        PrivateCore::new().unwrap().workspace_id(&Target { address, host: "solo.krnlcloud.app" }, TOKEN).await
     });
     tokio::select! {
         _ = received.notified() => (),
@@ -151,7 +151,7 @@ async fn sets_and_clears_the_private_fence() {
     .await;
     let core = PrivateCore::new().unwrap();
     for read_only in [true, false] {
-        core.set_fence(Target { address, host: "solo.krnl.cloud" }, TOKEN, read_only).await.unwrap();
+        core.set_fence(Target { address, host: "solo.krnlcloud.app" }, TOKEN, read_only).await.unwrap();
         assert_eq!(received.try_recv().unwrap(), read_only);
     }
 }
@@ -163,7 +163,7 @@ async fn classifies_private_fence_rejections() {
     let core = PrivateCore::new().unwrap();
     for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::INTERNAL_SERVER_ERROR] {
         let address = listen(Router::new().route(FENCE_PATH, post(move || async move { status }))).await;
-        let error = core.set_fence(Target { address, host: "solo.krnl.cloud" }, TOKEN, true).await.unwrap_err();
+        let error = core.set_fence(Target { address, host: "solo.krnlcloud.app" }, TOKEN, true).await.unwrap_err();
         if status.is_server_error() {
             assert!(matches!(error, Error::Http(500)));
         } else {

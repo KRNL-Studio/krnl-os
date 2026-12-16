@@ -1,10 +1,10 @@
 import { useQuery } from 'convex/react';
 import { ExternalLink } from 'lucide-react';
-import { formatDistanceToNowStrict } from 'date-fns';
 import { cn } from '@/lib/utils';
 import { Hint } from '@/components/Hint';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
+import { Ago } from '@/lib/Ago';
 
 const count = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`;
 
@@ -94,7 +94,7 @@ export function IssuePins({ issueId }: { issueId: Id<'issues'> }) {
               </dd>
               <dt className="text-xs leading-5 text-subtle-foreground">Pinned</dt>
               <dd className="text-sm">
-                by {p.by} · {formatDistanceToNowStrict(p.at, { addSuffix: true })}
+                by {p.by} · <Ago at={p.at} />
               </dd>
             </dl>
             {(logs.length > 0 || network.length > 0 || steps.length > 0) && (

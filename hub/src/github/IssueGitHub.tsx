@@ -1,5 +1,4 @@
 import { useQuery } from 'convex/react';
-import { formatDistanceToNowStrict } from 'date-fns';
 import {
   CircleAlert,
   CircleCheck,
@@ -15,6 +14,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import type { FunctionReturnType } from 'convex/server';
 import { cn } from '@/lib/utils';
+import { Ago } from '@/lib/Ago';
 
 type Link = FunctionReturnType<typeof api.github.issueLinks>[number];
 
@@ -78,7 +78,7 @@ export function IssueGitHub({ issueId }: { issueId: Id<'issues'> }) {
               </a>
               <p className="truncate text-xs text-subtle-foreground">
                 <span className="font-mono">{l.sha?.slice(0, 7)}</span>
-                {l.author && <> · {l.author}</>} · {formatDistanceToNowStrict(l.at, { addSuffix: true })}
+                {l.author && <> · {l.author}</>} · <Ago at={l.at} />
               </p>
             </div>
           </li>
