@@ -4,7 +4,7 @@ import { formatDistanceToNowStrict } from 'date-fns';
 import { Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { SettingsRow } from '@/pages/SettingsSection';
-import { cancel, discard, look, reset, saveBlob, start, subscribe, viewOf, type View } from './controller';
+import { cancel, discard, look, reset, saveAgain, start, subscribe, viewOf, type View } from './controller';
 import { keyOf, type Progress, type Target } from './runner';
 
 /*
@@ -82,9 +82,15 @@ export function ExportRow({ target, title, description, action }: { target: Targ
       <SettingsRow
         title={title}
         description={
-          <span aria-live="polite" className="break-all">
-            Downloaded {view.name}, {size(view.size)}
-          </span>
+          view.download.ok ? (
+            <span aria-live="polite" className="break-all">
+              {view.download.text}, {size(view.size)}
+            </span>
+          ) : (
+            <span role="alert" className="break-all text-danger-fg">
+              {view.download.text}
+            </span>
+          )
         }
         below={
           view.warnings.length > 0 ? (
@@ -107,7 +113,7 @@ export function ExportRow({ target, title, description, action }: { target: Targ
         <Button variant="ghost" size="sm" onClick={() => reset(key)}>
           Done
         </Button>
-        <Button variant="secondary" size="sm" onClick={() => saveBlob(view.blob, view.name)}>
+        <Button variant="secondary" size="sm" onClick={() => void saveAgain(key)}>
           <Download aria-hidden /> Download again
         </Button>
       </SettingsRow>

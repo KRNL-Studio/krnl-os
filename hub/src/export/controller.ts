@@ -3,6 +3,8 @@ import { indexedDbStaging, memoryStaging, type Run, type Staging } from './stagi
 import type { ConvexReactClient } from '../backend/client';
 import { activeHomeClient } from '@/homes/active';
 import { pathOn } from '@/homes/transport';
+import { saveDownload, savedText, saveProblem } from '@/lib/saveDownload';
+import { toast } from 'sonner';
 
 /*
  * The exports this tab is taking, kept outside any screen so that one carries on when the person moves round
@@ -15,7 +17,10 @@ export type View =
   | { kind: 'idle'; saved: Saved | null }
   | { kind: 'running'; progress: Progress }
   | { kind: 'error'; message: string; saved: Saved | null }
-  | { kind: 'done'; name: string; size: number; rows: number; warnings: string[]; blob: Blob };
+  | { kind: 'done'; name: string; size: number; rows: number; warnings: string[]; blob: Blob; download: Download };
+
+/** Whether the ZIP was saved, and what to say about it: where it went, or why it was not saved. */
+export type Download = { ok: boolean; text: string };
 
 /** An export that was stopped part way, found in staging. */
 export type Saved = { startedAt: number; tables: number; tableIndex: number; files: number };
@@ -81,16 +86,22 @@ export async function look(key: string) {
   set(key, current.kind === 'error' ? { ...current, saved: savedOf(run) } : { kind: 'idle', saved: savedOf(run) });
 }
 
-export function saveBlob(blob: Blob, name: string) {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = name;
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  // The browser needs the address a moment longer than the click.
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+/** Save the ZIP (src/lib/saveDownload.ts), and say how it went. */
+export async function saveBlob(blob: Blob, name: string): Promise<Download> {
+  try {
+    return { ok: true, text: savedText(await saveDownload(blob, name)) };
+  } catch (error) {
+    return { ok: false, text: `${name} was not saved. ${saveProblem(error)}` };
+  }
+}
+
+/** "Download again": save a finished export's ZIP once more. */
+export async function saveAgain(key: string) {
+  const view = viewOf(key);
+  if (view.kind !== 'done') return;
+  const download = await saveBlob(view.blob, view.name);
+  const now = viewOf(key);
+  if (now.kind === 'done' && now.blob === view.blob) set(key, { ...now, download });
 }
 
 type Query = (ref: never, args: Record<string, unknown>) => Promise<unknown>;
@@ -152,7 +163,7 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
         if (viewOf(key).kind === 'running') set(key, { kind: 'running', progress });
       },
     );
-    saveBlob(done.blob, done.name);
+    const download = await saveBlob(done.blob, done.name);
     await staging.clear(key).catch(() => {});
     set(key, {
       kind: 'done',
@@ -161,9 +172,14 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
       rows: Object.values(done.counts).reduce((a, b) => a + b, 0),
       warnings: done.warnings,
       blob: done.blob,
+      download,
     });
-    // Finished while Settings was not open: it has downloaded, and nothing will unsubscribe to let the ZIP go.
-    if (!listeners.get(key)?.size) views.delete(key);
+    // Finished while Settings was not open: it has downloaded, and nothing will unsubscribe to let the ZIP go. One
+    // the app could not save is kept, so Settings says why and offers to save it again.
+    if (!listeners.get(key)?.size) {
+      if (download.ok) views.delete(key);
+      else toast.error(download.text);
+    }
   } catch (e) {
     if (isCancel(e)) {
       await staging.clear(key).catch(() => {});
