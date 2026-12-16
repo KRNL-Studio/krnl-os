@@ -585,12 +585,13 @@
 /* The doc editor (BlockNote) is styled in docs/blocknote.css and docs/editor.css. */
 
 /* The work panel: full screen on a phone, one inset panel with a hairline beside the sidebar
-   from md up. Pages size themselves to it with --shell-h. */
-[data-slot='sidebar-inset'] { --shell-h: 100dvh; }
+   from md up. Pages size themselves to it with --shell-h: the panel less the bars over the page (offline, not
+   answering, a workspace being deleted), whose height src/shell/PanelBars.tsx sets as --panel-bars. */
+[data-slot='sidebar-inset'] { --shell-h: calc(100dvh - var(--panel-bars, 0px)); }
 @media (min-width: 768px) {
   [data-slot='sidebar-inset'] {
-    --shell-h: calc(100dvh - 1rem);
-    height: var(--shell-h);
+    --shell-h: calc(100dvh - 1rem - var(--panel-bars, 0px));
+    height: calc(100dvh - 1rem);
     overflow-y: auto;
     box-shadow: var(--elev-panel);
   }

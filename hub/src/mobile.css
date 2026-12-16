@@ -77,8 +77,8 @@
     padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
   }
   [data-slot='sidebar-inset'] {
-    --shell-h: var(--visual-h, 100dvh);
-    height: var(--shell-h);
+    --shell-h: calc(var(--visual-h, 100dvh) - var(--panel-bars, 0px));
+    height: var(--visual-h, 100dvh);
     min-width: 0;
     overflow-y: auto;
     overscroll-behavior-y: contain;

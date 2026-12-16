@@ -1,0 +1,47 @@
+import { useLayoutEffect, useRef } from 'react';
+
+/** The panel property that holds how tall the bars over the page are, in CSS px (src/index.css, src/mobile.css). */
+export const PANEL_BARS = '--panel-bars';
+
+/**
+ * Where the bars across the top of the panel end and the page starts. The bars (offline, the core not answering, a
+ * workspace waiting to be deleted, the phone's drag strip) sit in the panel above the page. A page that fills the
+ * panel (chat, an issue, a board) is `--shell-h` tall, so this marker, placed after the last bar, sets
+ * `--panel-bars` on the panel to how far down it sits, and `--shell-h` leaves that room out. Without it a bar pushed
+ * the page down by its own height and cut off the composer at the panel's foot.
+ *
+ * It measures whatever comes before it, so a bar added above it later is counted with no change here.
+ */
+export function PanelBarsEnd() {
+  const marker = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const end = marker.current;
+    const panel = end?.parentElement;
+    if (!end || !panel) return;
+    const sized = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => measure());
+    const watched = new Set<Element>();
+    const measure = () => {
+      // Each bar before the marker: watched for a change of height (a line that wraps on a narrow window).
+      const bars = new Set<Element>();
+      for (let el = end.previousElementSibling; el; el = el.previousElementSibling) bars.add(el);
+      for (const el of watched) if (!bars.has(el)) sized?.unobserve(el);
+      for (const el of bars) if (!watched.has(el)) sized?.observe(el);
+      watched.clear();
+      for (const el of bars) watched.add(el);
+      // The panel is the marker's offset parent (it is positioned), so this is the height of everything above it.
+      const top = Math.max(0, Math.round(end.offsetTop));
+      if (top) panel.style.setProperty(PANEL_BARS, `${top}px`);
+      else panel.style.removeProperty(PANEL_BARS);
+    };
+    // A bar that comes or goes is a change to the panel's own children.
+    const children = new MutationObserver(measure);
+    children.observe(panel, { childList: true });
+    measure();
+    return () => {
+      children.disconnect();
+      sized?.disconnect();
+      panel.style.removeProperty(PANEL_BARS);
+    };
+  }, []);
+  return <div ref={marker} data-slot="panel-bars-end" aria-hidden className="h-0 shrink-0" />;
+}

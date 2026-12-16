@@ -70,6 +70,7 @@ import { prefetchRoute } from '@/lib/prefetch';
 import { TextureField } from '@/components/texture/TextureField';
 import { PanelBoundary } from './PanelBoundary';
 import { SkipLink } from './SkipLink';
+import { PanelBarsEnd } from './PanelBars';
 import { MAIN_ID } from './skipTarget';
 import { listedProjects, navActive, offersAgents, offersKnowledge } from './projectPages';
 import { ProjectsEmpty } from './ProjectsEmpty';
@@ -195,6 +196,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
             <PhoneDragStrip />
             <OfflineBar />
             <ClosingBanner />
+            <PanelBarsEnd />
             <AppPagesAvailableProvider workspaceId={data.workspace._id}>
               <PanelBoundary
                 label="page"
