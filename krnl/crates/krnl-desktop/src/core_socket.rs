@@ -79,7 +79,9 @@ pub fn bind_for(db: &Path) -> Option<Bound> {
 }
 
 /// Where the core's socket is for the database at `db`: `krnld/core.sock` beside it, or in a short
-/// folder of this account's own when that path would not fit in the 104 bytes a Unix socket has.
+/// folder of this account's own when that path would not fit in the 104 bytes a Unix socket has: the
+/// runtime folder Linux gives each account, where there is one, as no other account can make a folder
+/// in it first, or the temporary folder.
 #[cfg(unix)]
 pub fn path_for(db: &Path) -> PathBuf {
     use sha2::Digest;
@@ -91,7 +93,9 @@ pub fn path_for(db: &Path) -> PathBuf {
     let digest = sha2::Sha256::digest(dir.as_os_str().as_encoded_bytes());
     let name = format!("{}-core.sock", hex::encode(&digest[..8]));
     let uid = crate::local_runner::uid();
-    let short = std::env::temp_dir().join(format!("krnl-{uid}")).join(&name);
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+    let base = runtime.filter(|d| d.is_absolute()).unwrap_or_else(std::env::temp_dir);
+    let short = base.join(format!("krnl-{uid}")).join(&name);
     if short.as_os_str().len() <= 100 {
         short
     } else {

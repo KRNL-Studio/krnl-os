@@ -9,6 +9,8 @@ use crate::tests::Scratch;
 
 const ORIGIN: &str = "http://127.0.0.1:9";
 const MOVED: &str = "http://127.0.0.1:10";
+/// Where the stand-in app's core has its socket.
+const SOCKET: &str = "/app/krnld/core.sock";
 
 /// A stand-in krnld in `dir`, and the runner for the core at `origin` that uses it. Each paired
 /// home is a file in `homes-of/` holding its address, and its core's socket, if it has one, is in
@@ -68,7 +70,10 @@ esac
     let krnld = dir.join("krnld-stand-in");
     std::fs::write(&krnld, script).unwrap();
     std::fs::set_permissions(&krnld, std::fs::Permissions::from_mode(0o755)).unwrap();
-    LocalRunner::with_krnld(origin, &dir.join("krnl.db"), Some(krnld))
+    LocalRunner {
+        core_socket: Some(SOCKET.into()),
+        ..LocalRunner::with_krnld(origin, &dir.join("krnl.db"), Some(krnld))
+    }
 }
 
 fn runner(dir: &Path) -> LocalRunner {
@@ -154,7 +159,7 @@ fn the_pairing_code_goes_to_krnld_on_stdin_never_in_its_command_line() {
     assert!(e.ends_with("That code is used or expired"), "{e}");
     r.start(Some(" GOODCODE "), false, Some("ws1")).unwrap();
     let argv = std::fs::read_to_string(dir.path().join("pair-argv")).unwrap();
-    assert!(argv.starts_with(&format!("pair {ORIGIN} - --dir ")), "{argv}");
+    assert!(argv.starts_with(&format!("pair {ORIGIN} - --core-socket {SOCKET} --dir ")), "{argv}");
     assert!(!argv.contains("GOODCODE"), "the code was in krnld's command line: {argv}");
     assert_eq!(calls(dir.path()), [format!("pair {ORIGIN}")]);
     r.stop().unwrap();
@@ -277,7 +282,8 @@ fn a_stale_pairing_left_at_an_old_port_is_removed() {
     let moved = runner_at(dir.path(), MOVED);
     moved.krnld(&["pair", MOVED, "GOODCODE"]).unwrap();
     moved.resume();
-    assert_eq!(calls(dir.path()).last().unwrap(), &format!("unpair {ORIGIN}"));
+    // The old pairing goes, and the new one, made over TCP, gets the socket.
+    assert_eq!(calls(dir.path())[2..], [format!("unpair {ORIGIN}"), format!("pin-core {MOVED} {SOCKET}")]);
     assert!(moved.home_at(ORIGIN).is_none());
     wait_for(&moved, "idle");
     let args = std::fs::read_to_string(dir.path().join("serve-args")).unwrap();
@@ -306,23 +312,28 @@ fn a_launch_on_another_profile_names_a_service_of_its_own() {
     assert_eq!(LocalRunner::new(ORIGIN, &db, "agent", None).service, "krnld-desktop-agent");
 }
 
-/// The stand-in runner for this core, with the core's socket at `socket`.
-fn runner_with_socket(dir: &Path, origin: &str, socket: &str) -> LocalRunner {
-    LocalRunner { core_socket: Some(PathBuf::from(socket)), ..runner_at(dir, origin) }
+/// What an app from before the socket left behind: krnld paired with this core over TCP, and the
+/// person's choice to run it.
+fn paired_by_an_older_app(dir: &Path, keep_running: bool) {
+    let old = LocalRunner { core_socket: None, ..runner(dir) };
+    old.krnld(&["pair", ORIGIN, "GOODCODE"]).unwrap();
+    let choice = Choice { enabled: true, keep_running, origin: Some(ORIGIN.into()), workspace_id: Some("ws1".into()) };
+    old.save_choice(&choice).unwrap();
+    if keep_running {
+        old.install_service().unwrap();
+    }
 }
 
 #[test]
 fn a_new_pairing_reaches_this_core_only_through_its_socket() {
     let dir = Scratch::new("runner-socket");
-    let r = runner_with_socket(dir.path(), ORIGIN, "/app/krnld/core.sock");
+    let r = runner(dir.path());
     r.start(Some("GOODCODE"), false, Some("ws1")).unwrap();
-    let argv = std::fs::read_to_string(dir.path().join("pair-argv")).unwrap();
-    assert!(argv.starts_with(&format!("pair {ORIGIN} - --core-socket /app/krnld/core.sock --dir ")), "{argv}");
-    assert_eq!(r.home().unwrap()["coreSocket"], "/app/krnld/core.sock");
+    assert_eq!(r.home().unwrap()["coreSocket"], SOCKET);
     wait_for(&r, "idle");
     r.stop_child();
     // The next launch has nothing to change.
-    let again = runner_with_socket(dir.path(), ORIGIN, "/app/krnld/core.sock");
+    let again = runner(dir.path());
     again.resume();
     wait_for(&again, "idle");
     again.stop().unwrap();
@@ -330,29 +341,45 @@ fn a_new_pairing_reaches_this_core_only_through_its_socket() {
 }
 
 #[test]
+fn without_its_socket_the_app_neither_pairs_nor_runs_krnld() {
+    let dir = Scratch::new("runner-no-socket");
+    let r = LocalRunner { core_socket: None, ..runner(dir.path()) };
+    assert_eq!(r.start(Some("GOODCODE"), false, Some("ws1")).unwrap_err(), NO_SOCKET);
+    assert!(calls(dir.path()).is_empty(), "{:?}", calls(dir.path()));
+    // A pairing an older app made is not run over TCP either.
+    paired_by_an_older_app(dir.path(), false);
+    let r = LocalRunner { core_socket: None, ..runner(dir.path()) };
+    r.resume();
+    let s = r.status();
+    assert_eq!((s.state.as_str(), s.error.as_deref()), ("error", Some(NO_SOCKET)));
+    assert!(!dir.path().join("serve-args").exists(), "krnld was started");
+    assert_eq!(r.start(None, false, Some("ws1")).unwrap_err(), NO_SOCKET);
+    assert_eq!(calls(dir.path()), [format!("pair {ORIGIN}")]);
+}
+
+#[test]
 fn a_pairing_an_older_app_made_is_given_the_socket_and_its_service_installed_again() {
     let dir = Scratch::new("runner-pin");
-    // Paired by an app that had no socket, with krnld kept running as a login service.
-    runner(dir.path()).start(Some("GOODCODE"), true, Some("ws1")).unwrap();
+    paired_by_an_older_app(dir.path(), true);
     assert_eq!(runner(dir.path()).home().unwrap()["coreSocket"], Value::Null);
 
     // This app's first launch gives krnld the socket, and the service runs this app's krnld.
-    let r = runner_with_socket(dir.path(), ORIGIN, "/app/krnld/core.sock");
+    let r = runner(dir.path());
     r.resume();
-    assert_eq!(r.home().unwrap()["coreSocket"], "/app/krnld/core.sock");
+    assert_eq!(r.home().unwrap()["coreSocket"], SOCKET);
     let pinned = [
         format!("pair {ORIGIN}"),
         "service install".into(),
-        format!("pin-core {ORIGIN} /app/krnld/core.sock"),
+        format!("pin-core {ORIGIN} {SOCKET}"),
         "service install".into(),
     ];
     assert_eq!(calls(dir.path()), pinned);
     // Once is enough.
-    runner_with_socket(dir.path(), ORIGIN, "/app/krnld/core.sock").resume();
+    runner(dir.path()).resume();
     assert_eq!(calls(dir.path()), pinned);
 
     // The data moved, and its socket with it: krnld follows.
-    let moved = runner_with_socket(dir.path(), ORIGIN, "/elsewhere/krnld/core.sock");
+    let moved = LocalRunner { core_socket: Some("/elsewhere/krnld/core.sock".into()), ..runner(dir.path()) };
     moved.resume();
     assert_eq!(moved.home().unwrap()["coreSocket"], "/elsewhere/krnld/core.sock");
     assert_eq!(
@@ -365,13 +392,12 @@ fn a_pairing_an_older_app_made_is_given_the_socket_and_its_service_installed_aga
 #[test]
 fn starting_krnld_paired_without_the_socket_gives_it_the_socket_first() {
     let dir = Scratch::new("runner-pin-start");
-    let old = runner(dir.path());
-    old.start(Some("GOODCODE"), false, Some("ws1")).unwrap();
-    old.stop().unwrap();
-    // Stopped, so the launch only gives it the socket; pressing Start does it too, before krnld runs.
-    let r = runner_with_socket(dir.path(), ORIGIN, "/app/krnld/core.sock");
+    paired_by_an_older_app(dir.path(), false);
+    let r = runner(dir.path());
+    // Stopped, so this launch did not reach it; pressing Start gives it the socket before krnld runs.
+    r.stop().unwrap();
     r.start(None, false, Some("ws1")).unwrap();
-    assert_eq!(calls(dir.path()), [format!("pair {ORIGIN}"), format!("pin-core {ORIGIN} /app/krnld/core.sock")]);
+    assert_eq!(calls(dir.path()), [format!("pair {ORIGIN}"), format!("pin-core {ORIGIN} {SOCKET}")]);
     wait_for(&r, "idle");
     r.stop().unwrap();
 }

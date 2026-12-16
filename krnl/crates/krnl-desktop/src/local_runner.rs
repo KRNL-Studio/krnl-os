@@ -361,6 +361,8 @@ impl LocalRunner {
     /// krnld: as the app's own child, or as a login service when `keep_running`.
     pub fn start(&self, code: Option<&str>, keep_running: bool, workspace_id: Option<&str>) -> Result<Status, String> {
         let krnld = self.krnld.clone().ok_or(NO_KRNLD)?;
+        // Without the core's socket krnld would reach the core over TCP: it is not started.
+        let socket = self.core_socket.as_ref().ok_or(NO_SOCKET)?.to_string_lossy().into_owned();
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("Could not make {}: {e}", self.dir.display()))?;
         let mut choice = self.choice();
         let paired = self.home();
@@ -372,12 +374,7 @@ impl LocalRunner {
         }
         if paired.is_none() {
             let code = code.filter(|c| !c.trim().is_empty()).ok_or("Pairing needs a code from this KRNL OS.")?;
-            let socket = self.core_socket.as_ref().map(|s| s.to_string_lossy().into_owned());
-            let mut args = vec!["pair", self.origin(), "-"];
-            if let Some(socket) = &socket {
-                args.extend(["--core-socket", socket]);
-            }
-            self.krnld_fed(&args, Some(code.trim()))?;
+            self.krnld_fed(&["pair", self.origin(), "-", "--core-socket", &socket], Some(code.trim()))?;
             choice.workspace_id = workspace_id.map(String::from);
         } else {
             self.pin_core()?;
@@ -460,8 +457,13 @@ impl LocalRunner {
         }
         let c = self.choice();
         if c.enabled && !c.keep_running {
-            if let Some(krnld) = self.krnld.clone() {
-                self.spawn(krnld);
+            match (self.krnld.clone(), &self.core_socket) {
+                (Some(krnld), Some(_)) => self.spawn(krnld),
+                (Some(_), None) => {
+                    tracing::warn!("krnld is not started: {NO_SOCKET}");
+                    self.child.0.lock().unwrap_or_else(|e| e.into_inner()).failed = Some(NO_SOCKET.into());
+                }
+                (None, _) => {}
             }
         }
     }
@@ -506,6 +508,9 @@ impl LocalRunner {
         }
     }
 }
+
+const NO_SOCKET: &str =
+    "KRNL OS could not open its socket for krnld, so krnld cannot reach it safely. Quit KRNL OS and open it again.";
 
 const NO_KRNLD: &str =
     "This build of KRNL OS does not include krnld, so it cannot run agents here. Use Connect a device instead.";
