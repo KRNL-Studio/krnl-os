@@ -14,6 +14,8 @@ let count = 0;
 const firstIds = new Map<string, string>();
 /** Each stand-in id, to the server's id it gets. */
 const landing = new Map<string, Promise<Id<'messages'>>>();
+/** Each stand-in id whose message has landed, to its id on the server. */
+const landedAs = new Map<string, Id<'messages'>>();
 
 /** Whether this id is a stand-in for a message still on its way. */
 export const isSending = (id: string) => id.startsWith(STAND_IN);
@@ -35,6 +37,7 @@ export function startSending() {
     /** The server took it: from now on its own id leads to the same row. */
     landed: (server: Id<'messages'>) => {
       firstIds.set(server, id);
+      landedAs.set(id, server);
       land(server);
     },
     failed: (e: unknown) => {
@@ -46,6 +49,11 @@ export function startSending() {
 
 /** The key a message's row keeps for as long as it shows: the id it first showed under. */
 export const rowKey = (id: string) => firstIds.get(id) ?? id;
+
+/** The message's id on the server if it has one now, or null while it is still on its way (or never got one). */
+export function knownId(id: Id<'messages'>): Id<'messages'> | null {
+  return isSending(id) ? (landedAs.get(id) ?? null) : id;
+}
 
 /** The message's id on the server, once it has one. */
 export function serverId(id: Id<'messages'>): Promise<Id<'messages'>> {

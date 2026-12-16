@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useConvex, useMutation, usePaginatedQuery, useQuery } from 'convex/react';
-import { useSearchParams } from 'react-router';
+import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { format, isSameDay, isToday, isYesterday } from 'date-fns';
 import { ArrowLeft, CheckCircle2, CircleDot, CircleHelp, ListChecks, MessageSquareReply, MessagesSquare, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
@@ -31,10 +31,10 @@ import { cn } from '@/lib/utils';
 import { Markdown } from './Markdown';
 import { Composer, type ComposerHandle } from './Composer';
 import { decodeMentions, firstLine, mentionedIds } from './mentionText';
-import { isSending, rowKey, serverId, startSending } from './sending';
+import { isSending, knownId, rowKey, serverId, startSending } from './sending';
 import { chatDraftKey } from './drafts';
 import { useFeedScroll } from './use-feed-scroll';
-import { at, barInside, continues, repliedAgo, threadsOf, unaskedLabel } from './feed';
+import { at, barInside, continues, repliedAgo, sentIn, threadsOf, unaskedLabel } from './feed';
 import { Online } from './Online';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { rowAction } from '@/lib/labels';
@@ -100,6 +100,27 @@ function useSend(onFailed?: (standIn: string) => void) {
       throw e;
     });
   };
+}
+
+/** What an action on a message still on its way says while it waits for the message to land. */
+export const WAITING_TO_SEND = 'Waiting for the message to send';
+
+/**
+ * Run `then` with the message's id on the server. While the message is still on its way, a toast says so from the
+ * first moment until it lands, which on a bad connection can take minutes. A send that fails has its own toast, so
+ * this says nothing more and does nothing.
+ */
+function whenSent(id: Id<'messages'>, then: (id: Id<'messages'>) => unknown): Promise<unknown> {
+  const known = knownId(id);
+  if (known) return Promise.resolve().then(() => then(known));
+  const note = toast(WAITING_TO_SEND, { id: `waiting-${id}`, duration: Infinity });
+  return serverId(id).then(
+    (sid) => {
+      toast.dismiss(note);
+      return then(sid);
+    },
+    () => void toast.dismiss(note),
+  );
 }
 
 type Reach = { notTold: { id: Id<'members'>; name: string; canShare: boolean }[]; nobodyTold: boolean };
@@ -222,7 +243,26 @@ export function ChatView({
   const stopPicking = useCallback(() => setPick(null), []);
   useEscapeClears(!!picking, stopPicking);
 
-  const openThread = (id: Id<'messages'> | null) =>
+  // On a phone the thread is a sheet over the channel, so opening one is a step the phone's Back undoes: it adds an
+  // entry to the history, marked as the thread's, and closing it goes back to the channel's. On a computer the thread
+  // sits beside the channel, and the history keeps one entry. A thread opened from a link (an inbox item, a shared
+  // link) adds nothing, so Back leaves the way it came.
+  const location = useLocation();
+  const navigate = useNavigate();
+  const threadEntry = (location.state as { thread?: boolean } | null)?.thread === true;
+  // Counts each thread opened or closed, so a thread waiting for its message to land does not open over a later one.
+  const threadAsks = useRef(0);
+  // Set while going back from a thread, so a second tap on Back does not also leave the channel.
+  const leaving = useRef<string | null>(null);
+  const openThread = (id: Id<'messages'> | null) => {
+    threadAsks.current++;
+    if (isMobile && !id && threadEntry) {
+      if (leaving.current === location.key) return;
+      leaving.current = location.key;
+      return void navigate(-1);
+    }
+    // A thread opened over another one takes its place in the history.
+    const push = isMobile && !!id && !threadEntry && !threadId;
     setParams(
       (now) => {
         const next = new URLSearchParams(now);
@@ -230,10 +270,11 @@ export function ChatView({
         else next.delete('m');
         return next;
       },
-      { replace: true },
+      { replace: !push, state: isMobile && id && (push || threadEntry) ? { thread: true } : undefined },
     );
-  // A message still on its way opens its thread once it has its id on the server, if this channel is still open. A
-  // send that fails has said so already.
+  };
+  // A message still on its way opens its thread once it has its id on the server, if this channel is still open and
+  // no other thread has been opened or closed since. A send that fails has said so already.
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -241,13 +282,17 @@ export function ChatView({
       mounted.current = false;
     };
   }, []);
-  const openThreadOf = (id: Id<'messages'>) =>
-    void serverId(id).then(
-      (sid) => mounted.current && openThread(sid),
-      () => {},
-    );
+  const openThreadOf = (id: Id<'messages'>) => {
+    const ask = ++threadAsks.current;
+    void whenSent(id, (sid) => mounted.current && threadAsks.current === ask && openThread(sid));
+  };
 
   const mineLast = results.find((r) => r.message.authorId === w.me._id);
+  // What the box needs to tell that a message it kept aside was sent after all, once the feed has loaded.
+  const sent = useMemo(
+    () => (status === 'LoadingFirstPage' ? undefined : sentIn(results.map((r) => r.message), w.me._id)),
+    [results, status, w.me._id],
+  );
   const canPost = info?.canPost ?? false;
   const channelName = info?.channel.name ?? '';
   const called = name ?? (channelName ? `#${channelName}` : '');
@@ -259,10 +304,16 @@ export function ChatView({
       else ids.add(id);
       return { ...p, ids };
     });
-  const deleteMany = async () => {
+  // The delete question waits, and can still be cancelled, while a message chosen is still on its way.
+  const [waitingMany, setWaitingMany] = useState(false);
+  const deleteMany = async (signal: AbortSignal) => {
     if (!confirming?.ids.length) return;
+    const keys = confirming.ids as Id<'messages'>[];
+    const waits = keys.some((key) => !knownId(key));
+    if (waits) setWaitingMany(true);
     // One that failed to send is not there to delete: the rest still go.
-    const found = await Promise.allSettled(confirming.ids.map((key) => serverId(key as Id<'messages'>)));
+    const found = await Promise.allSettled(keys.map((key) => serverId(key))).finally(() => waits && setWaitingMany(false));
+    if (signal.aborted) return;
     const ids = found.flatMap((f) => (f.status === 'fulfilled' ? [f.value] : []));
     if (!ids.length) return setPick(null);
     const r = await removeMany({ workspaceId: w.workspace._id, ids });
@@ -337,6 +388,7 @@ export function ChatView({
             onArrowUpEmpty={() => canPost && mineLast && setEditing(rowKey(mineLast.message._id))}
             attach={{ channelId }}
             draft={chatDraftKey(client.homeId, w.me._id, channelId)}
+            feed={sent}
             onSend={async (body, { needsReply, files }) => {
               try {
                 const sent = await send(withFiles({ channelId, body, needsReply }, files));
@@ -373,6 +425,7 @@ export function ChatView({
         description="They go for everyone. A message with replies keeps its thread."
         confirmLabel="Delete"
         destructive
+        waiting={waitingMany ? WAITING_TO_SEND : undefined}
         onConfirm={deleteMany}
       />
     </div>
@@ -517,6 +570,7 @@ function Thread({ rootId, canPost, projectId, channelId }: { rootId: Id<'message
   const feedRef = useRef<HTMLDivElement>(null);
   const onFeedScroll = useFeedScroll(feedRef, t?.replies.slice(-1)[0]?.message._id, t?.replies.length ?? 0, editing !== null);
   const working = useWorking(channelId, rootId).map((r) => r.agent.name);
+  const sent = useMemo(() => (t ? sentIn([t.root.message, ...t.replies.map((r) => r.message)], w.me._id) : undefined), [t, w.me._id]);
   return (
     <QueryState
       data={t}
@@ -578,6 +632,7 @@ function Thread({ rootId, canPost, projectId, channelId }: { rootId: Id<'message
                 disabled={!canPost}
                 attach={{ channelId: t.root.message.channelId }}
                 draft={chatDraftKey(client.homeId, w.me._id, t.root.message.channelId, rootId)}
+                feed={sent}
                 onSend={async (body, { files }) => {
                   try {
                     const sent = await send(withFiles({ channelId: t.root.message.channelId, body, parentId: rootId }, files));
@@ -713,7 +768,20 @@ function Message({
   const subject = line ? `${author.name}: ${line}` : `${author.name} at ${time}`;
   const act = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
   /** Mark answered or reopen, once the message has its id on the server. */
-  const toggleAnswered = () => void act(serverId(m._id).then((id) => resolve({ id, resolved: !m.resolved })));
+  const toggleAnswered = () => void act(whenSent(m._id, (id) => resolve({ id, resolved: !m.resolved })));
+  // The delete question waits, and can still be cancelled, while the message is still on its way.
+  const [waitingDelete, setWaitingDelete] = useState(false);
+  const confirmDelete = async (signal: AbortSignal) => {
+    if (!deleting) return;
+    let id = knownId(deleting.id);
+    if (!id) {
+      setWaitingDelete(true);
+      // A send that fails has its own toast, and its row goes with the question.
+      id = await serverId(deleting.id).catch(() => null);
+      setWaitingDelete(false);
+    }
+    if (id && !signal.aborted) await remove({ id });
+  };
   const editor = useRef<HTMLDivElement>(null);
   // The hover bar sits half above the message. Near the top of the feed that half would be cut off under the
   // header, so there it drops inside the message, below the feed's top edge.
@@ -756,7 +824,15 @@ function Message({
   }, [editing]);
 
   // A sent message's files are taken off from its menu, never from the file itself.
-  const fileRemoval = useRemoveFiles(filesOf(m), canDelete ? (f) => removeFile({ messageId: m._id, storageId: f.storageId }) : undefined);
+  // Where focus goes when a question about this message closes: the message, which shows its hover bar while it holds
+  // focus. The "⋯" that asked is hidden by then, so it could not take it.
+  const self = useRef<HTMLElement>(null);
+  const fileRemoval = useRemoveFiles(
+    filesOf(m),
+    canDelete ? (f) => removeFile({ messageId: m._id, storageId: f.storageId }) : undefined,
+    undefined,
+    self,
+  );
   const answer = m.resolved ? 'Reopen question' : 'Mark answered';
   /** One list for the hover "⋯" and the phone's "⋯" (spec 3.1): the phone one also holds the hover buttons. */
   const more: MenuItemSpec[] = [
@@ -791,6 +867,7 @@ function Message({
   return (
     <>
       <article
+        ref={self}
         tabIndex={0}
         data-message
         data-sending={isSending(m._id) || undefined}
@@ -846,8 +923,7 @@ function Message({
                 onSend={async (body) => {
                   // Close only once the edit has landed; on failure the editor stays open with the text.
                   try {
-                    const id = await serverId(m._id);
-                    report(id, await edit({ id, body }));
+                    await whenSent(m._id, async (id) => report(id, await edit({ id, body })));
                   } catch (e) {
                     toast.error(errorText(e));
                     throw e;
@@ -923,7 +999,9 @@ function Message({
         }
         confirmLabel="Delete"
         destructive
-        onConfirm={async () => deleting && remove({ id: await serverId(deleting.id) })}
+        waiting={waitingDelete ? WAITING_TO_SEND : undefined}
+        finalFocus={self}
+        onConfirm={confirmDelete}
       />
       {fileRemoval.dialog}
     </>

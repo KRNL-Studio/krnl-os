@@ -778,12 +778,12 @@ export class ConvexReactClient {
   ): Promise<any> {
     const name = nameOf(ref);
     let overlay: { id: number; values: Map<string, any> } | null = null;
-    let answered: void | ((value: any) => void) = undefined;
+    let onAnswer: void | ((value: any) => void) = undefined;
     if (opts?.optimisticUpdate) {
       overlay = { id: this.nextOverlay++, values: new Map() };
       this.overlays.push(overlay);
       const touched = new Set<string>();
-      answered = opts.optimisticUpdate(this.localStore(overlay, touched), args ?? {});
+      onAnswer = opts.optimisticUpdate(this.localStore(overlay, touched), args ?? {});
       for (const k of touched) {
         const e = this.entries.get(k);
         if (e) this.emit(e);
@@ -805,7 +805,7 @@ export class ConvexReactClient {
     this.ensureOpen('mutation');
     const value = this.decode(r.value);
     try {
-      if (typeof answered === 'function') answered(value);
+      if (typeof onAnswer === 'function') onAnswer(value);
     } catch (e) {
       // A broken callback must not keep the optimistic value on screen for good.
       console.error(e);

@@ -1,91 +1,98 @@
 // @vitest-environment happy-dom
 // A message shows the moment it is sent, and the server's copy takes its place a moment later. That swap must not
 // close what the person opened on the message in that first second: its "⋯" menu, the delete question, an edit
-// (QH-04). The server's answer is held here until the test lets it go, so the order is fixed and nothing waits on a
-// clock. Also: a question that mentions no one says so from the first moment, and a message that is only a file has
-// no empty text line (F46).
-import { makeFunctionReference } from 'convex/server';
-import { convexToJson, jsonToConvex, type JSONValue } from 'convex/values';
+// (QH-04). An action that needs the server's id says at once that it waits for the message to send, and never acts
+// on a thread or a message the person has moved on from. On a phone, the thread is a sheet the phone's Back closes.
+// The server's answers come from a hand-written stand-in (tests/chatServer.ts), whose answer to a send is held until
+// the test lets it go, so the order is fixed and nothing waits on a clock. Also: a question that mentions no one says
+// so from the first moment, and a message that is only a file has no empty text line (F46).
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { MemoryRouter } from 'react-router';
-import { expect, test, vi } from 'vitest';
-import { api } from '../convex/_generated/api';
-import { AuthProvider } from '../src/auth';
-import { ConvexProvider, ConvexReactClient } from '../src/backend/react';
-import { ChatView } from '../src/chat/ChatView';
-import { WorkspaceContext } from '../src/shell/workspace';
-import { setup, signIn } from './setup';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate, type NavigateFunction } from 'react-router';
+import { afterEach, expect, test, vi } from 'vitest';
+import { chatServer } from './chatServer';
 
-type Owner = Awaited<ReturnType<typeof signIn>>;
-
-/** ChatView on the real engine, with each send's answer held until `release()`. `edit` changes a page of messages
- *  on its way to the page, for a shape today's backend cannot store (a message that is only a file). `trail` gives it
- *  the page's own header, as a route does. */
-async function mount(edit?: (page: { message: Record<string, unknown> }[]) => void, trail?: { label: string }[]) {
-  const owner: Owner = await signIn(setup(), 'Rohit');
-  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Chat' });
-  const workspace = (await owner.query(api.workspaces.get, { workspaceId }))!;
-  const channelId = workspace.channels.find((c) => !c.projectId)!._id;
-  await owner.mutation(api.messages.send, { channelId, body: 'Earlier note' });
-
-  const notice = [{ topic: 'test', tables: ['messages'] }];
-  const held: (() => void)[] = [];
-  const respond = async (init: RequestInit, hold: boolean) => {
-    const { calls } = JSON.parse(String(init.body)) as { calls: { path: string; kind: string; args: JSONValue }[] };
-    const results = [];
-    for (const { path, kind, args } of calls) {
-      const a = jsonToConvex(args) as Record<string, any>;
-      try {
-        const value =
-          kind === 'mutation'
-            ? await owner.mutation(makeFunctionReference<'mutation'>(path), a)
-            : await owner.query(makeFunctionReference<'query'>(path), a);
-        if (path === 'messages:list' && edit) edit((value as { page: { message: Record<string, unknown> }[] }).page);
-        results.push({ status: 'success', value: convexToJson(value), deps: notice, writes: notice });
-      } catch (error) {
-        results.push({ status: 'error', errorMessage: error instanceof Error ? error.message : String(error) });
-      }
-    }
-    // The send is saved, but its answer waits.
-    if (hold) await new Promise<void>((resolve) => held.push(resolve));
-    return Response.json({ results });
+const ui = vi.hoisted(() => ({
+  phone: false,
+  toasts: [] as { kind: string; text: string; id?: unknown }[],
+  dismissed: [] as unknown[],
+}));
+vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => ui.phone }));
+vi.mock('sonner', () => {
+  let n = 0;
+  const show = (kind: string) => (text: string, opts?: { id?: unknown }) => {
+    const id = opts?.id ?? `toast-${++n}`;
+    ui.toasts.push({ kind, text, id });
+    return id;
   };
-  const pending = new Set<Promise<Response>>();
-  vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
-    if (url.endsWith('/api/auth/token')) return Promise.resolve(Response.json({ user: null }));
-    const hold = String(init.body).includes('"messages:deliver"');
-    const response = respond(init, hold);
-    if (hold) return response;
-    pending.add(response);
-    const done = () => pending.delete(response);
-    void response.then(done, done);
-    return response;
+  const toast = Object.assign(show('plain'), {
+    success: show('success'),
+    error: show('error'),
+    warning: show('warning'),
+    info: show('info'),
+    dismiss: (id: unknown) => void ui.dismissed.push(id),
   });
-  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  const client = new ConvexReactClient('', { realtimeUrl: '', realtimeKey: '' });
+  return { toast, Toaster: () => null };
+});
+
+const { AuthProvider } = await import('../src/auth');
+const { ConvexProvider } = await import('../src/backend/react');
+const { ChatView, WAITING_TO_SEND } = await import('../src/chat/ChatView');
+const { WorkspaceContext } = await import('../src/shell/workspace');
+
+let close: (() => Promise<void>) | undefined;
+afterEach(async () => {
+  await close?.();
+  close = undefined;
+  ui.phone = false;
+  ui.toasts.length = 0;
+  ui.dismissed.length = 0;
+});
+
+/** ChatView on the stand-in server, signed in as its owner. `trail` gives it the page's own header, as a route does.
+ *  `entries` is the history it opens with, the last one current. */
+async function mount({
+  trail,
+  entries,
+  seed,
+}: { trail?: { label: string }[]; entries?: (s: ReturnType<typeof chatServer>) => string[]; seed?: (s: ReturnType<typeof chatServer>) => void } = {}) {
+  const server = chatServer();
+  const channelId = server.general;
+  seed?.(server);
+  server.post(channelId, 'Earlier note');
+  server.hold('messages:deliver');
   const host = document.createElement('div');
   document.body.append(host);
   const root = createRoot(host);
-  const settle = async () => {
-    do {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      if (!pending.size) return;
-      await Promise.all(pending);
-    } while (true);
+  const where = { path: '', state: null as unknown, navigate: (() => {}) as NavigateFunction };
+  const Spy = () => {
+    const l = useLocation();
+    where.path = l.pathname + l.search;
+    where.state = l.state;
+    where.navigate = useNavigate();
+    return null;
   };
+  const history = entries?.(server) ?? ['/chat'];
   await act(() =>
     root.render(
       createElement(AuthProvider, null,
-        createElement(ConvexProvider, { client },
-          createElement(MemoryRouter, null, createElement(WorkspaceContext, { value: workspace }, createElement(ChatView, { channelId, trail }))),
+        createElement(ConvexProvider, { client: server.client },
+          createElement(MemoryRouter, { initialEntries: history, initialIndex: history.length - 1 },
+            createElement(Spy),
+            createElement(WorkspaceContext, { value: server.workspace() },
+              createElement(Routes, null,
+                createElement(Route, { path: '/chat', element: createElement(ChatView, { channelId: channelId as never, trail }) }),
+                createElement(Route, { path: '/inbox', element: createElement('p', null, 'Inbox') }),
+              ),
+            ),
+          ),
         ),
       ),
     ),
   );
   const box = () => host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message #general"]')!;
   await vi.waitFor(async () => {
-    await act(settle);
+    await server.settle();
     expect(host.querySelector('[role="log"]')?.textContent).toContain('Earlier note');
     expect(box().disabled).toBe(false);
   });
@@ -99,29 +106,40 @@ async function mount(edit?: (page: { message: Record<string, unknown> }[]) => vo
   const key = (field: HTMLTextAreaElement, key: string) => act(() => void field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })));
   const row = (text: string) => [...host.querySelectorAll<HTMLElement>('[data-message]')].find((m) => m.textContent?.includes(text));
   // The copy shown at once is an optimistic value: none left means the server's copy has taken its place.
-  const optimistic = () => (client as unknown as { overlays: unknown[] }).overlays.length;
+  const optimistic = () => (server.client as unknown as { overlays: unknown[] }).overlays.length;
+  const button = (scope: ParentNode, name: string) =>
+    [...scope.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === name || b.getAttribute('aria-label')?.startsWith(name));
+  close = async () => {
+    server.release();
+    await act(() => root.unmount());
+    host.remove();
+    document.body.innerHTML = '';
+    server.close();
+  };
   return {
-    owner,
+    server,
     channelId,
     host,
     box,
     type,
     key,
     row,
+    button,
+    where,
     /** Send `text` from the box; its answer is held. */
     send: async (text: string) => {
       await type(box(), text);
       await key(box(), 'Enter');
       await vi.waitFor(() => expect(row(text)).toBeDefined());
       expect(optimistic()).toBe(1);
-      // Saved on the server, its answer held: from here only release() lets the server's copy in.
-      await vi.waitFor(() => expect(held.length).toBe(1));
+      // Its write is held: from here only release() lets the server's copy in.
+      await vi.waitFor(() => expect(server.heldCount()).toBe(1));
     },
     /** Let the held answers go, and wait for the server's copy to take the row. */
     release: async () => {
-      for (const go of held.splice(0)) go();
+      server.release();
       await vi.waitFor(async () => {
-        await act(settle);
+        await server.settle();
         expect(optimistic()).toBe(0);
       });
       expect(host.querySelector('[data-sending]')).toBeNull();
@@ -134,172 +152,238 @@ async function mount(edit?: (page: { message: Record<string, unknown> }[]) => vo
         trigger.click();
       });
     },
+    hover: (text: string, name: string) => row(text)!.querySelector<HTMLButtonElement>(`.message-hover-actions button[aria-label^="${name}"]`)!,
     menuItem: (name: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.trim() === name),
     dialog: () => document.querySelector<HTMLElement>('[role="alertdialog"]'),
-    bodies: async () =>
-      (await owner.query(api.messages.list, { channelId, paginationOpts: { numItems: 20, cursor: null } })).page.map((r) => r.message.body),
-    close: async () => {
-      for (const go of held.splice(0)) go();
-      await act(() => root.unmount());
-      host.remove();
-      document.body.innerHTML = '';
-      vi.unstubAllGlobals();
-    },
+    threadBox: () => document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Reply in thread"]'),
+    bodies: () => server.bodies(),
   };
 }
 
+const waiting = () => ui.toasts.filter((t) => t.text === WAITING_TO_SEND);
+
 test('the delete question opened as a message is sent survives its server copy, and deletes it', async () => {
   const chat = await mount();
-  try {
-    await chat.send('Typo massage');
-    await chat.openMenu('Typo massage');
-    await act(async () => chat.menuItem('Delete')!.click());
-    expect(chat.dialog()?.textContent).toContain('Delete this message?');
-    expect(chat.dialog()?.textContent).toContain('Typo massage');
+  await chat.send('Typo massage');
+  await chat.openMenu('Typo massage');
+  await act(async () => chat.menuItem('Delete')!.click());
+  expect(chat.dialog()?.textContent).toContain('Delete this message?');
+  expect(chat.dialog()?.textContent).toContain('Typo massage');
 
-    await chat.release();
-    // The same row: the question is still open, about the same message.
-    expect(chat.dialog()?.textContent).toContain('Typo massage');
-    const confirm = [...chat.dialog()!.querySelectorAll('button')].find((b) => b.textContent === 'Delete')!;
-    await act(async () => confirm.click());
-    await vi.waitFor(async () => expect(await chat.bodies()).not.toContain('Typo massage'));
-    expect(await chat.bodies()).toContain('Earlier note');
-  } finally {
-    await chat.close();
-  }
+  await chat.release();
+  // The same row: the question is still open, about the same message.
+  expect(chat.dialog()?.textContent).toContain('Typo massage');
+  await act(async () => chat.button(chat.dialog()!, 'Delete')!.click());
+  await vi.waitFor(() => expect(chat.bodies()).not.toContain('Typo massage'));
+  expect(chat.bodies()).toContain('Earlier note');
 });
 
 test('the "⋯" menu opened as a message is sent stays open when its server copy arrives', async () => {
   const chat = await mount();
-  try {
-    await chat.send('Menu while sending');
-    await chat.openMenu('Menu while sending');
-    expect(chat.menuItem('Delete')).toBeDefined();
-    await chat.release();
-    expect(chat.menuItem('Delete')).toBeDefined();
-    expect(chat.menuItem('Edit')).toBeDefined();
-  } finally {
-    await chat.close();
-  }
+  await chat.send('Menu while sending');
+  await chat.openMenu('Menu while sending');
+  expect(chat.menuItem('Delete')).toBeDefined();
+  await chat.release();
+  expect(chat.menuItem('Delete')).toBeDefined();
+  expect(chat.menuItem('Edit')).toBeDefined();
 });
 
 test('an edit opened as a message is sent keeps its typing when the server copy arrives, and saves', async () => {
   const chat = await mount();
-  try {
-    await chat.send('Frist draft');
-    // Up arrow in the empty box edits the last message, here the one on its way.
-    await chat.key(chat.box(), 'ArrowUp');
-    const editor = () => chat.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]');
-    expect(editor()).not.toBeNull();
-    await chat.type(editor()!, 'First draft');
-    await chat.release();
-    expect(editor()?.value).toBe('First draft');
-    await act(async () => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Save changes"]')!.click());
-    await vi.waitFor(async () => expect(await chat.bodies()).toContain('First draft'));
-    expect(await chat.bodies()).not.toContain('Frist draft');
-  } finally {
-    await chat.close();
-  }
+  await chat.send('Frist draft');
+  // Up arrow in the empty box edits the last message, here the one on its way.
+  await chat.key(chat.box(), 'ArrowUp');
+  const editor = () => chat.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]');
+  expect(editor()).not.toBeNull();
+  await chat.type(editor()!, 'First draft');
+  await chat.release();
+  expect(editor()?.value).toBe('First draft');
+  await act(async () => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Save changes"]')!.click());
+  await vi.waitFor(() => expect(chat.bodies()).toContain('First draft'));
+  expect(chat.bodies()).not.toContain('Frist draft');
 });
 
-test('"Reply in thread" pressed as a message is sent opens its thread once the server copy arrives', async () => {
+test('"Reply in thread" pressed as a message is sent says it waits, and opens its thread once the server copy arrives', async () => {
   const chat = await mount();
-  try {
-    await chat.send('Thread from here');
-    const reply = chat.row('Thread from here')!.querySelector<HTMLButtonElement>('.message-hover-actions button[aria-label^="Reply in thread"]')!;
-    await act(async () => reply.click());
-    await chat.release();
-    const box = () => document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Reply in thread"]');
-    await vi.waitFor(async () => {
-      await act(async () => {});
-      expect(box()).not.toBeNull();
-    });
-    expect(box()!.disabled).toBe(false);
-  } finally {
-    await chat.close();
-  }
+  await chat.send('Thread from here');
+  await act(async () => chat.hover('Thread from here', 'Reply in thread').click());
+  // Said at once, not after the wait.
+  expect(waiting()).toHaveLength(1);
+  expect(chat.threadBox()).toBeNull();
+  await chat.release();
+  await vi.waitFor(async () => {
+    await act(async () => {});
+    expect(chat.threadBox()).not.toBeNull();
+  });
+  expect(chat.threadBox()!.disabled).toBe(false);
+  expect(ui.dismissed).toContain(waiting()[0].id);
+});
+
+test('a thread waiting for its message does not open over one opened since', async () => {
+  let other = '';
+  const chat = await mount({
+    seed: (s) => {
+      other = s.post(s.general, 'Other thread');
+      s.post(s.general, 'A reply', { parentId: other });
+    },
+  });
+  await chat.send('Thread from here');
+  await act(async () => chat.hover('Thread from here', 'Reply in thread').click());
+  // Before it lands, the person opens another thread.
+  await act(async () => chat.row('Other thread')!.querySelector<HTMLButtonElement>('[data-replies]')!.click());
+  expect(chat.where.path).toBe(`/chat?m=${other}`);
+  await chat.release();
+  await chat.server.settle();
+  expect(chat.where.path).toBe(`/chat?m=${other}`);
 });
 
 test('messages chosen to delete together, one of them still on its way, are all deleted', async () => {
   const chat = await mount();
-  try {
-    await chat.send('Pick me too');
-    await chat.openMenu('Pick me too');
-    await act(async () => chat.menuItem('Select')!.click());
-    const tick = chat.row('Earlier note')!.querySelector<HTMLElement>('[role="checkbox"]')!;
-    await act(async () => tick.click());
-    const bar = document.querySelector<HTMLElement>('[role="toolbar"][aria-label="Selected messages"]')!;
-    expect(bar.textContent).toContain('2 selected');
-    const del = [...bar.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes('Delete') || b.getAttribute('aria-label') === 'Delete')!;
-    await act(async () => del.click());
-    expect(chat.dialog()?.textContent).toContain('Delete 2 messages?');
-    const confirm = [...chat.dialog()!.querySelectorAll('button')].find((b) => b.textContent === 'Delete')!;
-    await act(async () => confirm.click());
-    await chat.release();
-    await vi.waitFor(async () => {
-      const left = await chat.bodies();
-      expect(left).not.toContain('Pick me too');
-      expect(left).not.toContain('Earlier note');
-    });
-  } finally {
-    await chat.close();
-  }
+  await chat.send('Pick me too');
+  await chat.openMenu('Pick me too');
+  await act(async () => chat.menuItem('Select')!.click());
+  const tick = chat.row('Earlier note')!.querySelector<HTMLElement>('[role="checkbox"]')!;
+  await act(async () => tick.click());
+  const bar = document.querySelector<HTMLElement>('[role="toolbar"][aria-label="Selected messages"]')!;
+  expect(bar.textContent).toContain('2 selected');
+  await act(async () => chat.button(bar, 'Delete')!.click());
+  expect(chat.dialog()?.textContent).toContain('Delete 2 messages?');
+  await act(async () => chat.button(chat.dialog()!, 'Delete')!.click());
+  // One of them has no id on the server yet: the question says so.
+  expect(chat.dialog()?.textContent).toContain(WAITING_TO_SEND);
+  await chat.release();
+  await vi.waitFor(() => {
+    expect(chat.bodies()).not.toContain('Pick me too');
+    expect(chat.bodies()).not.toContain('Earlier note');
+  });
+});
+
+test('the delete question waiting for its message to send says so, and can still be cancelled', async () => {
+  const chat = await mount();
+  await chat.send('Not this one');
+  await chat.openMenu('Not this one');
+  await act(async () => chat.menuItem('Delete')!.click());
+  await act(async () => chat.button(chat.dialog()!, 'Delete')!.click());
+  expect(chat.dialog()!.querySelector('[role="status"]')?.textContent).toBe(WAITING_TO_SEND);
+  const cancel = chat.button(chat.dialog()!, 'Cancel')!;
+  expect(cancel.disabled).toBe(false);
+  await act(async () => cancel.click());
+  await chat.release();
+  await chat.server.settle();
+  // Cancelled before it landed: it stays.
+  expect(chat.bodies()).toContain('Not this one');
+  expect(chat.server.calls).not.toContain('messages:remove');
+});
+
+test('"Mark answered" on a question still on its way says it waits, then marks it once it lands', async () => {
+  const chat = await mount();
+  await act(async () => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Ask"]')!.click());
+  await chat.send('Who has the keys?');
+  await act(async () => chat.hover('Who has the keys?', 'Mark answered').click());
+  expect(waiting()).toHaveLength(1);
+  expect(chat.server.calls).not.toContain('messages:resolve');
+  await chat.release();
+  await vi.waitFor(() => expect(chat.server.messages.find((m) => m.body === 'Who has the keys?')?.resolved).toBe(true));
+  expect(ui.dismissed).toContain(waiting()[0].id);
+});
+
+test('an action waiting on a send that fails adds no second toast, and does nothing', async () => {
+  const chat = await mount();
+  await act(async () => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Ask"]')!.click());
+  await chat.send('Who has the keys?');
+  await act(async () => chat.hover('Who has the keys?', 'Mark answered').click());
+  chat.server.fail();
+  await vi.waitFor(async () => {
+    await chat.server.settle();
+    expect(chat.row('Who has the keys?')).toBeUndefined();
+  });
+  // The send's own failure is the one toast.
+  expect(ui.toasts.filter((t) => t.kind === 'error')).toHaveLength(1);
+  expect(ui.dismissed).toContain(waiting()[0].id);
+  expect(chat.server.calls).not.toContain('messages:resolve');
 });
 
 test('the chat page knows when its feed has scrolled, for the header hairline (spec 3.3)', async () => {
-  const chat = await mount(undefined, [{ label: 'Chat' }]);
-  try {
-    const page = () => chat.host.querySelector<HTMLElement>('[data-chat]')!;
-    const feed = chat.host.querySelector<HTMLElement>('[role="log"]')!;
-    expect(page().hasAttribute('data-feed-scrolled')).toBe(false);
-    // happy-dom lays nothing out, so the feed is told how far it has scrolled.
-    const scrollTo = (top: number) =>
-      act(async () => {
-        Object.defineProperty(feed, 'scrollTop', { configurable: true, get: () => top, set: () => {} });
-        feed.dispatchEvent(new Event('scroll'));
-      });
-    await scrollTo(120);
-    expect(page().hasAttribute('data-feed-scrolled')).toBe(true);
-    await scrollTo(0);
-    expect(page().hasAttribute('data-feed-scrolled')).toBe(false);
-  } finally {
-    await chat.close();
-  }
+  const chat = await mount({ trail: [{ label: 'Chat' }] });
+  const page = () => chat.host.querySelector<HTMLElement>('[data-chat]')!;
+  const feed = chat.host.querySelector<HTMLElement>('[role="log"]')!;
+  expect(page().hasAttribute('data-feed-scrolled')).toBe(false);
+  // happy-dom lays nothing out, so the feed is told how far it has scrolled.
+  const scrollTo = (top: number) =>
+    act(async () => {
+      Object.defineProperty(feed, 'scrollTop', { configurable: true, get: () => top, set: () => {} });
+      feed.dispatchEvent(new Event('scroll'));
+    });
+  await scrollTo(120);
+  expect(page().hasAttribute('data-feed-scrolled')).toBe(true);
+  await scrollTo(0);
+  expect(page().hasAttribute('data-feed-scrolled')).toBe(false);
 });
 
 test('a question that mentions no one says so from the moment it is sent, not only once the server answers', async () => {
   const chat = await mount();
-  try {
-    await act(async () => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Ask"]')!.click());
-    await chat.send('Who has the keys?');
-    const tags = () => chat.row('Who has the keys?')!.querySelector('.message-tags')?.textContent;
-    expect(tags()).toContain('No one mentioned');
-    expect(tags()).not.toContain('Needs a reply');
-    await chat.release();
-    expect(tags()).toContain('No one mentioned');
-  } finally {
-    await chat.close();
-  }
+  await act(async () => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Ask"]')!.click());
+  await chat.send('Who has the keys?');
+  const tags = () => chat.row('Who has the keys?')!.querySelector('.message-tags')?.textContent;
+  expect(tags()).toContain('No one mentioned');
+  expect(tags()).not.toContain('Needs a reply');
+  await chat.release();
+  expect(tags()).toContain('No one mentioned');
 });
 
 test('a message that is only a file has no empty text line above the file (F46)', async () => {
-  const chat = await mount((page) => {
+  const chat = await mount();
+  chat.server.editPage((page) => {
     for (const r of page) {
       if (r.message.body !== 'FILE ONLY') continue;
       r.message.body = '';
       r.message.files = [{ storageId: 'kg2file', name: 'venue-plan.pdf', size: 2048, contentType: 'application/pdf' }];
     }
   });
-  try {
-    await chat.owner.mutation(api.messages.send, { channelId: chat.channelId, body: 'FILE ONLY' });
-    await chat.send('Nudge');
-    await chat.release();
-    const file = chat.row('venue-plan.pdf');
-    expect(file).toBeDefined();
-    expect(file!.querySelector('.prose-chat')).toBeNull();
-    // A message with text still has its text.
-    expect(chat.row('Earlier note')!.querySelector('.prose-chat')?.textContent).toBe('Earlier note');
-  } finally {
-    await chat.close();
-  }
+  chat.server.post(chat.channelId, 'FILE ONLY');
+  await chat.send('Nudge');
+  await chat.release();
+  const file = chat.row('venue-plan.pdf');
+  expect(file).toBeDefined();
+  expect(file!.querySelector('.prose-chat')).toBeNull();
+  // A message with text still has its text.
+  expect(chat.row('Earlier note')!.querySelector('.prose-chat')?.textContent).toBe('Earlier note');
+});
+
+test('on a phone the thread is a step in the history: Back returns to the channel', async () => {
+  ui.phone = true;
+  const chat = await mount({ entries: () => ['/inbox', '/chat'] });
+  await act(async () => chat.hover('Earlier note', 'Reply in thread').click());
+  expect(chat.where.path).toMatch(/^\/chat\?m=/);
+  expect(chat.threadBox()).not.toBeNull();
+  // The phone's Back.
+  await act(async () => void chat.where.navigate(-1));
+  expect(chat.where.path).toBe('/chat');
+  expect(chat.threadBox()).toBeNull();
+
+  // The sheet's own Back goes the same way, so the phone's Back after it leaves the channel.
+  await act(async () => chat.hover('Earlier note', 'Reply in thread').click());
+  await act(async () => chat.button(document, 'Back to channel')!.click());
+  expect(chat.where.path).toBe('/chat');
+  await act(async () => void chat.where.navigate(-1));
+  expect(chat.where.path).toBe('/inbox');
+});
+
+test('on a phone a link straight to a thread opens it, and Back leaves the way it came', async () => {
+  ui.phone = true;
+  const chat = await mount({ entries: (s) => ['/inbox', `/chat?m=${s.messages[0]._id}`] });
+  await vi.waitFor(() => expect(chat.threadBox()).not.toBeNull());
+  await act(async () => chat.button(document, 'Back to channel')!.click());
+  expect(chat.where.path).toBe('/chat');
+  await act(async () => void chat.where.navigate(-1));
+  expect(chat.where.path).toBe('/inbox');
+});
+
+test('on a computer a thread opens beside the channel and adds nothing to the history', async () => {
+  const chat = await mount({ entries: () => ['/inbox', '/chat'] });
+  await act(async () => chat.hover('Earlier note', 'Reply in thread').click());
+  expect(chat.where.path).toMatch(/^\/chat\?m=/);
+  expect(chat.where.state).toBeNull();
+  await act(async () => void chat.where.navigate(-1));
+  expect(chat.where.path).toBe('/inbox');
 });
