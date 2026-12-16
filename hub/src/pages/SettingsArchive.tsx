@@ -192,7 +192,7 @@ function useProjectCounts(workspaceId: string, attempt: number): Held[] | Error 
       (e: unknown) => {
         const absent = isMissingFunction(e);
         if (absent) rememberMissing(client, name);
-        if (live) setAnswer({ client, workspaceId, attempt, value: absent ? null : new Error(e instanceof Error && /timed out|timeout/i.test(e.message) ? 'The request timed out.' : errorText(e)) });
+        if (live) setAnswer({ client, workspaceId, attempt, value: absent ? null : archiveError(e) });
       },
     );
     return () => {
@@ -307,7 +307,7 @@ function ProjectHolds({
         const ids = new Set(r?.docs.map((d) => d._id));
         if (live) setPages((r?.docs ?? []).filter((d) => !d.parentId || !ids.has(d.parentId)).length);
       },
-      (e: unknown) => live && setPages(new Error(e instanceof Error && /timed out|timeout/i.test(e.message) ? 'The request timed out.' : errorText(e))),
+      (e: unknown) => live && setPages(archiveError(e)),
     );
     return () => {
       live = false;
@@ -319,6 +319,11 @@ function ProjectHolds({
   // Nothing until every answer is in, so a row never grows as counts arrive.
   if ((docs && pages === undefined) || (boards && boarded === undefined) || channels === undefined) return null;
   return <HoldsRow project={project} pages={pages ?? 0} boards={boarded?.length ?? 0} channels={channels} />;
+}
+
+function archiveError(error: unknown) {
+  const timeout = error instanceof Error && /timed out|timeout/i.test(error.message);
+  return new Error(timeout ? 'The request timed out.' : errorText(error));
 }
 
 function ArchiveError({ error, retry, project }: { error: Error; retry: () => void; project?: string }) {
@@ -352,7 +357,9 @@ function HoldsRow({
     [boards, 'board', 'boards'],
     [channels, 'channel', 'channels'],
   ] as const;
-  const held = counts.filter(([n]) => n > 0).map(([n, one, many]) => `${n.toLocaleString("en-GB")}${n === cap ? "+" : ""} ${n === 1 ? one : many}`);
+  const held = counts
+    .filter(([n]) => n > 0)
+    .map(([n, one, many]) => `${n.toLocaleString('en-GB')}${n === cap ? '+' : ''} ${n === 1 ? one : many}`);
   if (!held.length) return null;
   return (
     <ListRow

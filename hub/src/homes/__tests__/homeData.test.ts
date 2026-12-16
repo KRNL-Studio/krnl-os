@@ -6,6 +6,8 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { ConvexReactClient } from '../../backend/client';
 import { BoardOutbox, outboxFor, outboxKey } from '../../boards/outbox';
+import { chatDraftKey, writeChatDraft } from '../../chat/drafts';
+import { draftPrefix, parseDraft, saveDraft } from '../../issues/newIssueDraft';
 import { readBackup, writeBackup } from '../../docs/saveState';
 import { fileFetcher } from '../../export/controller';
 import { keyOf } from '../../export/runner';
@@ -137,6 +139,23 @@ describe('what the browser keeps is filed under its home (#2)', () => {
     expect(outboxKey('b1', 'home_1')).toBe('krnl.home.home_1:atlas.canvas.outbox.b1');
     expect(keyOf({ scope: 'personal', userId: 'u1' }, 'local')).toBe('me:u1');
     expect(keyOf({ scope: 'personal', userId: 'u1' }, 'home_2')).toBe('krnl.home.home_2:me:u1');
+  });
+
+  test('late page, chat, issue and board writes cannot bring back a removed home', () => {
+    const id = 'home_1';
+    const storage = new MemoryStorage();
+    const issue = parseDraft(JSON.stringify({ projectId: 'p', title: 'Review', savedAt: 1 }))!;
+    const draft = { text: 'Review', question: false, mentions: [], unsent: [] };
+    const board = new BoardOutbox('b1', () => new Promise<void>(() => {}), storage, id);
+    markHomeRemoved(id, storage);
+    forgetHomeData(id, storage);
+    expect(writeBackup('d1', [{}], id, 1, storage)).toBe(false);
+    writeChatDraft(chatDraftKey(id, 'me', 'room'), draft, 1, storage);
+    expect(saveDraft(draftPrefix(id, 'w', 'me'), 'entry', issue, storage)).toBe(false);
+    board.add([{ hid: 'h1', label: 'Move', op: '{}', inv: '{}' }]);
+    board.dispose();
+    expect(Array.from({ length: storage.length }, (_, i) => storage.key(i)).some((k) => k?.startsWith(homeKeyPrefix(id)))).toBe(false);
+    expect(writeBackup('d1', [{}], 'home_2', 1, storage)).toBe(true);
   });
 
   test("a page's backup in one home is not offered in another with the same page id", () => {
