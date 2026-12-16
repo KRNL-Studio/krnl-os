@@ -89,7 +89,8 @@ export function formatSize(bytes: number): string {
  *  SVG runs nothing, and the server sends an SVG under its own type for that (server/files.ts). Opened from its
  *  link, an SVG downloads. */
 export function isImage(contentType: string): boolean {
-  return /^image\/(png|jpe?g|gif|webp|avif|bmp|svg\+xml)$/i.test(contentType);
+  // Read as the server reads it: the type without its parameters (charset and the like).
+  return /^image\/(png|jpe?g|gif|webp|avif|bmp|svg\+xml)$/i.test(contentType.split(';')[0].trim());
 }
 
 /** Which of `files` may be added beside `held` already in the box, and why each other one may not. */
