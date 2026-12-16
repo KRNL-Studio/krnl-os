@@ -305,10 +305,13 @@ describe('readable Markdown', () => {
       ],
       { origin: ORIGIN },
     );
-    expect(markdown).toContain('| `a \\| b` | [query](https://example.com/?q=a\\|b) | https://example.com/?q=a%7Cb |');
+    // An address with a pipe cannot be <...> in a cell (the backslash before the pipe would stay in it), so it is
+    // text that nothing links.
+    expect(markdown).toContain('| `a \\| b` | [query](https://example.com/?q=a\\|b) | https\\://example.com/?q=a\\|b |');
     const rows = (markdownToBlocks(markdown)[0].content as { rows: { cells: unknown[] }[] }).rows;
     expect(rows[1].cells).toHaveLength(3);
     expect(rows[1].cells[0]).toEqual([text('a | b', { code: true })]);
+    expect(rows[1].cells[2]).toEqual([text('https://example.com/?q=a|b')]);
   });
 
   test('a line break in a heading or a cell becomes a space, so the block stays whole', async () => {

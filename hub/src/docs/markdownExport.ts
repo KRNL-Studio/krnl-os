@@ -80,6 +80,7 @@ export type LossKind =
   | 'headerColumn'
   | 'columnWidths'
   | 'lineBreaks'
+  | 'indents'
   | 'formatting';
 export type Losses = Partial<Record<LossKind, number>>;
 
@@ -97,11 +98,30 @@ export const SVG_BUDGET = 300_000;
 
 const MEDIA = new Set(['image', 'video', 'audio', 'file']);
 const LISTS = new Set(['bulletListItem', 'numberedListItem', 'checkListItem', 'toggleListItem']);
+/** Blocks Markdown never writes as a paragraph. */
+const BLOCKS_OF_THEIR_OWN = new Set([...LISTS, 'heading', 'quote', 'codeBlock', 'table', 'divider']);
 
 const text = (value: unknown) => (typeof value === 'string' || typeof value === 'number' ? String(value) : '');
 
-/** Web addresses are left as typed: GFM links them as they are, so an escape would become part of the address. */
-const BARE_URL = /\b(?:https?:\/\/|www\.)[^\s<>]*[^\s<>.,:;"')\]*_~?!]/g;
+/**
+ * GFM turns a web address in plain text into a link by rules of its own: where one may start, which characters it
+ * takes and which it leaves at the end. Whatever it takes, escapes included, becomes the link's text. So no address is
+ * left for GFM to find. One with a scheme is written `<https://...>`, which Markdown reads as exactly what is inside.
+ * Anything else that could start one gets a backslash GFM does not link across: `www\.` and, where `<...>` cannot go
+ * (a link's own text, a table cell when the address holds a `|`), `https\://`.
+ */
+const SCHEME_URL = /https?:\/\/[^\s<>\p{Cc}]*/giu;
+const defuse = (escaped: string) => escaped.replace(/(https?):/gi, '$1\\:').replace(/(www)\./gi, '$1\\.');
+
+/** Punctuation that ends a sentence stays outside the address, as a reader would take it. */
+function trimUrl(url: string) {
+  for (let value = url; ; ) {
+    const trimmed = value.replace(/[.,:;!?'"*_~]+$/, '');
+    const next = trimmed.endsWith(')') && !trimmed.includes('(') ? trimmed.slice(0, -1) : trimmed;
+    if (next === value) return value;
+    value = next;
+  }
+}
 
 function escapeText(value: string) {
   return value.replace(/([\\`*_~[\]#!<>|])/g, '\\$1').replace(/&(?=#?\w+;)/g, '\\&');
@@ -119,39 +139,25 @@ function lineStart(line: string) {
   return line;
 }
 
-/**
- * Named references for the characters `escapeText` escapes, for right after a `www.` address: there a backslash
- * would join the link, while GFM ends a link before a named reference. HTML has no name for `~` (`&tilde;` is a
- * different character, U+02DC), so a `~` is left as typed: GFM never ends a link on one. An address with a scheme
- * is written `<https://...>` instead, which nothing after it can join.
- */
-const ENTITY: Record<string, string> = {
-  '\\': '&bsol;', '`': '&grave;', '*': '&ast;', _: '&lowbar;', '~': '~', '[': '&lsqb;', ']': '&rsqb;',
-  '#': '&num;', '!': '&excl;', '<': '&lt;', '>': '&gt;', '|': '&vert;',
-};
-
 /** Inside a table cell a `|` ends the cell, even in code or an address, unless it is written `\|`. */
 const pipes = (value: string, cell: boolean) => (cell ? value.replace(/\|/g, '\\|') : value);
-/** A bare address in a cell: GFM would keep a backslash as part of the link, so the `|` is percent-encoded. */
-const bare = (url: string, cell: boolean) => (cell ? url.replace(/\|/g, '%7C') : url);
 
-function escape(value: string, cell = false) {
+/**
+ * Text as Markdown that reads back as the same text. `label` is the text of a link or an image, where an address
+ * cannot be a link of its own.
+ */
+function escape(value: string, cell = false, label = false) {
+  if (label) return defuse(escapeText(value));
   let out = '';
   let at = 0;
-  for (const match of value.matchAll(BARE_URL)) {
-    out += escapeText(value.slice(at, match.index));
-    at = match.index + match[0].length;
-    const next = value[at];
-    if (!next || !ENTITY[next]) out += bare(match[0], cell);
-    else if (/^https?:\/\//i.test(match[0])) {
-      out += `<${bare(match[0], cell)}>${escapeText(next)}`;
-      at++;
-    } else {
-      out += bare(match[0], cell) + ENTITY[next];
-      at++;
-    }
+  for (const match of value.matchAll(SCHEME_URL)) {
+    const url = trimUrl(match[0]);
+    // In a cell `\|` keeps a pipe in its cell, but inside `<...>` the backslash would stay in the address.
+    if (cell && url.includes('|')) continue;
+    out += `${defuse(escapeText(value.slice(at, match.index)))}<${url}>`;
+    at = match.index + url.length;
   }
-  return out + escapeText(value.slice(at));
+  return out + defuse(escapeText(value.slice(at)));
 }
 
 function codeSpan(raw: string, cell: boolean) {
@@ -162,9 +168,13 @@ function codeSpan(raw: string, cell: boolean) {
   return pipes(`${fence}${pad}${value}${pad}${fence}`, cell);
 }
 
-/** A link's address in Markdown: angle brackets when it holds a space or a bracket. */
+/**
+ * A link's address in Markdown: angle brackets when it holds a space or a bracket. Markdown reads backslash escapes
+ * in an address, so a backslash is doubled: a share's `\\server\folder\` would otherwise lose one and escape `)`.
+ */
 function destination(href: string, cell = false) {
-  return pipes(/[\s()<>]/.test(href) ? `<${href.replace(/[<>]/g, encodeURIComponent)}>` : href, cell);
+  const value = href.replace(/\\/g, '\\\\');
+  return pipes(/[\s()<>]/.test(value) ? `<${value.replace(/[<>]/g, encodeURIComponent)}>` : value, cell);
 }
 
 const APP_PATH = /^\/w\/[A-Za-z0-9_-]+(?:\/|$)/;
@@ -207,8 +217,9 @@ const DELIMITER: Record<Mark, string> = { strike: '~~', bold: '**', italic: '*' 
  *  is one piece. */
 type Unit = { text: string; marks: Set<Mark> };
 
-/** Escaped text cut where a mark may begin or end: never inside a backslash escape or a character reference. */
-const PIECES = /\\[\s\S]|&(?:#\d+|[A-Za-z]+);|[\s\S]/gu;
+/** Escaped text cut where a mark may begin or end: never inside a backslash escape, a character reference or an
+ *  address in `<...>` (every other `<` is escaped). */
+const PIECES = /\\[\s\S]|<[A-Za-z][A-Za-z0-9+.-]*:[^\s<>]*>|&(?:#\d+|[A-Za-z]+);|[\s\S]/gu;
 
 type Side = 'space' | 'punct' | 'other';
 /**
@@ -219,8 +230,9 @@ type Side = 'space' | 'punct' | 'other';
  */
 const inside = (ch: string | undefined): Side =>
   ch === undefined || /\s/u.test(ch) ? 'space' : /[\p{P}\p{S}]/u.test(ch) ? 'punct' : 'other';
+// micromark (Import) reads text in UTF-16 units, so it sees punctuation past U+FFFF as two halves of nothing: other.
 const beside = (ch: string | undefined): Side =>
-  ch === undefined || /\s/u.test(ch) ? 'space' : /\p{P}|[!-/:-@[-`{-~]/u.test(ch) ? 'punct' : 'other';
+  ch === undefined || /\s/u.test(ch) ? 'space' : ch.length === 1 && /\p{P}|[!-/:-@[-`{-~]/u.test(ch) ? 'punct' : 'other';
 /** A left-flanking run: it can open a mark. */
 const canOpen = (before: string | undefined, after: string | undefined) =>
   inside(after) === 'other' || (inside(after) === 'punct' && beside(before) !== 'other');
@@ -315,25 +327,31 @@ function marked(units: Unit[], ctx: Context): string {
 /* ---- Inline text ------------------------------------------------------------------------------------------- */
 
 /** Inline content as Markdown, before line breaks are written out. */
-function inlineText(content: unknown, ctx: Context, cell: boolean): string {
-  if (typeof content === 'string') return escape(content, cell).split('\n').map(lineStart).join('\n');
+/**
+ * Code in a table cell that holds an odd run of backslashes before a `|`: the table reads `\\` as one escaped
+ * backslash and the `|` after it as the cell's end, and no way of writing it reads back the same.
+ */
+const PIPE_AFTER_BACKSLASH = /(?<!\\)(?:\\\\)*\\\|/;
+
+function inlineText(content: unknown, ctx: Context, cell: boolean, label = false): string {
+  if (typeof content === 'string') return escape(content, cell, label).split('\n').map(lineStart).join('\n');
   if (!Array.isArray(content)) return '';
   const units: Unit[] = [];
   const whole = (value: string, marks = new Set<Mark>()) => units.push({ text: value, marks });
   for (const node of content as Inline[]) {
     if (node.type === 'link') {
-      const label = inlineText(node.content ?? [], ctx, cell) || escape(text(node.href), cell);
-      whole(`[${label}](${destination(relativePageLink(text(node.href), ctx.origin), cell)})`);
+      const words = inlineText(node.content ?? [], ctx, cell, true) || escape(text(node.href), cell, true);
+      whole(`[${words}](${destination(relativePageLink(text(node.href), ctx.origin), cell)})`);
       continue;
     }
     if (node.type === 'mention') {
-      const name = escape(text(node.props?.name), cell);
+      const name = text(node.props?.name);
       const id = text(node.props?.memberId);
-      whole(/^[a-z0-9]{10,64}$/.test(id) ? `[@${name}](mention:${id})` : `@${name}`);
+      whole(/^[a-z0-9]{10,64}$/.test(id) ? `[@${escape(name, cell, true)}](mention:${id})` : `@${escape(name, cell, label)}`);
       continue;
     }
     if (node.type !== 'text') {
-      whole(escape(text(node.text), cell));
+      whole(escape(text(node.text), cell, label));
       continue;
     }
     const styles = node.styles ?? {};
@@ -341,12 +359,13 @@ function inlineText(content: unknown, ctx: Context, cell: boolean): string {
     if (coloured(styles.textColor) || coloured(styles.backgroundColor)) lose(ctx, 'colours');
     const marks = new Set(MARKS.filter((mark) => styles[mark]));
     const raw = text(node.text);
-    if (styles.code) {
+    if (styles.code && cell && PIPE_AFTER_BACKSLASH.test(raw)) lose(ctx, 'formatting');
+    else if (styles.code) {
       if (/\n/.test(raw)) lose(ctx, 'lineBreaks');
       whole(codeSpan(raw, cell), marks);
       continue;
     }
-    for (const piece of escape(raw, cell).match(PIECES) ?? []) units.push({ text: piece, marks: new Set(marks) });
+    for (const piece of escape(raw, cell, label).match(PIECES) ?? []) units.push({ text: piece, marks: new Set(marks) });
   }
   return marked(units, ctx).split('\n').map(lineStart).join('\n');
 }
@@ -515,7 +534,10 @@ function one(block: ExportBlock, ctx: Context, number: string): Rendered {
       const marker =
         block.type === 'numberedListItem' ? number : block.type === 'checkListItem' ? `- [${props.checked ? 'x' : ' '}]` : '-';
       const indent = ' '.repeat(block.type === 'numberedListItem' ? marker.length + 1 : 2);
-      const [first = '', ...rest] = inline(block.content, ctx).split('\n');
+      const [written = '', ...rest] = inline(block.content, ctx).split('\n');
+      // An empty to-do is a bullet whose text is "[ ]", and an empty item ends before a blank line, so the
+      // blocks under it would fall out: either gets a no-break space.
+      const first = written || (block.type === 'checkListItem' || kids.length ? '&nbsp;' : '');
       const body = [`${marker} ${first}`, ...rest.map((line) => indent + line)];
       const below = nested(indent);
       // A list inside an item follows it at once; anything else needs a blank line to stay in the item.
@@ -525,8 +547,11 @@ function one(block: ExportBlock, ctx: Context, number: string): Rendered {
       return { lines: below.length ? [...body, ...(tight ? [] : ['']), ...below] : body, list };
     }
     case 'quote': {
-      const inner = [...inline(block.content, ctx).split('\n'), ...(kids.length ? ['', ...render(kids, ctx)] : [])];
-      return { lines: inner.map((line) => (line ? `> ${line}` : '>')) };
+      // Import reads the paragraphs a quote starts with as its own text, so a block under the quote that Markdown
+      // writes as a paragraph (text, an image, a link) would join it. Such children follow the quote instead.
+      const joins = kids.length > 0 && !BLOCKS_OF_THEIR_OWN.has(kids[0].type);
+      const inner = [...inline(block.content, ctx).split('\n'), ...(kids.length && !joins ? ['', ...render(kids, ctx)] : [])];
+      return { lines: [...inner.map((line) => (line ? `> ${line}` : '>')), ...(joins ? flat(kids, ctx) : [])] };
     }
     case 'codeBlock': {
       const code = Array.isArray(block.content)
@@ -541,18 +566,21 @@ function one(block: ExportBlock, ctx: Context, number: string): Rendered {
     case 'table':
       return { lines: [...table(block, ctx), ...flat(kids, ctx)] };
     case 'paragraph': {
-      const body = inline(block.content, ctx);
-      return { lines: [...(body ? body.split('\n') : []), ...flat(kids, ctx)] };
+      // A paragraph of nothing but line breaks still holds its place.
+      const body = inline(block.content, ctx) || '&nbsp;';
+      return { lines: [...body.split('\n'), ...flat(kids, ctx)] };
     }
     default:
-      if (MEDIA.has(block.type)) return { lines: media(block, ctx) };
+      if (MEDIA.has(block.type)) return { lines: [...media(block, ctx), ...flat(kids, ctx)] };
       return { lines: other(block, ctx) };
   }
 }
 
-/** Children of a block Markdown cannot nest under (a paragraph, a heading): they follow it, a blank line apart. */
+/** Children of a block Markdown cannot nest under (a paragraph, a heading): they follow it, a blank line apart, and
+ *  the indent is counted as lost. */
 function flat(kids: ExportBlock[], ctx: Context) {
   const lines = render(kids, ctx);
+  if (lines.length) lose(ctx, 'indents');
   return lines.length ? ['', ...lines] : [];
 }
 
@@ -618,9 +646,12 @@ function tidy(lines: string[]) {
   for (const line of lines) {
     const bare = line.replace(/^[\s>]*/, '');
     const mark = /^(`{3,}|~{3,})/.exec(bare)?.[1];
+    const after = mark ? bare.slice(mark.length) : '';
     if (fence) {
-      if (mark && mark[0] === fence[0] && mark.length >= fence.length && !bare.slice(mark.length).trim()) fence = undefined;
-    } else if (mark) fence = mark;
+      if (mark && mark[0] === fence[0] && mark.length >= fence.length && !after.trim()) fence = undefined;
+    }
+    // A line that starts with a code span is no fence: a backtick fence's language cannot hold a backtick.
+    else if (mark && !(mark[0] === '`' && after.includes('`'))) fence = mark;
     else if (line === '' && (!out.length || out[out.length - 1] === '')) continue;
     out.push(line);
   }
@@ -650,6 +681,9 @@ export async function readableMarkdown(blocks: ExportBlock[], options: MarkdownO
     files.inside.set(url, fits ? data : undefined);
   }
   const ctx: Context = { origin: options.origin, files, losses: {} };
-  const markdown = tidy(render(blocks, ctx)).join('\n');
+  const lines = tidy(render(blocks, ctx));
+  // A page that opens with a rule, a "Key: value" line and a rule would read back as front matter.
+  if (lines[0] === '---') lines[0] = '***';
+  const markdown = lines.join('\n');
   return { markdown: markdown ? `${markdown}\n` : '', losses: ctx.losses };
 }
