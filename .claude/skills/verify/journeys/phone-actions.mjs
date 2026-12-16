@@ -46,4 +46,26 @@ export default async ({ page, url, state, rpc, person, shot }) => {
   else await main.getByRole('button', { name: copy }).waitFor();
   await shot(label + '-connections');
   assert.deepEqual(short, [], 'each action needs at least 44 px on a phone');
+
+  // The rejected clipboard write must leave the full address available to copy by hand.
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: () => Promise.reject(new DOMException('Denied', 'NotAllowedError')) },
+    });
+  });
+  await page.getByRole(phone ? 'menuitem' : 'button', { name: copy }).click();
+  const dialog = page.getByRole('dialog', { name: copy });
+  await page.getByText(/Could not copy/).first().waitFor();
+  assert.ok(await dialog.isVisible(), 'the copy fallback must show the address');
+  const field = dialog.getByRole('textbox', { name: 'Server URL' });
+  const address = url('/api/mcp');
+  assert.equal(await field.inputValue(), address);
+  await dialog.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+  if (phone) await field.tap();
+  else await field.click();
+  assert.equal(await field.evaluate((el) => el.value.slice(el.selectionStart, el.selectionEnd)), address);
+  await shot(label + '-copy');
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await dialog.waitFor({ state: 'hidden' });
 };

@@ -31,7 +31,6 @@ import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { PRESETS, presetOf, type Perms } from '@/shell/access';
 import { errorText } from '@/lib/errors';
-import { copyText } from '@/lib/clipboard';
 import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
 import { homeAddress, isLoopbackOrigin, mcpServerUrl } from './setupCommand';
 import { ClientRecipe } from './ClientRecipe';
@@ -613,6 +612,7 @@ export function McpConnectionsPage() {
   const { workspaceId } = useParams();
   const [connecting, setConnecting] = useState(false);
   const mobile = useIsMobile();
+  const { copy, fallback } = useServerUrlCopy();
   if (!workspaceId) return <ConnectionsRedirect />;
   return (
     <>
@@ -624,11 +624,11 @@ export function McpConnectionsPage() {
             // in the "⋯" menu rather than a second bare icon.
             <PhoneHeaderActions
               action={{ label: 'Connect a client', icon: Plus, onClick: () => setConnecting(true), haspopup: 'dialog' }}
-              more={[{ id: 'copy', label: 'Copy server URL', icon: Copy, onSelect: () => void copyServerUrl() }]}
+              more={[{ id: 'copy', label: 'Copy server URL', icon: Copy, onSelect: copy }]}
             />
           ) : (
             <>
-              <CopyServerUrl />
+              <CopyServerUrl onCopy={copy} />
               <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => setConnecting(true)}>
                 <Plug aria-hidden />
                 Connect a client
@@ -642,6 +642,7 @@ export function McpConnectionsPage() {
         <McpConnections onConnect={() => setConnecting(true)} />
       </PageBody>
       {connecting && <ConnectClient onClose={() => setConnecting(false)} />}
+      {fallback}
     </>
   );
 }
@@ -712,23 +713,56 @@ export function ConnectClient({ onClose }: { onClose: () => void }) {
 
 /** The address an MCP client connects to, with a copy button. */
 function ServerUrl() {
+  const { copy, fallback } = useServerUrlCopy();
   return (
     <>
       <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground select-all">{serverUrl()}</span>
-      <CopyServerUrl icon />
+      <CopyServerUrl icon onCopy={copy} />
+      {fallback}
     </>
   );
 }
 
-/** Copies the server URL. In the header it is labelled; beside the address it is an icon with a Hint. */
-async function copyServerUrl() {
-  if (await copyText(serverUrl())) toast.success('Server URL copied');
+// A denied clipboard write needs a persistent, selectable address, including when the menu has closed.
+function useServerUrlCopy() {
+  const [manual, setManual] = useState<string>();
+  const copy = async () => {
+    const address = serverUrl();
+    try {
+      await navigator.clipboard.writeText(address);
+      toast.success('Server URL copied');
+    } catch {
+      setManual(address);
+    }
+  };
+  const fallback = manual && (
+    <Dialog open onOpenChange={(open) => !open && setManual(undefined)}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>Copy server URL</DialogTitle>
+          <DialogDescription>Could not copy automatically. Select the address and copy it by hand.</DialogDescription>
+        </DialogHeader>
+        <Input
+          aria-label="Server URL"
+          readOnly
+          value={manual}
+          onFocus={(event) => event.currentTarget.select()}
+          onMouseDown={(event) => {
+            // A click inside the selected address would otherwise clear the selection.
+            if (event.button === 0) event.preventDefault();
+          }}
+          onClick={(event) => event.currentTarget.select()}
+        />
+      </DialogContent>
+    </Dialog>
+  );
+  return { copy, fallback };
 }
 
-function CopyServerUrl({ icon }: { icon?: boolean }) {
+function CopyServerUrl({ icon, onCopy }: { icon?: boolean; onCopy: () => void }) {
   return (
     <Hint label={icon ? 'Copy server URL' : serverUrl()}>
-      <Button variant="ghost" size={icon ? 'icon-sm' : 'sm'} aria-label="Copy server URL" onClick={() => void copyServerUrl()}>
+      <Button variant="ghost" size={icon ? 'icon-sm' : 'sm'} aria-label="Copy server URL" onClick={onCopy}>
         <Copy />
         {!icon && <span className="max-md:sr-only">Copy server URL</span>}
       </Button>
