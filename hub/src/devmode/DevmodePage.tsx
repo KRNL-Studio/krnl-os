@@ -97,7 +97,7 @@ export function DevmodePage() {
             <>
               {signing === false && (
                 <p role="status" className="mb-6 text-xs text-subtle-foreground">
-                  Signing is not configured, so the Test panel cannot sign anyone in. Pins still work.
+                  Signing is not configured, so the Test panel cannot sign anyone in. Dev mode pins still work.
                 </p>
               )}
               {data.sites.map((site) => (
@@ -137,8 +137,8 @@ export function DevmodePage() {
 function HereOnly({ local }: { local: boolean }) {
   return (
     <p role="note" className="mb-6 text-xs leading-5 text-subtle-foreground">
-      The snippet and the Test panel work only for apps that run on this computer too, such as one at
-      http://localhost:5173. Their dev mode handler takes the issuer{' '}
+      The snippet and the Test panel work only for apps that run on {isMac ? 'this Mac' : 'this computer'} too, such as
+      one at http://localhost:5173. Set their dev mode handler's issuer to{' '}
       <code className="font-mono">{window.location.origin}</code>.
       {local && ' Connect on a site asks you to approve it here, in the KRNL OS window.'}
     </p>

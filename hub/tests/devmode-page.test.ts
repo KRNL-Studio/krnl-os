@@ -82,13 +82,14 @@ async function show(origin: string, signing: boolean | undefined, desktop = fals
 }
 
 const BANNER = 'Signing is not configured, so the Test panel cannot sign anyone in';
-const LOCAL = 'The snippet and the Test panel work only for apps that run on this computer too';
+const { isMac } = await import('../src/lib/keys');
+const LOCAL = `The snippet and the Test panel work only for apps that run on ${isMac ? 'this Mac' : 'this computer'} too`;
 
 test('the local app says the snippet works only on this computer, and has no signing banner once it signs', async () => {
   const text = await show('http://127.0.0.1:47107', true);
   expect(text).toContain(LOCAL);
   // The issuer the app's handler needs, since the package's example names the hosted one.
-  expect(text).toContain('Their dev mode handler takes the issuer http://127.0.0.1:47107.');
+  expect(text).toContain("Set their dev mode handler's issuer to http://127.0.0.1:47107.");
   expect(text).toContain('<script src="http://127.0.0.1:47107/devmode.js" data-site="site1" async></script>');
   expect(text).not.toContain(BANNER);
 });
@@ -98,6 +99,7 @@ test('the page leads with its sites: the local note comes after them, and says w
   expect(text.indexOf('Stories')).toBeLessThan(text.indexOf(LOCAL));
   expect(text.indexOf('devmode.js')).toBeLessThan(text.indexOf(LOCAL));
   expect(text).toContain('A pin dropped on a page there becomes an issue here.');
+  expect(text).toContain('Issues pinned on it go to the backlog');
   // One short note, not three paragraphs.
   expect(host.querySelectorAll('[role="note"]')).toHaveLength(1);
   expect(host.querySelector('[role="note"]')?.querySelectorAll('p')).toHaveLength(0);
@@ -107,7 +109,7 @@ test('a server without keys still shows the banner, and a hosted address no loca
   const text = await show('https://os.krnl.studio', false);
   expect(text).toContain(BANNER);
   expect(text).not.toContain(LOCAL);
-  expect(text).not.toContain('takes the issuer');
+  expect(text).not.toContain('issuer');
 });
 
 const DESKTOP = 'Connect on a site asks you to approve it here, in the KRNL OS window.';

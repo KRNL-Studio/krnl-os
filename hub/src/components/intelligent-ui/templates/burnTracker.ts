@@ -7,9 +7,10 @@
  * `burnTrackerSampleData(today)` builds matching databases with six months of expenses dated relative
  * to `today`, so previews and tests always have a current month.
  *
- * This is `burn-tracker@v3` (krnl-serve's ui_templates/burn_tracker_v3.json; `burn-tracker@v1`, the first
+ * Its widget is `burn-tracker@v3`'s (krnl-serve's ui_templates/burn_tracker_v3.json; `burn-tracker@v1`, the first
  * two-database layout, and v2, whose gauge showed a breach in the brand orange, stay as shipped, and v3 over
- * a v1 or v2 install upgrades it in place, keeping every id).
+ * a v1 or v2 install upgrades it in place, keeping every id). The page differs from v3's in two ways v3 has not
+ * caught up with: it binds no cash in the bank, and its description quotes no cap.
  * The three databases carry the columns packages/connectors writes and reads (runtime/sinks.ts): every row
  * a connector makes is keyed by `Sync key`, and `Decision`, `Owner` and `Hard cap` are people's alone. Their
  * names are the ones `resolveBindings()` binds by: Expenses, Fixed Subscriptions and Metered Infra.
@@ -298,7 +299,7 @@ export const burnTrackerTemplateV1: UiPageSpecV1 = {
             bindings: {
               monthSpend: { kind: 'aggregate', databaseId: BURN_DB.expenses, propertyId: P.amount, aggregation: 'sum', format: 'currency_inr', filter: thisMonth },
               hardCap: { kind: 'value', value: HARD_CAP },
-              // Nobody's cash is known when the page is made: the gauge says Not set until the person adds it.
+              // Nobody's cash is known when the page is made, so none is bound and the gauge says Not set.
               cashInBank: { kind: 'value', value: null },
               expenses: {
                 kind: 'rows',
