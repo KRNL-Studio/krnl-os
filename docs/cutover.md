@@ -29,7 +29,7 @@ depends on one, it says so.
 
 | | Decision | What waits on it |
 |---|---|---|
-| D1 | Who else is on os.krnl.studio. A hosted core serves one WorkOS organisation (`KRNL_WORKOS_ORG_ID`) or one person (`KRNL_WORKOS_SUBJECT`) | Which workspaces move (this page moves one, `KRNL_CUTOVER_WORKSPACE`; for each other workspace that moves to its own core, run steps 2.2 to 2.5 again with a work folder and a Fly app (1.3) of its own), the WorkOS setting, and the notice to people whose workspace does not move |
+| D1 | Who else is on os.krnl.studio. A hosted core serves one WorkOS organisation (`KRNL_WORKOS_ORG_ID`) or one person (`KRNL_WORKOS_SUBJECT`) | Which workspaces move (this page moves one, `KRNL_CUTOVER_WORKSPACE`; for each other workspace that moves to its own core, run steps 2.2 to 2.5 again with a work folder and a Fly app (1.3) of its own), the WorkOS setting, whether deleting an account deletes its WorkOS login (1.4: never with more than one core on one WorkOS environment), and the notice to people whose workspace does not move |
 | D2 | Carry device keys and form links across (work package 7), or make everyone reconnect | [What each person has to redo](#what-each-person-has-to-redo). If D2 says carry, work package 7 must be built and merged first: today's export and import drop them |
 | D3 | Sign-in page: WorkOS AuthKit's hosted page, or port KRNL OS's own email code page | Nothing here, if AuthKit. If port, work package 13 comes first |
 | D4 | Companion apps (what changed?, what's true?): keep their links, or let them lapse | The `WHAT_CHANGED_*` and `WHATS_TRUE_*` secrets in step 1.3. Their sealed links do not move (the export removes them), so each project links again either way. With `WHAT_CHANGED_ENCRYPTION_KEY` set, the core seals and opens what changed? links with the legacy app's own key, so a project links again with a product token pasted from what changed? (Enable releases is not ported); without it, linking is refused as "not configured" |
@@ -157,6 +157,13 @@ In the WorkOS dashboard, for the application production uses:
 - Add every member of the moving workspace to the organisation (D1), with the email they use in KRNL
   OS, verified. A member who is not in it cannot sign in after the move.
 - Note the owner's WorkOS user id (`user_...`). The data steps give the owner's rows to it.
+- Decide whether a deleted account's WorkOS login is deleted too, as the legacy app does. The core
+  does it only with `KRNL_WORKOS_DELETE_LOGINS = "1"` in `fly.prod.toml`'s `[env]`, which is off as
+  shipped. A WorkOS login is the person's across the whole WorkOS environment, so turn it on only if
+  this is the one KRNL OS core and the one app that signs people in with this environment. If another
+  workspace moves to a core of its own with the same environment (D1), or another app uses it,
+  someone who deletes their account on one would lose their sign-in on the other. Left off, a deleted
+  account's login stays in WorkOS: remove it in the WorkOS dashboard if you want it gone.
 
 ### 1.5 Certificates and DNS
 

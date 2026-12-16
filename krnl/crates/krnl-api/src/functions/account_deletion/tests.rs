@@ -1,5 +1,5 @@
-//! Account preview and local native lifecycle assertions from hub/convex/accountDeletion.test.ts.
-//! Hosted WorkOS request/retry assertions are excluded by the separate-host decision.
+//! Account preview and lifecycle assertions from hub/convex/accountDeletion.test.ts: the local native lifecycle,
+//! and a hosted WorkOS core deleting the account's WorkOS login against a fake WorkOS.
 
 use super::*;
 use crate::functions::world::{person, World};
@@ -220,7 +220,8 @@ fn lifecycle_registration_is_public_only_for_schedule_and_cancel() {
         }
         assert!(matches!(crate::functions::job(&path), Some(crate::functions::Job::Mutation(_))));
     }
-    assert!(crate::functions::job("accountDeletion:deleteLogin").is_none());
+    // Only the scheduler runs it: no caller can delete a login.
+    assert!(matches!(crate::functions::job("accountDeletion:deleteLogin"), Some(crate::functions::Job::Action(_))));
     for kind in ["query", "mutation", "action"] {
         assert!(find("accountDeletion:deleteLogin", kind).is_none());
     }
@@ -647,4 +648,218 @@ fn workspace_and_account_cancellation_expire_at_the_deletion_deadline() {
         assert_eq!(get(&w, table, id).unwrap()["deletion"], deletion);
         assert_eq!(get(&w, Table::ScheduledFunctions, &job).unwrap()["state"]["kind"], "pending");
     }
+}
+
+// ----- A hosted WorkOS core deletes the WorkOS login (TS: accountDeletion.test.ts:104-174) -----
+
+const WORKOS_KEY: &str = "sk_test_workos_fixture";
+const LOGIN: &str = "user_01ROHIT";
+const DELETE_URL: &str = "DELETE https://api.workos.com/user_management/users/user_01ROHIT";
+
+/// How the world's core verifies its callers.
+enum Host {
+    /// WorkOS, with its own WorkOS client (AuthKit), as os.krnl.studio's core signs in.
+    Workos,
+    /// WorkOS with no client of its own: someone else signs people in for it, as a KRNL Cloud dashboard does.
+    WorkosWithoutClient,
+    /// A token file (`--auth-mode token`).
+    Token,
+}
+
+/// Rohit's world on a hosted core, his account bound to the WorkOS login `LOGIN`, its environment `env`, and
+/// his account's deletion due.
+fn hosted_world(name: &str, host: Host, env: &[(&str, &str)]) -> (World, String) {
+    let mut w = World::new(name);
+    let user = account(&w);
+    let auth = match host {
+        Host::Token => crate::remote_auth::RemoteAuth::tokens(
+            &json!([{ "sha256": "00".repeat(32), "email": "host@example.com" }]).to_string(),
+            None,
+        ),
+        Host::Workos | Host::WorkosWithoutClient => {
+            let mut config = crate::remote_auth::WorkosConfig::new(
+                url::Url::parse("https://api.workos.com/sso/jwks/client_test").unwrap(),
+                "https://api.workos.com/user_management/client_test",
+            );
+            config.org_id = Some("org_test".into());
+            if matches!(host, Host::Workos) {
+                config.authkit = Some(crate::remote_auth::AuthKitConfig {
+                    client_id: "client_test".into(),
+                    api_key: WORKOS_KEY.into(),
+                });
+            }
+            crate::remote_auth::RemoteAuth::workos(config, None)
+        }
+    };
+    std::sync::Arc::get_mut(&mut w.app).unwrap().install_remote_auth(auth.unwrap());
+    w.app.outbound.set_env(env);
+    let login = format!("workos|{LOGIN}");
+    w.app.store.write(|tx| krnl_store::sign_in::bind(tx, &login, &user, krnl_store::sign_in::Via::Import)).unwrap();
+    w.patch(
+        Table::Users,
+        &user,
+        json!({ "deletion": { "at": super::now_ms() - 1.0, "requestedAt": 1, "job": "gone" } }),
+    );
+    (w, user)
+}
+
+/// The deleteLogin jobs waiting, as their arguments.
+fn login_jobs(w: &World) -> Vec<Value> {
+    w.app
+        .store
+        .read(|r| {
+            let mut stmt = r.conn().prepare(
+                "select doc ->> '$.args[0]' from _scheduled_functions
+                  where doc ->> '$.name' = 'accountDeletion:deleteLogin' and doc ->> '$.state.kind' = 'pending'
+                  order by doc ->> '$.scheduledTime'",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(rows.map(|a| serde_json::from_str(&a.unwrap()).unwrap()).collect())
+        })
+        .unwrap()
+}
+
+/// When the one pending login job is due, as its own record says: the tests run jobs by that, not the clock.
+fn login_job_due(w: &World) -> f64 {
+    w.app
+        .store
+        .read(|r| {
+            Ok(r.conn().query_row(
+                "select doc ->> '$.scheduledTime' from _scheduled_functions
+                  where doc ->> '$.name' = 'accountDeletion:deleteLogin' and doc ->> '$.state.kind' = 'pending'",
+                [],
+                |row| row.get::<_, f64>(0),
+            )?)
+        })
+        .unwrap()
+}
+
+/// Runs the jobs due by `at`, and waits for the actions they start.
+fn run_jobs_due_by(w: &World, at: f64) {
+    for action in crate::scheduler::run_due(&w.app, at).unwrap().actions {
+        action.join().unwrap();
+    }
+}
+
+// TS: accountDeletion.test.ts:104-155, the login part. The account goes first, then its login, once.
+#[test]
+fn on_the_day_a_workos_core_deletes_the_accounts_workos_login_after_the_account() {
+    let (w, user) = hosted_world("account-workos-login", Host::Workos, &[(super::DELETE_LOGINS, "1")]);
+    let calls = w
+        .app
+        .outbound
+        .route(crate::outbound::Routes::new().on(DELETE_URL, |_| Ok(crate::outbound::Response::new(200, Vec::new()))));
+    run_due_job(&w, &user);
+    // In the write that purged the account, nothing was sent yet: the login's deletion waits its turn.
+    assert!(get(&w, Table::Users, &user).is_none());
+    assert_eq!(login_jobs(&w), [json!({ "subject": LOGIN, "attempt": 1 })]);
+    assert!(calls.seen().is_empty());
+    finish_jobs(&w);
+    let seen = calls.seen();
+    assert_eq!(seen.iter().map(|r| r.key()).collect::<Vec<_>>(), [DELETE_URL]);
+    assert_eq!(seen[0].header_value("authorization"), Some(format!("Bearer {WORKOS_KEY}").as_str()));
+    assert!(login_jobs(&w).is_empty());
+}
+
+// TS: accountDeletion.test.ts:157-174. WorkOS failing, or out of reach, leaves the account deleted and the login
+// tried again an hour later; a login WorkOS no longer has counts as deleted.
+#[test]
+fn a_login_workos_will_not_delete_yet_is_tried_again_later_and_the_account_stays_deleted() {
+    let (w, user) = hosted_world("account-workos-retry", Host::Workos, &[(super::DELETE_LOGINS, "1")]);
+    let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = tries.clone();
+    w.app.outbound.route(crate::outbound::Routes::new().on(DELETE_URL, move |_| {
+        match counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => Ok(crate::outbound::Response::new(503, Vec::new())),
+            1 => Err(crate::outbound::Failure::Timeout),
+            _ => Ok(crate::outbound::Response::new(404, Vec::new())),
+        }
+    }));
+    run_due_job(&w, &user);
+    let first = login_job_due(&w);
+    finish_jobs(&w);
+    assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(get(&w, Table::Users, &user).is_none());
+    assert_eq!(login_jobs(&w), [json!({ "subject": LOGIN, "attempt": 2 })]);
+    // An hour after the first try at the earliest, and not run before it is due.
+    let second = login_job_due(&w);
+    assert!(second >= first + super::RETRY_MS, "{second} is not an hour after {first}");
+    run_jobs_due_by(&w, second - 1.0);
+    assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    run_jobs_due_by(&w, second);
+    assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(login_jobs(&w), [json!({ "subject": LOGIN, "attempt": 3 })]);
+    let third = login_job_due(&w);
+    assert!(third >= first + super::RETRY_MS, "{third} is not an hour after {first}");
+    run_jobs_due_by(&w, third);
+    assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert!(login_jobs(&w).is_empty());
+}
+
+// TS: accountDeletion.ts:179-181. After the last try it stops, and says so.
+#[test]
+fn the_last_try_schedules_no_other() {
+    let (w, _) = hosted_world("account-workos-last", Host::Workos, &[(super::DELETE_LOGINS, "1")]);
+    let calls = w
+        .app
+        .outbound
+        .route(crate::outbound::Routes::new().on(DELETE_URL, |_| Ok(crate::outbound::Response::new(500, Vec::new()))));
+    let args = json!({ "subject": LOGIN, "attempt": super::TRIES });
+    w.app.store.write(|tx| Ok(scheduler::run_after(tx, 0.0, "accountDeletion:deleteLogin", args.clone())?)).unwrap();
+    finish_jobs(&w);
+    assert_eq!(calls.seen().len(), 1);
+    assert!(login_jobs(&w).is_empty());
+}
+
+// Never on a token core, a WorkOS core whose logins someone else signs in, or one not told to: the account goes
+// and the login is left alone. A local core is covered by `due_keeps_shared_authorship_...` above.
+#[test]
+fn no_login_is_deleted_unless_a_workos_core_with_its_own_client_is_told_to() {
+    let cases = [
+        ("account-login-token", Host::Token, vec![(super::DELETE_LOGINS, "1")]),
+        ("account-login-cloud", Host::WorkosWithoutClient, vec![(super::DELETE_LOGINS, "1")]),
+        ("account-login-unset", Host::Workos, vec![]),
+        ("account-login-other", Host::Workos, vec![(super::DELETE_LOGINS, "true")]),
+    ];
+    for (name, host, env) in cases {
+        let (w, user) = hosted_world(name, host, &env);
+        let calls = w.app.outbound.route(crate::outbound::Routes::new());
+        run_due_job(&w, &user);
+        finish_jobs(&w);
+        assert!(get(&w, Table::Users, &user).is_none(), "{name}");
+        assert!(login_jobs(&w).is_empty(), "{name}");
+        assert!(calls.seen().is_empty(), "{name}");
+    }
+    // A job scheduled before the core stopped deleting logins sends nothing.
+    let (w, _) = hosted_world("account-login-turned-off", Host::Workos, &[]);
+    let calls = w.app.outbound.route(crate::outbound::Routes::new());
+    let args = json!({ "subject": LOGIN, "attempt": 1 });
+    w.app.store.write(|tx| Ok(scheduler::run_after(tx, 0.0, "accountDeletion:deleteLogin", args.clone())?)).unwrap();
+    finish_jobs(&w);
+    assert!(calls.seen().is_empty());
+    assert!(login_jobs(&w).is_empty());
+}
+
+// Every WorkOS login the account signs in as goes, each once, and a sign-in that is not WorkOS's is not sent.
+#[test]
+fn each_workos_login_of_the_account_is_deleted_once() {
+    let (w, user) = hosted_world("account-workos-two", Host::Workos, &[(super::DELETE_LOGINS, "1")]);
+    w.app
+        .store
+        .write(|tx| {
+            krnl_store::sign_in::bind(tx, "workos|user_01SECOND", &user, krnl_store::sign_in::Via::Import)?;
+            krnl_store::sign_in::bind(tx, "token|rohit", &user, krnl_store::sign_in::Via::Import)
+        })
+        .unwrap();
+    w.patch(Table::Users, &user, json!({ "tokenIdentifier": format!("workos|{LOGIN}") }));
+    let calls = w.app.outbound.route(
+        crate::outbound::Routes::new().on("DELETE https://api.workos.com/user_management/users/", |_| {
+            Ok(crate::outbound::Response::new(200, Vec::new()))
+        }),
+    );
+    run_due_job(&w, &user);
+    finish_jobs(&w);
+    let mut keys = calls.keys();
+    keys.sort();
+    assert_eq!(keys, [DELETE_URL, "DELETE https://api.workos.com/user_management/users/user_01SECOND"]);
 }

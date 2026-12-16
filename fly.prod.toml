@@ -32,6 +32,10 @@ kill_timeout = 45
   # WorkOS AuthKit: KRNL_WORKOS_CLIENT_ID, KRNL_WORKOS_API_KEY and KRNL_WORKOS_ORG_ID (or, decision D1,
   # KRNL_WORKOS_SUBJECT) are secrets.
   KRNL_AUTH_MODE = "workos"
+  # Deleting an account can delete its WorkOS login too, as the legacy app does (accountDeletion:deleteLogin),
+  # with KRNL_WORKOS_DELETE_LOGINS = "1" here. Off until the owner decides (docs/cutover.md, step 1.4). A WorkOS
+  # login is the person's across the whole WorkOS environment: turn it on only if this is the one KRNL OS core,
+  # and the one app, that signs people in with that environment. The pilot never sets it.
   KRNL_TRUST_PROXY = "1"
   KRNL_TRUST_PROXY_HEADER = "fly-client-ip"
   KRNL_TRUSTED_PROXIES = "0.0.0.0/0"

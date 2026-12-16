@@ -4,6 +4,30 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 16 Dec 2026 · A hosted WorkOS core deletes a deleted account's WorkOS login, when told to
+
+Work package 12 of the move to the Rust core (docs/cutover.md). Decided by the wave 3 cutover lead while
+Rohit was away, for his review.
+
+On `main`, the day an account is deleted, the same write that purges it schedules `accountDeletion:deleteLogin`
+(`hub/convex/accountDeletion.ts:143-145`), which deletes the person's WorkOS user, counts a 404 as done, and
+tries again hourly up to 24 times. The core now does the same, in the same order, with one difference: it does
+it only on a WorkOS core with its own WorkOS client (`--workos-client-id`, whose API key it uses) that is told
+to with `KRNL_WORKOS_DELETE_LOGINS=1`. A local core and a token core never schedule it, and a job scheduled
+before a core stopped deleting logins sends nothing. `main` needs no switch, as os.krnl.studio is the only
+place it runs; the core also runs as KRNL Cloud workspaces and the pilot, where the WorkOS environment, and
+so the person's login, is shared with other workspaces and must not be deleted from one of them. The same
+goes for os.krnl.studio if decision D1 moves other workspaces to cores of their own on the same WorkOS
+environment, so `fly.prod.toml` ships with the switch off and the runbook (step 1.4) leaves it to the owner.
+Every WorkOS login the account signs in as is deleted, not only its own `tokenIdentifier`:
+`krnl-serve auth rebind --also` can give a person a second.
+
+Like `main`, the core does nothing about other apps that share the WorkOS environment: their sign-in goes
+too. The runbook asks the owner to check that before the cutover. A hosted core still cannot schedule an
+account deletion today: `native_auth::require_recent` refuses every caller but the core's own launch
+identity, so a WorkOS member is always asked to sign in again. Until a hosted recent sign-in is ported, this
+runs only for a deletion scheduled some other way.
+
 ## 16 Dec 2026 · A hosted core seals what changed? links with the legacy key
 
 Work package 5 of the move to the Rust core (docs/cutover.md, decision D4). Decided by the wave 3 cutover
@@ -1699,4 +1723,5 @@ macOS uses LocalAuthentication. Linux support is recorded above. On Windows and 
 the route answers `unavailable` and both schedules refuse with `reauth`.
 
 Deleting the local profile deletes only what is on this computer. The hosted account and its sign-in
-stay, so `accountDeletion:deleteLogin` and the WorkOS call it makes are left out of the core.
+stay, so a local core never makes the WorkOS call `accountDeletion:deleteLogin` makes (a hosted WorkOS core
+may: 16 Dec 2026, "A hosted WorkOS core deletes a deleted account's WorkOS login, when told to").

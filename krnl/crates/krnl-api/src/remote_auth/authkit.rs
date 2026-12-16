@@ -95,6 +95,12 @@ impl AuthKit {
         let url = Url::parse(&format!("{API}/user_management/authenticate")).expect("WorkOS's URL");
         AuthKit { config, api: Arc::new(Http { url }) }
     }
+
+    /// The WorkOS API key, for this core's other calls to WorkOS's API (account_deletion.rs). A secret: never
+    /// print it.
+    pub(crate) fn api_key(&self) -> &str {
+        &self.config.api_key
+    }
 }
 
 /// Why WorkOS did not sign someone in.
