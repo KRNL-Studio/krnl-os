@@ -31,6 +31,7 @@ import { Empty } from '@/components/ui/empty';
 import { FilterChips, Toolbar, type ActiveFilter, type FilterField } from '@/components/ui/toolbar';
 import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { homeCrumb } from '@/shell/crumbs';
 import { useCan, useWorkspace, type WorkspaceData } from '@/shell/workspace';
 import { CrumbMark } from '@/components/ui/breadcrumb';
@@ -49,6 +50,7 @@ import { ItemIcon, type ItemKind, KEEP_STATUS, LEAD, Meta, TRAIL, Updated, copyL
 import { FolderLock, FolderNameDialog, folderMoveItems, useFolderActions } from '@/folders/FolderUI';
 import { dragRef, folderTree, parseRef, useCanOrganise, useDropItem, useFileItem, useFolders, type Folder, type FolderTree } from '@/folders/model';
 import { KnowledgeCollections } from './KnowledgeCollections';
+import { knowledgeMenus } from './knowledgeMenus';
 import { WorkspaceAppPages } from '@/appPages/AppPagesPage';
 
 export type LibraryDocument = Doc<'docs'> & { effectiveFolderId?: Id<'folders'>; excerpt?: string };
@@ -65,7 +67,7 @@ export function DocsPage() {
 /**
  * Knowledge, for one project or the whole workspace (docs/design/kernel-ui-spec.md 7, Knowledge list). The header holds
  * Filter (type, status, project, folder, and text to search), the All and Collections switch, "New" with its menu and
- * Import in the "⋯". The body is one list on the panel: in a project, its folders as rows that open in place, then the
+ * Import in the "⋯" (in the New menu on a phone, knowledgeMenus.ts). The body is one list on the panel: in a project, its folders as rows that open in place, then the
  * pages and databases in no folder. Filtered, or across the workspace, it is one flat list with each row's place.
  */
 function DocsLibrary({ projectId }: { projectId?: string }) {
@@ -87,6 +89,7 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
   const everyFolder = useMemo(() => folderTree(w.folders), [w.folders]);
   const base = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}`;
   const importer = useImportDocument({ workspaceId: w.workspace._id, projectId: pid });
+  const phone = useIsMobile();
   useEffect(prefetchDocs, []);
 
   const args = knowledgeArgs(filters, pid, projectId ? tree : everyFolder);
@@ -185,6 +188,12 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
     ...(projectId && canOrganise ? [{ separator: true } as const, { id: 'folder', label: 'Folder', icon: FolderPlus, onSelect: () => setNewFolder(true) }] : []),
   ];
 
+  const menus = knowledgeMenus(
+    newItems,
+    canEdit ? [{ id: 'import', label: 'Import Markdown or JSON', icon: Upload, onSelect: importer.open }] : [],
+    phone,
+  );
+
   const trail = projectId ? [homeCrumb(w, projectId), { label: 'Knowledge' }] : [{ label: 'Knowledge' }];
   const filtered = narrows(filters);
 
@@ -204,8 +213,8 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
                 { value: 'collections', label: 'Collections' },
               ],
             }}
-            action={canEdit ? <NewMenu items={newItems} busy={creating || importer.busy} /> : undefined}
-            more={canEdit ? [{ id: 'import', label: 'Import Markdown or JSON', icon: Upload, onSelect: importer.open }] : undefined}
+            action={canEdit ? <NewMenu items={menus.newItems} busy={creating || importer.busy} /> : undefined}
+            more={menus.more}
           />
         }
         chips={filters.length ? <FilterChips fields={fields} value={filters} onChange={setFilters} text={text} /> : undefined}
