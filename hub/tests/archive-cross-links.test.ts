@@ -15,7 +15,16 @@ const held = vi.hoisted(() => ({
   boards: {} as Record<string, { _id: string }[]>,
   channels: [] as { _id: string; name: string; projectId?: string }[],
 }));
+/** Pages are asked once through the client, as the page does; boards and channels are watched. */
+const client = vi.hoisted(() => ({
+  asked: [] as string[],
+  query: async (_: unknown, args: { projectId: string }) => {
+    client.asked.push(args.projectId);
+    return { docs: held.docs[args.projectId] ?? [], canEdit: true };
+  },
+}));
 vi.mock('../src/backend/react', () => ({
+  useConvex: () => client,
   useMutation: () => vi.fn(),
   useAction: () => vi.fn(),
   useQuery: (ref: FunctionReference<'query'>, args: { projectId?: string } | 'skip') => {
@@ -56,6 +65,7 @@ beforeEach(() => {
   held.docs = {};
   held.boards = {};
   held.channels = [];
+  client.asked = [];
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
 });
@@ -69,6 +79,7 @@ afterEach(async () => {
 
 async function show(w: WorkspaceData, page: ReactElement) {
   await act(() => root.render(h(WorkspaceContext, { value: w }, h(MemoryRouter, null, page))));
+  await act(async () => {});
   return host.querySelector('[data-slot="archive-elsewhere"]');
 }
 
@@ -87,7 +98,10 @@ describe('Settings, Archive', () => {
   test('lists each project that holds archived things, with what it holds, and links its Archive', async () => {
     held.docs.p2 = [{ _id: 'd1' }, { _id: 'd2', parentId: 'd1' }, { _id: 'd3' }];
     held.boards.p2 = [{ _id: 'b1' }];
-    held.channels = [{ _id: 'c1', name: 'launch', projectId: 'p3' }, { _id: 'c2', name: 'old' }];
+    held.channels = [
+      { _id: 'c1', name: 'launch', projectId: 'p3' },
+      { _id: 'c2', name: 'old' },
+    ];
     const section = await show(
       workspace([
         project('p1', 'Website'),
@@ -110,6 +124,20 @@ describe('Settings, Archive', () => {
     // The archived project and the workspace channel are rows of this archive.
     expect(host.textContent).toContain('Old');
     expect(host.textContent).toContain('old');
+  });
+
+  test('past 20 projects it asks the first 20 once each, and says the rest were not checked', async () => {
+    const many = Array.from({ length: 23 }, (_, i) => project(`p${i}`, `Project ${i}`));
+    const w = workspace(many);
+    const section = await show(w, h(SettingsArchive));
+    expect(client.asked).toHaveLength(20);
+    // Asked, not watched: drawing the page again asks nothing more.
+    await show(w, h(SettingsArchive));
+    expect(client.asked).toHaveLength(20);
+    expect(section?.textContent).toContain(
+      '20 of 23 projects checked. Each project has its own Archive in its settings.',
+    );
+    expect(section?.className).not.toContain(':hidden');
   });
 
   test('says nothing about projects when there are none to look in', async () => {

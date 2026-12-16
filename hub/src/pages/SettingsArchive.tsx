@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { useAction, useMutation, useQuery } from 'convex/react';
+import { useEffect, useState } from 'react';
+import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { Hash, RotateCcw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -14,6 +14,7 @@ import { CrumbMark } from '@/components/ui/breadcrumb';
 import { listedProjects } from '@/shell/projectPages';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+import { cn } from '@/lib/utils';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { ItemsBar, type Picked } from '@/components/ItemsBar';
 import { SettingsList } from '@/pages/SettingsSection';
@@ -158,12 +159,19 @@ const ASKED = 20;
  */
 function InEachProject() {
   const w = useWorkspace();
-  const projects = listedProjects(w).filter((p) => !p.project.deletingAt).slice(0, ASKED);
+  const all = listedProjects(w).filter((p) => !p.project.deletingAt);
+  const projects = all.slice(0, ASKED);
+  const more = all.length > ASKED;
   const channels = useQuery(api.channels.archived, { workspaceId: w.workspace._id });
   if (!projects.length) return null;
   return (
-    // Shown only once a row is: until then, and with nothing archived anywhere, there is nothing to say.
-    <section aria-label="In projects" data-slot="archive-elsewhere" className="mt-8 [&:not(:has([data-slot=list-row]))]:hidden">
+    // Shown only once a row is: until then, and with nothing archived anywhere, there is nothing to say. Past the
+    // cap it always shows, so the line saying not every project was asked is never hidden.
+    <section
+      aria-label="In projects"
+      data-slot="archive-elsewhere"
+      className={cn('mt-8', !more && '[&:not(:has([data-slot=list-row]))]:hidden')}
+    >
       <div className="mb-2 flex h-7 items-center">
         <h2 className="type-section">In projects</h2>
       </div>
@@ -174,10 +182,15 @@ function InEachProject() {
             project={project}
             docs={perms.docs !== 'none'}
             boards={perms.boards !== 'none'}
-            channels={(channels ?? []).filter((c) => c.projectId === project._id).length}
+            channels={channels && channels.filter((c) => c.projectId === project._id).length}
           />
         ))}
       </List>
+      {more && (
+        <p className="mt-2 text-xs text-subtle-foreground">
+          {ASKED} of {all.length} projects checked. Each project has its own Archive in its settings.
+        </p>
+      )}
     </section>
   );
 }
@@ -192,16 +205,34 @@ function ProjectHolds({
   project: Pick<Project, '_id' | 'name' | 'color'>;
   docs: boolean;
   boards: boolean;
-  channels: number;
+  channels: number | undefined;
 }) {
   const w = useWorkspace();
   const ws = w.workspace._id;
-  const pages = useQuery(api.docs.list, docs ? { workspaceId: ws, projectId: project._id, archived: true } : 'skip');
+  const client = useConvex();
+  // Pages are asked once, not watched: the listing walks every page of the project to find the archived ones, and a
+  // live query would walk it again on each edit anywhere in the project. Boards have an index, so they stay live.
+  const [pages, setPages] = useState<number | undefined>(undefined);
+  useEffect(() => {
+    if (!docs) return;
+    let live = true;
+    client.query(api.docs.list, { workspaceId: ws, projectId: project._id, archived: true }).then(
+      (r) => {
+        // As the project's Archive lists them: a page archived with its parent comes back with it, so only the top one.
+        const ids = new Set(r?.docs.map((d) => d._id));
+        if (live) setPages((r?.docs ?? []).filter((d) => !d.parentId || !ids.has(d.parentId)).length);
+      },
+      () => live && setPages(0),
+    );
+    return () => {
+      live = false;
+    };
+  }, [client, docs, ws, project._id]);
   const boarded = useQuery(api.boards.archived, boards ? { workspaceId: ws, projectId: project._id } : 'skip');
-  // As the project's Archive lists them: a page archived with its parent comes back with it, so only the top one.
-  const ids = new Set(pages?.docs.map((d) => d._id));
+  // Nothing until every answer is in, so a row never grows as counts arrive.
+  if ((docs && pages === undefined) || (boards && boarded === undefined) || channels === undefined) return null;
   const counts = [
-    [(pages?.docs ?? []).filter((d) => !d.parentId || !ids.has(d.parentId)).length, 'page', 'pages'],
+    [pages ?? 0, 'page', 'pages'],
     [boarded?.length ?? 0, 'board', 'boards'],
     [channels, 'channel', 'channels'],
   ] as const;
