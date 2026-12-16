@@ -4,8 +4,8 @@
 //!
 //! ```text
 //! krnld [serve] [--runner [--config FILE | --home URL]] [--with-parent]   run the daemon
-//! krnld pair <home URL> <code | -> [--device NAME] [--agent NAME=PROGRAM]... [--projects DIR]
-//!            [--core-socket PATH]
+//! krnld pair <home URL> <code> [--device NAME] [--agent NAME=PROGRAM]... [--projects DIR]
+//!            [--core-socket PATH]    the code may be `-`, to read it from stdin
 //! krnld homes [--json]                list the KRNL OS homes this machine is paired with
 //! krnld unpair <home URL>
 //! krnld rehome <old URL> <new URL>    the same home at a new port keeps its key
