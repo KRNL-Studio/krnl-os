@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 /* Deleting for good, as a person does it (KOB-35). In a workspace of its own: an archived page from the project's
    Archive; a board restored from there; a channel renamed, archived, restored and deleted from its settings; a
-   database from its menu; an issue from its page; and a project archived from its settings, its knowledge moved
+   database from its menu; an issue from its page's "⋯"; and a project archived from its settings, its knowledge moved
    to another project, then deleted from Settings, Archive. Each step is read back from the API. Run it with and
    without --phone. An account may create three workspaces (WORKSPACE_CAP), and a workspace cannot be deleted at
    once, so each width keeps one Quarry: made on the first run, emptied at the end of every run and used again. */
@@ -41,18 +41,19 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       assert.ok((await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)) <= 1, `${where} scrolls sideways`);
     /** Waits for `locator` to hold the focus: the dialog moves it on the next frame. */
     const focused = async (locator, what) => {
-      for (let i = 0; i < 40; i++) {
-        if (await locator.evaluate((el) => el === document.activeElement).catch(() => false)) return;
-        await page.waitForTimeout(50);
-      }
+      const el = await locator.elementHandle();
+      const ok = await page
+        .waitForFunction((target) => target === document.activeElement, el, { timeout: 2000 })
+        .then(() => true, () => false);
+      if (ok) return;
       const now = await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 120) ?? 'nothing');
       assert.fail(`${what} does not have the focus; ${now} has it`);
     };
     /** Deletes once the count is in, then waits for the dialog to close. A project or a database asks for its name
      * first (`typed`); anything else is a plain confirm with no name to type. `opened` is false when something was
      * already done inside the question, so where the focus is now says nothing about how it opened. */
-    const confirm = async (name, picture, { opened = true, typed = false } = {}) => {
-      const button = ask.getByRole('button', { name: 'Delete forever' });
+    const confirm = async (name, picture, { opened = true, typed = false, verb = 'Delete forever' } = {}) => {
+      const button = ask.getByRole('button', { name: verb, exact: true });
       await button.waitFor();
       // Cancel comes first, not the name field or Delete forever, and keeps the focus once the count is in.
       if (opened) await focused(ask.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
@@ -60,10 +61,10 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       else assert.equal(await ask.getByRole('textbox').count(), 0, `deleting ${name} asks for something to be typed`);
       await noSideways('the delete dialog');
       assert.ok(await button.isEnabled(), typed ? 'Delete forever stays off with the name typed' : 'Delete forever is off');
-      // The button fades in over 150 ms; let the picture show it as a person sees it.
-      await page.waitForTimeout(300);
+      // The question fades in; the picture shows it once every animation in it has finished, as a person sees it.
+      await ask.evaluate((el) => Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished)));
       if (picture) await shot(`${picture}${tag}`);
-      await ask.getByRole('button', { name: 'Delete forever' }).click();
+      await button.click();
       await ask.waitFor({ state: 'detached' });
     };
 
@@ -142,21 +143,29 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await page.waitForURL((u) => u.pathname.endsWith('/docs'));
     assert.equal(await rpc('query', 'databases:get', { databaseId }).catch(() => null), null, 'the database is still there');
 
-    /* ---- an issue, from its page, by its key */
+    /* ---- an issue, from its page's "⋯", by its key and title. It has no archive, so the question is
+       "Delete LAU-2 “Book the hall”?", not forever. */
     const { id: issueId, key } = await rpc('mutation', 'issues:create', { projectId, title: 'Book the hall' });
     await page.goto(url(`${base}/issues/${issueId}`));
     await settle();
-    const deleteIssue = page.getByRole('button', { name: 'Delete issue' });
-    await deleteIssue.click();
+    const more = main.getByRole('button', { name: 'More actions', exact: true });
+    // On a phone the "⋯" opens a sheet; its rows are menu items too.
+    const deleteItem = page.getByRole('menuitem', { name: 'Delete…' });
+    await more.click();
+    await deleteItem.click();
     // Escape is Cancel: the question closes, nothing goes, and the focus is back on what opened it.
-    await ask.getByRole('button', { name: 'Delete forever' }).waitFor();
+    await ask.getByRole('button', { name: 'Delete', exact: true }).waitFor();
+    assert.equal(await ask.locator('[data-slot=dialog-title]').innerText(), `Delete ${key} “Book the hall”?`);
+    await ask.evaluate((el) => Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished)));
+    await shot(`delete-issue-dialog${tag}`);
     await focused(ask.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
     await page.keyboard.press('Escape');
     await ask.waitFor({ state: 'detached' });
     assert.notEqual(await rpc('query', 'issues:get', { issueId }).catch(() => null), null, 'Escape deleted the issue');
-    await focused(deleteIssue, 'Delete issue, after Escape');
-    await deleteIssue.click();
-    await confirm(key);
+    await focused(more, 'More actions, after Escape');
+    await more.click();
+    await deleteItem.click();
+    await confirm(key, undefined, { verb: 'Delete' });
     await page.waitForURL((u) => !u.pathname.endsWith(issueId));
     assert.equal(await rpc('query', 'issues:get', { issueId }).catch(() => null), null, 'the issue is still there');
 

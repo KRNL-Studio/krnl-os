@@ -151,7 +151,7 @@ pub fn validate_properties(properties: &Value, before: Option<&Value>) -> AppRes
             if !truthy(Some(f)) || !includes(&["number", "text", "date", "checkbox"], field(f, "resultType")) {
                 return Err(bad("Choose a formula result type"));
             }
-            // TS: hub/convex/lib/databaseValues.ts:111. fail() inside try is wrapped a second time.
+            // TS: hub/convex/lib/databaseValues.ts validateProperties.
             let dependencies = parse_formula(string(field(f, "expression")))
                 .and_then(|root| formula_dependencies(&root))
                 .map_err(bad)?;
@@ -160,7 +160,7 @@ pub fn validate_properties(properties: &Value, before: Option<&Value>) -> AppRes
                     .iter()
                     .any(|q| q.get("name") == Some(name) || q.get("id") == field(f, "bindings").get(string(name)))
             }) {
-                return Err(bad(error_text(&bad("Formula refers to an unknown property"))));
+                return Err(bad("Formula refers to an unknown property"));
             }
         }
         if field(p, "type") == "rollup" {

@@ -17,7 +17,6 @@
 .prose-chat img, .prose-chat video, .prose-chat iframe { max-width: 100%; }
 .prose-chat pre { max-width: 100%; white-space: pre; overflow-wrap: normal; }
 .scroll-box { min-width: 0; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border-radius: var(--radius-lg); }
-.scroll-hint { margin-top: 4px; font-size: var(--text-xs); color: var(--muted-foreground); }
 
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   /* Every control's least size on a touch screen. In the base layer, under the utilities and the components' own CSS,

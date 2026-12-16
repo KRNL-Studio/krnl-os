@@ -1,8 +1,19 @@
 import { FormulaEditor } from './FormulaEditor';
-import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
-import { ArrowLeft, ChevronRight, GripVertical, Pencil, Plus, Search, Trash2, Type, X } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  ChevronRight,
+  GripVertical,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  Type,
+  X,
+} from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
@@ -17,10 +28,12 @@ import { errorText } from '@/lib/errors';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { cn } from '@/lib/utils';
 import { defaultStatusOptions, nextOptionColour, OPTION_COLOURS, optionColours, optionSwatch } from './presentation';
-import { typeLabel, typeMeta } from './propertyTypes';
+import { typeHint, typeLabel, typeMeta } from './propertyTypes';
+import { useLocality } from '@/shell/locality';
 import { OptionSelect } from '@/components/OptionSelect';
 import { propertyTypes, rollupOperations, resultType, type Property, type PropertyType } from '../../shared/databases';
 import { Hint } from '@/components/Hint';
+import { canSave, freeName, missingChoice, nameProblem } from './propertyChecks';
 
 const pickable = propertyTypes.filter((t) => t !== 'title');
 /** "Sum", "Percent empty": a setting's name as a menu shows it. */
@@ -41,8 +54,7 @@ const STATUS_GROUPS: { value: StatusGroup; label: string }[] = [
   { value: 'done', label: 'Done' },
 ];
 /** An option saved before groups existed, or with a group the editor does not know, is in To do, as a new one is. */
-const groupOf = (option: Option): StatusGroup =>
-  STATUS_GROUPS.find((g) => g.value === option.group)?.value ?? 'todo';
+const groupOf = (option: Option): StatusGroup => STATUS_GROUPS.find((g) => g.value === option.group)?.value ?? 'todo';
 
 type View = { step: 'list' } | { step: 'type' } | { step: 'edit' };
 
@@ -65,6 +77,7 @@ export function PropertyEditor({
   conversion?: { target: Property; batchId: string; cursor: string | null };
 }) {
   const [localOpen, setLocalOpen] = useState(false);
+  const locality = useLocality();
   const open = controlledOpen ?? localOpen;
   const setOpen = onOpenChange ?? setLocalOpen;
   const body = useRef<HTMLDivElement>(null);
@@ -158,6 +171,16 @@ export function PropertyEditor({
   };
   const options = settings.options ?? [];
   const status = draft?.type === 'status';
+  const badName = draft ? nameProblem(draft, properties) : undefined;
+  const nameErrorId = useId();
+  // Add stays off until the draft's database or relation is chosen; the line under that field says so.
+  const choice = draft ? missingChoice(draft, properties) : undefined;
+  const choiceId = useId();
+  const choiceLine = choice && (
+    <span id={choiceId} className="block text-sm text-muted-foreground">
+      {choice}
+    </span>
+  );
   // Saved in the order they came, which is the order of the board's columns: grouping them is only how the editor
   // lists a status's options, so opening the editor and saving changes no column's place.
   const setOptions = (next: Option[]) => setSettings({ options: next });
@@ -199,7 +222,7 @@ export function PropertyEditor({
     else
       setDraft({
         id: `p_${crypto.randomUUID().replace(/-/g, '')}`,
-        name: typeLabel(type),
+        name: freeName(typeLabel(type), properties),
         type,
         settings: fresh,
       });
@@ -208,7 +231,11 @@ export function PropertyEditor({
   };
   const beginNew = () => {
     setIsNew(true);
-    setDraft({ id: `p_${crypto.randomUUID().replace(/-/g, '')}`, name: 'New property', type: 'text' });
+    setDraft({
+      id: `p_${crypto.randomUUID().replace(/-/g, '')}`,
+      name: freeName('New property', properties),
+      type: 'text',
+    });
     setQuery('');
     setView({ step: 'type' });
   };
@@ -229,7 +256,7 @@ export function PropertyEditor({
     return (
       !query ||
       label.includes(query.toLowerCase()) ||
-      (typeMeta[type]?.hint ?? '').toLowerCase().includes(query.toLowerCase())
+      typeHint(type, locality).toLowerCase().includes(query.toLowerCase())
     );
   });
   const optionRow = (option: Option, i: number) => {
@@ -244,10 +271,7 @@ export function PropertyEditor({
         onDrop={(e) => dropAt(e, i)}
         className={cn('flex items-center gap-1.5 p-1.5 pl-1 max-md:flex-wrap', dragging === i && 'opacity-50')}
       >
-        <span
-          className="grid size-8 shrink-0 cursor-grab place-items-center text-ink-400 max-md:size-11"
-          aria-hidden
-        >
+        <span className="grid size-8 shrink-0 cursor-grab place-items-center text-ink-400 max-md:size-11" aria-hidden>
           <GripVertical className="size-4" />
         </span>
         <ColourPicker
@@ -460,7 +484,7 @@ export function PropertyEditor({
                             </span>
                             <span className="min-w-0">
                               <span className="block text-sm font-medium">{meta.label}</span>
-                              <span className="block text-xs text-muted-foreground">{meta.hint}</span>
+                              <span className="block text-xs text-muted-foreground">{typeHint(type, locality)}</span>
                             </span>
                           </Button>
                         );
@@ -497,24 +521,35 @@ export function PropertyEditor({
                   <Input
                     className="max-md:min-h-11"
                     aria-label="Property name"
+                    maxLength={100}
+                    aria-invalid={!!badName}
+                    aria-describedby={badName ? nameErrorId : undefined}
                     value={draft.name}
                     onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                   />
+                  {badName && (
+                    <span id={nameErrorId} role="alert" className="flex items-start gap-1.5 text-sm text-danger-fg">
+                      <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+                      <span className="min-w-0 break-words">{badName}</span>
+                    </span>
+                  )}
                 </label>
                 {draft.type === 'relation' && (
                   <label className="block space-y-1.5">
                     <span className="text-sm font-medium">Database</span>
                     <OptionSelect
                       aria-label="Relation database"
+                      aria-describedby={choice ? choiceId : undefined}
                       className="w-full max-md:min-h-11"
                       size="default"
                       value={settings.relation?.databaseId ?? ''}
                       onChange={(value) => setSettings({ relation: { databaseId: value, twoWay: true } })}
                       options={[
-                        { value: '', label: 'Choose database' },
+                        { value: '', label: 'No database' },
                         ...(targets ?? []).map((t: { id: string; name: string }) => ({ value: t.id, label: t.name })),
                       ]}
                     />
+                    {choiceLine}
                   </label>
                 )}
                 {draft.type === 'formula' && (
@@ -531,6 +566,7 @@ export function PropertyEditor({
                       <span className="text-sm font-medium">Relation</span>
                       <OptionSelect
                         aria-label="Rollup relation"
+                        aria-describedby={choice ? choiceId : undefined}
                         className="w-full max-md:min-h-11"
                         size="default"
                         value={settings.rollup?.relationId ?? ''}
@@ -540,12 +576,13 @@ export function PropertyEditor({
                           })
                         }
                         options={[
-                          { value: '', label: 'Choose relation' },
+                          { value: '', label: 'No relation' },
                           ...properties
                             .filter((p) => p.type === 'relation')
                             .map((p) => ({ value: p.id, label: p.name })),
                         ]}
                       />
+                      {choiceLine}
                     </label>
                     <label className="block space-y-1.5">
                       <span className="text-sm font-medium">Calculate</span>
@@ -747,9 +784,7 @@ export function PropertyEditor({
                     <Button
                       className="max-md:min-h-11"
                       onClick={() => void save()}
-                      disabled={
-                        !draft.name.trim() || (draft.type === 'formula' && !settings.formula?.expression.trim())
-                      }
+                      disabled={!canSave(draft, properties)}
                     >
                       {isNew ? 'Add property' : 'Save property'}
                     </Button>
