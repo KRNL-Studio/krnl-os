@@ -3,6 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, test, vi } from 'vitest';
 import { blocksToMarkdown, markdownToBlocks } from '../convex/lib/blocknote';
+import { markdownHeading, parseImportedDocument } from '../src/knowledge/document';
 import { internalDocTargets } from '../convex/lib/knowledge';
 import { readableMarkdown, relativePageLink, type ExportBlock } from '../src/docs/markdownExport';
 import {
@@ -732,25 +733,31 @@ describe('importing a file that carries images', () => {
     expect(upload).not.toHaveBeenCalled();
   });
 
-  test('a library too large to read to the end: the first write goes under the file\'s own hash', async () => {
-    // An unchanged page from this file, unread: the import takes nothing, and nothing is uploaded.
-    const unchanged = { ...answer('d1', 2), changed: false };
-    const importDocument = vi.fn().mockResolvedValueOnce(unchanged);
-    const upload = vi.fn();
-    const done = await importWithImages(
-      { importDocument, upload, find: async () => 'unknown' as const },
-      { markdown: withImage, sourceHash: 'h' },
-    );
-    expect(done).toEqual({ result: unchanged });
-    expect(importDocument.mock.calls[0][0]).toEqual({ markdown: '# Plan\n\n*Image not included: banner.png*\n\nEnd.\n', sourceHash: 'h' });
-    expect(upload).not.toHaveBeenCalled();
-    // No such page: it is made, then its images are added.
-    const make = vi.fn().mockResolvedValueOnce(answer('d2', 1)).mockResolvedValueOnce(answer('d2', 2));
-    const up = vi.fn().mockResolvedValue('atlas://file/f1');
-    expect(await importWithImages({ importDocument: make, upload: up, find: async () => 'unknown' as const }, { markdown: withImage, sourceHash: 'h' })).toEqual({
-      result: answer('d2', 2),
+  test('when the library is too large to check, a pending page and a finished page still have different hashes', async () => {
+    let saved: { sourceHash: string; markdown: string } | undefined;
+    const importDocument = vi.fn(async (args: { sourceHash: string; markdown: string }) => {
+      // Both servers leave an untouched page alone when its source hash has not changed.
+      if (saved?.sourceHash === args.sourceHash) return { ...answer('d2', 1), changed: false };
+      saved = args;
+      return answer('d2', args.sourceHash === 'h' ? 2 : 1);
     });
-    expect(make.mock.calls[1][0]).toMatchObject({ sourceHash: 'h', expectedRevision: 1, baseVersion: 10 });
+    const steps = {
+      importDocument,
+      upload: async () => 'atlas://file/f1',
+      find: async () => 'unknown' as const,
+    };
+    await importWithImages(steps, { markdown: withImage, sourceHash: 'h' });
+    expect(saved?.markdown).toContain('![](atlas://file/f1 "banner.png")');
+    expect(importDocument.mock.calls[1][0]).toMatchObject({ sourceHash: 'h', expectedRevision: 1, baseVersion: 10 });
+  });
+
+  test('a page past the lookup limit can finish after a failed upload', async () => {
+    const importDocument = vi.fn()
+      .mockResolvedValueOnce({ ...answer('d2', 1), changed: false })
+      .mockResolvedValueOnce(answer('d2', 2));
+    const steps = { importDocument, upload: async () => 'atlas://file/f1', find: async () => 'unknown' as const };
+    expect(await importWithImages(steps, { markdown: withImage, sourceHash: 'h' })).toEqual({ result: answer('d2', 2) });
+    expect(importDocument.mock.calls[0][0].sourceHash).toBe('h:images');
   });
 
   test('replacing a page uploads to it first and writes it once, without looking it up again', async () => {
@@ -863,6 +870,84 @@ test('Download Markdown and Copy as Markdown use the readable form; Download JSO
   const source = readFileSync(new URL('../src/docs/DocPage.tsx', import.meta.url), 'utf8');
   const markdown = source.slice(source.indexOf('const exportMarkdown'), source.indexOf('const exportJson'));
   const json = source.slice(source.indexOf('const exportJson'), source.indexOf('const exportJson') + 400);
+  expect(markdown).toMatch(/await editorHandle\.current\?\.flush\(\)[\s\S]*await readableExport/);
+  expect(markdown).toContain('markdownHeading(');
   expect(markdown).toContain('await readableExport({ docId: doc._id, images: !copy })');
   expect(json).toContain('await exportPage({ docId: doc._id })');
+});
+
+describe('what a downloaded page keeps on import', () => {
+  test('each copy of an image takes space in the file, even when the bytes need only one read', async () => {
+    const read = vi.fn(async () => PNG);
+    const copy = { type: 'image', props: { url: 'atlas://file/one', name: 'one.png' } };
+    const { markdown, losses } = await readableMarkdown([copy, copy], { origin: ORIGIN, image: read, budget: PNG.length });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(takeInlineImages(markdown).images).toHaveLength(1);
+    expect(losses).toEqual({ images: 1 });
+  });
+
+  test('repeated images and images already in the page as data share the import limit', async () => {
+    const copies = Array.from({ length: 201 }, (_, i) => ({
+      type: 'image', props: { url: i % 2 ? PNG : 'atlas://file/one', name: 'one.png' },
+    }));
+    const { markdown, losses } = await readableMarkdown(copies, { origin: ORIGIN, image: async () => PNG });
+    expect(takeInlineImages(markdown).images).toHaveLength(MAX_IMPORT_IMAGES);
+    expect(losses).toEqual({ images: 1 });
+  });
+
+  test('examples of image syntax in code stay literal, including a link that looks like a marker', () => {
+    const sample = ['```md', '![example](atlas-import-image-1)', '```', '', '``` `` ```', ''].join('\n');
+    const taken = takeInlineImages(sample + `\n![Plan](${PNG})`);
+    expect(taken.images).toHaveLength(1);
+    expect(placeImages(taken.markdown, new Map([[taken.images[0].marker, 'atlas://file/new']]))).toBe(
+      sample + '\n![Plan](atlas://file/new)',
+    );
+  });
+
+  test('a real image next to a code example cannot change a link in that example, even during upload', async () => {
+    const sample = '`![example](atlas-import-image-1)`';
+    const importDocument = vi.fn().mockResolvedValue({ docId: 'd', revision: 1, baseVersion: 1, changed: true });
+    await importWithImages(
+      { importDocument, upload: async () => 'atlas://file/new', find: async () => undefined },
+      { markdown: `${sample}\n\n![Plan](${PNG})`, sourceHash: 'h' },
+    );
+    for (const [call] of importDocument.mock.calls) expect(call.markdown).toContain(sample);
+  });
+
+  test('ordinary markup examples stay text, including in the label of a link with character references', async () => {
+    const label = '<Widget> & [one] \\ **two**';
+    for (const href of ['https://example.org/?q=a&amp;b=c', 'https://example.org/a (v1)?q=<tag>', 'https://example.org/\\path\\']) {
+      const link = { type: 'link', href, content: [text(label)] };
+      const { blocks } = await readBack([{ type: 'paragraph', content: [link] }]);
+      expect(blocks[0].content).toEqual([link]);
+    }
+  });
+
+  test('literal language examples cannot turn a code block into a stored block', async () => {
+    const { blocks, losses } = await readBack([{ type: 'codeBlock', props: { language: 'atlas-block example' }, content: 'notes' }]);
+    expect(blocks[0]).toMatchObject({ type: 'codeBlock', content: 'notes' });
+    expect(losses.formatting).toBe(1);
+  });
+
+  test('a file name and its caption both survive as text when the file cannot travel', async () => {
+    const { markdown } = await readBack([{ type: 'file', props: { url: 'atlas://file/one', name: 'notes.txt', caption: 'Read this first' } }]);
+    expect(markdown).toContain('notes.txt');
+    expect(markdown).toContain('Read this first');
+  });
+
+  test('short table cells and plain text runs from a blocks import keep their content', async () => {
+    const { markdown } = await readBack([
+      { type: 'paragraph', content: ['Part ', text('one')] },
+      { type: 'table', content: { type: 'tableContent', rows: [{ cells: ['Name', ['Notes']] }, { cells: ['Ada', 'Active'] }] } },
+    ]);
+    expect(markdown).toBe('Part one\n\n| Name | Notes |\n| --- | --- |\n| Ada | Active |\n');
+  });
+});
+
+test('Markdown keeps a literal title, even with trailing hashes, and the first heading in the body', () => {
+  const title = 'How to use <Widget> & **stars** in C:\\work ##';
+  const body = '## First heading\n';
+  const exported = `${markdownHeading(title)}\n\n${body}`;
+  expect(parseImportedDocument(exported, 'guide.md')).toEqual({ title, markdown: body });
+  expect(plain(markdownToBlocks(exported)[0].content)).toBe(title);
 });

@@ -173,8 +173,8 @@ function codeSpan(raw: string, cell: boolean) {
  * in an address, so a backslash is doubled: a share's `\\server\folder\` would otherwise lose one and escape `)`.
  */
 function destination(href: string, cell = false) {
-  const value = href.replace(/\\/g, '\\\\');
-  return pipes(/[\s()<>]/.test(value) ? `<${value.replace(/[<>]/g, encodeURIComponent)}>` : value, cell);
+  const value = href.replace(/[\\<>]|&(?=#?\w+;)/g, '\\$&').replace(/[\r\n]/g, encodeURIComponent);
+  return pipes(/[\s()<>]/.test(value) ? `<${value}>` : value, cell);
 }
 
 const APP_PATH = /^\/w\/[A-Za-z0-9_-]+(?:\/|$)/;
@@ -338,7 +338,8 @@ function inlineText(content: unknown, ctx: Context, cell: boolean, label = false
   if (!Array.isArray(content)) return '';
   const units: Unit[] = [];
   const whole = (value: string, marks = new Set<Mark>()) => units.push({ text: value, marks });
-  for (const node of content as Inline[]) {
+  for (const item of content as (Inline | string)[]) {
+    const node = typeof item === 'string' ? { type: 'text', text: item } : item;
     if (node.type === 'link') {
       const words = inlineText(node.content ?? [], ctx, cell, true) || escape(text(node.href), cell, true);
       whole(`[${words}](${destination(relativePageLink(text(node.href), ctx.origin), cell)})`);
@@ -412,7 +413,7 @@ function table(block: ExportBlock, ctx: Context): string[] {
     | { rows?: { cells: unknown[] }[]; headerCols?: number; columnWidths?: unknown[] }
     | undefined;
   const rows = (content?.rows ?? []).map((row) =>
-    row.cells.map((raw): TableCell => (Array.isArray(raw) ? { content: raw } : (raw as TableCell))),
+    row.cells.map((raw): TableCell => (typeof raw === 'string' || Array.isArray(raw) ? { content: raw } : (raw as TableCell))),
   );
   if (content?.headerCols) lose(ctx, 'headerColumn');
   if (content?.columnWidths?.some((width) => width !== null && width !== undefined)) lose(ctx, 'columnWidths');
@@ -457,7 +458,7 @@ function table(block: ExportBlock, ctx: Context): string[] {
 type Rendered = { lines: string[]; list?: string };
 
 /** The page's own files: which addresses are its own, and the bytes read for each image (undefined: not put in). */
-type Files = { own: (url: string) => boolean; inside: Map<string, string | undefined> };
+type Files = { own: (url: string) => boolean; inside: (string | undefined)[] };
 
 const WEB = /^https?:\/\//i;
 /** A signed file link of any KRNL OS server, this one or another (an earlier desktop launch, another home): it
@@ -559,10 +560,10 @@ function one(block: ExportBlock, ctx: Context, number: string): Rendered {
     }
     case 'codeBlock': {
       const code = Array.isArray(block.content)
-        ? (block.content as Inline[]).map((c) => text(c.text)).join('')
+        ? (block.content as (Inline | string)[]).map((c) => typeof c === 'string' ? c : text(c.text)).join('')
         : text(block.content);
       // Import reads these two languages as blocks of the app's own, so the code would come back as something else.
-      const stored = ['atlas-block', 'atlas-database-view'].includes(text(props.language));
+      const stored = /[\s`]|^atlas-(block|database-view)$/.test(text(props.language));
       if (stored) lose(ctx, 'formatting');
       const language = stored ? '' : text(props.language);
       const fence = '`'.repeat(Math.max(3, ...Array.from(code.matchAll(/`+/g), (m) => m[0].length + 1)));
@@ -599,18 +600,19 @@ function media(block: ExportBlock, ctx: Context): string[] {
   const name = text(props.name).replace(/[\r\n]+/g, ' ');
   const caption = text(props.caption).replace(/[\r\n]+/g, ' ');
   const own = !!url && ctx.files.own(url);
+  const description = [name, caption !== name && caption].filter(Boolean).join(' · ');
   if (block.type === 'image') {
     // The page's own image travels as its bytes, never as its address: a signed address carries a download token.
-    const address = own ? ctx.files.inside.get(url) : url;
+    const address = own || url.startsWith('data:') ? ctx.files.inside.shift() : url;
     if (address) return [`![${escape(caption, false, true)}](${destination(address)}${name ? ` ${quoteTitle(name)}` : ''})`];
     lose(ctx, 'images');
-    return [`*${escape(`Image not included: ${name || caption || 'an image'}`)}*`];
+    return [`*${escape(`Image not included: ${description || 'an image'}`)}*`];
   }
   // A file, video or sound is never put in the Markdown: a link to it on the web, or its name.
   lose(ctx, 'files');
-  const label = escape(name || caption || url, false, true);
+  const label = escape(description || url, false, true);
   if (!own && WEB.test(url)) return [`[${label}](${destination(relativePageLink(url, ctx.origin))})`];
-  return [`*${escape(`File not included: ${name || caption || 'a file'}`)}*`];
+  return [`*${escape(`File not included: ${description || 'a file'}`)}*`];
 }
 
 /** A block of the app's own (a database view, an app page): a link to it when it has an address, else its text. */
@@ -636,13 +638,12 @@ function other(block: ExportBlock, ctx: Context): string[] {
   return [...lines, ...flat(block.children ?? [], ctx)];
 }
 
-function imageUrls(blocks: ExportBlock[], own: (url: string) => boolean, into = new Set<string>()) {
+function* imageUrls(blocks: ExportBlock[], own: (url: string) => boolean): Generator<string> {
   for (const block of blocks) {
     const url = text(block.props?.url);
-    if (block.type === 'image' && url && own(url)) into.add(url);
-    imageUrls(block.children ?? [], own, into);
+    if (block.type === 'image' && url && (own(url) || url.startsWith('data:'))) yield url;
+    yield* imageUrls(block.children ?? [], own);
   }
-  return into;
 }
 
 /** One blank line at most between blocks, but a code block keeps every line it has. */
@@ -671,20 +672,25 @@ function tidy(lines: string[]) {
  */
 export async function readableMarkdown(blocks: ExportBlock[], options: MarkdownOptions): Promise<ReadableMarkdown> {
   const own = (url: string) => ownFile(url, options.own);
-  const files: Files = { own, inside: new Map() };
+  // Read each file once. Every occurrence still uses space and a place in the import queue.
+  const cache = new Map<string, string | undefined>();
+  const files: Files = { own, inside: [] };
   let room = options.budget ?? IMAGE_BUDGET;
   let svgRoom = SVG_BUDGET;
   let count = 0;
   for (const url of imageUrls(blocks, own)) {
-    const data = room > 0 && count < MAX_IMAGES ? await options.image?.(url, room).catch(() => undefined) : undefined;
+    if (!cache.has(url) && room > 0 && count < MAX_IMAGES) {
+      cache.set(url, url.startsWith('data:') ? url : await options.image?.(url, room).catch(() => undefined));
+    }
+    const data = cache.get(url);
     const svg = data?.startsWith('data:image/svg') ?? false;
-    const fits = data !== undefined && data.length <= room && (!svg || data.length <= svgRoom);
+    const fits = count < MAX_IMAGES && data !== undefined && data.length <= room && (!svg || data.length <= svgRoom);
     if (fits) {
       room -= data.length;
       if (svg) svgRoom -= data.length;
       else count++;
     }
-    files.inside.set(url, fits ? data : undefined);
+    files.inside.push(fits ? data : undefined);
   }
   const ctx: Context = { origin: options.origin, files, losses: {} };
   const lines = tidy(render(blocks, ctx, true));

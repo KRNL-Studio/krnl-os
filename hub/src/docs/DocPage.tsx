@@ -23,7 +23,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { DocumentDetails } from '@/knowledge/DocumentDetails';
 import { downloadFile } from '@/knowledge/templates';
 import { fullTime } from '@/knowledge/time';
-import { documentUrl } from '@/knowledge/document';
+import { documentUrl, markdownHeading } from '@/knowledge/document';
 
 import { Button } from '@/components/ui/button';
 import { Empty } from '@/components/ui/empty';
@@ -299,11 +299,13 @@ function DocumentPage() {
   const exportMarkdown = async (copy: boolean) => {
     setBusy(true);
     try {
+      const name = normalizeTitle(titleValue.current);
+      await editorHandle.current?.flush();
       const exported = await readableExport({ docId: doc._id, images: !copy });
       if (copy) {
         await navigator.clipboard.writeText(exported.markdown);
         toast.success('Copied as Markdown');
-      } else downloadFile(doc.title, `# ${doc.title}\n\n${exported.markdown}`, 'md');
+      } else downloadFile(name, `${markdownHeading(name)}\n\n${exported.markdown}`, 'md');
     } catch (error) {
       toast.error(errorText(error));
     } finally {

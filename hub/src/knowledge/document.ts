@@ -64,6 +64,11 @@ export function revisionNames(page: readonly { revision: number }[], isDone: boo
   });
 }
 
+// A page title is plain text. Escape marks, including a closing run of hashes.
+export function markdownHeading(title: string) {
+  return '# ' + title.replace(/[\r\n]+/g, ' ').replace(/[\\`*_~[\]#!<>|&]/g, '\\$&');
+}
+
 /**
  * A Markdown file that opens with a heading names its page by that heading, and the heading leaves the body so the
  * page does not show its title twice. Download Markdown writes the title this way, so a page comes back as it left.
@@ -72,7 +77,10 @@ function markdownTitle(text: string): { title: string; markdown: string } | unde
   const match = /^(?:[ \t]*\r?\n)*[ \t]{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*(?:\r?\n|$)/.exec(text);
   const title = match?.[1].trim();
   if (!match || !title) return undefined;
-  return { title, markdown: text.slice(match[0].length).replace(/^(?:[ \t]*\r?\n)+/, '') };
+  return {
+    title: title.replace(/\\([\\`*_~[\]#!<>|&])/g, '$1'),
+    markdown: text.slice(match[0].length).replace(/^(?:[ \t]*\r?\n)+/, ''),
+  };
 }
 
 /** Validate the envelope without converting rich blocks through Markdown. */

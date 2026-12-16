@@ -4,6 +4,11 @@
  * it as the page's own file, so the page comes back as it left rather than holding megabytes of text.
  */
 
+import { unified } from 'unified';
+import remarkParse from 'remark-parse';
+import remarkGfm from 'remark-gfm';
+import type { Root, RootContent } from 'mdast';
+
 /** `![caption](data:image/png;base64,... "name")`, with the title optional. */
 const DATA_IMAGE =
   /!\[((?:[^\]\\\n]|\\.)*)\]\((data:image\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+)(?:[ \t]+"((?:[^"\\\n]|\\.)*)")?\)/g;
@@ -35,40 +40,30 @@ function fileOf(dataUrl: string, name: string | undefined, index: number): File 
  */
 export function takeInlineImages(markdown: string): { markdown: string; images: InlineImage[] } {
   const images: InlineImage[] = [];
-  const take = (text: string) =>
-    text.replace(DATA_IMAGE, (whole, alt: string, url: string, title: string | undefined) => {
-      const name = title?.replace(/\\(.)/g, '$1');
-      const file = fileOf(url, name, images.length);
-      if (!file) return whole;
-      const marker = `atlas-import-image-${images.length + 1}`;
-      images.push({ file, marker });
-      return `![${alt}](${marker}${title !== undefined ? ` "${title}"` : ''})`;
-    });
-  // An image written inside a code block or a code span is an example, not an image, so it is left as it is.
-  let fence: string | undefined;
-  const lines = markdown.split('\n').map((line) => {
-    const mark = /^[ \t>]*(`{3,}|~{3,})/.exec(line)?.[1];
-    if (fence) {
-      if (mark && mark[0] === fence[0] && mark.length >= fence.length) fence = undefined;
-      return line;
-    }
-    if (mark) {
-      fence = mark;
-      return line;
-    }
-    let out = '';
-    let at = 0;
-    for (const span of line.matchAll(CODE_SPAN)) {
-      out += take(line.slice(at, span.index)) + span[0];
-      at = span.index + span[0].length;
-    }
-    return out + take(line.slice(at));
-  });
-  return { markdown: lines.join('\n'), images };
-}
+  if (!markdown.includes('data:image/')) return { markdown, images };
 
-/** A code span on one line: a run of backticks, then the same run again. */
-const CODE_SPAN = /(?<![`\\])(`+)(?!`)[^\n]*?(?<!`)\1(?!`)/g;
+  // Let the Markdown parser distinguish real images from examples in code, including nested fences.
+  const offsets = new Set<number>();
+  function visit(node: Root | RootContent) {
+    const at = node.position?.start.offset;
+    if (node.type === 'image' && at !== undefined) offsets.add(at);
+    if ('children' in node) node.children.forEach(visit);
+  }
+  visit(unified().use(remarkParse).use(remarkGfm).parse(markdown));
+  const used = new Set(markdown.match(/atlas-import-image-\d+/g));
+  let next = 1;
+  const body = markdown.replace(DATA_IMAGE, (whole, alt: string, url: string, title: string | undefined, at: number) => {
+    if (!offsets.has(at)) return whole;
+    const name = title?.replace(/\\(.)/g, '$1');
+    const file = fileOf(url, name, images.length);
+    if (!file) return whole;
+    while (used.has(`atlas-import-image-${next}`)) next++;
+    const marker = `atlas-import-image-${next++}`;
+    images.push({ file, marker });
+    return `![${alt}](${marker}${title !== undefined ? ` "${title}"` : ''})`;
+  });
+  return { markdown: body, images };
+}
 
 /** The Markdown with each marker replaced by its uploaded address (`atlas://file/...`). */
 export function placeImages(markdown: string, addresses: Map<string, string>): string {
@@ -82,10 +77,11 @@ export function placeImages(markdown: string, addresses: Map<string, string>): s
  * The Markdown with every image still waiting for its upload written as a note naming it, for the first write of a
  * new page: if the images never arrive, the page says what is missing.
  */
-export function withPendingNotes(markdown: string): string {
+export function withPendingNotes(markdown: string, markers?: ReadonlyMap<string, string>): string {
   return markdown.replace(
-    /!\[((?:[^\]\\\n]|\\.)*)\]\(atlas-import-image-\d+(?:[ \t]+"((?:[^"\\\n]|\\.)*)")?\)/g,
-    (_, alt: string, title: string | undefined) => {
+    /!\[((?:[^\]\\\n]|\\.)*)\]\((atlas-import-image-\d+)(?:[ \t]+"((?:[^"\\\n]|\\.)*)")?\)/g,
+    (whole, alt: string, marker: string, title: string | undefined) => {
+      if (markers && !markers.has(marker)) return whole;
       const name = (title ?? '').replace(/\\(.)/g, '$1').trim() || alt.replace(/\\(.)/g, '$1').trim() || 'an image';
       return `*Image not included: ${name.replace(/[\\`*_~[\]#!<>|]/g, '\\$&')}*`;
     },
@@ -141,8 +137,8 @@ export type ImageImport<Id> = { result: Imported<Id>; failed?: unknown } | { exi
  * - Replacing a page imported before (`existing`): its id is known, so the images go up first and the page is
  *   written once.
  * - Otherwise `find` reads the page imported from this file, if there is one, without writing anything (no import
- *   call can ask that: the core saves a separate draft when an import collides with a changed page). When it could
- *   not read far enough to know, the first write goes under the file's own hash instead (see below).
+ *   call can ask that: the core saves a separate draft when an import collides with a changed page). Past the
+ *   lookup limit the first write can still return a conflict for review.
  *   - Unchanged since this very file: nothing to do.
  *   - Made by an earlier import of this file whose images never arrived, and untouched since: they are added now.
  *   - Changed since: `existing`, for the person to review.
@@ -190,19 +186,7 @@ export async function importWithImages<Id>(
       result: await complete(existing.docId, { revision: existing.expectedRevision, baseVersion: existing.baseVersion }),
     };
   const found = await steps.find();
-  if (found === 'unknown') {
-    // A page from this file may be there unread, so the first write goes under the file's own hash: an unchanged page
-    // then takes nothing, and a changed one is a conflict like any import's. A page left without its images this way
-    // is taken for the finished import, which is the price of not knowing.
-    const first = await steps.importDocument({ markdown: withPendingNotes(inline.markdown), sourceHash: file.sourceHash });
-    if (!first.changed) return { result: first };
-    try {
-      return { result: await complete(first.docId, first) };
-    } catch (failed) {
-      return { result: first, failed };
-    }
-  }
-  if (found) {
+  if (found && found !== 'unknown') {
     const id = found.doc._id;
     const here = { docId: id, changed: false, revision: found.revision, baseVersion: found.baseVersion };
     if (alreadyImported(found, file.sourceHash)) return { result: here };
@@ -213,8 +197,10 @@ export async function importWithImages<Id>(
       return { result: here, failed };
     }
   }
+  // Even past the lookup limit, use the pending hash. Both servers skip a second write
+  // with the same hash. If the first write found an untouched pending page, finish it too.
   const first = await steps.importDocument({
-    markdown: withPendingNotes(inline.markdown),
+    markdown: withPendingNotes(inline.markdown, longest),
     sourceHash: `${file.sourceHash}:images`,
   });
   try {
