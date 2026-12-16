@@ -21,13 +21,14 @@ export function reloadForUpdate(): boolean {
     return false;
   }
   waiting = true;
-  void served().then(() => {
+  void served().then((waited) => {
     try {
       sessionStorage.setItem(KEY, String(Date.now()));
     } catch {
       // It was readable a moment ago; reload all the same.
     }
-    showUpdating();
+    // After a wait the home was away, not updated: the reload says nothing.
+    if (!waited) showUpdating();
     window.location.reload();
   });
   return true;
@@ -35,15 +36,17 @@ export function reloadForUpdate(): boolean {
 
 let waiting = false;
 
-/** Settles once this page's address answers at all, asking again with pauses that grow to ten seconds. */
-async function served(): Promise<void> {
-  for (let pause = 1_000; ; pause = Math.min(pause * 2, 10_000)) {
+/** Settles once this page's address answers, asking again with pauses that grow to ten seconds; true when it had
+ *  to wait. A 5xx is a proxy or a server still starting, so it is not an answer yet: a reload would show its page. */
+async function served(): Promise<boolean> {
+  for (let pause = 1_000, waited = false; ; pause = Math.min(pause * 2, 10_000), waited = true) {
     try {
-      await fetch(window.location.href, { method: 'HEAD', cache: 'no-store' });
-      return;
+      const res = await fetch(window.location.href, { method: 'HEAD', cache: 'no-store' });
+      if (res.status < 500) return waited;
     } catch {
-      await new Promise((r) => setTimeout(r, pause));
+      // Not answering: ask again after the pause.
     }
+    await new Promise((r) => setTimeout(r, pause));
   }
 }
 

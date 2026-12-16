@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 function page() {
-  const state = { up: true, heads: 0, reload: vi.fn() };
+  const state = { up: true, status: 200, heads: 0, overlays: 0, reload: vi.fn() };
   const stored = new Map<string, string>();
   vi.stubGlobal('sessionStorage', {
     getItem: (k: string) => stored.get(k) ?? null,
@@ -13,7 +13,7 @@ function page() {
   vi.stubGlobal('document', {
     getElementById: () => null,
     createElement: () => ({ setAttribute() {}, style: {} }),
-    body: { appendChild() {} },
+    body: { appendChild: () => void state.overlays++ },
   });
   vi.stubGlobal('window', { location: { href: 'http://127.0.0.1:47000/w/one/docs', reload: state.reload } });
   vi.stubGlobal(
@@ -22,7 +22,7 @@ function page() {
       expect(init?.method).toBe('HEAD');
       state.heads++;
       if (!state.up) throw new TypeError('Failed to fetch');
-      return new Response(null, { status: 200 });
+      return new Response(null, { status: state.status });
     }),
   );
   return state;
@@ -53,6 +53,21 @@ test('a file that failed while the home was down reloads only once the page answ
   p.up = true;
   await vi.advanceTimersByTimeAsync(10_000);
   expect(p.reload).toHaveBeenCalledTimes(1);
+  // The home was away, not updated: the reload does not say "KRNL OS was updated".
+  expect(p.overlays).toBe(0);
+});
+
+test('a proxy page or a server still starting (5xx) is not an answer yet', async () => {
+  const p = page();
+  p.status = 502;
+  const { reloadForUpdate } = await import('../src/lib/chunkReload');
+  expect(reloadForUpdate()).toBe(true);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(p.reload).not.toHaveBeenCalled();
+  p.status = 200;
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(p.reload).toHaveBeenCalledTimes(1);
+  expect(p.overlays).toBe(0);
 });
 
 test('after a deploy it reloads at once, and not again within the minute', async () => {
@@ -61,6 +76,7 @@ test('after a deploy it reloads at once, and not again within the minute', async
   expect(first.reloadForUpdate()).toBe(true);
   await vi.advanceTimersByTimeAsync(0);
   expect(p.reload).toHaveBeenCalledTimes(1);
+  expect(p.overlays).toBe(1);
   // The reloaded page fails again: the files really are missing, so it does not reload in a loop.
   vi.resetModules();
   const again = await import('../src/lib/chunkReload');

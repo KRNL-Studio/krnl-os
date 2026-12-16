@@ -77,11 +77,17 @@ const UNCERTAIN =
 /** A resent write refused because the sign-in ran out: the first attempt may still have been saved. */
 const SIGNED_OUT_UNCERTAIN =
   'You were signed out before the server confirmed this change, so it may or may not have been saved. Sign in again and check before trying again.';
-/** A pass fetched this recently is not asked for again when a join is refused: the refusal came before it. */
+/** A pass fetched or asked for this recently is not asked for again when a join is refused: the refusal came before
+ *  it. While joins go on being refused, the wait doubles up to the last: the refusal is then about the topic (access
+ *  taken away), and a new pass will not change it. */
 const PASS_RETRY_MS = 5_000;
+const PASS_RETRY_MAX_MS = 300_000;
 /** While the home is not answering, how long to wait between tries: doubling from the first to the last. */
 const PROBE_FIRST_MS = 2_000;
 const PROBE_MAX_MS = 10_000;
+/** A query with no answer for this long means its home is not answering, though the request has not failed yet: a
+ *  server behind a network that drops packets never refuses, and each try waits for the whole timeout. */
+const HANG_MS = 15_000;
 
 /** The answer for a call made to, or still waiting in, a client that was closed: it was never sent. */
 export const CLOSED = 'closed';
@@ -262,6 +268,9 @@ export class ConvexReactClient {
   /** A pass on its way to Realtime. A channel joins once it has arrived: realtime-js puts the pass it holds into
    *  the join as it is sent, and the server refuses a join with none. */
   private authing: Promise<void> | null = null;
+  /** When a refused join last asked for a pass, and how long the next refusal waits before asking again. */
+  private passAskedAt = Number.NEGATIVE_INFINITY;
+  private passWait = PASS_RETRY_MS;
 
   /** Hands Realtime a new pass, and holds new joins until it has it. */
   private renewAuth(asked: Promise<unknown>) {
@@ -277,12 +286,25 @@ export class ConvexReactClient {
   /** Realtime refused a join, or a channel dropped with its socket. The pass may be one the server no longer
    *  takes: a core that restarted with another secret, or a server after a move or a restore. Ask for a new one
    *  and hand it to Realtime, which rejoins the channel with it by itself. One request covers every channel that
-   *  failed together, so a pass fetched in the last few seconds is not asked for again. */
+   *  failed together, so a pass fetched in the last few seconds is not asked for again, and refusals that go on
+   *  ask less and less often. */
   private passRefused() {
-    if (this.closed || !this.realtime || !this.fetchToken) return;
-    if (this.pass && Date.now() - this.pass.fetchedAt < PASS_RETRY_MS) return;
-    if (this.passPromise) return;
+    if (this.closed || !this.realtime || !this.fetchToken || this.passPromise) return;
+    const now = Date.now();
+    const last = Math.max(this.passAskedAt, this.pass?.fetchedAt ?? Number.NEGATIVE_INFINITY);
+    if (now - last < this.passWait) return;
+    // Only a pass that came and was refused all the same makes the wait grow: one that could not be fetched (the
+    // home away) says nothing about the topic.
+    if (this.pass && this.pass.fetchedAt >= this.passAskedAt)
+      this.passWait = Math.min(this.passWait * 2, PASS_RETRY_MAX_MS);
+    this.passAskedAt = now;
     this.renewAuth(this.realtimePass(true));
+  }
+
+  /** A join went through, or the home answers again after a gap: the next refusal may be a new pass's business. */
+  private passAccepted() {
+    this.passAskedAt = Number.NEGATIVE_INFINITY;
+    this.passWait = PASS_RETRY_MS;
   }
 
   private realtimePass(force = false): Promise<string | null> {
@@ -369,15 +391,21 @@ export class ConvexReactClient {
         const token = await this.token(attempt > 0);
         if (this.closed) return closedNow();
         dispatched = true;
-        const res = await this.transport.fetch('/api/rpc', {
-          method: 'POST',
-          // A request that never answers would hold up every write behind it, since writes go out one at a time.
-          // Closing the client stops it too.
-          signal: eitherSignal(AbortSignal.timeout(REQUEST_TIMEOUT_MS), this.lifetime.signal),
-          headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
-          body,
-          ...(calls.some((c) => c.keepalive) ? { keepalive: true } : {}),
-        });
+        const hung = resend ? setTimeout(() => this.unanswered(), HANG_MS) : null;
+        let res: Response;
+        try {
+          res = await this.transport.fetch('/api/rpc', {
+            method: 'POST',
+            // A request that never answers would hold up every write behind it, since writes go out one at a time.
+            // Closing the client stops it too.
+            signal: eitherSignal(AbortSignal.timeout(REQUEST_TIMEOUT_MS), this.lifetime.signal),
+            headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+            body,
+            ...(calls.some((c) => c.keepalive) ? { keepalive: true } : {}),
+          });
+        } finally {
+          if (hung) clearTimeout(hung);
+        }
         // Any answer at all, even a refusal, means the home is there.
         if (res.status < 500) this.answered();
         if (res.status === 401) {
@@ -453,6 +481,7 @@ export class ConvexReactClient {
     if (this.probeTimer) clearTimeout(this.probeTimer);
     this.probeTimer = null;
     this.setAnswering(true);
+    this.passAccepted();
     // Back again: what the page shows may have changed meanwhile, and queries waiting on a long retry
     // pause should not keep it waiting. The realtime socket reconnects by itself.
     this.refreshAll();
@@ -664,7 +693,10 @@ export class ConvexReactClient {
       channel.subscribe((status) => {
         // A write made before this subscription was live was never broadcast to us, and after a reconnect
         // anything may have changed while we were away. Either way, refresh what depends on the topic.
-        if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) this.changed(topic, null);
+        if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
+          this.passAccepted();
+          this.changed(topic, null);
+        }
         // Refused, or dropped with the socket: Realtime tries the join again by itself, with the pass it holds
         // by then, so make sure that is one the server takes.
         else if (status === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR && this.topics.get(topic)?.channel === channel)

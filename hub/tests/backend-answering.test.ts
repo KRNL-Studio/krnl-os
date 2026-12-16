@@ -12,9 +12,10 @@ vi.mock('@supabase/realtime-js', () => ({
   RealtimeClient: class {},
 }));
 
-/** A home that is down until `up` is set, then answers every query with `{ n }`, n counting its requests. */
+/** A home that is down until `up` is set, then answers every query with `{ n }`, n counting its requests. With
+ *  `hang`, it takes a request and answers only when `release` is called, as a server behind a dropping network. */
 function home() {
-  const state = { up: false, requests: 0, refused: false, tries: [] as number[] };
+  const state = { up: false, requests: 0, refused: false, hang: false, release: () => {}, tries: [] as number[] };
   const transport: HomeTransport = {
     homeId: 'local',
     remote: false,
@@ -24,6 +25,7 @@ function home() {
       state.tries.push(Date.now());
       if (!state.up) throw new TypeError('Failed to fetch');
       state.requests++;
+      if (state.hang) await new Promise<void>((answer) => (state.release = answer));
       if (state.refused) return new Response('{}', { status: 401 });
       const { calls } = JSON.parse(String(init?.body)) as { calls: unknown[] };
       return Response.json({ results: calls.map(() => ({ status: 'success', value: { n: state.requests } })) });
@@ -109,6 +111,33 @@ test('a refusal is an answer: the home is there', async () => {
   client.retryNow();
   await vi.advanceTimersByTimeAsync(10);
   expect(client.isAnswering).toBe(true);
+});
+
+test('a home that takes the request and never answers is said not to, long before the request times out', async () => {
+  const { client, state } = home();
+  state.up = true;
+  state.hang = true;
+  client.subscribe('issues:list', {}, () => {});
+  await vi.advanceTimersByTimeAsync(14_000);
+  expect(client.isAnswering).toBe(true);
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(client.isAnswering).toBe(false);
+  // The answer comes after all: the home is there, and the page has its data.
+  state.release();
+  await vi.advanceTimersByTimeAsync(10);
+  expect(client.isAnswering).toBe(true);
+  expect(client.current('issues:list', {})).toMatchObject({ loaded: true });
+});
+
+test('a closed client stops asking', async () => {
+  const { client, state } = home();
+  client.subscribe('issues:list', {}, () => {});
+  await vi.advanceTimersByTimeAsync(2_200);
+  expect(client.isAnswering).toBe(false);
+  await client.close();
+  const tries = state.tries.length;
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(state.tries.length).toBe(tries);
 });
 
 test('the words name the app on this computer, or the server', () => {
