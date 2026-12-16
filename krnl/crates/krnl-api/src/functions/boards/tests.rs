@@ -654,3 +654,82 @@ fn nul_hids_refuse_duplicates_retries_and_roll_back_earlier_ops_after_validation
         vec![json!("existing"), json!(prefix)]
     );
 }
+// TS: hub/convex/boards.test.ts (a place or size that is not a number is refused)
+#[test]
+fn a_place_or_size_that_is_not_a_number_is_refused() {
+    let w = World::new("board-places");
+    let b = create(&w, "Plan");
+    let markup = "\"><b id=pwn>x</b>";
+    let widget = |height: Value| json!({"id":"w1","kind":"widget","file":null,"height":height});
+    let card = |extra: Value| {
+        let mut c = json!({"id":"c1","x":10,"y":20,"width":{"mode":"fixed","value":320},"height":{"mode":"hug"},
+            "chrome":{"background":true,"border":false,"fill":"white"},"components":[],"children":[]});
+        for (k, v) in extra.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        c
+    };
+    let change =
+        |hid: &str, op: Value, inv: Value| json!({"hid":hid,"label":"x","op":op.to_string(),"inv":inv.to_string()});
+    let noop = json!({"type":"noop"});
+    let refused = [
+        json!({"type":"addComponent","cardId":"c1","component":widget(json!(markup))}),
+        json!({"type":"patchComponent","cardId":"c1","cmpId":"w1","patch":{"height":"300"}}),
+        json!({"type":"moveCard","cardId":"c1","x":"0;position:fixed","y":0}),
+        json!({"type":"moveCards","moves":[{"cardId":"c1","x":0,"y":[1]}]}),
+        json!({"type":"resizeCard","cardId":"c1","width":{"mode":"fixed","value":markup}}),
+        json!({"type":"resizeCard","cardId":"c1","height":[320]}),
+        json!({"type":"createCard","card":card(json!({"x":1e8}))}),
+        json!({"type":"moveCard","cardId":"c1","x":10_000_001,"y":0}),
+        json!({"type":"createCard","parentId":"c1","card":card(json!({"id":"n1","_w":"x","_h":markup}))}),
+        json!({"type":"setFrame","frameId":"f1","frame":{"name":"F","x":{"v":1}}}),
+    ];
+    for op in &refused {
+        let a = json!({"boardId":b,"ops":[change("bad", op.clone(), noop.clone())]});
+        assert_eq!(w.refused(&w.owner, "boards:appendOps", a), BAD_PLACE_OP, "{op}");
+    }
+    // The inverse is checked too.
+    let a = json!({"boardId":b,"ops":[change("bad", noop.clone(), refused[0].clone())]});
+    assert_eq!(w.refused(&w.owner, "boards:appendOps", a), BAD_PLACE_OP);
+    assert!(ops(&w, &b).is_empty());
+
+    // Numbers, a missing place and a text field's print are all fine.
+    let allowed = [
+        json!({"type":"addComponent","cardId":"c1","component":widget(json!(260))}),
+        json!({"type":"moveCard","cardId":"c1","x":-40.5,"y":null}),
+        json!({"type":"moveCard","cardId":"c1","x":10_000_000,"y":-10_000_000}),
+        json!({"type":"createCard","parentId":"c1","card":card(json!({"id":"n2","_w":320,"_h":96}))}),
+        json!({"type":"resizeCard","cardId":"c1","width":{"mode":"hug"},"height":{"mode":"fixed","value":120}}),
+        json!({"type":"patchComponent","cardId":"c1","cmpId":"k1","patch":{"text":"Bold","marks":{"h":"k3x9a","r":[[0,4,"b"]]}}}),
+    ];
+    let good: Vec<_> =
+        allowed.iter().enumerate().map(|(i, op)| change(&format!("ok{i}"), op.clone(), noop.clone())).collect();
+    append(&w, &b, good);
+    assert_eq!(ops(&w, &b).len(), allowed.len());
+
+    let board = |cards: Value| json!({"id":"b1","name":"Plan","theme":"paper","arrows":[],"cards":cards}).to_string();
+    let bad_board = board(json!([card(json!({"components":[widget(json!(markup))]}))]));
+    assert_eq!(
+        w.refused(&w.owner, "boards:saveSnapshot", json!({"boardId":b,"board":bad_board,"at":1})),
+        BAD_PLACE_BOARD
+    );
+    let bad_new = board(json!([card(json!({"y":"top"}))]));
+    assert_eq!(
+        w.refused(&w.owner, "boards:create", json!({"workspaceId":w.ws,"name":"Copy","board":bad_new})),
+        BAD_PLACE_BOARD
+    );
+    let fine = board(json!([card(json!({"components":[widget(json!(260))]}))]));
+    w.ok(&w.owner, "boards:saveSnapshot", json!({"boardId":b,"board":fine,"at":1}));
+    let loaded = w.ok(&w.owner, "boards:load", json!({"boardId":b}));
+    let stored: Value = serde_json::from_str(loaded["board"].as_str().unwrap()).unwrap();
+    assert_eq!(stored["cards"][0]["components"][0]["height"], 260);
+}
+// TS: hub/convex/boards.test.ts (a board stored before places were checked still opens)
+#[test]
+fn a_board_stored_before_places_were_checked_still_opens() {
+    let w = World::new("board-old-places");
+    let b = create(&w, "Old");
+    let stored = r#"{"id":"b1","name":"Old","theme":"paper","cards":[{"id":"c1","x":"left","components":[{"id":"w1","kind":"widget","height":"tall"}]}]}"#;
+    w.app.store.write(|db| db.patch(Table::Boards, b.as_str().unwrap(), fields(json!({"board":stored})))).unwrap();
+    assert_eq!(w.ok(&w.owner, "boards:load", json!({"boardId":b}))["board"], stored);
+}

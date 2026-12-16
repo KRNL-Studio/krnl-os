@@ -11,8 +11,6 @@ import { useLocality } from '@/shell/locality';
 import { ImportCard } from '@/export/ImportCard';
 import { useCanImport } from '@/export/importer';
 import { AddHomeDialog } from '@/homes/AddHomeDialog';
-import { CloudSignInMessages, useCloudSignIn } from '@/homes/CloudSignIn';
-import { cloudHomeOf, openable } from '@/homes/cloud';
 import { homesEnabled, type HomeEnv } from '@/homes/connection';
 import { switchHome, useHomesContext } from '@/homes/context';
 import type { HomeRegistry } from '@/homes/registry';
@@ -21,8 +19,9 @@ import { cn } from '@/lib/utils';
 /**
  * First run: the window's one question, the workspace's name (docs/design/kernel-ui-spec.md 7, Welcome and first run).
  * A hosted home also takes an invite code, as a quiet link under the form. A local workspace has one person, so it
- * never offers one. In the desktop app the other first choices sit under Create, as quiet links: a workspace on a
- * server, by its address and an invite or token, and KRNL Cloud, only while its dashboard answers.
+ * never offers one. In the desktop app the other first choice sits under Create, as a quiet link: a workspace on a
+ * server, by its address and an invite or token, or on KRNL Cloud. Nothing here asks KRNL Cloud anything: the add
+ * dialog does, once KRNL Cloud is the host chosen there.
  */
 export function Welcome() {
   const create = useMutation(api.workspaces.create);
@@ -106,8 +105,8 @@ export function Welcome() {
 }
 
 /** On this computer's first run in the desktop app: a workspace already on a server, or on KRNL Cloud, can be
- *  opened instead, each as a home of its own in place of this one. They are the other answers to the one question,
- *  so they are quiet links, as "Have an invite code?" is on a hosted home. */
+ *  opened instead, as a home of its own in place of this one. It is the other answer to the one question, so it is a
+ *  quiet link, as "Have an invite code?" is on a hosted home. */
 function WelcomeHomes() {
   const ctx = useHomesContext();
   if (!ctx || !homesEnabled() || ctx.home.hostType !== 'local') return null;
@@ -116,19 +115,6 @@ function WelcomeHomes() {
 
 function HomeLinks({ registry, env }: { registry: HomeRegistry; env: HomeEnv }) {
   const [adding, setAdding] = useState(false);
-  const cloud = useCloudSignIn({
-    registry,
-    env,
-    onSignedIn: (account, added) => {
-      const first =
-        added[0] ??
-        account.workspaces
-          .filter(openable)
-          .map((w) => cloudHomeOf(registry, w.id))
-          .find((h) => !!h);
-      if (first) switchHome(registry, first.id);
-    },
-  });
   const link = cn(authLinkClass, 'h-auto px-0');
   return (
     <div className="mt-4" data-testid="welcome-homes">
@@ -137,27 +123,12 @@ function HomeLinks({ registry, env }: { registry: HomeRegistry; env: HomeEnv }) 
         <Button type="button" variant="link" size="sm" className={link} onClick={() => setAdding(true)}>
           Connect to a server
         </Button>
-        {cloud.available && !cloud.waiting && (
-          <Button type="button" variant="link" size="sm" className={link} onClick={cloud.start}>
-            Sign in to KRNL Cloud
-          </Button>
-        )}
       </p>
-      {cloud.waiting && (
-        <p className="mt-2 text-sm text-muted-foreground" role="status">
-          Finish signing in in your browser.{' '}
-          <Button type="button" variant="link" size="sm" className={cn(link, 'text-sm')} onClick={cloud.cancel}>
-            Cancel
-          </Button>
-        </p>
-      )}
-      <CloudSignInMessages sign={cloud} className="mt-2" />
       <AddHomeDialog
         open={adding}
         onOpenChange={setAdding}
         registry={registry}
         env={env}
-        cloud={false}
         onAdded={(home) => switchHome(registry, home.id)}
       />
     </div>

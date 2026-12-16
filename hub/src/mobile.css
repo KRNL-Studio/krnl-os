@@ -293,7 +293,8 @@
   .issue-board { scroll-snap-type: x mandatory; scroll-padding-inline: 12px; overscroll-behavior-x: contain; }
   .issue-board > section { scroll-snap-align: start; width: min(280px, calc(100vw - 48px)); }
   .issue-activity-heading { flex-wrap: wrap; }
-  .issue-activity-heading time { flex-basis: 100%; margin-left: 28px; }
+  /* The time takes a line of its own under the name, after the comment's ⋯, which stays on the name's line. */
+  .issue-activity-heading time { flex-basis: 100%; margin-left: 28px; order: 1; }
 }
 
 /* == owner: S9 settings and project (overview) == */
