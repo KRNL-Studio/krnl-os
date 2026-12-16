@@ -15,6 +15,9 @@ import { SegmentedControl } from '@/components/ui/segmented';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
+import { NotFound } from '@/shell/NotFound';
+import { errorCode } from '@/shell/PanelBoundary';
+import { isIdOf } from '@/lib/ids';
 import { useWorkspace, type WorkspaceData } from '@/shell/workspace';
 import type { Crumb } from '@/components/ui/breadcrumb';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -123,6 +126,8 @@ export function DatabasePage() {
   // Deleting it for good from here (KOB-35). The database stops showing as the delete is sent, so none of its
   // queries fails once it has gone, and comes back only if the delete fails.
   const [deleting, setDeleting] = useState<{ leaveTo: string; going: boolean } | null>(null);
+  // A cut-off link, or the id of something else, is Not found with no call.
+  if (!isIdOf(databaseId, 'databases')) return <MissingDatabase />;
   return (
     <>
       {deleting?.going ? (
@@ -178,8 +183,40 @@ function DatabaseLoading() {
   );
 }
 
+/**
+ * The database, or null when there is none to open. Both backends answer a database that was deleted, or never
+ * was, with a not_found error: that is the Not found page (spec 3.18), as for issues, docs and boards, and not a
+ * failure. Any other error still reaches the page's boundary. useQuery calls all its hooks before it throws, so
+ * catching its error keeps the hooks in the same order on every render.
+ */
+function useOpenDatabase(databaseId: Id<'databases'>) {
+  try {
+    return useQuery(api.databases.open, { databaseId }) as DatabaseData | undefined;
+  } catch (error) {
+    if (errorCode(error) === 'not_found') return null;
+    throw error;
+  }
+}
+
+/** Not found under the Knowledge trail it would have had. */
+function MissingDatabase() {
+  const { projectId } = useParams();
+  const w = useWorkspace();
+  const knowledge = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/docs`;
+  return (
+    <div className="flex min-h-(--shell-h) flex-col">
+      <NotFound
+        kind="record"
+        noun="database"
+        parent={[...(projectId ? [homeCrumb(w, projectId)] : []), { label: 'Knowledge', to: knowledge }]}
+        back={{ label: 'Go to Knowledge', href: knowledge }}
+      />
+    </div>
+  );
+}
+
 function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDelete: (leaveTo: string) => void }) {
-  const data = useQuery(api.databases.open, { databaseId }) as DatabaseData | undefined;
+  const data = useOpenDatabase(databaseId);
   const [viewId, setViewId] = useState<string>();
   const [addingView, setAddingView] = useState(false);
   const [viewName, setViewName] = useState('');
@@ -193,6 +230,7 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
   const saveView = useMutation(api.databases.saveView);
   const w = useWorkspace();
   const tabStrip = useSelectedTabInView<HTMLDivElement>(viewId ?? data?.views[0]?._id);
+  if (data === null) return <MissingDatabase />;
   if (!data) return <DatabaseLoading />;
   const { database, views, canEdit } = data;
   const view = views.find((v) => v._id === viewId) ?? views[0];
