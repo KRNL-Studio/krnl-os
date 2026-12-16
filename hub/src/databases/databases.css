@@ -546,7 +546,7 @@
   font-size: var(--text-2xs);
   color: var(--subtle-foreground);
 }
-.db-timeline-row { position: absolute; width: 100%; border-bottom: 1px solid var(--border); }
+.db-timeline-row { position: absolute; display: flex; align-items: center; width: 100%; border-bottom: 1px solid var(--border); }
 .db-timeline-lane {
   position: absolute;
   display: flex;
@@ -600,17 +600,28 @@
 }
 .db-timeline-edge { width: 8px; flex-shrink: 0; cursor: ew-resize; touch-action: none; }
 .db-timeline-edge:hover { background: var(--fill-pressed) !important; }
-.db-timeline-open { width: var(--h-24); flex-shrink: 0; }
-.db-timeline-phone { display: none !important; }
-.db-timeline-bar-outside { overflow: visible; }
-.db-timeline-outside-label {
+/* The bar is its name. The open arrow lies over the bar's end, unseen until the bar is hovered or has focus, so it
+   never crowds the name out; it stays in the tab order and in reach of a screen reader, and shows on touch. */
+.db-timeline-open {
   position: absolute;
-  top: 50%;
-  left: calc(100% + 8px);
-  transform: translateY(-50%);
-  white-space: nowrap;
-  font-size: var(--text-xs);
+  top: 0;
+  right: 8px;
+  bottom: 0;
+  width: var(--h-24);
+  opacity: 0;
 }
+.db-timeline-bar > .db-timeline-open,
+.db-timeline-bar > .db-timeline-open:hover { background: inherit; }
+.db-timeline-bar:is(:hover, :focus-within) > .db-timeline-open { opacity: 1; }
+@media (hover: none) {
+  .db-timeline-open { opacity: 1; }
+}
+.db-timeline-phone { display: none !important; }
+/* A row whose bar is out of view, or only a sliver in it, shows a chip at that edge: after the pane's gap on the
+   left, 8 px in on the right. It comes after the pane's gap in the row, so the gap keeps its place. */
+.db-timeline-edge-chip { position: sticky; z-index: 3; order: 1; flex: none; max-width: 160px; }
+.db-timeline-edge-chip[data-side='before'] { left: calc(var(--timeline-inset, 0px) + 4px); }
+.db-timeline-edge-chip[data-side='after'] { right: 8px; margin-left: auto; }
 .db-timeline-today {
   position: absolute;
   top: var(--h-40);
@@ -651,7 +662,8 @@
     padding: 0 8px;
     text-align: left;
     white-space: nowrap;
-    overflow: clip;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 
