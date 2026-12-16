@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 // A code block or table in a message (src/chat/Wide.tsx). It is a named group, never a landmark: a feed with two code
-// blocks held two "Code block" regions, which axe refuses (landmark-unique, QH-19). It says nothing about scrolling
+// blocks held two "Code block" regions, which axe refuses (landmark-unique, QH-19). A table is a group only while it
+// scrolls: around a table that fits, a screen reader read "table, group, table". It says nothing about scrolling
 // (spec 6.1), and it is a Tab stop only while it is wider than the message, so a keyboard can scroll it.
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -23,10 +24,10 @@ afterEach(() => {
   delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
 });
 
-test('code blocks and tables are named groups, not landmarks, with no scroll line', () => {
+test('code blocks are named groups, not landmarks, and a table that fits is only a table, with no scroll line', () => {
   const out = html(BODY);
   expect(out.match(/role="group" aria-label="Code block"/g)).toHaveLength(2);
-  expect(out).toContain('role="group" aria-label="Table"');
+  expect(out).not.toContain('aria-label="Table"');
   expect(out).not.toContain('role="region"');
   expect(out).not.toContain('horizontally');
   // Not measured yet: not a Tab stop.
@@ -35,24 +36,50 @@ test('code blocks and tables are named groups, not landmarks, with no scroll lin
 
 test('a block is a Tab stop only while its content is wider than it, measured again when an edit lengthens a line', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
-  let width = 400;
-  // happy-dom lays nothing out: the block is as wide as `width` says, in a 400 px message.
-  Object.defineProperty(HTMLElement.prototype, 'scrollWidth', { configurable: true, get: () => width });
+  // happy-dom lays nothing out: a block holding the long line is 900 px wide, any other 400, in a 400 px message.
+  const LONG = 'a line long enough to run past the edge of the message';
+  Object.defineProperty(HTMLElement.prototype, 'scrollWidth', {
+    configurable: true,
+    get(this: HTMLElement) {
+      return this.textContent?.includes(LONG) ? 900 : 400;
+    },
+  });
   Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 400 });
   const host = document.body.appendChild(document.createElement('div'));
   const root = createRoot(host);
   const render = (body: string) => act(async () => root.render(h(MemoryRouter, null, h(MarkdownRich, { body }))));
   await render(BODY);
-  const blocks = () => [...host.querySelectorAll('[role="group"]')];
+  const blocks = () => [...host.querySelectorAll('pre, .scroll-box')];
   expect(blocks()).toHaveLength(3);
   expect(blocks().every((b) => !b.hasAttribute('tabindex'))).toBe(true);
+  expect(host.querySelectorAll('[role="group"]')).toHaveLength(2);
 
-  // The same blocks, one line now longer: the box keeps its size, so only the new content can say so.
-  width = 900;
-  await render(BODY.replace('const a = 1;', 'const a = "a line long enough to run past the edge of the message";'));
-  expect(blocks()).toHaveLength(3);
-  expect(blocks().every((b) => b.getAttribute('tabindex') === '0')).toBe(true);
+  // The same blocks, a line in the first code block and a cell of the table now longer: the boxes keep their size,
+  // so only the new content can say so. The second code block is unchanged and stays out of the Tab order.
+  await render(BODY.replace('const a = 1;', `const a = "${LONG}";`).replace('| 1 | 2 |', `| ${LONG} | 2 |`));
+  await vi.waitFor(() => expect(blocks().map((b) => b.getAttribute('tabindex'))).toEqual(['0', null, '0']));
+  // A table that scrolls is a named group, so a keyboard knows what it has stopped on.
+  expect(host.querySelector('.scroll-box')?.getAttribute('role')).toBe('group');
+  expect(host.querySelector('.scroll-box')?.getAttribute('aria-label')).toBe('Table');
   expect(host.textContent).not.toContain('horizontally');
+  await act(async () => root.unmount());
+});
+
+test('a message drawn again with the same text measures nothing again', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  let reads = 0;
+  // Each measure reads the block's scroll width: count them.
+  Object.defineProperty(HTMLElement.prototype, 'scrollWidth', { configurable: true, get: () => (reads++, 400) });
+  Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 400 });
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  // Each new message in the feed draws every message again, with new props objects and new children.
+  const render = () => act(async () => root.render(h(MemoryRouter, null, h(MarkdownRich, { body: BODY, names: {} }))));
+  await render();
+  const first = reads;
+  expect(first).toBeGreaterThan(0);
+  for (let i = 0; i < 5; i++) await render();
+  expect(reads).toBe(first);
   await act(async () => root.unmount());
 });
 
