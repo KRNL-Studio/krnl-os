@@ -1,5 +1,7 @@
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
+import { format } from 'date-fns';
+import { clock } from '@/lib/dates';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import type { FunctionReturnType } from 'convex/server';
@@ -31,15 +33,12 @@ function pieces(ids: Ids): Ids[] {
 
 const plural = (n: number) => `${n} ${n === 1 ? 'item' : 'items'}`;
 
-/** A time a person can read: just the time today, else the day too. */
+/** A time a person can read: just the time today ("14:05"), else the day too ("Mon, 14:05" or "Mon 8 Dec, 14:05"),
+ *  written the same on every machine (src/lib/dates.ts). */
 export function when(at: number, now = Date.now()): string {
-  const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(at);
+  const time = clock(at);
   if (new Date(at).toDateString() === new Date(now).toDateString()) return time;
-  const day = new Intl.DateTimeFormat(
-    undefined,
-    at - now < 6 * 24 * 3_600_000 ? { weekday: 'short' } : { weekday: 'short', day: 'numeric', month: 'short' },
-  ).format(at);
-  return `${day}, ${time}`;
+  return `${format(at, at - now < 6 * 24 * 3_600_000 ? 'EEE' : 'EEE d MMM')}, ${time}`;
 }
 
 /** How long ago, as a row's trailing cell shows it: "now", "5m", "3h", "2d", then the date ("3 Dec"). */

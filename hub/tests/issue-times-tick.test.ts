@@ -38,14 +38,14 @@ test('a time ages while the page stays open', async () => {
   expect(host.textContent).toBe('6 minutes ago');
 });
 
-test('a time written since the clock last ticked reads as now, not as ahead', async () => {
+test('a time written since the clock last ticked reads as just now, not as ahead', async () => {
   await act(() => root.render(createElement(Ago, { at: START - 60 * 60_000 })));
   await act(async () => {
     vi.advanceTimersByTime(90_000);
   });
   // The shared clock last ticked at START + 60 s; this row was written 30 s after that.
   await act(() => root.render(createElement(Ago, { at: Date.now() })));
-  expect(host.textContent).toBe('0 seconds ago');
+  expect(host.textContent).toBe('just now');
 });
 
 test.each([
