@@ -1086,7 +1086,8 @@ async fn what_a_message_says_of_its_files_is_made_again_from_the_stored_file() {
     let to = World::new("import-message-files-target");
     let report = import_into(&to, &to.owner, zip).unwrap();
     let new_ws = report["workspaceId"].as_str().unwrap().to_owned();
-    let message = rows_of(&to, &new_ws, Table::Messages).into_iter().find(|m| str_of(m, "body") == "see attached").unwrap();
+    let message =
+        rows_of(&to, &new_ws, Table::Messages).into_iter().find(|m| str_of(m, "body") == "see attached").unwrap();
     let carried = message["files"].as_array().unwrap().clone();
     assert_eq!(carried.len(), 2);
     let claims = rows_of(&to, &new_ws, Table::MessageMedia);
