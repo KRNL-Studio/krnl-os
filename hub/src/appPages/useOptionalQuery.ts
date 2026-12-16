@@ -29,15 +29,14 @@ export function useOptionalQuery<Args extends Record<string, unknown>, T>(
   const stable = useMemo(() => args, [key]);
   const missing = stable !== 'skip' && knownMissing(client, name);
   const skip = stable === 'skip' || missing;
-  // The error of the last answer that came while this hook was asking. One the client already held when the hook
-  // started may be from before the backend changed (a cutover), so only a heard one is remembered.
-  const heard = useRef<unknown>(null);
+  // A "not here" is remembered only when it comes while this hook is asking. One the client already held when the
+  // hook started may be from before the backend changed (a cutover), so it is shown but not remembered.
   const subscribe = useCallback(
     (changed: () => void) =>
       skip
         ? () => {}
         : client.subscribe(name, stable, () => {
-            heard.current = client.current(name, stable).error;
+            if (isMissingFunction(client.current(name, stable).error)) rememberMissing(client, name);
             changed();
           }),
     [client, name, stable, skip],
@@ -54,9 +53,7 @@ export function useOptionalQuery<Args extends Record<string, unknown>, T>(
   if (missing) return { status: 'missing' };
   if (!state) return { status: 'loading' };
   if (state.error) {
-    if (!isMissingFunction(state.error)) return { status: 'error', error: state.error };
-    if (heard.current === state.error) rememberMissing(client, name);
-    return { status: 'missing' };
+    return isMissingFunction(state.error) ? { status: 'missing' } : { status: 'error', error: state.error };
   }
   return state.loaded ? { status: 'ok', value: state.value as T } : { status: 'loading' };
 }

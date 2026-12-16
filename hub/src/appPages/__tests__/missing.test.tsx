@@ -18,7 +18,7 @@ function legacy() {
   });
   const backend = {
     asked,
-    next: notHere as (name: string) => Answer,
+    next: notHere,
     subscribe: (name: string, _args: unknown, changed: () => void) => {
       asked.push(name);
       queueMicrotask(() => {
