@@ -77,6 +77,9 @@ const UNCERTAIN =
 /** A resent write refused because the sign-in ran out: the first attempt may still have been saved. */
 const SIGNED_OUT_UNCERTAIN =
   'You were signed out before the server confirmed this change, so it may or may not have been saved. Sign in again and check before trying again.';
+/** While the home is not answering, how long to wait between tries: doubling from the first to the last. */
+const PROBE_FIRST_MS = 2_000;
+const PROBE_MAX_MS = 10_000;
 
 /** The answer for a call made to, or still waiting in, a client that was closed: it was never sent. */
 export const CLOSED = 'closed';
@@ -131,6 +134,11 @@ export class ConvexReactClient {
   private receipts = false;
   private hiddenAt = 0;
   private closed = false;
+  /** False once a query has given up because its home did not answer, until the home answers again. */
+  private answering = true;
+  private readonly answeringListeners = new Set<() => void>();
+  private probeTimer: ReturnType<typeof setTimeout> | null = null;
+  private probeDelay = PROBE_FIRST_MS;
   /** Aborted by `close()`: every request this client has on its way stops with it. */
   private readonly lifetime = new AbortController();
   private readonly closers = new Set<() => void>();
@@ -357,6 +365,8 @@ export class ConvexReactClient {
           body,
           ...(calls.some((c) => c.keepalive) ? { keepalive: true } : {}),
         });
+        // Any answer at all, even a refusal, means the home is there.
+        if (res.status < 500) this.answered();
         if (res.status === 401) {
           if (attempt < 1) continue;
           const message = lost && !resend ? SIGNED_OUT_UNCERTAIN : 'Unauthenticated';
@@ -375,10 +385,78 @@ export class ConvexReactClient {
         lost = true;
         const again = resend || (identified && this.receipts);
         if (!again) return failed(UNCERTAIN);
-        if (attempt >= 3) return failed(resend ? (e as Error).message || 'Network error' : UNCERTAIN);
+        if (attempt >= 3) {
+          // A query tried four times over about two seconds and its home never answered.
+          if (resend) this.unanswered();
+          return failed(resend ? (e as Error).message || 'Network error' : UNCERTAIN);
+        }
         await new Promise((r) => setTimeout(r, 300 * 2 ** attempt));
       }
     }
+  }
+
+  /* ------------------------------------------------------------ whether the home answers */
+
+  /** Whether the home answers. False after a query has given up on it (its server or the app on this computer
+   *  is down or still starting), until any request is answered again. The page stays as it was meanwhile. */
+  get isAnswering(): boolean {
+    return this.answering;
+  }
+
+  /** Run `fn` whenever `isAnswering` changes. Returns a function that stops it. */
+  onAnswering(fn: () => void): () => void {
+    this.answeringListeners.add(fn);
+    return () => this.answeringListeners.delete(fn);
+  }
+
+  /** Try the home again now, for a "Try again" button: every query shown is asked for again at once. */
+  retryNow() {
+    if (this.closed) return;
+    this.probeDelay = PROBE_FIRST_MS;
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    this.probeTimer = null;
+    this.refreshAll();
+    if (!this.answering) this.probeLater();
+  }
+
+  private setAnswering(answering: boolean) {
+    if (this.answering === answering || this.closed) return;
+    this.answering = answering;
+    for (const fn of [...this.answeringListeners]) fn();
+  }
+
+  private unanswered() {
+    if (this.closed) return;
+    const was = this.answering;
+    this.setAnswering(false);
+    if (was) {
+      this.probeDelay = PROBE_FIRST_MS;
+      this.probeLater();
+    }
+  }
+
+  private answered() {
+    if (this.answering || this.closed) return;
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    this.probeTimer = null;
+    this.setAnswering(true);
+    // Back again: what the page shows may have changed meanwhile, and queries waiting on a long retry
+    // pause should not keep it waiting. The realtime socket reconnects by itself.
+    this.refreshAll();
+  }
+
+  /** While the home does not answer, ask again for what is shown, with growing pauses: one request
+   *  carries every query, so this costs one request each time, however many queries the page has. */
+  private probeLater() {
+    if (this.probeTimer || this.closed) return;
+    const delay = this.probeDelay;
+    this.probeDelay = Math.min(PROBE_MAX_MS, this.probeDelay * 2);
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = null;
+      if (this.answering || this.closed) return;
+      this.refreshAll();
+      this.probeLater();
+    }, delay);
   }
 
   /* ------------------------------------------------------------ queries */
@@ -441,7 +519,8 @@ export class ConvexReactClient {
 
   /** After a connection failure, fetch again with growing pauses (1s up to 30s) while anything watches it. */
   private retryLater(e: Entry) {
-    if (e.retryTimer || this.closed) return;
+    // While the home is not answering, its probe asks for every query at once (probeLater).
+    if (e.retryTimer || this.closed || !this.answering) return;
     const delay = Math.min(30_000, 1_000 * 2 ** e.failures++);
     e.retryTimer = setTimeout(() => {
       e.retryTimer = null;
@@ -882,6 +961,9 @@ export class ConvexReactClient {
     this.entries.clear();
     this.overlays = [];
     for (const p of this.queue.splice(0)) p.resolve(unsent());
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    this.probeTimer = null;
+    this.answeringListeners.clear();
     this.fetchToken = null;
     this.onAuthChange = null;
     this.pass = null;
