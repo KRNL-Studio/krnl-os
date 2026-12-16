@@ -2585,3 +2585,19 @@ async fn the_old_host_sends_pages_to_the_new_one_and_answers_devices_itself() {
         );
     }
 }
+
+// TS: hub/convex/users.test.ts, "a WorkOS sign-in with no email keeps none, whatever email the browser offers"
+#[tokio::test]
+async fn a_hosted_sign_in_with_no_email_keeps_none_whatever_email_the_app_offers() {
+    let (_app_dir, app) = hosted_app("offered-email", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let bob = bearer(BOB);
+    let calls =
+        json!({ "calls": [{ "kind": "mutation", "path": "users:ensure", "args": { "email": "alice@example.com" } }] });
+    for _ in 0..2 {
+        let got = ask(&app, Method::POST, "/api/rpc", &[("authorization", bob.as_str())], calls.clone()).await;
+        assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+    }
+    let me = rpc(&app, &[("authorization", bob.as_str())], "query", "users:me").await;
+    assert_eq!(me.body["results"][0]["value"]["name"], "Bob", "{}", me.body);
+    assert!(me.body["results"][0]["value"].get("email").is_none(), "{}", me.body);
+}
