@@ -3,12 +3,11 @@
 //! the type a new column is given (`inferredProperty`). A file a person picks is parsed by the client.
 use std::collections::HashSet;
 
-use super::agent_api::args::string_to_number;
 use super::database_shared::{automatic, field, parse_cell, string};
-use super::js::{date_parse, js_slice, js_space, js_trim};
+use super::js::{date_parse, js_len, js_slice, js_space, js_trim};
 use serde_json::{json, Map, Value};
 
-// TS: hub/shared/databaseCsv.ts:57 (csvValues)
+// TS: hub/shared/databaseCsv.ts csvValues
 pub(super) fn csv_values(
     record: &[String],
     mapping: &[Option<&Value>],
@@ -21,7 +20,10 @@ pub(super) fn csv_values(
         if out.contains_key(id) {
             return Err("Map each property to one column.".into());
         }
-        let mut value = parse_cell(record.get(i).map(String::as_str).unwrap_or(""), p, &json!({}))?;
+        // TS: a phone value is stored as text, so the spaces round a cell are left out.
+        let cell = record.get(i).map(String::as_str).unwrap_or("");
+        let cell = if field(p, "type") == "phone" { js_trim(cell) } else { cell };
+        let mut value = parse_cell(cell, p, &json!({}))?;
         if field(p, "type") == "person" {
             if let Some(values) = value.as_array_mut() {
                 values.retain(|v| !js_trim(string(v)).is_empty());
@@ -125,26 +127,103 @@ fn iso_day(v: &str) -> bool {
         && (b.len() == 10 || (b[10] == b'T' && !v[11..].contains(['\n', '\r', '\u{2028}', '\u{2029}'])))
 }
 
-/// TS: hub/shared/databaseCsv.ts:50
+/// TS: hub/shared/databaseCsv.ts (inferredProperty's option colours)
 const OPTION_COLOURS: [&str; 4] = ["#3b82f6", "#22c55e", "#a855f7", "#f59e0b"];
 
-// TS: hub/shared/databaseCsv.ts:28 inferredProperty, as databaseSheets.ts calls it: never a title.
+/// TS: hub/shared/databaseCsv.ts NUMBER_CELL. Its comment there sets out the rule: a column is guessed as
+/// Number only when every value reads as one without losing anything (no `+`, no leading zero, no inner
+/// spaces, no exponent, commas only as grouping, at most 15 significant digits).
+static NUMBER_CELL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"^-?(?:([₹$]) ?)?([1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]?(?:,[0-9]{2})*,[0-9]{3}|0|[1-9][0-9]*)(\.[0-9]+)?(%)?$",
+    )
+    .expect("a valid pattern")
+});
+
+/// TS: hub/shared/databaseCsv.ts numberColumn: the Number settings a column is given, or `None` when it
+/// is not a Number column.
+fn number_column(values: &[&str]) -> Option<Value> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut currencies: Vec<&str> = Vec::new();
+    let mut percents = 0;
+    let mut cents = true;
+    for v in values {
+        let m = NUMBER_CELL.captures(v)?;
+        let fraction = m.get(3).map_or("", |f| f.as_str());
+        let digits: String = format!("{}{fraction}", &m[2]).chars().filter(char::is_ascii_digit).collect();
+        if digits.trim_start_matches('0').len() > if m.get(4).is_some() { 12 } else { 15 } {
+            return None;
+        }
+        if fraction.len() > 3 {
+            cents = false;
+        }
+        if let Some(c) = m.get(1) {
+            if !currencies.contains(&c.as_str()) {
+                currencies.push(c.as_str());
+            }
+        }
+        if m.get(4).is_some() {
+            percents += 1;
+        }
+    }
+    if currencies.len() > 1 || (percents > 0 && percents < values.len()) {
+        return None;
+    }
+    if percents > 0 {
+        return Some(json!({ "format": "percent" }));
+    }
+    Some(match currencies.first() {
+        Some(c) if cents && values.iter().all(|v| v.contains(c)) => json!({ "format": "currency", "currency": c }),
+        _ => json!({}),
+    })
+}
+
+/// TS: hub/shared/databaseCsv.ts phoneShaped: digits with an optional leading `+`, spaces, dashes or
+/// brackets, 7 to 15 digits, at most 30 characters.
+fn phone_shaped(v: &str) -> bool {
+    let b = v.as_bytes();
+    let digits = b.iter().filter(|c| c.is_ascii_digit()).count();
+    let body = b.strip_prefix(b"+").unwrap_or(b);
+    js_len(v) <= 30
+        && body.first().is_some_and(|c| c.is_ascii_digit() || *c == b'(')
+        && body.last().is_some_and(u8::is_ascii_digit)
+        && body.iter().all(|c| c.is_ascii_digit() || b" ()-".contains(c))
+        && (7..=15).contains(&digits)
+}
+
+/// TS: hub/shared/databaseCsv.ts phoneLike: phone shaped, with a `+`, a space, a bracket or two dashes.
+fn phone_like(v: &str) -> bool {
+    phone_shaped(v) && (v.contains(['+', ' ', '(', ')']) || v.matches('-').count() >= 2)
+}
+
+/// TS: hub/shared/databaseCsv.ts PHONE_NAME: a column whose name says it holds phone numbers.
+static PHONE_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)(^|[^a-z0-9_])(phone|mobile|tel|telephone|whatsapp)([^a-z0-9_]|$)")
+        .expect("a valid pattern")
+});
+
+// TS: hub/shared/databaseCsv.ts inferredProperty, as databaseSheets.ts calls it: never a title.
 pub(super) fn inferred_property(name: &str, cells: &[&str], id: &str) -> Value {
     let values: Vec<&str> = cells.iter().map(|v| js_trim(v)).filter(|v| !v.is_empty()).collect();
     let mut seen = HashSet::new();
     let unique: Vec<&str> = values.iter().copied().filter(|v| seen.insert(*v)).collect();
     let all = |test: &dyn Fn(&str) -> bool| !values.is_empty() && values.iter().all(|v| test(v));
+    let mut number = None;
     let ty = if all(&email_like) {
         "email"
     } else if all(&|v| ["true", "false", "yes", "no"].iter().any(|w| v.eq_ignore_ascii_case(w))) {
         "checkbox"
-    } else if all(&|v| {
-        let bare: String = v.chars().filter(|c| !matches!(c, '₹' | '$' | ',' | '%') && !js_space(*c)).collect();
-        string_to_number(&bare).is_finite()
-    }) {
+    } else if !values.is_empty() && PHONE_NAME.is_match(name) && values.iter().all(|v| phone_shaped(v)) {
+        "phone"
+    } else if let Some(settings) = number_column(&values) {
+        number = Some(settings);
         "number"
     } else if all(&|v| iso_day(v) && date_parse(v).is_finite()) {
         "date"
+    } else if all(&phone_like) {
+        "phone"
     } else if all(&|v| v.starts_with("http://") || v.starts_with("https://")) {
         "url"
     } else if unique.len() <= 20 && values.len() >= 5 && unique.len() as f64 <= values.len() as f64 / 2.0 {
@@ -153,6 +232,9 @@ pub(super) fn inferred_property(name: &str, cells: &[&str], id: &str) -> Value {
         "text"
     };
     let mut property = json!({ "id": id, "name": name, "type": ty });
+    if let Some(settings) = number.filter(|s| s.as_object().is_some_and(|o| !o.is_empty())) {
+        property["settings"] = settings;
+    }
     if ty == "select" {
         let options: Vec<Value> = unique
             .iter()
