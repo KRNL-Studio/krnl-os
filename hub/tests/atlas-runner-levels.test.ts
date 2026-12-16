@@ -221,7 +221,13 @@ function listedTools(level?: string) {
     { jsonrpc: '2.0', id: 1, method: 'tools/list' },
     { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'board_image', arguments: { id: 'b', path: '/etc/hostname' } } },
   ].map((m) => JSON.stringify(m)).join('\n') + '\n';
-  const r = spawnSync(process.execPath, ['-e', `const p = require('child_process').spawn(process.execPath, [${JSON.stringify(path.join(AGENT, 'atlas-mcp.mjs'))}], { stdio: ['pipe', 'inherit', 'inherit'] }); p.stdin.write(process.argv[1]); setTimeout(() => p.kill(), 1500);`, input], { env, encoding: 'utf8', timeout: 10_000 });
+  // The server is stopped once it has answered both, not after a fixed time: a slow start missed the 1.5 s
+  // that once allowed. Ten seconds is the most it gets.
+  const wrapper = `const p = require('child_process').spawn(process.execPath, [${JSON.stringify(path.join(AGENT, 'atlas-mcp.mjs'))}], { stdio: ['pipe', 'pipe', 'inherit'] });
+    let out = '';
+    p.stdout.on('data', (b) => { out += b; process.stdout.write(b); if (out.split('\\n').length > 2) p.kill(); });
+    p.stdin.write(process.argv[1]);`;
+  const r = spawnSync(process.execPath, ['-e', wrapper, input], { env, encoding: 'utf8', timeout: 10_000 });
   const replies = r.stdout.trim().split('\n').map((l) => JSON.parse(l) as { id: number; result: { tools?: { name: string }[]; content?: { text: string }[] } });
   return { names: replies.find((x) => x.id === 1)!.result.tools!.map((t) => t.name), call: replies.find((x) => x.id === 2)!.result.content![0].text };
 }

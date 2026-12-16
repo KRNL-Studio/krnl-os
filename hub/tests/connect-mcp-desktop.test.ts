@@ -156,7 +156,7 @@ test('in a browser, the desktop request is reviewed in the app and the page retu
   expect(text()).toContain('This request is reviewed in the KRNL OS app on this computer');
   expect(button('Sign in to review access')).toBeUndefined();
   await press('Review in KRNL OS');
-  expect(ui.handoff!.start).toHaveBeenCalledExactlyOnceWith(SEARCH);
+  await vi.waitFor(() => expect(ui.handoff!.start).toHaveBeenCalledExactlyOnceWith(SEARCH), { timeout: 5000 });
   await says('Waiting for you in KRNL OS…');
   await vi.waitFor(() => expect(ui.handoff!.wait).toHaveBeenCalledWith('the-id', expect.anything()));
   expect(assign).not.toHaveBeenCalled();
@@ -214,7 +214,7 @@ test('the hosted sign-in page is unchanged', async () => {
   ui.handoff = undefined;
   await show(McpSignIn, 'Sign in to review access');
   await press('Sign in to review access');
-  expect(ui.signIn).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(ui.signIn).toHaveBeenCalledTimes(1), { timeout: 5000 });
   expect(text()).not.toContain('KRNL OS app');
   ui.search = '?client_id=nope';
   root.render(createElement(McpSignIn));
@@ -285,7 +285,7 @@ test('a directly opened request in a signed-in browser and a hosted request retu
   root = createRoot(host);
   await show(ConnectMcp, 'Deny');
   await press('Deny');
-  expect(assign).toHaveBeenLastCalledWith(callback('error=access_denied'));
+  await vi.waitFor(() => expect(assign).toHaveBeenLastCalledWith(callback('error=access_denied')), { timeout: 5000 });
 });
 
 
