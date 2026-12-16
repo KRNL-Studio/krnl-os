@@ -938,13 +938,13 @@ impl Store {
         if self.writes_closed() {
             bail!(WRITES_CLOSED);
         }
-        // A write that panicked or failed to commit can leave its transaction open: end it first.
+        // Retry if the previous rollback failed.
         if !conn.is_autocommit() {
             conn.execute_batch("rollback").ok();
         }
         conn.execute_batch("begin immediate")?;
         // Declared before `w`, so it drops after the undo callbacks and before the writer is released.
-        let _unwinding = RollbackOnUnwind(&conn);
+        let _rollback = RollbackOpenTransaction(&conn);
         let w = Write {
             read: Read::new(&conn, self.record_legacy_ops),
             store: self,
@@ -973,9 +973,7 @@ impl Store {
         match ran {
             Ok(v) => {
                 let writes = w.writes.take();
-                // A commit that errs is taken as not made, and its undo runs: SQLite then rolls back
-                // or leaves the transaction for the next write to roll back. Only a WAL hook could
-                // fail after committing, and the store installs none.
+                // Only a WAL hook could fail after committing, and the store installs none.
                 conn.execute_batch("commit")?;
                 w.committed.set(true);
                 Ok((v, writes))
@@ -988,13 +986,13 @@ impl Store {
     }
 }
 
-/// Ends the transaction of a write that panics, so SQLite's write lock is not held until the next
-/// write. A checkpoint or another connection could otherwise find the database busy.
-struct RollbackOnUnwind<'a>(&'a Connection);
+/// A panic or failed commit can leave the transaction open. Release SQLite's write lock
+/// before a checkpoint or another connection needs it.
+struct RollbackOpenTransaction<'a>(&'a Connection);
 
-impl Drop for RollbackOnUnwind<'_> {
+impl Drop for RollbackOpenTransaction<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() && !self.0.is_autocommit() {
+        if !self.0.is_autocommit() {
             self.0.execute_batch("rollback").ok();
         }
     }
@@ -1623,6 +1621,34 @@ mod tests {
         assert!(r.is_err());
         let n: i64 = store.read(|r| Ok(r.conn().query_row("select count(*) from t", [], |row| row.get(0))?)).unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn a_failed_commit_releases_the_writer_before_the_next_write() {
+        let (_dir, path) = temp_db("failed-commit");
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        let other = connect(&path, &[1; 32]).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let undone = std::rc::Rc::new(std::cell::Cell::new(0));
+        let error = store
+            .write(|w| {
+                let calls = undone.clone();
+                w.on_rollback(move || calls.set(calls.get() + 1));
+                // The insert succeeds. Only the commit checks the missing parent.
+                w.conn()
+                    .execute_batch(
+                        "create table parent (id integer primary key);
+                         create table child (id references parent(id) deferrable initially deferred);
+                         insert into child values (1)",
+                    )
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY constraint failed"), "{error}");
+        assert_eq!(undone.get(), 1);
+        other.execute_batch("begin immediate; rollback").unwrap();
+        store.write(|_| Ok(())).unwrap();
     }
 
     #[test]
