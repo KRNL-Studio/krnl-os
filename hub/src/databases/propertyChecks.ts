@@ -20,6 +20,10 @@ export function nameProblem(draft: Property, properties: Property[]) {
   if (!draft.name.trim()) return 'Give the property a name.';
   const other = properties.find((p) => p.id !== draft.id && p.name.toLowerCase() === draft.name.toLowerCase());
   if (other) return `Another property is called “${other.name}”. Choose a different name.`;
+  // A new or changed name may not be another property's ID, which an agent could read as either.
+  const saved = properties.find((p) => p.id === draft.id);
+  const owner = saved?.name === draft.name ? undefined : properties.find((p) => p.id !== draft.id && p.id === draft.name);
+  if (owner) return `“${draft.name}” is the ID of the property ${owner.name}. Choose a different name.`;
   return undefined;
 }
 
@@ -29,6 +33,8 @@ export function formulaProblem(draft: Property, properties: Property[]) {
   if (!formula?.expression.trim()) return undefined;
   try {
     const names = formulaDependencies(parseFormula(formula.expression)).properties;
+    if (names.some((name) => name === draft.name || formula.bindings?.[name] === draft.id))
+      return 'A formula cannot use its own value.';
     const all = [...properties.filter((p) => p.id !== draft.id), draft];
     const missing = names.find((name) => !all.some((q) => q.name === name || q.id === formula.bindings?.[name]));
     return missing === undefined ? undefined : `No property is called “${missing}”.`;

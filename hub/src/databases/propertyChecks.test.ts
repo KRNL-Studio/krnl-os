@@ -27,6 +27,10 @@ test('a name is refused when empty or when another property has it in any case',
   expect(nameProblem({ id: 'x', name: 'POINTS', type: 'text' }, properties)).toContain('“Points”');
   // A property keeps its own name when edited.
   expect(nameProblem(properties[1], properties)).toBeUndefined();
+  // A new name may not be another property's ID, as the server refuses it.
+  expect(nameProblem({ id: 'x', name: 'title', type: 'text' }, properties)).toBe(
+    '“title” is the ID of the property Name. Choose a different name.',
+  );
 });
 
 test('a formula is refused when it does not parse or names a missing property', () => {
@@ -34,6 +38,7 @@ test('a formula is refused when it does not parse or names a missing property', 
   expect(formulaProblem(formula('prop("Points") * 2'), properties)).toBeUndefined();
   expect(formulaProblem(formula('prop("Nope") * 2'), properties)).toBe('No property is called “Nope”.');
   expect(formulaProblem(formula('prop("Points") *'), properties)).toBeTruthy();
+  expect(formulaProblem(formula('prop("Total") + 1'), properties)).toBe('A formula cannot use its own value.');
   // A name bound to a property's id still counts, as the server reads bindings.
   const bound = formula('prop("Old")');
   bound.settings!.formula!.bindings = { Old: 'p_points' };
