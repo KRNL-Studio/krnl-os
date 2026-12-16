@@ -7,10 +7,10 @@
  * `burnTrackerSampleData(today)` builds matching databases with six months of expenses dated relative
  * to `today`, so previews and tests always have a current month.
  *
- * Its widget is `burn-tracker@v3`'s (krnl-serve's ui_templates/burn_tracker_v3.json; `burn-tracker@v1`, the first
- * two-database layout, and v2, whose gauge showed a breach in the brand orange, stay as shipped, and v3 over
- * a v1 or v2 install upgrades it in place, keeping every id). The page differs from v3's in two ways v3 has not
- * caught up with: it binds no cash in the bank, and its description quotes no cap.
+ * This is `burn-tracker@v4` (krnl-serve's ui_templates/burn_tracker_v4.json; `burn-tracker@v1`, the first
+ * two-database layout, v2, whose gauge showed a breach in the brand orange, and v3, which bound an invented
+ * cash in the bank, stay as shipped, and v4 over any of them upgrades it in place, keeping every id and any
+ * cash a person set).
  * The three databases carry the columns packages/connectors writes and reads (runtime/sinks.ts): every row
  * a connector makes is keyed by `Sync key`, and `Decision`, `Owner` and `Hard cap` are people's alone. Their
  * names are the ones `resolveBindings()` binds by: Expenses, Fixed Subscriptions and Metered Infra.

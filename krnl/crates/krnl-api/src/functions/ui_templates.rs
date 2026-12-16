@@ -26,10 +26,13 @@
 //! conflict, and nothing is written. A widget still exactly as the earlier version shipped it takes the new
 //! version's markup; one a person has changed keeps theirs.
 //!
+//! A value a person set on a page (a widget's `value` binding) is kept the same way: the pages take the new
+//! version's specs, but a value that is no longer as the earlier version shipped it stays as the person set it.
+//!
 //! Built in: `burn-tracker@v1` (ui_templates/burn_tracker_v1.json, as first shipped), `burn-tracker@v2`
-//! (ui_templates/burn_tracker_v2.json, as shipped) and `burn-tracker@v3` (ui_templates/burn_tracker_v3.json,
-//! hub/src/components/intelligent-ui/templates/burnTracker.ts as JSON; the tests check its markup is still the
-//! hub's). `burn-tracker` alone is the latest.
+//! (ui_templates/burn_tracker_v2.json, as shipped), `burn-tracker@v3` (ui_templates/burn_tracker_v3.json, as
+//! shipped) and `burn-tracker@v4` (ui_templates/burn_tracker_v4.json, hub/src/components/intelligent-ui/templates/
+//! burnTracker.ts as JSON; the tests check its markup is still the hub's). `burn-tracker` alone is the latest.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -62,6 +65,10 @@ const BURN_TRACKER_V2: &str = include_str!("ui_templates/burn_tracker_v2.json");
 // v3: v2's databases and pages, with the hub's gauge, which shows a breach in red and not the brand orange. v2 is
 // byte for byte as shipped, like v1. Over a v1 or v2 install it upgrades that install in place (`upgrade`).
 const BURN_TRACKER_V3: &str = include_str!("ui_templates/burn_tracker_v3.json");
+// v4: v3 with no invented cash in the bank (v3 bound everyone's to 4200000) and a description that quotes no cap.
+// v3 is byte for byte as shipped. Over a v1, v2 or v3 install it upgrades that install in place (`upgrade`), and a
+// page whose cash a person set keeps it (`keep_set_values`).
+const BURN_TRACKER_V4: &str = include_str!("ui_templates/burn_tracker_v4.json");
 pub(crate) const MAX_DATABASES: usize = 16;
 pub(crate) const MAX_WIDGETS: usize = 16;
 pub(crate) const MAX_PAGES: usize = 8;
@@ -79,14 +86,15 @@ pub(crate) fn built_in(name: &str) -> Option<Value> {
     match name {
         "burn-tracker@v1" => Some(serde_json::from_str(BURN_TRACKER_V1).expect("the built-in template")),
         "burn-tracker@v2" => Some(serde_json::from_str(BURN_TRACKER_V2).expect("the built-in template")),
-        "burn-tracker@v3" | "burn-tracker" => {
-            Some(serde_json::from_str(BURN_TRACKER_V3).expect("the built-in template"))
+        "burn-tracker@v3" => Some(serde_json::from_str(BURN_TRACKER_V3).expect("the built-in template")),
+        "burn-tracker@v4" | "burn-tracker" => {
+            Some(serde_json::from_str(BURN_TRACKER_V4).expect("the built-in template"))
         }
         _ => None,
     }
 }
 
-pub(crate) const BUILT_IN: &[&str] = &["burn-tracker@v1", "burn-tracker@v2", "burn-tracker@v3"];
+pub(crate) const BUILT_IN: &[&str] = &["burn-tracker@v1", "burn-tracker@v2", "burn-tracker@v3", "burn-tracker@v4"];
 
 /// Whether a key is a built-in template's, at any version: no custom bundle may use one.
 fn reserved(key: &str) -> bool {
@@ -1952,6 +1960,9 @@ fn upgrade(
                 w.rematerialize_if_journaled_v2(Table::UiPages, id).map_err(AppError::Internal)?;
                 let page = page_for(ctx, w, me, id, Level::Edit)?;
                 let version = page["version"].as_f64().unwrap_or(1.0);
+                let mut spec = spec;
+                let shipped = earlier.as_ref().and_then(|b| b["pages"].get(i)).and_then(|p| p.get("spec"));
+                keep_set_values(&mut spec, &page["spec"], shipped);
                 update_page(ctx, w, me, id, version, PageChange { spec: Some(spec), ..PageChange::default() })?
             }
             None => make_page(ctx, w, me, a, install_name, key, first_slug, i, p, spec)?,
@@ -1986,6 +1997,60 @@ fn upgrade(
     let view = template_view(ctx, w, me, &record)?;
     Ok(json!({ "installed": true, "upgradedFrom": from_id, "template": template_id, "source": record["source"],
                "pages": view["pages"], "databases": view["databases"], "widgets": view["widgets"] }))
+}
+
+/// Every `value` binding of an embedded widget in a page spec, by the block's id and the binding's key.
+fn value_bindings(spec: &Value, out: &mut BTreeMap<(String, String), Value>) {
+    match spec {
+        Value::Object(o) => {
+            if o.get("type").and_then(Value::as_str) == Some("embedded_widget") {
+                let block = o.get("id").and_then(Value::as_str).unwrap_or_default();
+                for (key, b) in o.get("bindings").and_then(Value::as_object).into_iter().flatten() {
+                    if b.get("kind").and_then(Value::as_str) == Some("value") {
+                        let value = b.get("value").cloned().unwrap_or(Value::Null);
+                        out.insert((block.to_owned(), key.clone()), value);
+                    }
+                }
+            }
+            o.values().for_each(|v| value_bindings(v, out));
+        }
+        Value::Array(a) => a.iter().for_each(|v| value_bindings(v, out)),
+        _ => {}
+    }
+}
+
+/// An upgrade gives a page the new version's spec (`spec`), but a value a person set on it is theirs: each `value`
+/// binding the page has now (`current`) that is not as the earlier version shipped it (`shipped`) is kept. One still
+/// as shipped takes the new version's. So burn-tracker@v4 over v3 clears v3's invented cash in the bank (4200000),
+/// and a page whose person typed their own cash keeps it.
+fn keep_set_values(spec: &mut Value, current: &Value, shipped: Option<&Value>) {
+    let mut now = BTreeMap::new();
+    value_bindings(current, &mut now);
+    let mut was = BTreeMap::new();
+    if let Some(shipped) = shipped {
+        value_bindings(shipped, &mut was);
+    }
+    now.retain(|k, v| was.get(k) != Some(v));
+    set_values(spec, &now);
+}
+
+fn set_values(spec: &mut Value, keep: &BTreeMap<(String, String), Value>) {
+    match spec {
+        Value::Object(o) => {
+            if o.get("type").and_then(Value::as_str) == Some("embedded_widget") {
+                let block = o.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+                for (key, b) in o.get_mut("bindings").and_then(Value::as_object_mut).into_iter().flatten() {
+                    let Some(mine) = keep.get(&(block.clone(), key.clone())) else { continue };
+                    if let Some(b) = b.as_object_mut().filter(|b| b.get("kind").and_then(Value::as_str) == Some("value")) {
+                        b.insert("value".into(), mine.clone());
+                    }
+                }
+            }
+            o.values_mut().for_each(|v| set_values(v, keep));
+        }
+        Value::Array(a) => a.iter_mut().for_each(|v| set_values(v, keep)),
+        _ => {}
+    }
 }
 
 /// A widget an upgrade keeps takes the new version's markup (`htmlBundle`) when it still has exactly the markup
