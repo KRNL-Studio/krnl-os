@@ -2,7 +2,7 @@
 //
 // The identity has the shape Convex gave functions, so `users.tokenIdentifier`
 // ("<issuer>|<subject>") matches the rows made while Atlas ran on Convex.
-import { createRemoteJWKSet, jwtVerify, type JWTPayload } from 'jose';
+import { compactVerify, createRemoteJWKSet, decodeJwt, jwtVerify, type JWTPayload } from 'jose';
 import type { Identity } from './engine/runtime';
 
 const clientIds = () =>
@@ -70,4 +70,21 @@ export async function identify(req: Request): Promise<Identity | null> {
     }
   }
   throw Object.assign(new Error('Invalid or expired sign-in'), { status: 401, cause: lastError });
+}
+
+/** The WorkOS session an access token names, when WorkOS signed the token for one of our client ids, or null. An
+ *  expired token still names its session, so a tab left open past its token's life can still sign out. */
+export async function signedSessionId(token: string): Promise<string | null> {
+  for (const clientId of clientIds()) {
+    try {
+      await compactVerify(token, keysFor(clientId), { algorithms: ['RS256'] });
+    } catch {
+      continue;
+    }
+    const p = decodeJwt(token);
+    const aud = Array.isArray(p.aud) ? p.aud : [p.aud];
+    const ours = p.iss === `https://api.workos.com/user_management/${clientId}` || (p.iss === 'https://api.workos.com/' && aud.includes(clientId));
+    if (ours && typeof p.sid === 'string') return p.sid;
+  }
+  return null;
 }

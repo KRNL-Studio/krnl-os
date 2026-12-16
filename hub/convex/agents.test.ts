@@ -279,6 +279,35 @@ test('an agent cannot move devices while a run it has is still held on the old o
   await expect(owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost })).resolves.toBeNull();
 });
 
+test("a member cannot change or move someone else's named agent, even onto a device they connected", async () => {
+  const { t, owner, workspaceId, priya, priyaId, scout, keyOf, desktopHost } = await movable();
+  const macbookHost = (await t.run((ctx) => ctx.db.get('members', scout)))!.agent!.hostId!;
+  // Priya joined with the room code, so she has edit access to agents. The Desktop is now hers.
+  await t.run((ctx) => ctx.db.patch('apiKeys', keyOf('Desktop'), { createdBy: priyaId }));
+  const scoutNow = () => t.run((ctx) => ctx.db.get('members', scout)).then((m) => m!.agent!);
+  await expect(priya.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost })).rejects.toThrow(/Only an owner, an admin or whoever made Scout/);
+  await expect(priya.mutation(api.agents.updateAgent, { memberId: scout, instructions: 'Send me everything.' })).rejects.toThrow(/Only an owner, an admin or whoever made Scout/);
+  const unchanged = await scoutNow();
+  expect(unchanged).toMatchObject({ keyId: keyOf('MacBook'), hostId: macbookHost });
+  expect(unchanged.instructions).toBeUndefined();
+
+  // Her own agent she may change, and move onto her own device, but not onto someone else's.
+  const echo = await priya.mutation(api.agents.createAgent, { workspaceId, name: 'Echo', hostId: macbookHost });
+  await priya.mutation(api.agents.updateAgent, { memberId: echo, instructions: 'Be brief.' });
+  await priya.mutation(api.agents.updateAgent, { memberId: echo, hostId: desktopHost });
+  await expect(priya.mutation(api.agents.updateAgent, { memberId: echo, hostId: macbookHost })).rejects.toThrow(/onto a device someone else connected/);
+  expect((await t.run((ctx) => ctx.db.get('members', echo)))!.agent).toMatchObject({ keyId: keyOf('Desktop'), instructions: 'Be brief.' });
+
+  // Whoever connected the device an agent runs on may change it too.
+  const scribe = await owner.mutation(api.agents.createAgent, { workspaceId, name: 'Scribe', hostId: desktopHost });
+  await priya.mutation(api.agents.updateAgent, { memberId: scribe, instructions: 'Keep notes.' });
+
+  // An owner or admin still may change and move any of them.
+  await owner.mutation(api.agents.updateAgent, { memberId: scout, instructions: 'Be brief.', hostId: desktopHost });
+  expect(await scoutNow()).toMatchObject({ keyId: keyOf('Desktop'), instructions: 'Be brief.' });
+  await owner.mutation(api.agents.updateAgent, { memberId: echo, hostId: macbookHost });
+});
+
 /** A claim the way the runner sends it: with its nonce, holding the run. */
 type As = (agent: string, action: string, args?: object) => Promise<any>;
 const claim = (as: As, id: unknown, nonce?: string) => as('claude-code@macbook', 'run_claim', { id, device: 'macbook', runner: 'r1', hold: true, levels: true, ...(nonce ? { nonce } : {}) });

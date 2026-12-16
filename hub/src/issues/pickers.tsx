@@ -21,9 +21,13 @@ import { rowAction } from '@/lib/labels';
 import { Button } from '@/components/ui/button';
 
 /** A ghost trigger (spec 3.8): 28 px, text-1 value, the hover and open fills. Compact is a 24 px square for a row. */
-const trigger =
+export const trigger =
   'inline-flex h-7 min-w-0 items-center gap-2 rounded-md px-2 text-sm text-foreground transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:duration-0 disabled:pointer-events-none aria-expanded:bg-fill-selected';
 const compactTrigger = 'size-6 justify-center gap-0 px-0';
+/** A property chip in New issue (spec 7): a FilterChip's face (3.6), 24 px, radius 6, a 1px strong edge, 12 px words,
+ *  14 px icons. Every chip in the row takes it, so none stands larger or paler than the rest. */
+export const chipTrigger =
+  'inline-flex h-6 min-w-0 items-center gap-1.5 rounded-md border border-border-strong px-2 text-xs font-normal text-foreground transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:duration-0 disabled:pointer-events-none aria-expanded:bg-fill-selected [&_svg]:shrink-0';
 
 /** `row` names the issue when the picker repeats down a list: "Status: Todo. Change status: LAU-1 Write the checklist". */
 export function StatusPicker({
@@ -31,19 +35,27 @@ export function StatusPicker({
   onChange,
   disabled,
   compact,
+  chip,
   row,
+  open,
+  onOpenChange,
 }: {
   value: Status;
   onChange: (s: Status) => void;
   disabled?: boolean;
   compact?: boolean;
+  /** The New issue dialog's chip face. */
+  chip?: boolean;
   row?: string;
+  /** Opened from outside too: a list row's S or P key (IssuesPage). */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
   return (
-    <DropdownMenu>
+    <DropdownMenu open={open} onOpenChange={onOpenChange}>
       <DropdownMenuTrigger
         disabled={disabled}
-        className={cn(trigger, compact && compactTrigger)}
+        className={cn(chip ? chipTrigger : trigger, compact && compactTrigger)}
         aria-label={rowAction(`Status: ${STATUS[value].label}. Change status`, row)}
       >
         <StatusIcon status={value} />
@@ -66,24 +78,32 @@ export function PriorityPicker({
   onChange,
   disabled,
   compact,
+  chip,
   row,
+  open,
+  onOpenChange,
 }: {
   value: number;
   onChange: (p: number) => void;
   disabled?: boolean;
   compact?: boolean;
+  /** The New issue dialog's chip face. */
+  chip?: boolean;
   row?: string;
+  /** Opened from outside too: a list row's S or P key (IssuesPage). */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const level = priorityOf(value);
   return (
-    <DropdownMenu>
+    <DropdownMenu open={open} onOpenChange={onOpenChange}>
       <DropdownMenuTrigger
         disabled={disabled}
-        className={cn(trigger, compact && compactTrigger)}
+        className={cn(chip ? chipTrigger : trigger, compact && compactTrigger)}
         aria-label={rowAction(`Priority: ${PRIORITIES[level].label}. Change priority`, row)}
       >
         <PriorityIcon priority={level} />
-        {!compact && <span>{PRIORITIES[level].label}</span>}
+        {!compact && <span className={cn(chip && !level && 'text-muted-foreground')}>{PRIORITIES[level].label}</span>}
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" width="sm">
         {PRIORITIES.map((p) => (
@@ -104,6 +124,7 @@ export function AssigneePicker({
   onChange,
   disabled,
   compact,
+  chip,
   projectId,
   folderId,
   row,
@@ -117,6 +138,8 @@ export function AssigneePicker({
   onChange: (id: Id<'members'> | null) => void;
   disabled?: boolean;
   compact?: boolean;
+  /** The New issue dialog's chip face. */
+  chip?: boolean;
   /** Where the issue is filed: only people and agents who can see it there are offered. */
   projectId?: Id<'projects'>;
   folderId?: Id<'folders'>;
@@ -152,16 +175,21 @@ export function AssigneePicker({
         ) : (
           <DropdownMenuTrigger
             disabled={disabled}
-            className={cn(trigger, 'max-w-48', compact && compactTrigger)}
+            className={cn(chip ? chipTrigger : trigger, chip ? 'max-w-40' : 'max-w-48', compact && compactTrigger)}
             aria-label={rowAction(
               value ? `Assigned to ${value.name}. Change assignee` : 'Unassigned. Assign someone',
               row,
             )}
           >
             {value ? (
-              <Avatar name={value.name} url={value.avatarUrl} agent={value.kind === 'agent'} size="sm" />
+              <Avatar
+                name={value.name}
+                url={value.avatarUrl}
+                agent={value.kind === 'agent'}
+                size={chip ? 'xs' : 'sm'}
+              />
             ) : (
-              <UserRound className="size-4 text-faint-foreground" />
+              <UserRound className={cn('text-faint-foreground', chip ? 'size-3.5' : 'size-4')} />
             )}
             {!compact && (
               <span className={cn('truncate', !value && 'text-muted-foreground')}>{value?.name ?? 'Unassigned'}</span>

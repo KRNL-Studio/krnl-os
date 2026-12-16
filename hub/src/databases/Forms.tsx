@@ -47,6 +47,8 @@ export function Forms({
   returnFocus?: () => HTMLElement | null;
 }) {
   const [localOpen, setLocalOpen] = useState(false);
+  // A Local home serves a form only on this computer unless the core publishes it, so its links are not public.
+  const local = useLocality() === 'local';
   const open = controlledOpen ?? localOpen;
   const setOpen = onOpenChange ?? setLocalOpen;
   const [selected, setSelected] = useState<Id<'databaseForms'> | 'new'>('new');
@@ -63,7 +65,9 @@ export function Forms({
         <SheetContent finalFocus={returnFocus} className="w-full! max-w-2xl! overflow-y-auto">
           <SheetHeader>
             <SheetTitle>Forms</SheetTitle>
-            <SheetDescription>Collect responses as rows. Public links start off.</SheetDescription>
+            <SheetDescription>
+              Collect responses as rows. {local ? 'Links start off.' : 'Public links start off.'}
+            </SheetDescription>
           </SheetHeader>
           <div className="p-5 space-y-4 db-controls">
             <OptionSelect
@@ -171,18 +175,20 @@ export function FormBuilder({
                       />
                       Required
                     </label>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={i === 0}
-                      onClick={() => {
-                        const next = [...fields];
-                        [next[i - 1], next[i]] = [next[i], next[i - 1]];
-                        setFields(next);
-                      }}
-                    >
-                      Move up
-                    </Button>
+                    {/* The first question has nowhere to move up to, so it offers no Move up. */}
+                    {i > 0 && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          const next = [...fields];
+                          [next[i - 1], next[i]] = [next[i], next[i - 1]];
+                          setFields(next);
+                        }}
+                      >
+                        Move up
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="ghost"
@@ -218,18 +224,24 @@ export function FormBuilder({
           ]}
         />
       </fieldset>
-      <fieldset className="space-y-3">
-        <legend className="mb-2 text-sm font-medium">Hidden defaults</legend>
+      <fieldset className="space-y-2">
+        <legend className="mb-1 text-sm font-medium">Hidden defaults</legend>
+        <p className="text-xs text-muted-foreground">
+          Every response gets these values. Leave one empty to set nothing.
+        </p>
         {database.properties
           .filter((p) => !automatic(p.type) && p.type !== 'files' && !fields.some((f) => f.propertyId === p.id))
           .map((p) => (
-            <div className="flex gap-3 items-center" key={p.id}>
-              <span className="w-28 shrink-0 text-sm text-muted-foreground">{p.name}</span>
-              <div className="db-property-value flex min-w-0 flex-1 items-center rounded-md px-2">
+            <div className="flex items-center gap-3" key={p.id}>
+              <span className="w-28 shrink-0 text-sm break-words text-muted-foreground">{p.name}</span>
+              {/* A field's frame, so an empty default reads as a value to fill in and not as a line of text. */}
+              <div className="db-form-default">
                 <Cell
                   property={p}
                   value={defaults[p.id]}
                   editable
+                  // As on a row page: a click on the value starts editing it, as a field in a form does.
+                  wrap
                   members={cellMembers(members)}
                   commit={(v) => {
                     const next = { ...defaults };
@@ -273,7 +285,8 @@ export function FormBuilder({
           onChange={(e) => setDailyLimit(e.target.value)}
         />
         <p id="form-daily-limit-help" className="text-sm text-muted-foreground">
-          The public link stops taking answers once it has this many in a day. The count starts again every 24 hours.
+          The {reachable ? 'public link' : 'link'} stops taking answers once it has this many in a day. The count starts
+          again every 24 hours.
         </p>
       </div>
       <Button
@@ -337,7 +350,7 @@ export function FormBuilder({
       <ConfirmDialog
         open={confirm === 'regenerate'}
         onOpenChange={(open) => !open && setConfirm(null)}
-        title="Regenerate the public link?"
+        title={reachable ? 'Regenerate the public link?' : 'Regenerate the link?'}
         description="The current link stops working right away. Anyone who has it will need the new one."
         confirmLabel="Regenerate link"
         destructive
@@ -351,7 +364,7 @@ export function FormBuilder({
         open={confirm === 'delete'}
         onOpenChange={(open) => !open && setConfirm(null)}
         title="Delete this form?"
-        description="The public link stops working and the form's responses are no longer collected here. Rows already added stay in the database."
+        description={`The ${reachable ? 'public link' : 'link'} stops working and the form's responses are no longer collected here. Rows already added stay in the database.`}
         confirmLabel="Delete form"
         destructive
         onConfirm={() =>

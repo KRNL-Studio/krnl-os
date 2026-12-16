@@ -654,6 +654,16 @@ rises above a box marked `data-toast-clear` (a composer, a dialog's or sheet's f
   emits); a bad shape renders Not found without a call. (2) A `null` result renders Not found. (3) An error
   whose message contains `ArgumentValidationError` (krnl says so; legacy dev does) renders Not found.
   (4) Anything else goes to the error panel. krnl gains side-by-side cases for an unknown and a malformed id.
+- **Databases and their rows** follow the contract with three additions (`databases/missing.tsx`).
+  (a) The id check also reads which table the id was made for (`lib/ids.ts isIdOf`, as both backends' argument
+  check reads it), so a cut-off link, or the id of a row in place of a database (or the reverse), is Not found
+  without a call. (b) Both backends answer a read of a database that is deleted or unknown with the error code
+  `not_found`, not `null`, so that code renders Not found; any other error still goes to the error panel.
+  (c) A row page whose database is there but whose row is not (deleted, of another database, or a bad row id)
+  is the row's Not found. A database: trail Knowledge + "Not found", line "This database does not exist or was
+  deleted", action "Go to Knowledge". A row: trail Knowledge, the database's name + "Not found", line "This row
+  does not exist or was deleted", action "Go to" the database's name. In a project the trail starts with the
+  project. The row's side peek keeps its short line, "Row unavailable", with the way back to the database.
 - **Error panel** (`PanelBoundary`): header stays; line "This page could not load", a 12 mono text-3 line with
   the short code if any, ghost "Try again" and "Copy details". Raw "Server Error" never shows. Offline: "You
   are offline. Changes will sync when you reconnect." as a 32 px bar at the top of the panel, text-2 on

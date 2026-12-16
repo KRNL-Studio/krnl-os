@@ -66,10 +66,24 @@ export function useRowMenuItems(databaseId: Id<'databases'>): (row: DatabaseRow)
     (row: DatabaseRow) => {
       const rowId = row._id as Id<'databaseRows'>;
       const run = (fn: () => Promise<unknown>) => () => void fn().catch((e: unknown) => toast.error(errorText(e)));
-      const archiveWith = (all: boolean) => run(() => archive({ databaseId, edits: [{ rowId, values: {}, archived: true, archiveChildren: all }] }));
+      const archiveWith = (all: boolean) =>
+        run(() => archive({ databaseId, edits: [{ rowId, values: {}, archived: true, archiveChildren: all }] }));
       return [
-        { id: 'add', label: 'Add sub-item', disabled: (row.ancestors?.length ?? 0) >= 4, onSelect: run(() => add({ databaseId, rowId })) },
-        ...(row.parentId ? [{ id: 'top', label: 'Move to top level', onSelect: run(() => parent({ databaseId, rowId, parentId: null })) }] : []),
+        {
+          id: 'add',
+          label: 'Add sub-item',
+          disabled: (row.ancestors?.length ?? 0) >= 4,
+          onSelect: run(() => add({ databaseId, rowId })),
+        },
+        ...(row.parentId
+          ? [
+              {
+                id: 'top',
+                label: 'Move to top level',
+                onSelect: run(() => parent({ databaseId, rowId, parentId: null })),
+              },
+            ]
+          : []),
         {
           id: 'archive',
           label: 'Archive',
@@ -84,7 +98,16 @@ export function useRowMenuItems(databaseId: Id<'databases'>): (row: DatabaseRow)
   );
 }
 
-export function RowMenu({ databaseId, row }: { databaseId: Id<'databases'>; row: DatabaseRow }) {
+export function RowMenu({
+  databaseId,
+  row,
+  onArchived,
+}: {
+  databaseId: Id<'databases'>;
+  row: DatabaseRow;
+  /** After the row is archived. The row's own page leaves for the database, as the row is no longer there. */
+  onArchived?: () => void;
+}) {
   const add = useMutation(api.databaseSubitems.add);
   const parent = useMutation(api.databaseSubitems.setParent);
   const archive = useMutation(api.databases.rowsUpdate);
@@ -108,7 +131,11 @@ export function RowMenu({ databaseId, row }: { databaseId: Id<'databases'>; row:
       }}
     >
       <Hint label="Row actions">
-        <DropdownMenuTrigger data-row-actions render={<Button size="icon-sm" variant="ghost" />} aria-label="Row actions">
+        <DropdownMenuTrigger
+          data-row-actions
+          render={<Button size="icon-sm" variant="ghost" />}
+          aria-label="Row actions"
+        >
           <MoreHorizontal />
         </DropdownMenuTrigger>
       </Hint>
@@ -137,14 +164,15 @@ export function RowMenu({ databaseId, row }: { databaseId: Id<'databases'>; row:
               <DropdownMenuItem
                 key={String(all)}
                 onClick={() =>
-                  void run(() =>
-                    archive({
+                  void run(async () => {
+                    await archive({
                       databaseId,
                       edits: [
                         { rowId: row._id as Id<'databaseRows'>, values: {}, archived: true, archiveChildren: all },
                       ],
-                    }),
-                  )
+                    });
+                    onArchived?.();
+                  })
                 }
               >
                 {all ? 'Archive with sub-items' : 'Keep sub-items'}

@@ -25,7 +25,8 @@ badge. Nothing is deleted.
 - `inbox-item` opens the message, issue, page or run an item points to. A mention in a page opens it at
   the block that names you (`?block=<id>`); `doc-mentions.mjs` in `knowledge.md` drives it.
 - `no-one-asked` a question that mentions nobody who can see it reaches no inbox, and its chip in chat
-  says "No one asked" instead of "Needs a reply".
+  says "No one mentioned" (or "No one can answer" when the people it mentions cannot see the channel)
+  instead of "Needs a reply". The box says "No one mentioned" before it is sent.
 
 ## How to get to it (user POV)
 
@@ -41,7 +42,7 @@ Preconditions: `doctor` is healthy; route `inbox`.
   asks them a question, asks one that mentions nobody, and assigns them an issue; a form Verify Owner
   publishes and watches gets three responses. It checks the server's rows and badge, then in the browser:
   the groups, a group's Mark done and Undo, snooze and Bring back now, Older, Mark all as done with its
-  count and Undo, and the "No one asked" chip in chat. It starts and ends by moving the open list to Done,
+  count and Undo, and the "No one mentioned" chip in chat. It starts and ends by moving the open list to Done,
   so it can run again on the same `up`.
 - **Ticking rows.** `run ../.claude/skills/verify/journeys/inbox-select.mjs` (and with `--phone`). The same second
   person mentions Verify Owner three times, asks a question and assigns an issue. It ticks the group and marks
