@@ -151,7 +151,7 @@ fn claimable(w: &Write, me: &Doc, storage_id: &str) -> AppResult<Doc> {
 }
 
 /// What a message keeps of a file it carries, and what an issue's list shows of one.
-fn summary(storage_id: &str, name: &str, meta: &Doc) -> Value {
+pub(crate) fn summary(storage_id: &str, name: &str, meta: &Doc) -> Value {
     json!({
         "storageId": storage_id,
         "name": name,

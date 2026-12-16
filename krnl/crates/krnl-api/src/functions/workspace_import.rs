@@ -17,9 +17,10 @@
 //! - Pages come in with their Markdown and revision history, and the editor's copy of each is made
 //!   from its blocks or Markdown. Attached files are stored again, counted against the workspace's
 //!   storage: those of issues, pages and boards (their media rows), and those on chat messages, each
-//!   claimed by its message again (`messageMedia`) as sending it claimed it. A file on a message that is
-//!   not in the export, or is larger than an attachment may be, is taken off the message and counted in
-//!   the report.
+//!   claimed by its message again (`messageMedia`) as sending it claimed it. What the message and its claim
+//!   say of each file (its name, size and type) is made again from the file as it was stored, as sending
+//!   makes it, never taken from the export. A file on a message that is not in the export, or is larger
+//!   than an attachment may be, is taken off the message and counted in the report (`messageFiles`).
 //! - Rows keep their creation times.
 //!
 //! What stays out, and is reported: secrets and anything that lets someone or something in (device and
@@ -46,7 +47,8 @@ use krnl_store::{Doc, Write};
 use regex::Regex;
 use serde_json::{json, Value};
 
-use super::{export_map, fields, str_of, workspaces};
+use super::files_access::attachment_name;
+use super::{attached_files, export_map, fields, str_of, workspaces};
 use crate::access::require_user;
 use crate::rpc::Ctx;
 use crate::storage::{self, ATTACHMENT_MAX_BYTES};
@@ -706,14 +708,16 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
                 // `remap` took the stored id off each file whose bytes did not come in.
                 files.retain(|f| f.get("storageId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
                 message_files_missing += (before - files.len()) as u64;
+                // Each file as sending it makes one (`attached_files::attach_to_message`): its name made safe, and
+                // its size and type from the file as stored here. Nothing else the export's object holds.
+                for f in files.iter_mut() {
+                    let storage_id = str_of(f.as_object().unwrap_or(&Doc::new()), "storageId").to_owned();
+                    let meta = w.get(Table::Storage, &storage_id)?.unwrap_or_default();
+                    let name = attachment_name(f.get("name").and_then(Value::as_str).unwrap_or_default());
+                    *f = attached_files::summary(&storage_id, &name, &meta);
+                }
                 for f in files.iter() {
-                    // The file's own fields, as `attached_files` claims one: nothing else the export's object holds.
-                    let mut claim = Doc::new();
-                    for key in ["storageId", "name", "size", "contentType"] {
-                        if let Some(v) = f.get(key) {
-                            claim.insert(key.into(), v.clone());
-                        }
-                    }
+                    let mut claim = fields(f.clone());
                     claim.extend(fields(json!({
                         "workspaceId": ws,
                         "channelId": channel,
@@ -741,7 +745,8 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
         *report.imported.entry(table.to_owned()).or_default() += 1;
     }
 
-    report.leave_out("messageMedia", message_files_missing, MESSAGE_FILE_MISSING);
+    // Not named after the claims' table: the report's keys that are tables count that table's rows.
+    report.leave_out("messageFiles", message_files_missing, MESSAGE_FILE_MISSING);
     let left_out: Vec<Value> = report
         .left_out
         .iter()

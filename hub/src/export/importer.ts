@@ -162,7 +162,8 @@ const LEFT_OUT_LABELS: Record<string, string> = {
   boards: 'Boards',
   boardMedia: 'Board attachments',
   messages: 'Messages',
-  messageMedia: 'Chat attachments',
+  // Not a table: the files on chat messages that were not in the export (krnl-api workspace_import.rs).
+  messageFiles: 'Chat attachments',
 };
 
 export function leftOutLabel(table: string) {
