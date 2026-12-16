@@ -2,10 +2,11 @@
 // A link to a database that was deleted, or never was, shows Not found (spec 3.18). Both backends answer
 // databases:open and databases:get for it with a not_found error, which used to reach the page's error panel.
 // A row's page is the same: a row of a deleted database, a cut-off row link and a deleted row each showed a panel
-// of their own ("Try again", which always failed; "Go to Inbox"; "Row unavailable").
+// of their own ("Try again", which always failed; "Go to Inbox"; "Row unavailable"). A page still waiting for its
+// answer shows its skeleton, and a row archived from its own page goes back to the database.
 import { act, Component, createElement, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { MemoryRouter, Route, Routes } from 'react-router';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { ConvexError } from 'convex/values';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
@@ -16,6 +17,7 @@ const answer = vi.hoisted(() => ({
   error: null as unknown,
   values: {} as Record<string, unknown>,
   asked: [] as string[],
+  mutated: [] as [string, unknown][],
 }));
 vi.mock('../src/backend/react', async () => {
   const { getFunctionName } = await import('convex/server');
@@ -25,10 +27,17 @@ vi.mock('../src/backend/react', async () => {
       if (answer.error) throw answer.error;
       return args === 'skip' ? undefined : answer.values[getFunctionName(query)];
     },
-    // A row's page sets an optimistic update on its edit.
-    useMutation: () => Object.assign(vi.fn(), { withOptimisticUpdate: () => vi.fn() }),
+    // A row's page sets an optimistic update on its edit. Each call is kept, by the mutation's name.
+    useMutation: (mutation: Parameters<typeof getFunctionName>[0]) => {
+      const call = vi.fn(async (args: unknown) => {
+        answer.mutated.push([getFunctionName(mutation), args]);
+        return {};
+      });
+      return Object.assign(call, { withOptimisticUpdate: () => call });
+    },
     useAction: () => vi.fn(),
-    useConvex: () => ({ query: vi.fn(), retryFailed: vi.fn() }),
+    // A row's page reads the first view's rows for its previous and next.
+    useConvex: () => ({ query: vi.fn(async () => ({ rows: [], cursor: null })), retryFailed: vi.fn() }),
   };
 });
 vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
@@ -67,6 +76,8 @@ beforeEach(() => {
   answer.error = null;
   answer.values = {};
   answer.asked = [];
+  answer.mutated = [];
+  where.path = '';
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
 });
@@ -78,12 +89,20 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+/** Where the router is, read after each render. */
+const where = { path: '' };
+function Where() {
+  where.path = useLocation().pathname;
+  return null;
+}
+
 async function open(databaseId: string, rowId?: string) {
   await act(async () =>
     root.render(
       createElement(
         MemoryRouter,
         { initialEntries: [`/w/w1/databases/${databaseId}${rowId === undefined ? '' : `/rows/${rowId}`}`] },
+        createElement(Where),
         createElement(
           WorkspaceContext,
           { value: workspace },
@@ -183,4 +202,41 @@ test('a row that was deleted from a live database is Not found, with the way bac
   expect(document.body.textContent).toContain('This row does not exist or was deleted');
   expect(document.body.textContent).not.toContain('Row unavailable');
   expect(back(`/w/w1/databases/${databaseId}`)).toContain('Go to Leads');
+});
+
+// Until the backend answers, a query is undefined: that is a page loading, never a missing one.
+test.each([
+  ['a database page', false, false],
+  ['a row page whose database has not answered', true, false],
+  ['a row page whose row has not answered', true, true],
+])('%s that is still waiting shows its skeleton, not Not found', async (_, isRow, databaseAnswered) => {
+  const databaseId = newId(10110);
+  if (databaseAnswered) answer.values = { 'databases:get': leads(databaseId) };
+  await open(databaseId, isRow ? newId(10111) : undefined);
+  expect(document.querySelector('[data-slot="skeleton"], [data-slot="page-skeleton"]')).toBeTruthy();
+  expect(document.body.textContent).not.toContain('does not exist');
+});
+
+// Archive on a row's own page used to leave the person there, on "This row does not exist or was deleted".
+test('archiving a row from its own page goes to the database', async () => {
+  const databaseId = newId(10110);
+  const rowId = newId(10111);
+  const row = { _id: rowId, databaseId, workspaceId: 'w1', values: { title: 'Acme' }, pageId: 'page1', archived: false };
+  answer.values = { 'databases:get': leads(databaseId), 'databases:row': row };
+  await open(databaseId, rowId);
+  const click = async (element: Element | null | undefined) => {
+    expect(element).toBeTruthy();
+    await act(async () => (element as HTMLElement).click());
+  };
+  const item = (text: string) =>
+    [...document.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent?.trim() === text);
+  await click(document.querySelector('[aria-label="Row actions"]'));
+  await click(item('Archive…'));
+  expect(where.path).toBe(`/w/w1/databases/${databaseId}/rows/${rowId}`);
+  await click(item('Keep sub-items'));
+  expect(answer.mutated).toContainEqual([
+    'databases:rowsUpdate',
+    { databaseId, edits: [{ rowId, values: {}, archived: true, archiveChildren: false }] },
+  ]);
+  expect(where.path).toBe(`/w/w1/databases/${databaseId}`);
 });

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
-import { Link, useParams } from 'react-router';
+import { Link, useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
 import { ChevronDown, ChevronRight, ChevronUp, History, Maximize2, Pin, PinOff, X } from 'lucide-react';
@@ -212,6 +212,7 @@ export function RowContent({
   const { remember } = useLastDatabaseChange(databaseId, w.me._id);
   const place = `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}`;
   const base = `${place}/databases/${databaseId}`;
+  const navigate = useNavigate();
   // Edits to this row run one at a time, so an older change can't land after a newer one (DB-4).
   // The first edit still applies at once; only a second edit made while one is pending waits for it.
   const pending = useRef(0);
@@ -426,7 +427,8 @@ export function RowContent({
         actions={
           <>
             {stepper}
-            {data.canEdit && <RowMenu databaseId={databaseId} row={row} />}
+            {/* An archived row is gone from its page, so go to the database rather than show the row's Not found. */}
+            {data.canEdit && <RowMenu databaseId={databaseId} row={row} onArchived={() => void navigate(base)} />}
           </>
         }
       />

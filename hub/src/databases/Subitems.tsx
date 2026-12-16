@@ -84,7 +84,16 @@ export function useRowMenuItems(databaseId: Id<'databases'>): (row: DatabaseRow)
   );
 }
 
-export function RowMenu({ databaseId, row }: { databaseId: Id<'databases'>; row: DatabaseRow }) {
+export function RowMenu({
+  databaseId,
+  row,
+  onArchived,
+}: {
+  databaseId: Id<'databases'>;
+  row: DatabaseRow;
+  /** After the row is archived. The row's own page leaves for the database, as the row is no longer there. */
+  onArchived?: () => void;
+}) {
   const add = useMutation(api.databaseSubitems.add);
   const parent = useMutation(api.databaseSubitems.setParent);
   const archive = useMutation(api.databases.rowsUpdate);
@@ -137,14 +146,15 @@ export function RowMenu({ databaseId, row }: { databaseId: Id<'databases'>; row:
               <DropdownMenuItem
                 key={String(all)}
                 onClick={() =>
-                  void run(() =>
-                    archive({
+                  void run(async () => {
+                    await archive({
                       databaseId,
                       edits: [
                         { rowId: row._id as Id<'databaseRows'>, values: {}, archived: true, archiveChildren: all },
                       ],
-                    }),
-                  )
+                    });
+                    onArchived?.();
+                  })
                 }
               >
                 {all ? 'Archive with sub-items' : 'Keep sub-items'}
