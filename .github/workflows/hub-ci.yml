@@ -157,8 +157,8 @@ jobs:
         working-directory: .
         run: bash .github/ci/user-scopes.sh
       - run: npx vitest run --project=app
-      # The main screens end to end in Chromium (tests/screens), on this same VM so they add no Boat
-      # start: about five more minutes of this job, for Postgres, the browser, the build and the tests.
+      # The main screens end to end in Chromium (tests/screens), in this same job so they add no
+      # runner start: about five more minutes, for Postgres, the browser, the build and the tests.
       - name: Refuse a .verify folder from the commit
         working-directory: .
         run: |

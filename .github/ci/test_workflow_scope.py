@@ -318,7 +318,7 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertEqual(jobs["test-legacy"]["strategy"]["matrix"]["shard"], ["1", "2"])
 
     def test_hub_screen_tests_ride_on_the_app_job(self):
-        # The screen tests add no Boat VM start: they run in test-app, after its unit tests, and stop
+        # The screen tests add no runner start: they run in test-app, after its unit tests, and stop
         # their Postgres whatever happens.
         jobs = read_workflow(HUB)["jobs"]
         self.assertFalse(any("test:screens" in step.get("run", "") for name, job in jobs.items() if name != "test-app" for step in job.get("steps", [])))
