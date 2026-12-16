@@ -68,7 +68,12 @@
   margin-bottom: -1px;
   overflow: hidden;
 }
-.db-viewbar-lead > [data-slot='tabs'] { align-self: stretch; }
+.db-viewbar-lead > [data-slot='tabs'],
+.db-viewbar-lead > .db-linked-head,
+.db-linked-head > [data-slot='tabs'] { align-self: stretch; }
+/* The tab strip fills the bar, so the active tab's underline lands on the hairline, here and in a linked view. */
+.db-viewbar-lead [role='tablist'] { height: 100%; }
+.db-viewbar-lead [data-slot='tabs-trigger']::after { bottom: 0; }
 .db-tools { display: flex; align-items: center; gap: 4px; flex: none; }
 .db-count {
   display: inline-grid;
@@ -395,12 +400,13 @@
 [data-slot='row-trailing'] .db-list-properties { max-width: 65cqw; }
 /* The second line of a narrow list row: each property's name, then its value, on one line. */
 .db-list-narrow .db-fields { display: flex; align-items: center; gap: 4px; }
-/* A wide list's values sit on fixed columns under a row of labels, and an empty value shows nothing, so "Empty"
-   does not run down the list. A narrow list's second line leaves empty values out and shows the first two that
-   are set, each cut with an ellipsis, never part way through a letter at the edge. */
+/* A wide list's values sit on fixed columns under a row of labels that stays at the top as the list scrolls. An
+   empty value shows nothing, so "Empty" does not run down the list, until its row is hovered or has focus. A
+   narrow list's second line shows the first two values that are set (listFields.ts), each cut with an ellipsis,
+   never part way through a letter at the edge. */
+.db-list-head { position: sticky; top: 0; z-index: 1; background: var(--background); }
 .db-list-properties:not(.db-list-narrow) [data-empty] { visibility: hidden; }
-.db-list-narrow .db-fields:has([data-empty]) { display: none; }
-.db-list-narrow > .db-fields:not(:has([data-empty])) ~ .db-fields:not(:has([data-empty])) ~ .db-fields { display: none; }
+[data-slot='list-row']:is(:hover, :focus-within) .db-list-properties [data-empty] { visibility: visible; }
 .db-list-narrow > .db-fields { flex: 0 1 auto; min-width: 0; }
 .db-list-narrow > .db-fields > :last-child { min-width: 0; }
 @media (min-width: 640px) {

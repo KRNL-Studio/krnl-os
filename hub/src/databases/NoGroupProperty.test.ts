@@ -11,6 +11,7 @@ describe('a board with nothing to group by', () => {
       properties: [prop('title', 'title', 'Name'), prop('owner', 'person', 'Owner'), prop('stage', 'status', 'Stage')],
       config: { sorts: [] },
       editable: true,
+      configurable: true,
       change,
     });
     expect(setup.action?.label).toBe('Group by Stage');
@@ -24,6 +25,7 @@ describe('a board with nothing to group by', () => {
       properties: [prop('title', 'title')],
       config: {},
       editable: true,
+      configurable: true,
       change: vi.fn(),
       addProperty,
     });
@@ -35,7 +37,20 @@ describe('a board with nothing to group by', () => {
   it('offers nothing to someone who cannot edit', () => {
     for (const properties of [[prop('stage', 'status')], [prop('title', 'title')]])
       expect(
-        noGroupProperty({ properties, config: {}, editable: false, change: vi.fn(), addProperty: vi.fn() }).action,
+        noGroupProperty({ properties, config: {}, editable: false, configurable: false, change: vi.fn(), addProperty: vi.fn() })
+          .action,
       ).toBeUndefined();
+  });
+
+  // A linked view in a document that cannot be edited keeps its settings, so it offers no grouping that would do nothing.
+  it('offers no grouping where the view settings cannot change', () => {
+    const setup = noGroupProperty({
+      properties: [prop('stage', 'status')],
+      config: {},
+      editable: true,
+      configurable: false,
+      change: vi.fn(),
+    });
+    expect(setup.action).toBeUndefined();
   });
 });

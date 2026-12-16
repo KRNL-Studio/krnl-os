@@ -59,8 +59,8 @@ import { cn } from '@/lib/utils';
 import { Hint } from '@/components/Hint';
 import { SegmentedControl } from '@/components/ui/segmented';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { NoGroupProperty } from './NoGroupProperty';
-import { listFieldCount } from './listFields';
+import { BOARD_GROUPS, NoGroupProperty } from './NoGroupProperty';
+import { listFieldCount, narrowFields } from './listFields';
 
 export type ViewProps = {
   offset?: number;
@@ -89,6 +89,8 @@ export type ViewProps = {
   open: (row: DatabaseRow) => void;
   /** Opens the new property dialog, for a calendar or timeline with no date property. Absent when it cannot be. */
   addProperty?: () => void;
+  /** False where the view's settings cannot change, such as a linked view in a document that cannot be edited. */
+  configurable?: boolean;
 };
 /** A card's properties: names in one column, values in the next. A name sits on its value's first line. */
 function Fields({ row, props, only }: { row: DatabaseRow; props: ViewProps; only?: Property[] }) {
@@ -193,6 +195,18 @@ function VirtualCards(props: ViewProps) {
      width (spec 3.1); the Display menu chooses which come first. A narrow list puts them all on the second line. */
   const listFields = narrow ? fields : fields.slice(0, listFieldCount(width));
   const menuOf = useRowMenuItems(props.databaseId);
+  // The column labels stick to the top of the list, and the virtual rows start below them.
+  const showHead = !gallery && !narrow && rows.length > 0;
+  const head = useRef<HTMLDivElement>(null);
+  const [measuredHead, setMeasuredHead] = useState(0);
+  useEffect(() => {
+    const element = head.current;
+    if (!element) return;
+    const watch = new ResizeObserver(() => setMeasuredHead(element.offsetHeight));
+    watch.observe(element);
+    return () => watch.disconnect();
+  }, [showHead]);
+  const headHeight = showHead ? measuredHead : 0;
   // Atlas does not enable React Compiler; Virtual maintains its own measurements.
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtual = useVirtualizer({
@@ -200,6 +214,8 @@ function VirtualCards(props: ViewProps) {
     getScrollElement: () => scroll.current,
     estimateSize: () => (gallery ? 130 + props.properties.length * 28 : narrow ? 60 : 36),
     overscan: 5,
+    scrollMargin: headHeight,
+    scrollPaddingStart: headHeight,
   });
   /* A virtual List leaves the arrow keys to its owner, since only some rows are mounted: scroll the next row into
      the window, then move the list's one tab stop to it. */
@@ -263,9 +279,10 @@ function VirtualCards(props: ViewProps) {
           </div>
         ) : (
           <>
-            {!narrow && rows.length > 0 && (
-              // The column labels: a row of the same shape, hidden from screen readers, which hear each value's name.
-              <div aria-hidden className="db-list-head">
+            {showHead && (
+              // The column labels: a row of the same shape, inert and hidden from screen readers, which hear each
+              // value's name with it. Both lists keep the "⋯" slot, so the labels sit over their values.
+              <div ref={head} inert aria-hidden className="db-list-head">
                 <List aria-label="Columns" layout="flush" density="compact" reserve={{ menu: true }}>
                   <ListRow
                     disabled
@@ -292,6 +309,7 @@ function VirtualCards(props: ViewProps) {
               aria-label="Rows"
               virtual
               layout="flush"
+              reserve={{ menu: !narrow }}
               density={narrow ? 'two-line' : 'default'}
               style={{ height: virtual.getTotalSize(), position: 'relative' }}
             >
@@ -304,7 +322,7 @@ function VirtualCards(props: ViewProps) {
                       narrow && 'db-list-narrow',
                     )}
                   >
-                    {listFields.map((p) => (
+                    {(narrow ? narrowFields(row, listFields) : listFields).map((p) => (
                       <div className={cn('db-fields text-xs', narrow ? 'max-w-48' : 'w-28 flex-none')} key={p.id}>
                         <span className={narrow ? 'shrink-0 text-subtle-foreground' : 'sr-only'}>{p.name}</span>
                         <Cell
@@ -330,7 +348,13 @@ function VirtualCards(props: ViewProps) {
                       el.dataset.index = String(v.index);
                       virtual.measureElement(el);
                     }}
-                    style={{ position: 'absolute', top: v.start, right: 0, left: 0, opacity: row.contextOnly ? 0.5 : 1 }}
+                    style={{
+                      position: 'absolute',
+                      top: v.start - headHeight,
+                      right: 0,
+                      left: 0,
+                      opacity: row.contextOnly ? 0.5 : 1,
+                    }}
                     lead={
                       nested
                         ? [
@@ -570,12 +594,13 @@ function Board(props: ViewProps) {
     estimateSize: () => columnWidth,
     overscan: 2,
   });
-  if (!group || !['select', 'status', 'person'].includes(group.type))
+  if (!group || !(BOARD_GROUPS as readonly string[]).includes(group.type))
     return (
       <NoGroupProperty
         properties={props.allProperties}
         config={props.config}
         editable={props.editable}
+        configurable={props.configurable !== false}
         change={props.change}
         addProperty={props.addProperty}
       />

@@ -6,7 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { CellValue, Property } from '../../shared/databases';
 import { Cell } from './Cell';
-import { listFieldCount } from './listFields';
+import { listFieldCount, narrowFields } from './listFields';
 
 vi.mock('convex/react', () => ({
   useQuery: () => undefined,
@@ -60,4 +60,20 @@ test('a value is not marked empty', () => {
   expect(render('number', 0)).toBeNull();
   expect(render('date', { start: '2026-12-16' })).toBeNull();
   expect(render('select', 'a', true, { options: [{ id: 'a', name: 'A' }] })).toBeNull();
+});
+
+test('a narrow list row names the first two values that are set', () => {
+  const fields = [
+    { id: 'owner', type: 'email' },
+    { id: 'done', type: 'checkbox' },
+    { id: 'tags', type: 'multi_select' },
+    { id: 'budget', type: 'number' },
+    { id: 'due', type: 'date' },
+    { id: 'score', type: 'formula' },
+  ];
+  const ids = (values: Record<string, CellValue>, computedErrors?: Record<string, string>) =>
+    narrowFields({ values, computedErrors }, fields).map((p) => p.id);
+  expect(ids({ owner: '', done: false, tags: [], budget: 0, due: { start: '2026-12-16' } })).toEqual(['budget', 'due']);
+  expect(ids({ done: true, owner: 'ana@example.com', budget: 3 })).toEqual(['owner', 'done']);
+  expect(ids({}, { score: 'Division by zero' })).toEqual(['score']);
 });

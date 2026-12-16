@@ -8,7 +8,10 @@ export const BOARD_GROUPS = ['status', 'select', 'person'] as const;
 type Setup = {
   properties: Property[];
   config: ViewConfig;
+  /** Rows can be edited: a property can be added. */
   editable: boolean;
+  /** The view's settings can change: it can be grouped. */
+  configurable: boolean;
   change: (config: ViewConfig) => void;
   addProperty?: () => void;
 };
@@ -17,7 +20,7 @@ type Setup = {
  * What a board with nothing to group by says, and its one action (spec 3.14). It offers the first property that
  * can make columns, status before select before person, and when there is none it offers to add one.
  */
-export function noGroupProperty({ properties, config, editable, change, addProperty }: Setup): {
+export function noGroupProperty({ properties, config, editable, configurable, change, addProperty }: Setup): {
   line: string;
   action?: EmptyAction;
 } {
@@ -25,7 +28,7 @@ export function noGroupProperty({ properties, config, editable, change, addPrope
   if (candidate)
     return {
       line: 'Choose a status, select or person property to make the board’s columns',
-      action: editable
+      action: configurable
         ? { label: `Group by ${candidate.name}`, icon: Kanban, onClick: () => change({ ...config, groupBy: candidate.id }) }
         : undefined,
     };

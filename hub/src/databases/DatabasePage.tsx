@@ -176,6 +176,8 @@ function DatabaseLoading() {
           <div className="db-viewbar-lead">
             <Skeleton className="h-2.5 w-12" />
           </div>
+          {/* The tools' place, so on a phone the bar is its two rows tall before the page loads too. */}
+          <div className="db-tools" />
         </div>
         <ViewSkeleton className="mt-2" />
       </div>
@@ -1212,6 +1214,7 @@ export function DatabaseView({
                       metadata={rows.metadata}
                       members={members}
                       editable={data.canEdit && !data.database.conversion}
+                      configurable={settingsEditable ?? true}
                       request={request}
                       databaseId={databaseId}
                       add={(values) => {
