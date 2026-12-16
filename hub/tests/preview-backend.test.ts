@@ -34,10 +34,15 @@ test('every value the app takes from convex/react is in the preview stand-in', (
   expect(missing).toEqual([]);
 });
 
+// HomesRoot takes the real provider directly only for a home the desktop app connects to. A browser, and so the
+// preview, gets its provider through ConvexProviderWithAuthKit, which takes it from convex/react.
+const DIRECT_OK = ['src/homes/HomesRoot.tsx'];
+
 test('the app reaches the backend hooks through convex/react, so the preview can swap them', () => {
   const direct = sources
-    .filter(({ path }) => !path.startsWith('src/backend/'))
-    .filter(({ text }) => /from '@\/backend\/react'/.test(text))
+    .filter(({ path }) => !path.startsWith('src/backend/') && !DIRECT_OK.includes(path))
+    // Any way of naming the file: '@/backend/react', '../backend/react', in either quotes.
+    .filter(({ text }) => /from\s*['"][^'"]*backend\/react(?:\.tsx?)?['"]/.test(text))
     .map(({ path }) => path);
   expect(direct).toEqual([]);
 });
