@@ -248,14 +248,16 @@ export function boxesIn(allowed, doc = document) {
     return false;
   };
   // Every element that draws, with its box widened to whole px so no edge of it falls inside a box it cuts. Read once,
-  // and only when an `own` element is on the page.
+  // and only when an `own` element is on the page. An `own` element cuts no other: a minimap over its map is a chart
+  // too, and each keeps its own pixels (what frames the minimap still cuts the map).
+  const owned = allowed.filter((a) => a.own).map((a) => a.selector).join(', ');
   let drawn = null;
   const drawing = () => {
     if (drawn) return drawn;
     drawn = [];
     for (const el of doc.body.querySelectorAll('*')) {
       const svg = el.closest('svg');
-      if ((svg && svg !== el) || !shown(el) || !paints(el)) continue;
+      if ((svg && svg !== el) || (owned && el.matches(owned)) || !shown(el) || !paints(el)) continue;
       const b = boxOf(el);
       if (b) drawn.push({ el, left: Math.floor(b.left), top: Math.floor(b.top), right: Math.ceil(b.right), bottom: Math.ceil(b.bottom) });
     }
