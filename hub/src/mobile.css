@@ -126,7 +126,7 @@
   [data-slot='project-tabs-scroll'][data-more-start][data-more-end] {
     mask-image: linear-gradient(to right, transparent, var(--foreground) 24px, var(--foreground) calc(100% - 24px), transparent);
   }
-  /* A pinch zoom can also shrink the viewport. Keep the tabs unless a field has focus (spec 4.2). */
+  /* Keep a focused tab visible even while the keyboard is closing (spec 4.2). */
   :root[data-keyboard]:has(:is(input, textarea, [contenteditable='true']):focus) [data-slot='project-tabs-phone'] {
     display: none;
   }

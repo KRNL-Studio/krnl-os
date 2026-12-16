@@ -45,8 +45,7 @@ describe('the tab row and the keyboard', () => {
   });
 
   test('it hides the row only while a field has the focus, so focus is never in the row it hides', () => {
-    // data-keyboard (use-visual-viewport.ts) is set whenever the visual viewport is under 80% of the window, a pinch
-    // zoom included, so the rule also asks for a focused field: the row then never hides with a tab focused in it.
+    // A tab can still have focus while the visual viewport is small. Only a focused field can hide the row.
     // happy-dom cannot evaluate :has() with :focus reliably, so the behaviour is checked in a real browser.
     expect(rule!.selector).toBe(":root[data-keyboard]:has(:is(input, textarea, [contenteditable='true']):focus) [data-slot='project-tabs-phone']");
   });
