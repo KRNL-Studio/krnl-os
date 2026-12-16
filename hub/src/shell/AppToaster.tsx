@@ -7,13 +7,15 @@ import { TOAST_CLEAR, TOAST_EDGE, toastBottom } from './toastRoom';
 const region = () => document.querySelector('section[aria-live][data-react-aria-top-layer]') ?? document.body;
 const liveToasts = (within: Element) =>
   [...within.querySelectorAll<HTMLElement>('[data-sonner-toast]:not([data-removed="true"])')];
+/** Sonner's gap between toasts, of which a collapsed stack shows a strip per toast behind the front one. */
+const STACK_GAP = 14;
 
 /**
  * Toasts sit bottom right on a computer, risen above any box marked `data-toast-clear` they would cover, such as a
- * composer with Send at its right end (src/shell/toastRoom.ts): `--toast-bottom` says how high. On a phone a dialog
- * is a bottom sheet with its main button at the bottom, so toasts go to the top there, and `--toast-room` says how far
- * down they reach: an open dialog or full-height sheet keeps below it (src/mobile.css), so no toast covers a button in
- * it (KOB-118).
+ * composer with Send at its right end or a dialog's footer (src/shell/toastRoom.ts): `--toast-bottom` says how high.
+ * On a phone a dialog is a bottom sheet with its main button at the bottom, so toasts go to the top there, and
+ * `--toast-room` says how far down they reach: an open dialog or full-height sheet keeps below it (src/mobile.css), so
+ * no toast covers a button in it (KOB-118).
  */
 export function AppToaster() {
   const phone = useIsMobile();
@@ -24,14 +26,26 @@ export function AppToaster() {
     let frame = 0;
     const watched = new Set<Element>();
     const resized = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => later());
+    // While a toast shows, a box can arrive under it or move without changing size (a page opening, a row added
+    // above a composer), so the page itself is watched then.
+    const page = new MutationObserver(() => later());
+    const forget = () => {
+      for (const box of watched) resized?.unobserve(box);
+      watched.clear();
+      page.disconnect();
+    };
     const place = () => {
-      const toasts = liveToasts(within);
-      if (!toasts.length) {
+      if (!within.querySelector('[data-sonner-toast]')) {
         root.style.removeProperty('--toast-bottom');
+        forget();
         return;
       }
+      const toasts = liveToasts(within);
+      // A toast on its way out keeps the room it had until it has gone, so it never fades out on top of the box.
+      if (!toasts.length) return;
+      page.observe(document.body, { childList: true, subtree: true });
       // A collapsed stack shows the front toast and a strip of up to two behind it.
-      const band = Math.max(...toasts.map((t) => t.offsetHeight)) + 16 * (Math.min(toasts.length, 3) - 1);
+      const band = Math.max(...toasts.map((t) => t.offsetHeight)) + STACK_GAP * (Math.min(toasts.length, 3) - 1);
       const boxes = [...document.querySelectorAll(TOAST_CLEAR)];
       for (const box of watched) {
         if (boxes.includes(box)) continue;
@@ -64,6 +78,7 @@ export function AppToaster() {
     place();
     return () => {
       watch.disconnect();
+      page.disconnect();
       resized?.disconnect();
       window.removeEventListener('scroll', later, { capture: true });
       window.removeEventListener('resize', later);

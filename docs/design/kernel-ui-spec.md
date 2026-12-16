@@ -640,7 +640,9 @@ Old sizes map until wave 5: `2xs`, `xs` to `xs`; `sm` to `sm`; `md`, `default` t
 sonner, bottom right 16 px from the panel edge (phone: bottom centre, 16 px above the safe area, and above
 the composer when one is focused), 360 max, popover ground, radius 8, `--elev-float`, padding 12, 13/400
 text-1, optional 16 px icon (success text-2 check, error `--danger-fg`), one optional ghost xs action ("Undo",
-"Open"). 4 s, 8 s with an action.
+"Open"). 4 s, 8 s with an action. A toast never covers what the reader is about to press: on a computer it
+rises above a box marked `data-toast-clear` (a composer, a dialog's or sheet's footer) that it would cover,
+8 px clear of it (`shell/toastRoom.ts`).
 
 ### 3.18 Not found and the error panel
 

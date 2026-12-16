@@ -59,6 +59,7 @@ describe('AppToaster on a computer', () => {
   });
 
   afterEach(() => {
+    act(() => void toast.dismiss());
     act(() => root.unmount());
     host.remove();
     document.body.innerHTML = '';
@@ -66,34 +67,69 @@ describe('AppToaster on a computer', () => {
     vi.unstubAllGlobals();
   });
 
-  test('a toast shown over the comment box rises above it, and goes back once the box has gone', async () => {
-    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+  // Sonner adds a toast on its next task, so wait for it to be there.
+  const shown = async (text: string) =>
+    vi.waitFor(async () => {
+      await act(async () => {});
+      expect(document.querySelector('[data-sonner-toast]')?.textContent).toContain(text);
+    });
+  const lift = () => document.documentElement.style.getPropertyValue('--toast-bottom');
+  const composerAt = (y: number) => {
     const composer = document.createElement('div');
     composer.setAttribute('data-toast-clear', '');
-    composer.getBoundingClientRect = () => DOMRect.fromRect({ x: 265, y: 788, width: 703, height: 44 });
+    composer.getBoundingClientRect = () => DOMRect.fromRect({ x: 265, y, width: 703, height: 44 });
     document.body.append(composer);
+    return composer;
+  };
 
-    // Sonner adds a toast on its next task, so wait for it to be there.
-    const shown = async (text: string) =>
-      vi.waitFor(async () => {
-        await act(async () => {});
-        expect(document.querySelector('[data-sonner-toast]')?.textContent).toContain(text);
-      });
+  test('a toast shown over the comment box rises above it, and goes back once the box has gone', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    const composer = composerAt(788);
     toast.success('Branch name copied');
     await shown('Branch name copied');
-    expect(document.documentElement.style.getPropertyValue('--toast-bottom')).toBe('120px');
+    expect(lift()).toBe('120px');
     const list = document.querySelector<HTMLElement>('[data-sonner-toaster]');
     expect(list?.style.getPropertyValue('--offset-bottom')).toBe('var(--toast-bottom, 24px)');
 
+    // The box leaving the page while the toast shows lets it back down.
     composer.remove();
-    toast('Saved');
+    await vi.waitFor(() => expect(lift()).toBe(''));
+  });
+
+  test('a box that arrives under a toast already showing pushes it up', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    toast('Issue created');
+    await shown('Issue created');
+    expect(lift()).toBe('');
+    composerAt(788);
+    await vi.waitFor(() => expect(lift()).toBe('120px'));
+  });
+
+  test('a toast on its way out keeps its room until it has gone', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    composerAt(788);
+    const id = toast('Saved');
     await shown('Saved');
-    expect(document.documentElement.style.getPropertyValue('--toast-bottom')).toBe('');
+    expect(lift()).toBe('120px');
+    act(() => void toast.dismiss(id));
+    await vi.waitFor(() => expect(document.querySelector('[data-sonner-toast][data-removed="true"]')).not.toBeNull());
+    expect(lift()).toBe('120px');
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(document.querySelector('[data-sonner-toast]')).toBeNull();
+    });
+    expect(lift()).toBe('');
   });
 });
 
-test('the composers that hold a Send or Comment button keep toasts clear', () => {
-  for (const file of ['src/chat/Composer.tsx', 'src/databases/RowPage.tsx']) {
-    expect(readFileSync(resolve(import.meta.dirname, '..', file), 'utf8')).toContain('data-toast-clear');
+test('the composers and the footers of dialogs and sheets keep toasts clear', () => {
+  for (const file of [
+    'src/chat/Composer.tsx',
+    'src/databases/RowPage.tsx',
+    'src/components/ui/dialog.tsx',
+    'src/components/ui/alert-dialog.tsx',
+    'src/components/ui/sheet.tsx',
+  ]) {
+    expect(readFileSync(resolve(import.meta.dirname, '..', file), 'utf8'), file).toContain('data-toast-clear');
   }
 });
