@@ -50,7 +50,7 @@ function Placeholder({ children }: { children: ReactNode }) {
 }
 
 const GONE = 'This app page is not available. It may have been deleted, or you cannot see it.';
-const NO_CORE = 'App pages need the KRNL OS core, and this copy does not have it.';
+const NO_CORE = 'App pages are not available in this workspace yet.';
 
 function Frame({
   title,

@@ -174,9 +174,7 @@ describe('an App Page in a doc', () => {
 
     answers.delete(keyOf('uiPages:get', { pageId: 'page1' }));
     await show({ pageId: 'page2' });
-    expect(text('[data-app-page-placeholder]')).toBe(
-      'App pages need the KRNL OS core, and this copy does not have it.',
-    );
+    expect(text('[data-app-page-placeholder]')).toBe('App pages are not available in this workspace yet.');
   });
 
   test('a stored widget runs in its sandbox, fed by the bindings the block gives it', async () => {

@@ -285,7 +285,7 @@ export function AttachedFiles<F extends AttachedFile>({
         open={removing !== null}
         onOpenChange={(open) => !open && setRemoving(null)}
         title={`Remove ${removing?.name ?? 'this file'}?`}
-        description="The file is deleted for everyone. This cannot be undone."
+        description="This deletes the file, and it cannot be undone."
         confirmLabel="Remove file"
         destructive
         onConfirm={async () => {
