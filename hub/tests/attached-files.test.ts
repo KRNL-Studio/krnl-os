@@ -10,7 +10,8 @@ import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 vi.mock('../src/backend/react', () => ({
-  useQuery: (_: unknown, args: unknown) => (args === 'skip' ? undefined : { url: 'https://files.test/launch-board.png' }),
+  useQuery: (_: unknown, args: unknown) =>
+    args === 'skip' ? undefined : { url: 'https://files.test/launch-board.png' },
   useConvex: () => ({ query: vi.fn() }),
 }));
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -59,14 +60,27 @@ describe('AttachedFiles', () => {
 
   test('files still being edited (an issue’s own) each have a Remove button beside Download', async () => {
     const onRemove = vi.fn(async () => null);
-    await render(h(AttachedFiles, { files: [picture, notes], onRemove, canRemove: (f: typeof notes) => f.name !== 'launch-notes.txt' }));
-    expect(labels()).toEqual(['Open launch-board.png', 'Download launch-board.png', 'Remove launch-board.png', 'Download launch-notes.txt']);
+    await render(
+      h(AttachedFiles, {
+        files: [picture, notes],
+        onRemove,
+        canRemove: (f: typeof notes) => f.name !== 'launch-notes.txt',
+      }),
+    );
+    expect(labels()).toEqual([
+      'Open launch-board.png',
+      'Download launch-board.png',
+      'Remove launch-board.png',
+      'Download launch-notes.txt',
+    ]);
   });
 });
 
 describe('SentFilesMenu', () => {
   test('shows nothing to a reader who may remove none of the files', async () => {
-    await render(h(SentFilesMenu, { files: [picture], onRemove: vi.fn(), canRemove: () => false, label: 'More actions' }));
+    await render(
+      h(SentFilesMenu, { files: [picture], onRemove: vi.fn(), canRemove: () => false, label: 'More actions' }),
+    );
     expect(host.querySelector('button')).toBeNull();
   });
 
@@ -79,7 +93,9 @@ describe('SentFilesMenu', () => {
       trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
       trigger.click();
     });
-    const item = [...document.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === 'Remove launch-notes.txt');
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find(
+      (el) => el.textContent === 'Remove launch-notes.txt',
+    );
     expect(item).toBeDefined();
     await act(async () => (item as HTMLElement).click());
     const dialog = document.querySelector('[role="alertdialog"]')!;
@@ -96,7 +112,8 @@ describe('useRemoveFiles', () => {
   const itemsFor = async (...args: Parameters<typeof useRemoveFiles<typeof notes>>) => {
     let seen: Spec[] = [];
     const Probe = () => {
-      const strip = (items: Spec[]): Spec[] => items.map((i) => (i.items ? { label: i.label, items: strip(i.items) } : { label: i.label }));
+      const strip = (items: Spec[]): Spec[] =>
+        items.map((i) => (i.items ? { label: i.label, items: strip(i.items) } : { label: i.label }));
       seen = strip(useRemoveFiles(...args).items as Spec[]);
       return null;
     };
@@ -117,7 +134,9 @@ describe('useRemoveFiles', () => {
   });
 
   test('leaves out files still sending and files the reader may not remove', async () => {
-    expect(await itemsFor([{ ...picture, sending: true }, notes], onRemove)).toEqual([{ label: 'Remove launch-notes.txt' }]);
+    expect(await itemsFor([{ ...picture, sending: true }, notes], onRemove)).toEqual([
+      { label: 'Remove launch-notes.txt' },
+    ]);
     expect(await itemsFor([picture, notes], onRemove, (f) => f.name === 'launch-board.png')).toEqual([
       { label: 'Remove launch-board.png' },
     ]);

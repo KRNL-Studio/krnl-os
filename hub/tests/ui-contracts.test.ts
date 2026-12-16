@@ -310,12 +310,14 @@ describe('hue-budget', () => {
   test('the print is left out as faint amber only: a real colour drawn over it still counts', () => {
     // The dark print: --texture-ink-accent #ff7a2f at 0.22 over the chrome, an orange button over part of it.
     const print = [Math.round(0xff * 0.22 + 17 * 0.78), Math.round(0x7a * 0.22 + 17 * 0.78), Math.round(0x2f * 0.22 + 17 * 0.78)] as [number, number, number];
-    const img = image(40, 40, (x, y) => (x >= 30 && y >= 30 ? [0xea, 0x47, 0x11] : print));
     const texture = { dpr: 1, exclude: [{ x: 0, y: 0, w: 40, h: 40, out: ['print'] }] };
-    expect(analyse(img).families.length).toBe(2);
+    const bare = image(40, 40, () => print);
+    expect(analyse(bare).families).toHaveLength(1);
+    expect(analyse(bare, texture)).toEqual({ families: [], orange: 0 });
+    const img = image(40, 40, (x, y) => (x >= 30 && y >= 30 ? [0xea, 0x47, 0x11] : y >= 30 ? [0x1d, 0x4e, 0xd8] : print));
     const left = analyse(img, texture);
     expect(left.orange).toBe(100);
-    expect(left.families).toHaveLength(1);
+    expect(left.families.map((f: { from: number }) => f.from).sort((a: number, b: number) => a - b)).toEqual([30, 240]);
   });
 
   test('reads the boxes as the page shows them: hidden elements give none, and a clipping ancestor cuts a box', () => {

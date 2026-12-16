@@ -202,7 +202,9 @@ function FileFacts({ file, onOpen, remove }: { file: AttachedFile; onOpen: () =>
         <span className="block truncate text-sm" title={file.name}>
           {file.name}
         </span>
-        <span className="block text-xs text-subtle-foreground">{file.sending ? 'Sending…' : formatSize(file.size)}</span>
+        <span className="block text-xs text-subtle-foreground">
+          {file.sending ? 'Sending…' : formatSize(file.size)}
+        </span>
       </span>
       <Hint label="Download">
         <Button

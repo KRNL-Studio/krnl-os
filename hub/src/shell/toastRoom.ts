@@ -24,7 +24,8 @@ export function toastBottom(view: { width: number; height: number }, clear: Box[
   const left = view.width - TOAST_EDGE - TOAST_WIDTH;
   const right = view.width - TOAST_EDGE;
   const inColumn = clear.filter(
-    (b) => b.bottom > b.top && b.right > b.left && b.right > left && b.left < right && b.bottom > 0 && b.top < view.height,
+    (b) =>
+      b.bottom > b.top && b.right > b.left && b.right > left && b.left < right && b.bottom > 0 && b.top < view.height,
   );
   let bottom = TOAST_EDGE;
   // Each pass that moves lifts the toasts above one more box, so there are at most as many passes as boxes.

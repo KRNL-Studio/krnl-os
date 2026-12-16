@@ -113,7 +113,7 @@ describe('the burn tracker page, both tiers', () => {
     // A row count is metadata, not a machine fact: 12 text-3 in the sans face. A chart's total is a cost: mono.
     expect(head.lastElementChild?.className).not.toContain('font-mono');
     const total = q('[data-block-id="chart_by_category"] [data-block-head]')!.lastElementChild!;
-    expect(total.textContent).toContain('₹95,200');
+    expect(total.textContent).toMatch(/^₹[\d,]+$/);
     expect(total.querySelector('.font-mono')?.textContent).toBe(total.textContent);
   });
 

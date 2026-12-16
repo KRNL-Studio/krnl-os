@@ -5,8 +5,9 @@ import { TOAST_CLEAR, TOAST_EDGE, toastBottom } from './toastRoom';
 
 /** Sonner's live region, which is always there; its toasts slide in and out over 0.4s. */
 const region = () => document.querySelector('section[aria-live][data-react-aria-top-layer]') ?? document.body;
-const liveToasts = (within: Element) =>
-  [...within.querySelectorAll<HTMLElement>('[data-sonner-toast]:not([data-removed="true"])')];
+const liveToasts = (within: Element) => [
+  ...within.querySelectorAll<HTMLElement>('[data-sonner-toast]:not([data-removed="true"])'),
+];
 /** Sonner's gap between toasts, of which a collapsed stack shows a strip per toast behind the front one. */
 const STACK_GAP = 14;
 
