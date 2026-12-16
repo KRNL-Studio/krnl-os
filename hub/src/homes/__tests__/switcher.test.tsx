@@ -734,8 +734,8 @@ describe("a local workspace's Sharing tab", () => {
     const card = document.querySelector<HTMLElement>('[data-slot="sharing-card"]')!;
     expect(card.querySelector('h2')?.textContent).toMatch(/^Just you, on this (Mac|computer)$/);
     expect(card.textContent).toContain('Nothing in this one moves to KRNL Cloud.');
-    // General offers to move this home to a server, so Sharing does not say it can never move.
-    expect(card.textContent).toContain("move this computer's home to your own server from General");
+    // General can move this home to a server, so Sharing never says it stays; nor does it point there (spec 4.2).
+    expect(card.textContent).not.toMatch(/stays here|never move|move this|your own server/);
     expect(card.textContent).not.toMatch(/Invite|Members|Sign out|room/);
     await click(byText('Set up KRNL Cloud', 'button'));
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
