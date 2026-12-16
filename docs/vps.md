@@ -208,7 +208,7 @@ would cross the network in clear.
    traded for a token of this device's own when you add the home, and works only once.
 5. **Test connection**, then **Add home**.
 
-The switcher then shows the server beside **Local**. One home is open at a time, and switching
+The home menu then shows the server beside **Local**. One home is open at a time, and switching
 reloads the app.
 
 ### Invite another person or device
