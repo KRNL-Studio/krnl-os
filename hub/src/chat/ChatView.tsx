@@ -35,7 +35,8 @@ import { at, continues, threadsOf } from './feed';
 import { Online } from './Online';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { rowAction } from '@/lib/labels';
-import { AttachedFiles, useRemoveFiles } from '@/attachments/AttachUI';
+import { AttachedFiles } from '@/attachments/AttachUI';
+import { useRemoveFiles } from '@/attachments/useRemoveFiles';
 import { filesLine, removeFromMessage, sendingFiles, withFiles, type AttachedFile, type FileArg } from '@/attachments/files';
 
 type Item = FunctionReturnType<typeof api.messages.list>['page'][number];

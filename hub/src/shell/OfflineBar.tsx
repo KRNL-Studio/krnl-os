@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { WifiOff } from 'lucide-react';
-import { useLocality, type Locality } from './locality';
+import { useLocality } from './locality';
+import { offlineLine } from './offlineLine';
 
 function subscribe(change: () => void) {
   window.addEventListener('online', change);
@@ -14,14 +15,6 @@ function subscribe(change: () => void) {
 /** Whether the browser says it has a network. */
 export function useOnline(): boolean {
   return useSyncExternalStore(subscribe, () => navigator.onLine, () => true);
-}
-
-/** What the offline bar says. A hosted workspace's changes wait for the network; the desktop app's Local home keeps
- *  its data on this computer, so nothing there waits to sync. */
-export function offlineLine(locality: Locality): string {
-  return locality === 'local'
-    ? 'You are offline. Your work here is saved on this computer.'
-    : 'You are offline. Changes will sync when you reconnect.';
 }
 
 /**

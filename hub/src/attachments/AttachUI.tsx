@@ -1,20 +1,20 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useRef, type ReactNode } from 'react';
 import { useConvex, useQuery } from 'convex/react';
-import { Download, FileText, FileX, MoreHorizontal, Paperclip, X } from 'lucide-react';
+import { Download, FileText, MoreHorizontal, Paperclip, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Hint } from '@/components/Hint';
-import { ConfirmDialog } from '@/components/ConfirmDialog';
-import { MenuItems, type MenuItemSpec } from '@/components/ui/context-menu';
+import { MenuItems } from '@/components/ui/context-menu';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { readableError } from '@/lib/errors';
 import { openFile, savedMessage } from '@/lib/openFile';
 import { cn } from '@/lib/utils';
 import { formatSize, isImage, type AttachedFile } from './files';
 import type { Uploads } from './useUploads';
+import { useRemoveFiles } from './useRemoveFiles';
 
 /** The paperclip that picks files from the device. */
 export function AttachButton({
@@ -220,37 +220,6 @@ function FileFacts({ file, onOpen, remove }: { file: AttachedFile; onOpen: () =>
   );
 }
 
-/** Taking a file away, asked about first: it is deleted for everyone. */
-function RemoveFileDialog<F extends AttachedFile>({
-  file,
-  onClose,
-  onRemove,
-}: {
-  file: F | null;
-  onClose: () => void;
-  onRemove?: (file: F) => Promise<unknown>;
-}) {
-  return (
-    <ConfirmDialog
-      open={file !== null}
-      onOpenChange={(open) => !open && onClose()}
-      title={`Remove ${file?.name ?? 'this file'}?`}
-      description="The file is deleted for everyone. This cannot be undone."
-      confirmLabel="Remove file"
-      destructive
-      onConfirm={async () => {
-        if (!file || !onRemove) return;
-        try {
-          await onRemove(file);
-          toast.success('File removed');
-        } catch (error) {
-          toast.error(readableError(error));
-        }
-      }}
-    />
-  );
-}
-
 /**
  * The files a message or comment carries, or an issue holds: pictures framed with their name, size and Download,
  * other files as a row with the same. Pass `onRemove` only where the files are still being edited (an issue's own
@@ -270,7 +239,7 @@ export function AttachedFiles<F extends AttachedFile>({
   className?: string;
 }) {
   const open = useOpen();
-  const [removing, setRemoving] = useState<F | null>(null);
+  const removal = useRemoveFiles(files, onRemove, canRemove);
   if (!files.length) return null;
   const pictures = files.filter((f) => isImage(f.contentType));
   const others = files.filter((f) => !isImage(f.contentType));
@@ -284,7 +253,7 @@ export function AttachedFiles<F extends AttachedFile>({
           variant="ghost"
           size="icon-xs"
           aria-label={`Remove ${file.name}`}
-          onClick={() => setRemoving(file)}
+          onClick={() => removal.ask(file)}
         >
           <X />
         </Button>
@@ -321,37 +290,9 @@ export function AttachedFiles<F extends AttachedFile>({
           ))}
         </ul>
       )}
-      <RemoveFileDialog file={removing} onClose={() => setRemoving(null)} onRemove={onRemove} />
+      {removal.dialog}
     </div>
   );
-}
-
-/**
- * Taking a file off a message or comment that has been sent: from the post's own "⋯" menu, never from a "×" on the
- * file, which reads as the composer's "leave this out". One file gives "Remove <name>"; several give a "Remove a file"
- * submenu. Each is asked about first. Render `dialog` beside the menu.
- */
-export function useRemoveFiles<F extends AttachedFile>(
-  files: F[],
-  onRemove: ((file: F) => Promise<unknown>) | undefined,
-  canRemove?: (file: F) => boolean,
-): { items: MenuItemSpec[]; dialog: ReactNode } {
-  const [removing, setRemoving] = useState<F | null>(null);
-  const removable = onRemove ? files.filter((f) => !f.sending && (canRemove?.(f) ?? true)) : [];
-  const item = (f: F, label: string): MenuItemSpec => ({
-    id: `remove-file-${f.storageId}`,
-    label,
-    icon: FileX,
-    danger: true,
-    onSelect: () => setRemoving(f),
-  });
-  const items: MenuItemSpec[] =
-    removable.length === 0
-      ? []
-      : removable.length === 1
-        ? [item(removable[0], `Remove ${removable[0].name}`)]
-        : [{ id: 'remove-file', label: 'Remove a file', icon: FileX, items: removable.map((f) => item(f, f.name)) }];
-  return { items, dialog: <RemoveFileDialog file={removing} onClose={() => setRemoving(null)} onRemove={onRemove} /> };
 }
 
 /** The "⋯" on a sent comment that holds Remove for its files. It shows only to someone who may remove one. */

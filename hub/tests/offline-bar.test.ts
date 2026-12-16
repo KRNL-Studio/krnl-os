@@ -6,7 +6,8 @@ import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { HomesContext } from '../src/homes/context';
-import { OfflineBar, offlineLine } from '../src/shell/OfflineBar';
+import { OfflineBar } from '../src/shell/OfflineBar';
+import { offlineLine } from '../src/shell/offlineLine';
 
 let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
