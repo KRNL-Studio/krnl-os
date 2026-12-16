@@ -42,7 +42,7 @@ export type DocEditorHandle = {
   jump: (blockId: string) => void;
   /** Puts the caret in the page body. */
   focus: () => void;
-  /** Enter in the title: the caret goes to a new first paragraph (startBody.ts). */
+  /** Enter in the title: the caret goes to the start of the body, and nothing is written (startBody.ts). */
   startBody: () => void;
 };
 export type OutlineItem = { id: string; level: number; text: string };

@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 // A new page is blank whichever way it is made, and Enter in its title starts the body (F10). Before, Knowledge's
-// "Page" and N made a page holding the Note template's two headings, and Enter put the caret at the start of the
-// first one, so the next sentence was joined to the heading ("…dark grounds.Notes").
+// "Page" and N made a page holding the Note template's two headings. Then Enter in the title added an empty
+// paragraph to any page that did not open with one, so renaming an approved page and pressing Enter made it a draft
+// and saved a revision nobody typed. Now Enter only moves the caret.
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,50 +27,83 @@ test('every way to make a page makes a blank one with docs.create; only a templa
 });
 
 /** An editor holding `blocks`, written as BlockNote's partial blocks. */
-function editorWith(blocks: unknown[]) {
+function editorWith(blocks: unknown[] | undefined) {
   const editor = BlockNoteEditor.create({ schema: atlasDocumentSchema, initialContent: blocks as never });
   editor.mount(document.body.appendChild(document.createElement('div')));
   return editor;
 }
 
-test('Enter in the title puts the caret in a new first paragraph, so the next words never join a heading', () => {
+/** Enter in the title: whether the page stayed as it was, how many changes were made, and where the caret went. */
+function enter(editor: ReturnType<typeof editorWith>) {
+  const before = JSON.stringify(editor.document);
+  let changes = 0;
+  const stop = editor.onChange(() => changes++);
+  startBody(editor);
+  stop();
+  return { unchanged: JSON.stringify(editor.document) === before, changes, caret: editor.getTextCursorPosition().block.id };
+}
+
+test('Enter in the title of a page that opens with text writes nothing: the caret goes to the start of that text', () => {
+  // An approved page renamed and left with Enter: nothing in its body changes, so nothing is saved and it stays approved.
   const editor = editorWith([
+    { type: 'paragraph', content: 'First line of the page.' },
     { type: 'heading', props: { level: 2 }, content: 'Notes' },
-    { type: 'heading', props: { level: 2 }, content: 'Next steps' },
   ]);
   try {
-    startBody(editor);
-    editor.insertInlineContent(['Use the teal mark on dark grounds.']);
-    const doc = editor.document;
-    expect(doc.map((b) => b.type)).toEqual(['paragraph', 'heading', 'heading']);
-    expect(doc[0].content).toEqual([{ type: 'text', text: 'Use the teal mark on dark grounds.', styles: {} }]);
-    expect(doc[1].content).toEqual([{ type: 'text', text: 'Notes', styles: {} }]);
+    const { unchanged, changes, caret } = enter(editor);
+    expect(unchanged).toBe(true);
+    expect(changes).toBe(0);
+    expect(caret).toBe(editor.document[0].id);
+    // What is typed next starts the first line.
+    editor.insertInlineContent(['Read this. ']);
+    expect(editor.document[0].content).toEqual([{ type: 'text', text: 'Read this. First line of the page.', styles: {} }]);
+    expect(editor.document).toHaveLength(2);
   } finally {
     editor.unmount();
   }
 });
 
-test('an empty first paragraph is used as it is: Enter twice adds no second blank line', () => {
-  const editor = editorWith([{ type: 'paragraph' }, { type: 'paragraph', content: 'Body' }]);
-  try {
-    startBody(editor);
-    startBody(editor);
-    expect(editor.document.map((b) => b.type)).toEqual(['paragraph', 'paragraph']);
-    expect(editor.getTextCursorPosition().block.id).toBe(editor.document[0].id);
-  } finally {
-    editor.unmount();
+test('a page that opens with a heading, a list or a table: the caret goes to its start and nothing is added', () => {
+  const pages = [
+    [{ type: 'heading', props: { level: 2 }, content: 'Notes' }, { type: 'paragraph', content: 'Body' }],
+    [{ type: 'bulletListItem', content: 'One' }],
+    [{ type: 'table', content: { type: 'tableContent', rows: [{ cells: ['Task', 'Owner'] }] } }],
+  ];
+  for (const blocks of pages) {
+    const editor = editorWith(blocks);
+    try {
+      const { unchanged, changes, caret } = enter(editor);
+      expect(unchanged).toBe(true);
+      expect(changes).toBe(0);
+      expect(caret).toBe(editor.document[0].id);
+    } finally {
+      editor.unmount();
+    }
   }
 });
 
-test('a page that opens with a table gets its paragraph above it, not text inside a cell', () => {
+test('a block with no text of its own is passed over: the caret goes to the first block that takes text', () => {
   const editor = editorWith([
-    { type: 'table', content: { type: 'tableContent', rows: [{ cells: ['Task', 'Owner'] }] } },
+    { type: 'image', props: { url: 'https://example.com/banner.png' } },
+    { type: 'paragraph', content: 'Caption below' },
   ]);
   try {
-    startBody(editor);
-    editor.insertInlineContent(['Intro']);
-    expect(editor.document.map((b) => b.type)).toEqual(['paragraph', 'table']);
-    expect(editor.document[0].content).toEqual([{ type: 'text', text: 'Intro', styles: {} }]);
+    const { unchanged, changes, caret } = enter(editor);
+    expect(unchanged).toBe(true);
+    expect(changes).toBe(0);
+    expect(caret).toBe(editor.document[1].id);
+  } finally {
+    editor.unmount();
+  }
+});
+
+test('a new page is one empty paragraph, and Enter twice still adds nothing', () => {
+  // No content given: BlockNote starts a page with one empty paragraph, as a new page has.
+  const editor = editorWith(undefined);
+  try {
+    expect(editor.document.map((b) => b.type)).toEqual(['paragraph']);
+    expect(enter(editor)).toMatchObject({ unchanged: true, changes: 0, caret: editor.document[0].id });
+    expect(enter(editor)).toMatchObject({ unchanged: true, changes: 0 });
   } finally {
     editor.unmount();
   }
@@ -79,16 +113,13 @@ test('Enter in the title of a page the reader cannot edit changes nothing', () =
   const editor = editorWith([{ type: 'heading', props: { level: 2 }, content: 'Notes' }]);
   try {
     editor.isEditable = false;
-    const before = JSON.stringify(editor.document);
-    startBody(editor);
-    expect(JSON.stringify(editor.document)).toBe(before);
+    expect(enter(editor)).toMatchObject({ unchanged: true, changes: 0 });
   } finally {
     editor.unmount();
   }
 });
 
 test('the title field hands Enter to startBody through the editor handle', () => {
-  const page = source('docs/DocPage.tsx');
-  expect(page).toMatch(/if \(editorHandle\.current\) editorHandle\.current\.startBody\(\);/);
-  expect(source('docs/DocEditor.tsx')).toMatch(/startBody: \(\) => startBody\(editor\)/);
+  expect(source('docs/DocPage.tsx')).toContain('editorHandle.current.startBody()');
+  expect(source('docs/DocEditor.tsx')).toContain('startBody(editor)');
 });
