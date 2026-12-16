@@ -39,6 +39,10 @@ type StoredCard = {
 /** Numbers only: a board is anyone's to write, and these end up in markup (previewMarkup). */
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const length = (v: unknown) => (finite(v) && v > 0 ? v : 0);
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+/** A value under one of the record's own names: never a name every object has (constructor). */
+const own = <T>(record: Record<string, T>, name: unknown): T | undefined =>
+  typeof name === 'string' && Object.prototype.hasOwnProperty.call(record, name) ? record[name] : undefined;
 
 /** The board's own cards, at the size the canvas last measured each one (its size cache), or else the size it starts from. */
 export function previewCards(board: string, sizes: string | null): PreviewCard[] {
@@ -51,17 +55,18 @@ export function previewCards(board: string, sizes: string | null): PreviewCard[]
     return [];
   }
   try {
-    measured = sizes ? (JSON.parse(sizes) as typeof measured) : {};
+    const parsed: unknown = sizes ? JSON.parse(sizes) : {};
+    measured = isObject(parsed) ? (parsed as typeof measured) : {};
   } catch {
     measured = {};
   }
   const out: PreviewCard[] = [];
   for (const c of cards) {
-    if (!finite(c.x) || !finite(c.y)) continue;
-    const size = typeof c.id === 'string' ? measured[c.id] : undefined;
+    if (!isObject(c) || !finite(c.x) || !finite(c.y)) continue;
+    const size = own(measured, c.id);
     const w = length(size?.w) || (c.width?.mode === 'fixed' && length(c.width.value)) || DEFAULT_W;
     const h = length(size?.h) || (c.height?.mode === 'fixed' && length(c.height.value)) || DEFAULT_H;
-    const fill = c.chrome?.background ? (PREVIEW_FILLS[c.chrome.fill ?? ''] ?? PREVIEW_FILLS.white) : null;
+    const fill = c.chrome?.background ? (own(PREVIEW_FILLS, c.chrome.fill) ?? PREVIEW_FILLS.white) : null;
     const shape = SHAPES.has(c.chrome?.shape) ? (c.chrome!.shape as PreviewShape) : undefined;
     out.push({ x: c.x, y: c.y, w, h, fill, border: !!c.chrome?.border, ...(shape ? { shape } : {}) });
   }

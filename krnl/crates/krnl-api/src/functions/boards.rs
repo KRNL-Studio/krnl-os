@@ -149,65 +149,42 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let mut o = json!({"_id":b["_id"],"key":"","cards":0,"preview":[],"updatedBy":who.as_ref().map(|m|str_of(m,"name")).unwrap_or("someone")});
         copy(&mut o, b, &["folderId", "name", "theme", "updatedAt"]);
         if let Ok(parsed) = parse_board_snapshot(str_of(b, "board"), "Board is not valid JSON") {
-            let cards = parsed.get("cards");
-            let count = if cards.array() || matches!(cards, Node::Undefined | Node::Scalar(Value::Null)) {
-                Some(json!(cards.arr().len()))
-            } else if let Some(cards) = cards.str() {
-                Some(json!(js_len(cards)))
-            } else {
-                cards.get("length").scalar().cloned()
-            };
-            if let Some(count) = count {
-                o["cards"] = count;
-            } else {
-                o.as_object_mut().unwrap().remove("cards");
-            }
-            o["key"] = parsed.get("id").scalar().filter(|v| !v.is_null()).cloned().unwrap_or(json!(""));
-            if cards.array() {
-                let mut previews = vec![];
-                let mut valid = true;
-                for c in cards.arr().iter().take(24) {
-                    if matches!(c, Node::Scalar(Value::Null)) {
-                        valid = false;
-                        break;
-                    }
-                    let (Some(x), Some(y)) =
-                        (c.get("x").scalar().and_then(Value::as_f64), c.get("y").scalar().and_then(Value::as_f64))
-                    else {
-                        continue;
-                    };
-                    let dimension = |key, default| {
-                        let value = c.get(key).get("value");
-                        if matches!(value, Node::Undefined | Node::Scalar(Value::Null)) {
-                            return default;
-                        }
-                        let json = serde_json::from_str::<Value>(&value.json()).ok();
-                        super::agent_api::args::js_to_number(json.as_ref())
-                    };
-                    let label = c.get("components").arr().first().and_then(|component| {
-                        [component.get("text"), component.get("title")]
-                            .into_iter()
-                            .find(|v| !matches!(v, Node::Undefined | Node::Scalar(Value::Null)))
-                    });
-                    let label = match label {
-                        None => "",
-                        Some(Node::Scalar(Value::String(s))) => s,
-                        _ => {
-                            valid = false;
-                            break;
-                        }
-                    };
-                    previews.push(json!({"x":js_number(x),"y":js_number(y),"w":js_number(dimension("width",380.0).clamp(100.0,760.0)),"h":js_number(dimension("height",180.0).clamp(80.0,500.0)),"label":js_slice(label,36)}));
-                }
-                if valid {
-                    o["preview"] = json!(previews);
-                }
-            }
+            let (key, cards, preview) = board_summary(&parsed);
+            o["key"] = json!(key);
+            o["cards"] = json!(cards);
+            o["preview"] = json!(preview);
         }
         out.push(o);
     }
     out.sort_by(|a, b| b["updatedAt"].as_f64().unwrap_or(0.0).total_cmp(&a["updatedAt"].as_f64().unwrap_or(0.0)));
     Ok(me.map(|_| json!({"boards":out,"canEdit":perms.boards>=Level::Edit})))
+}
+/// What the list of boards shows of one board: its key, how many cards it holds, and up to 24 of those
+/// cards as boxes with a label. A snapshot is anyone's to write, so a value is read only when it has the
+/// type the list shows. A card that is not an object, or has no numeric place, is left out; a size that
+/// is not a number is the default; a label that is not text is empty. TS: boardSummary, hub/convex/lib/boardSummary.ts.
+pub(crate) fn board_summary(board: &Node) -> (String, usize, Vec<Value>) {
+    let number = |n: &Node| n.scalar().and_then(Value::as_f64).filter(|v| v.is_finite());
+    let cards = board.get("cards").arr();
+    let mut preview = vec![];
+    for c in cards.iter().take(24).filter(|c| c.obj()) {
+        let (Some(x), Some(y)) = (number(c.get("x")), number(c.get("y"))) else { continue };
+        let size = |key, default: f64| number(c.get(key).get("value")).unwrap_or(default);
+        let label = c
+            .get("components")
+            .arr()
+            .first()
+            .and_then(|k| [k.get("text"), k.get("title")].into_iter().find_map(Node::str))
+            .unwrap_or("");
+        preview.push(json!({
+            "x": js_number(x),
+            "y": js_number(y),
+            "w": js_number(size("width", 380.0).clamp(100.0, 760.0)),
+            "h": js_number(size("height", 180.0).clamp(80.0, 500.0)),
+            "label": js_slice(label, 36),
+        }));
+    }
+    (board.get("id").str().unwrap_or("").to_owned(), cards.len(), preview)
 }
 // TS: hub/convex/boards.ts:96 (archived)
 fn archived(ctx: &Ctx, r: &Read, a: Value) -> Reply {

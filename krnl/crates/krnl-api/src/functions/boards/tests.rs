@@ -733,3 +733,35 @@ fn a_board_stored_before_places_were_checked_still_opens() {
     w.app.store.write(|db| db.patch(Table::Boards, b.as_str().unwrap(), fields(json!({"board":stored})))).unwrap();
     assert_eq!(w.ok(&w.owner, "boards:load", json!({"boardId":b}))["board"], stored);
 }
+
+/// The list of boards reads each board's snapshot, and any editor or agent can write one. The cases are
+/// shared with the TS list's test (hub/tests/boardSummary.test.ts), so the two lists agree.
+#[test]
+fn the_board_list_reads_any_snapshot_as_the_ts_list_does() {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../../../../../../hub/tests/fixtures/board-summary.json")).unwrap();
+    assert!(cases.len() > 10);
+    for case in cases {
+        let board: Node = serde_json::from_str(case["board"].as_str().unwrap()).unwrap();
+        let (key, cards, preview) = board_summary(&board);
+        assert_eq!(json!({"key":key,"cards":cards,"preview":preview}), case["want"], "{}", case["name"]);
+    }
+}
+
+#[test]
+fn a_board_with_odd_values_is_still_listed() {
+    let w = World::new("board-list-odd");
+    let b = create(&w, "Odd");
+    for board in [
+        r#"{"id":7,"cards":[null,{"x":1,"y":2,"components":[{"text":["a"]}]}]}"#,
+        r#"{"id":{"a":1},"cards":"abc"}"#,
+        r#"{"cards":[{"x":0,"y":0,"components":null,"width":null}]}"#,
+    ] {
+        w.app.store.write(|db| db.patch(Table::Boards, b.as_str().unwrap(), fields(json!({"board":board})))).unwrap();
+        let listed = w.ok(&w.owner, "boards:list", json!({"workspaceId":w.ws}));
+        let row = listed["boards"].as_array().unwrap().iter().find(|row| row["_id"] == b).unwrap();
+        assert!(row["key"].is_string(), "{board}");
+        assert!(row["cards"].is_u64(), "{board}");
+        assert!(row["preview"].as_array().unwrap().iter().all(|p| p["label"].is_string()), "{board}");
+    }
+}
