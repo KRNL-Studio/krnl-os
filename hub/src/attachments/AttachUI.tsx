@@ -267,7 +267,7 @@ export function AttachedFiles<F extends AttachedFile>({
             <li
               key={f.storageId}
               data-attached-picture
-              className="w-full max-w-sm min-w-0 overflow-hidden rounded-lg bg-card ring-1 ring-border"
+              className="w-full max-w-md min-w-0 overflow-hidden rounded-md border bg-background"
             >
               <Picture file={f} onOpen={() => void open(f)} />
               <div className="flex min-w-0 items-center gap-2 border-t px-2 py-1.5">
