@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
+import { useConvex, useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
-import { format, formatDistanceToNowStrict, isSameDay, isToday, isYesterday } from 'date-fns';
+import { format, isSameDay, isToday, isYesterday } from 'date-fns';
 import { ArrowLeft, CheckCircle2, CircleDot, CircleHelp, ListChecks, MessageSquareReply, MessagesSquare, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
-import type { FunctionReturnType } from 'convex/server';
+import type { FunctionArgs, FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
@@ -26,12 +26,15 @@ import { useWorkspace, isAdmin } from '@/shell/workspace';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { errorText } from '@/lib/errors';
 import { useEscapeClears } from '@/lib/selection';
+import { useMinute } from '@/lib/useMinute';
 import { cn } from '@/lib/utils';
 import { Markdown } from './Markdown';
 import { Composer, type ComposerHandle } from './Composer';
-import { decodeMentions, firstLine } from './mentionText';
+import { decodeMentions, firstLine, mentionedIds } from './mentionText';
+import { isSending, rowKey, serverId, startSending } from './sending';
+import { chatDraftKey } from './drafts';
 import { useFeedScroll } from './use-feed-scroll';
-import { at, continues, threadsOf } from './feed';
+import { at, barInside, continues, repliedAgo, threadsOf, unaskedLabel } from './feed';
 import { Online } from './Online';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { rowAction } from '@/lib/labels';
@@ -46,43 +49,57 @@ const filesOf = (m: Item['message']): AttachedFile[] => (m as { files?: Attached
 /** The files a send names (`withFiles`), which today's backend's generated types do not know. */
 const filesIn = (a: object): FileArg[] => (a as { files?: FileArg[] }).files ?? [];
 
-/** Sending shows the message at once; the server's copy replaces it a moment later. */
-function useSend() {
+/** Sending shows the message at once; the server's copy replaces it a moment later, in the same row (sending.ts). */
+/** `onFailed` is told the stand-in id of a send that failed, so nothing stays open on a row that has gone. */
+function useSend(onFailed?: (standIn: string) => void) {
   const w = useWorkspace();
   const { user } = useAuth();
-  return useMutation(api.messages.deliver).withOptimisticUpdate((store, a) => {
-    const now = Date.now();
-    const temp: Item = {
-      message: {
-        _id: `pending-${now}` as Id<'messages'>,
-        _creationTime: now,
-        workspaceId: w.workspace._id,
-        channelId: a.channelId,
-        parentId: a.parentId,
-        authorId: w.me._id,
-        body: a.body,
-        kind: 'note',
-        mentions: [],
-        needsReply: a.needsReply || undefined,
-        // The files it carries show at once, by name, until the server's copy has their links.
-        ...(filesIn(a).length ? { files: sendingFiles(filesIn(a)) } : {}),
-      },
-      author: { _id: w.me._id, name: w.me.name, kind: w.me.kind, avatarUrl: user?.profilePictureUrl ?? undefined },
-      names: {},
-    };
-    if (a.parentId) {
-      for (const q of store.getAllQueries(api.messages.thread)) {
-        if (q.args.rootId !== a.parentId || !q.value) continue;
-        store.setQuery(api.messages.thread, q.args, { ...q.value, replies: [...q.value.replies, temp] });
+  const deliver = useMutation(api.messages.deliver);
+  return (args: FunctionArgs<typeof api.messages.deliver>) => {
+    const sending = startSending();
+    const send = deliver.withOptimisticUpdate((store, a) => {
+      const now = Date.now();
+      const temp: Item = {
+        message: {
+          _id: sending.id,
+          _creationTime: now,
+          workspaceId: w.workspace._id,
+          channelId: a.channelId,
+          parentId: a.parentId,
+          authorId: w.me._id,
+          body: a.body,
+          kind: 'note',
+          mentions: [],
+          needsReply: a.needsReply || undefined,
+          // A question that names no one reaches no one: the server marks it so, and so does the copy shown now.
+          noOneAsked: (a.needsReply && !a.parentId && !mentionedIds(a.body).length) || undefined,
+          // The files it carries show at once, by name, until the server's copy has their links.
+          ...(filesIn(a).length ? { files: sendingFiles(filesIn(a)) } : {}),
+        },
+        author: { _id: w.me._id, name: w.me.name, kind: w.me.kind, avatarUrl: user?.profilePictureUrl ?? undefined },
+        names: {},
+      };
+      if (a.parentId) {
+        for (const q of store.getAllQueries(api.messages.thread)) {
+          if (q.args.rootId !== a.parentId || !q.value) continue;
+          store.setQuery(api.messages.thread, q.args, { ...q.value, replies: [...q.value.replies, temp] });
+        }
+      } else {
+        // Only the newest page needs it: that is where a new message lands.
+        for (const q of store.getAllQueries(api.messages.list)) {
+          if (q.args.channelId !== a.channelId || q.args.paginationOpts.cursor !== null || !q.value) continue;
+          store.setQuery(api.messages.list, q.args, { ...q.value, page: [temp, ...q.value.page] });
+        }
       }
-      return;
-    }
-    // Only the newest page needs it: that is where a new message lands.
-    for (const q of store.getAllQueries(api.messages.list)) {
-      if (q.args.channelId !== a.channelId || q.args.paginationOpts.cursor !== null || !q.value) continue;
-      store.setQuery(api.messages.list, q.args, { ...q.value, page: [temp, ...q.value.page] });
-    }
-  });
+      // Told before the copy goes, so the server's copy takes the copy's row.
+      return (r: { id: Id<'messages'> }) => sending.landed(r.id);
+    });
+    return send(args).catch((e: unknown) => {
+      sending.failed(e);
+      onFailed?.(sending.id);
+      throw e;
+    });
+  };
 }
 
 type Reach = { notTold: { id: Id<'members'>; name: string; canShare: boolean }[]; nobodyTold: boolean };
@@ -92,7 +109,8 @@ const names = (xs: string[]) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1
 /** Tell the sender who a message did not reach. An admin can let the people it missed in from there. */
 function useReport() {
   const share = useMutation(api.messages.shareMention);
-  return (messageId: Id<'messages'>, r: Reach) => {
+  /** `body` is what was sent: a question that mentioned no one was already flagged in the box before it went. */
+  return (messageId: Id<'messages'>, r: Reach, body?: string) => {
     if (r.notTold.length) {
       const open = r.notTold.filter((x) => x.canShare);
       const letIn = () =>
@@ -104,7 +122,9 @@ function useReport() {
         ...(open.length ? { action: { label: open.length === 1 ? `Let ${open[0].name} in` : 'Let them in', onClick: () => void letIn() } } : {}),
       });
     }
-    if (r.nobodyTold) toast.info('Nobody was asked. Mention someone with @ so your question reaches them.');
+    // Someone was mentioned, yet nobody could be asked (they cannot see it, or it was you): say so once here.
+    if (r.nobodyTold && !r.notTold.length && body !== undefined && mentionedIds(body).length)
+      toast.info('No one you mentioned can answer this. Mention someone with @ who can see this channel.');
   };
 }
 
@@ -152,23 +172,39 @@ export function ChatView({
 }) {
   const info = useQuery(api.messages.channel, { channelId });
   const { results, status, loadMore } = usePaginatedQuery(api.messages.list, { channelId }, { initialNumItems: 40 });
-  const send = useSend();
   const report = useReport();
   const [params, setParams] = useSearchParams();
   const threadId = params.get('m') as Id<'messages'> | null;
   const composer = useRef<ComposerHandle>(null);
   const top = useRef<HTMLDivElement>(null);
-  const [editing, setEditing] = useState<Id<'messages'> | null>(null);
-  // Messages chosen to delete together (KOB-148), in the channel they were chosen in.
-  const [pick, setPick] = useState<{ channelId: Id<'channels'>; ids: Set<Id<'messages'>> } | null>(null);
+  // The row being edited, by its row key (sending.ts), so an edit opened as a message is sent stays open.
+  const [editing, setEditing] = useState<string | null>(null);
+  // Messages chosen to delete together (KOB-148), in the channel they were chosen in, by their row keys.
+  const [pick, setPick] = useState<{ channelId: Id<'channels'>; ids: Set<string> } | null>(null);
   const picking = pick?.channelId === channelId ? pick.ids : null;
   // Which messages the delete dialog is about, fixed when Delete is pressed, as the one-message dialog's is.
-  const [confirming, setConfirming] = useState<{ ids: Id<'messages'>[]; open: boolean } | null>(null);
+  const [confirming, setConfirming] = useState<{ ids: string[]; open: boolean } | null>(null);
+  const send = useSend((gone) => {
+    setEditing((e) => (e === gone ? null : e));
+    setPick((p) => {
+      if (!p?.ids.has(gone)) return p;
+      const ids = new Set(p.ids);
+      ids.delete(gone);
+      return { ...p, ids };
+    });
+  });
   const removeMany = useMutation(api.messages.removeMany);
   const w = useWorkspace();
+  const client = useConvex();
   const isMobile = useIsMobile();
   const feedRef = useRef<HTMLDivElement>(null);
-  const onFeedScroll = useFeedScroll(feedRef, results[0]?.message._id, results.length, editing !== null);
+  const followFeed = useFeedScroll(feedRef, results[0]?.message._id, results.length, editing !== null);
+  // The feed scrolls inside the page, so the header cannot see it move: the page says so, for the header's hairline.
+  const [feedScrolled, setFeedScrolled] = useState(false);
+  const onFeedScroll = () => {
+    followFeed();
+    setFeedScrolled((feedRef.current?.scrollTop ?? 0) > 0);
+  };
   const working = useWorking(channelId);
   const mainWorking = working.filter((r) => !r.run.threadId).map((r) => r.agent.name);
 
@@ -186,18 +222,36 @@ export function ChatView({
   const stopPicking = useCallback(() => setPick(null), []);
   useEscapeClears(!!picking, stopPicking);
 
-  const openThread = (id: Id<'messages'> | null) => {
-    const next = new URLSearchParams(params);
-    if (id) next.set('m', id);
-    else next.delete('m');
-    setParams(next, { replace: true });
-  };
+  const openThread = (id: Id<'messages'> | null) =>
+    setParams(
+      (now) => {
+        const next = new URLSearchParams(now);
+        if (id) next.set('m', id);
+        else next.delete('m');
+        return next;
+      },
+      { replace: true },
+    );
+  // A message still on its way opens its thread once it has its id on the server, if this channel is still open. A
+  // send that fails has said so already.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const openThreadOf = (id: Id<'messages'>) =>
+    void serverId(id).then(
+      (sid) => mounted.current && openThread(sid),
+      () => {},
+    );
 
   const mineLast = results.find((r) => r.message.authorId === w.me._id);
   const canPost = info?.canPost ?? false;
   const channelName = info?.channel.name ?? '';
   const called = name ?? (channelName ? `#${channelName}` : '');
-  const togglePick = (id: Id<'messages'>) =>
+  const togglePick = (id: string) =>
     setPick((p) => {
       if (!p) return p;
       const ids = new Set(p.ids);
@@ -207,7 +261,11 @@ export function ChatView({
     });
   const deleteMany = async () => {
     if (!confirming?.ids.length) return;
-    const r = await removeMany({ workspaceId: w.workspace._id, ids: confirming.ids });
+    // One that failed to send is not there to delete: the rest still go.
+    const found = await Promise.allSettled(confirming.ids.map((key) => serverId(key as Id<'messages'>)));
+    const ids = found.flatMap((f) => (f.status === 'fulfilled' ? [f.value] : []));
+    if (!ids.length) return setPick(null);
+    const r = await removeMany({ workspaceId: w.workspace._id, ids });
     const reasons = [...new Set(r.skipped.map((x) => x.reason))].join(', ');
     toast.success(`Deleted ${r.deleted} ${r.deleted === 1 ? 'message' : 'messages'}${r.skipped.length ? `; ${r.skipped.length} skipped (${reasons})` : ''}`);
     setPick(null);
@@ -240,23 +298,24 @@ export function ChatView({
               ordered.map((r, i) => {
                 const older = ordered[i - 1];
                 const newDay = !older || !isSameDay(at(older.message), at(r.message));
+                const key = rowKey(r.message._id);
                 return (
-                  <div key={r.message._id}>
+                  <div key={key}>
                     {newDay && <DayDivider t={at(r.message)} first={i === 0} />}
                     <Message
                       item={r}
                       grouped={!newDay && continues(older?.message, r.message)}
                       canWrite={canPost}
                       projectId={info?.channel.projectId}
-                      editing={editing === r.message._id}
-                      onEdit={() => setEditing(r.message._id)}
+                      editing={editing === key}
+                      onEdit={() => setEditing(key)}
                       onDoneEditing={() => setEditing(null)}
-                      onThread={() => openThread(r.message._id)}
+                      onThread={() => openThreadOf(r.message._id)}
                       active={threadId === r.message._id}
                       picking={!!picking}
-                      picked={!!picking?.has(r.message._id)}
-                      onPick={() => togglePick(r.message._id)}
-                      onSelect={() => setPick({ channelId, ids: new Set([r.message._id]) })}
+                      picked={!!picking?.has(key)}
+                      onPick={() => togglePick(key)}
+                      onSelect={() => setPick({ channelId, ids: new Set([key]) })}
                     />
                   </div>
                 );
@@ -275,12 +334,13 @@ export function ChatView({
             placeholder={called ? `Message ${called}` : 'Message'}
             disabled={info !== undefined && !canPost}
             pending={info === undefined}
-            onArrowUpEmpty={() => canPost && mineLast && setEditing(mineLast.message._id)}
+            onArrowUpEmpty={() => canPost && mineLast && setEditing(rowKey(mineLast.message._id))}
             attach={{ channelId }}
+            draft={chatDraftKey(client.homeId, w.me._id, channelId)}
             onSend={async (body, { needsReply, files }) => {
               try {
                 const sent = await send(withFiles({ channelId, body, needsReply }, files));
-                report(sent.id, sent);
+                report(sent.id, sent, body);
               } catch (e) {
                 toast.error(errorText(e));
                 throw e;
@@ -364,7 +424,7 @@ export function ChatView({
 
   if (!trail) return body;
   return (
-    <div data-chat className="flex h-(--shell-h) flex-col">
+    <div data-chat data-feed-scrolled={feedScrolled || undefined} className="flex h-(--shell-h) flex-col">
       <PageHeader
         trail={trail}
         actions={
@@ -449,9 +509,11 @@ const REPLY_PAGE = 200;
 function Thread({ rootId, canPost, projectId, channelId }: { rootId: Id<'messages'>; canPost: boolean; projectId?: string; channelId: Id<'channels'> }) {
   const [shown, setShown] = useState(REPLY_PAGE);
   const t = useQuery(api.messages.thread, { rootId, limit: shown });
-  const send = useSend();
+  const w = useWorkspace();
+  const client = useConvex();
+  const [editing, setEditing] = useState<string | null>(null);
+  const send = useSend((gone) => setEditing((e) => (e === gone ? null : e)));
   const report = useReport();
-  const [editing, setEditing] = useState<Id<'messages'> | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
   const onFeedScroll = useFeedScroll(feedRef, t?.replies.slice(-1)[0]?.message._id, t?.replies.length ?? 0, editing !== null);
   const working = useWorking(channelId, rootId).map((r) => r.agent.name);
@@ -473,8 +535,8 @@ function Thread({ rootId, canPost, projectId, channelId }: { rootId: Id<'message
                 inThread
                 canWrite={canPost}
                 projectId={projectId}
-                editing={editing === t.root.message._id}
-                onEdit={() => setEditing(t.root.message._id)}
+                editing={editing === rowKey(t.root.message._id)}
+                onEdit={() => setEditing(rowKey(t.root.message._id))}
                 onDoneEditing={() => setEditing(null)}
               />
               <div className="mt-2 flex h-8 items-center gap-3 px-2 text-xs text-subtle-foreground select-none">
@@ -490,19 +552,22 @@ function Thread({ rootId, canPost, projectId, channelId }: { rootId: Id<'message
                   </Button>
                 </div>
               )}
-              {t.replies.map((r, i) => (
-                <Message
-                  key={r.message._id}
-                  item={r}
-                  inThread
-                  canWrite={canPost}
-                  projectId={projectId}
-                  grouped={i > 0 && continues(t.replies[i - 1].message, r.message)}
-                  editing={editing === r.message._id}
-                  onEdit={() => setEditing(r.message._id)}
-                  onDoneEditing={() => setEditing(null)}
-                />
-              ))}
+              {t.replies.map((r, i) => {
+                const key = rowKey(r.message._id);
+                return (
+                  <Message
+                    key={key}
+                    item={r}
+                    inThread
+                    canWrite={canPost}
+                    projectId={projectId}
+                    grouped={i > 0 && continues(t.replies[i - 1].message, r.message)}
+                    editing={editing === key}
+                    onEdit={() => setEditing(key)}
+                    onDoneEditing={() => setEditing(null)}
+                  />
+                );
+              })}
               <WorkingLine agents={working} />
             </div>
             <div className={cn('chat-composer shrink-0 px-4 pb-4 max-md:px-2 max-md:pb-2', editing && 'phone-editing')}>
@@ -512,10 +577,11 @@ function Thread({ rootId, canPost, projectId, channelId }: { rootId: Id<'message
                 placeholder="Reply in thread"
                 disabled={!canPost}
                 attach={{ channelId: t.root.message.channelId }}
+                draft={chatDraftKey(client.homeId, w.me._id, t.root.message.channelId, rootId)}
                 onSend={async (body, { files }) => {
                   try {
                     const sent = await send(withFiles({ channelId: t.root.message.channelId, body, parentId: rootId }, files));
-                    report(sent.id, sent);
+                    report(sent.id, sent, body);
                   } catch (e) {
                     toast.error(errorText(e));
                     throw e;
@@ -547,18 +613,45 @@ function MessageTags({ m, className }: { m: Item['message']; className?: string 
         </span>
       )}
       {m.needsReply && (
-        <Hint label={m.noOneAsked && !m.resolved ? 'It mentioned no one who could hear it. Edit it to mention someone with @.' : null}>
+        <Hint label={m.noOneAsked && !m.resolved ? 'It reached no one. Edit it to mention someone with @ who can see this channel.' : null}>
           <span className="flex items-center gap-1">
           {m.resolved ? (
             <CheckCircle2 className="size-3.5 text-faint-foreground" aria-hidden />
           ) : (
             <CircleHelp className={cn('size-3.5', open ? 'text-warning-fg' : 'text-faint-foreground')} aria-hidden />
           )}
-          {m.resolved ? 'Answered' : m.noOneAsked ? 'No one asked' : 'Needs a reply'}
+          {m.resolved ? 'Answered' : m.noOneAsked ? unaskedLabel(m.body) : 'Needs a reply'}
           </span>
         </Hint>
       )}
     </span>
+  );
+}
+
+/** "2 replies, last just now" under a message: opens its thread. Its own component, so only these lines follow the
+ *  minute clock. */
+function RepliesButton({ count, last, subject, onOpen }: { count: number; last?: number; subject: string; onOpen?: () => void }) {
+  const now = useMinute();
+  const replies = `${count} ${count === 1 ? 'reply' : 'replies'}`;
+  const lastReply = last ? `last reply ${repliedAgo(last, now)}` : '';
+  return (
+    <Button
+      variant="ghost"
+      size="xs"
+      aria-haspopup="dialog"
+      data-replies
+      onClick={(e) => {
+        e.stopPropagation();
+        e.currentTarget.focus({ preventScroll: true });
+        onOpen?.();
+      }}
+      aria-label={rowAction(`${replies}${lastReply ? ` · ${lastReply}` : ''}`, subject)}
+      className="mt-0.5 -ml-2 max-w-full min-w-0 gap-1.5 text-foreground"
+    >
+      <MessageSquareReply className="text-faint-foreground" aria-hidden />
+      <span className="shrink-0 font-medium tabular-nums">{replies}</span>
+      {lastReply && <span className="truncate text-subtle-foreground">{lastReply}</span>}
+    </Button>
   );
 }
 
@@ -619,7 +712,18 @@ function Message({
   // Which message a button is for: who wrote it and how it starts. Messages in a run share an author and a minute.
   const subject = line ? `${author.name}: ${line}` : `${author.name} at ${time}`;
   const act = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
+  /** Mark answered or reopen, once the message has its id on the server. */
+  const toggleAnswered = () => void act(serverId(m._id).then((id) => resolve({ id, resolved: !m.resolved })));
   const editor = useRef<HTMLDivElement>(null);
+  // The hover bar sits half above the message. Near the top of the feed that half would be cut off under the
+  // header, so there it drops inside the message, below the feed's top edge.
+  const [barTop, setBarTop] = useState<number | null>(null);
+  const placeBar = (e: React.SyntheticEvent<HTMLElement>) => {
+    const feed = e.currentTarget.closest<HTMLElement>('.feed-scroll');
+    if (!feed) return;
+    const room = e.currentTarget.getBoundingClientRect().top - feed.getBoundingClientRect().top;
+    setBarTop(barInside(room));
+  };
 
   useLayoutEffect(() => {
     if (!editing) return;
@@ -663,7 +767,7 @@ function Message({
   ];
   const touch: MenuItemSpec[] = [
     ...(!inThread && onThread ? [{ id: 'thread', label: 'Reply in thread', icon: MessageSquareReply, onSelect: onThread }] : []),
-    ...(m.needsReply && canWrite ? [{ id: 'answer', label: answer, icon: CheckCircle2, onSelect: () => void act(resolve({ id: m._id, resolved: !m.resolved })) }] : []),
+    ...(m.needsReply && canWrite ? [{ id: 'answer', label: answer, icon: CheckCircle2, onSelect: toggleAnswered }] : []),
     ...more,
   ];
 
@@ -684,14 +788,12 @@ function Message({
       </DropdownMenu>
     );
 
-  const replies = `${m.replyCount} ${m.replyCount === 1 ? 'reply' : 'replies'}`;
-  const lastReply = m.lastReplyAt ? `last ${formatDistanceToNowStrict(m.lastReplyAt, { addSuffix: true })}` : '';
-
   return (
     <>
       <article
         tabIndex={0}
         data-message
+        data-sending={isSending(m._id) || undefined}
         className={cn(
           'chat-message group relative flex min-w-0 gap-3 rounded-md px-2 transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:duration-0 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring',
           grouped ? 'is-grouped py-0.5' : 'mt-3 py-1',
@@ -700,6 +802,8 @@ function Message({
         )}
         aria-label={`${author.name} at ${time}`}
         onClick={picking && canDelete ? onPick : undefined}
+        onPointerEnter={placeBar}
+        onFocus={placeBar}
       >
         {picking && (
           <div className="flex w-4 shrink-0 justify-center pt-1">
@@ -742,7 +846,8 @@ function Message({
                 onSend={async (body) => {
                   // Close only once the edit has landed; on failure the editor stays open with the text.
                   try {
-                    report(m._id, await edit({ id: m._id, body }));
+                    const id = await serverId(m._id);
+                    report(id, await edit({ id, body }));
                   } catch (e) {
                     toast.error(errorText(e));
                     throw e;
@@ -752,31 +857,16 @@ function Message({
               />
             </div>
           ) : (
-            <Markdown body={m.body} names={names} className={cn('text-base text-foreground', gone && 'text-subtle-foreground')} />
+            // A message that is only files has no text line: its files sit under the name.
+            (m.body.trim() || !filesOf(m).length) && (
+              <Markdown body={m.body} names={names} className={cn('text-base text-foreground', gone && 'text-subtle-foreground')} />
+            )
           )}
           {!editing && (
             <AttachedFiles files={filesOf(m)} />
           )}
           {m.editedAt && !editing && <span className="text-xs text-subtle-foreground select-none">(edited)</span>}
-          {!inThread && !!m.replyCount && (
-            <Button
-              variant="ghost"
-              size="xs"
-              aria-haspopup="dialog"
-              data-replies
-              onClick={(e) => {
-                e.stopPropagation();
-                e.currentTarget.focus({ preventScroll: true });
-                onThread?.();
-              }}
-              aria-label={rowAction(`${replies}${lastReply ? ` · ${lastReply}` : ''}`, subject)}
-              className="mt-0.5 -ml-2 max-w-full min-w-0 gap-1.5 text-foreground"
-            >
-              <MessageSquareReply className="text-faint-foreground" aria-hidden />
-              <span className="shrink-0 font-medium tabular-nums">{replies}</span>
-              {lastReply && <span className="truncate text-subtle-foreground">{lastReply}</span>}
-            </Button>
-          )}
+          {!inThread && !!m.replyCount && <RepliesButton count={m.replyCount} last={m.lastReplyAt} subject={subject} onOpen={onThread} />}
         </div>
 
         {grouped && !editing && !picking && touchMenu('message-touch-actions absolute -top-1 -right-1.5 z-[1]')}
@@ -784,7 +874,14 @@ function Message({
         {/* Shown on hover or focus, and while its menu is open: the menu is placed against "More actions", so a
             hidden bar would send it to the window's corner once the pointer moves onto the menu. */}
         {!editing && !picking && (
-          <div className="message-hover-actions absolute top-0 right-2 hidden -translate-y-1/2 items-center gap-0.5 rounded-lg bg-popover p-0.5 shadow-float group-focus-within:flex group-hover:flex has-data-popup-open:flex">
+          <div
+            data-inside={barTop !== null || undefined}
+            style={barTop !== null ? { top: barTop } : undefined}
+            className={cn(
+              'message-hover-actions absolute top-0 right-2 hidden items-center gap-0.5 rounded-lg bg-popover p-0.5 shadow-float group-focus-within:flex group-hover:flex has-data-popup-open:flex',
+              barTop === null && '-translate-y-1/2',
+            )}
+          >
             {!inThread && onThread && (
               <Hint label="Reply in thread">
                 <Button variant="ghost" size="icon-sm" aria-label={rowAction('Reply in thread', subject)} aria-haspopup="dialog" onClick={onThread}>
@@ -794,7 +891,7 @@ function Message({
             )}
             {m.needsReply && canWrite && (
               <Hint label={answer}>
-                <Button variant="ghost" size="icon-sm" aria-label={rowAction(answer, subject)} onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}>
+                <Button variant="ghost" size="icon-sm" aria-label={rowAction(answer, subject)} onClick={toggleAnswered}>
                   <CheckCircle2 />
                 </Button>
               </Hint>
@@ -826,7 +923,7 @@ function Message({
         }
         confirmLabel="Delete"
         destructive
-        onConfirm={() => deleting && remove({ id: deleting.id })}
+        onConfirm={async () => deleting && remove({ id: await serverId(deleting.id) })}
       />
       {fileRemoval.dialog}
     </>

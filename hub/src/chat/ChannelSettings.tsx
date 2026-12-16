@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useMutation } from 'convex/react';
+import { useConvex, useMutation } from 'convex/react';
 import { useNavigate } from 'react-router';
 import { Archive, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -14,6 +14,7 @@ import { FolderPicker } from '@/folders/FolderUI';
 import { useFileItem, useFolders } from '@/folders/model';
 import { isAdmin, useCan, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+import { channelDrafts, clearChatDraft } from './drafts';
 
 type Channel = { _id: Id<'channels'>; name: string; topic?: string; folderId?: Id<'folders'> };
 
@@ -37,6 +38,7 @@ export function ChannelSettingsDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const w = useWorkspace();
+  const client = useConvex();
   const canEdit = useCan('chat', 'edit', projectId);
   const admin = isAdmin(w);
   const [deleting, setDeleting] = useState(false);
@@ -62,7 +64,16 @@ export function ChannelSettingsDialog({
           </DialogContent>
         </Dialog>
       )}
-      <DeleteForeverDialog target={{ kind: 'channel', id: channel._id }} open={deleting} onOpenChange={setDeleting} onDeleted={() => navigate(leaveTo)} />
+      <DeleteForeverDialog
+        target={{ kind: 'channel', id: channel._id }}
+        open={deleting}
+        onOpenChange={setDeleting}
+        onDeleted={() => {
+          // Deleted on purpose: what was half written in it goes too, rather than waiting on this device.
+          for (const { key } of channelDrafts(client.homeId, w.me._id, channel._id)) clearChatDraft(key);
+          navigate(leaveTo);
+        }}
+      />
     </>
   );
 }
