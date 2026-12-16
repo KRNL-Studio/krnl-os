@@ -5,6 +5,7 @@ import { Step, Transform } from '@tiptap/pm/transform';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
+import { sha256 } from './keys';
 import { blocksNode, documentSchema, parseDocument } from './lib/document';
 
 const ALL = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'view' } as const;
@@ -320,4 +321,22 @@ test('an unknown or removed id is kept in the page and tells nobody', async () =
   await w.type(w.owner, [{ id: 'g', content: [named(ghost, 'Ghost'), text(' was here')] }]);
   const read = await w.owner.action(internal.docsNode.readDocument, { docId: w.docId });
   expect(read.markdown).toBe(`[@Ghost](mention:${ghost}) was here\n`);
+});
+
+test("a guest's mention tells no one their directory hides", async () => {
+  const w = await world();
+  // An agent on the owner's device holds a workspace-wide grant: it reads the page, and a guest of Vale does not see it.
+  const { key } = await w.owner.mutation(api.keys.create, { workspaceId: w.ws, label: 'ROG' });
+  await w.t.mutation(internal.agentApi.call, { tokenHash: await sha256(key), agent: 'codex@rog', action: 'checkin', args: {} });
+  const codexId = (await w.owner.query(api.members.list, { workspaceId: w.ws })).find((m) => m.member.name === 'codex@rog')!.member._id;
+  const told = () =>
+    w.t.run((ctx) => ctx.db.query('notifications').withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', codexId)).take(50));
+  await w.type(w.client.who, [{ id: 'a', content: [named(codexId, 'codex@rog'), text(' check the venue')] }]);
+  expect(await told()).toEqual([]);
+  // A member's mention of the same agent tells it.
+  await w.type(w.priya.who, [
+    { id: 'a', content: [named(codexId, 'codex@rog'), text(' check the venue')] },
+    { id: 'b', content: [named(codexId, 'codex@rog'), text(' and the menu')] },
+  ]);
+  expect((await told()).map((n) => n.docId)).toEqual([w.docId]);
 });

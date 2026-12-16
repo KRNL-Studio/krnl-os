@@ -24,7 +24,9 @@ use super::scan::take_visible;
 use super::session_route::{held_starters_may_push, may_push_from, recorded_run};
 use super::sessions::RESUME_QUIET_MS;
 use super::{fields, now_ms, str_of};
-use crate::access::{access, device_for, folders_of, lets, perms_for, unique, viewer_for, Feature, Level, Place};
+use crate::access::{
+    access, device_for, directory_of, folders_of, lets, perms_for, unique, viewer_for, Feature, Level, Place,
+};
 use crate::rpc::Ctx;
 
 /// The longest prompt a waiting run grows to as more is added to it.
@@ -154,12 +156,20 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         let key = format!("{}-{number}", str_of(&project, "key"));
         let title = str_of(issue, "title");
         if let Some(comment) = a.comment {
+            // Named as the comment's inbox items name them (issues.rs, comment_on): members of this workspace the
+            // writer may see. Any other id stays an id.
             let mut names = HashMap::new();
+            let directory = directory_of(ctx, w, by)?;
             for raw in mention_ids(comment) {
                 if !is_id_of(&raw, Table::Members) {
                     continue;
                 }
-                if let Some(x) = w.get(Table::Members, &raw)? {
+                let Some(x) = w.get(Table::Members, &raw)? else { continue };
+                let shown = match &directory {
+                    Some(directory) => directory.sees(ctx, w, &x)?,
+                    None => true,
+                };
+                if x.get("workspaceId") == agent.get("workspaceId") && shown {
                     names.insert(raw, str_of(&x, "name").to_owned());
                 }
             }

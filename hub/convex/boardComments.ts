@@ -10,6 +10,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { access, fail, isAdmin, memberOf, requireMember, type Level } from './lib/access';
 import { findCard, replayBoard } from './lib/boardOps';
 import { mentionIds, plain } from './lib/mentions';
+import { directoryOf } from './lib/directory';
 import { notify } from './lib/notify';
 
 type Ctx = QueryCtx | MutationCtx;
@@ -108,10 +109,12 @@ async function cardNameOf(ctx: MutationCtx, board: Doc<'boards'>, cardId: string
 async function tellPeople(ctx: MutationCtx, me: Doc<'members'>, board: Doc<'boards'>, comment: Doc<'boardComments'>) {
   const names = new Map<string, string>();
   const mentioned: Doc<'members'>[] = [];
+  const directory = await directoryOf(ctx, me);
   for (const raw of mentionIds(comment.body)) {
     const id = ctx.db.normalizeId('members', raw);
     const m = id ? await ctx.db.get('members', id) : null;
-    if (m && m.workspaceId === board.workspaceId) {
+    // Someone hidden from a guest stays an id in the text, named to no one and told nothing (messages.ts, mentionsIn).
+    if (m && m.workspaceId === board.workspaceId && (!directory || (await directory(m)))) {
       names.set(m._id, m.name);
       mentioned.push(m);
     }

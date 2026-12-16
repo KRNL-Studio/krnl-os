@@ -8,6 +8,7 @@ import { notify } from './notify';
 import { noteReply } from './threads';
 import { takeVisible } from './scan';
 import { deviceFor } from './runPolicy';
+import { directoryOf } from './directory';
 import { mayPush, recordedRun } from './sessionRoute';
 import { RESUME_QUIET_MS } from './sessions';
 
@@ -81,11 +82,14 @@ export async function onAgentAddressed(
     const project = (await ctx.db.get('projects', issue.projectId))!;
     const key = `${project.key}-${issue.number}`;
     if (a.comment !== undefined) {
+      // Named as the comment's inbox items name them (issues.ts, commentOn): members of this workspace the writer
+      // may see. Any other id stays an id.
       const names = new Map<string, string>();
+      const directory = await directoryOf(ctx, a.by);
       for (const raw of mentionIds(a.comment)) {
         const id = ctx.db.normalizeId('members', raw);
         const x = id ? await ctx.db.get('members', id) : null;
-        if (x) names.set(raw, x.name);
+        if (x && x.workspaceId === a.agent.workspaceId && (!directory || (await directory(x)))) names.set(raw, x.name);
       }
       said = plain(a.comment, names);
       prompt = `${a.by.name} mentioned you in a comment on ${key}: ${issue.title}\n\n${said}\n\nThe issue says:\n${issue.description ?? '(no description)'}\n\nReply with issue_comment {id: "${key}"}.`;

@@ -110,12 +110,16 @@ export async function notifyMentions(
   const was = mentionsIn(before);
   let place: Place | undefined;
   let told = 0;
+  // Someone hidden from a guest is told nothing, as in chat (messages.ts, mentionsIn).
+  const writer = await ctx.db.get('members', by);
+  const directory = writer ? await directoryOf(ctx, writer) : null;
   for (const [memberId, now] of mentionsIn(after)) {
     const then = was.get(memberId);
     if (now.count <= (then?.count ?? 0)) continue;
     const id = ctx.db.normalizeId('members', memberId);
     const member = id ? await ctx.db.get('members', id) : null;
     if (!member || member.workspaceId !== doc.workspaceId || member._id === by) continue;
+    if (directory && !(await directory(member))) continue;
     // A page that cannot be placed (its database is gone) counts as restricted, and saving it still works.
     place ??= await access(ctx, member).listPlace(doc);
     if (!(await readsOnOwn(ctx, await foldersOf(ctx, doc.workspaceId), member, place))) continue;

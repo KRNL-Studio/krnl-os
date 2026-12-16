@@ -2766,11 +2766,17 @@ pub(crate) fn comment_on(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, body: &
     let workspace_id = str_of(&issue, "workspaceId");
     let mut names = HashMap::new();
     let mut mentioned = Vec::new();
+    let directory = directory_of(ctx, w, me)?;
     for raw in mention_ids(text) {
         let Some(m) = (if is_id_of(&raw, Table::Members) { w.get(Table::Members, &raw)? } else { None }) else {
             continue;
         };
-        if str_of(&m, "workspaceId") == workspace_id {
+        // Someone hidden from a guest stays an id in the text, named to no one and told nothing (chat.rs, mentions_in).
+        let shown = match &directory {
+            Some(directory) => directory.sees(ctx, w, &m)?,
+            None => true,
+        };
+        if str_of(&m, "workspaceId") == workspace_id && shown {
             names.insert(str_of(&m, "_id").to_owned(), str_of(&m, "name").to_owned());
             // An archived agent keeps its name in the comment and is told nothing (KOB-3).
             if !truthy(m.get("archivedAt")) {

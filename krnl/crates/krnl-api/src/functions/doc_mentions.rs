@@ -199,6 +199,11 @@ pub(crate) fn notify_mentions(
     let after = Value::Array(after.to_vec());
     let mut place = None;
     let mut told = 0;
+    // Someone hidden from a guest is told nothing, as in chat (chat.rs, mentions_in).
+    let directory = match w.get(Table::Members, by)? {
+        Some(writer) => directory_of(ctx, w, &writer)?,
+        None => None,
+    };
     for (member_id, now) in mentions_in(Some(&after)) {
         let then = was.get(&member_id);
         if now.count <= then.map_or(0, |n| n.count) {
@@ -208,6 +213,11 @@ pub(crate) fn notify_mentions(
         let Some(member) = member else { continue };
         if member.get("workspaceId") != doc.get("workspaceId") || str_of(&member, "_id") == by {
             continue;
+        }
+        if let Some(directory) = &directory {
+            if !directory.sees(ctx, w, &member)? {
+                continue;
+            }
         }
         if place.is_none() {
             place = Some(access(ctx, w, &member).list_place(doc, None)?);
