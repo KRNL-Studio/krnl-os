@@ -171,18 +171,20 @@ export function FormBuilder({
                       />
                       Required
                     </label>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={i === 0}
-                      onClick={() => {
-                        const next = [...fields];
-                        [next[i - 1], next[i]] = [next[i], next[i - 1]];
-                        setFields(next);
-                      }}
-                    >
-                      Move up
-                    </Button>
+                    {/* The first question has nowhere to move up to, so it offers no Move up. */}
+                    {i > 0 && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          const next = [...fields];
+                          [next[i - 1], next[i]] = [next[i], next[i - 1]];
+                          setFields(next);
+                        }}
+                      >
+                        Move up
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="ghost"
@@ -218,18 +220,22 @@ export function FormBuilder({
           ]}
         />
       </fieldset>
-      <fieldset className="space-y-3">
-        <legend className="mb-2 text-sm font-medium">Hidden defaults</legend>
+      <fieldset className="space-y-2">
+        <legend className="mb-1 text-sm font-medium">Hidden defaults</legend>
+        <p className="text-xs text-muted-foreground">Every response gets these values. Leave one empty to set nothing.</p>
         {database.properties
           .filter((p) => !automatic(p.type) && p.type !== 'files' && !fields.some((f) => f.propertyId === p.id))
           .map((p) => (
-            <div className="flex gap-3 items-center" key={p.id}>
-              <span className="w-28 shrink-0 text-sm text-muted-foreground">{p.name}</span>
-              <div className="db-property-value flex min-w-0 flex-1 items-center rounded-md px-2">
+            <div className="flex items-center gap-3" key={p.id}>
+              <span className="w-28 shrink-0 text-sm break-words text-muted-foreground">{p.name}</span>
+              {/* A field's frame, so an empty default reads as a value to fill in and not as a line of text. */}
+              <div className="db-form-default">
                 <Cell
                   property={p}
                   value={defaults[p.id]}
                   editable
+                  // As on a row page: a click on the value starts editing it, as a field in a form does.
+                  wrap
                   members={cellMembers(members)}
                   commit={(v) => {
                     const next = { ...defaults };

@@ -694,3 +694,21 @@
 .bn-shadcn .db-linked-view .db-linked-title svg,
 .bn-shadcn .db-linked-view .db-search-field > svg,
 .bn-shadcn .db-linked-view svg.db-header-icon { width: 14px; height: 14px; }
+
+/* A form's hidden default: a 32 px value in a field's frame (spec 2.7, 3.9), so an empty one reads as a field. */
+.db-form-default {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+  min-height: var(--h-32);
+  padding: 0 8px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+}
+.db-form-default:hover { background: var(--fill-hover); }
+.db-form-default .db-cell-edit { opacity: 1; color: var(--faint-foreground); }
+@media (max-width: 767px) {
+  .db-form-default { min-height: var(--h-44); }
+}
