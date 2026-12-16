@@ -1,0 +1,154 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { IntelligentUiBlock } from '../IntelligentUiBlock';
+import { parseNumber } from '../blocks/SetValueRow';
+import { createStaticDataSource, setWidgetValue, type ResolveContext } from '../resolve';
+import type { EmbeddedWidgetBlock, UiBlock } from '../schema';
+import { burnTrackerSampleData, burnTrackerTemplateV1 } from '../templates/burnTracker';
+
+const TODAY = '2026-11-24';
+const context: ResolveContext = { today: TODAY, locale: 'en-IN' };
+const data = () => createStaticDataSource(burnTrackerSampleData(TODAY));
+
+let root: Root;
+let host: HTMLDivElement;
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  document.body.innerHTML = '';
+  vi.unstubAllGlobals();
+});
+
+function findWidget(root: UiBlock, id: string): EmbeddedWidgetBlock | undefined {
+  if (root.id === id && root.type === 'embedded_widget') return root;
+  const children = root.type === 'tabs' ? root.tabs.flatMap((t) => t.children) : 'children' in root ? root.children : [];
+  for (const child of children) {
+    const found = findWidget(child, id);
+    if (found) return found;
+  }
+}
+
+const buttons = () => [...host.querySelectorAll('button')];
+const button = (name: string) => buttons().find((b) => b.textContent === name);
+
+function type(input: HTMLInputElement, text: string) {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, text);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+describe("a widget's unset value", () => {
+  test('the burn tracker offers Set for its cash, and saves the number typed', async () => {
+    const onSetValue = vi.fn(() => Promise.resolve());
+    await act(async () =>
+      root.render(
+        <IntelligentUiBlock spec={burnTrackerTemplateV1} blockId="widget_runway" data={data()} context={context} onSetValue={onSetValue} />,
+      ),
+    );
+    // Cash is the one value the template leaves empty; the cap has one, so it gets no row.
+    const rows = [...host.querySelectorAll('[data-set-value]')];
+    expect(rows.map((r) => r.getAttribute('data-set-value'))).toEqual(['cashInBank']);
+    expect(rows[0].textContent).toContain('Cash in the bank in rupees: not set');
+    expect(button('Set')!.getAttribute('aria-label')).toBe('Set cash in the bank in rupees');
+
+    await act(async () => button('Set')!.click());
+    const input = host.querySelector<HTMLInputElement>('[data-set-value] input')!;
+    expect(button('Save')!.disabled).toBe(true);
+
+    await act(async () => type(input, 'lots'));
+    expect(host.textContent).toContain('Enter a number, such as 1850000.');
+    expect(button('Save')!.disabled).toBe(true);
+
+    await act(async () => type(input, '18,50,000'));
+    expect(host.textContent).not.toContain('Enter a number');
+    await act(async () => button('Save')!.click());
+    expect(onSetValue).toHaveBeenCalledTimes(1);
+    expect(onSetValue).toHaveBeenCalledWith({ blockId: 'widget_runway', key: 'cashInBank', value: 1850000 });
+    // Saved: the field closes. The row itself goes once the page comes back with the number in it.
+    expect(host.querySelector('[data-set-value] input')).toBeNull();
+  });
+
+  test('a failed save keeps the field open with the number in it', async () => {
+    const onSetValue = vi.fn(() => Promise.reject(new Error('refused')));
+    await act(async () =>
+      root.render(
+        <IntelligentUiBlock spec={burnTrackerTemplateV1} blockId="widget_runway" data={data()} context={context} onSetValue={onSetValue} />,
+      ),
+    );
+    await act(async () => button('Set')!.click());
+    await act(async () => type(host.querySelector<HTMLInputElement>('[data-set-value] input')!, '1850000'));
+    await act(async () => button('Save')!.click());
+    expect(onSetValue).toHaveBeenCalledTimes(1);
+    expect(host.querySelector<HTMLInputElement>('[data-set-value] input')?.value).toBe('1850000');
+  });
+
+  test('someone who cannot change the page sees no Set', async () => {
+    await act(async () =>
+      root.render(<IntelligentUiBlock spec={burnTrackerTemplateV1} blockId="widget_runway" data={data()} context={context} />),
+    );
+    expect(host.querySelector('iframe')).not.toBeNull();
+    expect(host.querySelector('[data-set-value]')).toBeNull();
+    expect(button('Set')).toBeUndefined();
+  });
+
+  test('a value already set gets no row', async () => {
+    const spec = setWidgetValue(burnTrackerTemplateV1, { blockId: 'widget_runway', key: 'cashInBank', value: 1850000 })!;
+    await act(async () =>
+      root.render(<IntelligentUiBlock spec={spec} blockId="widget_runway" data={data()} context={context} onSetValue={() => {}} />),
+    );
+    expect(host.querySelector('[data-set-value]')).toBeNull();
+  });
+});
+
+describe('setWidgetValue', () => {
+  test('sets one value binding in a copy and leaves the original alone', () => {
+    const next = setWidgetValue(burnTrackerTemplateV1, { blockId: 'widget_runway', key: 'cashInBank', value: 1850000 });
+    expect(next).not.toBeNull();
+    expect(findWidget(next!.root, 'widget_runway')!.bindings.cashInBank).toEqual({ kind: 'value', value: 1850000 });
+    expect(findWidget(burnTrackerTemplateV1.root, 'widget_runway')!.bindings.cashInBank).toEqual({ kind: 'value', value: null });
+    // Nothing else moved.
+    const before = findWidget(burnTrackerTemplateV1.root, 'widget_runway')!.bindings;
+    const after = findWidget(next!.root, 'widget_runway')!.bindings;
+    expect({ ...after, cashInBank: before.cashInBank }).toEqual(before);
+  });
+
+  test('refuses what is not a value binding of that widget, and a number that is not one', () => {
+    const spec = burnTrackerTemplateV1;
+    const bindings = findWidget(spec.root, 'widget_runway')!.bindings;
+    const rowsKey = Object.keys(bindings).find((k) => bindings[k].kind !== 'value')!;
+    expect(rowsKey).toBeDefined();
+    expect(setWidgetValue(spec, { blockId: 'widget_runway', key: rowsKey, value: 1 })).toBeNull();
+    expect(setWidgetValue(spec, { blockId: 'widget_runway', key: 'nope', value: 1 })).toBeNull();
+    expect(setWidgetValue(spec, { blockId: 'widget_runway', key: '__proto__', value: 1 })).toBeNull();
+    expect(setWidgetValue(spec, { blockId: 'no_such_block', key: 'cashInBank', value: 1 })).toBeNull();
+    expect(setWidgetValue(spec, { blockId: 'widget_runway', key: 'cashInBank', value: Number.NaN })).toBeNull();
+    expect(setWidgetValue(spec, { blockId: 'widget_runway', key: 'cashInBank', value: Infinity })).toBeNull();
+  });
+});
+
+test('parseNumber reads a number as a person types one', () => {
+  expect(parseNumber('1850000')).toBe(1850000);
+  expect(parseNumber('18,50,000')).toBe(1850000);
+  expect(parseNumber(' 1 850 000 ')).toBe(1850000);
+  expect(parseNumber('-12.5')).toBe(-12.5);
+  expect(parseNumber('')).toBeNull();
+  expect(parseNumber('12abc')).toBeNull();
+  expect(parseNumber('1e9')).toBeNull();
+  expect(parseNumber('₹100')).toBeNull();
+});

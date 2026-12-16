@@ -1045,3 +1045,27 @@ export function repairBinding(spec: UiPageSpecV1, repair: BindingRepair): UiPage
   if (!applied) return null;
   return validateUiPageSpec(next).ok ? next : null;
 }
+
+/** A number a person gives a widget's `value` read, such as the cash a burn tracker has no way to know. */
+export type ValueSet = { blockId: string; key: string; value: number };
+
+/**
+ * A copy of the spec with one embedded widget's `value` binding set to a number, or null when the set is not
+ * one: no such block, a key the block does not bind as a value, a number that is not finite, or a result that
+ * would not validate. The original is left alone.
+ */
+export function setWidgetValue(spec: UiPageSpecV1, set: ValueSet): UiPageSpecV1 | null {
+  if (typeof set.key !== 'string' || RESERVED_KEYS.has(set.key)) return null;
+  if (typeof set.value !== 'number' || !Number.isFinite(set.value)) return null;
+  const next = structuredClone(spec);
+  let applied = false;
+  walkBlocks(next.root, (block) => {
+    if (applied || block.id !== set.blockId || block.type !== 'embedded_widget') return;
+    if (!Object.prototype.hasOwnProperty.call(block.bindings, set.key)) return;
+    if (block.bindings[set.key].kind !== 'value') return;
+    block.bindings[set.key] = { kind: 'value', value: set.value };
+    applied = true;
+  });
+  if (!applied) return null;
+  return validateUiPageSpec(next).ok ? next : null;
+}

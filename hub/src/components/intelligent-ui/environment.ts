@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import type { IntelligentUiEnvironment, UiExecuteAction } from './context';
-import { defaultContext, type BindingRepair, type ResolveContext, type UiDataSource } from './resolve';
+import { defaultContext, type BindingRepair, type ResolveContext, type UiDataSource, type ValueSet } from './resolve';
 import type { UiPageSpecV1, UiWidgetDefinitionV1 } from './schema';
 
 export type IntelligentUiHostProps = {
@@ -11,6 +11,7 @@ export type IntelligentUiHostProps = {
   widgets?: UiWidgetDefinitionV1[];
   onExecuteAction?: UiExecuteAction;
   onRepairBinding?: (repair: BindingRepair) => void | Promise<unknown>;
+  onSetValue?: (set: ValueSet) => void | Promise<unknown>;
   /**
    * Where widgets' sandbox document is served. Default `/widget-sandbox.html`. `null` writes it into
    * srcdoc instead (tests and previews whose page policy allows inline scripts).
@@ -20,14 +21,14 @@ export type IntelligentUiHostProps = {
 
 /** Builds the environment the blocks read, from a page spec and the host's props. */
 export function useEnvironment(spec: Pick<UiPageSpecV1, 'locale' | 'widgets'> | undefined, props: IntelligentUiHostProps): IntelligentUiEnvironment {
-  const { data, context, widgets, onExecuteAction, onRepairBinding, widgetSandboxSrc } = props;
+  const { data, context, widgets, onExecuteAction, onRepairBinding, onSetValue, widgetSandboxSrc } = props;
   const locale = spec?.locale;
   const specWidgets = spec?.widgets;
   const resolve = useMemo(() => context ?? defaultContext({ locale }), [context, locale]);
   const all = useMemo(() => [...(specWidgets ?? []), ...(widgets ?? [])], [specWidgets, widgets]);
   return useMemo(
-    () => ({ data, resolve, widgets: all, onExecuteAction, onRepairBinding, widgetSandboxSrc }),
-    [data, resolve, all, onExecuteAction, onRepairBinding, widgetSandboxSrc],
+    () => ({ data, resolve, widgets: all, onExecuteAction, onRepairBinding, onSetValue, widgetSandboxSrc }),
+    [data, resolve, all, onExecuteAction, onRepairBinding, onSetValue, widgetSandboxSrc],
   );
 }
 

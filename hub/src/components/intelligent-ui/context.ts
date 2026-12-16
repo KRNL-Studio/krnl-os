@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import type { BindingRepair, ResolveContext, UiDataSource } from './resolve';
+import type { BindingRepair, ResolveContext, UiDataSource, ValueSet } from './resolve';
 import type { UiAction, UiWidgetDefinitionV1 } from './schema';
 
 /** Where an action came from, so the host can log it and scope permissions. */
@@ -18,6 +18,8 @@ export type IntelligentUiEnvironment = {
   onExecuteAction?: UiExecuteAction;
   /** Saves a repaired binding. Without it, the repair card only explains what broke. */
   onRepairBinding?: (repair: BindingRepair) => void | Promise<unknown>;
+  /** Saves a number for a widget's unset `value` read. Without it, an unset value only shows as not set. */
+  onSetValue?: (set: ValueSet) => void | Promise<unknown>;
   /** Where widgets' sandbox document is served; see SandboxedWidgetProps.sandboxSrc. */
   widgetSandboxSrc?: string | null;
 };

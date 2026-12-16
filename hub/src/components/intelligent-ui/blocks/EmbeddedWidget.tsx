@@ -9,6 +9,7 @@ import { findWidgetDefinition, type EmbeddedWidgetBlock, type UiAction } from '.
 import { widgetDefinitionKey } from '../widgetBridge';
 import { BlockFrame } from './BlockFrame';
 import { RepairBindingCard } from './RepairBindingCard';
+import { SetValueRow } from './SetValueRow';
 
 /** A Tier 2 widget placed on a page: finds its definition, computes its declared reads, mounts the sandbox. */
 export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
@@ -32,6 +33,13 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
     [onExecuteAction, block.id, definition],
   );
   const describe = useCallback((action: UiAction) => describeAction(action, env.data, env.resolve), [env.data, env.resolve]);
+  const { onSetValue } = env;
+  // The `value` reads the manifest declares and the page leaves empty. Only a number can be set here.
+  const unset = (definition?.manifest.reads ?? []).filter((read) => {
+    if (read.kind !== 'value' || !Object.prototype.hasOwnProperty.call(block.bindings, read.key)) return false;
+    const binding = block.bindings[read.key];
+    return binding.kind === 'value' && binding.value === null;
+  });
 
   if (!definition || !resolved)
     return (
@@ -61,6 +69,15 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
         describeAction={describe}
         sandboxSrc={env.widgetSandboxSrc}
       />
+      {onSetValue &&
+        unset.map((read) => (
+          <SetValueRow
+            key={read.key}
+            readKey={read.key}
+            label={read.description ?? read.key}
+            onSave={(value) => onSetValue({ blockId: block.id, key: read.key, value })}
+          />
+        ))}
     </BlockFrame>
   );
 }
