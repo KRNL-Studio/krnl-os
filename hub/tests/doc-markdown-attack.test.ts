@@ -304,7 +304,7 @@ describe('the addresses read as links where Markdown can say so', () => {
     );
   });
 
-  test('a www address and an address inside a link\'s text are written so nothing links them', async () => {
+  test('a www address and an address inside a link\'s text are escaped, so the parser keeps every character of them', async () => {
     const url = 'https://example.com/a';
     const { markdown } = await readableMarkdown(
       [para('www.example.com'), { type: 'paragraph', content: [{ type: 'link', href: url, content: [text(url)] }] }],
