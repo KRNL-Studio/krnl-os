@@ -711,6 +711,22 @@ pub(crate) fn file_item(
     if active_deletion(w, item_id)?.is_some() {
         return Err(not_found(format!("No such {noun}")));
     }
+    // Access first, so that what is said about the item below goes only to someone who may change it.
+    let ac = access(ctx, w, me);
+    let feature = kind.feature();
+    let from = opt(&item, "folderId");
+    if !ac.open(from)? {
+        return Err(not_found(format!("No such {noun}")));
+    }
+    let need_edit = || forbidden(format!("You need edit access to {} here", feature.name()));
+    let at = |project: Option<&str>, folder: Option<&str>| Place {
+        project_id: project.map(str::to_owned),
+        folder_id: folder.map(str::to_owned),
+        ..Place::default()
+    };
+    if !ac.can(&at(opt(&item, "projectId"), from), feature, Level::Edit)? {
+        return Err(need_edit());
+    }
     let Some(project_id) = opt(&item, "projectId") else {
         return Err(bad("Only things in a project go in its folders"));
     };
@@ -726,24 +742,9 @@ pub(crate) fn file_item(
     if kind == ItemKind::Channel && str_of(&item, "name") == "general" {
         return Err(bad("Every project keeps its general channel at the top"));
     }
-    let ac = access(ctx, w, me);
-    let feature = kind.feature();
-    let from = opt(&item, "folderId");
-    if !ac.open(from)? {
-        return Err(not_found(format!("No such {noun}")));
-    }
-    let need_edit = || forbidden(format!("You need edit access to {} here", feature.name()));
-    let at = |folder: Option<&str>| Place {
-        project_id: Some(project_id.to_owned()),
-        folder_id: folder.map(str::to_owned),
-        ..Place::default()
-    };
-    if !ac.can(&at(from), feature, Level::Edit)? {
-        return Err(need_edit());
-    }
     if let Some(to) = folder_id {
         visible_folder(&ac, to, Some(project_id))?;
-        if !ac.can(&at(Some(to)), feature, Level::Edit)? {
+        if !ac.can(&at(Some(project_id), Some(to)), feature, Level::Edit)? {
             return Err(need_edit());
         }
     }
@@ -1161,6 +1162,37 @@ mod tests {
         assert_eq!(within(Some(&quiet), &[Some(&secret)], None), None);
         // No project: the workspace's own channels.
         assert_eq!(within(None, &[None], None), id(&lobby));
+    }
+
+    // TS: folders.test.ts "filing something says nothing about it to someone who may not change it"
+    #[test]
+    fn filing_something_says_nothing_about_it_to_someone_who_may_not_change_it() {
+        use crate::functions::world::World;
+        let w = World::new("file-says-nothing");
+        let (priya, priya_id) = w.join("priya");
+        let (sam, sam_id) = w.join("sam");
+        let res = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "ResumeGuru" }));
+        let closed = w.ok(&w.owner, "folders:create", json!({ "projectId": res, "name": "Admin" }));
+        w.ok(&w.owner, "folders:setAccess", json!({ "folderId": closed, "members": [priya_id] }));
+        let doc = w.ok(&priya, "docs:create", json!({ "workspaceId": w.ws, "projectId": res, "title": "Salaries" }));
+        let child = json!({ "workspaceId": w.ws, "projectId": res, "parentId": doc, "title": "Bands" });
+        let child = w.ok(&priya, "docs:create", child);
+        w.ok(&priya, "folders:file", json!({ "kind": "doc", "id": doc, "folderId": closed }));
+        // Sam cannot see the page, so he hears only that there is no such page, not where it must go.
+        let out = json!({ "kind": "doc", "id": child, "folderId": null });
+        let said = w.refused(&sam, "folders:file", out.clone());
+        assert!(said.contains("No such doc"), "{said}");
+        let said = w.refused(&priya, "folders:file", out);
+        assert!(said.contains("parent page"), "{said}");
+        // Someone who may only read a project hears that they cannot change it, not that it is being deleted.
+        let view = json!({ "chat": "view", "issues": "view", "docs": "view", "boards": "view", "agents": "none" });
+        w.ok(&w.owner, "members:setAccess", json!({ "memberId": sam_id, "projectId": res, "perms": view }));
+        w.patch(Table::Projects, res.as_str().unwrap(), json!({ "deletingAt": 1_700_000_000_000_i64 }));
+        let rename = json!({ "projectId": res, "name": "Renamed" });
+        let said = w.refused(&sam, "projects:update", rename.clone());
+        assert!(said.contains("You cannot change this project"), "{said}");
+        let said = w.refused(&priya, "projects:update", rename);
+        assert!(said.contains("being deleted for good"), "{said}");
     }
 
     /// The desktop walk (KOB-187) saw a page made in a folder missing from the sidebar until a later refresh.
