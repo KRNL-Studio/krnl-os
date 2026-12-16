@@ -298,6 +298,37 @@ describe('the Issue keys on the keyboard row', () => {
     expect(trigger('Nobody has this one', 'Priority').getAttribute('aria-expanded')).toBe('true');
   });
 
+  test('S, P and I do nothing while typing in a field, or with a dialog open', async () => {
+    screen.mobile = false;
+    const host = await render(issuesPage());
+    await moveTo(host, 'Nobody has this one');
+    const expanded = () => [
+      ...host.querySelectorAll('[aria-label^="Status:"][aria-expanded=true], [aria-label^="Priority:"][aria-expanded=true]'),
+    ];
+    // Typed into a field: the letters are words, not shortcuts.
+    const field = document.body.appendChild(document.createElement('input'));
+    field.focus();
+    for (const key of ['s', 'p', 'i'])
+      await act(async () => {
+        field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      });
+    expect(expanded()).toEqual([]);
+    expect(update).not.toHaveBeenCalled();
+    field.remove();
+    // A dialog open over the list (New issue, say) keeps them too.
+    const dialog = document.body.appendChild(document.createElement('div'));
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('data-open', '');
+    for (const key of ['s', 'p', 'i']) await press(key);
+    expect(expanded()).toEqual([]);
+    expect(document.querySelector('[role=menu]')).toBeNull();
+    expect(update).not.toHaveBeenCalled();
+    dialog.remove();
+    // With both gone, the same key works, so the test above is not passing for another reason.
+    await press('s');
+    expect(expanded()).toHaveLength(1);
+  });
+
   test('I assigns the row to me, and does nothing on a row that is mine already', async () => {
     screen.mobile = false;
     const host = await render(issuesPage());
