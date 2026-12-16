@@ -159,7 +159,8 @@ class ReleaseRunnerTests(unittest.TestCase):
             with self.subTest(environment=environment):
                 self.assertIn("sign: a job that names TAURI_SIGNING_PRIVATE_KEY needs `environment: release`",
                               validate("krnl-release.yml", secret_job(environment=environment)))
-        self.assertEqual(validate("krnl-release.yml", secret_job(environment="{name: release, url: x}")), [])
+        self.assertIn("sign: a job that names TAURI_SIGNING_PRIVATE_KEY needs `environment: release`",
+                      validate("krnl-release.yml", secret_job(environment="{name: release, url: x}")))
         mac = secret_job("[self-hosted, macOS, ARM64, krnl-mac]", secret="secrets.APPLE_CERTIFICATE",
                          extra="    timeout-minutes: 60\n")
         self.assertEqual(validate("krnl-release.yml", mac), [])
@@ -198,14 +199,15 @@ class ReleaseRunnerTests(unittest.TestCase):
         self.assertIn("a release secret is named outside a job, where every job would get it", validate("pr.yml", top))
 
     def test_space_inside_a_secret_name_still_names_it(self):
-        for gap in ("\n            ", "\t", " "):
-            with self.subTest(gap=repr(gap)):
-                text = secret_job(LINUX, condition=GUARD, environment=None,
-                                  secret="secrets" + gap + ".TAURI_SIGNING_PRIVATE_KEY")
-                if "\n" in gap:
-                    text = text.replace("KEY: ${{", "KEY: |-\n            ${{")
-                errors = validate("krnl-release.yml", text)
-                self.assertIn("sign: a job that names TAURI_SIGNING_PRIVATE_KEY needs `environment: release`", errors)
+        plain = "KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}"
+        for written in ("KEY: |-\n            ${{ secrets\n            .TAURI_SIGNING_PRIVATE_KEY }}",
+                        'KEY: "${{ secrets\\t.TAURI_SIGNING_PRIVATE_KEY }}"',
+                        "KEY: ${{ secrets . TAURI_SIGNING_PRIVATE_KEY }}"):
+            with self.subTest(written=written):
+                text = secret_job(LINUX, condition=GUARD, environment=None).replace(plain, written)
+                self.assertNotIn(plain, text)
+                self.assertIn("sign: a job that names TAURI_SIGNING_PRIVATE_KEY needs `environment: release`",
+                              validate("krnl-release.yml", text))
 
     def test_other_names_that_hold_the_word_secrets_are_not_the_secrets_context(self):
         for value in ("steps.secrets-check.outputs.ok", "contains(github.event.head_commit.message, 'secrets')"):
