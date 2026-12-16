@@ -49,6 +49,8 @@ import { keyCaps } from './keyCaps';
 import './editor.css';
 import { Hint } from '@/components/Hint';
 import { DocumentFilePanel } from './FilePanel';
+import { cueTables } from './tableCue';
+import { phoneMenuOptions } from './phoneMenu';
 
 type Editor = DocumentEditor;
 
@@ -193,17 +195,7 @@ export function BlockNoteRender({
   useIssueKeyLinks(instance, context?.workspaceId);
   const appPages = useAppPagesAvailable(editable ? context?.workspaceId : undefined);
   // On a phone a menu keeps clear of the screen's edges and the keyboard.
-  const menuOnPhone = mobile
-    ? {
-        elementProps: {
-          style: {
-            maxWidth: 'calc(100vw - 24px)',
-            maxHeight: 'calc(var(--visual-h, 100dvh) * 0.45)',
-            overflowY: 'auto' as const,
-          },
-        },
-      }
-    : undefined;
+  const menuOnPhone = mobile ? phoneMenuOptions : undefined;
   const createDatabase = () => {
     if (!context) return;
     createInlineDatabase(convex, { workspaceId: context.workspaceId, projectId }).then(
@@ -488,23 +480,4 @@ export function BlockNoteRender({
       </BlockNoteView>
     </div>
   );
-}
-
-/**
- * A wide table scrolls sideways inside its own box. While there is more to the right, the
- * edge fades (see editor.css), so a reader can tell the table goes on.
- */
-function cueTables(root: ParentNode) {
-  for (const table of root.querySelectorAll<HTMLElement>('.tableWrapper')) {
-    if (!table.dataset.cue) {
-      table.dataset.cue = 'on';
-      table.addEventListener('scroll', () => markOverflow(table), { passive: true });
-    }
-    markOverflow(table);
-  }
-}
-function markOverflow(table: HTMLElement) {
-  const more = table.scrollWidth - table.clientWidth - table.scrollLeft > 4;
-  const value = more ? 'true' : 'false';
-  if (table.dataset.more !== value) table.dataset.more = value;
 }

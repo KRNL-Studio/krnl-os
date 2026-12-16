@@ -1,12 +1,18 @@
+// @vitest-environment happy-dom
 import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it, test } from 'vitest';
+import { cueTables, overflowState } from '../src/docs/tableCue';
+import { MENU_Z_INDEX, phoneMenuOptions } from '../src/docs/phoneMenu';
 
 /**
  * F40: at phone width a wide table scrolls inside its own box. A fade on the right edge alone
  * read as a table cut short, so a round arrow shows on that edge while there is more to see.
  * BlockNoteRender sets data-more on the scrolling box; editor.css draws the cue from it.
  */
-const css = readFileSync(new URL('../src/docs/editor.css', import.meta.url), 'utf8');
+const src = (path: string) => readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../src', path), 'utf8');
+const css = src('docs/editor.css');
 
 /** The body of the first `@media` block whose query mentions `query`. */
 function media(query: string) {
@@ -70,8 +76,96 @@ describe('a wide table at phone width shows that it scrolls', () => {
 });
 
 test("the cue covers every width mobile.css treats as a phone, so its table label never shows as well", () => {
-  const mobile = readFileSync(new URL('../src/mobile.css', import.meta.url), 'utf8');
+  const mobile = src('mobile.css');
   const query = '(max-width: 767px), (max-height: 500px) and (pointer: coarse)';
   expect(mobile).toContain(`@media ${query}`);
   expect(css).toContain(`@media ${query}`);
+});
+
+/** A scrolling box with the sizes a browser would give it. */
+function box(sizes: { scrollWidth: number; clientWidth: number; scrollLeft: number }, dir?: 'rtl') {
+  const root = document.createElement('div');
+  const table = document.createElement('div');
+  table.className = 'tableWrapper';
+  if (dir) table.style.direction = dir;
+  for (const [key, value] of Object.entries(sizes)) {
+    Object.defineProperty(table, key, { configurable: true, get: () => value });
+  }
+  root.append(table);
+  document.body.append(root);
+  return { root, table };
+}
+
+describe('the cue knows how much table is left, either way round', () => {
+  it('left to right: more until the box is scrolled to its right end', () => {
+    expect(overflowState({ scrollWidth: 900, clientWidth: 360, scrollLeft: 0 }, 'ltr')).toEqual({ more: true, dir: 'ltr' });
+    expect(overflowState({ scrollWidth: 900, clientWidth: 360, scrollLeft: 540 }, 'ltr').more).toBe(false);
+  });
+
+  it('right to left: the box starts at 0 and scrolls to a negative scrollLeft', () => {
+    expect(overflowState({ scrollWidth: 900, clientWidth: 360, scrollLeft: 0 }, 'rtl')).toEqual({ more: true, dir: 'rtl' });
+    expect(overflowState({ scrollWidth: 900, clientWidth: 360, scrollLeft: -300 }, 'rtl').more).toBe(true);
+    // Fully scrolled to the left end: nothing left to see, so no arrow.
+    expect(overflowState({ scrollWidth: 900, clientWidth: 360, scrollLeft: -540 }, 'rtl').more).toBe(false);
+  });
+
+  it('a table that fits shows no cue', () => {
+    expect(overflowState({ scrollWidth: 360, clientWidth: 360, scrollLeft: 0 }, 'ltr').more).toBe(false);
+  });
+
+  it('marks a right-to-left table, and keeps the mark right as it scrolls', () => {
+    let left = 0;
+    const { root, table } = box({ scrollWidth: 900, clientWidth: 360, scrollLeft: 0 }, 'rtl');
+    Object.defineProperty(table, 'scrollLeft', { configurable: true, get: () => left });
+    cueTables(root);
+    expect(table.dataset.dir).toBe('rtl');
+    expect(table.dataset.more).toBe('true');
+    left = -540;
+    table.dispatchEvent(new Event('scroll'));
+    expect(table.dataset.more).toBe('false');
+  });
+
+  it('marks a left-to-right table as such', () => {
+    const { root, table } = box({ scrollWidth: 900, clientWidth: 360, scrollLeft: 0 });
+    cueTables(root);
+    expect(table.dataset.dir).toBe('ltr');
+    expect(table.dataset.more).toBe('true');
+  });
+
+  it('flips the fade and the arrow for a right-to-left table', () => {
+    const phone = media('max-width: 767px');
+    const block = ".document-editor .bn-block-content[data-content-type='table']";
+    const rtl = ":has(> .tableWrapper[data-more='true'][data-dir='rtl'])";
+    expect(rule(phone, ".document-editor [data-content-type='table'] .tableWrapper[data-more='true'][data-dir='rtl']")).toMatch(
+      /mask-image:\s*linear-gradient\(to left/,
+    );
+    const side = rule(phone, `${block}${rtl}::after`, `${block}${rtl}::before`);
+    expect(side).toMatch(/right:\s*auto/);
+    expect(side).toMatch(/left:\s*\d+px/);
+    expect(rule(phone, `${block}${rtl}::before`)).toMatch(/transform:\s*scaleX\(-1\)/);
+  });
+});
+
+describe('a menu opened over a wide table at phone width is drawn above its cue', () => {
+  /** What BlockNote's SuggestionMenuController does: its own props, then ours over them. */
+  const merged = { onMouseDownCapture: () => {}, style: { zIndex: 80 }, ...phoneMenuOptions.elementProps };
+
+  it("keeps BlockNote's z-index, which our phone sizes used to replace with nothing", () => {
+    expect(merged.style.zIndex).toBe(MENU_Z_INDEX);
+    const phone = media('max-width: 767px');
+    const cue = [...phone.matchAll(/z-index:\s*(\d+)/g)].map((m) => Number(m[1]));
+    expect(cue.length).toBeGreaterThan(0);
+    for (const z of cue) expect(MENU_Z_INDEX).toBeGreaterThan(z);
+  });
+
+  it('keeps the editor focused when the menu itself is pressed', () => {
+    const event = new MouseEvent('mousedown', { cancelable: true });
+    merged.onMouseDownCapture(event as never);
+    expect(event.defaultPrevented).toBe(true);
+  });
+
+  it("keeps the cue's z-index inside the table's own block", () => {
+    const phone = media('max-width: 767px');
+    expect(rule(phone, ".document-editor .bn-block-content[data-content-type='table']")).toMatch(/isolation:\s*isolate/);
+  });
 });
