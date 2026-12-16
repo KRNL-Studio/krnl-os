@@ -623,7 +623,7 @@ export function McpConnectionsPage() {
             // A phone shows no Hints: the one action stays an icon, as everywhere, and copying the address is named
             // in the "⋯" menu rather than a second bare icon.
             <Toolbar
-              action={{ label: 'Connect a client', icon: Plug, onClick: () => setConnecting(true) }}
+              action={{ label: 'Connect a client', icon: Plug, onClick: () => setConnecting(true), haspopup: 'dialog' }}
               more={[{ id: 'copy', label: 'Copy server URL', icon: Copy, onSelect: () => void copyServerUrl() }]}
             />
           ) : (

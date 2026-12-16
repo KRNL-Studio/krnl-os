@@ -103,11 +103,15 @@
   /* The one inset ring (spec 2.10): 2 px inside the visible face, so inside the 4 px transparent border too. */
   [data-header-actions] [data-slot='button']:focus-visible, .touch-face:focus-visible { outline: 2px solid var(--ring); outline-offset: -6px; }
   /* A project's tabs on a phone (ProjectTabs.tsx): their row draws the hairline under the header block, so the block
-     adds none of its own when scrolled. A row wider than the screen fades at the edge that has more tabs. */
-  [data-slot='page-header']:has(> [data-slot='project-tabs-phone']) { border-bottom-color: transparent; }
-  [data-slot='project-tabs-phone'][data-more-end] { mask-image: linear-gradient(to right, var(--foreground) calc(100% - 24px), transparent); }
-  [data-slot='project-tabs-phone'][data-more-start] { mask-image: linear-gradient(to left, var(--foreground) calc(100% - 24px), transparent); }
-  [data-slot='project-tabs-phone'][data-more-start][data-more-end] {
+     adds none of its own when scrolled, unless a filter's chips sit under the row. The row shows below 768 px wide
+     only (a phone on its side gets the header's tabs), so the rule asks the same. A row wider than the screen fades
+     at the edge that has more tabs. */
+  @media (max-width: 767px) {
+    [data-slot='page-header']:has(> [data-slot='project-tabs-phone']):not(:has(> [data-header-chips])) { border-bottom-color: transparent; }
+  }
+  [data-slot='project-tabs-scroll'][data-more-end] { mask-image: linear-gradient(to right, var(--foreground) calc(100% - 24px), transparent); }
+  [data-slot='project-tabs-scroll'][data-more-start] { mask-image: linear-gradient(to left, var(--foreground) calc(100% - 24px), transparent); }
+  [data-slot='project-tabs-scroll'][data-more-start][data-more-end] {
     mask-image: linear-gradient(to right, transparent, var(--foreground) 24px, var(--foreground) calc(100% - 24px), transparent);
   }
   [data-mobile='true'] {

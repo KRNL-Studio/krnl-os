@@ -263,10 +263,10 @@ function Members({ projectId }: { projectId: Id<'projects'> }) {
   );
 }
 
-/** Where someone reaches (their role, the whole workspace or this project only), then how much they may do there.
- *  Two columns, each wide enough for its longest words, so neither is cut short ("Whole workspace, f…" was); a phone
- *  keeps the first (spec 3.1). */
-export const ACCESS_COLUMNS = ['120px', '96px'];
+/** Where someone reaches (their role, the whole workspace or this project only) over how much they may do there: two
+ *  short lines in one column wide enough for the longest words, so neither is cut short ("Whole workspace, f…" was)
+ *  and a phone, which keeps only a row's first trailing column, shows both. */
+export const ACCESS_COLUMNS = ['120px'];
 
 /** The two access cells of a row: where the person reaches, and the preset their permissions match, if any. */
 export function accessOf(p: Pick<Person, 'via' | 'role' | 'perms'>): { reach: string; preset?: string } {
@@ -311,12 +311,14 @@ function PeopleList({ label, rows }: { label: string; rows: Person[] }) {
               </span>,
             ]}
             trailing={[
-              <span key="r" className="truncate">
-                {reach}
-              </span>,
-              <span key="p" className="truncate">
-                {preset && <span className="sr-only">, </span>}
-                {preset}
+              <span key="r" data-slot="access" className="flex min-w-0 flex-col">
+                <span className="truncate">{reach}</span>
+                {preset && (
+                  <span className="truncate text-subtle-foreground">
+                    <span className="sr-only">, </span>
+                    {preset}
+                  </span>
+                )}
               </span>,
             ]}
           />

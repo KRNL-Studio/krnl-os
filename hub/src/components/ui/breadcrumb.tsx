@@ -98,7 +98,13 @@ export function Breadcrumb({
                 'flex min-w-0 items-center',
                 // The last crumb takes the room and truncates unless it is read whole; parents keep their width.
                 // On a tab page the project is the one crumb in view, so it gives way to the tabs and actions.
-                isLast ? (whole ? 'shrink-0' : 'min-w-0 shrink') : (whole && i === last - 1) || (tabbed && i === 0) ? 'min-w-0 shrink' : 'shrink-0',
+                isLast
+                  ? whole ? 'shrink-0' : 'min-w-0 shrink'
+                  : whole && i === last - 1
+                    ? 'min-w-0 shrink'
+                    : tabbed && i === 0
+                      ? 'shrink-0 max-md:min-w-0 max-md:shrink'
+                      : 'shrink-0',
                 // A phone keeps the title only: the back arrow above stands for the parents. A tab page keeps the project.
                 !isLast && !(tabbed && i === 0) && 'max-md:hidden',
                 tabbed && i > 0 && (isLast && typeof c.label !== 'string' ? 'md:hidden' : 'sr-only'),

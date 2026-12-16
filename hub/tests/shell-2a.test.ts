@@ -271,20 +271,22 @@ describe('project tabs', () => {
     // On a phone the tabs had been hidden, so a project's Issues, Chat, Knowledge and Boards could not be reached from
     // the project at all (only through the command menu). They now sit in a row of their own, 44 px a tab.
     await header('/w/w1/p/p1/issues', [{ label: 'Website relaunch', to: '/w/w1/p/p1' }, { label: 'Issues' }]);
-    const row = host.querySelector<HTMLElement>('[data-slot="project-tabs-phone"]')!;
-    expect(row).not.toBeNull();
-    expect(row.tagName).toBe('NAV');
-    expect(row.getAttribute('aria-label')).toBe('Project pages');
+    const box = host.querySelector<HTMLElement>('[data-slot="project-tabs-phone"]')!;
+    expect(box).not.toBeNull();
     // A phone row only: from 768 px the tabs are in the header row, as before.
-    expect(row.classList.contains('md:hidden')).toBe(true);
+    expect(box.classList.contains('md:hidden')).toBe(true);
     expect(host.querySelector('[data-slot="project-tabs"]')?.classList.contains('max-md:hidden')).toBe(true);
     // Inside the sticky header block, under the header row and before any chips.
-    expect(row.parentElement?.getAttribute('data-slot')).toBe('page-header');
-    expect(row.previousElementSibling?.tagName).toBe('HEADER');
-    // 44 px tall, sideways scroll rather than wrapping, a hairline under it, and no tab squeezed into a smaller box.
+    expect(box.parentElement?.getAttribute('data-slot')).toBe('page-header');
+    expect(box.previousElementSibling?.tagName).toBe('HEADER');
+    // The hairline is on the box; the scroller inside it fades at its edges, so the fade never thins the line.
+    expect(box.className).toContain('border-b');
+    const row = box.querySelector<HTMLElement>(':scope > nav')!;
+    expect(row.getAttribute('aria-label')).toBe('Project pages');
+    expect(row.dataset.slot).toBe('project-tabs-scroll');
+    // 44 px tall, sideways scroll rather than wrapping, and no tab squeezed into a smaller box.
     expect(row.className).toMatch(/(^|\s)h-11(\s|$)/);
     expect(row.className).toContain('overflow-x-auto');
-    expect(row.className).toContain('border-b');
     const tabs = [...row.querySelectorAll<HTMLAnchorElement>('a')];
     expect(tabs.map((t) => t.textContent)).toEqual(['Overview', 'Issues', 'Chat', 'Knowledge', 'Boards']);
     expect(tabs.map((t) => t.getAttribute('href'))).toEqual(['/w/w1/p/p1', '/w/w1/p/p1/issues', '/w/w1/p/p1/chat', '/w/w1/p/p1/docs', '/w/w1/p/p1/boards']);
@@ -294,6 +296,21 @@ describe('project tabs', () => {
     expect(row.outerHTML).not.toMatch(/brand|primary-fill|accent/);
   });
 
+  test('a row of tabs wider than the screen fades at the edge that has more', async () => {
+    await header('/w/w1/p/p1/issues', [{ label: 'Website relaunch', to: '/w/w1/p/p1' }, { label: 'Issues' }]);
+    const row = host.querySelector<HTMLElement>('[data-slot="project-tabs-scroll"]')!;
+    expect(row.hasAttribute('data-more-start') || row.hasAttribute('data-more-end')).toBe(false);
+    Object.defineProperty(row, 'clientWidth', { configurable: true, value: 390 });
+    Object.defineProperty(row, 'scrollWidth', { configurable: true, value: 520 });
+    await act(async () => row.dispatchEvent(new Event('scroll')));
+    expect(row.hasAttribute('data-more-end')).toBe(true);
+    expect(row.hasAttribute('data-more-start')).toBe(false);
+    Object.defineProperty(row, 'scrollLeft', { configurable: true, writable: true, value: 130 });
+    await act(async () => row.dispatchEvent(new Event('scroll')));
+    expect(row.hasAttribute('data-more-start')).toBe(true);
+    expect(row.hasAttribute('data-more-end')).toBe(false);
+  });
+
   test("on a phone a tab page's header is the sidebar button and the project, not a back arrow to the Overview", async () => {
     await header('/w/w1/p/p1/issues', [{ label: 'Website relaunch', to: '/w/w1/p/p1' }, { label: 'Issues' }]);
     expect(host.querySelector('[data-slot="crumb-back"]')).toBeNull();
@@ -301,7 +318,9 @@ describe('project tabs', () => {
     const crumbs = [...host.querySelectorAll('[data-slot="breadcrumb"] ol li')];
     // The project shows at every width, as a link to its Overview, and gives way when the header is full.
     expect(crumbs[0].className).not.toContain('max-md:hidden');
-    expect(crumbs[0].className).toContain('min-w-0 shrink');
+    expect(crumbs[0].className).toContain('max-md:min-w-0 max-md:shrink');
+    // From 768 px it keeps its whole name, as before the phone row.
+    expect(crumbs[0].className).toMatch(/(^|\s)shrink-0(\s|$)/);
     expect(crumbs[0].querySelector('a')?.getAttribute('href')).toBe('/w/w1/p/p1');
     // The tab's name is the page's h1, said to a screen reader; the marked tab shows it.
     expect(crumbs[1].classList.contains('sr-only')).toBe(true);

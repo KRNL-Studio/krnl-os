@@ -90,34 +90,42 @@ export function PhoneProjectTabs({ tabs, current }: { tabs: ProjectTab[]; curren
     setMore((m) => (m.start === next.start && m.end === next.end ? m : next));
   }, []);
   // The current tab in view, centred where the row can scroll; never `scrollIntoView`, which would also move the
-  // page and the place the next Tab starts from.
+  // page and the place the next Tab starts from. Measured from the row's own box, whatever the row sits in.
   useLayoutEffect(() => {
     const el = strip.current;
     const on = el?.querySelector<HTMLElement>('[aria-current="page"]');
-    if (el && on && el.scrollWidth > el.clientWidth) el.scrollLeft = on.offsetLeft - (el.clientWidth - on.offsetWidth) / 2;
+    if (el && on && el.scrollWidth > el.clientWidth) {
+      const left = on.getBoundingClientRect().left - el.getBoundingClientRect().left + el.scrollLeft;
+      el.scrollLeft = left - (el.clientWidth - on.offsetWidth) / 2;
+    }
     measure();
   }, [current, tabs.length, measure]);
+  // The row's width, and each tab's (its label's font can arrive after the first layout), decide the fades.
   useLayoutEffect(() => {
     const el = strip.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(measure);
     ro.observe(el);
+    for (const tab of el.children) ro.observe(tab);
     return () => ro.disconnect();
-  }, [measure]);
+  }, [measure, tabs.length]);
+  // The hairline is on the row's box and the fade on the scroller inside it, so the fade never thins the line.
   return (
-    <nav
-      ref={strip}
-      aria-label="Project pages"
-      data-slot="project-tabs-phone"
-      data-more-start={more.start ? '' : undefined}
-      data-more-end={more.end ? '' : undefined}
-      onScroll={measure}
-      className="flex h-11 items-stretch overflow-x-auto border-b border-border px-2 no-scrollbar md:hidden"
-    >
-      {tabs.map((t) => (
-        <TabLink key={t.key} tab={t} on={t.key === current} className="shrink-0 px-2 after:inset-x-2" />
-      ))}
-    </nav>
+    <div data-slot="project-tabs-phone" className="border-b border-border md:hidden">
+      <nav
+        ref={strip}
+        aria-label="Project pages"
+        data-slot="project-tabs-scroll"
+        data-more-start={more.start ? '' : undefined}
+        data-more-end={more.end ? '' : undefined}
+        onScroll={measure}
+        className="flex h-11 items-stretch overflow-x-auto px-2 no-scrollbar"
+      >
+        {tabs.map((t) => (
+          <TabLink key={t.key} tab={t} on={t.key === current} className="shrink-0 px-2 after:inset-x-2" />
+        ))}
+      </nav>
+    </div>
   );
 }
 

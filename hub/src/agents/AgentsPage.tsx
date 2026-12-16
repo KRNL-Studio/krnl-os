@@ -32,7 +32,7 @@ import { HeldRuns } from './DeviceRunLimits';
 import { AgentRow, ArchivedRow, NotAskedRow, SessionRow } from './AgentRows';
 import { RunDetails, RunRow, RunsBar } from './RunRows';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
-import { isLive, LEAD, questionText, runSections, waitingQuestions, whyNoRun, type Member } from './model';
+import { isLive, LEAD, questionText, questionWhere, runSections, waitingQuestions, whyNoRun, type Member } from './model';
 
 /** How many finished runs show before "Show all". */
 const RECENT_SHOWN = 10;
@@ -200,7 +200,7 @@ export function AgentsPage() {
   });
   const phone =
     canUse || more.length > 1 ? (
-      <Toolbar action={canUse ? { label: 'New agent', icon: Plus, onClick: () => setCreating(true) } : undefined} more={more} />
+      <Toolbar action={canUse ? { label: 'New agent', icon: Plus, onClick: () => setCreating(true), haspopup: 'dialog' } : undefined} more={more} />
     ) : (
       history
     );
@@ -345,12 +345,12 @@ export function AgentsPage() {
 function WaitingRow({ item, names, onAnswer }: { item: Item; names: string[]; onAnswer: () => void }) {
   const w = useWorkspace();
   const who = item.actor?.name ?? item.source.name;
-  const project = item.projectId ? w.projects.find((p) => p.project._id === item.projectId)?.project.name : undefined;
+  const where = questionWhere(item) ?? (item.projectId ? w.projects.find((p) => p.project._id === item.projectId)?.project.name : undefined);
   return (
     <ListRow
       title={questionText(item, names)}
       titleWeight={500}
-      secondary={project ? `${who} · ${project}` : who}
+      secondary={where ? `${who} · ${where}` : who}
       lead={[<Avatar key="a" name={who} agent={item.actor?.kind === 'agent'} size="md" />]}
       trailing={[
         <span key="t" className="whitespace-nowrap">

@@ -7,6 +7,7 @@ import {
   glyphOf,
   kitState,
   questionText,
+  questionWhere,
   runSections,
   runsAs,
   stepOf,
@@ -16,6 +17,7 @@ import {
   type Member,
   type Run,
 } from '../src/agents/model';
+import { phoneMore } from '../src/agents/headerMenu';
 
 const NOW = Date.UTC(2026, 11, 5, 12);
 
@@ -158,7 +160,23 @@ describe('the questions that wait on you', () => {
 
   test('names later in the question, and names that only start the same way, stay', () => {
     expect(questionText(q('Should @Bea book it?'), ['Bea'])).toBe('Should @Bea book it?');
-    expect(questionText(q('@Beatrice can you?'), ['Bea'])).toBe('@Beatrice can you?');
+  });
+
+  test('a leading @ that names nobody here now goes as one word, and a name must end where the handle does', () => {
+    // Someone renamed or removed since the question was asked, or a handle that only starts with a member's name.
+    expect(questionText(q('@Beatrice can you?'), ['Bea'])).toBe('can you?');
+    expect(questionText(q('@Bea_bot can you?'), ['Bea'])).toBe('can you?');
+    expect(questionText(q('@someone is the venue booked?'), [])).toBe('is the venue booked?');
+    // A session mention: the agent's name, then its session after a #.
+    expect(questionText(q('@claude-code#7f3a is it done?'), ['claude-code'])).toBe('is it done?');
+    expect(questionText(q('@VERIFY OWNER which one?'), ['Verify Owner'])).toBe('which one?');
+    expect(questionText(q('@Verify Owner ?'), ['Verify Owner'])).toBe('Scout mentioned you in Launch');
+  });
+
+  test('where a question was asked comes from its notice, a project or a channel', () => {
+    expect(questionWhere(q('x'))).toBe('Launch');
+    expect(questionWhere({ n: { kind: 'question', title: 'Scout mentioned you in #general', preview: 'x' } })).toBe('#general');
+    expect(questionWhere({ n: { kind: 'question', title: 'Scout asked you', preview: 'x' } })).toBeUndefined();
   });
 
   test('a question with no words of its own keeps the notice title', () => {
@@ -169,5 +187,25 @@ describe('the questions that wait on you', () => {
   test('only open questions that have not moved to Older wait, as the orange Inbox count reads them', () => {
     const items = [q('a'), q('b', { older: true }), { n: { kind: 'mention', title: 'm', preview: 'x' } }, q('c', { older: false })];
     expect(waitingQuestions(items).map((i) => i.n.preview)).toEqual(['a', 'c']);
+  });
+});
+
+describe("the Agents header's phone menu", () => {
+  const ids = (items: ReturnType<typeof phoneMore>) => items.map((i) => ('id' in i ? i.id : 'group' in i ? `group:${i.group}` : '-'));
+
+  test('names Start a run, Connect a device for an admin, and History', () => {
+    const went: string[] = [];
+    const items = phoneMore({ run: { onSelect: () => {}, blocked: null }, connect: () => {}, history: '/w/w/history', navigate: (to) => went.push(to) });
+    expect(ids(items)).toEqual(['run', 'connect', 'history']);
+    const history = items.find((i) => 'id' in i && i.id === 'history');
+    if (history && 'id' in history) history.onSelect?.();
+    expect(went).toEqual(['/w/w/history']);
+  });
+
+  test('a run that cannot start is greyed under a line that says why; no device for someone who is not an admin', () => {
+    const items = phoneMore({ run: { onSelect: () => {}, blocked: 'No agent can start a run' }, history: '/h', navigate: () => {} });
+    expect(ids(items)).toEqual(['group:No agent can start a run', 'run', 'history']);
+    const run = items.find((i) => 'id' in i && i.id === 'run');
+    expect(run && 'id' in run && run.disabled).toBe(true);
   });
 });
