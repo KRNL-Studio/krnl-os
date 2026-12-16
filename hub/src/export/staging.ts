@@ -1,3 +1,4 @@
+import { homeRemoved } from '@/homes/scope';
 import type { ExportPlan } from '../../shared/exportFormat';
 
 /*
@@ -75,6 +76,7 @@ export function memoryStaging(): Staging & { runs: Map<string, Run>; chunks: Map
       return run ? structuredClone(run) : null;
     },
     async save(run, add = []) {
+      checkHome(run.key);
       runs.set(run.key, structuredClone(run));
       for (const c of add) {
         const k = at(run.key, c.path);
@@ -82,6 +84,7 @@ export function memoryStaging(): Staging & { runs: Map<string, Run>; chunks: Map
       }
     },
     async rewind(run, first) {
+      checkHome(run.key);
       for (const [key, parts] of chunks) {
         if (!key.startsWith(`${run.key}\n`)) continue;
         const kept = parts.filter((c) => c.seq < first);
@@ -184,6 +187,7 @@ export function indexedDbStaging(): Staging {
         }),
       );
       const db = await open();
+      checkHome(run.key);
       const tx = db.transaction([RUNS, CHUNKS], 'readwrite');
       for (const c of stored) tx.objectStore(CHUNKS).put({ ...c, key: run.key });
       tx.objectStore(RUNS).put(run);
@@ -191,6 +195,7 @@ export function indexedDbStaging(): Staging {
     },
     async rewind(run, first) {
       const db = await open();
+      checkHome(run.key);
       const tx = db.transaction([RUNS, CHUNKS], 'readwrite');
       const complete = finished(tx);
       const chunks = tx.objectStore(CHUNKS);
@@ -249,6 +254,10 @@ export async function forgetStagedExports(prefix: string, staging: Staging | nul
   try {
     await staging?.clearPrefix(prefix);
   } catch {
-    /* storage blocked: nothing was kept */
+    throw new Error('Could not delete unfinished exports. Close other KRNL OS windows and try again.');
   }
+}
+
+function checkHome(key: string) {
+  if (homeRemoved(key)) throw new Error('This home has been removed.');
 }

@@ -19,7 +19,7 @@
    stays open or not, so no other dialog offers or restores it. If the create fails, the draft is kept as it was. A
    sending entry nobody holds was left by a tab that went away mid-send: it is offered with a note that the issue may
    have been made already, rather than lost. */
-import { homeScopedKey } from '@/homes/scope';
+import { homeScopedKey, saveHomeItem } from '@/homes/scope';
 import { DESCRIPTION_MAX } from './limits';
 
 export type IssueDraft = {
@@ -117,7 +117,7 @@ export function saveDraft(prefix: string, id: string, draft: IssueDraft, storage
   if (!storage) return isBlank(draft);
   try {
     if (isBlank(draft)) storage.removeItem(prefix + id);
-    else storage.setItem(prefix + id, JSON.stringify(fitted(draft)));
+    else return saveHomeItem(storage, prefix + id, JSON.stringify(fitted(draft)));
     return true;
   } catch {
     removeDraft(prefix, id, storage);
@@ -163,7 +163,7 @@ export function markSending(prefix: string, id: string, draft: IssueDraft, locks
   sendingHere.add(prefix + id);
   const release = holdDraft(prefix, id, locks);
   try {
-    storage?.setItem(prefix + id, JSON.stringify({ ...fitted(draft), sending: true }));
+    saveHomeItem(storage, prefix + id, JSON.stringify({ ...fitted(draft), sending: true }));
   } catch {
     // Storage full: the older copy goes, as a refused save does, so nothing stale is offered.
     removeDraft(prefix, id, storage);
@@ -326,7 +326,7 @@ export async function takeDraft(
     const draft = fit(found);
     const kept = saveDraft(prefix, to, { ...draft, savedAt: Date.now() }, storage);
     try {
-      storage?.setItem(prefix + from, MOVED);
+      saveHomeItem(storage, prefix + from, MOVED);
     } catch {
       removeDraft(prefix, from, storage);
     }

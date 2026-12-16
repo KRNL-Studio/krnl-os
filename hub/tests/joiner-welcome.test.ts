@@ -70,10 +70,10 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function show(w: WorkspaceData, where: 'hosted' | 'local' = 'hosted', hidden = false) {
+async function show(w: WorkspaceData, where: 'hosted' | 'local' = 'hosted', hidden = false, id = 'vps-1') {
   if (where === 'local') vi.stubGlobal('__KRNL_LOCAL__', { token: 't', platform: 'macos' });
   const home = {
-    home: { id: where === 'local' ? 'local' : 'vps-1', hostType: where === 'local' ? 'local' : 'vps', name: 'Home' },
+    home: { id: where === 'local' ? 'local' : id, hostType: where === 'local' ? 'local' : 'vps', name: 'Home' },
   };
   await act(() =>
     root.render(
@@ -174,4 +174,12 @@ test('a visit that opens on another view has not seen it', async () => {
   await act(() => root.unmount());
   root = createRoot(host);
   expect(await show(workspace())).toContain('Welcome to Northwind');
+});
+
+test('the same member id in another home has its own welcome', async () => {
+  expect(await show(workspace())).toContain('Welcome to Northwind');
+  await act(() => root.unmount());
+  root = createRoot(host);
+  expect(await show(workspace(), 'hosted', false, 'vps-2')).toContain('Welcome to Northwind');
+  expect(await show(workspace())).toBe('');
 });

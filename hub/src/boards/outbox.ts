@@ -12,7 +12,7 @@
  * always had), and the queues of a client are dropped when that client closes, so ops queued in one home are
  * never sent to another.
  */
-import { homeScopedKey } from '@/homes/scope';
+import { homeScopedKey, saveHomeItem } from '@/homes/scope';
 
 export type QueuedOp = { hid: string; label: string; op: string; inv: string };
 
@@ -144,7 +144,7 @@ export class BoardOutbox {
   private persist(): void {
     if (!this.storage) return;
     try {
-      if (this.queue.length) this.storage.setItem(this.key, JSON.stringify(this.queue));
+      if (this.queue.length) saveHomeItem(this.storage, this.key, JSON.stringify(this.queue));
       else this.storage.removeItem(this.key);
     } catch {
       // Full storage: the queue still lives in memory for this page.

@@ -1,4 +1,4 @@
-import { homeScopedKey } from '@/homes/scope';
+import { homeScopedKey, saveHomeItem } from '@/homes/scope';
 
 /** A blank title saves as "Untitled", so the two are the same title. */
 export function normalizeTitle(value: string) {
@@ -122,8 +122,7 @@ function store(): Store | null {
 
 export function writeBackup(docId: string, blocks: unknown[], homeId: string, now = Date.now(), storage = store()) {
   try {
-    storage?.setItem(backupKey(docId, homeId), JSON.stringify({ blocks, savedAt: now } satisfies PageBackup));
-    return true;
+    return saveHomeItem(storage, backupKey(docId, homeId), JSON.stringify({ blocks, savedAt: now } satisfies PageBackup));
   } catch {
     // Full or blocked storage: the status line still says the typing is unsaved.
     return false;

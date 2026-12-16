@@ -6,6 +6,8 @@ import { Card } from '@/components/ui/card';
 import { List, ListRow } from '@/components/ui/list-row';
 import { Hint } from '@/components/Hint';
 import { PageSection } from '@/shell/PageHeader';
+import { useHomesContext } from '@/homes/context';
+import { homeScopedKey, saveHomeItem } from '@/homes/scope';
 import { useLocality } from '@/shell/locality';
 import { useWorkspace, type WorkspaceData } from '@/shell/workspace';
 
@@ -16,19 +18,17 @@ const MADE_WITH_IT_MS = 60_000;
 /** The projects shown by name; the sidebar lists the rest. */
 const SHOWN = 3;
 
-const seenKey = (memberId: string) => `atlas.joinerWelcome.${memberId}`;
-
-function seen(memberId: string): boolean {
+function seen(visitKey: string): boolean {
   try {
-    return localStorage.getItem(seenKey(memberId)) !== null;
+    return localStorage.getItem(visitKey) !== null;
   } catch {
     return false;
   }
 }
 
-function markSeen(memberId: string) {
+function markSeen(visitKey: string) {
   try {
-    localStorage.setItem(seenKey(memberId), '1');
+    saveHomeItem(localStorage, visitKey, '1');
   } catch {
     // A browser that keeps nothing shows the welcome again next time, which does no harm.
   }
@@ -55,20 +55,20 @@ export function isNewJoiner(w: WorkspaceData, now: number): boolean {
 export function WelcomeJoiner({ now = Date.now(), hidden = false }: { now?: number; hidden?: boolean }) {
   const w = useWorkspace();
   const local = useLocality() === 'local';
-  const memberId = w.me._id;
+  const visitKey = homeScopedKey(`atlas.joinerWelcome.${w.me._id}`, useHomesContext()?.home.id);
   // Seen is read for the member this is now: the Inbox can stay mounted while the workspace changes under it. The
   // visit that first shows it keeps it, so it is read once per member.
-  const [first, setFirst] = useState<{ memberId: string; seen: boolean } | null>(null);
-  const known = first && first.memberId === memberId ? first : { memberId, seen: seen(memberId) };
+  const [first, setFirst] = useState<{ visitKey: string; seen: boolean } | null>(null);
+  const known = first && first.visitKey === visitKey ? first : { visitKey, seen: seen(visitKey) };
   if (known !== first) setFirst(known);
   const shown = !local && !known.seen && w.projects.length > 0 && isNewJoiner(w, now);
   // Marked as soon as it shows, so a reload or a closed tab does not bring it back; this visit keeps it. Not while
   // hidden: a visit that never shows it has not seen it.
   useEffect(() => {
-    if (shown && !hidden) markSeen(memberId);
-  }, [shown, hidden, memberId]);
+    if (shown && !hidden) markSeen(visitKey);
+  }, [shown, hidden, visitKey]);
   if (!shown || hidden) return null;
-  const done = () => setFirst({ memberId, seen: true });
+  const done = () => setFirst({ visitKey, seen: true });
   const base = `/w/${w.workspace._id}`;
   // #general by its name: a workspace can have other channels outside its projects, listed before it.
   const outside = w.channels.filter((c) => !c.projectId);

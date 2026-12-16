@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { modalOpen } from './keys';
 import { desktopWindowLabel } from '@/homes/native';
-import { homeScopedKey } from '@/homes/scope';
+import { homeScopedKey, saveHomeItem } from '@/homes/scope';
 
 const LAST_PLACE = 'atlas.desktop.lastPlace';
 const inDesktop = () => typeof window !== 'undefined' && '__KRNL_LOCAL__' in window;
@@ -18,7 +18,7 @@ function read(key: string) {
 function write(key: string, value: string) {
   if (!inDesktop()) return;
   try {
-    localStorage.setItem(key, value);
+    saveHomeItem(localStorage, key, value);
   } catch {
     /* Storage may be unavailable. */
   }

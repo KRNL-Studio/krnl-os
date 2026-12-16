@@ -16,7 +16,7 @@ import { HomesRoot } from '../HomesRoot';
 import { BACK_TO_LOCAL, homeLabel } from '../HomeBadge';
 import { HomeSwitcher } from '../HomeSwitcher';
 import { createHomeRegistry, HOMES_KEY, LOCAL_HOME, type HomeRegistry } from '../registry';
-import { homeScopedKey } from '../scope';
+import { forgetHomeData, homeScopedKey, markHomeRemoved } from '../scope';
 import type { HomeVault } from '../vault';
 import { rememberDesktopPlace } from '@/lib/desktopNavigation';
 import { asDesktopWindow, fakeNative, MemoryStorage, type FakeNative } from './fakes';
@@ -656,7 +656,7 @@ describe('HomesRoot', () => {
     expect(routerHeard).not.toHaveBeenCalled();
   });
 
-  test('typing left unsaved when the home changes is kept in the home it was typed in (R2 #1)', async () => {
+  test.each([false, true])('an open editor keeps typing only while its home exists (removed elsewhere %s)', async (removed) => {
     const vps = addVps();
     native.records.set(vps.authRef!, { endpoint: vps.endpointUrl, token: TOKEN });
     registry.setActive(vps.id);
@@ -682,12 +682,20 @@ describe('HomesRoot', () => {
     await settle();
     await settle();
     expect(document.querySelector('[data-testid="app"]')?.textContent).toBe(vps.id);
-    // HomesRoot opens Local (and names it the open home) before this editor's cleanup keeps its typing.
-    await act(async () => switchHome(registry, 'local'));
+    if (removed) {
+      const other = createHomeRegistry(localStorage, { session: new MemoryStorage() });
+      markHomeRemoved(vps.id);
+      other.remove(vps.id);
+      forgetHomeData(vps.id);
+      await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: HOMES_KEY })); });
+    } else {
+      await act(async () => switchHome(registry, 'local'));
+    }
     await settle();
     expect(document.querySelector('[data-testid="app"]')?.textContent).toBe('local');
     const kept = localStorage.getItem(homeScopedKey('atlas.unsaved.d1', vps.id));
-    expect(kept).toContain(`in ${vps.id}`);
+    if (removed) expect(kept).toBeNull();
+    else expect(kept).toContain(`in ${vps.id}`);
     // Local's own backup holds nothing from the VPS (the Local editor's own cleanup has not run yet).
     expect(localStorage.getItem('atlas.unsaved.d1') ?? '').not.toContain(vps.id);
   });

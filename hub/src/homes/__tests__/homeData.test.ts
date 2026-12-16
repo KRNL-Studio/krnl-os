@@ -14,7 +14,7 @@ import { uploadDocumentAttachment } from '../../knowledge/attachments';
 import { setActiveHomeClient } from '../active';
 import { clientFor, createHomeEnv } from '../connection';
 import { profileHint } from '../localOnly';
-import { forgetHomeData, homeKeyPrefix, homeScopedKey } from '../scope';
+import { markHomeRemoved, forgetHomeData, homeKeyPrefix, homeScopedKey } from '../scope';
 import { homeMediaLinks } from '../links';
 import { imageSource } from '../../boards/boardExport';
 import { forgetStagedExports, memoryStaging, type Run } from '../../export/staging';
@@ -315,6 +315,15 @@ describe("a remote home's board pictures (R2 #3)", () => {
 });
 
 describe("a removed home's staged exports (R2 #7)", () => {
+  test('a late export cannot restore a removed home and failed clean-up is reported', async () => {
+    const staging = memoryStaging();
+    const key = keyOf({ scope: 'personal', userId: 'u1' }, 'home_1');
+    markHomeRemoved('home_1');
+    await expect(staging.save({ key } as Run)).rejects.toThrow('removed');
+    staging.clearPrefix = async () => { throw new Error('blocked'); };
+    await expect(forgetStagedExports(homeKeyPrefix('home_1'), staging)).rejects.toThrow('Could not delete unfinished exports');
+  });
+
   test('are forgotten with it, and only its own', async () => {
     const staging = memoryStaging();
     const run = (key: string) => ({ key }) as unknown as Run;
