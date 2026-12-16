@@ -57,6 +57,7 @@ import { glideTo } from '@/lib/motion';
 import { plural } from '@/lib/selection';
 import { cn } from '@/lib/utils';
 import { Hint } from '@/components/Hint';
+import { isImage } from '@/attachments/files';
 import { SegmentedControl } from '@/components/ui/segmented';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
@@ -124,7 +125,8 @@ function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
   const values = property ? row.values[property.id] : undefined;
   const id = Array.isArray(values) ? values[0] : first?.match(/^atlas:\/\/file\/([a-zA-Z0-9_-]+)$/)?.[1];
   const attachment = useQuery(api.filesAccess.read, id ? { storageId: id as Id<'_storage'> } : 'skip');
-  const src = attachment?.contentType?.startsWith('image/')
+  // Only a picture the server sends as one: an SVG or another type is sent as a file to save (server/files.ts).
+  const src = attachment && isImage(attachment.contentType)
     ? attachment.url
     : first && /^https?:\/\//.test(first)
       ? first

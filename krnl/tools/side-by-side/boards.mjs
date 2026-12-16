@@ -11,6 +11,8 @@ const splitName = `${'n'.repeat(119)}😀`;
 const deep = '['.repeat(300) + ']'.repeat(300);
 // A fixture time greater than the operations on both backends, so the saved value can be compared exactly.
 const snapshotAt = Number.MAX_SAFE_INTEGER - 1;
+// A place or size that is not a number, in a board.
+const badPlaces = JSON.stringify({ id: 'side-board', cards: [{ id: 'c1', x: 0, y: 0, components: [{ id: 'w1', kind: 'widget', height: '"><b>x</b>' }] }] });
 const boundary = `{"id":"side-board","cards":[],"metadata":${'['.repeat(200)}0${']'.repeat(200)}}`;
 export default [
   m('projects:create', (s) => ({ workspaceId: s.ws, name: 'Board checks' }), 'boardsProject'),
@@ -22,6 +24,12 @@ export default [
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('good-not-written'), { ...noop('bad'), op: '{' }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-type'), op: '{"type":"explode"}' }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-inverse'), inv: '[]' }] })),
+  // A place or size that is not a number is refused, in a change and in its inverse; numbers and null pass.
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('good-before-bad-place'), { ...noop('bad-height'), op: '{"type":"patchComponent","cardId":"c1","cmpId":"w1","patch":{"height":"300"}}' }] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-place-inverse'), inv: '{"type":"resizeCard","cardId":"c1","width":{"mode":"fixed","value":[1]}}' }] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-place-far'), op: '{"type":"moveCard","cardId":"c1","x":100000000,"y":0}' }] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-measured'), op: '{"type":"createCard","parentId":"c1","card":{"id":"n1","_w":"x","_h":1}}' }] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('number-place'), op: '{"type":"moveCard","cardId":"c1","x":-40.5,"y":null}' }] })),
   // Raw JSONB lookup refuses NUL hids. Also covers retry and rollback after a valid staged op.
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('o\0ne'), noop('o\0ne')] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('o\0ne')] })),
@@ -45,6 +53,7 @@ export default [
   m('boards:update', (s) => ({ boardId: s.boardsPlan, name: splitName, archived: true })),
   q('boards:ops', (s) => ({ boardId: s.boardsPlan, after: 0 }), 'boardsAt', (v) => v.at(-1)._creationTime),
   q('boards:history', (s) => ({ boardId: s.boardsPlan, at: s.boardsAt })),
+  m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: badPlaces, at: snapshotAt })),
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: document, at: snapshotAt })),
   m('boards:saveSnapshot', (s) => ({ boardId: s.boardsPlan, board: boundary, at: snapshotAt })),
   q('boards:load', (s) => ({ boardId: s.boardsPlan })),
@@ -71,6 +80,7 @@ export default [
   m('boards:create', (s) => ({ workspaceId: s.ws, projectId: missing(10012) })),
   m('boards:create', (s) => ({ workspaceId: s.ws, folderId: s.boardsFolder })),
   m('boards:create', (s) => ({ workspaceId: s.ws, board: '{' })),
+  m('boards:create', (s) => ({ workspaceId: s.ws, board: badPlaces })),
   m('boards:create', (s) => ({ workspaceId: s.ws, board: `{"cards":[],"metadata":${deep}}` })),
   m('boards:create', (s) => ({ workspaceId: s.ws, board: 'x'.repeat(900001) })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: Array.from({ length: 201 }, () => noop('many')) })),
