@@ -159,6 +159,15 @@ describe('where the admin routes are asked for', () => {
     expect(paths()).toEqual([]);
     expect(host.textContent).toBe('');
   });
+
+  test('a server added with a token under the KRNL Cloud label is still a server: it is asked', async () => {
+    active.client = { transport: { remote: true } };
+    where.home = { id: 'cloud-2', hostType: 'cloud', authMode: 'token' };
+    serverWithOneOfEach();
+    await show();
+    expect(paths().sort()).toEqual(['/api/admin/devices', '/api/admin/invites']);
+    expect(host.querySelector('[data-testid="server-devices"]')).not.toBeNull();
+  });
 });
 
 describe('Settings, devices on this server', () => {

@@ -16,7 +16,8 @@ export const BACK_TO_LOCAL = `Back to ${isMac ? 'this Mac' : 'this computer'}`;
  *  local by its name, and so are "KRNL Cloud" and "Work VPS". */
 export function saysHost(label: string, hostType: HostType): boolean {
   if (hostType === 'local') return true;
-  return new RegExp(`\\b${HOST_LABEL[hostType]}\\b`, 'i').test(label);
+  // Letters and digits of any script end a word, so "Cloudé" and "VPScan" do not say it and "my-vps" does.
+  return new RegExp(`(?<![\\p{L}\\p{N}])${HOST_LABEL[hostType]}(?![\\p{L}\\p{N}])`, 'iu').test(label);
 }
 
 /**

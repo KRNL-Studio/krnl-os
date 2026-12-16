@@ -29,6 +29,7 @@ import { useDeletionGrace } from '../lib/useDeletionGrace';
 import { SettingsRow } from './SettingsSection';
 import { useHomesContext } from '@/homes/context';
 import { whereDeleted } from '@/homes/cloud';
+import { useLocality } from '@/shell/locality';
 
 /** The nightly database backups are kept 30 days (docs/go-live.md, Backups). Files are not in them. */
 const BACKUPS = 'Nightly backups of our database keep its records for up to 30 days more; then they are gone for good.';
@@ -69,6 +70,8 @@ function useReopen(which: string) {
 export function DeleteWorkspace() {
   const native = !!useAuth().reauthenticate;
   const hostType = useHomesContext()?.home.hostType;
+  // One person's workspace only in the desktop window on its own core. A browser's home is called local too.
+  const local = useLocality() === 'local';
   const w = useWorkspace();
   const schedule = useMutation(api.workspaceDeletion.schedule);
   const [asking, setAsking] = useReopen('delete-workspace');
@@ -107,7 +110,7 @@ export function DeleteWorkspace() {
         title={`Delete ${name}?`}
         description={
           <>
-            {hostType === 'local'
+            {local
               ? 'For 14 days it stays read-only: nothing new is written, its device keys stop, and you can cancel.'
               : 'For 14 days it stays read-only: nothing new is written, device keys and invite codes stop, and any owner can cancel.'}{' '}
             Then every message, issue, page, board, file and run in it is deleted.{!native && ` ${BACKUPS}`}

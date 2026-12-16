@@ -86,13 +86,14 @@ const ago = (ms: number) => formatDistanceToNowStrict(ms, { addSuffix: true });
 
 /**
  * Whether the open home is a server with invites, before any admin route is asked for. A remote home in the desktop
- * window says so itself: a server added with a token or an invite. This computer's own core never has them. A page
+ * window says so itself: a server added with a token or an invite, whatever host it was labelled with (a real KRNL
+ * Cloud workspace signs in through KRNL Cloud, never with a token). This computer's own core never has them. A page
  * served by a core itself asks it: a token core says `invites` in its public `/api/config` (krnl-api lib.rs).
  */
 async function hasInvites(home: WorkspaceHome | undefined, local: boolean): Promise<boolean> {
   if (local) return false;
   const client = activeHomeClient();
-  if (client?.transport.remote) return home?.hostType === 'vps' && home.authMode === 'token';
+  if (client?.transport.remote) return home?.authMode === 'token';
   const res = await fetchOn(client, '/api/config');
   if (!res.ok) return false;
   const config = (await res.json().catch(() => null)) as { invites?: unknown } | null;

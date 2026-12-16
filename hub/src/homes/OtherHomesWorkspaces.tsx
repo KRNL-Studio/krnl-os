@@ -5,8 +5,8 @@ import { useOtherHomesWorkspaces } from './everywhere';
 import { homeLabel, HostBadge } from './HomeBadge';
 
 /**
- * In the sidebar's workspace menu, under the open home's own workspaces: every other connected home's, each with
- * where it runs. Choosing one opens its home at that workspace. Only in the desktop app's own window.
+ * In the sidebar's workspace menu, under the open home's own workspaces: every other connected home's, under that
+ * home's name and where it runs. Choosing one opens its home at that workspace. Only in the desktop app's own window.
  */
 export function OtherHomesWorkspaces({ open }: { open: boolean }) {
   const ctx = useHomesContext();
@@ -30,7 +30,6 @@ function Others({ ctx, open }: { ctx: NonNullable<ReturnType<typeof useHomesCont
             <DropdownMenuItem key={w._id} onClick={() => switchHome(ctx.registry, home.id, w._id)}>
               <span className="size-4 rounded" style={{ background: w.color }} aria-hidden />
               <span className="flex-1 truncate">{w.name}</span>
-              <HostBadge hostType={home.hostType} />
             </DropdownMenuItem>
           ))}
         </DropdownMenuGroup>

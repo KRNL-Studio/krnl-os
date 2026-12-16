@@ -620,9 +620,12 @@ describe('every home in the workspace menu', () => {
     await settle();
     const groups = [...document.querySelectorAll<HTMLElement>('[data-home-workspaces]')];
     expect(groups.map((g) => g.dataset.homeWorkspaces)).toEqual(expect.arrayContaining([vps.id, cloud.id]));
-    const ops = byText(/^OpsVPS$/, '[role="menuitem"]');
-    expect(ops?.querySelector('[data-host="vps"]')).toBeTruthy();
-    expect(byText(/^AcmeCloud$/, '[role="menuitem"]')?.querySelector('[data-host="cloud"]')).toBeTruthy();
+    // Where they run is said once, over the rows: by the home's name ("Work VPS"), or by a badge beside a name
+    // that does not say it. No row repeats it.
+    const ops = byText(/^Ops$/, '[role="menuitem"]');
+    expect(byText(/^Acme$/, '[role="menuitem"]')).toBeTruthy();
+    expect(document.querySelectorAll('[role="menuitem"] [data-host]')).toHaveLength(0);
+    expect(groups.find((g) => g.dataset.homeWorkspaces === vps.id)?.querySelector('[data-host]')).toBeNull();
     // A home that cannot answer (another Cloud home with no workspaces here) is left out.
     await click(ops);
     expect(registry.active().id).toBe(vps.id);
