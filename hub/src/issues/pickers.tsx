@@ -21,7 +21,7 @@ import { rowAction } from '@/lib/labels';
 import { Button } from '@/components/ui/button';
 
 /** A ghost trigger (spec 3.8): 28 px, text-1 value, the hover and open fills. Compact is a 24 px square for a row. */
-const trigger =
+export const trigger =
   'inline-flex h-7 min-w-0 items-center gap-2 rounded-md px-2 text-sm text-foreground transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:duration-0 disabled:pointer-events-none aria-expanded:bg-fill-selected';
 const compactTrigger = 'size-6 justify-center gap-0 px-0';
 /** A property chip in New issue (spec 7): a FilterChip's face (3.6), 24 px, radius 6, a 1px strong edge, 12 px words,
@@ -37,6 +37,8 @@ export function StatusPicker({
   compact,
   chip,
   row,
+  open,
+  onOpenChange,
 }: {
   value: Status;
   onChange: (s: Status) => void;
@@ -45,9 +47,12 @@ export function StatusPicker({
   /** The New issue dialog's chip face. */
   chip?: boolean;
   row?: string;
+  /** Opened from outside too: a list row's S or P key (IssuesPage). */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
   return (
-    <DropdownMenu>
+    <DropdownMenu open={open} onOpenChange={onOpenChange}>
       <DropdownMenuTrigger
         disabled={disabled}
         className={cn(chip ? chipTrigger : trigger, compact && compactTrigger)}
@@ -75,6 +80,8 @@ export function PriorityPicker({
   compact,
   chip,
   row,
+  open,
+  onOpenChange,
 }: {
   value: number;
   onChange: (p: number) => void;
@@ -83,10 +90,13 @@ export function PriorityPicker({
   /** The New issue dialog's chip face. */
   chip?: boolean;
   row?: string;
+  /** Opened from outside too: a list row's S or P key (IssuesPage). */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const level = priorityOf(value);
   return (
-    <DropdownMenu>
+    <DropdownMenu open={open} onOpenChange={onOpenChange}>
       <DropdownMenuTrigger
         disabled={disabled}
         className={cn(chip ? chipTrigger : trigger, compact && compactTrigger)}
@@ -172,7 +182,12 @@ export function AssigneePicker({
             )}
           >
             {value ? (
-              <Avatar name={value.name} url={value.avatarUrl} agent={value.kind === 'agent'} size={chip ? 'xs' : 'sm'} />
+              <Avatar
+                name={value.name}
+                url={value.avatarUrl}
+                agent={value.kind === 'agent'}
+                size={chip ? 'xs' : 'sm'}
+              />
             ) : (
               <UserRound className={cn('text-faint-foreground', chip ? 'size-3.5' : 'size-4')} />
             )}

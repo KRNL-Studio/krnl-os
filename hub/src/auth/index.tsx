@@ -7,6 +7,7 @@ import type { FunctionArgs } from 'convex/server';
 import type { api } from '../../convex/_generated/api';
 import { authPost, type User } from './api';
 import { forgetExports } from '../export/staging';
+import { forgetIssueDrafts } from '../issues/newIssueDraft';
 
 export type { User };
 
@@ -141,6 +142,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       token.current = null;
       setState({ isLoading: false, user: null });
+      // What was typed into New issue and kept on this device goes too, so the next person here cannot read it.
+      forgetIssueDrafts();
       await forgetExports();
       window.location.assign('/');
     }
