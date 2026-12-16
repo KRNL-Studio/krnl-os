@@ -386,6 +386,44 @@ fn the_first_tracked_edit_of_a_legacy_page_keeps_its_prior_content() {
 }
 
 #[test]
+fn a_revision_too_wide_to_lay_out_says_what_to_do_and_writes_nothing() {
+    let (w, id) = world("docs-restore-wide");
+    let before = read(&w, &id);
+    let cells: Vec<Value> =
+        (0..2).map(|_| json!({ "type": "tableCell", "content": [], "props": { "colspan": 600 } })).collect();
+    let spanned = json!([{ "id": "t", "type": "table",
+        "content": { "type": "tableContent", "rows": [{ "cells": ["first"] }, { "cells": cells }] } }]);
+    // As the editor makes a wide table: every row as wide, with a width for each column.
+    let even = json!([{ "id": "t", "type": "table", "content": { "type": "tableContent",
+        "columnWidths": vec![Value::Null; 1001], "rows": vec![json!({ "cells": vec![json!("x"); 1001] }); 2] } }]);
+    // A pipe table 1,001 columns wide, as Markdown written by hand can hold one.
+    let pipe = |columns: usize| {
+        let row = |cell: &str| format!("|{}", format!(" {cell} |").repeat(columns));
+        format!("{}\n{}\n{}\n", row("a"), row("---"), row("x"))
+    };
+    // Revisions kept only as Markdown: the table in an atlas-block fence, as an export writes it, and a
+    // pipe table.
+    let fenced = json!(krnl_docs::blocknote::blocks_to_markdown(even.as_array().unwrap()));
+    assert!(fenced.as_str().unwrap().contains("atlas-block"));
+    let revisions =
+        [(90, "blocks", spanned), (91, "blocks", even), (92, "markdown", fenced), (93, "markdown", json!(pipe(1001)))];
+    for (revision, field, content) in revisions {
+        w.put(Table::DocRevisions, json!({ "docId": id, "workspaceId": w.ws, "revision": revision, field: content, "createdBy": w.me, "createdAt": now_ms() }));
+        assert_error(
+            w.call(&w.owner, "docs:restore", json!({ "docId": id, "revision": revision, "expectedRevision": before["revision"], "baseVersion": before["baseVersion"] })),
+            "bad_request",
+            "This revision of \"Editing regression\" has a table with more than 1,000 columns, 1,000 rows or 10,000 \
+             cells, so it cannot be restored as it is. Copy what you need from it into the page instead",
+        );
+        assert_eq!(read(&w, &id), before);
+    }
+    // A refusal from another step keeps its own words.
+    let stale = w.call(&w.owner, "docs:restore", json!({ "docId": id, "revision": 91 }));
+    assert_error(stale, "bad_request", "Replacement requires expectedRevision or baseVersion");
+    assert_eq!(read(&w, &id), before);
+}
+
+#[test]
 fn restore_records_its_kind_and_protects_its_source_from_session_joining() {
     let (w, id) = world("docs-restore-source");
     let source = read(&w, &id);

@@ -45,8 +45,8 @@ impl Drop for Machine {
     }
 }
 
-fn keygen(path: &Path) {
-    let made = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", "", "-f"]).arg(path).status();
+fn keygen(path: &Path, kind: &str) {
+    let made = Command::new("ssh-keygen").args(["-q", "-t", kind, "-N", "", "-C", "", "-f"]).arg(path).status();
     assert!(made.unwrap().success(), "ssh-keygen made {}", path.display());
 }
 
@@ -57,6 +57,11 @@ fn free_port() -> u16 {
 impl Machine {
     /// None, saying so, where this system has no sshd to test against.
     async fn start() -> Option<Machine> {
+        Machine::start_with("ed25519").await
+    }
+
+    /// As `start`, with host and user keys of `kind` (an `ssh-keygen -t` type).
+    async fn start_with(kind: &str) -> Option<Machine> {
         if !Path::new(SSHD).exists() {
             assert!(std::env::var_os("CI").is_none(), "CI has to run the SSH tests, but there is no {SSHD}");
             eprintln!("no {SSHD} here, so the SSH tests do not run");
@@ -64,9 +69,9 @@ impl Machine {
         }
         let dir = temp_dir("ssh");
         std::fs::create_dir_all(&dir).unwrap();
-        keygen(&dir.join("host"));
-        keygen(&dir.join("user"));
-        keygen(&dir.join("stranger"));
+        keygen(&dir.join("host"), kind);
+        keygen(&dir.join("user"), kind);
+        keygen(&dir.join("stranger"), kind);
         std::fs::copy(dir.join("user.pub"), dir.join("authorized_keys")).unwrap();
         let port = free_port();
         let d = dir.display();
@@ -181,6 +186,20 @@ async fn a_machine_is_reached_over_ssh_once_its_host_key_is_trusted() {
 
     let again = reach(&m.options(None)).await;
     assert!(again.is_ok(), "a host trusted once is known afterwards: {:?}", again.err());
+}
+
+/// RSA keys go through russh's own `rsa` crate: the host's signature is checked with it, and the
+/// user's key signs with it. It was taken at 0.10.0 final for RUSTSEC-2023-0071, so pin both here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_is_reached_with_an_rsa_host_key_and_an_rsa_user_key() {
+    let Some(m) = Machine::start_with("rsa").await else { return };
+    let c = reach(&m.options(Some(&m.fingerprint()))).await.expect("the RSA key lets us in to the RSA host");
+    assert!(m.known_hosts().starts_with(&format!("[127.0.0.1]:{} ssh-rsa ", m.port)), "{}", m.known_hosts());
+    let id = shell(&c, "sleep 30").await;
+    c.request(json!({ "t": "end", "session": id })).await.unwrap();
+    drop(c);
+    let again = reach(&m.options(None)).await;
+    assert!(again.is_ok(), "the RSA host trusted once is known afterwards: {:?}", again.err());
 }
 
 #[tokio::test(flavor = "multi_thread")]

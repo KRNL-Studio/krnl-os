@@ -27,6 +27,32 @@ struct Input {
     blocks: Option<Vec<Value>>,
 }
 
+/// What the refusals of a stored page, revision or archive page too large to lay out call its table.
+pub(crate) const OVERSIZED_TABLE: &str = "a table with more than 1,000 columns, 1,000 rows or 10,000 cells";
+
+/// Whether a page's content (`{ blocks }` or `{ markdown }`, as `prepare_document` takes it, or a revision)
+/// holds a table the core will not lay out as a page (`krnl_docs::document::holds_oversized_table`).
+/// Markdown, where such a table is a pipe table or an `atlas-block` fence, is read as blocks first.
+pub(crate) fn holds_oversized_table(content: &Value) -> bool {
+    if let Some(blocks) = content.get("blocks").filter(|b| b.is_array()) {
+        return krnl_docs::document::holds_oversized_table(blocks);
+    }
+    content
+        .get("markdown")
+        .and_then(Value::as_str)
+        .and_then(|markdown| markdown_to_blocks(markdown).ok())
+        .is_some_and(|blocks| krnl_docs::document::holds_oversized_table(&json!(blocks)))
+}
+
+/// Whether `error` is `prepare_document`'s own refusal of `input` (`{ blocks }` or `{ markdown }`) and
+/// `input` holds a table too large to lay out, so the refusal may name the page. An error from any other
+/// step (access, a stale revision, a later write) keeps its own words.
+pub(crate) fn refused_for_oversized_table(input: &Value, error: &AppError) -> bool {
+    matches!(error, AppError::App { code: "bad_request", .. })
+        && holds_oversized_table(input)
+        && prepare_document(input.clone()).err().is_some_and(|own| own.to_string() == error.to_string())
+}
+
 // TS: hub/convex/docsNode.ts:14 prepareDocument
 pub(crate) fn prepare_document(a: Value) -> AppResult<Value> {
     let a: Input = args(a)?;

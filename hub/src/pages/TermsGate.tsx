@@ -5,7 +5,6 @@ import { api } from '../../convex/_generated/api';
 import { useAuth } from '@/auth';
 import { Button } from '@/components/ui/button';
 import { AuthFrame, AuthHeading, authLinkClass } from '@/shell/AuthFrame';
-import { useLocality } from '@/shell/locality';
 import { errorText } from '@/lib/errors';
 import { TERMS_VERSION } from '../../shared/legal';
 
@@ -13,12 +12,11 @@ const inline = 'text-foreground underline underline-offset-4 hover:no-underline'
 
 /**
  * Before the app opens: accepting the current Terms, recorded on the account (KOB-16). The two documents are inline
- * links in the one line, the only place they appear (docs/design/kernel-ui-spec.md 6.9). Sign out is for a hosted
- * account only: a local workspace has no sign-in to leave.
+ * links in the one line, the only place they appear (docs/design/kernel-ui-spec.md 6.9). Only a hosted or remote
+ * home asks (App.tsx): the desktop app's own core is no service, so it has no Terms to accept and no sign-in to leave.
  */
 export function TermsGate({ again }: { again: boolean }) {
   const { signOut } = useAuth();
-  const local = useLocality() === 'local';
   const accept = useMutation(api.users.acceptTerms);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -56,11 +54,9 @@ export function TermsGate({ again }: { again: boolean }) {
         <p role="alert" className="min-h-5 text-sm text-danger-fg empty:min-h-0">
           {error}
         </p>
-        {!local && (
-          <Button variant="link" size="sm" className={authLinkClass} disabled={busy} onClick={() => void signOut()}>
-            Sign out
-          </Button>
-        )}
+        <Button variant="link" size="sm" className={authLinkClass} disabled={busy} onClick={() => void signOut()}>
+          Sign out
+        </Button>
       </div>
     </AuthFrame>
   );

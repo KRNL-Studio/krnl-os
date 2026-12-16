@@ -36,6 +36,7 @@ import { Online } from './Online';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { rowAction } from '@/lib/labels';
 import { AttachedFiles } from '@/attachments/AttachUI';
+import { useRemoveFiles } from '@/attachments/useRemoveFiles';
 import { filesLine, removeFromMessage, sendingFiles, withFiles, type AttachedFile, type FileArg } from '@/attachments/files';
 
 type Item = FunctionReturnType<typeof api.messages.list>['page'][number];
@@ -650,11 +651,14 @@ function Message({
     };
   }, [editing]);
 
+  // A sent message's files are taken off from its menu, never from the file itself.
+  const fileRemoval = useRemoveFiles(filesOf(m), canDelete ? (f) => removeFile({ messageId: m._id, storageId: f.storageId }) : undefined);
   const answer = m.resolved ? 'Reopen question' : 'Mark answered';
   /** One list for the hover "⋯" and the phone's "⋯" (spec 3.1): the phone one also holds the hover buttons. */
   const more: MenuItemSpec[] = [
     ...(canEdit ? [{ id: 'edit', label: 'Edit', icon: Pencil, onSelect: onEdit }] : []),
     ...(canDelete && onSelect ? [{ id: 'select', label: 'Select', icon: ListChecks, onSelect }] : []),
+    ...(canDelete ? fileRemoval.items : []),
     ...(canDelete ? [{ id: 'delete', label: 'Delete', icon: Trash2, danger: true, onSelect: askDelete }] : []),
   ];
   const touch: MenuItemSpec[] = [
@@ -751,10 +755,7 @@ function Message({
             <Markdown body={m.body} names={names} className={cn('text-base text-foreground', gone && 'text-subtle-foreground')} />
           )}
           {!editing && (
-            <AttachedFiles
-              files={filesOf(m)}
-              onRemove={canDelete ? (f) => removeFile({ messageId: m._id, storageId: f.storageId }) : undefined}
-            />
+            <AttachedFiles files={filesOf(m)} />
           )}
           {m.editedAt && !editing && <span className="text-xs text-subtle-foreground select-none">(edited)</span>}
           {!inThread && !!m.replyCount && (
@@ -827,6 +828,7 @@ function Message({
         destructive
         onConfirm={() => deleting && remove({ id: deleting.id })}
       />
+      {fileRemoval.dialog}
     </>
   );
 }

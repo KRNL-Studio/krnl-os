@@ -189,7 +189,7 @@ export function Sharing() {
           This workspace lives on {where} and only you can open it. To work with other people, add a KRNL Cloud home and
           make a workspace there. This one stays here, and nothing in it moves over.
         </p>
-        {homes && (
+        {homes?.cloud && (
           <div className="mt-4 flex items-center gap-2">
             <Button variant="primary" size="sm" onClick={() => homes.add('cloud')}>
               <Cloud aria-hidden />
@@ -898,7 +898,7 @@ function Keys({ onConnect }: { onConnect: () => void }) {
         <WorkspaceKeys keys={scoped} ticks={ticks((scoped ?? []).filter((k) => !k.revoked).map((k) => k._id))} />
       )}
       <KeysBar chosen={named.filter((k) => k.live && checked.has(k.id))} onClear={clear} />
-      {/* A self-hosted server's own devices and invites, for its admin: shown only where the server answers. */}
+      {/* A self-hosted server's own devices and invites, for its admin: asked for only where the server has them. */}
       <SettingsServerDevices />
     </>
   );

@@ -20,7 +20,10 @@ To build it yourself instead, see [Build from source](../../README.md#build-from
 ## Your first workspace
 
 The first time KRNL OS opens, it asks you to **Name your workspace**. Type a name and choose
-**Create workspace**. That is all: there is no account to make, and nothing leaves your computer.
+**Create workspace**. That is all: there is no account to make, and your workspace stays on your
+computer. On its own, the app goes online only to check for updates. Everything else it sends goes
+where you point it, such as a server you add; [What goes online](where-your-work-lives.md#what-goes-online)
+lists it all.
 
 The same screen can also **Import a workspace export**: a ZIP that **Settings → Export** made in
 another copy of KRNL OS. To open a workspace that lives on a server instead, choose **Connect to a

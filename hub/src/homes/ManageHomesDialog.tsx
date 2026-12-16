@@ -12,7 +12,7 @@ import { Input } from '@/components/ui/input';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import type { HomeEnv } from './connection';
 import { switchHome, useHomeList } from './context';
-import { HostBadge, StatusDot } from './HomeBadge';
+import { homeLabel, HostBadge, StatusDot } from './HomeBadge';
 import type { HomeRegistry } from './registry';
 import { forgetHomeData, homeKeyPrefix } from './scope';
 import { forgetStagedExports } from '@/export/staging';
@@ -114,8 +114,8 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
                   ) : (
                     <>
                       <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-medium text-foreground">{home.name}</span>
-                        <HostBadge hostType={home.hostType} />
+                        <span className="truncate text-sm font-medium text-foreground">{homeLabel(home)}</span>
+                        <HostBadge hostType={home.hostType} label={homeLabel(home)} />
                       </div>
                       <div className="truncate text-xs text-subtle-foreground group-hover/home:text-muted-foreground">
                         {isRemote(home) ? (

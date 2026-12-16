@@ -229,6 +229,8 @@ export const Composer = forwardRef<
     <div
       data-composer
       data-field-frame
+      // Send is at the right end, where toasts sit: they rise above the box (src/shell/toastRoom.ts).
+      data-toast-clear
       className={cn(
         'relative rounded-lg border border-input bg-card transition-colors duration-(--dur-fast) hover:border-border-strong hover:duration-0',
         !onCancel && 'flex flex-wrap items-end',

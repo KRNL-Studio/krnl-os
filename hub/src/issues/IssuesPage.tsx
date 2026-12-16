@@ -901,7 +901,8 @@ function BoardCard({
     <>
       <div className="flex h-5 items-center gap-2 text-xs text-subtle-foreground">
         {canEdit && (
-          <span className="relative z-1 -ml-0.5 flex w-0 overflow-hidden transition-[width] duration-(--dur-fast) group-hover/card:w-4 group-focus-within/card:w-4 max-md:hidden [&:has([data-checked])]:w-4 [[data-selecting]_&]:w-4">
+          // Closed, the slot is 0 wide and its -mr-2 takes back the row's gap, so the key lines up with the title.
+          <span className="relative z-1 -mr-2 flex w-0 overflow-hidden transition-[width] duration-(--dur-fast) group-hover/card:w-6 group-focus-within/card:w-6 max-md:hidden [&:has([data-checked])]:w-6 [[data-selecting]_&]:w-6">
             <SelectCheck name={r.key} checked={checked} onCheck={onCheck} />
           </span>
         )}

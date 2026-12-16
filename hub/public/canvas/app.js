@@ -241,6 +241,7 @@ const Atlas = {
    * follows the writing silently and the redraw waits until the caret leaves. */
   apply(op, { label, record = true, reflow = true, by = 'user', coalesce = null, quiet = false } = {}) {
     if (window.READONLY) { flash('View only: you cannot change this board'); return null; }
+    safePlaces(op);
     const inverse = OPS[op.type](this, op);
     if (record) {
       // Holding an arrow key, or typing, is one undo step, and one durable operation
@@ -325,6 +326,7 @@ const Atlas = {
        written straight back the moment the caret left the card, so undoing while
        still in the sentence you were writing appeared to do nothing at all. */
     pending = null;
+    safePlaces(e.inverse);
     const back = OPS[e.inverse.type](this, e.inverse);
     const redo = { label: e.label, inverse: back, time: Date.now() };
     this.redoStack.push(redo);
@@ -341,6 +343,7 @@ const Atlas = {
     const e = this.redoStack.pop();
     if (!e) return false;
     pending = null;                       // as undo, for the same reason
+    safePlaces(e.inverse);
     const back = OPS[e.inverse.type](this, e.inverse);
     const again = { label: e.label, inverse: back, time: Date.now() };
     this.log.push(again);
@@ -369,6 +372,8 @@ const Atlas = {
       return;
     }
     entry.hid = (group ? group + '~' : '') + nid('h') + Date.now().toString(36);
+    safePlaces(entry.op);
+    safePlaces(entry.inv);
     if (entry.op?.patch) unsetting(entry.op);
     if (entry.inv?.patch) unsetting(entry.inv);
     this.ownHist.set(entry.hid, { entry, holder, top });
@@ -416,6 +421,7 @@ const Atlas = {
       apply: (op) => OPS[op.type](this, op),
       // The inverse of a change that went back on is relative to the board it now sits on.
       reapplied: (item, inverse) => {
+        safePlaces(inverse);
         if (item.hid === RUN_HID) { run.inverse = inverse; run.entry.inverse = inverse; return; }
         const own = this.ownHist.get(item.hid);
         if (own) own.entry.inv = inverse;
@@ -741,14 +747,19 @@ const OPS = {
 /* Ids are written into markup unescaped (data-k, data-c, element ids, CSS
    selectors), and board.json and history.jsonl can be written by an agent or any
    editor. Every id that arrives from disk is forced into [A-Za-z0-9_-] first.
-   The rewrite is deterministic, so references between cards and arrows agree. */
+   The rewrite is deterministic, so references between cards and arrows agree.
+   An id that is not a string (a number, a list, an object) becomes one, so it
+   cannot turn into text later in a template. */
 const ID_OK = /^[A-Za-z0-9_-]{1,64}$/;
+const isIdKey = k => k === 'id' || k.endsWith('Id');
 function safeIds(x) {
   if (Array.isArray(x)) { for (const v of x) safeIds(v); return x; }
   if (!x || typeof x !== 'object') return x;
   for (const k of Object.keys(x)) {
     const v = x[k];
-    if (typeof v === 'string' && (k === 'id' || k.endsWith('Id')) && !ID_OK.test(v)) {
+    if (isIdKey(k) && v != null && typeof v !== 'string') {
+      x[k] = typeof v === 'number' && Number.isFinite(v) ? String(v).replace(/[^A-Za-z0-9_-]/g, '_') : '_';
+    } else if (typeof v === 'string' && isIdKey(k) && !ID_OK.test(v)) {
       x[k] = (v.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64)) || '_';
     } else if (v && typeof v === 'object') safeIds(v);
   }
@@ -761,8 +772,13 @@ function safeIds(x) {
    tag) would add styles or markup to every viewer's canvas. Every place and size from
    disk or from another person is forced to a finite number first. A missing one stays
    missing: cards with no place are laid out on open. A text field's `marks` is not a
-   place: its `h` is the text's print (a string), so the walk leaves it alone. */
-const PLACE_KEYS = new Set(['x', 'y', 'w', 'h']);
+   place: its `h` is the text's print (a string), so the walk leaves it alone.
+   A card's width and height are objects ({ mode, value }); a part's (a widget's
+   height) is a bare number. Either way a size that is not a number is made one.
+   A card's measured size (_w, _h) is drawn into its arrows, so it counts as a place.
+   The canvas's own changes go through the same walk before they are applied and sent,
+   so a place it saves is always a number the server takes (within 1e7 either way). */
+const PLACE_KEYS = new Set(['x', 'y', 'w', 'h', '_w', '_h']);
 const NOT_PLACES = new Set(['marks']);
 const SIZE_KEYS = new Set(['width', 'height']);
 const place = v => Safe.number(v, -1e7, 1e7, 0);
@@ -773,9 +789,10 @@ function safePlaces(x) {
     const v = x[k];
     if (NOT_PLACES.has(k)) continue;
     if (PLACE_KEYS.has(k) && v != null) x[k] = place(v);
-    else if (SIZE_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v) && v.value != null) {
-      v.value = place(v.value);
-    } else if (v && typeof v === 'object') safePlaces(v);
+    else if (SIZE_KEYS.has(k) && v && typeof v === 'object' && !Array.isArray(v)) {
+      if (v.value != null) v.value = place(v.value);
+    } else if (SIZE_KEYS.has(k) && v != null) x[k] = place(v);
+    else if (v && typeof v === 'object') safePlaces(v);
   }
   return x;
 }
@@ -1846,7 +1863,7 @@ function cardHTML(c, nested = false, placed = !nested) {
 
   const style = [
     placed ? `left:${place(c.x)}px` : '', placed ? `top:${place(c.y)}px` : '',
-    `--fill:var(${FILLS[c.chrome.fill] || FILLS.white})`,
+    `--fill:var(${Object.hasOwn(FILLS, c.chrome.fill) ? FILLS[c.chrome.fill] : FILLS.white})`,
     c.width.mode === 'fixed' ? `width:${place(c.width.value)}px` : 'width:max-content;max-width:760px',
     c.height.mode === 'fixed' ? `height:${place(c.height.value)}px` : '',
   ].filter(Boolean).join(';');
@@ -1936,7 +1953,9 @@ async function loadSizes() {
   try {
     const raw = await Store.readSidecar('sizes.json');
     if (!raw) return;
-    for (const [id, v] of Object.entries(JSON.parse(raw))) sizeCache.set(id, v);
+    for (const [id, v] of Object.entries(JSON.parse(raw))) {
+      if (v && typeof v === 'object') sizeCache.set(id, { ...v, w: place(v.w), h: place(v.h) });
+    }
     boardChanged();
   } catch {}
 }
@@ -2596,7 +2615,7 @@ function sharePicked() {
 const GAP_ARROW = 10;
 const CLEAR = 10;          // how far a route stays off a card it is passing
 
-function rectOf(c) { return { x: place(c.x), y: place(c.y), w: c._w || 0, h: c._h || 0 }; }
+function rectOf(c) { return { x: place(c.x), y: place(c.y), w: place(c._w), h: place(c._h) }; }
 
 /* Every card near a run, without asking every card on the board.
  *
@@ -2857,8 +2876,9 @@ function latticePath(p, q, rects, ownRects) {
 }
 
 /** Waypoints to an SVG path: right angles, with just enough radius that a corner is not a notch. */
-function wirePath(pts) {
-  if (!pts || pts.length < 2) return '';
+function wirePath(points) {
+  if (!points || points.length < 2) return '';
+  const pts = points.map(p => ({ x: place(p.x), y: place(p.y) }));
   const r = 8;
   let d = `M ${pts[0].x} ${pts[0].y}`;
   for (let i = 1; i < pts.length - 1; i++) {
@@ -2874,8 +2894,9 @@ function wirePath(pts) {
   return d + ` L ${last.x} ${last.y}`;
 }
 
-function head(q) {
-  const a = { e: Math.PI, w: 0, s: -Math.PI / 2, n: Math.PI / 2 }[q.dir] ?? 0;
+function head(end) {
+  const q = { x: place(end.x), y: place(end.y) };
+  const a = { e: Math.PI, w: 0, s: -Math.PI / 2, n: Math.PI / 2 }[end.dir] ?? 0;
   const s = 8, spread = 0.42;
   const p1 = [q.x + s * Math.cos(a - spread), q.y + s * Math.sin(a - spread)];
   const p2 = [q.x + s * Math.cos(a + spread), q.y + s * Math.sin(a + spread)];
@@ -3029,9 +3050,9 @@ function renderArrows(preview) {
     if (route.html === undefined || route.on !== on || route.label !== a.label) {
       const pts = route.pts, q = pts[pts.length - 1], cls = on ? ' on' : '';
       const mid = pts[Math.floor(pts.length / 2)];
-      route.html = `<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${a.id}"/>`
-                 + `<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${a.id}"/>`
-                 + (a.label ? `<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>` : '');
+      route.html = `<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${attrEsc(a.id)}"/>`
+                 + `<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${attrEsc(a.id)}"/>`
+                 + (a.label ? `<text class="wirelabel" x="${place(mid.x)}" y="${place(mid.y) - 6}">${esc(a.label)}</text>` : '');
       route.on = on; route.label = a.label;
     }
     seen.add(a.id);
@@ -3776,7 +3797,7 @@ function selectionPanel() {
     <h3>Widget</h3>
     <button class="b wide" data-act="newWidget">${k.file ? 'Replace HTML' : 'Create starter HTML'}</button>
     <div class="field" style="margin-top:8px"><label>Height</label><div class="grow">
-      <input class="num" data-widgeth aria-label="Widget height in pixels" value="${k.height || 260}"></div></div>
+      <input class="num" data-widgeth aria-label="Widget height in pixels" value="${Number(k.height) || 260}"></div></div>
   </div>` : ''}
 
   <div class="sec row">
