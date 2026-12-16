@@ -290,8 +290,9 @@ function InviteForm({
         <DialogHeader>
           <DialogTitle>Invite ready</DialogTitle>
           <DialogDescription>
-            Send this link to {made.user.name}. In the KRNL OS desktop app they choose Add remote home and paste it. It
-            works once and runs out {ago(made.expiresAt)}. It is shown only now.
+            Send this link to {made.user.name}. In the KRNL OS desktop app they choose Connect to a server, or Add a
+            remote home in the workspace menu, and paste it. It works once and runs out {ago(made.expiresAt)}. It is
+            shown only now.
           </DialogDescription>
         </DialogHeader>
         <div className="my-5 flex gap-2">

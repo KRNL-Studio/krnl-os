@@ -125,7 +125,7 @@ function MoveCard() {
       <p className="mb-3 text-xs text-subtle-foreground">{
         remote
           ? `Move every workspace on ${ctx.home.name} back to ${THIS_COMPUTER}. ${ctx.home.name} keeps a read-only copy.`
-          : `Move every workspace on ${THIS_COMPUTER} to a server you are signed in to. Changes pause while it moves, and ${THIS_COMPUTER} keeps a read-only copy.`
+          : `Move every workspace on ${THIS_COMPUTER} to a server you have added. Changes pause while it moves, and ${THIS_COMPUTER} keeps a read-only copy.`
       }</p>
       <Card variant="padded" className="flex flex-wrap items-center gap-3" data-testid="move-card">
         {movedTo ? (
@@ -146,7 +146,7 @@ function MoveCard() {
           </Button>
         ) : servers.length === 0 ? (
           <p className="text-base text-muted-foreground">
-            Add a server in the sidebar first. Then you can move here to it.
+            Add your server first: in the workspace menu, choose Add a remote home. Then you can move this home to it.
           </p>
         ) : (
           <Button variant="secondary" size="sm" onClick={() => setOpen(true)}>

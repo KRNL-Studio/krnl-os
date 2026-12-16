@@ -246,6 +246,8 @@ describe('Settings, devices on this server', () => {
     await settle();
     expect(posted()).toEqual([{ forSelf: true, expiresInSecs: 86_400 }]);
     expect(byText('Invite ready')).toBeTruthy();
+    // Named as the app names them: first run's Connect to a server, and the workspace menu's Add a remote home.
+    expect(byText(/^Send this link to/, 'p')?.textContent).toMatch(/Connect to a server, or Add a remote home/);
     expect((document.querySelector('#invite-link') as HTMLInputElement).value).toBe(link);
     await click(byText(/Copy/, 'button'));
     expect(copied).toEqual([link]);
