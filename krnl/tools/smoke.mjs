@@ -43,14 +43,16 @@
      repositories, nothing said in either launch).
    --installed skips them: a release build reads neither KRNL_KRNLD nor its stand-ins' folders.
 
-     node krnl/tools/smoke.mjs --installed --bin PATH [--shot FILE] [--expect TEXT]... [--timeout 120] [--out FILE]
+     node krnl/tools/smoke.mjs --installed [--updates] --bin PATH [--shot FILE] [--expect TEXT]... [--timeout 120] [--out FILE]
 
    --installed checks an installed package instead: a release build, which has no `smoke` feature. It
    launches the app once on a new database, passes once the window has loaded and had its first
    answer, and with --shot saves a picture of the window (on Linux from the app's own virtual
    display, on a Mac with screencapture). It launches the release build with `--profile PROFILE`
    (krnl-desktop's src/profile.rs), so its key, logs and window storage are the run's own, never the
-   person's "default" profile; on a Mac the test deletes the run's keychain entry afterwards.
+   person's "default" profile; on a Mac the test deletes the run's keychain entry afterwards. A named
+   profile never looks for updates, so a test never replaces the installed app, unless --updates asks:
+   the update test's own copy (update-test.sh), launched with `--check-updates`.
    --expect waits, after the first answer, until the app prints a line holding TEXT (the updater's
    "update: 0.0.2 installed", say), and fails if none comes within the timeout. It can be repeated. */
 
@@ -62,7 +64,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 function usage(why) {
-  console.error(`${why}\nusage: smoke.mjs [--installed [--shot FILE] [--expect TEXT]...] [--no-keyring] [--no-agent-paths] [--krnld PATH] --bin PATH [--timeout SECONDS] [--keep] [--out FILE]`);
+  console.error(`${why}\nusage: smoke.mjs [--installed [--updates] [--shot FILE] [--expect TEXT]...] [--no-keyring] [--no-agent-paths] [--krnld PATH] --bin PATH [--timeout SECONDS] [--keep] [--out FILE]`);
   process.exit(2);
 }
 
@@ -73,7 +75,7 @@ const opt = (name) => {
   if (argv[i + 1] === undefined || argv[i + 1].startsWith('--')) usage(`${name} needs a value`);
   return argv[i + 1];
 };
-const KNOWN = new Set(['--bin', '--timeout', '--keep', '--out', '--installed', '--shot', '--expect', '--no-keyring', '--no-agent-paths', '--krnld']);
+const KNOWN = new Set(['--bin', '--timeout', '--keep', '--out', '--installed', '--updates', '--shot', '--expect', '--no-keyring', '--no-agent-paths', '--krnld']);
 for (const a of argv) if (a.startsWith('--') && !KNOWN.has(a)) usage(`unknown option ${a}`);
 const BIN = opt('--bin');
 const TIMEOUT = Number(opt('--timeout') ?? 120) * 1000;
@@ -82,6 +84,9 @@ const OUT = opt('--out');
 const INSTALLED = argv.includes('--installed');
 const SHOT = opt('--shot');
 if (SHOT && !INSTALLED) usage('--shot goes with --installed');
+// A launch on a named profile looks for updates only when asked (krnl-desktop src/update.rs): the update test asks.
+const UPDATES = argv.includes('--updates');
+if (UPDATES && !INSTALLED) usage('--updates goes with --installed');
 const EXPECT = argv.flatMap((a, i) => (a === '--expect' ? [argv[i + 1]] : []));
 if (EXPECT.some((t) => t === undefined || t.startsWith('--'))) usage('--expect needs a value');
 if (EXPECT.length && !INSTALLED) usage('--expect goes with --installed');
@@ -183,7 +188,7 @@ function busConfig() {
 
 /** The command that runs the app: on a Mac as it is, on Linux inside a private bus with a throwaway keyring and a virtual display. */
 function command() {
-  const app = [BIN, '--db', DB, INSTALLED ? '--profile' : '--smoke', PROFILE];
+  const app = [BIN, '--db', DB, INSTALLED ? '--profile' : '--smoke', PROFILE, ...(UPDATES ? ['--check-updates'] : [])];
   if (!ISOLATED) return app;
   // gnome-keyring-daemon --unlock makes the login keyring on the first launch, with this password,
   // and unlocks it on the second. It can return before it has taken its name on the bus, and this

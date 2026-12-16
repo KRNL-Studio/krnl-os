@@ -67,9 +67,10 @@ inside the app's data folder, the start-up log in `profiles/NAME` inside its log
 window's browser storage in the profile's folder (on a Mac, a store of its own, from macOS 14). A
 line in the log at start says which profile runs. It works in a release build too. `--profile default` is
 your own; another spelling of it is refused, and so is a `--db` in your own data folder. A profile still
-shares what belongs to the computer: the updater checks for and installs updates as usual, "keep agents
-running" installs a login service (named for the profile), files save to your Downloads folder, and
-sign-ins open your own browser. Before macOS 14 a Mac window shares your browser storage.
+never looks for updates, so it never replaces the installed app under you, unless `--check-updates`
+asks (only the update test does, on its own copy). It still shares what belongs to the computer: "keep
+agents running" installs a login service (named for the profile), files save to your Downloads folder,
+and sign-ins open your own browser. Before macOS 14 a Mac window shares your browser storage.
 
 When it can't start, it says why in a dialog, adds the details to `startup.log` in the app's log
 folder, and exits with code 1 once the dialog is answered. Unattended runs set `KRNL_NO_DIALOG=1`

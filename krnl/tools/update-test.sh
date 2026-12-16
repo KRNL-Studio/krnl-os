@@ -26,14 +26,15 @@
 #   5. the app now starts as 0.0.2 and finds itself up to date.
 # Pictures of each go to DIR/shots.
 #
-# On a Mac each launch reads its key from the login keychain, under the "default" profile. The test's
-# 0.0.2 is signed ad hoc like 0.0.1, but each build's signature differs, so macOS would ask before
-# letting 0.0.2 read the key 0.0.1 made, and on a runner no one answers. A .dmg signed with a Developer
-# ID (GATE-APPLE) keeps one signature across versions and is not asked. So before step 5 the test
-# deletes that key, if it made it, and never one it found there. That entry is the one any KRNL OS app
-# on the Mac uses too, so on a Mac `run` runs only on a CI runner with no other KRNL OS on it: a
-# GitHub-hosted runner (a new machine for each job), or another CI Mac the workflow vouches for with
-# UPDATE_TEST_CI_MAC=1 (Blacksmith's), where the login keychain must hold no KRNL OS entry at the start.
+# Each launch is a profile of its own (smoke.mjs --installed runs `--profile NAME`), so its key, data and
+# logs are the run's, never the person's "default" ones, and smoke.mjs deletes the key afterwards. So
+# 0.0.2, signed ad hoc with a signature 0.0.1's does not match, never has to read a key 0.0.1 made. A
+# launch on a named profile looks for updates only when asked, so `opens` passes --updates (smoke.mjs),
+# which gives the app --check-updates (krnl-desktop src/update.rs).
+# On a Mac `run` still runs only on a CI runner with no other KRNL OS on it: a GitHub-hosted runner (a
+# new machine for each job), or another CI Mac the workflow vouches for with UPDATE_TEST_CI_MAC=1
+# (Blacksmith's), where the login keychain must hold no KRNL OS entry at the start. It installs copies of
+# the app, and before macOS 14 a named profile's window shares browser storage with any KRNL OS here.
 #
 # `build-live` builds 0.0.1 alone, as people get it but for that version: the key pinned in
 # tauri.conf.json and its release channel, updates/app.json on KRNL-Studio/krnl-os-releases'
@@ -159,7 +160,7 @@ fi
 [ "$step" = run ] || [ "$step" = live ] || usage
 if [ "$bundle" = app ] && [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]; then
   if [ "${UPDATE_TEST_CI_MAC:-}" != 1 ] || [ "${CI:-}" != true ]; then
-    echo "on a Mac the update test opens the app with the login keychain's KRNL OS entry, which any KRNL OS app here uses too: it runs only on a GitHub-hosted runner, or a CI Mac its workflow vouches for (UPDATE_TEST_CI_MAC=1)" >&2
+    echo "on a Mac the update test installs copies of KRNL OS, and before macOS 14 they share browser storage with any KRNL OS here: it runs only on a GitHub-hosted runner, or a CI Mac its workflow vouches for (UPDATE_TEST_CI_MAC=1)" >&2
     exit 2
   fi
   if security find-generic-password -s "KRNL OS" >/dev/null 2>&1; then
@@ -181,15 +182,7 @@ if [ "$step" = run ]; then
   python3 -m http.server "$port" --bind 127.0.0.1 --directory "$dir/serve" > "$dir/server.log" 2>&1 &
   server=$!
 fi
-mac_key=(-s "KRNL OS" -a "database-key:default")
-made_key=no
-if [ "$bundle" = app ] && ! security find-generic-password "${mac_key[@]}" > /dev/null 2>&1; then
-  made_key=yes
-fi
-forget_key() {
-  if [ "$made_key" = yes ]; then security delete-generic-password "${mac_key[@]}" > /dev/null 2>&1 || true; fi
-}
-trap '[ -z "$server" ] || kill $server 2>/dev/null || true; forget_key' EXIT
+trap '[ -z "$server" ] || kill $server 2>/dev/null || true' EXIT
 for _ in $(seq 50); do
   [ -n "$server" ] || break
   curl -sf -o /dev/null "http://127.0.0.1:$port/" && break
@@ -209,7 +202,7 @@ else
   fingerprint() { (cd "$app" && find . -type f -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256); }
   version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"; }
 fi
-opens() { node "$tools/smoke.mjs" --installed --bin "$bin" "$@"; }
+opens() { node "$tools/smoke.mjs" --installed --updates --bin "$bin" "$@"; }
 
 before=$(fingerprint)
 unchanged() {
@@ -240,12 +233,6 @@ if [ "$step" = live ]; then
   fi
   echo "the installed app changed: $(version)"
   echo "== 2. it starts as $want, up to date"
-  if [ "$bundle" = app ] && [ "$made_key" = yes ]; then
-    # A release is signed with the Developer ID and $old ad hoc, so macOS would ask before letting
-    # $want read the key $old made, as in `run`.
-    forget_key
-    echo "deleted the key $old made"
-  fi
   opens --expect "update: this is KRNL OS $want" --expect "update: up to date" --shot "$dir/shots/2-new.png"
   echo "the live update test passed: $old updated itself to $want from $channel"
   exit 0
@@ -280,13 +267,5 @@ fi
 echo "the installed app changed: $(version)"
 
 echo "== 5. it starts as $new, up to date"
-if [ "$bundle" = app ]; then
-  if [ "$made_key" = yes ]; then
-    forget_key
-    echo "deleted the key $old made: macOS would ask before letting $new, signed ad hoc, read it"
-  else
-    echo "this Mac had a KRNL OS key before the test, so macOS will ask whether $new may read it" >&2
-  fi
-fi
 opens --expect "update: this is KRNL OS $new" --expect "update: up to date" --shot "$dir/shots/5-new.png"
 echo "the update test passed"
