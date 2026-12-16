@@ -82,6 +82,15 @@ impl Core {
         app.begin_shutdown();
         let left = app.finish_shutdown(tokio::time::Instant::now() + Duration::from_secs(10)).await;
         assert!(left.is_empty(), "{left:?}");
+        // The server returns once each connection's task has said it is done, and that task lets go of
+        // its handle on the core only after. Wait for the last one to go, as krnl-serve does before it
+        // opens the database again, or the restart finds it still open.
+        let released = async {
+            while Arc::strong_count(&app) > 1 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), released).await.expect("the stopped core is still held");
         drop(app);
     }
 

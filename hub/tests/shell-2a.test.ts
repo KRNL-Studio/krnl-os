@@ -12,7 +12,13 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 import type { Perms } from '../src/shell/access';
 
-vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation: () => async () => '', useConvex: () => ({ subscribe: () => () => {}, current: () => ({ value: undefined, error: null, loaded: false }) }) }));
+const home = vi.hoisted(() => ({ answering: true }));
+vi.mock('../src/backend/react', () => ({
+  useQuery: () => undefined,
+  useMutation: () => async () => '',
+  useConvex: () => ({ subscribe: () => () => {}, current: () => ({ value: undefined, error: null, loaded: false }) }),
+  useHomeAnswering: () => ({ answering: home.answering, retry: () => {} }),
+}));
 const signOut = vi.fn();
 vi.mock('../src/auth', () => ({ useAuth: () => ({ signOut, user: null }) }));
 
@@ -22,7 +28,7 @@ const { SidebarProvider } = await import('../src/components/ui/sidebar');
 const { HomesContext } = await import('../src/homes/context');
 const { Breadcrumb } = await import('../src/components/ui/breadcrumb');
 const { PageHeader, PageSection } = await import('../src/shell/PageHeader');
-const { PanelBoundary, isMissingRecord, errorCode, errorDetails } = await import('../src/shell/PanelBoundary');
+const { PanelBoundary, isMissingRecord, errorCode, errorDetails, chunkLine } = await import('../src/shell/PanelBoundary');
 const { RouteNotFound } = await import('../src/shell/NotFound');
 const { routeTrail } = await import('../src/shell/routeTrail');
 const { desktopPlatform, titleRow, CHROME, readFullscreen, resetTitleBarForTests } = await import('../src/shell/desktopWindow');
@@ -383,25 +389,79 @@ describe('not found and the error panel', () => {
     expect(host.querySelector('a[href="/"]')?.textContent).toBe('Go to your workspace');
   });
 
-  test('offline, a page whose code has not loaded says so, and the app does not reload itself away', async () => {
-    // It took the failed chunk for a deploy and reloaded, and offline that left the browser's own error page.
+  test('offline, a page whose code has not loaded says so, and opens by itself once the connection is back', async () => {
+    // Offline it took the failed file for a deploy and reloaded into the browser's own error page. Then it stopped
+    // reloading offline at all, and the panel promised "This page opens once you reconnect" and never did.
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    vi.stubGlobal('fetch', () => Promise.resolve(new Response(null, { status: 204 })));
-    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
-    const { reloadForUpdate } = await import('../src/lib/chunkReload');
+    let online = false;
+    vi.spyOn(navigator, 'onLine', 'get').mockImplementation(() => online);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        if (!online) throw new TypeError('Failed to fetch');
+        return new Response(null, { status: 204 });
+      }),
+    );
+    const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
     sessionStorage.clear();
-    expect(reloadForUpdate()).toBe(false);
-    expect(sessionStorage.getItem('atlas.chunkReload')).toBeNull();
-    expect(document.getElementById('atlas-updating')).toBeNull();
-    const boom = () => {
-      throw new TypeError('Failed to fetch dynamically imported module: /src/issues/MyIssues.tsx');
-    };
-    await render(h(SidebarProvider, null, h(PanelBoundary, { label: 'page', header: h('header', null, 'My issues') }, h(boom))));
-    expect(host.textContent).toContain('My issues');
-    expect(host.textContent).toContain('You are offline. This page opens once you reconnect');
-    expect(host.textContent).not.toContain('was updated');
-    expect(sessionStorage.getItem('atlas.chunkReload')).toBeNull();
-    vi.restoreAllMocks();
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const boom = () => {
+        throw new TypeError('Failed to fetch dynamically imported module: /src/issues/MyIssues.tsx');
+      };
+      await render(h(SidebarProvider, null, h(PanelBoundary, { label: 'page', header: h('header', null, 'My issues') }, h(boom))));
+      expect(host.textContent).toContain('My issues');
+      expect(host.textContent).toContain('You are offline. This page opens once you reconnect');
+      expect(host.textContent).not.toContain('was updated');
+      // A reload is already coming, so there is no button: offline it would show the browser's error page.
+      expect([...host.querySelectorAll('button')].map((b) => b.textContent)).not.toContain('Reload');
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(reload).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem('atlas.chunkReload')).toBeNull();
+
+      online = true;
+      await act(async () => void window.dispatchEvent(new Event('online')));
+      expect(host.textContent).not.toContain('was updated');
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(reload).toHaveBeenCalledTimes(1);
+      // The connection was away, not the version: no "KRNL OS was updated" over the page either.
+      expect(document.getElementById('atlas-updating')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  test('a page whose code has not loaded offers Reload only when a reload can work and none is coming', () => {
+    // Reload offline, or with the home away, lands on the browser's error page.
+    expect(chunkLine(true, false, true)).toEqual({ text: 'You are offline. This page opens once you reconnect', reload: false });
+    expect(chunkLine(false, false, true)).toEqual({ text: 'You are offline. Reload once you reconnect', reload: false });
+    // The home is away: never "KRNL OS was updated".
+    for (const reloading of [true, false]) {
+      const line = chunkLine(reloading, true, false);
+      expect(line.reload).toBe(false);
+      expect(line.text).not.toMatch(/updated/);
+    }
+    expect(chunkLine(true, true, true).reload).toBe(false);
+    expect(chunkLine(false, true, true)).toEqual({ text: 'KRNL OS was updated. Reload to get the new version', reload: true });
+  });
+
+  test('with the home not answering, the panel does not say KRNL OS was updated', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', () => new Promise<Response>(() => {}));
+    home.answering = false;
+    try {
+      const boom = () => {
+        throw new TypeError('Failed to fetch dynamically imported module: /src/docs/DocPage.tsx');
+      };
+      await render(h(SidebarProvider, null, h(PanelBoundary, { label: 'page', header: h('header', null, 'Knowledge') }, h(boom))));
+      expect(host.textContent).toContain('Knowledge');
+      expect(host.textContent).not.toContain('was updated');
+      expect([...host.querySelectorAll('button')].map((b) => b.textContent)).not.toContain('Reload');
+    } finally {
+      home.answering = true;
+      vi.restoreAllMocks();
+    }
   });
 
   test('an id refused by the server is Not found; anything else is the error panel, without the raw message', async () => {

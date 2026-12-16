@@ -24,8 +24,9 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
-# SQLCipher 4.14 includes the SQLite WAL-reset fix and supports pager writes for restore.
-rusqlite = { version = "0.40.2", features = ["bundled-sqlcipher", "fallible_uint"] }
+# SQLCipher 4.21 on SQLite 3.54.1 (RUSTSEC-2026-0459 is fixed from SQLCipher 4.20). Since 4.14 it has
+# the SQLite WAL-reset fix and supports pager writes for restore.
+rusqlite = { version = "0.44.0", features = ["bundled-sqlcipher", "fallible_uint"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
 axum = { version = "0.8", features = ["ws"] }
 # A websocket client on the version axum's server already uses: krnld's live client, and tests.

@@ -43,6 +43,9 @@ export async function settleTs({ db, schema, ts }, ids) {
     cwd: HUB,
     env,
     encoding: 'utf8',
+    // A runner that hangs (on the database, say) stops here, not at the job's own limit in CI.
+    timeout: JOBS_TIMEOUT_MS,
+    killSignal: 'SIGKILL',
   });
 }
 
@@ -63,6 +66,7 @@ export function scheduledJobs({ since, schema, db, ts, postgres, settle = VERIFY
   // The jobs run here: one still pending, for the same time, after its runner here has run it was not run at all.
   const settled = new Set();
   let lost = 0;
+  const lostNames = [];
   const tsBusy = async () => {
     let rows = await tsRows();
     let left = pendingIn(rows);
@@ -80,6 +84,7 @@ export function scheduledJobs({ since, schema, db, ts, postgres, settle = VERIFY
       for (const job of left) settled.add(job);
       await settle([...new Set([...left].map((job) => job.slice(0, job.lastIndexOf('@'))))]);
       lost += left.size;
+      lostNames.push(...rows.filter((r) => left.has(`${r.id}@${r.at}`)).map((r) => r.name));
       rows = await tsRows();
     }
     return rows.map((r) => `${r.name} (${r.kind})`);
@@ -108,8 +113,11 @@ export function scheduledJobs({ since, schema, db, ts, postgres, settle = VERIFY
       const res = await fetch(`${core.url}/api/test/jobs`, { headers: { authorization: `Bearer ${core.token}` } });
       return res.ok && typeof (await res.json().catch(() => null))?.busy === 'number';
     },
-    /** How many of today's backend's jobs jobs() ran through its runner, as its server made no progress on them. */
+    /** How many of today's backend's jobs jobs() handed to its runner, as its server made no progress on them. The
+     *  runner leaves alone a job the server claimed meanwhile, so this can be more than it ran. */
     lost: () => lost,
+    /** Their names, one for each job handed over. */
+    lostNames: () => [...lostNames],
     end: () => sql.end(),
   };
 }

@@ -1,12 +1,13 @@
 import { Component, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router';
 import { ConvexError } from 'convex/values';
-import { useConvex } from 'convex/react';
+import { useConvex, useHomeAnswering } from 'convex/react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { isChunkError, offline, reloadForUpdate } from '@/lib/chunkReload';
 import { reportClientError } from '@/lib/reportError';
 import { NotFound, notFoundLine, LostPage } from './NotFound';
+import { useOnline } from './OfflineBar';
 import type { Crumb } from './PageHeader';
 
 /**
@@ -56,21 +57,24 @@ type Props = {
   /** The trail kept above a not-found, when this boundary holds a page. */
   notFoundParent?: Crumb[];
   notFoundBack?: { label: string; href: string };
+  /** The browser has a network, and the home that serves this page answers. */
+  online: boolean;
+  answering: boolean;
 };
-type State = { error: unknown; key: string };
+type State = { error: unknown; key: string; reloading: boolean };
 
 class Boundary extends Component<Props, State> {
-  state: State = { error: null, key: this.props.resetKey };
+  state: State = { error: null, key: this.props.resetKey, reloading: false };
 
   static getDerivedStateFromError(error: unknown): Partial<State> {
-    // A deploy replaced the files this tab was built against: reload once.
-    if (isChunkError(error)) reloadForUpdate();
-    return { error };
+    // A deploy replaced the files this tab was built against, or the home was away: reload once, as soon as this
+    // page's address answers. `reloading` is false when it reloaded under a minute ago, and then it does not again.
+    return { error, reloading: isChunkError(error) && reloadForUpdate() };
   }
 
   // Going somewhere else clears the error, so one broken page never follows you around.
   static getDerivedStateFromProps(props: Props, state: State): Partial<State> | null {
-    return props.resetKey === state.key ? null : { error: null, key: props.resetKey };
+    return props.resetKey === state.key ? null : { error: null, key: props.resetKey, reloading: false };
   }
 
   componentDidCatch(error: unknown) {
@@ -104,18 +108,19 @@ class Boundary extends Component<Props, State> {
     }
     const chunk = isChunkError(error);
     const code = chunk ? null : errorCode(error);
-    // Offline, a page whose code has not loaded cannot open; it is not an update.
-    const chunkLine = offline() ? 'You are offline. This page opens once you reconnect' : 'KRNL OS was updated. Reload to get the new version';
+    const line = chunk ? chunkLine(this.state.reloading, this.props.online && !offline(), this.props.answering) : null;
     return (
       <>
         {this.props.header}
         <div role="alert" data-slot="error-panel" className="flex flex-1 flex-col items-center px-4 pt-24 pb-16 text-center">
-          <p className="text-sm text-muted-foreground">{chunk ? chunkLine : `This ${this.props.label} could not load`}</p>
+          <p className="text-sm text-muted-foreground">{line ? line.text : `This ${this.props.label} could not load`}</p>
           {code && <p className="mt-1 font-mono text-xs text-subtle-foreground">{code}</p>}
           <div className="mt-4 flex flex-wrap items-center justify-center gap-1">
-            <Button variant="ghost" size="sm" onClick={chunk ? () => window.location.reload() : this.retry}>
-              {chunk ? 'Reload' : 'Try again'}
-            </Button>
+            {(!line || line.reload) && (
+              <Button variant="ghost" size="sm" onClick={chunk ? () => window.location.reload() : this.retry}>
+                {chunk ? 'Reload' : 'Try again'}
+              </Button>
+            )}
             {!chunk && (
               <Button variant="ghost" size="sm" onClick={this.copy}>
                 Copy details
@@ -132,6 +137,19 @@ class Boundary extends Component<Props, State> {
       </>
     );
   }
+}
+
+/**
+ * What the panel says when a page's code did not load, and whether it offers Reload. A reload that is already
+ * coming (it waits until this page's address answers) needs no button. Offline or with the home away, a reload
+ * would land on the browser's own error page, so there is none until both are back. Only with both back and no
+ * reload coming is it an update.
+ */
+export function chunkLine(reloading: boolean, online: boolean, answering: boolean): { text: string; reload: boolean } {
+  if (!online) return { text: reloading ? 'You are offline. This page opens once you reconnect' : 'You are offline. Reload once you reconnect', reload: false };
+  if (reloading) return { text: 'This page opens once KRNL OS answers again', reload: false };
+  if (!answering) return { text: 'KRNL OS is not answering. Reload once it is back', reload: false };
+  return { text: 'KRNL OS was updated. Reload to get the new version', reload: true };
 }
 
 /**
@@ -157,6 +175,8 @@ export function PanelBoundary({
 }) {
   const client = useConvex() as { retryFailed?: () => void };
   const { pathname } = useLocation();
+  const online = useOnline();
+  const { answering } = useHomeAnswering();
   return (
     <Boundary
       label={label}
@@ -165,6 +185,8 @@ export function PanelBoundary({
       notFoundParent={notFoundParent}
       notFoundBack={notFoundBack}
       resetKey={pathname}
+      online={online}
+      answering={answering}
       onRetry={() => client.retryFailed?.()}
     >
       {children}

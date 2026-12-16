@@ -13,6 +13,7 @@ vi.mock('../src/backend/react', () => ({
   useQuery: () => undefined,
   useMutation: () => async () => '',
   useConvex: () => ({ subscribe: () => () => {}, current: () => ({ value: undefined, error: null, loaded: false }) }),
+  useHomeAnswering: () => ({ answering: true, retry: () => {} }),
 }));
 
 const { CommandMenu } = await import('../src/shell/CommandMenu');

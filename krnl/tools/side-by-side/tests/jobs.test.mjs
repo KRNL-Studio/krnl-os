@@ -57,6 +57,7 @@ test("a job today's backend's server lost is run once, by the backend's own runn
   assert.equal(await kind('sbs_lost_job'), 'success');
   assert.equal(await kind('sbs_later_job'), 'pending', 'a job set for later is not run');
   assert.equal(waits.lost(), 1);
+  assert.deepEqual(waits.lostNames(), ['deletions:sweep']);
   // Quiet now: a second wait runs nothing more.
   await waits.wait({ url: core.url, token: 'test' });
   assert.equal(waits.lost(), 1);

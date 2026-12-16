@@ -410,9 +410,9 @@ fn names_walk_tables_and_children_but_respect_guest_visibility_and_archived_fiel
 }
 
 #[test]
-fn malformed_null_blocks_fail_and_string_spreads_that_need_lone_surrogates_are_unported() {
+fn malformed_null_blocks_fail_and_string_spreads_that_need_lone_surrogates_are_refused() {
     let p = page();
-    for (value, unported) in [(Value::Null, false), (json!("😀"), true)] {
+    for (value, refused) in [(Value::Null, false), (json!("😀"), true), (json!("a😀b"), true)] {
         let ctx = Ctx::new(&p.w.app, &p.w.owner);
         let error =
             p.w.app
@@ -422,7 +422,9 @@ fn malformed_null_blocks_fail_and_string_spreads_that_need_lone_surrogates_are_u
                     Ok(with_current_names(&ctx, r, &me, vec![value]).unwrap_err())
                 })
                 .unwrap();
-        assert_eq!(matches!(error, krnl_core::AppError::Unported(_)), unported);
+        let named = matches!(&error, krnl_core::AppError::App { code: "bad_request", message }
+            if message == super::TEXT_BLOCK_OUTSIDE_BMP);
+        assert_eq!(named, refused, "{error}");
     }
 }
 

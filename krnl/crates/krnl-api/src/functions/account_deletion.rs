@@ -231,7 +231,7 @@ fn due(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     // deletion is scheduled in the same write as the purge: the account goes whole, and only then do its logins,
     // each tried again on its own until WorkOS takes it. Never on a local or token core (`workos_key`).
     if workos_key(app).is_some() {
-        for subject in workos_logins(w, &user, &user_id)? {
+        for subject in workos_logins(w, &user_id)? {
             scheduler::run_after(w, 0.0, "accountDeletion:deleteLogin", json!({ "subject": subject, "attempt": 1 }))?;
         }
     }
@@ -253,9 +253,11 @@ fn workos_key(app: &App) -> Option<&str> {
     app.remote_auth.authkit.as_ref().map(|kit| kit.api_key())
 }
 
-/// The WorkOS users this account signs in as (`workos|<user id>`): its own tokenIdentifier, as the TS reads it, and
-/// every sign-in bound to it here (`krnl-serve auth rebind --also` can give a person a second).
-fn workos_logins(r: &Read, user: &Doc, user_id: &str) -> AppResult<BTreeSet<String>> {
+/// The WorkOS users this account signs in as (`workos|<user id>`): every sign-in bound to it here (`krnl-serve auth
+/// rebind --also` can give a person a second). The TS reads the user row's own tokenIdentifier. The core does not: a
+/// row's tokenIdentifier never chooses who signs in (krnl-store/src/sign_in.rs), so it does not choose whose login is
+/// deleted either. On a hosted core every sign-in is bound, so none is missed.
+fn workos_logins(r: &Read, user_id: &str) -> AppResult<BTreeSet<String>> {
     let bound = || -> anyhow::Result<Vec<Option<String>>> {
         let mut stmt = r.conn().prepare(&format!(
             "select doc ->> '$.tokenIdentifier' from {} where doc ->> '$.userId' = ?1",
@@ -264,8 +266,7 @@ fn workos_logins(r: &Read, user: &Doc, user_id: &str) -> AppResult<BTreeSet<Stri
         let rows = stmt.query_map([user_id], |row| row.get(0))?;
         Ok(rows.collect::<krnl_store::rusqlite::Result<_>>()?)
     };
-    let mut tokens = vec![str_of(user, "tokenIdentifier").to_owned()];
-    tokens.extend(bound()?.into_iter().flatten());
+    let tokens: Vec<String> = bound()?.into_iter().flatten().collect();
     Ok(tokens.iter().filter_map(|t| t.strip_prefix("workos|").filter(|s| !s.is_empty()).map(str::to_owned)).collect())
 }
 

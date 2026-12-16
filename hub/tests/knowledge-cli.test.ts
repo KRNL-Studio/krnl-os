@@ -267,6 +267,46 @@ test('copy restoration uploads bytes and remaps parents before resolving forward
   expect(result.idMap).toEqual({ parent: 'new-parent', child: 'new-child' });
 });
 
+test('restore preflight refuses a table larger than the core lays out before any page is written', async () => {
+  const message = (title: string) => `"${title}" has a table with more than 1,000 columns, 1,000 rows or 10,000 cells, so nothing was restored`;
+  const cells = (colspan: number) => [1, 2].map(() => ({ type: 'tableCell', content: [], props: { colspan } }));
+  const table = (colspan: number) => [{ id: 't', type: 'table', content: { type: 'tableContent', rows: [{ cells: ['first'] }, { cells: cells(colspan) }] } }];
+  // As the editor makes a table: every row as wide, with a width for each column.
+  const even = (rows: number, columns: number) => [{ id: 'e', type: 'table', content: { type: 'tableContent', columnWidths: Array(columns).fill(null), rows: Array.from({ length: rows }, () => ({ cells: Array(columns).fill('x') })) } }];
+  const fine = { _id: 'fine', title: 'Fine', blocks: table(500) };
+  const calls: unknown[] = []; const call = async (_: string, args: any) => { calls.push(args); return { documentId: `new-${args.document._id}`, revision: 1, baseVersion: 0 }; };
+  const refused = async (page: Record<string, unknown>, options = {}) => {
+    await expect(restoreArchive(makeArchive([fine, page]), call, options)).rejects.toThrow(message(page.title as string));
+    expect(calls).toEqual([]);
+  };
+  // Wide by its spans, nested under another block.
+  await refused({ _id: 'wide', title: 'Wide sheet', parentId: 'fine', blocks: [{ id: 'p', type: 'paragraph', content: [], children: table(600) }] });
+  // Wide, tall or large as the editor makes a table.
+  await refused({ _id: 'even', title: 'Even sheet', blocks: even(2, 1001) });
+  await refused({ _id: 'tall', title: 'Tall sheet', blocks: even(1001, 1) });
+  await refused({ _id: 'large', title: 'Large sheet', blocks: even(101, 100) });
+  // A single span past the limit, which the core also refuses.
+  await refused({ _id: 'single', title: 'Single', blocks: [{ id: 't', type: 'table', content: { type: 'tableContent', rows: [{ cells: [{ type: 'tableCell', content: [], props: { colspan: 1001 } }] }] } }] });
+  // A page kept only as Markdown carries such a table in an atlas-block fence, indented under a list item here,
+  // or as a pipe table.
+  const fenced = (colspan: number) => `- Item\n\n  \`\`\`\`atlas-block\n  ${JSON.stringify(table(colspan)[0])}\n  \`\`\`\`\n`;
+  const pipe = (rows: number, columns: number) => ['|' + ' a |'.repeat(columns), '|' + ' --- |'.repeat(columns), ...Array(rows - 1).fill('|' + ' x |'.repeat(columns))].join('\n');
+  await refused({ _id: 'md', title: 'Markdown sheet', markdown: fenced(600) });
+  await refused({ _id: 'pipe', title: 'Pipe sheet', markdown: `Intro\n\n${pipe(2, 1001)}\n` });
+  await refused({ _id: 'pipes', title: 'Tall pipe sheet', markdown: pipe(1001, 2) });
+  // Any span number past the limit, whole or not.
+  await refused({ _id: 'huge', title: 'Huge span', blocks: [{ id: 't', type: 'table', content: { type: 'tableContent', rows: [{ cells: [{ type: 'tableCell', content: [], props: { colspan: 1e300 } }] }] } }] });
+  // A dry run checks it too, with no server.
+  await refused({ _id: 'even', title: 'Even sheet', blocks: even(2, 1001) }, { dryRun: true });
+  // A thousand columns, spans counted, 1,000 rows and 10,000 cells all pass.
+  await restoreArchive(makeArchive([fine, { _id: 'narrow', title: 'Narrow', markdown: fenced(500) }, { _id: 'edge', title: 'Edge', blocks: even(10, 1000) },
+    { _id: 'long', title: 'Long', blocks: even(1000, 10) }, { _id: 'pipe', title: 'Pipe', markdown: pipe(10, 1000) }]), call);
+  expect(calls.length).toBe(10);
+  // A long line that is nearly a delimiter row is no table, and is read in one pass.
+  const odd = await restoreArchive(makeArchive([{ _id: 'odd', title: 'Odd', markdown: `| a |\n|${'-'.repeat(200000)}${' '.repeat(200000)}x` }]), call, { dryRun: true });
+  expect(odd.documents).toBe(1);
+});
+
 test('restore preflight refuses missing bytes and corruption before any mutation; dry run needs no server', async () => {
   const archive = makeArchive([{ id: 'd', attachments: [{ storageId: 'lost' }] }]);
   const calls: unknown[] = []; const call = async (...args: unknown[]) => { calls.push(args); return {}; };

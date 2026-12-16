@@ -13,6 +13,7 @@ vi.mock('../src/backend/react', () => ({
     args !== 'skip' && getFunctionName(ref) === 'workspaces:get' ? answer : undefined,
   useMutation: () => async () => '',
   useConvex: () => ({ subscribe: () => () => {}, current: () => ({ value: undefined, error: null, loaded: false }) }),
+  useHomeAnswering: () => ({ answering: true, retry: () => {} }),
 }));
 vi.mock('../src/auth', () => ({ useAuth: () => ({ signOut: vi.fn(), user: null }) }));
 
