@@ -121,9 +121,7 @@ export function Shell() {
   // The workspace this shell has shown. A link to one that is not there (unknown, or never yours) is Not found
   // (spec 3.18); only one that went (left, deleted) while open goes back to the start, which opens another.
   const [opened, setOpened] = useState<string | null>(null);
-  useEffect(() => {
-    if (activeWorkspace) setOpened(activeWorkspace);
-  }, [activeWorkspace]);
+  if (activeWorkspace && activeWorkspace !== opened) setOpened(activeWorkspace);
   const went = data === null && opened === workspaceId;
   useEffect(() => {
     if (went) navigate('/', { replace: true });
