@@ -705,4 +705,5 @@
 .db-form-default { padding: 0 8px; border: 1px solid var(--input); border-radius: var(--radius-md); font-size: var(--text-sm); }
 .db-form-default:hover { background: var(--fill-hover); }
 .db-form-default .db-cell-edit { opacity: 1; color: var(--faint-foreground); }
+.db-form-default > div { flex: 1; align-items: center; } /* a value and its pencil on one line, as in a field */
 @media (max-width: 767px) { .db-form-default { min-height: var(--h-44); } }
