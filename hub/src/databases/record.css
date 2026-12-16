@@ -2,22 +2,13 @@
 .record-page,
 .record-peek { font-family: var(--font-sans); }
 
-/* The header's last crumb is a link on the record page (headless), so let it take the free width. */
-.record-page > header [aria-label='Breadcrumb'] li:last-child { flex: 1 1 0; min-width: 0; }
-.record-page > header [data-header-actions] { flex: none; }
-
 /* Title: the record's own name, 20/600, shown once in the body. */
 .record-title {
-  display: block;
-  height: auto;
   min-height: 0;
-  margin: 0;
-  padding: 0;
   font-size: var(--text-xl);
   line-height: 28px;
   font-weight: 600;
   letter-spacing: -0.01em;
-  color: var(--foreground);
   field-sizing: content;
   overflow-wrap: anywhere;
 }

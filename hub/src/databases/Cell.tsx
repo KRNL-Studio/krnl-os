@@ -241,7 +241,13 @@ function OptionCell({
       data-pills
       className={cn('flex min-w-0 flex-wrap items-center', property.type === 'person' ? 'gap-x-3 gap-y-1' : 'gap-1')}
     >
-      {pills.length ? pills : <span className="text-muted-foreground">Empty</span>}
+      {pills.length ? (
+        pills
+      ) : (
+        <span data-empty className="text-muted-foreground">
+          Empty
+        </span>
+      )}
     </span>
   );
   if (!editable) return <div className="min-w-0">{display}</div>;
@@ -472,7 +478,12 @@ function TextCell({
         {text}
       </a>
     );
-  else body = <span className={valueClass(wrap, !text)}>{text || 'Empty'}</span>;
+  else
+    body = (
+      <span data-empty={text ? undefined : ''} className={valueClass(wrap, !text)}>
+        {text || 'Empty'}
+      </span>
+    );
   return (
     <div
       className={cn('flex min-w-0 gap-1', wrap ? 'items-start' : 'items-center')}
@@ -566,7 +577,9 @@ function DateCell({
           className={`min-w-0 rounded-xs text-left ${wrap ? '' : 'flex-1'}`}
           aria-label={`Edit ${property.name}`}
         >
-          <span className={valueClass(wrap, !shown)}>{shown || 'Empty'}</span>
+          <span data-empty={shown ? undefined : ''} className={valueClass(wrap, !shown)}>
+            {shown || 'Empty'}
+          </span>
         </PopoverTrigger>
         <EditButton label={`Edit ${property.name}`} onClick={begin} />
       </div>

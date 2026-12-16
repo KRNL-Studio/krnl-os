@@ -16,7 +16,7 @@ export function IssueKeyLink({ issue, workspaceId }: { issue: IssueRef; workspac
           <Link
             to={`/w/${workspaceId}/p/${issue.projectId}/issues/${issue.issueId}`}
             aria-label={`${issue.key}: ${issue.title} (${label})`}
-            className="inline-flex items-baseline gap-0.5 font-medium text-primary underline decoration-muted-foreground/40 underline-offset-2 hover:decoration-current"
+            className="inline-flex items-baseline gap-0.5 font-medium text-primary underline decoration-subtle-foreground underline-offset-2 hover:decoration-current"
             data-issue-key={issue.key}
           />
         }
