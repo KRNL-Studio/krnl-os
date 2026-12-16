@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -22,6 +23,7 @@ import { displayValue, localDay, type DatabaseRow, type ViewRequest } from '../.
 import { glideTo } from '@/lib/motion';
 import { Hint } from '@/components/Hint';
 import { NoDateProperty } from './NoDateProperty';
+import { barEdge, shownBarControl, ticksInView } from './timelineEdges';
 
 const ReadOnlyCell = memo(function ReadOnlyCell({
   row,
@@ -118,7 +120,7 @@ export function Timeline(props: ViewProps) {
   const endProperty = props.allProperties.find((p) => p.id === settings.endDateProperty && p.type === 'date');
   const status = props.allProperties.find((p) => p.type === 'status');
   const scroll = useRef<HTMLDivElement>(null);
-  const [leftDay, setLeftDay] = useState(0);
+  const [scrollX, setScrollX] = useState(0);
   const [viewportWidth, setViewportWidth] = useState(900);
   const [collapsed, setCollapsed] = useState(new Set<string>());
   const [preview, setPreview] = useState<{ id: string; values: DatabaseRow['values'] }>();
@@ -137,6 +139,10 @@ export function Timeline(props: ViewProps) {
       )
     : 0;
   const tableWidth = showTable ? paneWidth + PANE_GAP : 0;
+  // What shows of the dates at a scroll position, from the pane's far side to the scroller's right edge, in the bars'
+  // own pixels.
+  const viewAt = (left: number) => ({ left: left + tableWidth, right: left + viewportWidth });
+  const view = viewAt(scrollX);
   const panes = useRef(new Map<string, HTMLDivElement>());
   const propertyScroll = useRef(0);
   const [firstColumn, setFirstColumn] = useState(0);
@@ -232,15 +238,19 @@ export function Timeline(props: ViewProps) {
     overscan: 8,
     paddingStart: 40,
   });
+  // Every tick of the window, worked out once per zoom, so a scroll only picks the ones in view.
   const ticks = useMemo(() => {
-    const first = Math.max(0, leftDay - (zoom === 'quarter' ? 92 : zoom === 'month' ? 31 : 7));
-    const last = Math.min(totalDays - 1, leftDay + Math.ceil(viewportWidth / scale) + 1);
-    const date = new Date(`${shiftDay(start, first)}T00:00:00Z`);
+    const label = new Intl.DateTimeFormat('en-IN', {
+      ...(zoom === 'day' || zoom === 'week' ? { day: 'numeric' as const } : { year: 'numeric' as const }),
+      month: 'short',
+      timeZone: 'UTC',
+    });
+    const date = new Date(`${start}T00:00:00Z`);
     if (zoom === 'week') date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
     if (zoom === 'month' || zoom === 'quarter') date.setUTCDate(1);
     if (zoom === 'quarter') date.setUTCMonth(Math.floor(date.getUTCMonth() / 3) * 3);
     const result: { day: string; left: number; label: string }[] = [];
-    while (dayNumber(date.toISOString()) <= dayNumber(start) + last) {
+    while (dayNumber(date.toISOString()) < dayNumber(start) + totalDays) {
       const day = date.toISOString().slice(0, 10);
       result.push({
         day,
@@ -248,21 +258,20 @@ export function Timeline(props: ViewProps) {
         label:
           zoom === 'quarter'
             ? `Q${Math.ceil((date.getUTCMonth() + 1) / 3)} ${date.getUTCFullYear()}`
-            : date.toLocaleDateString('en-IN', {
-                ...(zoom === 'day' || zoom === 'week' ? { day: 'numeric' as const } : { year: 'numeric' as const }),
-                month: 'short',
-                timeZone: 'UTC',
-              }),
+            : label.format(date),
       });
       if (zoom === 'month' || zoom === 'quarter') date.setUTCMonth(date.getUTCMonth() + (zoom === 'quarter' ? 3 : 1));
       else date.setUTCDate(date.getUTCDate() + (zoom === 'week' ? 7 : 1));
     }
     return result;
-  }, [leftDay, viewportWidth, scale, start, totalDays, zoom, tableWidth]);
+  }, [scale, start, totalDays, zoom, tableWidth]);
   useEffect(() => {
     const element = scroll.current;
     if (!element) return;
-    const observer = new ResizeObserver((entries) => setViewportWidth(entries[0].contentRect.width));
+    const observer = new ResizeObserver((entries) => {
+      setViewportWidth(entries[0].contentRect.width);
+      setScrollX(element.scrollLeft);
+    });
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
@@ -281,6 +290,32 @@ export function Timeline(props: ViewProps) {
     if (element) element.scrollLeft = Math.max(0, (dayNumber(props.anchor) - dayNumber(start)) * scale - 200);
   }, [start, scale, props.anchor]);
   const name = (row: DatabaseRow) => displayValue(row.values[titleId]) || 'Untitled';
+  /** A bar's dates and its place: days from the window's start, and its width in pixels. */
+  const barOf = (values: DatabaseRow['values']) => {
+    const dates = property && timelineDates(values, property.id, endProperty?.id);
+    if (!dates) return undefined;
+    const left = Math.max(0, dayNumber(dates.start) - dayNumber(start));
+    const right = Math.min(totalDays, dayNumber(dates.end) - dayNumber(start) + 1);
+    return { dates, left, width: Math.max(MIN_BAR, (right - left) * scale) };
+  };
+  // What a scroll position shows that depends on it: the ticks whose labels fit and each bar's edge chip. A scroll
+  // renders the timeline again only when that changes, not at every step.
+  const shownAt = (left: number) =>
+    [
+      ticksInView(ticks, viewAt(left))
+        .map((tick) => tick.day)
+        .join(),
+      ...props.rows.map((row) => {
+        const bar = barOf(row.values);
+        return (bar && barEdge({ left: tableWidth + bar.left * scale, width: bar.width }, viewAt(left))) ?? '';
+      }),
+    ].join('|');
+  // A scroll moves scrollX only when what shows changes, so it can trail the real position by a few pixels. Anything
+  // else that draws the timeline (a row that changes, a drag, a zoom) then catches it up before the browser paints.
+  useLayoutEffect(() => {
+    const left = scroll.current?.scrollLeft;
+    if (left !== undefined && left !== scrollX) setScrollX(left);
+  });
   const pointerDown = (event: PointerEvent<HTMLButtonElement>, row: DatabaseRow, mode: 'move' | 'start' | 'end') => {
     if (!props.editable || event.button !== 0) return;
     event.preventDefault();
@@ -388,7 +423,10 @@ export function Timeline(props: ViewProps) {
       <div className="db-timeline-layout">
         <div
           ref={scroll}
-          onScroll={(event) => setLeftDay(Math.floor(event.currentTarget.scrollLeft / scale))}
+          onScroll={(event) => {
+            const left = event.currentTarget.scrollLeft;
+            if (shownAt(left) !== shownAt(scrollX)) setScrollX(left);
+          }}
           className="db-timeline-scroll"
           tabIndex={0}
           role="region"
@@ -421,7 +459,8 @@ export function Timeline(props: ViewProps) {
             style={
               {
                 'width': tableWidth + totalDays * scale,
-                'minHeight': 240,
+                // As tall as the scroller at least, so the today line runs to the bottom however few the rows.
+                'minHeight': '100%',
                 'position': 'relative',
                 '--timeline-pane': `${paneWidth}px`,
                 '--timeline-inset': `${tableWidth}px`,
@@ -430,7 +469,7 @@ export function Timeline(props: ViewProps) {
           >
             <div className="db-timeline-header" style={{ width: tableWidth + totalDays * scale }}>
               {showTable && propertyPane('header')}
-              {ticks.map((tick) => (
+              {ticksInView(ticks, view).map((tick) => (
                 <span key={tick.day} className="db-timeline-tick" style={{ left: tick.left }}>
                   {tick.label}
                 </span>
@@ -490,8 +529,8 @@ export function Timeline(props: ViewProps) {
                 );
               const row = entry.row;
               const values = preview?.id === row._id ? { ...row.values, ...preview.values } : row.values;
-              const dates = timelineDates(values, property.id, endProperty?.id);
-              if (!dates)
+              const bar = barOf(values);
+              if (!bar)
                 return (
                   <div
                     key={row._id}
@@ -514,11 +553,9 @@ export function Timeline(props: ViewProps) {
                     <span className="db-timeline-undated-note">No date set</span>
                   </div>
                 );
-              const left = Math.max(0, dayNumber(dates.start) - dayNumber(start));
-              const right = Math.min(totalDays, dayNumber(dates.end) - dayNumber(start) + 1);
-              const width = Math.max(MIN_BAR, (right - left) * scale);
+              const { dates, left, width } = bar;
               const label = name(row);
-              const outside = width < Math.min(220, 32 + label.length * 7);
+              const edge = barEdge({ left: tableWidth + left * scale, width }, view);
               return (
                 <div
                   key={row._id}
@@ -529,7 +566,7 @@ export function Timeline(props: ViewProps) {
                 >
                   {showTable && propertyPane(row._id, row, values)}
                   <div
-                    className={`db-timeline-bar ${outside ? 'db-timeline-bar-outside' : ''}`}
+                    className="db-timeline-bar"
                     style={{ left: tableWidth + left * scale, width }}
                     title={`${label} · ${dates.start} → ${dates.end}`}
                   >
@@ -547,13 +584,8 @@ export function Timeline(props: ViewProps) {
                       aria-label={`Move ${label}`}
                       onDoubleClick={() => props.open(row)}
                     >
-                      {outside ? '' : <span className="db-timeline-label">{label}</span>}
+                      <span className="db-timeline-label">{label}</span>
                     </Button>
-                    {outside && (
-                      <span className="db-timeline-outside-label" aria-hidden>
-                        {label}
-                      </span>
-                    )}
                     <Button
                       variant="ghost"
                       onClick={() => props.open(row)}
@@ -575,16 +607,39 @@ export function Timeline(props: ViewProps) {
                       aria-label={`Open ${name(row)}`}
                       onClick={() => props.open(row)}
                     >
-                      {outside ? '' : <span className="db-timeline-label">{label}</span>}
+                      <span className="db-timeline-label">{label}</span>
                     </Button>
                   </div>
+                  {edge && (
+                    // Out of view, or only a sliver in it: a chip at that edge names the row and scrolls to it.
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      className="db-timeline-edge-chip"
+                      data-side={edge}
+                      aria-label={`Scroll to ${label}`}
+                      onClick={(event) => {
+                        // The chip goes once its bar is in view, so the bar takes the focus first.
+                        shownBarControl(event.currentTarget.closest('.db-timeline-row'))?.focus({
+                          preventScroll: true,
+                        });
+                        glideTo(scroll.current, { left: Math.max(0, left * scale - 40) });
+                      }}
+                    >
+                      {edge === 'before' && <ChevronLeft aria-hidden />}
+                      <span className="truncate">{label}</span>
+                      {edge === 'after' && <ChevronRight aria-hidden />}
+                    </Button>
+                  )}
                 </div>
               );
             })}
           </div>
         </div>
         <aside className="db-timeline-tray" aria-label="Rows without dates">
-          <h3>No date · {tray.metadata?.total ?? 0}</h3>
+          <h3 className="flex h-8 items-center gap-2 text-sm font-medium">
+            Undated <span className="font-normal text-subtle-foreground tabular-nums">{tray.metadata?.total ?? 0}</span>
+          </h3>
           {tray.rows.slice(shownTrayPage * 100, (shownTrayPage + 1) * 100).map((row) => (
             <div
               key={row._id}
@@ -653,7 +708,7 @@ export function Timeline(props: ViewProps) {
       </div>
       {!props.rows.length && !props.loading && (
         <p className="p-4 text-base text-muted-foreground">
-          No dated rows in this period. Drag a row from No date or choose another year.
+          No dated rows in this period. Drag a row from Undated or choose another year.
         </p>
       )}
     </div>
