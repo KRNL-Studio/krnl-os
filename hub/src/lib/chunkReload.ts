@@ -8,8 +8,14 @@ export const isChunkError = (e: unknown) =>
     e instanceof Error ? e.message : String(e),
   );
 
-/** Reload now, unless we already did in the last minute (then the files really are missing). */
+/** Whether the browser says it has no connection. Offline, a page whose code has not loaded fails the same way as
+ *  after a deploy, but a reload cannot help: it would swap the whole app for the browser's offline page. */
+export const offline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+
+/** Reload now, unless we already did in the last minute (then the files really are missing), or there is no
+ *  connection to reload from. */
 export function reloadForUpdate(): boolean {
+  if (offline()) return false;
   try {
     const last = Number(sessionStorage.getItem(KEY) ?? 0);
     if (Date.now() - last < 60_000) return false;

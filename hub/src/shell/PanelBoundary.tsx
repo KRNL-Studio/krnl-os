@@ -4,7 +4,7 @@ import { ConvexError } from 'convex/values';
 import { useConvex } from 'convex/react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
-import { isChunkError, reloadForUpdate } from '@/lib/chunkReload';
+import { isChunkError, offline, reloadForUpdate } from '@/lib/chunkReload';
 import { reportClientError } from '@/lib/reportError';
 import { NotFound, notFoundLine, LostPage } from './NotFound';
 import type { Crumb } from './PageHeader';
@@ -104,11 +104,13 @@ class Boundary extends Component<Props, State> {
     }
     const chunk = isChunkError(error);
     const code = chunk ? null : errorCode(error);
+    // Offline, a page whose code has not loaded cannot open; it is not an update.
+    const chunkLine = offline() ? 'You are offline. This page opens once you reconnect' : 'KRNL OS was updated. Reload to get the new version';
     return (
       <>
         {this.props.header}
         <div role="alert" data-slot="error-panel" className="flex flex-1 flex-col items-center px-4 pt-24 pb-16 text-center">
-          <p className="text-sm text-muted-foreground">{chunk ? 'KRNL OS was updated. Reload to get the new version' : `This ${this.props.label} could not load`}</p>
+          <p className="text-sm text-muted-foreground">{chunk ? chunkLine : `This ${this.props.label} could not load`}</p>
           {code && <p className="mt-1 font-mono text-xs text-subtle-foreground">{code}</p>}
           <div className="mt-4 flex flex-wrap items-center justify-center gap-1">
             <Button variant="ghost" size="sm" onClick={chunk ? () => window.location.reload() : this.retry}>

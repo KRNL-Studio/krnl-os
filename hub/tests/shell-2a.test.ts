@@ -383,6 +383,27 @@ describe('not found and the error panel', () => {
     expect(host.querySelector('a[href="/"]')?.textContent).toBe('Go to your workspace');
   });
 
+  test('offline, a page whose code has not loaded says so, and the app does not reload itself away', async () => {
+    // It took the failed chunk for a deploy and reloaded, and offline that left the browser's own error page.
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', () => Promise.resolve(new Response(null, { status: 204 })));
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    const { reloadForUpdate } = await import('../src/lib/chunkReload');
+    sessionStorage.clear();
+    expect(reloadForUpdate()).toBe(false);
+    expect(sessionStorage.getItem('atlas.chunkReload')).toBeNull();
+    expect(document.getElementById('atlas-updating')).toBeNull();
+    const boom = () => {
+      throw new TypeError('Failed to fetch dynamically imported module: /src/issues/MyIssues.tsx');
+    };
+    await render(h(SidebarProvider, null, h(PanelBoundary, { label: 'page', header: h('header', null, 'My issues') }, h(boom))));
+    expect(host.textContent).toContain('My issues');
+    expect(host.textContent).toContain('You are offline. This page opens once you reconnect');
+    expect(host.textContent).not.toContain('was updated');
+    expect(sessionStorage.getItem('atlas.chunkReload')).toBeNull();
+    vi.restoreAllMocks();
+  });
+
   test('an id refused by the server is Not found; anything else is the error panel, without the raw message', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.stubGlobal('fetch', () => Promise.resolve(new Response(null, { status: 204 })));
