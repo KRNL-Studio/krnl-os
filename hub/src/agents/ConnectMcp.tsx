@@ -17,6 +17,14 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { OptionSelect } from '@/components/OptionSelect';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { AuthFrame, AuthHeading, authTitleClass } from '@/shell/AuthFrame';
 import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
@@ -24,11 +32,15 @@ import { PRESETS, presetOf, type Perms } from '@/shell/access';
 import { errorText } from '@/lib/errors';
 import { copyText } from '@/lib/clipboard';
 import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
+import { homeAddress, isLoopbackOrigin, mcpServerUrl } from './setupCommand';
+import { ClientRecipe } from './ClientRecipe';
 import { useGoBack } from '@/lib/back';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { rowAction } from '@/lib/labels';
 import { SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
+import { PortMovedNotice } from './PortMoved';
 
 const REVIEW_ID = /^#review-mcp=([A-Za-z0-9_-]{43})$/;
 const RANK = { none: 0, view: 1, comment: 2, edit: 3 } as const;
@@ -598,13 +610,36 @@ const when = (at: number) => formatDistanceToNowStrict(at, { addSuffix: true });
  */
 export function McpConnectionsPage() {
   const { workspaceId } = useParams();
+  const [connecting, setConnecting] = useState(false);
+  const mobile = useIsMobile();
   if (!workspaceId) return <ConnectionsRedirect />;
   return (
     <>
-      <PageHeader trail={[{ label: 'Connections' }]} actions={<CopyServerUrl />} />
+      <PageHeader
+        trail={[{ label: 'Connections' }]}
+        actions={
+          <>
+            <CopyServerUrl />
+            <Hint label={mobile ? 'Connect a client' : undefined}>
+              <Button
+                variant="ghost"
+                size={mobile ? 'icon-sm' : 'sm'}
+                aria-label={mobile ? 'Connect a client' : undefined}
+                aria-haspopup="dialog"
+                onClick={() => setConnecting(true)}
+              >
+                <Plug aria-hidden />
+                {!mobile && 'Connect a client'}
+              </Button>
+            </Hint>
+          </>
+        }
+      />
       <PageBody width="list">
-        <McpConnections />
+        <PortMovedNotice />
+        <McpConnections onConnect={() => setConnecting(true)} />
       </PageBody>
+      {connecting && <ConnectClient onClose={() => setConnecting(false)} />}
     </>
   );
 }
@@ -615,6 +650,7 @@ function ConnectionsRedirect() {
   const mine = useQuery(api.workspaces.mine);
   // Reached with no workspace yet (Welcome links here): back to the page the person was on, not to the Inbox.
   const back = useGoBack();
+  const [connecting, setConnecting] = useState(false);
   if (me === undefined || mine === undefined) return <AuthFrame className="max-w-100">{null}</AuthFrame>;
   const last = mine.find((w) => w._id === me?.lastWorkspaceId) ?? mine[0];
   if (last) return <Navigate to={`/w/${last._id}/connections`} replace />;
@@ -628,13 +664,44 @@ function ConnectionsRedirect() {
         <ServerUrl />
       </div>
       <div className="mt-6">
-        <McpConnections inSection />
+        <McpConnections inSection onConnect={() => setConnecting(true)} />
       </div>
+      {connecting && <ConnectClient onClose={() => setConnecting(false)} />}
     </AuthFrame>
   );
 }
 
-const serverUrl = () => `${(import.meta.env.VITE_ATLAS_API_URL || window.location.origin).replace(/\/+$/, '')}/api/mcp`;
+/** The open home's MCP address: a remote home in the desktop window is its own, not the window's. */
+const serverUrl = () => mcpServerUrl(homeAddress().api);
+
+/** Connect a client (spec 7, Connections): the recipe in a dialog, and on this computer what cannot reach it (M12). */
+export function ConnectClient({ onClose }: { onClose: () => void }) {
+  const [{ api }] = useState(homeAddress);
+  return (
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent size="md">
+        <DialogHeader>
+          <DialogTitle>Connect a client</DialogTitle>
+          <DialogDescription>
+            Claude Code, Codex and other assistants can then search and work in KRNL OS, with the access you allow.
+          </DialogDescription>
+        </DialogHeader>
+        <ClientRecipe api={api} />
+        {isLoopbackOrigin(api) && (
+          <p className="text-sm text-muted-foreground" role="note">
+            This workspace is on this computer, so claude.ai, ChatGPT and Claude Desktop cannot reach it: they connect
+            from their own servers. To use them, make a workspace on KRNL Cloud (Settings → Sharing).
+          </p>
+        )}
+        <DialogFooter>
+          <Button variant="ghost" onClick={onClose}>
+            Close
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
 
 /** The address an MCP client connects to, with a copy button. */
 function ServerUrl() {
@@ -664,7 +731,15 @@ function CopyServerUrl({ icon }: { icon?: boolean }) {
 /** The MCP clients connected with your account, one row each; Revoke is in each row's menu, and ticked rows revoke
  *  together (KOB-147). Pass `workspaceId` to list only that workspace's. On the Connections page the list fills the
  *  panel, so its empty state carries the texture (spec 3.14); pass `inSection` where it sits inside a card. */
-export function McpConnections({ workspaceId, inSection = false }: { workspaceId?: Id<'workspaces'>; inSection?: boolean }) {
+export function McpConnections({
+  workspaceId,
+  inSection = false,
+  onConnect,
+}: {
+  workspaceId?: Id<'workspaces'>;
+  inSection?: boolean;
+  onConnect?: () => void;
+}) {
   const { results: connections, status, loadMore } = usePaginatedQuery(api.mcpOAuth.list, {}, { initialNumItems: 20 });
   const revoke = useMutation(api.mcpOAuth.revoke);
   const revokeMany = useMutation(api.mcpOAuth.revokeMany);
@@ -689,7 +764,13 @@ export function McpConnections({ workspaceId, inSection = false }: { workspaceId
   if (status === 'LoadingFirstPage')
     return late ? <ListSkeleton density="default" rows={4} columns={['16px']} trailingColumns={['112px']} /> : null;
   if (!shown.length && status === 'Exhausted')
-    return <Empty line="No connections yet" hint="Add the server URL to your MCP client" texture={!inSection} />;
+    return (
+      <Empty
+        line="No connections yet"
+        action={onConnect && { label: 'Connect a client', icon: Plug, onClick: onConnect }}
+        texture={!inSection}
+      />
+    );
   return (
     <>
       {shown.length > 0 && (

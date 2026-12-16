@@ -1,4 +1,5 @@
-import { unknownArguments, unknownArgumentsError } from '../public/agent/atlas-tools.mjs';
+import { unknownArguments } from '../public/agent/atlas-tools.mjs';
+import { coreOnlyToolError, legacyArgumentsError } from '../shared/coreOnlyTools';
 import { INVALID_ARGUMENT_FIELD, validArgumentFields, wellFormedJsonStrings } from '../shared/agentArgs';
 
 export { validRedirect } from './mcpConfig';
@@ -390,13 +391,13 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
     });
   }
   const tool = tools.find((candidate) => isNamed(candidate, params.name));
-  if (!tool) return err(-32602, 'Unknown or unavailable tool');
+  if (!tool) return err(-32602, (typeof params.name === 'string' && coreOnlyToolError(params.name)) || 'Unknown or unavailable tool');
   const args = params.arguments ?? {};
   if (!object(args)) return err(-32602, 'Arguments must be an object');
   if (!validArgumentFields(args)) return err(-32602, INVALID_ARGUMENT_FIELD);
   // A tool never ignores an argument it does not define (KOB-69): the caller hears which one.
   const unknown = unknownArguments(tool, args);
-  if (unknown.length) return ok({ isError: true, content: [{ type: 'text', text: unknownArgumentsError(tool, unknown) }] });
+  if (unknown.length) return ok({ isError: true, content: [{ type: 'text', text: legacyArgumentsError(tool, unknown) }] });
   try {
     const value = await deps.call(principal, tool.action, args);
     return ok({ content: [{ type: 'text', text: JSON.stringify(value ?? null) }] });

@@ -268,6 +268,11 @@ export async function setRoleFor(ctx: MutationCtx, me: Doc<'members'>, target: D
 
 export async function setAccessFor(ctx: MutationCtx, me: Doc<'members'>, target: Doc<'members'>, projectId: Id<'projects'> | undefined, perms: Doc<'grants'>['perms'] | null) {
   await deciderOver(ctx, me, target, 'Only an owner or admin can change access');
+  // A grant names a project of the member's own workspace. Taking one away is always allowed.
+  if (projectId && perms !== null) {
+    const project = await ctx.db.get('projects', projectId);
+    if (!project || project.workspaceId !== target.workspaceId) fail('not_found', 'No such project');
+  }
   const grant = await ctx.db
     .query('grants')
     .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', target._id).eq('projectId', projectId))

@@ -163,7 +163,12 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   const asked = channelId ? await ctx.db.get('channels', channelId) : null;
   if (channelId && (!asked || asked.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(asked.folderId)) || await activeDeletion(ctx, asked._id))) fail('not_found', 'No such channel');
   // A project being deleted for good takes no run, whichever of its issues, channels or itself the run is about (KOB-35).
-  for (const p of [a.projectId, issue?.projectId, asked?.projectId]) if (p && !(await liveProject(ctx, p))) fail('not_found', 'No such project');
+  // Nor does a project of another workspace: the run would carry its name.
+  for (const p of [a.projectId, issue?.projectId, asked?.projectId]) {
+    if (!p) continue;
+    const project = await liveProject(ctx, p);
+    if (!project || project.workspaceId !== by.workspaceId) fail('not_found', 'No such project');
+  }
   // The run is checked against one project. An issue or a named channel of another project is refused: the project
   // named would be the one checked, while the run is about the other (KOB-520).
   if (a.projectId && issue && issue.projectId !== a.projectId) fail('bad_request', 'That issue is not in that project');

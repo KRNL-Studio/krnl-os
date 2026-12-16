@@ -21,7 +21,23 @@ export function countOf(targets: readonly { kind: DeleteTarget['kind'] }[], n = 
   return plural(n, kinds.size === 1 ? NOUN[targets[0].kind] : 'item');
 }
 
-/** The warning before deleting for good. Issues have no archive, so their warning does not offer one. */
-export function cannotUndo(kind: DeleteTarget['kind']) {
-  return kind === 'issue' ? 'This cannot be undone.' : 'This cannot be undone. Archiving can, if you are not sure.';
+/** Kinds whose warning offers no archive: an issue has none, and a project is archived before it can go. */
+const NO_ARCHIVE: ReadonlySet<DeleteTarget['kind']> = new Set<DeleteTarget['kind']>(['issue', 'project']);
+
+/**
+ * The warning before deleting for good. It points to archiving only while archiving is still a choice: not for an
+ * issue or a project, and not for something already archived, as everything in an Archive view is.
+ */
+export function cannotUndo(kinds: DeleteTarget['kind'] | readonly DeleteTarget['kind'][], archived = false) {
+  const all: readonly DeleteTarget['kind'][] = typeof kinds === 'string' ? [kinds] : kinds;
+  return archived || all.every((k) => NO_ARCHIVE.has(k))
+    ? 'This cannot be undone.'
+    : 'This cannot be undone. Archiving can, if you are not sure.';
 }
+
+/** Kinds that ask for their name to be typed before they go: a project or a database (spec 3.11). The rest, an
+ *  issue included, ask once and go when Delete forever is pressed. A workspace asks in its own dialog. */
+const TYPED: ReadonlySet<DeleteTarget['kind']> = new Set<DeleteTarget['kind']>(['project', 'database']);
+
+/** Whether deleting this kind for good asks for its name to be typed. */
+export const typesName = (kind: DeleteTarget['kind']) => TYPED.has(kind);

@@ -2576,4 +2576,12 @@ async fn the_old_host_sends_pages_to_the_new_one_and_answers_devices_itself() {
     }
     assert_eq!(at("atlas.krnl.studio", "/api/health").await.0, StatusCode::OK);
     assert_eq!(at("krnl.example.com", "/w/abc").await.1, None);
+    // The www host only ever redirected, every path, as Vercel's domain redirect does.
+    for path in ["/", "/w/abc?x=1", "/api/health", "/agent/install.sh", "/healthz"] {
+        assert_eq!(
+            at("www.os.krnl.studio", path).await,
+            (StatusCode::PERMANENT_REDIRECT, Some(format!("https://os.krnl.studio{path}"))),
+            "{path}"
+        );
+    }
 }

@@ -210,11 +210,11 @@ test('only a status the app sent is read, and a refusal is said in its words', a
 });
 
 test('Connect a device offers krnld first, on the machines krnld has builds for', () => {
-  expect(krnldPairCommand({ api: 'https://os.krnl.studio/', code: '7Q4X-M2KD', os: 'unix' })).toBe(
+  expect(krnldPairCommand({ api: 'https://os.krnl.studio/', code: '7Q4X-M2KD', system: 'linux' })).toBe(
     'krnld pair https://os.krnl.studio 7Q4X-M2KD && krnld service install --runner',
   );
-  expect(krnldPairCommand({ api: 'http://127.0.0.1:47105', code: 'AB12-CD34', os: 'unix' })).toBe(
+  expect(krnldPairCommand({ api: 'http://127.0.0.1:47105', code: 'AB12-CD34', system: 'linux' })).toBe(
     'krnld pair http://127.0.0.1:47105 AB12-CD34 && krnld service install --runner',
   );
-  expect(krnldPairCommand({ api: 'https://os.krnl.studio', code: '7Q4X-M2KD', os: 'windows' })).toBeNull();
+  expect(krnldPairCommand({ api: 'https://os.krnl.studio', code: '7Q4X-M2KD', system: 'windows' })).toBeNull();
 });

@@ -3,6 +3,7 @@
    apart from the calls known.json lists as known to differ, each under the KOB issue that clears it.
 
      node krnl/tools/side-by-side/gate/gate.mjs REPORT [--known FILE] [--before FILE] [--fixed FILE]
+       [--notices FILE] [--notices-before FILE]
 
    REPORT is what run.mjs wrote with --out. --known is known.json beside this file unless given.
    --before is the list as it was before this change (the base branch's), to name the entries this
@@ -20,14 +21,21 @@
    The list only shrinks by default. Entries this change adds don't fail the job, but each is named,
    with its issue, here, in the job's summary and as a warning on the run: a pull request that adds
    any lists them in its description with the reason, and needs the coordinator's OK.
+   It also fails on a live-update notice the core leaves out (notices.mjs): a table today's backend
+   named for a call, as read or written, that the core did not, unless notices.json (beside this file
+   unless --notices names another) lists that call and that table with the reason. Like known.json, a
+   listed call that no longer leaves its tables out, or was not made, fails until it is removed. And like
+   known.json, a call or table this change adds to it (against --notices-before, the base branch's) does
+   not fail the job but is named here, in the summary and as a warning, and needs the coordinator's OK.
    Exit 0 when it passes, 1 when it fails, 2 when it can't read its files. */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkNotices, readNotices } from './notices.mjs';
 
 const stop = (why) => {
-  console.error(`${why}\nusage: gate.mjs REPORT [--known FILE] [--before FILE] [--fixed FILE]`);
+  console.error(`${why}\nusage: gate.mjs REPORT [--known FILE] [--before FILE] [--fixed FILE] [--notices FILE] [--notices-before FILE]`);
   process.exit(2);
 };
 const args = process.argv.slice(2);
@@ -40,6 +48,8 @@ const option = (name) => {
 const knownFile = option('--known') ?? path.join(path.dirname(fileURLToPath(import.meta.url)), 'known.json');
 const beforeFile = option('--before');
 const fixedFile = option('--fixed');
+const noticesFile = option('--notices') ?? path.join(path.dirname(fileURLToPath(import.meta.url)), 'notices.json');
+const noticesBeforeFile = option('--notices-before');
 if (args.length !== 1 || args[0].startsWith('--')) stop('give the report run.mjs wrote with --out, and nothing else but the options');
 const [reportFile] = args;
 
@@ -74,6 +84,14 @@ const report = read(reportFile, 'the report');
 if (!Array.isArray(report.report)) stop(`${reportFile} is not a report run.mjs wrote: it has no list of calls`);
 const listed = listOf(knownFile, 'the list of known differences');
 const before = beforeFile ? listOf(beforeFile, 'the list before this change') : listed;
+let listedNotices;
+let noticesBefore;
+try {
+  listedNotices = readNotices(read(noticesFile, 'the list of notices left out'), noticesFile);
+  noticesBefore = noticesBeforeFile ? readNotices(read(noticesBeforeFile, 'the list of notices before this change'), noticesBeforeFile) : listedNotices;
+} catch (e) {
+  stop(e.message);
+}
 
 /** Each call the run made, by name, in the order made. */
 const made = new Map();
@@ -91,7 +109,18 @@ const notMade = [...listed].filter(([name]) => !made.has(name));
 const added = [...listed].filter(([name]) => !before.has(name));
 const removed = [...before].filter(([name]) => !listed.has(name));
 const differ = [...made.values()].filter((r) => !r.same).length;
-const failed = unexpected.length + nowSame.length + notMade.length > 0;
+let notices;
+try {
+  notices = checkNotices(made, listedNotices);
+} catch (e) {
+  stop(`${reportFile}: ${e.message}`);
+}
+// What this change lets the core leave out that it could not before: a new call, or a new table on one.
+const noticesAdded = [...listedNotices]
+  .map(([name, e]) => ({ name, reason: e.reason, tables: e.tables.filter((t) => !(noticesBefore.get(name)?.tables ?? []).includes(t)) }))
+  .filter((n) => n.tables.length);
+const noticesFailed = notices.unlisted.length + notices.stale.length + notices.notMade.length;
+const failed = unexpected.length + nowSame.length + notMade.length + noticesFailed > 0;
 
 const newLine = ([name, r]) => `${name}${r.by ? ` by ${r.by}` : ''}  differs (${r.differences.length}: ${r.differences.slice(0, 3).map((d) => d.path).join(', ')})`;
 for (const c of unexpected) console.log(`NEW      ${newLine(c)}`);
@@ -99,6 +128,16 @@ for (const [name, issue] of nowSame) console.log(`SAME     ${name}  answers the 
 for (const [name, issue] of notMade) console.log(`GONE     ${name}  was not called: its script changed, so update known.json (${issue})`);
 for (const [name, issue] of added) console.log(`ADDED    ${name}  (${issue}): added to known.json by this change`);
 for (const [name, issue] of removed) console.log(`REMOVED  ${name}  (${issue}): removed from known.json by this change`);
+const noticeLines = {
+  unlisted: notices.unlisted.map((n) => `${n.name}${n.by ? ` by ${n.by}` : ''}  the core leaves out ${n.tables.join(', ')}`),
+  stale: notices.stale.map((n) => `${n.name}  listed for ${n.tables.join(', ')} (${n.reason}), leaves out ${n.now.join(', ') || 'nothing'} now: update notices.json`),
+  notMade: notices.notMade.map((n) => `${n.name}  (${n.reason}) was not called: its script changed, so update notices.json`),
+};
+for (const line of noticeLines.unlisted) console.log(`NOTICE   ${line}`);
+for (const line of noticeLines.stale) console.log(`NOTICE   ${line}`);
+for (const line of noticeLines.notMade) console.log(`NOTICE   ${line}`);
+const noticesAddedLines = noticesAdded.map((n) => `${n.name}: ${n.tables.join(', ')} (${n.reason})`);
+for (const line of noticesAddedLines) console.log(`ADDED    ${line}: added to notices.json by this change`);
 
 if (fixedFile && nowSame.length + notMade.length) {
   const stale = new Set([...nowSame, ...notMade].map(([name]) => name));
@@ -115,10 +154,16 @@ const tally = `${made.size} calls, ${differ} differing; ${listed.size} listed in
 console.log(`\n${tally}`);
 if (failed) console.log(`${unexpected.length} new, ${nowSame.length} listed but answering the same, ${notMade.length} listed but not called.`);
 else console.log('Every call answered the same, apart from the known differences.');
+if (noticesFailed) console.log(`Live-update notices: ${notices.unlisted.length} calls leave out a table not in notices.json, ${notices.stale.length} listed calls changed, ${notices.notMade.length} listed calls not made.`);
+else console.log(`Live-update notices: the core leaves out none but the ${listedNotices.size} calls notices.json lists.`);
 if (added.length) console.log(`${added.length} entries added to known.json: the pull request lists them with the reason, and needs the coordinator's OK.`);
+if (noticesAdded.length) console.log(`${noticesAdded.length} calls added to notices.json: the pull request lists them with the reason, and needs the coordinator's OK.`);
 
 if (process.env.GITHUB_ACTIONS && added.length) {
   console.log(`::warning title=side-by-side: known.json grew::${added.length} calls added to the known differences (${[...new Set(added.map(([, i]) => i))].join(', ')}). The pull request lists them with the reason, and needs the coordinator's OK.`);
+}
+if (process.env.GITHUB_ACTIONS && noticesAdded.length) {
+  console.log(`::warning title=side-by-side: notices.json grew::${noticesAdded.length} calls added to the live-update notices the core may leave out. The pull request lists them with the reason, and needs the coordinator's OK.`);
 }
 if (process.env.GITHUB_STEP_SUMMARY) {
   const list = (title, rows) => (rows.length ? [`**${title}** (${rows.length})`, '', ...rows.map((r) => `- \`${r}\``), ''] : []);
@@ -134,6 +179,10 @@ if (process.env.GITHUB_STEP_SUMMARY) {
       ...list('Listed, and not called: update known.json', notMade.map(([n, i]) => `${n} (${i})`)),
       ...list("Added to known.json by this change: needs the coordinator's OK", added.map(([n, i]) => `${n} (${i})`)),
       ...list('Removed from known.json by this change', removed.map(([n, i]) => `${n} (${i})`)),
+      ...list('Live-update notices the core leaves out, not in notices.json', noticeLines.unlisted),
+      ...list('Listed in notices.json, and changed', noticeLines.stale),
+      ...list('Listed in notices.json, and not called', noticeLines.notMade),
+      ...list("Added to notices.json by this change: needs the coordinator's OK", noticesAddedLines),
     ].join('\n') + '\n',
   );
 }

@@ -71,7 +71,7 @@ function ChoiceMenu({
         render={<Button variant="secondary" size="sm" className={cn('db-choice', className)} disabled={disabled} />}
         aria-label={label}
       >
-        <span className={cn('min-w-0 truncate font-normal', !current && 'text-faint-foreground')}>
+        <span className={cn('min-w-0 truncate font-normal', !current && 'text-subtle-foreground')}>
           {current ? current.label : placeholder}
         </span>
         <ChevronDown aria-hidden className="ml-auto text-faint-foreground" />
@@ -152,7 +152,7 @@ function MultiChoiceMenu({
     <div className="flex min-w-40 grow basis-0 flex-wrap items-center gap-1">
       <DropdownMenu>
         <DropdownMenuTrigger render={<Button variant="secondary" size="sm" className="db-choice" />} aria-label={label}>
-          <span className={cn('min-w-0 truncate font-normal', !value.length && 'text-faint-foreground')}>
+          <span className={cn('min-w-0 truncate font-normal', !value.length && 'text-subtle-foreground')}>
             {value.length ? 'Change values' : 'Choose values'}
           </span>
           <ChevronDown aria-hidden className="ml-auto text-faint-foreground" />

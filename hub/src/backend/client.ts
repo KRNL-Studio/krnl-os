@@ -216,7 +216,11 @@ export class ConvexReactClient {
     if (this.closed) return;
     this.fetchToken = fetchToken;
     this.pass = null;
-    void this.realtime?.setAuth();
+    // A socket that listens already gets a pass for the new sign-in now. Otherwise the pass waits for the
+    // first topic a query names (join). Asking at sign-in went out before users.ensure had made the person's
+    // row on a first start, and the server refused it with a 401, as it refuses anyone with no row.
+    if (this.topics.size) this.renewAuth(Promise.resolve());
+    else this.renewPass = true;
     this.onAuthChange = onChange ?? null;
     this.refreshAll();
     void this.token(false).then((t) => this.onAuthChange?.(!!t));
@@ -243,6 +247,22 @@ export class ConvexReactClient {
    *  someone removed from a workspace stops hearing it within the pass's lifetime. */
   private pass: { token: string; expiresAt: number; workspaces: Set<string> } | null = null;
   private passPromise: Promise<string | null> | null = null;
+  /** The sign-in changed while nothing listened: the next topic joined hands Realtime a pass for the new one. */
+  private renewPass = false;
+  /** A pass on its way to Realtime. A channel joins once it has arrived: realtime-js puts the pass it holds into
+   *  the join as it is sent, and the server refuses a join with none. */
+  private authing: Promise<void> | null = null;
+
+  /** Hands Realtime a new pass, and holds new joins until it has it. */
+  private renewAuth(asked: Promise<unknown>) {
+    const authing: Promise<void> = asked
+      .then(() => this.realtime?.setAuth())
+      .catch(() => {})
+      .finally(() => {
+        if (this.authing === authing) this.authing = null;
+      });
+    this.authing = authing;
+  }
 
   private realtimePass(force = false): Promise<string | null> {
     if (!force && this.pass && this.pass.expiresAt - Date.now() > 60_000) return Promise.resolve(this.pass.token);
@@ -534,20 +554,33 @@ export class ConvexReactClient {
       return;
     }
     if (!this.realtime || this.closed) return;
+    // The first topic since the sign-in changed: a query has named it, so the person's row exists and the
+    // server grants a pass. A socket that is not open yet waits for this rather than ask a second time.
+    if (this.renewPass) {
+      this.renewPass = false;
+      this.renewAuth(Promise.resolve());
+    }
     // A topic in a workspace the pass does not name yet (one just joined or created) needs a
     // fresh pass before Realtime will accept the subscription.
     const home = /^atlas-w([^-]+)-/.exec(topic)?.[1];
-    if (home && this.pass && !this.pass.workspaces.has(home)) void this.realtimePass(true).then(() => this.realtime?.setAuth());
+    if (home && this.pass && !this.pass.workspaces.has(home)) this.renewAuth(this.realtimePass(true));
     const channel = this.realtime.channel(topic, { config: { broadcast: { self: false }, private: true } });
     channel.on('broadcast', { event: 'changed' }, (msg) =>
       this.changed(topic, (msg.payload?.tables as string[]) ?? []),
     );
-    channel.subscribe((status) => {
-      // A write made before this subscription was live was never broadcast to us, and after a reconnect
-      // anything may have changed while we were away. Either way, refresh what depends on the topic.
-      if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) this.changed(topic, null);
-    });
+    const subscribe = () =>
+      channel.subscribe((status) => {
+        // A write made before this subscription was live was never broadcast to us, and after a reconnect
+        // anything may have changed while we were away. Either way, refresh what depends on the topic.
+        if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) this.changed(topic, null);
+      });
     this.topics.set(topic, { channel, count: 1 });
+    if (!this.authing) subscribe();
+    else
+      void this.authing.then(() => {
+        // Unless it was left, or the client closed, while the pass was on its way.
+        if (!this.closed && this.topics.get(topic)?.channel === channel) subscribe();
+      });
   }
 
   private leave(topic: string) {

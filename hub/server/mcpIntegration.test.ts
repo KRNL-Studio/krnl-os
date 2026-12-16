@@ -344,6 +344,14 @@ test('an invited agent pairs with no sign-in, then works over MCP with its key a
   const names = (await call('tools/list')).result.tools.map((tool: { name: string }) => tool.name);
   expect(names).toEqual(expect.arrayContaining(['checkin', 'post', 'issue_add', 'doc_write', 'knowledge_search']));
   for (const hidden of ['search_history', 'history_session', 'board_image']) expect(names).not.toContain(hidden);
+  // What only the Rust core does is neither listed nor taken here (shared/coreOnlyTools.ts).
+  for (const coreOnly of ['ui_page_create', 'ui_widget_save', 'template_install', 'agent_wake_set']) expect(names).not.toContain(coreOnly);
+  const listed = (await call('tools/list')).result.tools as { name: string; inputSchema: { properties: object } }[];
+  expect(Object.keys(listed.find((tool) => tool.name === 'post')!.inputSchema.properties)).not.toContain('dedupe_key');
+  const deduped = await call('tools/call', { name: 'post', arguments: { text: 'Posted once', dedupe_key: 'k1' } });
+  expect(deduped.result).toMatchObject({ isError: true, content: [{ text: expect.stringMatching(/"dedupe_key" yet: only the KRNL OS core does/) }] });
+  const page = await call('tools/call', { name: 'ui_page_create', arguments: {} });
+  expect(page.error.message).toBe('ui_page_create is not on this server yet: only the KRNL OS core has it. Nothing was done.');
   const checkin = await call('tools/call', { name: 'checkin', arguments: { doing: 'Joining' } });
   expect(checkin.result.isError).toBeUndefined();
   expect((await call('tools/call', { name: 'atlas_checkin', arguments: { doing: 'Joining again' } })).result.isError).toBeUndefined();

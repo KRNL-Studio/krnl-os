@@ -135,13 +135,13 @@ const IMPORTED: &[&str] = &[
 /// The tables an export carries that stay out, and why, in the words the report shows.
 const LEFT_OUT: &[(&str, &str)] = &[
     ("apiKeys", "Device and agent keys stay with the workspace they were made for. Make new ones here."),
-    ("roomCodes", "Room codes are not carried over. Make new ones to invite people."),
+    ("roomCodes", "Invite codes are not carried over. Make new ones to invite people."),
     ("grants", "People come in as former members, so their permissions stay behind. Invite them again."),
     ("githubInstallations", "GitHub connections are not carried over. Connect GitHub again."),
     ("githubRepos", "GitHub connections are not carried over. Connect GitHub again."),
     ("githubLinks", "GitHub connections are not carried over. Connect GitHub again."),
     ("releaseFeeds", "Release feeds need GitHub. Set them up again once it is connected."),
-    ("whatsTrueLinks", "What's true? links need their credential, which never leaves the server. Connect again."),
+    ("whatsTrueLinks", "Product docs links need their credential, which never leaves the server. Connect again."),
     ("databaseForms", "Public forms have their own link and key. Publish the form again."),
     ("runs", "Agent runs belong to the devices that ran them."),
     ("issueMoves", "Where issues moved from names projects of the old workspace."),

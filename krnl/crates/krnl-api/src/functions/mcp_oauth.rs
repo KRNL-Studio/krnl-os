@@ -75,8 +75,16 @@ fn existing_agent(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 /// TS: mcpOAuth.ts:56-61. Duplicate registrations fail `.unique()` rather than choosing a name.
+///
+/// A lookup that finds no client is still a read of the table, as TS's `streamNext` notes an empty
+/// lookup (`global:mcpClients`): a connect screen that found none runs again when that client is
+/// registered. A walk notes only the rows it gives, so the miss is noted with `first`, which does.
 fn client_for(r: &Read, client_id: &str) -> AppResult<Option<Doc>> {
-    unique_in(r, &Index::get(Table::McpClients, "by_clientId")?.eq("clientId", client_id))
+    let found = unique_in(r, &Index::get(Table::McpClients, "by_clientId")?.eq("clientId", client_id))?;
+    if found.is_none() {
+        r.first(Table::McpClients, &[("clientId", json!(client_id))])?;
+    }
+    Ok(found)
 }
 
 // TS: hub/convex/mcpOAuth.ts:430-434

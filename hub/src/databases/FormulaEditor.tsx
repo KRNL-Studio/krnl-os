@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
+import { Textarea } from '@/components/ui/textarea';
 import { useQuery } from 'convex/react';
 import { AlertCircle, ChevronRight } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
@@ -68,11 +69,11 @@ export function FormulaEditor({
         <label htmlFor={`${errorId}-expr`} className="text-sm font-medium">
           Expression
         </label>
-        <textarea
+        <Textarea
           id={`${errorId}-expr`}
           ref={editor}
           spellCheck={false}
-          className={`db-formula-input block w-full min-h-28 rounded-lg border bg-background p-2.5 font-mono text-sm leading-5 outline-none focus-visible:ring-2 focus-visible:ring-ring ${error ? 'border-destructive' : 'border-input'}`}
+          className="db-formula-input block min-h-28 max-h-60 rounded-lg bg-background p-2.5 font-mono text-sm leading-5"
           aria-label="Formula expression"
           aria-invalid={!!error}
           aria-describedby={error ? errorId : formula.expression.trim() ? undefined : `${errorId}-hint`}

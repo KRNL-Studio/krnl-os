@@ -211,13 +211,16 @@ function Paragraph({ lines, from, size = "sm", line }: { lines: number; from: nu
   )
 }
 
-/** The issue page: the 720 px main column, then the 280 px properties column with a hairline (7, Issue detail). */
+/**
+ * The issue page: a `read` body (720 with its padding, as PageBody makes it), then the 280 px properties column with a
+ * hairline, stacked below 1024 as the page stacks (7, Issue detail).
+ */
 function RecordSkeleton({ className }: { className?: string }) {
   return (
-    <div data-slot="page-skeleton" data-kind="record" role="status" className={cn("flex w-full max-md:flex-col", className)}>
+    <div data-slot="page-skeleton" data-kind="record" role="status" className={cn("flex w-full max-lg:flex-col", className)}>
       <Busy label="Loading the page" />
-      <div aria-hidden className="min-w-0 flex-1 px-6 pt-6 pb-16 max-md:px-4 max-md:pb-6">
-        <div className="mx-auto w-full max-w-180">
+      <div aria-hidden className="min-w-0 flex-1">
+        <div className="mx-auto w-full max-w-180 px-6 pt-6 pb-16 max-md:px-4 max-lg:pb-6">
           <Bar size="xl" width="60%" line="h-7" />
           <div className="mt-4">
             <Paragraph lines={3} from={1} line="h-5" />
@@ -232,7 +235,7 @@ function RecordSkeleton({ className }: { className?: string }) {
           </div>
         </div>
       </div>
-      <div aria-hidden className="w-70 shrink-0 border-l border-border px-4 pt-6 max-md:w-full max-md:border-l-0 max-md:border-t max-md:pt-4 max-md:px-4">
+      <div aria-hidden className="w-70 shrink-0 border-l border-border px-4 pt-6 max-lg:w-full max-lg:border-l-0 max-lg:border-t max-md:pt-4">
         {Array.from({ length: 6 }, (_, n) => (
           <div key={n} className="flex h-8 items-center gap-2">
             <span className="flex w-22 shrink-0 items-center">

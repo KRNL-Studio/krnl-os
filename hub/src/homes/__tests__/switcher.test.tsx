@@ -9,6 +9,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { useConvex } from '../../backend/react';
 import type { ConvexReactClient } from '../../backend/client';
+import { CLOUD_DASHBOARD } from '../cloud';
 import { createHomeEnv, type HomeEnv } from '../connection';
 import { HISTORY_HOME, HomesContext, switchHome } from '../context';
 import { HomesRoot } from '../HomesRoot';
@@ -148,7 +149,11 @@ function Switcher({ client }: { client: ConvexReactClient }) {
   );
 }
 
-const probes = () => native.calls.filter((c) => c.command === 'remote_home_probe').map((c) => c.args);
+// The homes' own tests, without the KRNL Cloud dashboard's health check the add dialog makes (cloud.test.tsx).
+const probes = () =>
+  native.calls
+    .filter((c) => c.command === 'remote_home_probe' && c.args.endpoint !== CLOUD_DASHBOARD)
+    .map((c) => c.args);
 
 describe('the sidebar switcher', () => {
   test('lists Local, VPS and Cloud homes with badges and status, and opens the one chosen', async () => {
@@ -225,15 +230,16 @@ describe('Add remote home', () => {
   async function openAdd() {
     render(<Switcher client={{} as ConvexReactClient} />);
     await click(document.querySelector('[data-testid="home-switcher"]'));
-    await click(byText(/Add remote home \(VPS \/ Cloud\)/, '[role="menuitem"]'));
+    await click(byText(/Add a remote home/, '[role="menuitem"]'));
     expect(byText('Add remote home', 'h2')).toBeTruthy();
   }
 
   test('refuses plain http, tests the connection, and keeps the token in the keychain only', async () => {
     await openAdd();
-    // A bearer token is the only sign-in offered (#4).
+    // An invite or a bearer token is the only sign-in offered (#4), so there is no choice of one and no WorkOS.
     expect(document.getElementById('home-token')).toBeTruthy();
-    expect(document.getElementById('home-auth')?.textContent).toContain('Bearer token');
+    expect(document.getElementById('home-auth')).toBeNull();
+    expect(document.body.textContent).not.toMatch(/WorkOS|Auth mode/);
     await type(document.getElementById('home-name'), 'ROG VPS');
     await type(document.getElementById('home-url'), 'http://vps.example.com');
     await click(byText('Test connection', 'button'));
@@ -717,10 +723,28 @@ describe("a local workspace's Sharing tab", () => {
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
     expect(dialog).toBeTruthy();
     // The host picker starts on KRNL Cloud, not on a VPS.
-    const host = [...dialog.querySelectorAll<HTMLElement>('button, [role="combobox"]')].find((b) =>
-      /VPS \(self-hosted\)|KRNL Cloud/.test(b.textContent ?? ''),
+    expect(document.getElementById('home-host')?.textContent).toContain('KRNL Cloud');
+  });
+
+  test('while KRNL Cloud does not answer, the dialog it opens is for a server only', async () => {
+    native.health.set(CLOUD_DASHBOARD, { ok: false, kind: 'unreachable', message: 'Could not reach the server.' });
+    const client = { close: async () => {} } as unknown as ConvexReactClient;
+    render(
+      <HomesContext.Provider value={{ registry, env, home: registry.active(), client }}>
+        <Sharing />
+      </HomesContext.Provider>,
     );
-    expect(host?.textContent).toContain('KRNL Cloud');
+    await settle();
+    await click(byText('Set up KRNL Cloud', 'button'));
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(document.getElementById('home-host')).toBeNull();
+    expect(dialog.textContent).not.toMatch(/KRNL Cloud/);
+    await type(document.getElementById('home-name'), 'Office');
+    await type(document.getElementById('home-url'), 'https://office.example.com');
+    await type(document.getElementById('home-token'), TOKEN);
+    await click(byText('Add home', 'button'));
+    await settle();
+    expect(registry.list()[1]).toMatchObject({ name: 'Office', hostType: 'vps', authMode: 'token' });
   });
 
   test('outside the desktop window there is no home to add, so no button', async () => {

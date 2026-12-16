@@ -116,9 +116,14 @@ it looks as it did before, and Connect a device is the way to run agents. `krnl-
    checks run the universal krnld in both halves. Each must say `krnld <the release's version>`.
    `krnl/tools/check-release-version.test.mjs` fails if a release bundling leaves any of this out.
 
-Connect a device shows `krnld pair <address> <code> && krnld service install --runner` first, for a Mac or Linux
-machine that has krnld. Each krnld release carries a one-line install (see Installing krnld). Until the first
-one is published (`updates/krnld.json` in the releases repository is a 404), `krnld install --ssh <machine>`
+Connect a device shows a krnld command first. On Linux it is `krnld pair <address> <code> && krnld service install
+--runner`, for a machine with krnld on PATH (the app's .deb puts it there). On a Mac, krnld is inside the app and on
+no PATH, so the command copies it to `~/.local/bin` (where the install script puts it), then pairs and installs the
+service from there: a service run from inside the app would update itself into the signed app and break its
+signature. A Mac without the app, and Windows, use the device kit. In the desktop app's own workspace, with krnld
+inside the app, there is no krnld command: it points to **Run agents on this Mac**, because the app moves krnld's
+pairing when its core changes port and a pairing made by hand would not. Each krnld release carries a one-line
+install (see Installing krnld). Until the first one is published (`updates/krnld.json` in the releases repository is a 404), `krnld install --ssh <machine>`
 copies it from a machine that has it.
 
 ## Installing krnld

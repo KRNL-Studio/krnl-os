@@ -9,10 +9,11 @@ import './record.css';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Textarea } from '@/components/ui/textarea';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
 import { PageSkeleton, Skeleton } from '@/components/ui/skeleton';
 import { SheetClose } from '@/components/ui/sheet';
-import { PageHeader } from '@/shell/PageHeader';
+import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
@@ -410,41 +411,43 @@ export function RowContent({
           </>
         }
       />
-      {notice && (
-        <p role="alert" className="mx-auto max-w-6xl px-5 pt-3 text-base text-danger-fg">
-          {notice}
-        </p>
-      )}
-      <div className="record-layout mx-auto w-full max-w-6xl">
-        <div className="record-head min-w-0 space-y-3">
-          {title}
-          {leadPill}
+      <PageBody width="full">
+        {notice && (
+          <p role="alert" className="mb-3 text-base text-danger-fg">
+            {notice}
+          </p>
+        )}
+        <div className="record-layout">
+          <div className="record-head min-w-0 space-y-3">
+            {title}
+            {leadPill}
+          </div>
+          <aside aria-label="Record properties" className="record-rail min-w-0">
+            {block}
+          </aside>
+          <div className="record-main min-w-0 space-y-10">
+            {body}
+            {pageId && (
+              <div id={`attachments-${rowId}`}>
+                <DocumentAttachments docId={pageId} canEdit={data.canEdit} />
+              </div>
+            )}
+            <CommentBox data={data} rowId={rowId} members={names} />
+            <Activity data={data} rowId={rowId} />
+            {pageId && (
+              <div className="flex flex-wrap items-center gap-2 border-t pt-4">
+                <Button size="sm" variant="ghost" onClick={() => setRevisions(!revisions)}>
+                  <History />
+                  {revisions ? 'Hide page revisions' : 'Page revisions'}
+                </Button>
+              </div>
+            )}
+            {revisions && page && (
+              <RevisionHistory doc={page.doc} canEdit={data.canEdit} onRestored={() => setGeneration((g) => g + 1)} />
+            )}
+          </div>
         </div>
-        <aside aria-label="Record properties" className="record-rail min-w-0">
-          {block}
-        </aside>
-        <div className="record-main min-w-0 space-y-10">
-          {body}
-          {pageId && (
-            <div id={`attachments-${rowId}`}>
-              <DocumentAttachments docId={pageId} canEdit={data.canEdit} />
-            </div>
-          )}
-          <CommentBox data={data} rowId={rowId} members={names} />
-          <Activity data={data} rowId={rowId} />
-          {pageId && (
-            <div className="flex flex-wrap items-center gap-2 border-t pt-4">
-              <Button size="sm" variant="ghost" onClick={() => setRevisions(!revisions)}>
-                <History />
-                {revisions ? 'Hide page revisions' : 'Page revisions'}
-              </Button>
-            </div>
-          )}
-          {revisions && page && (
-            <RevisionHistory doc={page.doc} canEdit={data.canEdit} onRestored={() => setGeneration((g) => g + 1)} />
-          )}
-        </div>
-      </div>
+      </PageBody>
     </div>
   );
 }
@@ -469,7 +472,8 @@ function RecordTitle({
     if (field.current && !focused.current) field.current.value = value;
   }, [value]);
   return (
-    <textarea
+    <Textarea
+      variant="bare"
       ref={field}
       autoFocus={autoFocus}
       aria-label="Row name"
@@ -477,7 +481,7 @@ function RecordTitle({
       defaultValue={value}
       placeholder="Untitled"
       readOnly={readOnly}
-      className="record-title w-full min-w-0 resize-none rounded-md bg-transparent"
+      className="record-title min-w-0 rounded-md"
       onFocus={(event) => {
         focused.current = true;
         if (autoFocus) event.currentTarget.select();
@@ -784,6 +788,7 @@ function CommentBox({
       </h2>
       {data.canComment && (
         <form
+          data-field-frame
           className="record-composer"
           onSubmit={async (e) => {
             e.preventDefault();
@@ -806,7 +811,8 @@ function CommentBox({
           <label className="sr-only" htmlFor={`comment-${rowId}`}>
             {compact ? 'Comment on this row' : 'Write a comment'}
           </label>
-          <textarea
+          <Textarea
+            variant="bare"
             id={`comment-${rowId}`}
             placeholder={compact ? 'Write a comment' : 'Add a comment'}
             rows={compact ? 1 : 2}

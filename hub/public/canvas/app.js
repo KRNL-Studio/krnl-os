@@ -4381,6 +4381,15 @@ function putCaret(el, start, end = start) {
   sel.removeAllRanges(); sel.addRange(r);
 }
 
+/* The caret typeIn has promised and not yet placed.
+ *
+ * Chrome runs waiting input before waiting timers. Double-click an empty board
+ * and type "New" at once, and the N reached the canvas before typeIn's timeout:
+ * N made a second card, the rest went into that, and the first card stayed
+ * empty (F36). So the first character typed places the caret itself, before any
+ * shortcut sees it, and lands in the card it was meant for. */
+let caretDue = null;
+
 /* Put the caret in a card's first piece of writing.
  *
  * Making a card and being able to write in it are one intention. Needing a
@@ -4392,18 +4401,37 @@ function typeIn(cardId) {
   const first = allCmps(card).map(x => x.cmp).find(x => isTextKind(x.kind));
   if (!first) return;
   Atlas.select(cardId, first.id);
-  /* After the render that selection has just provoked, not during it: the
-     element being aimed at does not exist until the card has been rebuilt.
-     A timeout rather than a frame, because a window that is not drawing gets no
-     frames and losing the caret is a way to lose what is typed next. */
-  setTimeout(() => {
-    const el = document.querySelector(`#${CSS.escape(cardId)} [data-k="${first.id}"] [contenteditable]`);
-    if (!el) return;
-    el.focus({ preventScroll: true });
-    const r = document.createRange();
-    r.selectNodeContents(el); r.collapse(false);
-    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
-  });
+  /* The render is done by now, but maybe not the press that made the card: a
+     double-click calls typeIn inside a pointerdown, and the browser's own focus
+     handling once that handler returns would take the caret back. So after it, in a timeout rather
+     than a frame, because a window that is not drawing gets no frames and losing
+     the caret is a way to lose what is typed next. A key that arrives first
+     places it itself (caretFirst). */
+  const due = { cardId, cmpId: first.id };
+  caretDue = due;
+  setTimeout(() => { if (caretDue === due) placeCaret(due); });
+}
+
+function placeCaret(due) {
+  caretDue = null;
+  // A card that has lost the selection since does not take the caret back.
+  if (Atlas.sel.cardId !== due.cardId || Atlas.sel.cmpId !== due.cmpId) return false;
+  const el = document.querySelector(`#${CSS.escape(due.cardId)} [data-k="${due.cmpId}"] [contenteditable]`);
+  if (!el) return false;
+  el.focus({ preventScroll: true });
+  const r = document.createRange();
+  r.selectNodeContents(el); r.collapse(false);
+  const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+  return true;
+}
+
+/* A character typed while the caret is still on its way. Moving focus in
+   keydown sends the character to the new focus, so it goes into the card's text.
+   Space is left alone: held, it pans. */
+function caretFirst(e) {
+  if (!caretDue || e.metaKey || e.ctrlKey || e.altKey) return false;
+  if (e.isComposing || e.keyCode === 229 || e.key.length !== 1 || e.key === ' ') return false;
+  return placeCaret(caretDue);
 }
 
 /* The middle of the canvas you can actually see.
@@ -5420,6 +5448,9 @@ function wire() {
       return;
     }
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+
+    // A card just made with the caret still due: the character starts its text.
+    if (caretFirst(e)) return;
 
     /* A focused control (in the inspector, the status bar, the rail, the bar over the
        selection, or on a card) keeps its own keys: Enter and Space press it, Tab moves

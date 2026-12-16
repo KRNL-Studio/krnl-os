@@ -67,3 +67,13 @@ test('Apps follows Boards only where the backend has App Pages, for those who ca
   expect(withApps({ ...ALL_EDIT, docs: 'none' })).not.toContain('Apps');
   expect(withApps({ ...NONE, docs: 'view' })).toEqual(['Knowledge', 'Apps']);
 });
+
+test('the local app is offered neither Product docs nor Releases, anywhere (owner decision D4: hide)', () => {
+  const local = projectPages(ROOT, ALL_EDIT, true, true);
+  expect(local.find((p) => p.key === 'product-docs')?.show).toBe(false);
+  expect(local.find((p) => p.key === 'releases')?.show).toBe(false);
+  expect(projectTools(ROOT, ALL_EDIT, true).map((p) => p.label)).toEqual(['Dev mode', 'Changelog']);
+  // Hosted is as it was, and the tabs are the same in both.
+  expect(projectTools(ROOT, ALL_EDIT, false).map((p) => p.label)).toEqual(['Product docs', 'Releases', 'Dev mode', 'Changelog']);
+  expect(projectNav(ROOT, ALL_EDIT, true)).toEqual(local.filter((p) => p.place === 'nav' && p.show));
+});

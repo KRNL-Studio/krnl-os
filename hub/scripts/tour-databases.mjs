@@ -450,9 +450,9 @@ try {
             check(
               'Phone list titles get the full row',
               await page
-                .locator('.db-list-row > button:not([data-row-actions])')
+                .locator('[data-slot=list-row] [data-slot=row-title]')
                 .first()
-                .evaluate((button) => button.getBoundingClientRect().width > 280),
+                .evaluate((title) => title.getBoundingClientRect().width > 280),
             );
           if (type === 'timeline') {
             check(

@@ -198,8 +198,9 @@ would cross the network in clear.
 
 ## 6. Add the server to the desktop app
 
-1. In the sidebar header, open the home switcher (it says **Local**), then **Add remote home (VPS / Cloud)**.
-2. **Name**: anything, such as `My server`. **Host type**: VPS (self-hosted). **Auth mode**: Bearer token.
+1. On first run, choose **Connect to a server**. Later, open the workspace menu, then
+   **Add a remote home**.
+2. **Name**: anything, such as `My server`. **Host type**, if the app shows it: VPS (self-hosted).
 3. **Server URL**: `https://krnl.example.com`, with no path. The app refuses `http://` except for
    `127.0.0.1`, `localhost` and `[::1]`.
 4. **Invite or token**: an invite link or code (below), or your sign-in token. The app keeps the token
@@ -207,7 +208,7 @@ would cross the network in clear.
    traded for a token of this device's own when you add the home, and works only once.
 5. **Test connection**, then **Add home**.
 
-The switcher then shows the server beside **Local**. One home is open at a time, and switching
+The home menu then shows the server beside **Local**. One home is open at a time, and switching
 reloads the app.
 
 ### Invite another person or device

@@ -18,6 +18,7 @@ import { Hint } from '@/components/Hint';
 import { PageBody, PageHeader } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
+import { useLocality } from '@/shell/locality';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { AssigneePicker, PriorityPicker } from '@/issues/pickers';
 import { PRIORITIES, priorityOf } from '@/issues/meta';
@@ -54,6 +55,7 @@ export function DevmodePage() {
   const { project } = useProject(projectId)!;
   const w = useWorkspace();
   const mobile = useIsMobile();
+  const local = useLocality() === 'local';
   const data = useQuery(api.devmode.sites, { projectId: project._id });
   const signing = useQuery(api.devmode.signing, {});
   const [editing, setEditing] = useState<Site | 'new' | null>(null);
@@ -98,6 +100,12 @@ export function DevmodePage() {
                     <code className="font-mono">{window.location.origin}</code>. It checks each pass against that
                     address, so the app's server must run here as well.
                   </p>
+                  {local && (
+                    <p>
+                      Connect on a site asks you to approve it here, in the KRNL OS window. Your browser is never signed
+                      in to this KRNL OS: it waits for your answer and then connects.
+                    </p>
+                  )}
                 </div>
               )}
               {signing === false && (

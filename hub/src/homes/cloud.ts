@@ -4,9 +4,11 @@
    Cloud home's requests go through the same native transport as any remote home's.
 
    An app built before these commands existed refuses them; every call here then says KRNL Cloud sign-in is
-   not available, and the page offers it nowhere. */
+   not available, and the page offers it nowhere. Nor does it offer the sign-in while the dashboard does not
+   answer (`cloudAnswers`): a button that can only fail is not a choice. */
 import { nativeError, type NativeBridge } from './native';
 import { deviceName } from './invite';
+import { testConnection } from './probe';
 import type { HomeRegistry } from './registry';
 import type { HostType, WorkspaceHome } from './types';
 import type { HomeVault } from './vault';
@@ -82,6 +84,44 @@ export function cloudAccess(bridge: NativeBridge | null): CloudAccess {
   };
 }
 
+/** The dashboard a release build signs in to (krnl-desktop remote_homes/cloud.rs `DEFAULT_DASHBOARD`). */
+export const CLOUD_DASHBOARD = 'https://app.krnlcloud.app';
+/** How long one answer to `cloudAnswers` is kept: every place that offers the sign-in shares it. */
+export const CLOUD_CHECK_MS = 60_000;
+
+let checked: { bridge: NativeBridge; at: number; answer: Promise<boolean>; known?: boolean } | null = null;
+
+/** The kept answer of `cloudAnswers`, if there is one and it has come: a page can show it at once. */
+export function cloudAnswered(bridge: NativeBridge | null, now: number = Date.now()): boolean | undefined {
+  if (!bridge) return false;
+  return checked && checked.bridge === bridge && now - checked.at < CLOUD_CHECK_MS ? checked.known : undefined;
+}
+
+/**
+ * Whether KRNL Cloud can be signed in to from here now: this app has the commands, and the dashboard answers its
+ * health check. The check is the connection test a home gets (`remote_home_probe` on `/healthz`, no token, one
+ * deadline), sent to the dashboard this device is signed in to, or else to the release build's. The answer is
+ * kept for `CLOUD_CHECK_MS`, so Welcome, Settings and the add dialog ask once between them.
+ */
+export function cloudAnswers(bridge: NativeBridge | null, now: number = Date.now()): Promise<boolean> {
+  if (!bridge) return Promise.resolve(false);
+  if (checked && checked.bridge === bridge && now - checked.at < CLOUD_CHECK_MS) return checked.answer;
+  const answer = (async () => {
+    const account = await cloudAccess(bridge)
+      .account({ list: false })
+      .catch(() => null);
+    if (account === 'unavailable') return false;
+    const health = await testConnection({ endpointUrl: account?.dashboard ?? CLOUD_DASHBOARD }, { bridge });
+    return health.ok;
+  })();
+  const entry: NonNullable<typeof checked> = { bridge, at: now, answer };
+  void answer.then((known) => {
+    entry.known = known;
+  });
+  checked = entry;
+  return answer;
+}
+
 /** The Cloud home for `workspace`, if this page has one. */
 export function cloudHomeOf(registry: HomeRegistry, workspace: string): WorkspaceHome | undefined {
   return registry.list().find((h) => h.authMode === 'cloud' && h.cloudWorkspace === workspace);
@@ -147,5 +187,5 @@ export function whereDeleted(hostType: HostType | undefined): string {
   if (hostType === 'cloud')
     return ' This deletes it on KRNL Cloud, where this home runs. To end its plan and billing, use the KRNL Cloud dashboard.';
   if (hostType && hostType !== 'local') return ' This deletes it on the server this home runs on.';
-  return ' This deletes it from this computer only. Your hosted account and workspaces are not touched.';
+  return ' This deletes it from this computer only. Workspaces on servers are not touched.';
 }

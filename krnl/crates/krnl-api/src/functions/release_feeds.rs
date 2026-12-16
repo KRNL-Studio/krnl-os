@@ -546,7 +546,7 @@ fn queue_feeds(
         let held = queued(w, feed_id, "waiting")?.len() + queued(w, feed_id, "stopped")?.len();
         if held >= QUEUE_MAX {
             let message = format!(
-                "{QUEUE_MAX} changes are already waiting for what changed?, so this one was not sent. Import it from GitHub in what changed?."
+                "{QUEUE_MAX} changes are already waiting. Import this one from GitHub in what changed? instead."
             );
             note(w, feed_id, now, false, &message)?;
             continue;

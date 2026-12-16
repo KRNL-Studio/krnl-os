@@ -19,8 +19,10 @@ export type ProjectPage = {
 
 /** Every page of a project, in order, and who is offered each one. Their icons stay grey: the chrome is quiet so
  *  that what waits on you stands out. Releases and Changelog have an icon each (spec 2.9). Apps is offered only where
- *  the backend has App Pages (`appPages`): the core does, the legacy hosted backend does not. */
-export function projectPages(root: string, perms: Perms, appPages = false): ProjectPage[] {
+ *  the backend has App Pages (`appPages`): the core does, the legacy hosted backend does not. A local workspace
+ *  (`local`, from `useLocality()`) is not offered Product docs or Releases: both need an online service the desktop
+ *  app does not have, so they could only ever say "not set up" there (owner decision D4: hide). */
+export function projectPages(root: string, perms: Perms, appPages = false, local = false): ProjectPage[] {
   return [
     { key: 'overview', label: 'Overview', icon: LayoutDashboard, show: true, to: root, place: 'home' },
     { key: 'issues', label: 'Issues', icon: CircleDot, show: perms.issues !== 'none', to: `${root}/issues`, place: 'nav' },
@@ -30,12 +32,12 @@ export function projectPages(root: string, perms: Perms, appPages = false): Proj
     // The App Pages agents make (hub/src/appPages). They read databases and sit with the project's knowledge.
     { key: 'apps', label: 'Apps', icon: AppWindow, show: appPages && perms.docs !== 'none', to: `${root}/apps`, place: 'nav' },
     // The docs Product docs keeps true (convex/whatsTrue.ts). Anyone who can see the project's knowledge reads them.
-    { key: 'product-docs', label: 'Product docs', icon: FileCheck2, show: perms.docs !== 'none', to: `${root}/product-docs`, place: 'tool' },
+    { key: 'product-docs', label: 'Product docs', icon: FileCheck2, show: !local && perms.docs !== 'none', to: `${root}/product-docs`, place: 'tool' },
     {
       key: 'releases',
       label: 'Releases',
       icon: Rocket,
-      show: perms.issues !== 'none' && perms.docs !== 'none',
+      show: !local && perms.issues !== 'none' && perms.docs !== 'none',
       to: `${root}/releases`,
       place: 'tool',
     },
@@ -50,8 +52,10 @@ export function projectPages(root: string, perms: Perms, appPages = false): Proj
 export const projectNav = (root: string, perms: Perms, appPages = false) =>
   projectPages(root, perms, appPages).filter((p) => p.place === 'nav' && p.show);
 
-/** The set-up tools a person may open in a project. Shown only where the spec allows (settings, "⋯", command menu). */
-export const projectTools = (root: string, perms: Perms) => projectPages(root, perms).filter((p) => p.place === 'tool' && p.show);
+/** The set-up tools a person may open in a project. Shown only where the spec allows (settings, "⋯", command menu).
+ *  A local workspace has Dev mode and Changelog only. */
+export const projectTools = (root: string, perms: Perms, local = false) =>
+  projectPages(root, perms, false, local).filter((p) => p.place === 'tool' && p.show);
 
 /**
  * Whether a sidebar link is the page on screen. Knowledge also owns its folders and databases (`f/…`,

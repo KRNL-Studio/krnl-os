@@ -698,7 +698,7 @@ export function ImportExport({
                   {plural(parsed.records.length, 'row')} · {plural(parsed.headers.length, 'column')}
                 </p>
                 <fieldset disabled={busy} className="space-y-3">
-                  <Card variant="list">
+                  <Card variant="list" className="divide-y divide-border">
                     {parsed.headers.map((name, i) => {
                       const property = mapping[i];
                       const isNew = property && !database.properties.some((p) => p.id === property.id);

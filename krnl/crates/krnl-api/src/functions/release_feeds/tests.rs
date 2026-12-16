@@ -1104,7 +1104,10 @@ fn a_feed_holds_at_most_100_changes_for_what_changed_and_says_so_when_it_leaves_
     assert!(f.sent().is_empty());
     let repo = f.repo0();
     assert_eq!((&repo["waiting"], &repo["stopped"], &repo["last"]["ok"]), (&json!(50), &json!(50), &json!(false)));
-    assert!(repo["last"]["message"].as_str().unwrap().contains("100 changes are already waiting for what changed?"));
+    assert_eq!(
+        repo["last"]["message"],
+        "100 changes are already waiting. Import this one from GitHub in what changed? instead."
+    );
 }
 
 // TS: hub/convex/releaseFeeds.test.ts:1028-1057

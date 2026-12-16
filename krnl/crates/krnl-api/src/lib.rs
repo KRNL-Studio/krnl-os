@@ -169,6 +169,8 @@ pub struct App {
     /// The MCP connection request a browser handed to the app's window (`mcp_handoff`), and the shell's way
     /// to show it there.
     pub(crate) mcp_handoff: mcp_handoff::Handoff,
+    /// The dev mode connection a browser handed to the app's window (`mcp_handoff::devmode`).
+    pub(crate) devmode_handoff: mcp_handoff::devmode::Handoff,
     /// How callers are told apart when the core is hosted (`install_remote_auth`); the launch token alone
     /// by default.
     pub remote_auth: remote_auth::RemoteAuth,
@@ -206,6 +208,8 @@ pub struct App {
     pub(crate) sockets: SocketLimits,
     /// A workspace moving in or out (moves.rs).
     pub(crate) moves: moves::Moves,
+    /// The address this core was at before its port moved, when it moved (`set_moved_from`).
+    moved_from: std::sync::OnceLock<String>,
 }
 
 /// The most realtime sockets a core holds open, and (on a hosted core) the most from one address.
@@ -302,6 +306,7 @@ impl App {
             outbound: Default::default(),
             mcp: Default::default(),
             mcp_handoff: Default::default(),
+            devmode_handoff: Default::default(),
             remote_auth: Default::default(),
             cors: Default::default(),
             allowed_hosts: Vec::new(),
@@ -321,6 +326,7 @@ impl App {
             shutdown: Default::default(),
             sockets: Default::default(),
             moves: Default::default(),
+            moved_from: Default::default(),
         };
         // A fence kept from before a restart is in force before anything else runs (hosted.rs).
         app.restore_fence();
@@ -437,6 +443,13 @@ impl App {
         self.mcp.serve_at(origin);
     }
 
+    /// The desktop found the port it used last taken and now listens at a new address, so the MCP connections
+    /// and device configs made at `origin` no longer reach it. `/api/config` says so, and the UI tells the
+    /// person to reconnect their clients (M10). Set once, before serving.
+    pub fn set_moved_from(&self, origin: &str) {
+        let _ = self.moved_from.set(origin.to_owned());
+    }
+
     /// Install a trusted OS verifier before sharing or serving this App. Headless Apps have none.
     /// This Rust-only boundary clears proof; no request or runtime setting can install a verifier.
     pub fn install_native_verifier(&mut self, verifier: impl native_auth::Verifier + 'static) {
@@ -481,13 +494,16 @@ impl App {
 
     /// Install the shell's way to show one of this core's pages, named by its relative URL, in the app's
     /// window, brought to the front; false when it cannot open the page. Install before sharing or serving this
-    /// App. An MCP connection request a browser opens is shown there (`mcp_handoff`); with none installed,
-    /// as in a core started by hand, the browser is told to open the request in the app.
+    /// App. An MCP connection request or a dev mode approval a browser opens is shown there (`mcp_handoff`);
+    /// with none installed, as in a core started by hand, the browser is told to open the request in the app.
     pub fn install_window_opener<F: std::future::Future<Output = bool> + Send + 'static>(
         &mut self,
         opener: impl Fn(String) -> F + Send + Sync + 'static,
     ) {
-        self.mcp_handoff.install(opener);
+        let opener = Arc::new(opener);
+        let shared = opener.clone();
+        self.mcp_handoff.install(move |path| shared(path));
+        self.devmode_handoff.install(move |path| opener(path));
     }
 }
 
@@ -740,7 +756,12 @@ async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let https = app.remote_auth.is_remote()
         && headers.get("x-forwarded-proto").and_then(|h| h.to_str().ok()).is_some_and(|p| p.trim() == "https");
     let scheme = if https { "https" } else { "http" };
-    json_answer(StatusCode::OK, json!({ "realtime": { "url": format!("{scheme}://{host}"), "key": "local" } }))
+    let mut body = json!({ "realtime": { "url": format!("{scheme}://{host}"), "key": "local" } });
+    // Only a desktop core whose port moved says so (`set_moved_from`); every other answer is today's.
+    if let Some(from) = app.moved_from.get() {
+        body["movedFrom"] = json!(from);
+    }
+    json_answer(StatusCode::OK, body)
 }
 
 /// The realtime socket. A pass, not the launch token, says what it may hear, so an agent kit with a
@@ -1047,18 +1068,21 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
 /// answered there, since a redirect would drop their `Authorization` header (docs/go-live.md, "Domains").
 const OLD_HOST: &str = "atlas.krnl.studio";
 const NEW_ORIGIN: &str = "https://os.krnl.studio";
+/// Only ever a redirect to `NEW_ORIGIN`, of every path (a Vercel domain redirect, docs/go-live.md "Domains").
+const WWW_HOST: &str = "www.os.krnl.studio";
 
 // TS: hub/vercel.json:11-17, `/((?!api/|agent/|canvas/|assets/|connect/|callback|\.well-known/).*)` on the
-// old host, permanently (308), with the query kept.
+// old host, permanently (308), with the query kept. Every path on the www host, as Vercel redirects it.
 fn old_host_redirect(name: &str, uri: &Uri) -> Option<Response> {
-    if !name.eq_ignore_ascii_case(OLD_HOST) {
+    let www = name.eq_ignore_ascii_case(WWW_HOST);
+    if !www && !name.eq_ignore_ascii_case(OLD_HOST) {
         return None;
     }
     let rest = uri.path().strip_prefix('/').unwrap_or(uri.path());
     // Also kept here, unlike legacy: the realtime socket `/api/config` points devices at, and the health
     // probe the desktop runs before it trusts a remote home. Both answer the old host directly.
     let kept = ["api/", "agent/", "canvas/", "assets/", "connect/", "callback", ".well-known/", "realtime/"];
-    if rest == "healthz" || kept.iter().any(|p| rest.starts_with(p)) {
+    if !www && (rest == "healthz" || kept.iter().any(|p| rest.starts_with(p))) {
         return None;
     }
     let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
@@ -1276,6 +1300,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(pair::router())
         .merge(agent_kit::router())
         .merge(mcp_handoff::router())
+        .merge(mcp_handoff::devmode::router())
         .merge(side_by_side::router())
         .merge(functions::whats_true::events::router())
         .merge(functions::github_http::router())
