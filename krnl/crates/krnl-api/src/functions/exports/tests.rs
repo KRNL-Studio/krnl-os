@@ -970,9 +970,14 @@ fn history_checks_leaf_ownership_and_cross_user_cursor() {
 // remain in purge::tests; no deletion logic or engine schema is ported by this unit.
 #[test]
 fn export_map_covers_every_table_and_exact_scope_and_reachability() {
-    assert_eq!(export_map::MAP.iter().map(|e| e.table).collect::<Vec<_>>(), super::super::purge::ORDER);
     let source = include_str!("../../../../../../hub/convex/lib/purge.ts");
-    let next_entry = regex::Regex::new(r"(?m)^  \w+: \{").unwrap();
+    let (_, cascade) = source.split_once("export const cascade:").unwrap();
+    let (source, _) = cascade.split_once("\n};").unwrap();
+    let next_entry = regex::Regex::new(r"(?m)^  (\w+): \{").unwrap();
+    let hosted: Vec<_> = next_entry.captures_iter(source).map(|m| m.get(1).unwrap().as_str()).collect();
+    let exported: Vec<_> = export_map::MAP.iter().map(|e| e.table).collect();
+    assert_eq!(exported, hosted);
+    assert_eq!(exported, super::super::purge::ORDER);
     let quoted = regex::Regex::new(r"'([^']*)'").unwrap();
     for e in export_map::MAP {
         let needle = format!("  {}: {{", e.table);
