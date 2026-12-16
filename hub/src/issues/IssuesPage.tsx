@@ -601,7 +601,8 @@ function ListView({
                       lead={
                         mobile
                           ? [
-                              <span key="k" className="font-mono text-xs text-subtle-foreground tabular-nums">
+                              // Cut short in its 56 px: a five letter key with a long number never runs into the title.
+                              <span key="k" className="truncate font-mono text-xs text-subtle-foreground tabular-nums">
                                 {r.key}
                               </span>,
                             ]
@@ -656,8 +657,12 @@ function ListView({
                         )
                       }
                       trailing={
+                        // On a phone the avatar is the only trailing cell, and a row with no assignee keeps no empty
+                        // place for it: the title has the room (spec 7: phone rows show the key and avatar only).
                         mobile
-                          ? [avatar]
+                          ? avatar
+                            ? [avatar]
+                            : undefined
                           : [
                               <span key="a" className="relative z-1 flex">
                                 <AssigneePicker

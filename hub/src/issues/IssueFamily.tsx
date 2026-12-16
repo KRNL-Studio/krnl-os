@@ -144,17 +144,20 @@ export function SubIssues({
                     {c.key}
                   </span>,
                 ]}
-                trailing={[
-                  c.assignee ? (
-                    <Avatar
-                      key="a"
-                      name={c.assignee.name}
-                      url={c.assignee.avatarUrl}
-                      agent={c.assignee.kind === 'agent'}
-                      size="sm"
-                    />
-                  ) : null,
-                ]}
+                // A sub-issue with nobody on it keeps no empty place for an avatar: its title has the room.
+                trailing={
+                  c.assignee
+                    ? [
+                        <Avatar
+                          key="a"
+                          name={c.assignee.name}
+                          url={c.assignee.avatarUrl}
+                          agent={c.assignee.kind === 'agent'}
+                          size="sm"
+                        />,
+                      ]
+                    : undefined
+                }
               />
             ))}
           </List>
