@@ -83,15 +83,15 @@ export function ExportRow({ target, title, description, action }: { target: Targ
         title={title}
         description={
           view.saving || !view.download ? (
-            <span aria-live="polite" className="break-all">
+            <span aria-live="polite" className="break-words">
               Saving {view.name}, {size(view.size)}
             </span>
           ) : view.download.ok ? (
-            <span aria-live="polite" className="break-all">
+            <span aria-live="polite" className="break-words">
               {view.download.text}, {size(view.size)}
             </span>
           ) : (
-            <span role="alert" className="break-all text-danger-fg">
+            <span role="alert" className="break-words text-danger-fg">
               {view.download.text}
             </span>
           )
