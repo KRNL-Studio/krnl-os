@@ -65,7 +65,7 @@ import { PanelBoundary } from '@/shell/PanelBoundary';
 import { DateField } from '@/components/DateField';
 import { cn } from '@/lib/utils';
 import type { Crumb } from '@/components/ui/breadcrumb';
-import { AttachedFiles } from '@/attachments/AttachUI';
+import { AttachedFiles, SentFilesMenu } from '@/attachments/AttachUI';
 import { issueFiles, removeFromIssue, withFiles } from '@/attachments/files';
 import { useAttachLimits, useFileDrop, useMayRemoveIssueFile, useUploads } from '@/attachments/useUploads';
 import { IssueAttachments } from './IssueAttachments';
@@ -642,7 +642,7 @@ function Loaded({
                       </ActivityLine>
                     )
                   ) : (
-                    <li key={entry._id} className="flex gap-3 py-2">
+                    <li key={entry._id} className="group/comment flex gap-3 py-2">
                       <Avatar
                         name={author?.name ?? '?'}
                         url={author?.avatarUrl}
@@ -659,14 +659,18 @@ function Loaded({
                               {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
                             </time>
                           </Hint>
+                          {/* A sent comment's files are taken off from its menu, never from the file itself. */}
+                          <SentFilesMenu
+                            files={(files ?? []).filter((f) => f.activityId === entry._id)}
+                            onRemove={(f) => removeFile({ issueId: issue._id, storageId: f.storageId })}
+                            canRemove={(f) => canComment && mayRemoveFile(f)}
+                            label={`More actions: ${author?.name ?? 'comment'}, ${formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}`}
+                            className="-my-1 ml-auto self-center opacity-0 group-hover/comment:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100 max-md:-my-3 max-md:opacity-100"
+                          />
                         </div>
                         {/* A comment of files alone has no words to show. */}
                         {entry.body && <Markdown body={entry.body} names={names} className="text-sm" />}
-                        <AttachedFiles
-                          files={(files ?? []).filter((f) => f.activityId === entry._id)}
-                          onRemove={(f) => removeFile({ issueId: issue._id, storageId: f.storageId })}
-                          canRemove={(f) => canComment && mayRemoveFile(f)}
-                        />
+                        <AttachedFiles files={(files ?? []).filter((f) => f.activityId === entry._id)} />
                       </div>
                     </li>
                   ),

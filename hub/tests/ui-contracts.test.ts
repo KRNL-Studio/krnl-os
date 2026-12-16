@@ -25,7 +25,7 @@ import { AgentGlyph } from '../src/components/texture/AgentGlyph';
 import { TextureField } from '../src/components/texture/TextureField';
 import { ContextMenu, isMenuItem } from '../src/components/ui/context-menu';
 // @ts-expect-error: a plain .mjs script with no types
-import { analyse, main as hueBudget, overBudget, pictures } from '../scripts/hue-budget.mjs';
+import { ALLOWED, analyse, boxesIn, main as hueBudget, overBudget, pictures } from '../scripts/hue-budget.mjs';
 
 let root: Root;
 let host: HTMLDivElement;
@@ -278,6 +278,86 @@ describe('hue-budget', () => {
     expect(marked.families).toHaveLength(1);
   });
 
+  test('counts danger red as a hue family but never as orange, and brand orange beside it still as orange', () => {
+    // The danger reds (--danger-fg, #c4302a light and #ec6a62 dark) sit 8 to 10 degrees from the brand's hue.
+    for (const red of [[0xc4, 0x30, 0x2a], [0xec, 0x6a, 0x62]] as [number, number, number][]) {
+      const img = image(40, 40, (x, y) => (x < 10 && y < 10 ? red : x >= 30 && y >= 30 ? [0xea, 0x47, 0x11] : [20, 20, 19]));
+      const counted = analyse(img);
+      expect(counted.orange).toBe(100);
+      expect(counted.families.length).toBeGreaterThan(0);
+    }
+  });
+
+  test('a box leaves out only what its entry says', () => {
+    const orange = image(20, 20, (x, y) => (x < 10 && y < 10 ? [0xea, 0x47, 0x11] : [20, 20, 19]));
+    const box = (out?: string[]) => ({ dpr: 1, exclude: [{ x: 0, y: 0, w: 10, h: 10, ...(out && { out }) }] });
+    // A project mark or a status glyph is not a family, but orange in it still counts.
+    expect(analyse(orange, box(['families']))).toEqual({ families: [], orange: 100 });
+    expect(analyse(orange, box(['orange'])).orange).toBe(0);
+    expect(analyse(orange, box(['orange'])).families).toHaveLength(1);
+    expect(analyse(orange, box())).toEqual({ families: [], orange: 0 });
+    // Where two boxes overlap, both leave out what they say, in either order.
+    for (const exclude of [
+      [{ x: 0, y: 0, w: 10, h: 10, out: ['families'] }, { x: 0, y: 0, w: 10, h: 10, out: ['orange'] }],
+      [{ x: 0, y: 0, w: 10, h: 10, out: ['orange'] }, { x: 0, y: 0, w: 10, h: 10, out: ['families'] }],
+    ])
+      expect(analyse(orange, { dpr: 1, exclude })).toEqual({ families: [], orange: 0 });
+    // At 2x a box in CSS px covers twice the pixels each way.
+    const big = image(40, 40, (x, y) => (x < 20 && y < 20 ? [0xea, 0x47, 0x11] : [20, 20, 19]));
+    expect(analyse(big, { dpr: 2, exclude: [{ x: 0, y: 0, w: 10, h: 10 }] })).toEqual({ families: [], orange: 0 });
+  });
+
+  test('the print is left out as faint amber only: a real colour drawn over it still counts', () => {
+    // The dark print: --texture-ink-accent #ff7a2f at 0.22 over the chrome, an orange button over part of it.
+    const print = [Math.round(0xff * 0.22 + 17 * 0.78), Math.round(0x7a * 0.22 + 17 * 0.78), Math.round(0x2f * 0.22 + 17 * 0.78)] as [number, number, number];
+    const texture = { dpr: 1, exclude: [{ x: 0, y: 0, w: 40, h: 40, out: ['print'] }] };
+    const bare = image(40, 40, () => print);
+    expect(analyse(bare).families).toHaveLength(1);
+    expect(analyse(bare, texture)).toEqual({ families: [], orange: 0 });
+    const img = image(40, 40, (x, y) => (x >= 30 && y >= 30 ? [0xea, 0x47, 0x11] : y >= 30 ? [0x1d, 0x4e, 0xd8] : print));
+    const left = analyse(img, texture);
+    expect(left.orange).toBe(100);
+    expect(left.families.map((f: { from: number }) => f.from).sort((a: number, b: number) => a - b)).toEqual([30, 240]);
+  });
+
+  test('reads the boxes as the page shows them: hidden elements give none, and a clipping ancestor cuts a box', () => {
+    const rect = (x: number, y: number, w: number, h: number) => () => DOMRect.fromRect({ x, y, width: w, height: h });
+    host.innerHTML = '<div id="scroller" style="overflow-x: auto; overflow-y: auto"><span data-slot="avatar" id="cut"></span></div><span data-slot="avatar" id="hidden" style="display: none"></span><i data-krnl-mark id="mark"></i>';
+    host.querySelector<HTMLElement>('#scroller')!.getBoundingClientRect = rect(0, 100, 300, 200);
+    host.querySelector<HTMLElement>('#cut')!.getBoundingClientRect = rect(10, 80, 24, 24);
+    host.querySelector<HTMLElement>('#hidden')!.getBoundingClientRect = rect(10, 10, 24, 24);
+    host.querySelector<HTMLElement>('#mark')!.getBoundingClientRect = rect(500, 500, 20, 20);
+    const { exclude } = boxesIn(ALLOWED, document);
+    // The avatar grows 3 px for its presence ring, then the scroller cuts what lies above its top.
+    expect(exclude).toEqual([
+      { kind: 'mark', x: 500, y: 500, w: 20, h: 20, out: ['families', 'orange'] },
+      { kind: 'avatar', x: 7, y: 100, w: 30, h: 7, out: ['families'] },
+    ]);
+  });
+
+  // Each entry leaves a colour out of checklist 3 and 5, so each needs the spec section that allows it. A new one
+  // is added here and in the script together, with its section.
+  test('leaves out only what the spec allows, each with its section', () => {
+    type Entry = { kind: string; selector: string; out: string[]; spec: string; why: string; grow?: number };
+    expect((ALLOWED as Entry[]).map((a) => [a.kind, a.selector, a.out.join(' ')])).toEqual([
+      ['mark', '[data-krnl-mark]', 'families orange'],
+      ['avatar', '[data-slot="avatar"]', 'families'],
+      ['project', '[data-slot="project-mark"]', 'families'],
+      ['status', '[data-slot="status-glyph"], [data-slot="priority-glyph"]', 'families'],
+      ['waiting', '[data-slot="waiting-dot"], [data-slot="sidebar-menu-badge"][data-waiting]', 'families orange'],
+      ['texture', '.texture-field:is([data-texture-field="band"], [data-texture-field="empty"], [data-texture-field="foot"])', 'print'],
+      ['chart', '[data-chart]', 'families orange'],
+      ['provider', '[data-provider-mark]', 'families orange'],
+      ['landing', '.landing', 'families orange'],
+    ]);
+    for (const a of ALLOWED as Entry[]) {
+      expect(a.spec).toMatch(/^(\d\.\d+|\d)\b/);
+      expect(a.why.length).toBeGreaterThan(20);
+    }
+    // Only avatars reach past their box: the presence ring, 2.5 px out (spec 2.5).
+    expect((ALLOWED as Entry[]).filter((a) => a.grow).map((a) => [a.kind, a.grow])).toEqual([['avatar', 3]]);
+  });
+
   // Checklist 3 and 5 (spec 9) as a command anyone can run on a folder of screenshots (U74).
   test('is an npm script that fails on what it is meant to', () => {
     const scripts = JSON.parse(readFileSync(join(__dirname, '../package.json'), 'utf8')).scripts;
@@ -324,5 +404,25 @@ describe('hue-budget', () => {
       error.mockRestore();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('issue board card (spec 7, Project issues list and board)', () => {
+  test('the key lines up with the title: the closed select slot takes back the gap of the row it sits in', () => {
+    // It sat 6 px right of the title on a computer: the slot was 0 wide but the row's gap still came after it.
+    const source = readFileSync(join(__dirname, '../src/issues/IssuesPage.tsx'), 'utf8');
+    const card = source.slice(source.indexOf('function BoardCard('));
+    const row = card.match(/<div className="([^"]*)">\s*\{canEdit && \(/)![1].split(' ');
+    const slot = card.match(/<span className="([^"]*)">\s*<SelectCheck/)![1].split(' ');
+    expect(row).toContain('gap-2');
+    expect(slot).toContain('w-0');
+    expect(slot).toContain('-mr-2');
+    // Open, it holds the 16 px box and the 8 px the margin took back.
+    expect(slot.filter((c) => /(^|:)w-\d+$/.test(c) && !c.endsWith('w-0'))).toEqual([
+      'group-hover/card:w-6',
+      'group-focus-within/card:w-6',
+      '[&:has([data-checked])]:w-6',
+      '[[data-selecting]_&]:w-6',
+    ]);
   });
 });

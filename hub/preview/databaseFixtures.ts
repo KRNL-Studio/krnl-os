@@ -186,7 +186,91 @@ function view(args: Any) {
   };
 }
 
+/* An App Page on the roadmap, so the preview shows the Apps tab's cards: three figures, the open work, and a table
+   whose filter matches nothing. */
+const appPage = {
+  _id: 'ui_roadmap',
+  workspaceId: WS,
+  projectId: 'p_atlas',
+  title: 'Roadmap at a glance',
+  icon: null,
+  pinned: true,
+  version: 1,
+  createdAt: NOW - 3 * DAY,
+  updatedAt: NOW - DAY,
+};
+const appPageSpec = {
+  specVersion: 1,
+  id: 'page_roadmap',
+  title: 'Roadmap at a glance',
+  locale: 'en-US',
+  root: {
+    id: 'grid',
+    type: 'grid',
+    columns: 3,
+    children: [
+      { id: 'kpi_open', type: 'kpi_card', title: 'Tasks', databaseId: DB, aggregation: 'count', format: 'number' },
+      {
+        id: 'kpi_estimate',
+        type: 'kpi_card',
+        title: 'Estimate',
+        databaseId: DB,
+        propertyId: 'estimate',
+        aggregation: 'sum',
+        format: 'number',
+        caption: 'Days, all tasks',
+      },
+      {
+        id: 'kpi_done',
+        type: 'kpi_card',
+        title: 'Done',
+        databaseId: DB,
+        aggregation: 'count',
+        format: 'number',
+        filter: { propertyId: 'status', op: 'equals', value: 'done' },
+      },
+      {
+        id: 'table_open',
+        type: 'data_table',
+        span: 3,
+        title: 'In progress',
+        databaseId: DB,
+        propertyIds: ['title', 'status', 'owner', 'due'],
+        filter: { propertyId: 'status', op: 'equals', value: 'progress' },
+      },
+      {
+        id: 'table_blocked',
+        type: 'data_table',
+        span: 3,
+        title: 'Blocked and high priority',
+        databaseId: DB,
+        propertyIds: ['title', 'status', 'owner'],
+        filter: {
+          op: 'and',
+          filters: [
+            { propertyId: 'status', op: 'equals', value: 'blocked' },
+            { propertyId: 'priority', op: 'equals', value: 'high' },
+          ],
+        },
+      },
+    ],
+  },
+};
+
 export const databaseAnswers: Record<string, (args: Any) => Any> = {
+  // The App Page reads the database's name and the record page its rights, as `databases:open` gives them.
+  'databases:get': () => ({ database, views, memberId: 'm1', canEdit: true, canComment: true }),
+  'uiPages:list': (a) => (!a?.projectId || a.projectId === 'p_atlas' ? [appPage] : []),
+  'uiPages:get': (a) =>
+    a?.pageId === appPage._id
+      ? {
+          ...appPage,
+          spec: appPageSpec,
+          widgets: [],
+          bindings: [{ path: 'root', databaseId: DB, databaseName: database.name, status: 'ok', write: false }],
+          canEdit: true,
+        }
+      : null,
   'databases:open': () => ({
     database,
     views,

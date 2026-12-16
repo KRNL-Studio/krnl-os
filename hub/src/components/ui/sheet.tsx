@@ -99,6 +99,8 @@ function SheetFooter({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="sheet-footer"
+      // Its buttons are what the reader presses next, so toasts keep clear of it (src/shell/toastRoom.ts).
+      data-toast-clear
       className={cn("mt-auto flex flex-col gap-2 p-4", className)}
       {...props}
     />
