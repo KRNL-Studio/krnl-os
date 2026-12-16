@@ -1080,8 +1080,9 @@ heading 28/600 "Name your workspace", one 36 px input, primary lg "Create worksp
 `narrow`. Beat: `01-first-run-*`, `02-welcome-*`, `03-new-workspace-landing-*`.
 
 **Terms gate**. Same frame. "Before you go on" 28/600, one text-2 line with inline links Terms of Service and
-Privacy Policy, primary lg "I agree" (min 160, not full width). Hosted: "Sign out" text link. The mark sits on
-no tile. Beat: `01-first-run-*`.
+Privacy Policy, primary lg "I agree" (min 160, not full width), "Sign out" text link. The mark sits on no
+tile. Hosted and remote homes only: the desktop app's own Local home is no service and never shows it. Beat:
+`01-first-run-*`.
 
 **Sign-in and join** (hosted). Same frame. Sign-in: provider buttons secondary lg, full width of the 400 column;
 email input + primary. Join: "Join with a code", one mono InputOTP with 6 slots, primary. Beat:

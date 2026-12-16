@@ -4,13 +4,6 @@ import { switchHome, useHomeList, useHomesContext } from './context';
 import { useOtherHomesWorkspaces } from './everywhere';
 import { homeLabel, HostBadge } from './HomeBadge';
 
-/** The host badge for the open home's workspaces in the workspace menu, when other homes are listed beside them. */
-export function CurrentHomeBadge() {
-  const ctx = useHomesContext();
-  if (!ctx || !homesEnabled() || ctx.registry.list().length < 2) return null;
-  return <HostBadge hostType={ctx.home.hostType} />;
-}
-
 /**
  * In the sidebar's workspace menu, under the open home's own workspaces: every other connected home's, each with
  * where it runs. Choosing one opens its home at that workspace. Only in the desktop app's own window.

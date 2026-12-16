@@ -7,6 +7,7 @@ import { PageBody } from '@/shell/PageHeader';
 import type { HeldSlug } from '../../shared/legal';
 
 const RELEASES = 'https://github.com/KRNL-Studio/krnl-os-releases/releases';
+const LICENSE = 'https://github.com/KRNL-Studio/krnl-os/blob/main/LICENSE';
 const link = 'underline underline-offset-4 hover:no-underline';
 
 const COPY: Record<HeldSlug, { title: string; body: ReactNode }> = {
@@ -18,7 +19,16 @@ const COPY: Record<HeldSlug, { title: string; body: ReactNode }> = {
         <a href={RELEASES} className={link}>
           KRNL OS releases on GitHub
         </a>
-        . If the list there is empty, the first public build is still to come.
+        . If the list there is empty, the first public build is still to come. KRNL OS is source available under
+        the{' '}
+        <a href={LICENSE} className={link}>
+          PolyForm Noncommercial License 1.0.0
+        </a>
+        : you may use it free of charge for any noncommercial purpose. Commercial use needs a licence: write to{' '}
+        <a href="mailto:team@krnl.studio" className={link}>
+          team@krnl.studio
+        </a>
+        .
       </>
     ),
   },
