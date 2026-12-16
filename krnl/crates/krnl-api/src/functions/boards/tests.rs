@@ -680,6 +680,8 @@ fn a_place_or_size_that_is_not_a_number_is_refused() {
         json!({"type":"resizeCard","cardId":"c1","width":{"mode":"fixed","value":markup}}),
         json!({"type":"resizeCard","cardId":"c1","height":[320]}),
         json!({"type":"createCard","card":card(json!({"x":1e8}))}),
+        json!({"type":"moveCard","cardId":"c1","x":10_000_001,"y":0}),
+        json!({"type":"createCard","parentId":"c1","card":card(json!({"id":"n1","_w":"x","_h":markup}))}),
         json!({"type":"setFrame","frameId":"f1","frame":{"name":"F","x":{"v":1}}}),
     ];
     for op in &refused {
@@ -695,6 +697,8 @@ fn a_place_or_size_that_is_not_a_number_is_refused() {
     let allowed = [
         json!({"type":"addComponent","cardId":"c1","component":widget(json!(260))}),
         json!({"type":"moveCard","cardId":"c1","x":-40.5,"y":null}),
+        json!({"type":"moveCard","cardId":"c1","x":10_000_000,"y":-10_000_000}),
+        json!({"type":"createCard","parentId":"c1","card":card(json!({"id":"n2","_w":320,"_h":96}))}),
         json!({"type":"resizeCard","cardId":"c1","width":{"mode":"hug"},"height":{"mode":"fixed","value":120}}),
         json!({"type":"patchComponent","cardId":"c1","cmpId":"k1","patch":{"text":"Bold","marks":{"h":"k3x9a","r":[[0,4,"b"]]}}}),
     ];

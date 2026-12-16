@@ -372,9 +372,10 @@ export function replayBoard(snapshot: string, operations: string[]): BoardNode {
 /* Places and sizes go into the canvas's markup as numbers (style attributes, SVG points, the
    inspector's fields). The canvas forces them to numbers when a board opens (safePlaces in
    public/canvas/app.js); the server refuses a board or change that holds any other value, on the
-   same keys: x, y, w and h anywhere but inside a text field's marks, and width and height, either a
-   number or an object whose `value` is one. A missing place (null) is allowed. */
-const PLACE_KEYS = new Set(['x', 'y', 'w', 'h']);
+   same keys: x, y, w, h and a card's measured _w and _h anywhere but inside a text field's marks, and
+   width and height, either a number or an object whose `value` is one. A missing place (null) is
+   allowed. */
+const PLACE_KEYS = new Set(['x', 'y', 'w', 'h', '_w', '_h']);
 const SIZE_KEYS = new Set(['width', 'height']);
 /** The furthest a card may sit from the middle of a board, either way, in pixels. */
 export const MAX_PLACE = 10_000_000;

@@ -241,6 +241,7 @@ const Atlas = {
    * follows the writing silently and the redraw waits until the caret leaves. */
   apply(op, { label, record = true, reflow = true, by = 'user', coalesce = null, quiet = false } = {}) {
     if (window.READONLY) { flash('View only: you cannot change this board'); return null; }
+    safePlaces(op);
     const inverse = OPS[op.type](this, op);
     if (record) {
       // Holding an arrow key, or typing, is one undo step, and one durable operation
@@ -369,6 +370,8 @@ const Atlas = {
       return;
     }
     entry.hid = (group ? group + '~' : '') + nid('h') + Date.now().toString(36);
+    safePlaces(entry.op);
+    safePlaces(entry.inv);
     if (entry.op?.patch) unsetting(entry.op);
     if (entry.inv?.patch) unsetting(entry.inv);
     this.ownHist.set(entry.hid, { entry, holder, top });
@@ -768,8 +771,11 @@ function safeIds(x) {
    missing: cards with no place are laid out on open. A text field's `marks` is not a
    place: its `h` is the text's print (a string), so the walk leaves it alone.
    A card's width and height are objects ({ mode, value }); a part's (a widget's
-   height) is a bare number. Either way a size that is not a number is made one. */
-const PLACE_KEYS = new Set(['x', 'y', 'w', 'h']);
+   height) is a bare number. Either way a size that is not a number is made one.
+   A card's measured size (_w, _h) is drawn into its arrows, so it counts as a place.
+   The canvas's own changes go through the same walk before they are applied and sent,
+   so a place it saves is always a number the server takes (within 1e7 either way). */
+const PLACE_KEYS = new Set(['x', 'y', 'w', 'h', '_w', '_h']);
 const NOT_PLACES = new Set(['marks']);
 const SIZE_KEYS = new Set(['width', 'height']);
 const place = v => Safe.number(v, -1e7, 1e7, 0);
@@ -2604,7 +2610,7 @@ function sharePicked() {
 const GAP_ARROW = 10;
 const CLEAR = 10;          // how far a route stays off a card it is passing
 
-function rectOf(c) { return { x: place(c.x), y: place(c.y), w: c._w || 0, h: c._h || 0 }; }
+function rectOf(c) { return { x: place(c.x), y: place(c.y), w: place(c._w), h: place(c._h) }; }
 
 /* Every card near a run, without asking every card on the board.
  *
@@ -2865,8 +2871,9 @@ function latticePath(p, q, rects, ownRects) {
 }
 
 /** Waypoints to an SVG path: right angles, with just enough radius that a corner is not a notch. */
-function wirePath(pts) {
-  if (!pts || pts.length < 2) return '';
+function wirePath(points) {
+  if (!points || points.length < 2) return '';
+  const pts = points.map(p => ({ x: place(p.x), y: place(p.y) }));
   const r = 8;
   let d = `M ${pts[0].x} ${pts[0].y}`;
   for (let i = 1; i < pts.length - 1; i++) {
@@ -2882,8 +2889,9 @@ function wirePath(pts) {
   return d + ` L ${last.x} ${last.y}`;
 }
 
-function head(q) {
-  const a = { e: Math.PI, w: 0, s: -Math.PI / 2, n: Math.PI / 2 }[q.dir] ?? 0;
+function head(end) {
+  const q = { x: place(end.x), y: place(end.y) };
+  const a = { e: Math.PI, w: 0, s: -Math.PI / 2, n: Math.PI / 2 }[end.dir] ?? 0;
   const s = 8, spread = 0.42;
   const p1 = [q.x + s * Math.cos(a - spread), q.y + s * Math.sin(a - spread)];
   const p2 = [q.x + s * Math.cos(a + spread), q.y + s * Math.sin(a + spread)];
@@ -3039,7 +3047,7 @@ function renderArrows(preview) {
       const mid = pts[Math.floor(pts.length / 2)];
       route.html = `<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${attrEsc(a.id)}"/>`
                  + `<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${attrEsc(a.id)}"/>`
-                 + (a.label ? `<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>` : '');
+                 + (a.label ? `<text class="wirelabel" x="${place(mid.x)}" y="${place(mid.y) - 6}">${esc(a.label)}</text>` : '');
       route.on = on; route.label = a.label;
     }
     seen.add(a.id);

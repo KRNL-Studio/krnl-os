@@ -187,6 +187,8 @@ test('a place or size that is not a number is refused in a change, a snapshot an
     { type: 'resizeCard', cardId: 'c1', width: { mode: 'fixed', value: markup } },
     { type: 'resizeCard', cardId: 'c1', height: [320] },
     { type: 'createCard', card: card({ x: 1e8 }) },
+    { type: 'moveCard', cardId: 'c1', x: 10_000_001, y: 0 },
+    { type: 'createCard', parentId: 'c1', card: card({ id: 'n1', _w: 'x', _h: markup }) },
     { type: 'setFrame', frameId: 'f1', frame: { name: 'F', x: { v: 1 } } },
   ];
   for (const op of refused) {
@@ -200,6 +202,8 @@ test('a place or size that is not a number is refused in a change, a snapshot an
   const allowed = [
     { type: 'addComponent', cardId: 'c1', component: widget(260) },
     { type: 'moveCard', cardId: 'c1', x: -40.5, y: null },
+    { type: 'moveCard', cardId: 'c1', x: 10_000_000, y: -10_000_000 },
+    { type: 'createCard', parentId: 'c1', card: card({ id: 'n2', _w: 320, _h: 96 }) },
     { type: 'resizeCard', cardId: 'c1', width: { mode: 'hug' }, height: { mode: 'fixed', value: 120 } },
     { type: 'patchComponent', cardId: 'c1', cmpId: 'k1', patch: { text: 'Bold', marks: { h: 'k3x9a', r: [[0, 4, 'b']] } } },
   ];

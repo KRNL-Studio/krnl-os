@@ -862,4 +862,14 @@ test('the type a stored file is sent as', () => {
   expect(servedAs('image/webp \t; x')).toEqual({ type: 'image/webp', inline: true });
   expect(servedAs('Video/MP4; codecs="avc1"')).toEqual({ type: 'video/mp4', inline: false });
   expect(servedAs('audio/flac')).toEqual({ type: 'audio/flac', inline: false });
+  // Every type sent as itself: pictures shown in place, sounds and videos to play.
+  for (const type of ['image/png', 'image/jpeg', 'image/gif', 'image/webp']) expect(servedAs(type)).toEqual({ type, inline: true });
+  for (const type of [
+    'image/avif', 'image/bmp', 'video/mp4', 'video/webm', 'video/ogg', 'video/quicktime', 'video/x-m4v', 'video/3gpp',
+    'video/x-matroska', 'audio/mpeg', 'audio/mp3', 'audio/mp4', 'audio/x-m4a', 'audio/aac', 'audio/wav',
+    'audio/x-wav', 'audio/wave', 'audio/ogg', 'audio/webm', 'audio/flac', 'audio/x-flac', 'audio/aiff',
+    'audio/x-aiff',
+  ]) {
+    expect(servedAs(type)).toEqual({ type, inline: false });
+  }
 });

@@ -408,6 +408,37 @@ fn the_type_a_stored_file_is_sent_as() {
     assert_eq!(storage::served_as("image/webp \t; x"), ("image/webp", true));
     assert_eq!(storage::served_as("Video/MP4; codecs=\"avc1\""), ("video/mp4", false));
     assert_eq!(storage::served_as("audio/flac"), ("audio/flac", false));
+    // Every type sent as itself: pictures shown in place, sounds and videos to play.
+    for kind in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+        assert_eq!(storage::served_as(kind), (kind, true));
+    }
+    for kind in [
+        "image/avif",
+        "image/bmp",
+        "video/mp4",
+        "video/webm",
+        "video/ogg",
+        "video/quicktime",
+        "video/x-m4v",
+        "video/3gpp",
+        "video/x-matroska",
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/mp4",
+        "audio/x-m4a",
+        "audio/aac",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/wave",
+        "audio/ogg",
+        "audio/webm",
+        "audio/flac",
+        "audio/x-flac",
+        "audio/aiff",
+        "audio/x-aiff",
+    ] {
+        assert_eq!(storage::served_as(kind), (kind, false));
+    }
 }
 
 // TS: files-r2.test.ts:397

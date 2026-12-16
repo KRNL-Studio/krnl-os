@@ -21,26 +21,6 @@ export const ORPHAN_AFTER_MS = 24 * 60 * 60_000;
 export const LINK_WINDOW_MS = 5 * 60_000;
 const linkExpiry = () => Math.ceil((Date.now() + DOWNLOAD_TTL_MS) / LINK_WINDOW_MS) * LINK_WINDOW_MS;
 const privateHeaders = { 'cache-control': 'private, no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' };
-/* A stored file is someone's bytes, under whatever type they gave it, on the app's own origin. Only a
-   picture, a sound or a video, which the UI shows or plays in place, is sent under its own type. Every
-   other file, whatever its type (HTML, SVG, XML, JavaScript, CSS, JSON, PDF or anything unknown), is sent
-   as plain bytes to save. So no page can load a stored file as a script or a style sheet, and a browser
-   never shows one as a page. The type the uploader gave stays in the file's metadata, for the UI.
-   krnl-api's storage.rs sends the same. */
-const PICTURES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
-const SENT_AS_THEMSELVES = new Set([
-  ...PICTURES, 'image/avif', 'image/bmp',
-  'video/mp4', 'video/webm', 'video/ogg', 'video/quicktime',
-  'audio/mpeg', 'audio/mp4', 'audio/x-m4a', 'audio/aac', 'audio/wav', 'audio/x-wav', 'audio/wave', 'audio/ogg', 'audio/webm', 'audio/flac',
-]);
-/** How a stored file is sent: under its own type (parameters dropped) or as bytes, and whether a browser shows it in place. */
-export function servedAs(stored: unknown): { type: string; inline: boolean } {
-  const bare = (/^[A-Za-z0-9!#$&^_.+/-]*/.exec(typeof stored === 'string' ? stored : '')?.[0] ?? '').toLowerCase();
-  if (!SENT_AS_THEMSELVES.has(bare)) return { type: 'application/octet-stream', inline: false };
-  return { type: bare, inline: PICTURES.includes(bare) };
-}
-/** The policy every stored file is served with: an opaque origin, and nothing it may load or run. */
-export const STORED_FILE_CSP = "sandbox; default-src 'none'; frame-ancestors 'none'";
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...privateHeaders, 'content-type': 'application/json' } });
 const digest = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
 const constantEqual = (a: string, b: string) => { const x = Buffer.from(a); const y = Buffer.from(b); return x.length === y.length && timingSafeEqual(x, y); };
@@ -400,3 +380,25 @@ export async function handleAttachment(req: Request, deps: AttachmentDeps): Prom
     return json(result);
   } catch (e) { return fileError(e); }
 }
+
+/* A stored file is someone's bytes, under whatever type they gave it, on the app's own origin. Only a
+   picture, a sound or a video, which the UI shows or plays in place, is sent under its own type. Every
+   other file, whatever its type (HTML, SVG, XML, JavaScript, CSS, JSON, PDF or anything unknown), is sent
+   as plain bytes to save. So no page can load a stored file as a script or a style sheet, and a browser
+   never shows one as a page. The type the uploader gave stays in the file's metadata, for the UI.
+   krnl-api's storage.rs sends the same. */
+const PICTURES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+const SENT_AS_THEMSELVES = new Set([
+  ...PICTURES, 'image/avif', 'image/bmp',
+  'video/mp4', 'video/webm', 'video/ogg', 'video/quicktime', 'video/x-m4v', 'video/3gpp', 'video/x-matroska',
+  'audio/mpeg', 'audio/mp3', 'audio/mp4', 'audio/x-m4a', 'audio/aac', 'audio/wav', 'audio/x-wav', 'audio/wave', 'audio/ogg', 'audio/webm',
+  'audio/flac', 'audio/x-flac', 'audio/aiff', 'audio/x-aiff',
+]);
+/** How a stored file is sent: under its own type (parameters dropped) or as bytes, and whether a browser shows it in place. */
+export function servedAs(stored: unknown): { type: string; inline: boolean } {
+  const bare = (/^[A-Za-z0-9!#$&^_.+/-]*/.exec(typeof stored === 'string' ? stored : '')?.[0] ?? '').toLowerCase();
+  if (!SENT_AS_THEMSELVES.has(bare)) return { type: 'application/octet-stream', inline: false };
+  return { type: bare, inline: PICTURES.includes(bare) };
+}
+/** The policy every stored file is served with: an opaque origin, and nothing it may load or run. */
+export const STORED_FILE_CSP = "sandbox; default-src 'none'; frame-ancestors 'none'";

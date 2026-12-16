@@ -28,6 +28,7 @@ export default [
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('good-before-bad-place'), { ...noop('bad-height'), op: '{"type":"patchComponent","cardId":"c1","cmpId":"w1","patch":{"height":"300"}}' }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-place-inverse'), inv: '{"type":"resizeCard","cardId":"c1","width":{"mode":"fixed","value":[1]}}' }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-place-far'), op: '{"type":"moveCard","cardId":"c1","x":100000000,"y":0}' }] })),
+  m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('bad-measured'), op: '{"type":"createCard","parentId":"c1","card":{"id":"n1","_w":"x","_h":1}}' }] })),
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [{ ...noop('number-place'), op: '{"type":"moveCard","cardId":"c1","x":-40.5,"y":null}' }] })),
   // Raw JSONB lookup refuses NUL hids. Also covers retry and rollback after a valid staged op.
   m('boards:appendOps', (s) => ({ boardId: s.boardsPlan, ops: [noop('o\0ne'), noop('o\0ne')] })),

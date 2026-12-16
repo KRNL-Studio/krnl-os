@@ -161,7 +161,11 @@ const SENT_AS_THEMSELVES: &[&str] = &[
     "video/webm",
     "video/ogg",
     "video/quicktime",
+    "video/x-m4v",
+    "video/3gpp",
+    "video/x-matroska",
     "audio/mpeg",
+    "audio/mp3",
     "audio/mp4",
     "audio/x-m4a",
     "audio/aac",
@@ -171,6 +175,9 @@ const SENT_AS_THEMSELVES: &[&str] = &[
     "audio/ogg",
     "audio/webm",
     "audio/flac",
+    "audio/x-flac",
+    "audio/aiff",
+    "audio/x-aiff",
 ];
 /// How a stored file is sent: under its own type (parameters dropped) or as bytes, and whether a browser
 /// shows it in place.

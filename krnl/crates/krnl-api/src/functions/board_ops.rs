@@ -909,15 +909,12 @@ pub(crate) fn board_text(snapshot: &str, operations: &[String]) -> AppResult<Str
 
 // TS: hub/convex/lib/boardOps.ts (placesAreNumbers). Places and sizes go into the canvas's markup as
 // numbers. The canvas forces them to numbers when a board opens (safePlaces in public/canvas/app.js);
-// the server refuses a board or change that holds any other value, on the same keys: x, y, w and h
-// anywhere but inside a text field's marks, and width and height, either a number or an object whose
-// `value` is one. A missing place (null) is allowed.
+// the server refuses a board or change that holds any other value, on the same keys: x, y, w, h and a
+// card's measured _w and _h anywhere but inside a text field's marks, and width and height, either a
+// number or an object whose `value` is one. A missing place (null) is allowed.
 pub const MAX_PLACE: f64 = 10_000_000.0;
 pub const BAD_PLACE_OP: &str = "That change has a place or size that is not a number";
 pub const BAD_PLACE_BOARD: &str = "That board has a place or size that is not a number";
-fn missing(v: &Node) -> bool {
-    matches!(v, Node::Undefined | Node::Scalar(Value::Null))
-}
 fn is_place(v: &Node) -> bool {
     matches!(v, Node::Scalar(Value::Number(n)) if n.as_f64().is_some_and(|n| n.is_finite() && n.abs() <= MAX_PLACE))
 }
@@ -931,14 +928,14 @@ pub(crate) fn places_are_numbers(root: &Node) -> bool {
                 for (k, v) in fields {
                     match k.as_str() {
                         "marks" => {}
-                        "x" | "y" | "w" | "h" => {
-                            if !missing(v) && !is_place(v) {
+                        "x" | "y" | "w" | "h" | "_w" | "_h" => {
+                            if !nullish(v) && !is_place(v) {
                                 return false;
                             }
                         }
                         "width" | "height" => {
                             let value = if v.obj() { v.get("value") } else { v };
-                            if !missing(value) && !is_place(value) {
+                            if !nullish(value) && !is_place(value) {
                                 return false;
                             }
                         }
