@@ -665,7 +665,7 @@ function Loaded({
                             onRemove={(f) => removeFile({ issueId: issue._id, storageId: f.storageId })}
                             canRemove={(f) => canComment && mayRemoveFile(f)}
                             label={`More actions: ${author?.name ?? 'comment'}, ${formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}`}
-                            className="-my-1 ml-auto self-center opacity-0 group-hover/comment:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100 max-md:opacity-100"
+                            className="-my-1 ml-auto self-center opacity-0 group-hover/comment:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100 max-md:-my-3 max-md:opacity-100"
                           />
                         </div>
                         {/* A comment of files alone has no words to show. */}

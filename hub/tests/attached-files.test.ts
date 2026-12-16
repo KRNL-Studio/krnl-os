@@ -16,6 +16,7 @@ vi.mock('../src/backend/react', () => ({
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 const { AttachedFiles, SentFilesMenu } = await import('../src/attachments/AttachUI');
+const { useRemoveFiles } = await import('../src/attachments/useRemoveFiles');
 
 const picture = { storageId: 's1' as never, name: 'launch-board.png', size: 2048, contentType: 'image/png' };
 const notes = { storageId: 's2' as never, name: 'launch-notes.txt', size: 13, contentType: 'text/plain' };
@@ -81,8 +82,45 @@ describe('SentFilesMenu', () => {
     const item = [...document.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent === 'Remove launch-notes.txt');
     expect(item).toBeDefined();
     await act(async () => (item as HTMLElement).click());
-    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Remove launch-notes.txt?');
+    const dialog = document.querySelector('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain('Remove launch-notes.txt?');
     expect(onRemove).not.toHaveBeenCalled();
+    const confirm = [...dialog.querySelectorAll('button')].find((b) => b.textContent === 'Remove file')!;
+    await act(async () => confirm.click());
+    expect(onRemove).toHaveBeenCalledWith(notes);
+  });
+});
+
+describe('useRemoveFiles', () => {
+  type Spec = { label: string; items?: Spec[] };
+  const itemsFor = async (...args: Parameters<typeof useRemoveFiles<typeof notes>>) => {
+    let seen: Spec[] = [];
+    const Probe = () => {
+      const strip = (items: Spec[]): Spec[] => items.map((i) => (i.items ? { label: i.label, items: strip(i.items) } : { label: i.label }));
+      seen = strip(useRemoveFiles(...args).items as Spec[]);
+      return null;
+    };
+    await render(h(Probe));
+    return seen;
+  };
+  const onRemove = async () => null;
+
+  test('offers nothing without a way to remove', async () => {
+    expect(await itemsFor([picture, notes], undefined)).toEqual([]);
+  });
+
+  test('one file is one item named for it, several are a submenu', async () => {
+    expect(await itemsFor([notes], onRemove)).toEqual([{ label: 'Remove launch-notes.txt' }]);
+    expect(await itemsFor([picture, notes], onRemove)).toEqual([
+      { label: 'Remove a file', items: [{ label: 'launch-board.png' }, { label: 'launch-notes.txt' }] },
+    ]);
+  });
+
+  test('leaves out files still sending and files the reader may not remove', async () => {
+    expect(await itemsFor([{ ...picture, sending: true }, notes], onRemove)).toEqual([{ label: 'Remove launch-notes.txt' }]);
+    expect(await itemsFor([picture, notes], onRemove, (f) => f.name === 'launch-board.png')).toEqual([
+      { label: 'Remove launch-board.png' },
+    ]);
   });
 });
 

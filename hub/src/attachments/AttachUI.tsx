@@ -179,14 +179,15 @@ function Picture({ file, onOpen }: { file: AttachedFile; onOpen: () => void }) {
       className="flex h-auto w-full items-center justify-center overflow-hidden rounded-none bg-muted p-0 hover:bg-muted"
       aria-label={`Open ${file.name}`}
     >
-      {shown ? (
+      {/* A picture on its way is an empty frame: the row under it says "Sending…". */}
+      {file.sending ? (
+        <span className="block h-24 w-full" />
+      ) : shown ? (
         <img src={shown.url} alt={file.name} loading="lazy" className="block max-h-60 max-w-full object-contain" />
-      ) : shown === undefined && !file.sending ? (
+      ) : shown === undefined ? (
         <Skeleton className="h-24 w-full rounded-none" />
       ) : (
-        <span className="flex h-24 items-center justify-center px-2 text-xs text-subtle-foreground">
-          {file.sending ? 'Sending…' : 'Unavailable'}
-        </span>
+        <span className="flex h-24 items-center justify-center px-2 text-xs text-subtle-foreground">Unavailable</span>
       )}
     </Button>
   );
