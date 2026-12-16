@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { Toaster } from '@/components/ui/sonner';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { TOAST_CLEAR, TOAST_EDGE, toastBottom } from './toastRoom';
+import { corner, TOAST_CLEAR, TOAST_CLEAR_PHONE, TOAST_EDGE, TOAST_EDGE_PHONE, TOAST_GAP, toastBottom, type Place } from './toastRoom';
 
 /** Sonner's live region, which is always there; its toasts slide in and out over 0.4s. */
 const region = () => document.querySelector('section[aria-live][data-react-aria-top-layer]') ?? document.body;
@@ -11,18 +11,32 @@ const liveToasts = (within: Element) => [
 /** Sonner's gap between toasts, of which a collapsed stack shows a strip per toast behind the front one. */
 const STACK_GAP = 14;
 
+/** How much of the layout viewport's foot the on-screen keyboard covers, in CSS px. */
+function keyboard(): number {
+  const v = window.visualViewport;
+  return v ? Math.max(0, Math.round(window.innerHeight - v.offsetTop - v.height)) : 0;
+}
+
+/** Where the toasts sit on a phone: the column they take (full width less 16 a side, or 360 centred on a wider
+ *  phone), and 16 px above the keyboard when it is up. */
+function phonePlace(toasts: HTMLElement[]): Place {
+  const boxes = toasts.map((t) => t.getBoundingClientRect()).filter((r) => r.width > 0);
+  const left = boxes.length ? Math.min(...boxes.map((r) => r.left)) : TOAST_EDGE_PHONE;
+  const right = boxes.length ? Math.max(...boxes.map((r) => r.right)) : window.innerWidth - TOAST_EDGE_PHONE;
+  return { left, right, edge: TOAST_EDGE_PHONE + keyboard() };
+}
+
 /**
- * Toasts sit bottom right on a computer, risen above any box marked `data-toast-clear` they would cover, such as a
- * composer with Send at its right end or a dialog's footer (src/shell/toastRoom.ts): `--toast-bottom` says how high.
- * On a phone a dialog is a bottom sheet with its main button at the bottom, so toasts go to the top there, and
- * `--toast-room` says how far down they reach: an open dialog or full-height sheet keeps below it (src/mobile.css), so
- * no toast covers a button in it (KOB-118).
+ * Toasts sit bottom right on a computer and bottom centre on a phone (spec 3.17), risen above any box marked
+ * `data-toast-clear` they would cover, such as a composer with Send at its right end or a dialog's footer
+ * (src/shell/toastRoom.ts): `--toast-bottom` says how high. On a phone a dialog is a bottom sheet with its main button
+ * at the bottom, so toasts rise above the whole sheet (and above any other sheet), and `--toast-room` keeps a tall sheet
+ * low enough to leave them room at the top (src/mobile.css): no toast covers a button in it (KOB-118).
  */
 export function AppToaster() {
   const phone = useIsMobile();
   useEffect(() => {
     const root = document.documentElement;
-    if (phone) return;
     const within = region();
     let frame = 0;
     const watched = new Set<Element>();
@@ -30,6 +44,10 @@ export function AppToaster() {
     // While a toast shows, a box can arrive under it or move without changing size (a page opening, a row added
     // above a composer), so the page itself is watched then.
     const page = new MutationObserver(() => later());
+    const clearAll = () => {
+      root.style.removeProperty('--toast-bottom');
+      root.style.removeProperty('--toast-room');
+    };
     const forget = () => {
       for (const box of watched) resized?.unobserve(box);
       watched.clear();
@@ -37,7 +55,7 @@ export function AppToaster() {
     };
     const place = () => {
       if (!within.querySelector('[data-sonner-toast]')) {
-        root.style.removeProperty('--toast-bottom');
+        clearAll();
         forget();
         return;
       }
@@ -47,7 +65,7 @@ export function AppToaster() {
       page.observe(document.body, { childList: true, subtree: true });
       // A collapsed stack shows the front toast and a strip of up to two behind it.
       const band = Math.max(...toasts.map((t) => t.offsetHeight)) + STACK_GAP * (Math.min(toasts.length, 3) - 1);
-      const boxes = [...document.querySelectorAll(TOAST_CLEAR)];
+      const boxes = [...document.querySelectorAll(phone ? TOAST_CLEAR_PHONE : TOAST_CLEAR)];
       for (const box of watched) {
         if (boxes.includes(box)) continue;
         watched.delete(box);
@@ -58,13 +76,18 @@ export function AppToaster() {
         watched.add(box);
         resized?.observe(box);
       }
+      const where = phone ? phonePlace(toasts) : corner(window.innerWidth);
       const bottom = toastBottom(
         { width: window.innerWidth, height: window.innerHeight },
         boxes.map((b) => b.getBoundingClientRect()),
         band,
+        where,
       );
-      if (bottom === TOAST_EDGE) root.style.removeProperty('--toast-bottom');
+      if (bottom === (phone ? TOAST_EDGE_PHONE : TOAST_EDGE)) root.style.removeProperty('--toast-bottom');
       else root.style.setProperty('--toast-bottom', `${Math.ceil(bottom)}px`);
+      // A phone's dialog or sheet starts below the toasts' band, so rising above it leaves them on the screen.
+      if (phone) root.style.setProperty('--toast-room', `${Math.ceil(band + TOAST_EDGE_PHONE + TOAST_GAP)}px`);
+      else root.style.removeProperty('--toast-room');
     };
     const later = () => {
       cancelAnimationFrame(frame);
@@ -73,9 +96,11 @@ export function AppToaster() {
     // A new toast is placed before it is painted: a mutation is handled before the next frame.
     const watch = new MutationObserver(place);
     watch.observe(within, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-removed'] });
-    // The box moves under a toast that is already showing as the page scrolls or the window changes size.
+    // The box moves under a toast that is already showing as the page scrolls, the window changes size or the
+    // keyboard comes up.
     window.addEventListener('scroll', later, { capture: true, passive: true });
     window.addEventListener('resize', later);
+    window.visualViewport?.addEventListener('resize', later);
     place();
     return () => {
       watch.disconnect();
@@ -83,47 +108,20 @@ export function AppToaster() {
       resized?.disconnect();
       window.removeEventListener('scroll', later, { capture: true });
       window.removeEventListener('resize', later);
+      window.visualViewport?.removeEventListener('resize', later);
       cancelAnimationFrame(frame);
-      root.style.removeProperty('--toast-bottom');
+      clearAll();
     };
   }, [phone]);
-  useEffect(() => {
-    const root = document.documentElement;
-    if (!phone) {
-      root.style.removeProperty('--toast-room');
-      return;
-    }
-    const within = region();
-    let frame = 0;
-    let settle = 0;
-    const read = () => {
-      const bottom = Math.max(0, ...liveToasts(within).map((t) => t.getBoundingClientRect().bottom));
-      root.style.setProperty('--toast-room', `${Math.ceil(bottom)}px`);
-    };
-    // Each change is measured at once and again when the slide has ended.
-    const measure = () => {
-      cancelAnimationFrame(frame);
-      clearTimeout(settle);
-      frame = requestAnimationFrame(read);
-      settle = window.setTimeout(read, 450);
-    };
-    const watch = new MutationObserver(measure);
-    watch.observe(within, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['data-mounted', 'data-removed', 'data-expanded'],
-    });
-    measure();
-    return () => {
-      watch.disconnect();
-      cancelAnimationFrame(frame);
-      clearTimeout(settle);
-      root.style.removeProperty('--toast-room');
-    };
-  }, [phone]);
+  // Sonner reads `offset` from 600 px up and `mobileOffset` below; both are this app's phone below 768. On a phone the
+  // toasts keep 16 px above the safe area, unless they have risen higher than that.
+  const phoneBottom = `max(var(--toast-bottom, ${TOAST_EDGE_PHONE}px), calc(${TOAST_EDGE_PHONE}px + env(safe-area-inset-bottom)))`;
   return phone ? (
-    <Toaster position="top-center" />
+    <Toaster
+      position="bottom-center"
+      offset={{ bottom: phoneBottom }}
+      mobileOffset={{ bottom: phoneBottom, left: TOAST_EDGE_PHONE, right: TOAST_EDGE_PHONE }}
+    />
   ) : (
     <Toaster position="bottom-right" offset={{ bottom: `var(--toast-bottom, ${TOAST_EDGE}px)` }} />
   );

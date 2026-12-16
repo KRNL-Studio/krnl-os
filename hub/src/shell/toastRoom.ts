@@ -1,13 +1,21 @@
 /**
- * Where toasts sit on a computer (docs/design/kernel-ui-spec.md 3.17): bottom right, 16 px from the panel edge, so
- * 24 px from the window's. A box a person is about to act in, such as a composer with Send at its right end, carries
- * `data-toast-clear`, and toasts rise above it whenever they would cover it. No toast covers a primary action.
+ * Where toasts sit (docs/design/kernel-ui-spec.md 3.17). On a computer: bottom right, 16 px from the panel edge, so
+ * 24 px from the window's. On a phone: bottom centre, 16 px above the safe area (and the keyboard). A box a person is
+ * about to act in, such as a composer with Send at its right end or a dialog's footer, carries `data-toast-clear`,
+ * and toasts rise above it whenever they would cover it. On a phone a dialog is a bottom sheet, so toasts rise above
+ * the whole sheet, and above any other sheet. No toast covers a primary action.
  */
 
 /** The marker on a box toasts keep clear of. */
 export const TOAST_CLEAR = '[data-toast-clear]';
-/** The toasts' distance from the window's right and bottom edges, in CSS px: the panel's 8 px inset plus 16. */
+/** What toasts keep clear of on a phone: the marked boxes, and an open dialog, sheet or menu sheet, which all rise
+ *  from the bottom or fill the screen there. */
+export const TOAST_CLEAR_PHONE = `${TOAST_CLEAR}, [data-slot='dialog-content'], [data-slot='sheet-content'], [data-slot='menu-sheet']`;
+/** The toasts' distance from the window's right and bottom edges on a computer, in CSS px: the panel's 8 px inset
+ *  plus 16. */
 export const TOAST_EDGE = 24;
+/** The toasts' distance from the bottom of the screen on a phone, above the safe area, in CSS px. */
+export const TOAST_EDGE_PHONE = 16;
 /** Sonner's `--width` (src/components/ui/sonner.tsx). */
 export const TOAST_WIDTH = 360;
 /** The space left between a risen toast and the box it clears. */
@@ -15,19 +23,24 @@ export const TOAST_GAP = 8;
 
 export type Box = { top: number; bottom: number; left: number; right: number };
 
+/** The column the toasts take, and how far above the window's bottom edge they sit when nothing is in the way. */
+export type Place = { left: number; right: number; edge: number };
+
+/** Bottom right on a computer. */
+export const corner = (width: number): Place => ({ left: width - TOAST_EDGE - TOAST_WIDTH, right: width - TOAST_EDGE, edge: TOAST_EDGE });
+
 /**
  * How far above the window's bottom edge the toasts' bottom goes, in CSS px. `band` is how tall the toasts are.
  * The toasts rise above every box marked to keep clear that they would overlap, and then above any box that rising
  * brought them onto; they never rise past the top of the window.
  */
-export function toastBottom(view: { width: number; height: number }, clear: Box[], band: number): number {
-  const left = view.width - TOAST_EDGE - TOAST_WIDTH;
-  const right = view.width - TOAST_EDGE;
+export function toastBottom(view: { width: number; height: number }, clear: Box[], band: number, place: Place = corner(view.width)): number {
+  const { left, right, edge } = place;
   const inColumn = clear.filter(
     (b) =>
       b.bottom > b.top && b.right > b.left && b.right > left && b.left < right && b.bottom > 0 && b.top < view.height,
   );
-  let bottom = TOAST_EDGE;
+  let bottom = edge;
   // Each pass that moves lifts the toasts above one more box, so there are at most as many passes as boxes.
   for (let pass = 0, moved = true; moved && pass <= inColumn.length; pass++) {
     moved = false;
@@ -39,5 +52,5 @@ export function toastBottom(view: { width: number; height: number }, clear: Box[
       }
     }
   }
-  return Math.max(TOAST_EDGE, Math.min(bottom, view.height - band - TOAST_EDGE));
+  return Math.max(edge, Math.min(bottom, view.height - band - edge));
 }

@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { toast } from 'sonner';
 import { AppToaster } from '../src/shell/AppToaster';
 import { ThemeProvider } from '../src/lib/theme';
-import { TOAST_EDGE, toastBottom, type Box } from '../src/shell/toastRoom';
+import { TOAST_EDGE, TOAST_EDGE_PHONE, toastBottom, type Box } from '../src/shell/toastRoom';
 
 const box = (top: number, bottom: number, left: number, right: number): Box => ({ top, bottom, left, right });
 
@@ -119,6 +119,97 @@ describe('AppToaster on a computer', () => {
       expect(document.querySelector('[data-sonner-toast]')).toBeNull();
     });
     expect(lift()).toBe('');
+  });
+});
+
+// On a phone toasts sat top centre, half off the screen and over the back arrow and the title, so Undo was hard to hit.
+// Spec 3.17: bottom centre, 16 px above the safe area, and above the composer.
+describe('toastBottom on a phone', () => {
+  const view = { width: 390, height: 844 };
+  const column = { left: 16, right: 374, edge: TOAST_EDGE_PHONE };
+
+  test('sits 16 px up when nothing is in the way', () => {
+    expect(toastBottom(view, [], 52, column)).toBe(TOAST_EDGE_PHONE);
+  });
+
+  test('rises above the composer across the foot of the screen', () => {
+    expect(toastBottom(view, [box(780, 824, 0, 390)], 52, column)).toBe(844 - 780 + 8);
+  });
+
+  test('keeps above the keyboard', () => {
+    expect(toastBottom(view, [], 52, { ...column, edge: TOAST_EDGE_PHONE + 300 })).toBe(316);
+  });
+});
+
+describe('AppToaster on a phone', () => {
+  let host: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+
+  beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+    vi.spyOn(window, 'matchMedia').mockImplementation(
+      (query: string) =>
+        ({ matches: true, media: query, addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList,
+    );
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(52);
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => void toast.dismiss());
+    act(() => root.unmount());
+    host.remove();
+    document.body.innerHTML = '';
+    document.documentElement.style.removeProperty('--toast-bottom');
+    document.documentElement.style.removeProperty('--toast-room');
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const shown = async (text: string) =>
+    vi.waitFor(async () => {
+      await act(async () => {});
+      expect(document.querySelector('[data-sonner-toast]')?.textContent).toContain(text);
+    });
+  const style = (name: string) => document.documentElement.style.getPropertyValue(name);
+  const boxAt = (attrs: Record<string, string>, y: number, height: number) => {
+    const el = document.createElement('div');
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    el.getBoundingClientRect = () => DOMRect.fromRect({ x: 0, y, width: 390, height });
+    document.body.append(el);
+    return el;
+  };
+
+  test('toasts sit at the bottom centre, above the safe area, not over the header', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    toast.success('Page archived');
+    await shown('Page archived');
+    const list = document.querySelector<HTMLElement>('[data-sonner-toaster]');
+    expect(list?.getAttribute('data-y-position')).toBe('bottom');
+    expect(list?.getAttribute('data-x-position')).toBe('center');
+    expect(list?.style.getPropertyValue('--mobile-offset-bottom')).toContain('env(safe-area-inset-bottom)');
+    expect(style('--toast-bottom')).toBe('');
+  });
+
+  test('they rise above the composer', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    boxAt({ 'data-toast-clear': '' }, 780, 44);
+    toast('Message sent');
+    await shown('Message sent');
+    expect(style('--toast-bottom')).toBe('72px');
+  });
+
+  test('they rise above a dialog, which is a bottom sheet, and the sheet leaves them room at the top', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    boxAt({ 'data-slot': 'dialog-content' }, 500, 344);
+    toast.error('Name the agent');
+    await shown('Name the agent');
+    expect(style('--toast-bottom')).toBe(`${844 - 500 + 8}px`);
+    expect(style('--toast-room')).toBe('76px');
   });
 });
 
