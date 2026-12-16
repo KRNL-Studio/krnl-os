@@ -170,10 +170,9 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
 RELEASE_ENVIRONMENTS = {"TAURI_SIGNING_": "release", "APPLE_": "release", "KRNL_RELEASES_TOKEN": "release",
                         "FLY_API_TOKEN": "krnl-cloud-core"}
 RELEASE_RUNNER = ["self-hosted", "linux", "x64", "krnl-release"]
-# Jobs that sign on a runner that also builds. Only ever shorter: the apple job leaves once the Mac
+# Jobs that sign on a runner other jobs also use. Only ever shorter: the apple job leaves once the Mac
 # signing runner of docs/release-runbook.md exists.
 SHARED_SIGNING_RUNNERS = {("krnl-release", "apple")}
-BUILD_COMMAND = re.compile(r"(^|[\s;&|(])(npm|npx|cargo|rustup|node)\s")
 
 
 def all_jobs():
@@ -187,8 +186,21 @@ def labels(job):
     return tuple(runner) if isinstance(runner, list) else (runner,)
 
 
+def texts(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from texts(key)
+            yield from texts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from texts(item)
+    elif isinstance(value, str):
+        yield value
+
+
 def secrets_named(job):
-    return {name.upper() for name in re.findall(r"secrets\.([A-Za-z_]\w*)", json.dumps(job), re.IGNORECASE)}
+    return {name.upper() for text in texts(job)
+            for name in re.findall(r"secrets\s*\.\s*([A-Za-z_]\w*)", text, re.IGNORECASE)}
 
 
 class ReleaseSecretTests(unittest.TestCase):
@@ -216,22 +228,16 @@ class ReleaseSecretTests(unittest.TestCase):
         on_release = {(workflow, job_id) for workflow, job_id, job in all_jobs() if job.get("runs-on") == RELEASE_RUNNER}
         self.assertEqual(on_release, {(w, j) for w in (DESKTOP, RUNNER) for j in ("releases-token", "sign", "publish")})
 
-    def test_the_mac_signing_job_shares_its_runner_with_no_build(self):
-        # Every label set a job that signs with the Developer ID runs on, against every job that builds.
+    def test_the_mac_signing_job_shares_its_runner_with_no_other_job(self):
+        # Every label set a job that signs with the Developer ID runs on, against every other job.
         signing = {(workflow, job_id): labels(job) for workflow, job_id, job in all_jobs()
                    if any(name.startswith("APPLE_") for name in secrets_named(job))}
         self.assertIn((DESKTOP, "apple"), signing)
-        shared = set()
-        for workflow, job_id, job in all_jobs():
-            commands = "\n".join(step.get("run", "") for step in job.get("steps", []))
-            if not BUILD_COMMAND.search(commands):
-                continue
-            for signer, signer_labels in signing.items():
-                if labels(job) == signer_labels and (workflow, job_id) != signer:
-                    shared.add(signer)
+        shared = {signer for workflow, job_id, job in all_jobs() for signer, signer_labels in signing.items()
+                  if labels(job) == signer_labels and (workflow, job_id) != signer}
         self.assertEqual(shared, SHARED_SIGNING_RUNNERS,
-                         "a signing job shares its runner with a build: give it a runner of its own, or, once it "
-                         "has one, remove it from SHARED_SIGNING_RUNNERS")
+                         "a signing job shares its runner with another job: give it a runner of its own, or, "
+                         "once it has one, remove it from SHARED_SIGNING_RUNNERS")
 
 
 class WorkflowScopeTests(unittest.TestCase):

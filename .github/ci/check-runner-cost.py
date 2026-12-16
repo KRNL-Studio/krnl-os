@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Fail closed when a workflow can use a runner outside the CI cost policy."""
 
-import json
 import re
 import sys
 from pathlib import Path
@@ -9,46 +8,75 @@ from pathlib import Path
 import yaml
 
 LINUX_LABELS = {"krnl-2204", "krnl-2404", "krnl-2604", "krnl-linux"}
-# The Linux guest that holds release secrets. Its gate (runner/job-gate.sh) takes only a release tag's
-# push and a manual run on main. Only the release workflows' own jobs may name it, never through a
-# matrix, and each with an `if:` that no pull request can meet.
+# The Linux guest that holds release secrets. Only the release workflows' own jobs may name it, never
+# through a matrix, and each with an `if:` that no pull request can meet. This policy stops such a job
+# merging; at run time the guest's gate (runner/job-gate.sh) takes only a release tag's push and a manual
+# run on main, and the release environment's rules and approval stand between a run and the secrets.
 RELEASE_LABEL = "krnl-release"
 RELEASE_RUNNER = ["self-hosted", "linux", "x64", RELEASE_LABEL]
 MAC_RUNNER = ["self-hosted", "macOS", "ARM64", "krnl-mac"]
-# Secrets that sign or publish a release, and where a job that names one must run. Each is kept in a
-# GitHub environment whose rules let only the owner's refs in and need the owner's approval
-# (docs/release-runbook.md). Names are matched without regard to case, as GitHub does.
-RELEASE_SECRETS = re.compile(r"TAURI_SIGNING_\w*|KRNL_RELEASES_TOKEN")
-APPLE_SECRETS = re.compile(r"APPLE_\w*")
+# Secrets that sign or publish a release, by prefix, and the GitHub environment a job that names one
+# must use. Each is kept in that environment, whose rules let only the owner's refs in and need the
+# owner's approval (docs/release-runbook.md). Names are matched without regard to case, as GitHub does.
 ENVIRONMENTS = {"TAURI_SIGNING_": "release", "KRNL_RELEASES_TOKEN": "release", "APPLE_": "release",
                 "FLY_API_TOKEN": "krnl-cloud-core"}
+RELEASE_SECRETS = ("TAURI_SIGNING_", "KRNL_RELEASES_TOKEN")  # these reach only the release runner
+APPLE_SECRETS = ("APPLE_",)  # and these only the Mac
 SECRET = re.compile(r"\bsecrets\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 # secrets[...] and toJSON(secrets) reach a secret without naming it, so no rule above could see it.
-# Inside an expression, the secrets context only ever followed by .NAME.
-ANY_SECRET = re.compile(r"\bsecrets\b(?!\s*\.\s*[A-Za-z_])", re.IGNORECASE)
-TEMPLATE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+# In an expression, with its quoted strings taken out, the secrets context is only ever followed by .NAME.
+ANY_SECRET = re.compile(r"(?<![\w.-])secrets(?![\w-])(?!\s*\.\s*[A-Za-z_])", re.IGNORECASE)
+QUOTED = re.compile(r"'(?:[^']|'')*'")
 
 
-def expressions(value, key=None):
-    """The expression text in a job or workflow: each ${{ }} and every whole `if:`."""
+def templates(text):
+    """The inside of each ${{ }} in a string, read as GitHub reads it: a }} in a quoted string does not
+    end the expression, and an expression with no end runs to the end of the string."""
+    found, start = [], text.find("${{")
+    while start != -1:
+        position, quoted = start + 3, False
+        while position < len(text):
+            if text[position] == "'":
+                quoted = not quoted
+            elif not quoted and text.startswith("}}", position):
+                break
+            position += 1
+        found.append(text[start + 3:position])
+        start = text.find("${{", position + 2)
+    return found
+
+
+def strings(value, key=None):
+    """Each string in a parsed workflow, with the key it sits under."""
     if isinstance(value, dict):
         for name, item in value.items():
-            yield from expressions(item, name)
+            yield from strings(name)
+            yield from strings(item, name)
     elif isinstance(value, list):
         for item in value:
-            yield from expressions(item, key)
+            yield from strings(item, key)
     elif isinstance(value, str):
-        if key == "if":
-            yield value
-        else:
-            yield from TEMPLATE.findall(value)
+        yield key, value
+
+
+def expressions(value):
+    """The expression text in a job or workflow: each ${{ }} and every whole `if:`."""
+    for key, text in strings(value):
+        yield from [text] if key == "if" else templates(text)
+
+
+def secret_names(value):
+    """Every secret named as secrets.NAME, in an expression or in plain text."""
+    return sorted({name.upper() for _, text in strings(value) for name in SECRET.findall(text)})
 
 
 def names_every_secret(value):
     """True when the secrets context is used whole: secrets[...], toJSON(secrets) or `secrets: inherit`."""
     if isinstance(value, dict) and isinstance(value.get("secrets"), str) and value["secrets"].strip() == "inherit":
         return True
-    return any(ANY_SECRET.search(text) for text in expressions(value))
+    return any(ANY_SECRET.search(QUOTED.sub("''", text)) for text in expressions(value))
+
+
 # GitHub-hosted Linux bills a whole minute a run while the repository is private. The CLA check skips
 # the owner's and bots' pull requests, so it runs only for outside contributors.
 HOSTED_LINUX = {"backup.yml": {"backup", "restore-check"}, "uptime.yml": {"uptime"}, "cla.yml": {"cla"}}
@@ -142,29 +170,27 @@ NOT_PR = NOT_FORK_PR - {SAME_REPO}
 
 
 def environment_name(job):
+    """The job's environment, written as a plain name: a mapping could add settings that weaken it."""
     environment = job.get("environment")
-    if isinstance(environment, dict):
-        environment = environment.get("name")
     return environment if isinstance(environment, str) else None
 
 
 def check_secrets(job_id, job, runner):
     """A job that names a release secret runs where only the owner's refs reach, in its environment."""
     errors = []
-    text = json.dumps(job)
     if names_every_secret(job):
         errors.append(f"{job_id}: name each secret as secrets.NAME, not secrets[...], toJSON(secrets) "
                       "or `secrets: inherit`")
-    names = sorted({name.upper() for name in SECRET.findall(text)})
+    names = secret_names(job)
     for name in names:
         wanted = next((env for prefix, env in ENVIRONMENTS.items() if name.startswith(prefix)), None)
         if wanted and environment_name(job) != wanted:
             errors.append(f"{job_id}: a job that names {name} needs `environment: {wanted}`")
-    release = [name for name in names if RELEASE_SECRETS.fullmatch(name)]
+    release = [name for name in names if name.startswith(RELEASE_SECRETS)]
     if release and runner != RELEASE_RUNNER:
         errors.append(f"{job_id}: {', '.join(release)} may only reach the release runner: "
                       f"runs-on: [{', '.join(RELEASE_RUNNER)}]")
-    apple = [name for name in names if APPLE_SECRETS.fullmatch(name)]
+    apple = [name for name in names if name.startswith(APPLE_SECRETS)]
     if apple and runner != MAC_RUNNER:
         errors.append(f"{job_id}: {', '.join(apple)} may only reach the Mac release runner")
     return errors
@@ -246,10 +272,7 @@ def validate(filename, text):
         errors.append("schedule is outside the allowlist")
 
     top = {key: value for key, value in workflow.items() if key != "jobs"}
-    outside = json.dumps(top)
-    if any(ANY_SECRET.search(text) for text in expressions(top)) or any(
-            next((True for prefix in ENVIRONMENTS if name.upper().startswith(prefix)), False)
-            for name in SECRET.findall(outside)):
+    if names_every_secret(top) or any(name.startswith(tuple(ENVIRONMENTS)) for name in secret_names(top)):
         errors.append("a release secret is named outside a job, where every job would get it")
 
     for job_id, job in workflow["jobs"].items():

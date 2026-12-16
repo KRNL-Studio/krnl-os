@@ -185,6 +185,44 @@ class ReleaseRunnerTests(unittest.TestCase):
         inherit = secret_job().replace("    steps:\n", "    secrets: inherit\n    steps:\n")
         self.assertIn(named, validate("krnl-release.yml", inherit))
 
+    def test_a_quoted_closing_brace_does_not_end_the_expression(self):
+        named = ("sign: name each secret as secrets.NAME, not secrets[...], toJSON(secrets) "
+                 "or `secrets: inherit`")
+        for value in ("'}}' && secrets['TAURI_SIGNING_PRIVATE_KEY']", "'}}' && toJSON(secrets)",
+                      "'it''s }}' && secrets['X']", "toJSON(secrets"):
+            with self.subTest(value=value):
+                text = secret_job(LINUX, condition=GUARD, environment=None, secret="github.sha").replace(
+                    "${{ github.sha }}", "\"${{ " + value + " }}\"")
+                self.assertIn(named, validate("krnl-release.yml", text))
+        top = "env:\n  K: \"${{ '}}' && toJSON(secrets) }}\"\n" + job(GUARD)
+        self.assertIn("a release secret is named outside a job, where every job would get it", validate("pr.yml", top))
+
+    def test_space_inside_a_secret_name_still_names_it(self):
+        for gap in ("\n            ", "\t", " "):
+            with self.subTest(gap=repr(gap)):
+                text = secret_job(LINUX, condition=GUARD, environment=None,
+                                  secret="secrets" + gap + ".TAURI_SIGNING_PRIVATE_KEY")
+                if "\n" in gap:
+                    text = text.replace("KEY: ${{", "KEY: |-\n            ${{")
+                errors = validate("krnl-release.yml", text)
+                self.assertIn("sign: a job that names TAURI_SIGNING_PRIVATE_KEY needs `environment: release`", errors)
+
+    def test_other_names_that_hold_the_word_secrets_are_not_the_secrets_context(self):
+        for value in ("steps.secrets-check.outputs.ok", "contains(github.event.head_commit.message, 'secrets')"):
+            with self.subTest(value=value):
+                text = secret_job(condition=f"{TAG} && {value}", secret="secrets.KRNL_RELEASES_TOKEN")
+                self.assertEqual(validate("krnl-release.yml", text), [])
+
+    def test_the_environment_is_a_plain_name(self):
+        text = secret_job(environment="{name: release, deployment: false}")
+        self.assertIn("sign: a job that names TAURI_SIGNING_PRIVATE_KEY needs `environment: release`",
+                      validate("krnl-release.yml", text))
+
+    def test_names_that_start_like_a_release_secret_follow_its_rules(self):
+        text = secret_job(LINUX, condition=GUARD, secret="secrets.KRNL_RELEASES_TOKEN_OLD")
+        self.assertIn("sign: KRNL_RELEASES_TOKEN_OLD may only reach the release runner: "
+                      "runs-on: [self-hosted, linux, x64, krnl-release]", validate("krnl-release.yml", text))
+
     def test_plain_text_about_secrets_is_not_an_expression(self):
         text = secret_job().replace("      - run: sign\n",
                                     "      - run: echo \"no key (in this repository's secrets)\"\n")
