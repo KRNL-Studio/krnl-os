@@ -594,14 +594,20 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
             {projects.map((p) => {
               const { project } = p;
               return [
-                <CommandItem key={project._id} value={`Project ${project.name}`} onSelect={go(`${base}/p/${project._id}`)}>
+                <CommandItem key={project._id} value={`Project ${project.name} ${project._id}`} onSelect={go(`${base}/p/${project._id}`)}>
                   <Mark color={project.color} />
                   <CommandLabel>{project.name}</CommandLabel>
                 </CommandItem>,
                 // Every page of every project while typing ("launch rel"), so the empty menu lists each project once.
                 ...(typing
                   ? pagesOf(p).map((t) => (
-                      <CommandItem key={`${project._id}:${t.key}`} value={`${project.name} ${t.label}`} onSelect={go(t.to)}>
+                      <CommandItem
+                        key={`${project._id}:${t.key}`}
+                        // The id keeps two projects with one name apart: cmdk picks a row by its value. It goes last,
+                        // so the name still ranks the row.
+                        value={`${project.name} ${t.label} ${project._id}`}
+                        onSelect={go(t.to)}
+                      >
                         <t.icon />
                         <CommandLabel>{t.label}</CommandLabel>
                         <CommandMeta>{project.name}</CommandMeta>

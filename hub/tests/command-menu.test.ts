@@ -168,7 +168,7 @@ test('in a project the menu lists every page of it and searches there until the 
   expect(document.querySelector('[data-slot="command-chip"]')).toBeNull();
 });
 
-test('on an issue the page's own suggestion comes first, and the project's Issues list is still a row away', async () => {
+test("on an issue the page's own suggestion comes first, and the project's Issues list is still a row away", async () => {
   await mount('/w/w1/p/p1/issues/i1');
   expect(headings().slice(0, 2)).toEqual(['Suggestions', 'Launch']);
   expect(labels('Suggestions')).toEqual(['Copy link to this issue']);
@@ -185,6 +185,19 @@ test('typing reaches any page of any project, its tools included', async () => {
   await remount('/w/w1/inbox');
   await type('launch overview');
   expect(labels('Projects')).toContain('Overview');
+});
+
+test('two projects with one name keep their pages apart', async () => {
+  // cmdk picks a row by its value: two rows with one value light up together and Enter opens the first.
+  await mount('/w/w1/inbox', { w: workspace(['Website', 'Website']) });
+  await type('website releases');
+  const rows = [...document.querySelectorAll<HTMLElement>('[cmdk-item]')].filter((i) => i.textContent?.startsWith('ReleasesWebsite'));
+  expect(rows).toHaveLength(2);
+  expect(new Set(rows.map((r) => r.dataset.value)).size).toBe(2);
+  const projectRows = [...document.querySelectorAll<HTMLElement>('[cmdk-item]')].filter((i) => i.textContent === 'Website');
+  expect(new Set(projectRows.map((r) => r.dataset.value)).size).toBe(projectRows.length);
+  await act(async () => rows[1].click());
+  expect(where()).toBe('/w/w1/p/p2/releases');
 });
 
 test('the keyboard alone moves through the menu and opens a row', async () => {
