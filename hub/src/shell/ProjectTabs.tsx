@@ -91,25 +91,38 @@ export function PhoneProjectTabs({ tabs, current }: { tabs: ProjectTab[]; curren
   }, []);
   // The current tab in view, centred where the row can scroll; never `scrollIntoView`, which would also move the
   // page and the place the next Tab starts from. Measured from the row's own box, whatever the row sits in.
-  useLayoutEffect(() => {
+  const centre = useCallback(() => {
     const el = strip.current;
     const on = el?.querySelector<HTMLElement>('[aria-current="page"]');
-    if (el && on && el.scrollWidth > el.clientWidth) {
-      const left = on.getBoundingClientRect().left - el.getBoundingClientRect().left + el.scrollLeft;
-      el.scrollLeft = left - (el.clientWidth - on.offsetWidth) / 2;
-    }
+    if (!el || !on || el.scrollWidth <= el.clientWidth) return;
+    const left = on.getBoundingClientRect().left - el.getBoundingClientRect().left + el.scrollLeft;
+    el.scrollLeft = left - (el.clientWidth - on.offsetWidth) / 2;
+  }, []);
+  useLayoutEffect(() => {
+    centre();
     measure();
-  }, [current, tabs.length, measure]);
-  // The row's width, and each tab's (its label's font can arrive after the first layout), decide the fades.
+  }, [current, tabs.length, centre, measure]);
+  // The row's width, and each tab's (its label's font can arrive after the first layout), decide the fades. A late
+  // font can also push the current tab out of view after it was centred: then it is centred again. A tab already in
+  // view stays where it is, so a row the person scrolled is left alone.
   useLayoutEffect(() => {
     const el = strip.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(measure);
+    const ro = new ResizeObserver(() => {
+      const on = el.querySelector<HTMLElement>('[aria-current="page"]');
+      if (on) {
+        const row = el.getBoundingClientRect();
+        const tab = on.getBoundingClientRect();
+        if (tab.left < row.left || tab.right > row.right) centre();
+      }
+      measure();
+    });
     ro.observe(el);
     for (const tab of el.children) ro.observe(tab);
     return () => ro.disconnect();
-  }, [measure, tabs.length]);
-  // The hairline is on the row's box and the fade on the scroller inside it, so the fade never thins the line.
+  }, [centre, measure, tabs.length]);
+  // The hairline is on the row's box and the fade on the scroller inside it, so the fade never thins the line. Tab
+  // moves the row so the focused tab stops 24 px from its edge (scroll padding), clear of the fade and its ring.
   return (
     <div data-slot="project-tabs-phone" className="border-b border-border md:hidden">
       <nav
@@ -119,7 +132,7 @@ export function PhoneProjectTabs({ tabs, current }: { tabs: ProjectTab[]; curren
         data-more-start={more.start ? '' : undefined}
         data-more-end={more.end ? '' : undefined}
         onScroll={measure}
-        className="flex h-11 items-stretch overflow-x-auto px-2 no-scrollbar"
+        className="flex h-11 scroll-px-6 items-stretch overflow-x-auto px-2 no-scrollbar"
       >
         {tabs.map((t) => (
           <TabLink key={t.key} tab={t} on={t.key === current} steady className="shrink-0 px-2 after:inset-x-2" />

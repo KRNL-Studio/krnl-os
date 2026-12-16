@@ -223,7 +223,7 @@ describe('project tabs', () => {
     expect(tabs.map((t) => t.textContent)).toEqual(['Overview', 'Issues', 'Chat', 'Knowledge', 'Boards']);
     expect(tabs.map((t) => t.getAttribute('href'))).toEqual(['/w/w1/p/p1', '/w/w1/p/p1/issues', '/w/w1/p/p1/chat', '/w/w1/p/p1/docs', '/w/w1/p/p1/boards']);
     expect(tabs.filter((t) => t.getAttribute('aria-current') === 'page').map((t) => t.textContent)).toEqual(['Issues']);
-    // The tab says the page's name, so its crumb is kept for a screen reader and a phone only; never in orange.
+    // The tab says the page's name, so its crumb is kept for a screen reader only; never in orange.
     expect(host.querySelector('h1')?.textContent).toBe('Issues');
     expect(host.querySelector('h1')?.closest('li')?.classList.contains('sr-only')).toBe(true);
     expect(host.querySelector('[data-slot="project-tabs"]')?.outerHTML).not.toMatch(/brand|primary-fill|accent/);
@@ -314,6 +314,63 @@ describe('project tabs', () => {
     await act(async () => row.dispatchEvent(new Event('scroll')));
     expect(row.hasAttribute('data-more-start')).toBe(true);
     expect(row.hasAttribute('data-more-end')).toBe(false);
+  });
+
+  test('the row watches its own width and every tab, re-centres the current tab a late font pushed out, and lets go', async () => {
+    // A stand-in observer that records what it is given, so the test can say what is watched and play a resize.
+    const observers: { seen: Element[]; fire: () => void; disconnected: boolean }[] = [];
+    class StubObserver {
+      seen: Element[] = [];
+      disconnected = false;
+      callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+        observers.push(this);
+      }
+      observe(el: Element) {
+        this.seen.push(el);
+      }
+      unobserve() {}
+      disconnect() {
+        this.disconnected = true;
+      }
+      fire() {
+        this.callback([], this as never);
+      }
+    }
+    vi.stubGlobal('ResizeObserver', StubObserver);
+    await header('/w/w1/p/p1/boards', [{ label: 'Website relaunch', to: '/w/w1/p/p1' }, { label: 'Boards' }]);
+    const row = host.querySelector<HTMLElement>('[data-slot="project-tabs-scroll"]')!;
+    const tabs = [...row.querySelectorAll<HTMLAnchorElement>('a')];
+    const watcher = observers.find((o) => o.seen.includes(row))!;
+    expect(watcher).toBeDefined();
+    // The row and each of its five tabs, since a tab's label can change width when its font arrives.
+    expect(watcher.seen).toEqual([row, ...tabs]);
+
+    // A font arrives late: the row is 300 px wide and its tabs 420, and Boards (60 px, 360 px in) is out of view.
+    const boards = tabs.find((t) => t.getAttribute('aria-current') === 'page')!;
+    let scrollLeft = 0;
+    Object.defineProperty(row, 'scrollLeft', { configurable: true, get: () => scrollLeft, set: (v: number) => (scrollLeft = v) });
+    Object.defineProperty(row, 'clientWidth', { configurable: true, value: 300 });
+    Object.defineProperty(row, 'scrollWidth', { configurable: true, value: 420 });
+    Object.defineProperty(boards, 'offsetWidth', { configurable: true, value: 60 });
+    row.getBoundingClientRect = () => ({ left: 0, right: 300, top: 0, bottom: 44, width: 300, height: 44 }) as DOMRect;
+    boards.getBoundingClientRect = () => ({ left: 360 - scrollLeft, right: 420 - scrollLeft, top: 0, bottom: 44, width: 60, height: 44 }) as DOMRect;
+    await act(async () => watcher.fire());
+    // Centred: 360 less half of what the row has to spare round it.
+    expect(scrollLeft).toBe(240);
+    expect(row.hasAttribute('data-more-start')).toBe(true);
+    // In view now, so another resize leaves the row where it is.
+    scrollLeft = 200;
+    await act(async () => watcher.fire());
+    expect(scrollLeft).toBe(200);
+
+    // The keyboard's focus stops 24 px in from the edge, clear of the fade (spec 2.10).
+    expect(row.className).toMatch(/(^|\s)scroll-px-6(\s|$)/);
+
+    await act(() => root.unmount());
+    expect(watcher.disconnected).toBe(true);
+    root = createRoot(host);
   });
 
   test("on a phone a tab page's header is the sidebar button and the project, not a back arrow to the Overview", async () => {
