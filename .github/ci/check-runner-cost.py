@@ -131,10 +131,9 @@ HOSTED_DESKTOP_CONDITIONS = {
     DISPATCH,
     f"{DISPATCH} || github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'labeled')",
 }
-# Only the Windows build and install check need hosted Windows in a release. Both must opt in
-# explicitly, even if their dependencies already check the switch.
+# Both hosted Windows jobs must check the exact opt-in from the Linux UI job.
 WINDOWS_RELEASE_CONDITION = (
-    "vars.KRNL_WINDOWS_RELEASE == 'true' && !github.event.deleted && ( "
+    "needs.ui.outputs.windows == 'true' && !github.event.deleted && ( "
     f"(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/{RELEASE_TAGS['krnl-release.yml']}')) || {DISPATCH} )"
 )
 
@@ -168,6 +167,10 @@ def validate(filename, text):
             raise ValueError(f"{job_id}: expected a job mapping")
         runner = job.get("runs-on")
         condition = job.get("if", "")
+        windows_release = filename == "krnl-release.yml" and job_id in {"windows", "open-windows"}
+        if windows_release and runner != "windows-2025":
+            errors.append(f"{job_id}: requires windows-2025")
+            continue
         if (pull_requests and isinstance(runner, list) and runner[:1] == ["self-hosted"] and
                 (not isinstance(condition, str) or not one_expression(normalized(condition)) or
                  not excludes_fork_prs(normalized(condition)))):
@@ -207,7 +210,7 @@ def validate(filename, text):
             continue
         elif isinstance(runner, str) and runner in HOSTED_DESKTOP:
             condition = job.get("if", "")
-            if filename == "krnl-release.yml" and job_id in {"windows", "open-windows"} and runner == "windows-2025":
+            if windows_release:
                 if not isinstance(condition, str) or normalized(condition) != WINDOWS_RELEASE_CONDITION:
                     errors.append(f"{job_id}: hosted Windows requires the opt-in switch and a release tag or rehearsal")
             elif filename not in HOSTED_CI_WORKFLOWS:

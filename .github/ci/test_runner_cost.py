@@ -132,10 +132,10 @@ class RunnerCostTests(unittest.TestCase):
         self.assertTrue(validate("krnl-release.yml", workflow(runner, extra=f"    if: {gate}\n")))
 
     def test_only_the_two_opted_in_windows_release_jobs_may_use_hosted_windows(self):
-        switch = "vars.KRNL_WINDOWS_RELEASE == 'true' && "
+        switch = "needs.ui.outputs.windows == 'true' && "
         gate = ("!github.event.deleted && ( (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v'))"
                 " || github.event_name == 'workflow_dispatch' )")
-        extra = f"    timeout-minutes: 120\n    if: ${{{{ {switch}{gate} }}}}\n"
+        extra = f"    needs: ui\n    timeout-minutes: 120\n    if: ${{{{ {switch}{gate} }}}}\n"
         template = workflow("windows-2025", trigger="[push, workflow_dispatch, pull_request]", extra=extra)
         self.assertTrue(validate("krnl-release.yml", template))
         for name in ("windows", "open-windows"):
@@ -144,10 +144,17 @@ class RunnerCostTests(unittest.TestCase):
                 self.assertEqual(validate("krnl-release.yml", job), [])
                 for filename in ("krnld-release.yml", "krnl-ci.yml", "other.yml"):
                     self.assertTrue(validate(filename, job))
-                for original, replacement in ((switch, ""), ("refs/tags/app-v", "refs/"),
-                                              ("workflow_dispatch", "pull_request"), ("120", "180"),
-                                              ("windows-2025", "macos-15"), ("windows-2025", "windows-2025-16core")):
+                for original, replacement in ((switch, ""), ("needs.ui.outputs.windows", "vars.KRNL_WINDOWS_RELEASE"),
+                                              ("refs/tags/app-v", "refs/"), ("workflow_dispatch", "pull_request"),
+                                              ("120", "180")):
                     self.assertTrue(validate("krnl-release.yml", job.replace(original, replacement)), original)
+
+    def test_windows_release_jobs_refuse_runner_substitutions(self):
+        for name in ("windows", "open-windows"):
+            for runner in (LINUX, "macos-15", "windows-2025-16core"):
+                with self.subTest(name=name, runner=runner):
+                    template = workflow(runner, trigger="workflow_dispatch").replace("example:", f"{name}:")
+                    self.assertEqual(validate("krnl-release.yml", template), [f"{name}: requires windows-2025"])
 
 
 class ForkPullRequestTests(unittest.TestCase):

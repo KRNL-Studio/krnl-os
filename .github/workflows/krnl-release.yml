@@ -6,7 +6,7 @@ name: Desktop release
 # .dmg and app, which are signed with the Developer ID and notarised when its secrets are available.
 # Run the Mac launch and update checks on a disposable Mac or VM (docs/release-runbook.md).
 # Windows (an NSIS installer, signed with KRNL Studio's code signing certificate) joins a tag's release
-# and a rehearsal once the repository variable KRNL_WINDOWS_RELEASE is `true`: see windows-gate below.
+# and a rehearsal only when KRNL_WINDOWS_RELEASE is exactly `true`. See windows-gate below.
 # Pull requests run its signing and layout test on Linux (windows-pr).
 #
 # Each build makes the update packages too (the .deb and the AppImage themselves, and the .app as a
@@ -110,8 +110,19 @@ jobs:
       packages: write
     outputs:
       files: ${{ steps.release-ui.outputs.digest }}
+      windows: ${{ steps.windows-switch.outputs.enabled }}
     runs-on: [self-hosted, linux, x64, krnl-2204]
     steps: &ui_steps
+      # Actions compares strings without regard to case. Compare the raw value once in Bash.
+      - name: Check whether to release Windows
+        id: windows-switch
+        if: github.event_name != 'pull_request'
+        env:
+          WINDOWS_RELEASE: ${{ vars.KRNL_WINDOWS_RELEASE }}
+        run: |
+          enabled=false
+          if [ "$WINDOWS_RELEASE" = true ]; then enabled=true; fi
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -825,18 +836,15 @@ jobs:
       - name: Test Windows signing and the release layout
         run: krnl/tools/windows-release-test.sh "$RUNNER_TEMP"
 
-  # Windows, from x86-64 PCs up: the NSIS installer, which also updates an installed app. It is in a
-  # tag's release and a rehearsal once the repository variable KRNL_WINDOWS_RELEASE is `true`, set when
-  # the code signing certificate is in place (docs/release-runbook.md). Until then no Windows job runs
-  # and a release holds what it always has. The build and the open check run on GitHub's hosted
-  # Windows (windows-2025, which AGENTS.md asks the owner to approve before the variable is set); the
-  # installer is made and signed on Linux, as is everything else that can be.
-  # Windows never holds Linux and the Mac back: sign and publish wait for windows-result, but run
-  # whatever it and the Windows jobs above it did, and take the installer only when all of them passed.
+  # The Windows installer also updates an installed app. Get the owner's approval before enabling
+  # the hosted build and open check (docs/release-runbook.md). Linux packs and signs the installer.
+  # Signing and publication wait for windows-result. A queued job can delay them. A Windows failure
+  # leaves the installer out of the release and lets Linux and Mac packages proceed.
   windows-gate:
     name: windows (switched on)
+    needs: ui
     if: &app_windows >-
-      ${{ vars.KRNL_WINDOWS_RELEASE == 'true' && !github.event.deleted && (
+      ${{ needs.ui.outputs.windows == 'true' && !github.event.deleted && (
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v')) ||
       github.event_name == 'workflow_dispatch'
       ) }}
@@ -1091,7 +1099,7 @@ jobs:
   # same installer.
   open-windows:
     name: open (windows)
-    needs: windows-installer
+    needs: [ui, windows-installer]
     permissions: *read_stage
     if: *app_windows
     runs-on: windows-2025
@@ -1338,10 +1346,11 @@ jobs:
     # As sign's: every job it waits for but windows-result has passed.
     if: >-
       ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') &&
-      needs.releases-token.result == 'success' && needs.linux.result == 'success' && needs.apple.result == 'success' &&
+      needs.ui.result == 'success' && needs.releases-token.result == 'success' &&
+      needs.linux.result == 'success' && needs.apple.result == 'success' &&
       needs.open-linux.result == 'success' && needs.open-mac.result == 'success' &&
       needs.open-mac-intel.result == 'success' && needs.update-linux.result == 'success' && needs.sign.result == 'success' }}
-    needs: [releases-token, linux, apple, open-linux, open-mac, open-mac-intel, update-linux, windows-result, sign]
+    needs: [ui, releases-token, linux, apple, open-linux, open-mac, open-mac-intel, update-linux, windows-result, sign]
     permissions: *read_stage
     runs-on: [self-hosted, linux, x64, krnl-2404]
     env:
@@ -1407,7 +1416,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.KRNL_RELEASES_TOKEN }}
           TAG: ${{ github.ref_name }}
-          WINDOWS_ON: ${{ vars.KRNL_WINDOWS_RELEASE == 'true' }}
+          WINDOWS_ON: ${{ needs.ui.outputs.windows }}
         run: |
           v=${TAG#app-v}
           if [ -z "$WINDOWS_PACKAGES" ] && [ "$WINDOWS_ON" = true ]; then

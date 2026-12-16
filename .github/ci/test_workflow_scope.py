@@ -559,7 +559,17 @@ def needs_of(job):
     return [needs] if isinstance(needs, str) else list(needs)
 
 
-def run_jobs(jobs, event, windows=False, failing=(), fork=False, cancelled_at=None):
+def windows_output(ui, raw):
+    """Run the workflow's shell comparison with the unmodified Actions variable."""
+    step = next(step for step in ui["steps"] if step.get("id") == "windows-switch")
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / "output"
+        env = {"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": str(output), "WINDOWS_RELEASE": raw}
+        subprocess.run(["bash", "-e", "-c", step["run"]], env=env, check=True)
+        return dict(line.split("=", 1) for line in output.read_text().splitlines())["enabled"]
+
+
+def run_jobs(jobs, event, windows="", failing=(), fork=False, cancelled_at=None):
     """Each job's result in a run of these jobs: success, failure (those in `failing`) or skipped.
 
     With `cancelled_at`, the run is cancelled while that job runs: it ends cancelled, and every job
@@ -575,7 +585,8 @@ def run_jobs(jobs, event, windows=False, failing=(), fork=False, cancelled_at=No
         "github.event.pull_request.labels.*.name": [],
         "github.event.action": "synchronize" if pull_request else "",
         "github.event.label.name": "",
-        "vars.KRNL_WINDOWS_RELEASE": "true" if windows else "",
+        # GitHub compares strings without regard to case. The shell receives the raw value.
+        "vars.KRNL_WINDOWS_RELEASE": windows.casefold(),
     }
     results, above, state = {}, {}, {"cancelled": False}
 
@@ -597,7 +608,7 @@ def run_jobs(jobs, event, windows=False, failing=(), fork=False, cancelled_at=No
                 raise ValueError(f"{job}: reads needs.{parts[1]}, which it does not list in needs")
             if parts[2] == "result":
                 return results[parts[1]]
-            return ""
+            return context.get(name, "")
         return context[name]
 
     def holds(name, condition):
@@ -641,6 +652,8 @@ def run_jobs(jobs, event, windows=False, failing=(), fork=False, cancelled_at=No
             state["cancelled"] = True
         else:
             results[name] = ("failure" if name in failing else "success") if ran else "skipped"
+        if name == "ui" and results[name] == "success" and "windows" in jobs[name].get("outputs", {}):
+            context["needs.ui.outputs.windows"] = windows_output(jobs[name], windows).casefold()
     return results
 
 
@@ -682,20 +695,31 @@ class DesktopReleaseOrderTests(unittest.TestCase):
         for name in sorted(WINDOWS_JOBS | {"windows-pr"}):
             self.assertEqual(results[name], "skipped", name)
 
+    def test_only_literal_lowercase_true_enables_windows(self):
+        self.assertEqual(windows_output(self.jobs["ui"], "true"), "true")
+        for raw in ("", "false", "TRUE", "True", " true", "true ", "true\n", "1", "yes"):
+            self.assertEqual(windows_output(self.jobs["ui"], raw), "false", repr(raw))
+            for event in ("push", "workflow_dispatch"):
+                with self.subTest(raw=raw, event=event):
+                    results = run_jobs(self.jobs, event, windows=raw)
+                    for name in WINDOWS_JOBS:
+                        self.assertEqual(results[name], "skipped", name)
+                    self.assertEqual(results["publish"], "success" if event == "push" else "skipped")
+
     def test_a_tag_with_windows_on_runs_every_windows_job(self):
-        results = run_jobs(self.jobs, "push", windows=True)
+        results = run_jobs(self.jobs, "push", windows="true")
         for name in sorted(self.release):
             self.assertEqual(results[name], "success", name)
 
-    def test_a_failed_windows_job_never_holds_linux_and_the_mac_back(self):
+    def test_a_failed_windows_job_still_allows_linux_and_mac_publication(self):
         for failing in sorted(WINDOWS_JOBS):
             with self.subTest(failing=failing):
-                results = run_jobs(self.jobs, "push", windows=True, failing={failing})
+                results = run_jobs(self.jobs, "push", windows="true", failing={failing})
                 for name in sorted(self.linux_and_mac):
                     self.assertEqual(results[name], "success", name)
 
     def test_any_other_failure_stops_signing_and_publishing(self):
-        for windows in (False, True):
+        for windows in ("", "true"):
             for failing in sorted(self.linux_and_mac | {"ui"}):
                 with self.subTest(windows=windows, failing=failing):
                     results = run_jobs(self.jobs, "push", windows=windows, failing={failing})
@@ -705,7 +729,7 @@ class DesktopReleaseOrderTests(unittest.TestCase):
 
     def test_a_cancelled_run_never_signs_or_publishes(self):
         tried = set()
-        for windows in (False, True):
+        for windows in ("", "true"):
             for cancelled_at in sorted(self.release - self.publishing):
                 results = run_jobs(self.jobs, "push", windows=windows, cancelled_at=cancelled_at)
                 if results[cancelled_at] != "cancelled":
@@ -717,7 +741,7 @@ class DesktopReleaseOrderTests(unittest.TestCase):
         self.assertEqual(tried, self.release - self.publishing)
 
     def test_a_rehearsal_builds_but_never_signs_or_publishes(self):
-        for windows in (False, True):
+        for windows in ("", "true"):
             with self.subTest(windows=windows):
                 results = run_jobs(self.jobs, "workflow_dispatch", windows=windows)
                 for name in ("linux", "mac", "apple", "open-linux", "open-mac", "update-linux"):
@@ -728,12 +752,12 @@ class DesktopReleaseOrderTests(unittest.TestCase):
                     self.assertEqual(results[name], "success" if windows else "skipped", name)
 
     def test_pull_requests_run_only_their_own_jobs_and_never_a_fork_s(self):
-        results = run_jobs(self.jobs, "pull_request", windows=True)
+        results = run_jobs(self.jobs, "pull_request", windows="true")
         ran = {name for name, result in results.items() if result == "success"}
         self.assertEqual(ran, {"ui-pr", "linux-pr", "update-linux-pr", "windows-pr"})
         for name in sorted(ran):
             self.assertIsNone(re.search(r"secrets\.", json.dumps(self.jobs[name])), name)
-        forked = run_jobs(self.jobs, "pull_request", windows=True, fork=True)
+        forked = run_jobs(self.jobs, "pull_request", windows="true", fork=True)
         self.assertEqual({name for name, result in forked.items() if result == "success"}, set())
 
     def test_the_reader_follows_github_s_skips(self):
@@ -872,11 +896,18 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("the installer holds no $PLUGINSDIR/System.dll", said)
 
-    def test_a_release_without_windows_says_so_when_windows_is_on(self):
-        step = next(step for step in self.jobs["publish"]["steps"]
-                    if step.get("name") == "Publish it, and offer it to installed apps")
-        self.assertEqual(step["env"]["WINDOWS_ON"], "${{ vars.KRNL_WINDOWS_RELEASE == 'true' }}")
-        self.assertIn('if [ -z "$WINDOWS_PACKAGES" ] && [ "$WINDOWS_ON" = true ]; then\n  echo "::warning::', step["run"])
+    def test_gate_hosted_jobs_and_warning_use_the_same_switch(self):
+        ui = self.jobs["ui"]
+        switch = next(step for step in ui["steps"] if step.get("id") == "windows-switch")
+        self.assertEqual(switch["if"], "github.event_name != 'pull_request'")
+        self.assertEqual(switch["env"]["WINDOWS_RELEASE"], "${{ vars.KRNL_WINDOWS_RELEASE }}")
+        self.assertEqual(ui["outputs"]["windows"], "${{ steps.windows-switch.outputs.enabled }}")
+        for name in ("windows-gate", "windows", "open-windows", "publish"):
+            self.assertIn("ui", needs_of(self.jobs[name]), name)
+        for name in ("windows-gate", "windows", "open-windows"):
+            self.assertIn("needs.ui.outputs.windows == 'true'", self.jobs[name]["if"], name)
+        warning = self.jobs["publish"]["steps"][-1]
+        self.assertEqual(warning["env"]["WINDOWS_ON"], "${{ needs.ui.outputs.windows }}")
 
     def test_the_download_list_only_adds_a_line_for_a_windows_installer(self):
         step = self.jobs["publish"]["steps"][-1]
@@ -888,16 +919,34 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
             publisher.parent.mkdir(parents=True)
             publisher.write_text('#!/bin/bash\ncat "$3"\n')
             publisher.chmod(0o755)
-            for packages in ("", "installer"):
-                with self.subTest(packages=packages):
+            for raw, packages in (("", ""), ("TRUE", ""), ("true", ""), ("true", "installer")):
+                with self.subTest(raw=raw, packages=packages):
                     env = {"PATH": "/usr/bin:/bin", "RUNNER_TEMP": directory, "TAG": "app-v0.4.2",
-                           "GITHUB_SHA": "a" * 40, "WINDOWS_PACKAGES": packages, "WINDOWS_ON": "true" if packages else "false"}
+                           "GITHUB_SHA": "a" * 40, "WINDOWS_PACKAGES": packages, "WINDOWS_ON": windows_output(self.jobs["ui"], raw)}
                     notes = subprocess.check_output(["bash", "-e", "-c", step["run"]], cwd=root, env=env, text=True)
+                    self.assertEqual("::warning::" in notes, raw == "true" and not packages)
                     downloads = notes.split("## Downloads\n\n")[1].split("\n\nAn installed")[0].split("\n")
                     platforms = ["Mac", "Linux"] + (["Windows"] if packages else [])
                     self.assertEqual(len(downloads), len(platforms))
                     for line, platform in zip(downloads, platforms):
                         self.assertTrue(line.startswith(f"- **{platform}**"), line)
+
+    def test_rehearsal_restores_windows_only_with_a_digest(self):
+        runbook = (WORKFLOWS.parents[1] / "docs/release-runbook.md").read_text()
+        start = runbook.index('restore_staged "$mac_signed_ref"')
+        script = 'restore_staged() { echo "$2"; }\n' + runbook[start:runbook.index("```", start)]
+        for ref in (None, "", "ghcr.io/example@sha256:" + "a" * 64):
+            with self.subTest(ref=ref):
+                env = {"PATH": "/usr/bin:/bin", "test_dir": "out", "mac_signed_ref": "mac",
+                       "linux_packages_ref": "linux", "mac_update_ref": "update"}
+                if ref is not None:
+                    env["windows_packages_ref"] = ref
+                paths = subprocess.check_output(["bash", "-eu", "-c", script], env=env, text=True).splitlines()
+                self.assertEqual(paths, ["out/mac", "out/linux", "out/update-test-mac"] + (["out/windows"] if ref else []))
+
+    def test_nsis_refuses_in_place_downgrades(self):
+        config = WORKFLOWS.parents[1] / "krnl/crates/krnl-desktop/tauri.nsis.conf.json"
+        self.assertIs(json.loads(config.read_text())["bundle"]["windows"]["allowDowngrades"], False)
 
     def test_the_windows_scripts_start_the_pull_request_test(self):
         paths = read_workflow(DESKTOP)["on"]["pull_request"]["paths"]
