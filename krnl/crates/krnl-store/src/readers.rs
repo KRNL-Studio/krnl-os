@@ -8,12 +8,13 @@
 //!
 //! A read that waits could wait on itself: a read made inside another read or a write on the same thread (`HELD`)
 //! never waits, and opens one more connection if none is idle. A read on another thread that its caller waits for
-//! cannot be seen from here, so a read never waits longer than `WAIT`: it then opens one more as well. Readers
-//! opened past the count are closed when they come back.
+//! cannot be seen from here, and a read may hold its reader a long while (a large export), so a read never waits
+//! longer than `WAIT` in all: it then opens one more as well. Readers opened past the count are closed when they
+//! come back. Nothing slow that is not the database (a fetch from the object store) is done inside a read.
 
 use std::cell::Cell;
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::Connection;
@@ -21,8 +22,9 @@ use rusqlite::Connection;
 /// The fewest and the most readers a store keeps.
 const FEWEST: usize = 4;
 const MOST: usize = 16;
-/// The longest a read waits for a reader before it opens one more of its own.
-const WAIT: Duration = Duration::from_secs(1);
+/// The longest a read waits for a reader before it opens one more of its own: many times a read of a page's
+/// queries (a few milliseconds), and short beside a person waiting.
+const WAIT: Duration = Duration::from_millis(250);
 
 thread_local! {
     /// How many store connections this thread holds (a reader, or the writer).
@@ -33,10 +35,16 @@ thread_local! {
 /// work for a processor (decrypting pages, walking an index), so more readers than processors only wait for one.
 /// `KRNL_STORE_READERS` sets it (1 to 64).
 pub(crate) fn count() -> usize {
-    let set = std::env::var("KRNL_STORE_READERS").ok().and_then(|v| v.trim().parse::<usize>().ok());
-    match set {
+    count_from(
+        std::env::var("KRNL_STORE_READERS").ok().as_deref(),
+        std::thread::available_parallelism().ok().map(|n| n.get()),
+    )
+}
+
+fn count_from(set: Option<&str>, cpus: Option<usize>) -> usize {
+    match set.and_then(|v| v.trim().parse::<usize>().ok()) {
         Some(n) if n > 0 => n.min(64),
-        _ => std::thread::available_parallelism().map_or(FEWEST, |n| n.get()).clamp(FEWEST, MOST),
+        _ => cpus.unwrap_or(FEWEST).clamp(FEWEST, MOST),
     }
 }
 
@@ -59,6 +67,7 @@ impl Drop for Holding {
 
 pub(crate) struct Readers {
     count: usize,
+    wait: Duration,
     state: Mutex<State>,
     back: Condvar,
 }
@@ -74,7 +83,12 @@ struct State {
 
 impl Readers {
     pub(crate) fn new(count: usize) -> Self {
-        Readers { count: count.max(1), state: Mutex::default(), back: Condvar::new() }
+        Self::waiting(count, WAIT)
+    }
+
+    /// With a wait of its own, for tests.
+    pub(crate) fn waiting(count: usize, wait: Duration) -> Self {
+        Readers { count: count.max(1), wait, state: Mutex::default(), back: Condvar::new() }
     }
 
     /// How many readers this store keeps.
@@ -96,29 +110,38 @@ impl Readers {
     /// given back.
     pub(crate) fn take(&self, connect: impl FnOnce() -> Result<Connection>) -> Result<Lease<'_>> {
         let nested = HELD.with(Cell::get) > 0;
+        // One deadline for the whole wait: a reader taken by another thread first does not start it again.
+        let deadline = Instant::now() + self.wait;
         let mut state = self.state();
-        let mut waited_long = false;
         loop {
             if let Some(conn) = state.idle.pop() {
                 return Ok(Lease::new(self, conn));
             }
-            if state.open < self.count || nested || waited_long {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if state.open < self.count || nested || left.is_zero() {
                 state.open += 1;
                 state.opened += 1;
                 break;
             }
-            let (next, wait) = self.back.wait_timeout(state, WAIT).unwrap_or_else(|e| e.into_inner());
-            state = next;
-            waited_long = wait.timed_out();
+            state = self.back.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
         }
         drop(state);
-        match connect() {
-            Ok(conn) => Ok(Lease::new(self, conn)),
-            Err(e) => {
-                self.state().open -= 1;
-                self.back.notify_one();
-                Err(e)
-            }
+        // The place is given back if the connection does not open, whether it fails or panics.
+        let mut place = Place(Some(self));
+        let conn = connect()?;
+        place.0 = None;
+        Ok(Lease::new(self, conn))
+    }
+}
+
+/// A place taken for a connection still opening: freed when dropped, unless the connection opened.
+struct Place<'a>(Option<&'a Readers>);
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        if let Some(readers) = self.0 {
+            readers.state().open -= 1;
+            readers.back.notify_one();
         }
     }
 }
@@ -175,6 +198,9 @@ mod tests {
         Ok(Connection::open_in_memory()?)
     }
 
+    /// Long enough that no test waits it out on a busy machine.
+    const PATIENT: Duration = Duration::from_secs(3600);
+
     #[test]
     fn readers_are_kept_and_lent_again_rather_than_opened_for_each_read() {
         let readers = Readers::new(4);
@@ -188,7 +214,7 @@ mod tests {
     /// Many reads at once never open more readers than the store keeps: the rest wait for one to come back.
     #[test]
     fn many_reads_at_once_share_the_readers_the_store_keeps() {
-        let readers = Arc::new(Readers::new(4));
+        let readers = Arc::new(Readers::waiting(4, PATIENT));
         let busy = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let start = Arc::new(Barrier::new(32));
@@ -210,7 +236,8 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        assert_eq!(readers.opened(), 4);
+        // However the threads met, never more open, or reading at once, than the store keeps.
+        assert!((1..=4).contains(&readers.opened()), "{}", readers.opened());
         assert!(peak.load(SeqCst) <= 4);
     }
 
@@ -248,16 +275,67 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_that_fails_to_open_frees_its_place() {
+    fn a_reader_that_fails_or_panics_as_it_opens_frees_its_place() {
         let readers = Readers::new(1);
         assert!(readers.take(|| anyhow::bail!("no")).is_err());
+        assert_eq!(readers.state().open, 0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = readers.take(|| panic!("the connection panicked as it opened"));
+        }));
+        assert!(panicked.is_err());
         assert_eq!(readers.state().open, 0);
         readers.take(memory).unwrap().keep();
     }
 
+    /// A read inside a write (or another read) on the same thread takes a reader at once, even when every one is
+    /// lent to another thread: waiting would wait on itself.
     #[test]
-    fn the_count_suits_the_machine_within_bounds() {
-        let n = count();
-        assert!((1..=64).contains(&n), "{n}");
+    fn a_read_made_while_this_thread_holds_a_connection_never_waits() {
+        let readers = Arc::new(Readers::waiting(1, PATIENT));
+        let (lent, done) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let other = {
+            let (readers, lent, done) = (readers.clone(), lent.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut lease = readers.take(memory).unwrap();
+                lent.wait();
+                done.wait();
+                lease.keep();
+            })
+        };
+        lent.wait();
+        let _writing = Holding::new();
+        readers.take(memory).unwrap().keep();
+        assert_eq!(readers.opened(), 2);
+        done.wait();
+        other.join().unwrap();
+        // The one past the count was closed when it came back.
+        assert_eq!(readers.state().open, 1);
+    }
+
+    /// A read whose reader is held by a thread its caller waits for opens one of its own after the wait, rather
+    /// than wait for ever.
+    #[test]
+    fn a_read_that_waits_too_long_opens_a_reader_of_its_own() {
+        let readers = Readers::waiting(1, Duration::from_millis(1));
+        let mut held = readers.take(memory).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| readers.take(memory).unwrap().keep()).join().unwrap();
+        });
+        assert_eq!(readers.opened(), 2);
+        held.keep();
+    }
+
+    #[test]
+    fn the_count_is_one_reader_a_processor_within_bounds_or_what_is_set() {
+        assert_eq!(count_from(None, Some(2)), 4);
+        assert_eq!(count_from(None, Some(8)), 8);
+        assert_eq!(count_from(None, Some(64)), 16);
+        assert_eq!(count_from(None, None), 4);
+        assert_eq!(count_from(Some(" 8 "), Some(2)), 8);
+        assert_eq!(count_from(Some("1"), Some(8)), 1);
+        assert_eq!(count_from(Some("1000"), Some(8)), 64);
+        for ignored in ["0", "-1", "abc", ""] {
+            assert_eq!(count_from(Some(ignored), Some(8)), 8, "{ignored:?}");
+        }
     }
 }

@@ -1286,29 +1286,20 @@ mod tests {
         again.unwrap();
     }
 
-    /// Many reads at once share the readers the store keeps, rather than each opening a SQLCipher connection of
-    /// its own, and a read inside a write never waits for one.
+    /// The store lends its readers again rather than open a SQLCipher connection for each read, and a read inside
+    /// a write takes one at once. How many at once share them is tested in readers.rs.
     #[test]
-    fn many_reads_at_once_open_no_more_connections_than_the_store_keeps() {
+    fn reads_one_after_another_share_one_kept_reader() {
         let (_dir, path) = temp_db("readers");
-        let store = std::sync::Arc::new(Store::open(&path, &[3u8; 32]).unwrap());
-        let start = std::sync::Arc::new(std::sync::Barrier::new(32));
-        let threads: Vec<_> = (0..32)
-            .map(|_| {
-                let (store, start) = (store.clone(), start.clone());
-                std::thread::spawn(move || {
-                    start.wait();
-                    for _ in 0..20 {
-                        store.read(|r| Ok(r.conn.query_row("select count(*) from sqlite_master", [], |row| row.get::<_, i64>(0))?)).unwrap();
-                    }
-                })
-            })
-            .collect();
-        for t in threads {
-            t.join().unwrap();
+        let store = Store::open(&path, &[3u8; 32]).unwrap();
+        for _ in 0..50 {
+            store
+                .read(|r| Ok(r.conn.query_row("select count(*) from sqlite_master", [], |row| row.get::<_, i64>(0))?))
+                .unwrap();
         }
-        assert!(store.readers.opened() <= store.readers() as u64, "{} opened", store.readers.opened());
+        assert_eq!(store.readers.opened(), 1);
         store.write(|_| store.read(|_| Ok(()))).unwrap();
+        assert!(store.readers() >= 1);
     }
 
     #[test]
