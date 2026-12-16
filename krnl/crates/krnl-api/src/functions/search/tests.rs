@@ -314,7 +314,10 @@ fn an_issue_key_finds_its_issue_first_however_it_is_written() {
     let hits = x.search(&x.w.owner, &format!("{project_key}-1"));
     assert_eq!(hits[0]["id"], first["id"]);
     // A key no issue has finds no issue by key.
-    assert!(x.search(&x.w.owner, &format!("{project_key}-99")).iter().all(|h| h["kind"] != "issue" || h["id"] != first["id"]));
+    assert!(x
+        .search(&x.w.owner, &format!("{project_key}-99"))
+        .iter()
+        .all(|h| h["kind"] != "issue" || h["id"] != first["id"]));
     // An issue in a folder Sam cannot open stays out, by key as by title.
     let hidden = x.w.ok(
         &x.w.owner,

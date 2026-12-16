@@ -79,7 +79,8 @@ fn first<T>(n: usize) -> impl FnMut(&T) -> bool {
 fn issue_key(text: &str) -> Option<(&str, f64)> {
     static KEY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let key = KEY.get_or_init(|| {
-        regex::Regex::new(r"^(?:([A-Za-z][A-Za-z0-9]{0,15})[-\s]+|([A-Za-z]{1,16}))([0-9]{1,9})$").expect("a valid pattern")
+        regex::Regex::new(r"^(?:([A-Za-z][A-Za-z0-9]{0,15})[-\s]+|([A-Za-z]{1,16}))([0-9]{1,9})$")
+            .expect("a valid pattern")
     });
     let c = key.captures(text)?;
     let project = c.get(1).or_else(|| c.get(2))?.as_str();
@@ -160,8 +161,12 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             let range = Index::get(Table::Issues, "by_projectId_and_number")?
                 .eq("projectId", str_of(project, "_id"))
                 .eq("number", super::js::js_number(number));
-            let (found, _) =
-                ask_page(r.walk_projected(&range, Order::Asc, &issue_fields)?, &viewer, |i| Ok(at(i)?.issues >= Level::View), 1)?;
+            let (found, _) = ask_page(
+                r.walk_projected(&range, Order::Asc, &issue_fields)?,
+                &viewer,
+                |i| Ok(at(i)?.issues >= Level::View),
+                1,
+            )?;
             if let Some(i) = found.into_iter().next() {
                 keyed = Some(str_of(i.get(), "_id").to_owned());
                 issue_rows.push(i);
@@ -177,9 +182,15 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let (issues, _) = if only_symbols(text) {
         let range = Index::get(Table::Issues, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
         let walk = r.walk_projected(&range, Order::Desc, &issue_fields)?.take_while(first(TITLE_SCAN));
-        ask_page(walk, &viewer, |i| Ok(str_of(i, "title").to_lowercase().contains(&lower) && at(i)?.issues >= Level::View), 10)?
+        ask_page(
+            walk,
+            &viewer,
+            |i| Ok(str_of(i, "title").to_lowercase().contains(&lower) && at(i)?.issues >= Level::View),
+            10,
+        )?
     } else {
-        let issues = r.search_projected(&matching(Table::Issues, "search_title", "title", text, &workspace_id)?, &issue_fields)?;
+        let issues =
+            r.search_projected(&matching(Table::Issues, "search_title", "title", text, &workspace_id)?, &issue_fields)?;
         ask_page(issues, &viewer, |i| Ok(not_keyed(i) && at(i)?.issues >= Level::View), 10)?
     };
     issue_rows.extend(issues);
@@ -215,10 +226,16 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         "archived",
         "title",
     ];
-    let title_matches = |d: &Doc| -> AppResult<bool> { Ok(str_of(d, "title").to_lowercase().contains(&lower) && doc_visible(d)?) };
+    let title_matches =
+        |d: &Doc| -> AppResult<bool> { Ok(str_of(d, "title").to_lowercase().contains(&lower) && doc_visible(d)?) };
     let (by_title, _) = if only_symbols(text) {
         let range = Index::get(Table::Docs, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
-        ask_page(r.walk_projected(&range, Order::Desc, &doc_fields)?.take_while(first(TITLE_SCAN)), &viewer, title_matches, 5)?
+        ask_page(
+            r.walk_projected(&range, Order::Desc, &doc_fields)?.take_while(first(TITLE_SCAN)),
+            &viewer,
+            title_matches,
+            5,
+        )?
     } else {
         let titled =
             r.search_projected(&matching(Table::Docs, "search_title", "title", text, &workspace_id)?, &doc_fields)?;
@@ -265,8 +282,13 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         };
         let project = project_id.map(|p| format!("p/{p}/")).unwrap_or_default();
         let url = format!("/w/{workspace_id}/{project}databases/{}", str_of(row, "_id"));
-        let shown =
-            hit("row", str_of(row, "_id"), str_of(row, "name"), &sub, &[("projectId", project_id), ("url", Some(&url))]);
+        let shown = hit(
+            "row",
+            str_of(row, "_id"),
+            str_of(row, "name"),
+            &sub,
+            &[("projectId", project_id), ("url", Some(&url))],
+        );
         database_hits.push(d.map(|_| shown));
     }
 

@@ -863,10 +863,19 @@ async fn every_kind_of_file_comes_back_through_an_export_and_an_import_and_a_mis
     let issue = s.ok(&s.owner, "issues:create", json!({ "projectId": project, "title": "Broken header" }));
     let issue = issue["id"].as_str().unwrap().to_owned();
     let spec = attach(&s.app, "issueId", &issue, "spec.txt", &bytes("spec.txt")).await;
-    s.ok(&s.owner, "attachments:attachToIssue", json!({ "issueId": issue, "files": [{ "storageId": spec, "name": "spec.txt" }] }));
+    s.ok(
+        &s.owner,
+        "attachments:attachToIssue",
+        json!({ "issueId": issue, "files": [{ "storageId": spec, "name": "spec.txt" }] }),
+    );
     let log = attach(&s.app, "issueId", &issue, "log.txt", &bytes("log.txt")).await;
-    s.ok(&s.owner, "issues:comment", json!({ "issueId": issue, "body": "", "files": [{ "storageId": log, "name": "log.txt" }] }));
-    let shot = s.app.store.write(|t| storage::store_imported(t, &s.app, &ws, &s.me, "image/png", &bytes("shot.png"))).unwrap();
+    s.ok(
+        &s.owner,
+        "issues:comment",
+        json!({ "issueId": issue, "body": "", "files": [{ "storageId": log, "name": "log.txt" }] }),
+    );
+    let shot =
+        s.app.store.write(|t| storage::store_imported(t, &s.app, &ws, &s.me, "image/png", &bytes("shot.png"))).unwrap();
     s.put(
         Table::IssueMedia,
         json!({ "workspaceId": ws, "issueId": issue, "storageId": shot, "createdBy": s.me, "name": "web-1-page.png",
@@ -876,7 +885,11 @@ async fn every_kind_of_file_comes_back_through_an_export_and_an_import_and_a_mis
     // A page's file, and a database row whose Files cell holds its page's file.
     let page = s.ok(&s.owner, "docs:create", json!({ "workspaceId": ws, "title": "Plan" }));
     let page = page.as_str().unwrap().to_owned();
-    let deck = s.app.store.write(|t| storage::store_imported(t, &s.app, &ws, &s.me, "application/pdf", &bytes("deck.pdf"))).unwrap();
+    let deck = s
+        .app
+        .store
+        .write(|t| storage::store_imported(t, &s.app, &ws, &s.me, "application/pdf", &bytes("deck.pdf")))
+        .unwrap();
     s.put(
         Table::DocMedia,
         json!({ "workspaceId": ws, "docId": page, "storageId": deck, "createdBy": s.me, "name": "deck.pdf",
@@ -898,13 +911,14 @@ async fn every_kind_of_file_comes_back_through_an_export_and_an_import_and_a_mis
         json!({ "workspaceId": ws, "title": "Logo", "markdown": "", "databaseRowId": row, "createdBy": s.me,
                 "updatedBy": s.me, "updatedAt": 1.0, "archived": false }),
     );
-    let logo = s.app.store.write(|t| storage::store_imported(t, &s.app, &ws, &s.me, "image/png", &bytes("logo.png"))).unwrap();
+    let logo =
+        s.app.store.write(|t| storage::store_imported(t, &s.app, &ws, &s.me, "image/png", &bytes("logo.png"))).unwrap();
     s.put(
         Table::DocMedia,
         json!({ "workspaceId": ws, "docId": row_page, "storageId": logo, "createdBy": s.me, "name": "logo.png",
                 "contentType": "image/png", "size": bytes("logo.png").len() }),
     );
-    s.patch(Table::DatabaseRows, &row, json!({ "values": { "title": "Logo", "f": [logo] } }));
+    s.patch(Table::DatabaseRows, &row, json!({ "pageId": row_page, "values": { "title": "Logo", "f": [logo] } }));
 
     // A board's image: named by its hash, as `boards:attach` names one, with no type of its own on the row.
     let board = s.put(
@@ -912,13 +926,23 @@ async fn every_kind_of_file_comes_back_through_an_export_and_an_import_and_a_mis
         json!({ "workspaceId": ws, "name": "Map", "theme": "light", "board": "{\"cards\":[]}", "snapshotAt": 0,
                 "createdBy": s.me, "updatedBy": s.me, "updatedAt": 1.0, "archived": false }),
     );
-    let image = s.app.store.write(|t| storage::store_imported(t, &s.app, &ws, &s.me, "image/png", &bytes("board.png"))).unwrap();
+    let image = s
+        .app
+        .store
+        .write(|t| storage::store_imported(t, &s.app, &ws, &s.me, "image/png", &bytes("board.png")))
+        .unwrap();
     s.put(Table::BoardMedia, json!({ "boardId": board, "name": "0123456789abcdef.png", "storageId": image }));
 
     let general_before = s.app.store.read(|r| r.get(Table::Channels, &s.general)).unwrap().unwrap();
     let named: Vec<(&str, Vec<u8>)> = [
-        (&notes, "notes.txt"), (&sketch, "sketch.png"), (&spec, "spec.txt"), (&log, "log.txt"), (&shot, "shot.png"),
-        (&deck, "deck.pdf"), (&logo, "logo.png"), (&image, "board.png"),
+        (&notes, "notes.txt"),
+        (&sketch, "sketch.png"),
+        (&spec, "spec.txt"),
+        (&log, "log.txt"),
+        (&shot, "shot.png"),
+        (&deck, "deck.pdf"),
+        (&logo, "logo.png"),
+        (&image, "board.png"),
     ]
     .into_iter()
     .map(|(id, name)| (id.as_str(), bytes(name)))
@@ -947,12 +971,18 @@ async fn every_kind_of_file_comes_back_through_an_export_and_an_import_and_a_mis
     let read_back = |id: &str, want: &[u8]| {
         assert!(readable(&to, &to.owner, id), "{id} is not readable");
         let meta = to.app.store.read(|r| storage::get_metadata(r, id)).unwrap().unwrap();
-        assert_eq!(meta.sha256, base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sha2::Sha256::digest(want)));
+        assert_eq!(
+            meta.sha256,
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sha2::Sha256::digest(want))
+        );
     };
     let messages = rows_of(&to, &new_ws, Table::Messages);
     let with_files = messages.iter().find(|m| str_of(m, "body") == "see attached").unwrap();
     let carried = with_files["files"].as_array().unwrap();
-    assert_eq!(carried.iter().map(|f| f["name"].clone()).collect::<Vec<_>>(), vec![json!("notes.txt"), json!("sketch.png")]);
+    assert_eq!(
+        carried.iter().map(|f| f["name"].clone()).collect::<Vec<_>>(),
+        vec![json!("notes.txt"), json!("sketch.png")]
+    );
     for (f, name) in carried.iter().zip(["notes.txt", "sketch.png"]) {
         read_back(f["storageId"].as_str().unwrap(), &bytes(name));
     }
@@ -996,11 +1026,7 @@ async fn every_kind_of_file_comes_back_through_an_export_and_an_import_and_a_mis
     let mut listed_again = 0;
     for table in ["messages", "issueMedia", "docMedia", "boardMedia"] {
         for row in &again[table] {
-            listed_again += if table == "messages" {
-                row["files"].as_array().map_or(0, Vec::len)
-            } else {
-                1
-            };
+            listed_again += if table == "messages" { row["files"].as_array().map_or(0, Vec::len) } else { 1 };
         }
     }
     assert_eq!(listed_again, 8);

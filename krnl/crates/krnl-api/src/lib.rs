@@ -1465,7 +1465,11 @@ mod tests {
         assert_ne!(again.secrets.topic, topic, "the topic secret is still new on each launch");
         let other_dir = test_dir("krnl-caller-pass-other-");
         let other = Store::open_for_test(&other_dir.path().join("krnl.db"), &[4u8; 32]).unwrap();
-        let other = App::new(other, Identity { token_identifier: "local|me".into(), name: "Me".into(), email: String::new() }, None);
+        let other = App::new(
+            other,
+            Identity { token_identifier: "local|me".into(), name: "Me".into(), email: String::new() },
+            None,
+        );
         assert!(realtime::verify(&other.secrets.realtime, &token).is_none(), "another database's core refuses it");
     }
 
