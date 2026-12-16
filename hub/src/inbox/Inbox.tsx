@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } from 'react';
 import { useQuery } from 'convex/react';
-import { format } from 'date-fns';
 import { Archive, ArchiveRestore, CheckCheck, Clock, FolderPlus, Hash, ListChecks, Mail, MailOpen, Undo2, UserPlus } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -25,6 +24,7 @@ import { useChecked, useEscapeClears } from '@/lib/selection';
 import { useListKeys } from '@/lib/useKeys';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
+import { weekdayDay } from '@/lib/dates';
 import { OPEN_LIMIT } from '../../shared/inbox';
 import { greeting, groupBySource, useMarkDone, useMarkRead, useReopen, useSnooze, useUnsnooze } from './actions';
 import { QUICK_SNOOZE, rowsOf, stepCursor, useRowActions, type Entry, type Mode, type RowSpec, type Tick } from './model';
@@ -258,7 +258,7 @@ export function Greeting({ name, empty, now = new Date() }: { name: string; empt
         {/* The day in the mono label face, as written: no capitals or tracking (spec 2.8, 10.12). Grey: it is not a
             wait. */}
         <p data-slot="inbox-date" className="font-mono text-2xs font-medium text-subtle-foreground tabular-nums">
-          {format(now, 'EEE d MMM')}
+          {weekdayDay(now, now)}
         </p>
         <p className="mt-1 type-title text-foreground">
           {greeting()}, {name}

@@ -40,6 +40,10 @@ test("when writes a 24-hour clock and the day first, whatever the browser's loca
   expect(when(new Date(2026, 11, 5, 14, 5).getTime(), now)).toBe('14:05');
   expect(when(new Date(2026, 11, 8, 9, 0).getTime(), now)).toBe('Tue, 09:00');
   expect(when(new Date(2026, 11, 14, 18, 30).getTime(), now)).toBe('Mon 14 Dec, 18:30');
+  // Past times too: a session last month said only "Sun, 09:00", any Sunday at all.
+  expect(when(new Date(2026, 11, 3, 9, 0).getTime(), now)).toBe('Thu, 09:00');
+  expect(when(new Date(2026, 10, 1, 9, 0).getTime(), now)).toBe('Sun 1 Nov, 09:00');
+  expect(when(new Date(2025, 10, 1, 9, 0).getTime(), now)).toBe('Sat 1 Nov 2025, 09:00');
 });
 
 test('greeting follows the hour', () => {
