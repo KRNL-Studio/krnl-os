@@ -159,6 +159,10 @@ test('on the day, every row and file of the workspace goes, and nothing of anyon
     )) as unknown as { tbl: string }[];
   expect((await rowsOf(w.ws)).length).toBeGreaterThan(10);
 
+  // Booking the deletion also started a run of it in the background, which reads the job, then the clock, and
+  // leaves a job that is not due. Each test here lets those runs end before it moves the clock: on a busy
+  // machine one read the moved clock, found the job due and ran it beside the test's own sweep.
+  await w.t.finishInProgressScheduledFunctions();
   // A day early, nothing happens.
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(at - DAY);
@@ -193,6 +197,7 @@ test('workspace and account cancellation expire at the deletion deadline', async
     const job = await ctx.scheduler.runAt(at, internal.accountDeletion.due, { userId });
     await ctx.db.patch('users', userId, { deletion: { at, requestedAt: Date.now(), job } });
   });
+  await w.t.finishInProgressScheduledFunctions();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(at);
   const results = await Promise.allSettled([
@@ -219,6 +224,7 @@ test.each([true, false])('a rolled-back deletion due job retries with backoff (l
     begin raise exception 'Workspace is busy' using errcode = '55P03'; end $$;
     create trigger block_delete before delete on ${w.t.schema}.documents
     for each row when (old.tbl = 'workspaces') execute function ${w.t.schema}.block_delete()`);
+  await w.t.finishInProgressScheduledFunctions();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(at);
   for (const [retry, delay] of [60_000, 120_000, 240_000].entries()) {
