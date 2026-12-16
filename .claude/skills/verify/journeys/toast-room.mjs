@@ -17,7 +17,8 @@ export default async ({ page, url, state, settle, shot }) => {
   const phone = (page.viewportSize()?.width ?? 1280) < 500;
   await page.goto(url(`${state.routes.settings}/codes`));
   await settle();
-  await page.getByRole("button", { name: "New code" }).click();
+  // The toolbar has New code, and so does the empty list below it.
+  await page.getByRole("button", { name: "New code" }).first().click();
   const dialog = page.getByRole("dialog");
   await dialog.waitFor();
   await dialog.getByRole("tab", { name: "An agent" }).click();
