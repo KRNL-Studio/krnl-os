@@ -117,3 +117,66 @@ test.each([
     scroll.remove();
   }
 });
+
+// The header row is as wide as the columns and the space after them. The rows were only as wide as the columns, so
+// at the far right the sticky canvas stopped 40 px short and every column sat left of its header.
+test('the rows are as wide as the header, space after the last column included', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  Object.defineProperty(document, 'fonts', { value: { ready: Promise.resolve() }, configurable: true });
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(private readonly resize: () => void) {}
+      observe() {
+        this.resize();
+      }
+      disconnect() {}
+    },
+  );
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+    setTransform: vi.fn(),
+    clearRect: vi.fn(),
+    fillRect: vi.fn(),
+  } as unknown as CanvasRenderingContext2D);
+  const scroll = document.body.appendChild(document.createElement('div'));
+  Object.defineProperties(scroll, { clientHeight: { value: 200 }, clientWidth: { value: 400 } });
+  const root = createRoot(scroll.appendChild(document.createElement('div')));
+  try {
+    await act(async () => {
+      root.render(
+        createElement(CanvasRows, {
+          scroll: { current: scroll },
+          cellPrefix: 'test',
+          rows: [],
+          layout: layoutRows([], 400, (text) => text.length * 7),
+          properties: [],
+          widths: [240, 160],
+          trailing: 40,
+          frozen: 0,
+          indexes: [],
+          visibleColumns: [],
+          offset: 0,
+          end: { row: 0, column: 0 },
+          range: { top: 0, bottom: 0, left: 0, right: 0 },
+          members: [],
+          editable: false,
+          engaged: false,
+          tree: false,
+          checked: new Set<string>(),
+          collapsedItems: new Set<string>(),
+          edit: vi.fn(),
+          open: vi.fn(),
+          select: vi.fn(),
+          toggleItem: vi.fn(),
+          toggleCheck: vi.fn(),
+        }),
+      );
+    });
+    expect(scroll.querySelector('canvas')?.parentElement?.style.width).toBe('440px');
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    scroll.remove();
+  }
+});

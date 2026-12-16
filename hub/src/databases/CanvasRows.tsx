@@ -38,6 +38,11 @@ type Props = {
   layout: RowLayout;
   properties: Property[];
   widths: number[];
+  /**
+   * Space after the last column, as the header row has it: the add-property button and the table's right padding.
+   * The rows are as wide, so at the far right the sticky canvas still lines up with the header.
+   */
+  trailing?: number;
   frozen: number;
   offset: number;
   indexes: number[];
@@ -714,7 +719,7 @@ export function CanvasRows(props: Props) {
   );
   return (
     // The rows' own height, not the canvas's: the canvas fits inside it, so painting can never grow the scroller.
-    <div style={{ height: layout.total, width: totalWidth, position: 'relative' }}>
+    <div style={{ height: layout.total, width: totalWidth + (props.trailing ?? 0), position: 'relative' }}>
       <canvas
         ref={canvas}
         className="db-grid-canvas"
