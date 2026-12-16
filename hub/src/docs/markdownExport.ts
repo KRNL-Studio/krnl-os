@@ -443,7 +443,9 @@ function table(block: ExportBlock, ctx: Context): string[] {
     if (!c) return ' ';
     if ((text(c.props?.textAlignment) || 'left') !== columns[i]) mixed = true;
     if (coloured(c.props?.backgroundColor) || coloured(c.props?.textColor)) colour = true;
-    return oneLine(c.content ?? [], ctx, true).trim() || ' ';
+    // A table drops the spaces at a cell's ends; those at its start are references already (breaks()).
+    const value = oneLine(c.content ?? [], ctx, true).replace(/[ \t]+$/, (end) => end.replace(/ /g, '&#32;').replace(/\t/g, '&#9;'));
+    return value || ' ';
   };
   const line = (cells: (TableCell | null)[]) => `| ${Array.from({ length: width }, (_, i) => cell(cells[i], i)).join(' | ')} |`;
   const lines = [line(grid[0] ?? []), `| ${columns.map((a) => ALIGN[a] ?? '---').join(' | ')} |`, ...grid.slice(1).map(line)];
@@ -472,14 +474,15 @@ const emptyParagraph = (block: ExportBlock) =>
   !(block.children ?? []).length &&
   (Array.isArray(block.content) ? block.content.length === 0 : !text(block.content));
 
-function render(blocks: ExportBlock[], ctx: Context): string[] {
+function render(blocks: ExportBlock[], ctx: Context, page = false): string[] {
   const out: string[] = [];
   let previousList: string | undefined;
   let ordinal = 0;
   let delimiter = '.';
-  // The empty paragraphs at the end are the editor's room to type, not a gap the writer left.
+  // The empty paragraphs at the end of the page are the editor's room to type, not a gap the writer left. Under a
+  // block an empty paragraph was put there, so it stays.
   let last = blocks.length - 1;
-  while (last >= 0 && emptyParagraph(blocks[last])) last--;
+  while (page && last >= 0 && emptyParagraph(blocks[last])) last--;
   for (const [i, block] of blocks.entries()) {
     if (i > last) break;
     if (block.type === 'numberedListItem') {
@@ -535,13 +538,14 @@ function one(block: ExportBlock, ctx: Context, number: string): Rendered {
         block.type === 'numberedListItem' ? number : block.type === 'checkListItem' ? `- [${props.checked ? 'x' : ' '}]` : '-';
       const indent = ' '.repeat(block.type === 'numberedListItem' ? marker.length + 1 : 2);
       const [written = '', ...rest] = inline(block.content, ctx).split('\n');
-      // An empty to-do is a bullet whose text is "[ ]", and an empty item ends before a blank line, so the
-      // blocks under it would fall out: either gets a no-break space.
-      const first = written || (block.type === 'checkListItem' || kids.length ? '&nbsp;' : '');
+      // An empty item is written with a no-break space. Empty, a to-do is a bullet whose text is "[ ]", an item ends
+      // before a blank line (so the blocks under it fall out), and a nested one cannot start under its parent's text.
+      const first = written || '&nbsp;';
       const body = [`${marker} ${first}`, ...rest.map((line) => indent + line)];
       const below = nested(indent);
       // A list inside an item follows it at once; anything else needs a blank line to stay in the item.
-      const tight = kids.every((k) => LISTS.has(k.type));
+      // A numbered list may follow text at once only when it starts at 1.
+      const tight = kids.every((k) => LISTS.has(k.type)) && !/^(?!1[.)])\d+[.)]/.test(below[0]?.trimStart() ?? '');
       // The delimiter is part of the list's kind: a change of delimiter is a new list.
       const list = block.type === 'numberedListItem' ? `${block.type}${number.slice(-1)}` : block.type;
       return { lines: below.length ? [...body, ...(tight ? [] : ['']), ...below] : body, list };
@@ -557,12 +561,15 @@ function one(block: ExportBlock, ctx: Context, number: string): Rendered {
       const code = Array.isArray(block.content)
         ? (block.content as Inline[]).map((c) => text(c.text)).join('')
         : text(block.content);
-      const language = text(props.language);
+      // Import reads these two languages as blocks of the app's own, so the code would come back as something else.
+      const stored = ['atlas-block', 'atlas-database-view'].includes(text(props.language));
+      if (stored) lose(ctx, 'formatting');
+      const language = stored ? '' : text(props.language);
       const fence = '`'.repeat(Math.max(3, ...Array.from(code.matchAll(/`+/g), (m) => m[0].length + 1)));
       return { lines: [`${fence}${language === 'text' ? '' : language}`, ...code.split('\n'), fence, ...flat(kids, ctx)] };
     }
     case 'divider':
-      return { lines: ['---'] };
+      return { lines: ['---', ...flat(kids, ctx)] };
     case 'table':
       return { lines: [...table(block, ctx), ...flat(kids, ctx)] };
     case 'paragraph': {
@@ -591,18 +598,17 @@ function media(block: ExportBlock, ctx: Context): string[] {
   const url = text(props.url);
   const name = text(props.name).replace(/[\r\n]+/g, ' ');
   const caption = text(props.caption).replace(/[\r\n]+/g, ' ');
-  if (!url) return [];
-  const own = ctx.files.own(url);
+  const own = !!url && ctx.files.own(url);
   if (block.type === 'image') {
     // The page's own image travels as its bytes, never as its address: a signed address carries a download token.
     const address = own ? ctx.files.inside.get(url) : url;
-    if (address) return [`![${escape(caption)}](${destination(address)}${name ? ` ${quoteTitle(name)}` : ''})`];
+    if (address) return [`![${escape(caption, false, true)}](${destination(address)}${name ? ` ${quoteTitle(name)}` : ''})`];
     lose(ctx, 'images');
     return [`*${escape(`Image not included: ${name || caption || 'an image'}`)}*`];
   }
   // A file, video or sound is never put in the Markdown: a link to it on the web, or its name.
   lose(ctx, 'files');
-  const label = escape(name || caption || url);
+  const label = escape(name || caption || url, false, true);
   if (!own && WEB.test(url)) return [`[${label}](${destination(relativePageLink(url, ctx.origin))})`];
   return [`*${escape(`File not included: ${name || caption || 'a file'}`)}*`];
 }
@@ -621,7 +627,7 @@ function other(block: ExportBlock, ctx: Context): string[] {
   } catch {
     // An address that does not parse is left out; the label still says what was there.
   }
-  if (href && label) lines.push(`[${escape(label)}](${destination(href)})`);
+  if (href && label) lines.push(`[${escape(label, false, true)}](${destination(href)})`);
   else if (label) lines.push(escape(label));
   const body = Array.isArray(block.content) ? inline(block.content, ctx) : '';
   if (body) lines.push(...(lines.length ? [''] : []), ...body.split('\n'));
@@ -681,7 +687,7 @@ export async function readableMarkdown(blocks: ExportBlock[], options: MarkdownO
     files.inside.set(url, fits ? data : undefined);
   }
   const ctx: Context = { origin: options.origin, files, losses: {} };
-  const lines = tidy(render(blocks, ctx));
+  const lines = tidy(render(blocks, ctx, true));
   // A page that opens with a rule, a "Key: value" line and a rule would read back as front matter.
   if (lines[0] === '---') lines[0] = '***';
   const markdown = lines.join('\n');

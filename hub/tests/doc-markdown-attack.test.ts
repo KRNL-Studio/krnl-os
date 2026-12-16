@@ -17,6 +17,18 @@ const para = (...runs: (string | [string, Styles])[]): ExportBlock => ({
   content: runs.map((run) => (typeof run === 'string' ? text(run) : text(run[0], run[1]))),
 });
 
+const empty = (): ExportBlock => ({ type: 'paragraph', content: [] });
+const bullet = (value: string, children: ExportBlock[] = []): ExportBlock => ({
+  type: 'bulletListItem',
+  content: value ? [text(value)] : [],
+  children,
+});
+const numbered = (value: string, props: Record<string, unknown> = {}): ExportBlock => ({
+  type: 'numberedListItem',
+  props,
+  content: value ? [text(value)] : [],
+});
+
 /** The marks the contract is about. */
 const MARK_NAMES = ['bold', 'italic', 'strike'];
 function chars(content: unknown): { ch: string; marks: string }[] {
@@ -311,5 +323,80 @@ describe('the addresses read as links where Markdown can say so', () => {
       { origin: ORIGIN },
     );
     expect(markdown).toBe('www\\.example.com\n\n[https\\://example.com/a](https://example.com/a)\n');
+  });
+});
+
+describe('a second reviewer: lists, where a list inside an item follows its text with no blank line', () => {
+  test('b1. an empty bullet indented under another (Enter, then Tab, then left)', async () => {
+    // Written "- Packing list\n  - ". An empty item cannot interrupt a paragraph, so "  - " is read as a setext
+    // underline: the parent's text becomes an h2 inside the item and the empty bullet is gone.
+    await roundTrip([bullet('Packing list', [bullet('')]), bullet('Tickets')]);
+  });
+
+  test('b2. an empty numbered item indented under a bullet', async () => {
+    // Written "- Agenda\n  1. ". The empty item cannot interrupt the paragraph either, so "1." is read as the
+    // paragraph's second line: the bullet's text becomes "Agenda\n1." and the numbered item is gone.
+    await roundTrip([bullet('Agenda', [numbered('')])]);
+  });
+
+  test('b3. a numbered list under a bullet that starts past 1', async () => {
+    // Written "- Steps left\n  3. Deploy\n  4. Announce". Only a list starting at 1 may interrupt a paragraph, so
+    // both lines join the bullet's text and the nested list is gone.
+    await roundTrip([bullet('Steps left', [numbered('Deploy', { start: 3 }), numbered('Announce')])]);
+  });
+});
+
+describe('a second reviewer: blocks the export left out without counting them', () => {
+  test('b4. an image or file placeholder never given a file (/image or /file, then nothing)', async () => {
+    // media() returns no lines for an empty url, and render() skips a block with no lines: both blocks vanish,
+    // and "files" or "images" is never counted (lose() comes after the early return).
+    // Now each is named and counted, as an image or file that could not be put in is.
+    const { markdown, losses } = await readableMarkdown(
+      [
+        para('Photos from the offsite:'),
+        { type: 'image', props: { url: '', caption: '', name: '' } },
+        { type: 'file', props: { url: '', name: '' } },
+        para('More to follow'),
+      ],
+      { origin: ORIGIN },
+    );
+    expect(losses).toEqual({ images: 1, files: 1 });
+    expect(markdown).toBe('Photos from the offsite:\n\n*Image not included: an image*\n\n*File not included: a file*\n\nMore to follow\n');
+  });
+
+  test('b5. an empty paragraph under a bullet (Enter, Tab, then Backspace turns the item into a paragraph)', async () => {
+    // render() drops the empty paragraphs at the end of every list of blocks, nested ones too, as the editor's
+    // room to type. Written "- Ideas": the child is gone, not a no-break space.
+    await roundTrip([bullet('Ideas', [empty()]), bullet('Plans')]);
+  });
+
+  test('b6. a paragraph indented under a divider with Tab', async () => {
+    // one() returns ['---'] for a divider and never looks at its children, so the paragraph is dropped and no
+    // indent is counted. Written "Part one\n\n---\n\nPart two".
+    const { losses } = await roundTrip([para('Part one'), { type: 'divider', children: [para('Indented by accident')] }, para('Part two')]);
+    expect(losses).toEqual({ indents: 1 });
+  });
+});
+
+describe('a second reviewer: text the export changed', () => {
+  test('b7. a table cell with a trailing space, not in the last column', async () => {
+    // cell() trims every cell, so "Total " is written "| Total | 12 |" and comes back "Total". The helper trims only
+    // the end of the whole table's text, so the space in the middle counts.
+    const cell = (value: string) => ({ type: 'tableCell', content: [text(value)], props: { textAlignment: 'left' } });
+    await roundTrip([
+      {
+        type: 'table',
+        content: { type: 'tableContent', rows: [{ cells: [cell('Item'), cell('Cost')] }, { cells: [cell('Total '), cell('12')] }] },
+      },
+    ]);
+  });
+
+  test('b8. a code block whose language is atlas-block (a page that documents the stored form)', async () => {
+    // Written "```atlas-block\n{...}\n```". Import reads that fence as a stored block, so the code block comes back
+    // as the paragraph its JSON describes (and text that is not JSON makes Import throw).
+    const json = '{\n  "type": "paragraph",\n  "content": [{ "type": "text", "text": "Hello", "styles": {} }]\n}';
+    // Now the code keeps its text and loses the language, which is counted.
+    const { losses } = await roundTrip([para('The stored form of one paragraph:'), { type: 'codeBlock', props: { language: 'atlas-block' }, content: [text(json)] }]);
+    expect(losses).toEqual({ formatting: 1 });
   });
 });
