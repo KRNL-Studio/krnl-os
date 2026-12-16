@@ -81,4 +81,11 @@ describe('the row that adds a part', () => {
     // A card drawn again keeps the row where it was put.
     expect(read('app.js')).toContain("<div class=\"adder${adderUp === c.id ? ' up' : ''}\">");
   });
+
+  test('goes above only when this bar fits over it too, and is let go with the selection', () => {
+    const selbar = read('selbar.js');
+    expect(selbar).toContain('const room = card.top - gap - r.height - bar.offsetHeight - 10;');
+    expect(selbar).toMatch(/&& room >= 8;/);
+    expect(selbar).toContain("if (!s) { placeAdder(null); bar.classList.remove('on'); return; }");
+  });
 });

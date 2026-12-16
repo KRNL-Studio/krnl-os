@@ -216,14 +216,14 @@ export default async ({ page, url, state, rpc, shot }) => {
   await shot("board-phone-more");
   await page.keyboard.press("Escape");
   await f.locator("#tools").getByRole("button", { name: "More to add" }).tap();
+  const cardsBefore = await f.evaluate(() => Atlas.board.cards.length);
   await f.locator("#moreMenu").getByRole("menuitem", { name: "Code" }).tap();
-  await page.waitForTimeout(300);
-  expect(
-    await f.evaluate(() => Atlas.board.cards.some((c) => c.components?.[0]?.kind === "code")),
-    "a tool from More adds its card",
-  );
+  const added = await f
+    .waitForFunction(() => Atlas.board.cards.some((c) => c.components?.[0]?.kind === "code"), null, { timeout: 5000 })
+    .then(() => true, () => false);
+  expect(added, "a tool from More adds its card");
   await f.evaluate(() => Atlas.undo());
-  await page.waitForTimeout(300);
+  await f.waitForFunction((n) => Atlas.board.cards.length === n, cardsBefore, { timeout: 5000 });
   await shot("board-phone-open");
 
   // Swipes on empty canvas and on a card, and a pinch: the camera moves, the cards stay.
@@ -303,7 +303,18 @@ export default async ({ page, url, state, rpc, shot }) => {
   await page.keyboard.press("End");
   await page.keyboard.type(", then saved");
   await shot("board-phone-writing");
-  await tap(empty);
+  /* Empty canvas as it is now: the bar over the selected card (three rows of 44px targets) covers the top of the
+     window, where the swipes began. */
+  const clear = await f.evaluate(() => {
+    for (let y = innerHeight - 160; y > 40; y -= 16)
+      for (const x of [innerWidth - 24, 24]) {
+        const el = document.elementFromPoint(x, y);
+        if (el?.closest("#stage") && !el.closest("[data-c], [data-arrow], [data-frame], .adder, .dot, .rz, .grip")) return [x, y];
+      }
+    return null;
+  });
+  expect(!!clear, "there is empty canvas to tap", clear);
+  await tap([box.x + clear[0], box.y + clear[1]]);
   expect(
     await f.evaluate(
       () => !document.activeElement?.isContentEditable && !Atlas.sc,

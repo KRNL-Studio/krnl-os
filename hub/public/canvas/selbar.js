@@ -185,7 +185,9 @@ const Selbar = (() => {
     if (r && r.height) {
       const card = adder.parentElement.getBoundingClientRect();
       const gap = 8 * camera.z;
-      up = card.bottom + gap + r.height > footTop(r.left, r.right) - 8 && card.top - gap - r.height >= 8;
+      // Above, it needs room for itself and for this bar over it, or the bar would fall to the foot of the window.
+      const room = card.top - gap - r.height - bar.offsetHeight - 10;
+      up = card.bottom + gap + r.height > footTop(r.left, r.right) - 8 && room >= 8;
     }
     const was = adderUp;
     adderUp = up ? id : null;
@@ -236,7 +238,7 @@ const Selbar = (() => {
       bar.setAttribute('aria-label', s?.arrow ? 'Arrow' : s?.cards.length > 1 ? `${s.cards.length} cards` : 'Card');
       if (focused) [...bar.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === focused)?.focus();
     }
-    if (!s) { bar.classList.remove('on'); return; }
+    if (!s) { placeAdder(null); bar.classList.remove('on'); return; }
     schedule();
   }
 
