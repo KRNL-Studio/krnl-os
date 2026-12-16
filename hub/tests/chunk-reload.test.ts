@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 function page() {
-  const state = { up: true, status: 200, heads: 0, overlays: 0, reload: vi.fn() };
+  const state = { up: true, status: 200, heads: 0, overlays: 0, reload: vi.fn(), listeners: new Map<string, (e: unknown) => void>() };
   const stored = new Map<string, string>();
   vi.stubGlobal('sessionStorage', {
     getItem: (k: string) => stored.get(k) ?? null,
@@ -15,7 +15,12 @@ function page() {
     createElement: () => ({ setAttribute() {}, style: {} }),
     body: { appendChild: () => void state.overlays++ },
   });
-  vi.stubGlobal('window', { location: { href: 'http://127.0.0.1:47000/w/one/docs', reload: state.reload } });
+  const listeners = new Map<string, (e: unknown) => void>();
+  vi.stubGlobal('window', {
+    location: { href: 'http://127.0.0.1:47000/w/one/docs', reload: state.reload },
+    addEventListener: (type: string, fn: (e: unknown) => void) => void listeners.set(type, fn),
+  });
+  Object.assign(state, { listeners });
   vi.stubGlobal(
     'fetch',
     vi.fn(async (_url: string, init?: RequestInit) => {
@@ -82,5 +87,22 @@ test('after a deploy it reloads at once, and not again within the minute', async
   const again = await import('../src/lib/chunkReload');
   expect(again.reloadForUpdate()).toBe(false);
   await vi.advanceTimersByTimeAsync(0);
+  expect(p.reload).toHaveBeenCalledTimes(1);
+});
+
+test("Vite's failed preload goes on to the page that asked, so its panel says why, and the reload still waits", async () => {
+  // Cancelling the event made Vite swallow the error and hand React.lazy nothing, so the built app's panel said
+  // "This page could not load" with Try again while offline, instead of saying it opens once you reconnect.
+  const p = page();
+  p.up = false;
+  const { installChunkReload } = await import('../src/lib/chunkReload');
+  installChunkReload();
+  const event = { payload: new TypeError('Failed to fetch dynamically imported module: /assets/MyIssues-abc.js'), preventDefault: vi.fn() };
+  p.listeners.get('vite:preloadError')!(event);
+  expect(event.preventDefault).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(p.reload).not.toHaveBeenCalled();
+  p.up = true;
+  await vi.advanceTimersByTimeAsync(10_000);
   expect(p.reload).toHaveBeenCalledTimes(1);
 });

@@ -68,8 +68,10 @@ function showUpdating() {
 
 /** Catch every failed chunk, wherever it was asked for: Vite's preload helper, React.lazy, a bare import(). */
 export function installChunkReload() {
-  window.addEventListener('vite:preloadError', (e) => {
-    e.preventDefault();
+  // The error is left to go on to whatever asked for the file. Vite swallows it when this event is cancelled, and the
+  // import then gives nothing: React.lazy failed on that instead, so the page's panel said "This page could not load"
+  // with Try again, not that it opens once the home answers. A bare import() reaches the handler below.
+  window.addEventListener('vite:preloadError', () => {
     reloadForUpdate();
   });
   window.addEventListener('unhandledrejection', (e) => {
