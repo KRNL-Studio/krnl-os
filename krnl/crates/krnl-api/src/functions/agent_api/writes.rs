@@ -462,17 +462,25 @@ pub fn issue_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verifie
     }
     let session_id = verified.session.clone();
     if claim {
-        let queued = open_queue_job(&i);
-        let shared_queue_claim = (queued || (a.contains_key("revision") && i.contains_key("workQueue")))
-            && shared_workspace(w, str_of(&i, "workspaceId"))?;
-        if shared_queue_claim {
+        // A claim with a revision still names a queue job if it closed since the agent read it.
+        let queue_claim = open_queue_job(&i) || a.contains_key("revision");
+        if queue_claim && shared_workspace(w, str_of(&i, "workspaceId"))? {
             if a.keys().any(|key| !matches!(key.as_str(), "id" | "key" | "claim" | "revision")) {
                 return Err(bad("Send a shared queue claim separately from other issue changes"));
             }
             let revision = a.get("revision").and_then(Value::as_f64);
             claim_work_bound(ctx, w, me, &issue_id, revision, verified.run.as_deref())?;
-        } else if queued {
-            claim_work(ctx, w, me, &issue_id, None)?;
+        } else if queue_claim {
+            let revision = a
+                .get("revision")
+                .map(|value| {
+                    value
+                        .as_f64()
+                        .filter(|n| n.fract() == 0.0 && (1.0..=9_007_199_254_740_991.0).contains(n))
+                        .ok_or_else(|| bad("revision must be the current job revision"))
+                })
+                .transpose()?;
+            claim_work(ctx, w, me, &issue_id, revision)?;
         } else {
             // Finished work is not picked up again by accident.
             let was = str_of(&i, "status");

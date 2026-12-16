@@ -293,6 +293,7 @@ const tools = [
     add_labels: { type: 'array', items: { type: 'string' }, description: 'With ids: labels to add, keeping the others.' },
     remove_labels: { type: 'array', items: { type: 'string' }, description: 'With ids: labels to take off.' },
     claim: { type: 'boolean', description: 'Returns the project\'s working rules (rules), which you follow, and suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead.' },
+    revision: { type: 'integer', minimum: 1, description: 'When claiming a queue job, send the revision from work_queue. The KRNL OS core refuses the claim if the job has changed.' },
     take_over: { type: 'boolean', description: 'With claim: take the issue from the person assigned to it. Only when they asked you to.' },
     reopen: { type: 'boolean', description: 'With claim: claim a done or canceled issue and move it back to In progress. Without it, claiming one is refused.' },
     status,

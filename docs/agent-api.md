@@ -849,6 +849,7 @@ Change an issue, by key or id. claim: true makes it yours and in progress. Do th
 | `add_labels` | list of string | no | With ids: labels to add, keeping the others. |
 | `remove_labels` | list of string | no | With ids: labels to take off. |
 | `claim` | boolean | no | Returns the project's working rules (rules), which you follow, and suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead. |
+| `revision` | integer | no | When claiming a queue job, send the revision from work_queue. The KRNL OS core refuses the claim if the job has changed. |
 | `take_over` | boolean | no | With claim: take the issue from the person assigned to it. Only when they asked you to. |
 | `reopen` | boolean | no | With claim: claim a done or canceled issue and move it back to In progress. Without it, claiming one is refused. |
 | `status` | `triage` or `backlog` or `todo` or `in_progress` or `in_review` or `done` or `canceled` | no |  |

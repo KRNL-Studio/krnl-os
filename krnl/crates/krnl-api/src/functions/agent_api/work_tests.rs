@@ -185,6 +185,34 @@ fn real_agent_api_claims_and_submits_without_gaining_review_authority_or_bypassi
 }
 
 #[test]
+fn an_agent_cannot_claim_a_retry_with_the_previous_queue_revision() {
+    let w = World::new("work-claim-revision");
+    let s = w.studio("Queue test");
+    let key = agents(&w, &s);
+    let issue = w.issue(&s, json!({ "projectId": w.project(&s, "Queue"), "title": "Agent job" }));
+    let id = issue["id"].as_str().unwrap();
+    w.ui(
+        "workQueue:configure",
+        json!({ "issueId": id, "reviewerId": s.owner, "dependsOn": [], "budgetMinutes": 5, "maxAttempts": 2 }),
+    );
+    w.ok(&key, BOT, "issue_update", json!({ "id": id, "claim": true }));
+    w.ok(&key, BOT, "work_result", result(id, json!(2)));
+    w.ui("workQueue:review", json!({ "issueId": id, "revision": 3, "accept": false, "note": "Try again" }));
+
+    let claim = |revision: Value| json!({ "id": id, "claim": true, "revision": revision });
+    let job = || row(&w, Table::Issues, id)["workQueue"].clone();
+    let before = job();
+    refused(&w, &key, "issue_update", claim(json!(1)), "conflict", "The job changed. Refresh before trying again");
+    for invalid in [Value::Null, json!("4"), json!(0), json!(1.5), json!(9_007_199_254_740_992_u64)] {
+        refused(&w, &key, "issue_update", claim(invalid), "bad_request", "revision must be the current job revision");
+    }
+    assert_eq!(job(), before);
+    let reply = w.dispatch(&key, BOT, "issue_update", claim(before["revision"].clone()));
+    assert!(matches!(reply, crate::functions::agent_dispatch::Reply::Result(_)), "{reply:?}");
+    assert_eq!(job()["attempts"], 2);
+}
+
+#[test]
 fn work_arguments_refuse_in_typescripts_order_before_touching_the_job() {
     let w = World::new("work-arguments");
     let s = w.studio("KRNL");
