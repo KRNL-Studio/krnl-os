@@ -186,6 +186,24 @@ test('messages and the live feed expose resolved mention names, omitted when emp
   expect(feed.find((m: any) => m.id === mentioned.id)).toMatchObject({ mentions: ['codex@test'] });
 });
 
+test("messages name only the members a message was written with, never one of another workspace", async () => {
+  const t = setup({ currentRunner: true });
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const sam = await signIn(t, 'Sam');
+  const elsewhere = await sam.mutation(api.workspaces.create, { name: 'Elsewhere' });
+  const samId = (await sam.query(api.members.list, { workspaceId: elsewhere })).find((m) => m.member.name === 'Sam')!.member._id;
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  await call('codex@test', 'checkin');
+  const rohitId = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'Rohit')!.member._id;
+  const general = (await owner.query(api.workspaces.get, { workspaceId }))!.channels.find((c) => !c.projectId)!._id;
+  const id = await owner.mutation(api.messages.send, { channelId: general, body: `<@${samId}> and <@${rohitId}>` });
+  const rows = await call('codex@test', 'messages');
+  expect(rows.find((m: any) => m.id === id)).toMatchObject({ text: '@someone and @Rohit' });
+});
+
 test('check-in defaults to a compact personal inbox and issue summaries, with full opt-in', async () => {
   const t = setup({ currentRunner: true });
   const owner = await signIn(t, 'Rohit');

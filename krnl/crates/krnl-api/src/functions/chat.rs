@@ -30,8 +30,9 @@ use super::people::{mention_ids, People};
 use super::purge::{purge, Options, Root, RootKind};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    access, assert_can_at, decider_for, device_for, folders_of, in_workspace, is_admin, lets, perms_at, perms_for,
-    require_member, seen_member, sees_own, unique, viewer_for, widens, Decision, Feature, Folders, Level, Perms, Place,
+    access, assert_can_at, decider_for, device_for, directory_of, folders_of, in_workspace, is_admin, lets, perms_at,
+    perms_for, require_member, seen_member, sees_own, unique, viewer_for, widens, Decision, Feature, Folders, Level,
+    Perms, Place,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -281,6 +282,7 @@ fn session_handle<'b>(body: &'b str, id: &str) -> Option<&'b str> {
 
 fn mentions_in(ctx: &Ctx, w: &Write, me: &Doc, channel: &Doc, body: &str) -> AppResult<Found> {
     let folders = folders_of(ctx, w, str_of(me, "workspaceId"))?;
+    let directory = directory_of(ctx, w, me)?;
     let mut out = Found::default();
     for raw in mention_ids(body) {
         if !is_id_of(&raw, Table::Members) {
@@ -289,6 +291,12 @@ fn mentions_in(ctx: &Ctx, w: &Write, me: &Doc, channel: &Doc, body: &str) -> App
         let Some(m) = w.get(Table::Members, &raw)? else { continue };
         if str_of(&m, "workspaceId") != str_of(me, "workspaceId") || truthy(m.get("removed")) {
             continue;
+        }
+        // Someone hidden from a guest stays an id in the text, named to no one.
+        if let Some(directory) = &directory {
+            if !directory.sees(ctx, w, &m)? {
+                continue;
+            }
         }
         out.mentions.push(str_of(&m, "_id").to_owned());
         out.names.insert(str_of(&m, "_id").to_owned(), str_of(&m, "name").to_owned());

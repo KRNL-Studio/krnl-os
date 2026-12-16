@@ -879,9 +879,20 @@ pub fn activity(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         return Err(error);
     }
     let mut people = People::new(r);
+    // A mention is named only for a member of the issue's workspace whom the reader's directory shows.
+    let directory = directory_of(ctx, r, p.me.get())?;
+    let workspace_id = str_of(p.project.get(), "workspaceId");
+    let shown = |m: &Doc| -> AppResult<bool> {
+        Ok(str_of(m, "workspaceId") == workspace_id
+            && match &directory {
+                Some(d) => d.sees(ctx, r, m)?,
+                None => true,
+            })
+    };
     let mut page = Vec::with_capacity(entries.len());
     for entry in entries {
-        let names = people.names(mention_ids(str_of(entry.get(), "body")).iter().map(String::as_str))?;
+        let ids = mention_ids(str_of(entry.get(), "body"));
+        let names = people.names_shown(ids.iter().map(String::as_str), &shown)?;
         let author = people.person(opt_str(entry.get(), "authorId"))?;
         page.push(entry.map(|mut entry| {
             entry.remove("relatedIssueId");

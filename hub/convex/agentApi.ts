@@ -40,7 +40,7 @@ import { mintUploadUrl } from '../server/engine/runtime';
 import { archiveChannel, createChannel, updateChannel } from './channels';
 import { channelWithin, createFolder, fileItem, fileManyFor, moveFolder, removeFolder, renameFolder, setFolderAccess, visibleFolder, type ItemKind } from './folders';
 import { cancelRun, defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, promptFor, QUEUE_CHECK_MS, summon, TAIL_MAX } from './runs';
-import { mentionIds, plain } from './lib/mentions';
+import { plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor } from './lib/colors';
 import { takeVisible } from './lib/scan';
@@ -684,10 +684,10 @@ export function lookups(ctx: QueryCtx) {
 export type Lookups = ReturnType<typeof lookups>;
 
 async function messageOut(ctx: QueryCtx, m: Doc<'messages'>, look: Lookups = lookups(ctx), max?: number) {
+  // Only the mentions the message was written with are named, as the chat shows them (messages.ts, namesFor).
   const names = new Map<string, string>();
-  for (const id of mentionIds(m.body)) {
-    const nid = ctx.db.normalizeId('members', id);
-    const x = nid ? await look.member(nid) : null;
+  for (const id of m.mentions) {
+    const x = await look.member(id);
     if (x) names.set(id, x.name);
   }
   const channel = await look.channel(m.channelId);
