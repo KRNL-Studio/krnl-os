@@ -149,15 +149,23 @@ describe('the caret in a card just made, or double-clicked', () => {
     const typeIn = slice('function typeIn(cardId, cmpId) {', '\n}\n');
     expect(typeIn).not.toMatch(/setTimeout|requestAnimationFrame/);
     const press = slice("stage.addEventListener('pointerdown', e => {", '\n  });\n');
-    expect(press.startsWith("stage.addEventListener('pointerdown', e => {\n    ownPress = false;")).toBe(true);
-    const onCard = press.indexOf('&& typeIn(cardId,');
+    expect(press.startsWith("stage.addEventListener('pointerdown', e => {\n    ownPress = false;\n    typeDue = null;")).toBe(true);
+    // On a card the press is cancelled at once and can still drag the card; on empty canvas the card is made then.
+    const onCard = press.indexOf('typeDue = { cardId,');
     const onCanvas = press.indexOf('typeIn(fresh.id);');
-    for (const at of [onCard, onCanvas]) {
+    for (const [at, end] of [[onCard, '}'], [onCanvas, 'return;']] as const) {
       expect(at).toBeGreaterThan(0);
-      const after = press.slice(at, press.indexOf('return;', at));
+      const after = press.slice(at, press.indexOf(end, press.indexOf('\n', at)));
       expect(after).toContain('e.preventDefault();');
       expect(after).toContain('ownPress = true;');
     }
+    expect(press.slice(onCard, press.indexOf('// Pressing on one of several selected cards'))).not.toContain('return;');
+    // The caret goes in as the press lifts, only when no card moved, and with no timer.
+    const lift = slice("stage.addEventListener('pointerup', e => {", '\n  });\n');
+    expect(lift).toContain('const writeIn = !!due && (!mode || lifting) && !(lifting && Atlas.board.cards.some(');
+    expect(lift.trimEnd().endsWith('if (writeIn) typeIn(due.cardId, due.cmpId);\n  });')).toBe(true);
     expect(app).toContain("addEventListener('mousedown', e => { if (ownPress) { ownPress = false; e.preventDefault(); } }, true);");
+    // With no mousedown after the cancelled press, the press still ends, so a later press elsewhere is not cancelled.
+    expect(app).toContain("addEventListener('pointerup', () => { ownPress = false; }, true);");
   });
 });

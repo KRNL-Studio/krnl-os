@@ -5003,6 +5003,7 @@ function wire() {
      touch branch below returns before the mouse logic runs. */
   const taps = new Map();
   stage.addEventListener('pointercancel', e => {
+    typeDue = null;
     if (box) { box.el?.remove(); box = null; mode = null; }
     taps.delete(e.pointerId);
     if (fingers.delete(e.pointerId)) beginGesture();
@@ -5021,16 +5022,22 @@ function wire() {
     return n;
   };
 
-  /* A press that has put the caret somewhere itself (a double-click that makes a card,
-     or starts writing in one) is cancelled, so the browser does not move the focus to
+  /* A press that puts the caret somewhere itself (a double-click that makes a card,
+     or that writes in one as it lifts) is cancelled, so the browser does not move the focus to
      where it landed, or select a word there, once the handler returns. Cancelling the
      pointerdown does that in Chrome and Safari. The mousedown is cancelled too, for a
      browser that still sends one. */
   let ownPress = false;
   addEventListener('mousedown', e => { if (ownPress) { ownPress = false; e.preventDefault(); } }, true);
+  // A browser that sends no mousedown after a cancelled pointerdown sends the pointerup: the press ends there.
+  addEventListener('pointerup', () => { ownPress = false; }, true);
+
+  // The card a double-click on it will put the caret in, once the press lifts where it began.
+  let typeDue = null;
 
   stage.addEventListener('pointerdown', e => {
     ownPress = false;
+    typeDue = null;
     if (!onBoard()) return;
     // A frame's name is a button of its own, and the field that renames it is for typing in.
     // So is a card's comment badge.
@@ -5127,14 +5134,14 @@ function wire() {
         return;
       }
       /* A double-click on a card, away from its words, is for writing in it: the caret
-         goes to the end of the piece of writing under the pointer, or of the card's first.
-         Left selected, the card took the keys typed next as its shortcuts. */
-      if (presses === 2 && !Present.on && !window.READONLY && !e.target.closest('[contenteditable], input, textarea, select')
-          && typeIn(cardId, e.target.closest('[data-k]')?.dataset.k)) {
+         goes to the end of the piece of writing under the pointer, or of the card's first,
+         when the press lifts without having moved the card. Left selected, the card took
+         the keys typed next as its shortcuts. The press can still pick the card up and
+         drag it. It is cancelled, so the browser moves the focus nowhere in between. */
+      if (presses === 2 && !Present.on && !window.READONLY && !e.target.closest('[contenteditable], input, textarea, select')) {
+        typeDue = { cardId, cmpId: e.target.closest('[data-k]')?.dataset.k };
         e.preventDefault();
         ownPress = true;
-        mode = null;
-        return;
       }
       // Pressing on one of several selected cards picks them all up together.
       if (Atlas.picked.has(top)) {
@@ -5361,6 +5368,15 @@ function wire() {
       beginGesture();
       return;
     }
+    // A double-click on a card that moved nothing puts the caret in it, as the press ends.
+    const due = typeDue;
+    typeDue = null;
+    const lifting = (mode === 'move' || mode === 'many') && !!target;
+    const writeIn = !!due && (!mode || lifting) && !(lifting && Atlas.board.cards.some(c => {
+      const p = startPositions.get(c.id);
+      return p && (c.x !== p.x || c.y !== p.y);
+    }));
+
     stage.classList.remove('panning');
     document.body.classList.remove('dragging');
     pushAxis = new Map();
@@ -5460,6 +5476,7 @@ function wire() {
     }
     mode = null; target = null;
     try { stage.releasePointerCapture(e.pointerId); } catch {}
+    if (writeIn) typeIn(due.cardId, due.cmpId);
   });
 
   stage.addEventListener('wheel', e => {
