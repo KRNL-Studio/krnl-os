@@ -447,8 +447,9 @@ clears. Phone: full width minus 16, above the safe area, actions in a "⋯" past
 44 px, panel ground, 1px `--border` bottom only when the body is scrolled (`data-scrolled`), padding 0 16
 (the trail's first crumb has 8 px of its own padding, so its text starts at 24). Left: phone sidebar trigger,
 then the **trail**. Right: `actions` (Toolbar rule, 3.5). Trail: parents 13/400 text-3, separators `/` text-3,
-last crumb 13/500 text-1; a project crumb carries its 8 px mark. Phone: back arrow + parent name, title 15/600.
-The chips row (3.5) is part of the sticky header block, under the 44 px row.
+last crumb 13/500 text-1; a project crumb carries its 8 px mark. Phone: back arrow + parent name, title 15/600;
+a project's tab page (4.2) shows the sidebar button and the project's name instead, with the 44 px tab row under
+the header. The chips row (3.5) is part of the sticky header block, under the header row and the tab row.
 
 ```tsx
 type Crumb = { label: string; href?: string; markColour?: string; icon?: LucideIcon };
@@ -468,8 +469,8 @@ description paragraph. A section with no items does not render (no "None yet" li
 ### 3.5 Toolbar, Filter and Display
 
 The rule: **a page header shows at most four controls**, in this order: Filter, Display, view
-SegmentedControl, one creation action. Plus, on record pages only, a "⋯" menu. Search is not a box on list
-pages.
+SegmentedControl, one creation action. Plus, on record pages only, a "⋯" menu. On a phone a list page may end
+with a "⋯" that names its other actions, counted within the four. Search is not a box on list pages.
 - **Filter** (28 px ghost, `ListFilter`, label "Filter" from 1024 px up): a Popover (not a Menu) holding the
   existing cmdk `Command`: a search field over the field list (Assignee, Folder, Status, Priority, Label,
   Pinned, Stale). Enter or click on a field opens its value page in the same popover; Backspace on an empty
@@ -507,6 +508,7 @@ Phone: 32 px face, 44 hit.
   Open/Done pill and the Knowledge switch.
 - **Tabs** (page-level views: database views, settings on phone does not use tabs): 28 px items, 13/500
   text-2, active text-1 with a 2 px text-1 underline at the bottom of the 36 px bar, `--border` under the bar.
+  Phone: a project's tabs (4.2) are a 44 px row of 44 px items, which scrolls sideways.
 - **Switch**: 28 x 16 track, full radius; off `--ink-300`, on `--foreground`; thumb 12 px, `--background`
   when on, `--card` when off (dark) or white (light). Disabled 0.45.
 - **Checkbox**: 16 px, `--radius-xs`, 1px `--input`; checked fill `--foreground`, 12 px check in
@@ -711,12 +713,14 @@ with a "+" on hover (always on touch). From top:
    the legacy hosted backend), to whoever can read the project's knowledge (decision 16). The tabs show on those
    pages only (any chat channel counts as Chat); an issue, a doc, an open App Page or settings keep the trail
    alone. From 768 px only the project's crumb comes before the tabs, so they sit in the same place on every tab
-   page: crumbs that only repeat the tab's name are kept for screen readers and phones, and a channel's switcher
-   follows the tabs after a slash. Below 768 px the same tabs are a 44 px row of their own under the header
+   page: crumbs that only repeat the tab's name are kept for screen readers only, and a channel's switcher follows
+   the tabs after a slash. Below 768 px the same tabs are a 44 px row of their own under the header
    (`PhoneProjectTabs`), scrolling sideways with a fade at the edge that has more; the header then holds the
-   sidebar button and the project's name, and a channel's switcher follows the name after a slash. Folders, Product docs, Releases, Dev mode, Changelog, Rules and Archive are not tabs: set-up
-   tools live in project settings > Tools, the project "⋯" menu and the command menu. Dropping a doc on a
-   project row moves it out of its folder (`onDropRef`).
+   sidebar button and the project's name, and a channel's switcher follows the name after a slash. While the
+   keyboard is up for a field, the row is hidden, so a chat keeps its room for messages. Folders, Product docs,
+   Releases, Dev mode, Changelog, Rules and Archive are not tabs: set-up tools live in project settings > Tools,
+   the project "⋯" menu and the command menu. Dropping a doc on a project row moves it out of its folder
+   (`onDropRef`).
 5. **Foot print**: the signature print (5.2) rises behind the bottom 224 px of the sidebar, under the projects
    and the footer.
 6. **Footer**: one 32 px row: Avatar sm + name 13/500 text-2 + a 28 px Settings icon. Avatar menu `md`:
