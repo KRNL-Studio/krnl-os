@@ -85,9 +85,11 @@ export function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** Whether a file shows as a picture: an image type a browser draws. SVG is left out, as a file to download. */
+/** Whether a file shows as a picture: an image type a browser draws. Every use draws it in an <img>, where an
+ *  SVG runs nothing, and the server sends an SVG under its own type for that (server/files.ts). Opened from its
+ *  link, an SVG downloads. */
 export function isImage(contentType: string): boolean {
-  return /^image\/(png|jpe?g|gif|webp|avif|bmp)$/i.test(contentType);
+  return /^image\/(png|jpe?g|gif|webp|avif|bmp|svg\+xml)$/i.test(contentType);
 }
 
 /** Which of `files` may be added beside `held` already in the box, and why each other one may not. */
