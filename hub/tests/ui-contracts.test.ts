@@ -25,7 +25,7 @@ import { AgentGlyph } from '../src/components/texture/AgentGlyph';
 import { TextureField } from '../src/components/texture/TextureField';
 import { ContextMenu, isMenuItem } from '../src/components/ui/context-menu';
 // @ts-expect-error: a plain .mjs script with no types
-import { analyse, main as hueBudget, overBudget, pictures } from '../scripts/hue-budget.mjs';
+import { ALLOWED, analyse, main as hueBudget, overBudget, pictures } from '../scripts/hue-budget.mjs';
 
 let root: Root;
 let host: HTMLDivElement;
@@ -276,6 +276,39 @@ describe('hue-budget', () => {
     const marked = analyse(img, { dpr: 1, exclude: [{ x: 0, y: 0, w: 10, h: 10 }] });
     expect(marked.orange).toBe(0);
     expect(marked.families).toHaveLength(1);
+  });
+
+  test('counts a danger box as a hue family but not as orange', () => {
+    // The light danger red (--danger-fg #c4302a) is 11 degrees from the brand's hue.
+    const img = image(40, 40, (x, y) => (x < 10 && y < 10 ? [0xc4, 0x30, 0x2a] : [20, 20, 19]));
+    expect(analyse(img).orange).toBe(100);
+    const danger = analyse(img, { dpr: 1, exclude: [{ x: 0, y: 0, w: 10, h: 10, orange: false }] });
+    expect(danger.orange).toBe(0);
+    expect(danger.families).toHaveLength(1);
+  });
+
+  // Each entry leaves a colour out of checklist 3 and 5, so each needs the spec section that allows it. A new one
+  // is added here and in the script together, with its section.
+  test('leaves out only what the spec allows, each with its section', () => {
+    expect(ALLOWED.map((a: { kind: string; selector: string }) => [a.kind, a.selector])).toEqual([
+      ['mark', '[data-krnl-mark]'],
+      ['avatar', '[data-slot="avatar"]'],
+      ['project', '[data-slot="project-mark"]'],
+      ['status', '[data-slot="status-glyph"], [data-slot="priority-glyph"]'],
+      ['waiting', '[data-slot="waiting-dot"], [data-slot="sidebar-menu-badge"][data-waiting]'],
+      ['texture', '.texture-field'],
+      ['content', '[data-user-content]'],
+      ['provider', '[data-provider-mark]'],
+      ['landing', '.landing'],
+      ['danger', '.text-danger-fg, [data-variant="danger"]'],
+    ]);
+    for (const a of ALLOWED as { spec: string; why: string; orange?: boolean; grow?: number }[]) {
+      expect(a.spec).toMatch(/^(\d\.\d+|\d)\b/);
+      expect(a.why.length).toBeGreaterThan(20);
+    }
+    // Only danger keeps counting as a hue family; only avatars reach past their box (the presence ring).
+    expect(ALLOWED.filter((a: { orange?: boolean }) => a.orange === false).map((a: { kind: string }) => a.kind)).toEqual(['danger']);
+    expect(ALLOWED.filter((a: { grow?: number }) => a.grow).map((a: { kind: string }) => a.kind)).toEqual(['avatar']);
   });
 
   // Checklist 3 and 5 (spec 9) as a command anyone can run on a folder of screenshots (U74).

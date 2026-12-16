@@ -519,7 +519,8 @@ export const MapCanvas = forwardRef<MapHandle, Props>(function MapCanvas(props, 
 
   const n = tip?.n;
   return (
-    <div ref={wrap} className="absolute inset-0 overflow-hidden bg-background">
+    // The map draws a person's own history: its colours are their content (data-user-content, spec 2.5).
+    <div ref={wrap} data-user-content className="absolute inset-0 overflow-hidden bg-background">
       <canvas ref={canvas} tabIndex={0} aria-label="Map of your history. Drag or use the arrow keys to pan, scroll, pinch or press plus and minus to zoom, click a branch to focus it. Press Tab for a list of the branches." className="block size-full cursor-grab touch-none outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring" />
       <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-lg bg-popover p-1 shadow-float max-sm:hidden">
         <canvas ref={mini} aria-hidden className="pointer-events-auto block h-26 w-35 cursor-crosshair" />

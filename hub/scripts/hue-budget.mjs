@@ -13,9 +13,9 @@
  * may show it: name it with `--waiting` (any part of its file name, such as `inbox`), and its orange is reported but
  * allowed.
  *
- * Next to each picture an optional `shot.png.boxes.json` ({ dpr, exclude: [{ x, y, w, h, kind }] }, CSS px) names
- * what is left out: the mark (`[data-krnl-mark]`), avatars (`[data-slot=avatar]`) and user content
- * (`[data-user-content]`). A journey writes it with `writeBoxes(page, path)` right after its screenshot.
+ * Next to each picture an optional `shot.png.boxes.json` ({ dpr, exclude: [{ x, y, w, h, kind, orange? }] }, CSS px)
+ * names what is left out: the elements `ALLOWED` lists, each with the spec section that allows its colour. A journey
+ * writes it with `writeBoxes(page, path)` right after its screenshot.
  */
 import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -51,6 +51,63 @@ export function oklch(r, g, b) {
   return [L, Math.hypot(A, B), h < 0 ? h + 360 : h];
 }
 
+/**
+ * The allowlist: elements whose colour the spec allows, so the budget leaves them out, each with its section and why.
+ * Nothing else is left out, so a colour anywhere else counts. An entry with `orange: false` still counts as a hue
+ * family and only stops its pixels counting as orange: the danger red sits within 15 degrees of the brand's hue but is
+ * its own colour. `grow` widens an element's box by that many CSS px, for what it draws outside itself.
+ * tests/ui-contracts.test.ts holds this list as it is: a new entry needs its spec section, there and here.
+ */
+export const ALLOWED = [
+  { kind: 'mark', selector: '[data-krnl-mark]', spec: '2.4 (4)', why: 'The brand mark is orange.' },
+  {
+    kind: 'avatar',
+    selector: '[data-slot="avatar"]',
+    grow: 4,
+    spec: '2.5, 3.16',
+    why: 'People and agents keep a muted identity hue. Presence is a green ring drawn 3.5 px outside the avatar.',
+  },
+  {
+    kind: 'project',
+    selector: '[data-slot="project-mark"]',
+    spec: '2.4, 2.5',
+    why: 'A project mark is the colour its project was given, kept away from orange and red by markColour.',
+  },
+  {
+    kind: 'status',
+    selector: '[data-slot="status-glyph"], [data-slot="priority-glyph"]',
+    spec: '2.5, 3.15',
+    why: 'Status hues appear only inside the 14 px status and priority glyphs; urgent is a danger square.',
+  },
+  {
+    kind: 'waiting',
+    selector: '[data-slot="waiting-dot"], [data-slot="sidebar-menu-badge"][data-waiting]',
+    spec: '2.4 (1) and (2)',
+    why: 'The waiting dot and the orange Inbox count show only while something waits on the viewer.',
+  },
+  { kind: 'texture', selector: '.texture-field', spec: '2.4 (5), decision 14', why: 'The signature print is amber.' },
+  {
+    kind: 'content',
+    selector: '[data-user-content]',
+    spec: '2.4 (6), 2.5',
+    why: 'User content: doc text, board cards, database options, charts and the history map.',
+  },
+  {
+    kind: 'provider',
+    selector: '[data-provider-mark]',
+    spec: '7 (Sign-in and join)',
+    why: "A sign-in provider's mark keeps the provider's own colours.",
+  },
+  { kind: 'landing', selector: '.landing', spec: '2.8, 8', why: 'The landing page is outside the overhaul.' },
+  {
+    kind: 'danger',
+    selector: '.text-danger-fg, [data-variant="danger"]',
+    orange: false,
+    spec: '2.5, 3.8, 3.9, 3.10, 7 (Settings)',
+    why: 'The danger red of a delete, an error and the Danger group is its own colour, not orange.',
+  },
+];
+
 const BRAND_HUE = oklch(...BRAND)[2];
 const hueGap = (a, b) => Math.abs(((a - b + 540) % 360) - 180);
 
@@ -64,23 +121,26 @@ export function analyse(image, boxes = { dpr: 1, exclude: [] }) {
   const n = width * height;
   // -1: not counted (grey, or left out); otherwise the hue bucket.
   const bucket = new Int8Array(n).fill(-1);
+  // 1: left out altogether; 2: a hue family, but not orange.
   const out = new Uint8Array(n);
-  for (const { x, y, w, h } of boxes.exclude ?? []) {
+  for (const { x, y, w, h, orange: isOrange } of boxes.exclude ?? []) {
     const x0 = Math.max(0, Math.floor(x * dpr));
     const y0 = Math.max(0, Math.floor(y * dpr));
     const x1 = Math.min(width, Math.ceil((x + w) * dpr));
     const y1 = Math.min(height, Math.ceil((y + h) * dpr));
-    for (let yy = y0; yy < y1; yy++) out.fill(1, yy * width + x0, yy * width + Math.max(x0, x1));
+    const mark = isOrange === false ? 2 : 1;
+    for (let yy = y0; yy < y1; yy++)
+      for (let i = yy * width + x0; i < yy * width + Math.max(x0, x1); i++) if (out[i] !== 1) out[i] = mark;
   }
   let orange = 0;
   for (let i = 0; i < n; i++) {
-    if (out[i]) continue;
+    if (out[i] === 1) continue;
     const o = i * 4;
     if (data[o + 3] < 128) continue;
     const [, c, h] = oklch(data[o], data[o + 1], data[o + 2]);
     if (c < CHROMA_FLOOR) continue;
     bucket[i] = Math.floor(h / BUCKET_DEG) % (360 / BUCKET_DEG);
-    if (c >= ORANGE_CHROMA && hueGap(h, BRAND_HUE) <= ORANGE_SPREAD_DEG) orange++;
+    if (!out[i] && c >= ORANGE_CHROMA && hueGap(h, BRAND_HUE) <= ORANGE_SPREAD_DEG) orange++;
   }
   // Connected areas of one bucket, 4-connected, kept when they reach the minimum area.
   const minArea = MIN_AREA_CSS * dpr * dpr;
@@ -115,19 +175,20 @@ export function analyse(image, boxes = { dpr: 1, exclude: [] }) {
   };
 }
 
-/** The boxes a screenshot leaves out, read from the page in CSS px. */
+/** The boxes a screenshot leaves out (`ALLOWED`), read from the page in CSS px. */
 export async function collectBoxes(page) {
-  return page.evaluate(() => {
-    const kinds = { mark: '[data-krnl-mark]', avatar: '[data-slot="avatar"]', content: '[data-user-content]' };
+  return page.evaluate((allowed) => {
     const exclude = [];
-    for (const [kind, selector] of Object.entries(kinds)) {
+    for (const { kind, selector, grow = 0, orange } of allowed) {
       for (const el of document.querySelectorAll(selector)) {
         const r = el.getBoundingClientRect();
-        if (r.width && r.height) exclude.push({ kind, x: r.x, y: r.y, w: r.width, h: r.height });
+        if (!r.width || !r.height) continue;
+        const box = { kind, x: r.x - grow, y: r.y - grow, w: r.width + 2 * grow, h: r.height + 2 * grow };
+        exclude.push(orange === false ? { ...box, orange } : box);
       }
     }
     return { dpr: window.devicePixelRatio, exclude };
-  });
+  }, ALLOWED.map(({ kind, selector, grow, orange }) => ({ kind, selector, grow, orange })));
 }
 
 /** Write the sidecar for a screenshot just taken at `pngPath`. */
