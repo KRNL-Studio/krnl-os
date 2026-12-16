@@ -346,9 +346,11 @@ describe('AppToaster on a phone', () => {
     toast('Message sent');
     await shown('Message sent');
     expect(style('--toast-bottom')).toBe('72px');
-    top = 480;
+    // The keyboard takes the foot of the screen and the composer rides above it; only the scroll says so here.
+    Object.assign(viewport, { height: 500 });
+    top = 456;
     await act(async () => void viewport.dispatchEvent(new Event('scroll')));
-    await vi.waitFor(() => expect(style('--toast-bottom')).toBe(`${844 - 480 + 8}px`));
+    await vi.waitFor(() => expect(style('--toast-bottom')).toBe(`${844 - 456 + 8}px`));
     act(() => root.unmount());
     expect(add.mock.calls.map((c) => c[0])).toContain('scroll');
     expect(remove.mock.calls.map((c) => c[0])).toContain('scroll');

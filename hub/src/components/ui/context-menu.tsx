@@ -144,8 +144,7 @@ function Items({ items }: { items: MenuItemSpec[] }) {
               key={item.id}
               // A row with a check is one choice of several (a theme): a screen reader hears which is chosen, as in the
               // phone's sheet.
-              role={item.checked === undefined ? undefined : 'menuitemradio'}
-              aria-checked={item.checked}
+              {...(item.checked === undefined ? {} : { role: 'menuitemradio', 'aria-checked': item.checked })}
               disabled={item.disabled}
               data-danger={item.danger || undefined}
               className={cn(item.danger && 'text-danger-fg data-highlighted:bg-danger-bg focus:bg-danger-bg')}
