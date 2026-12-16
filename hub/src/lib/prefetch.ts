@@ -13,6 +13,13 @@ export function prefetchBoards() {
   pages.BoardRoute.prefetch();
 }
 
+/** The project page: its own code, under every page of a project. Not when the person has asked the browser to
+ *  save data: it is fetched when the page opens instead. */
+export function prefetchProject() {
+  if ((navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData) return;
+  pages.ProjectPage.prefetch();
+}
+
 export const prefetchFor: Record<string, ((path?: string) => void) | undefined> = {
   docs: prefetchDocs,
   boards: prefetchBoards,
@@ -30,7 +37,7 @@ export function prefetchRoute(path: string) {
   // A page inside a project opens through the project's page, which is code of its own: warming
   // only the board under it left the project's page to load after the shell, then the board (KOB-83).
   const inProject = /^\/w\/[^/]+\/p\/[^/]+/.test(path);
-  if (inProject) pages.ProjectPage.prefetch();
+  if (inProject) prefetchProject();
   // A page or board link (also inside a project) loads its editor or canvas, the slow part.
   if (/\/databases\/[^/]+/.test(path)) {
     pages.DatabasePage.prefetch();
