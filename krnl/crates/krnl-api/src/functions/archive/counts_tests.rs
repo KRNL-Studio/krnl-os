@@ -12,7 +12,8 @@ fn counts(x: &Fx, who: &Identity) -> Value {
 }
 
 fn archive(x: &Fx, targets: Value) {
-    let done = x.ok(&x.rohit, "archive:setMany", json!({ "workspaceId": x.s.ws, "archived": true, "targets": targets }));
+    let done =
+        x.ok(&x.rohit, "archive:setMany", json!({ "workspaceId": x.s.ws, "archived": true, "targets": targets }));
     assert_eq!(done["skipped"], json!([]), "{done}");
 }
 
@@ -41,7 +42,8 @@ fn each_project_with_archived_things_is_counted_once_as_its_own_archive_lists_th
     x.doc(&x.rohit, "Plan details", Some(&plan));
     let notes = x.doc(&x.rohit, "Notes", None);
     let board = x.made(&x.rohit, "boards:create", json!({ "workspaceId": ws, "projectId": vale, "name": "Map" }));
-    let channel = x.made(&x.rohit, "channels:create", json!({ "workspaceId": ws, "projectId": vale, "name": "launch" }));
+    let channel =
+        x.made(&x.rohit, "channels:create", json!({ "workspaceId": ws, "projectId": vale, "name": "launch" }));
     // Another project with nothing archived, and one archived itself: neither is listed.
     let quiet = x.w.project(&x.s, "Quiet");
     x.ok(&x.rohit, "docs:create", json!({ "workspaceId": ws, "projectId": quiet, "title": "Live" }));
@@ -126,4 +128,41 @@ fn every_project_is_counted_not_only_the_first_twenty() {
     for p in &projects {
         assert!(listed.contains(&row(p, (1, 0, 0))), "{p}");
     }
+}
+
+#[test]
+fn counts_continue_past_the_archive_lists_display_limits() {
+    use crate::functions::fields;
+    use krnl_core::Table;
+
+    let x = Fx::new("archive-counts-full");
+    x.w.app
+        .store
+        .write(|tx| {
+            let base = json!({
+                "workspaceId": x.s.ws, "projectId": x.vale, "createdBy": x.s.owner,
+                "updatedBy": x.s.owner, "updatedAt": 1, "archived": true
+            });
+            for i in 0..1001 {
+                let mut doc = base.clone();
+                doc["title"] = json!(format!("Page {i}"));
+                doc["markdown"] = json!("");
+                tx.insert(Table::Docs, fields(doc))?;
+            }
+            for i in 0..201 {
+                let mut board = base.clone();
+                board["name"] = json!(format!("Map {i}"));
+                board["theme"] = json!("light");
+                board["board"] = json!("{}");
+                board["snapshotAt"] = json!(0);
+                tx.insert(Table::Boards, fields(board))?;
+                let channel = json!({
+                    "workspaceId": x.s.ws, "projectId": x.vale, "name": format!("room-{i}"), "archivedAt": 1
+                });
+                tx.insert(Table::Channels, fields(channel))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(counts(&x, &x.rohit), json!([row(&x.vale, (1001, 201, 201))]));
 }

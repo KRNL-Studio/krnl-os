@@ -6,7 +6,7 @@
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppResult, Table};
-use krnl_store::{Doc, Order, Read, Write};
+use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -19,7 +19,8 @@ use super::many::each_once;
 use super::projects::{assert_may_change_project, update_project_for, ProjectPatch, Status};
 use super::{str_of, Functions, Run};
 use crate::access::{
-    access, assert_can_at, in_workspace, require_member, seen_member, visible_project_ids, Feature, Level, Place,
+    access, ask_page, assert_can_at, in_workspace, is_admin, require_member, seen_member, visible_project_ids, Feature,
+    Level, Place,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -152,29 +153,14 @@ struct CountsArgs {
     workspace_id: String,
 }
 
-/// A query of this core's, by its path: the counts read through the very queries each project's Archive uses.
-fn query(path: &str) -> super::Query {
-    match super::find(path, "query") {
-        Some(Run::Query(q)) => q,
-        _ => unreachable!("{path} is a query of this core"),
-    }
+/// Pages archived with their parents come back together. Count the visible roots as Project Archive does.
+fn top_pages(docs: &[Visible<Doc>]) -> usize {
+    let ids: std::collections::HashSet<_> = docs.iter().map(|d| str_of(d.get(), "_id")).collect();
+    docs.iter().filter(|d| !ids.contains(str_of(d.get(), "parentId"))).count()
 }
 
-/// Of `docs:list`'s archived pages, those its project's Archive lists: a page archived with the page it is beneath
-/// comes back with it, so only the top one counts.
-fn top_pages(listed: &Value) -> usize {
-    let docs = listed["docs"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let ids: std::collections::HashSet<&str> = docs.iter().filter_map(|d| d["_id"].as_str()).collect();
-    docs.iter().filter(|d| d["parentId"].as_str().is_none_or(|p| !ids.contains(p))).count()
-}
-
-/// `archive:projectCounts`: each project that holds archived pages, boards or channels, with how many of each, for
-/// Settings > Archive, in one call and for every project (the page used to ask three queries for each of up to 20).
-/// Each count is what that project's own Archive lists, read through the queries it uses (`docs:list` with
-/// `archived`, `boards:archived` and `channels:archived`), so the rules are theirs: a project the person cannot see
-/// is never named, nothing in a folder they may not open is counted, and channels are counted for an admin only. A
-/// project being deleted, or archived itself, is not listed, as the page lists neither. One holding nothing archived
-/// that the person may see is left out, so a project's name is never the answer to anything it hides.
+/// Count the archive of each live project the viewer can see. Use the same permissions as the three
+/// archive lists, without their display limits. Read only the fields needed to place and count each row.
 fn project_counts(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let CountsArgs { workspace_id } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
@@ -191,26 +177,51 @@ fn project_counts(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let (projects, _) = r
         .scan(Table::Projects, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?
         .visible_page(&viewer, &listed, usize::MAX);
-    let channels = query("channels:archived")(ctx, r, json!({ "workspaceId": workspace_id }))?;
-    let mut out: Vec<Visible<Value>> = vec![];
+    let ac = access(ctx, r, me.get());
+    let mut out = vec![];
     for p in projects {
-        let id = str_of(p.get(), "_id").to_owned();
-        let docs = query("docs:list")(ctx, r, json!({ "workspaceId": workspace_id, "projectId": id, "archived": true }))?;
-        let boards = query("boards:archived")(ctx, r, json!({ "workspaceId": workspace_id, "projectId": id }))?;
-        let pages = top_pages(docs.get());
-        let boarded = boards.get().as_array().map_or(0, Vec::len);
-        let chats = channels.get().as_array().into_iter().flatten().filter(|c| c["projectId"] == json!(id)).count();
-        if pages + boarded + chats == 0 {
-            continue;
+        let id = str_of(p.get(), "_id");
+        let range = |table, index| -> AppResult<krnl_store::IndexRange> {
+            Ok(Index::get(table, index)?.eq("workspaceId", workspace_id.as_str()).eq("projectId", id))
+        };
+        let perms = ac.perms(Some(id))?;
+        let pages = if perms.docs >= Level::View {
+            let docs = range(Table::Docs, "by_workspaceId_and_projectId")?;
+            let fields =
+                ["workspaceId", "projectId", "folderId", "parentId", "databaseRowId", "databaseTemplateId", "archived"];
+            let archived = r.walk_projected(&docs, Order::Asc, &fields)?.filter(|d| {
+                truthy(d.get("archived")) && !d.contains_key("databaseRowId") && !d.contains_key("databaseTemplateId")
+            });
+            let (rows, _) =
+                ask_page(archived, &viewer, |d| ac.open(ac.list_place(d, None)?.folder_id.as_deref()), usize::MAX)?;
+            top_pages(&rows)
+        } else {
+            0
+        };
+        let boards = if perms.boards >= Level::View {
+            let boards = range(Table::Boards, "by_workspaceId_and_projectId_and_archived")?.eq("archived", true);
+            let archived = r.walk_projected(&boards, Order::Asc, &["workspaceId", "projectId", "folderId"])?;
+            ask_page(archived, &viewer, |b| ac.can(&Place::of(b), Feature::Boards, Level::View), usize::MAX)?.0.len()
+        } else {
+            0
+        };
+        let channels = if is_admin(me.get()) {
+            let channels = range(Table::Channels, "by_workspaceId_and_projectId")?;
+            let archived = r
+                .walk_projected(&channels, Order::Asc, &["workspaceId", "folderId", "archivedAt"])?
+                .filter(|c| truthy(c.get("archivedAt")));
+            ask_page(archived, &viewer, |c| ac.open(c.get("folderId").and_then(Value::as_str)), usize::MAX)?.0.len()
+        } else {
+            0
+        };
+        if pages + boards + channels > 0 {
+            out.push(p.map(|project| json!({ "projectId": project["_id"], "pages": pages, "boards": boards, "channels": channels })));
         }
-        out.push(p.zip(docs).zip(boards).map(
-            |_| json!({ "projectId": id, "pages": pages, "boards": boarded, "channels": chats }),
-        ));
     }
-    Ok(Visible::from_rows(out).flatten().zip(channels).map(|(rows, _)| Value::Array(rows)))
+    Ok(Visible::from_rows(out).flatten().map(Value::Array))
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod counts_tests;
+#[cfg(test)]
+mod tests;
