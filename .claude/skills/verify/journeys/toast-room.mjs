@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 /* No toast covers a button in an open dialog (KOB-118). On a phone a dialog is a bottom sheet with its buttons at
    the bottom, and toasts once lay over them. Settings > Room codes > New code > An agent, then Make agent invite
    with no name raises an error toast while the dialog stays open. Its box must not overlap any button in the
-   dialog. On a computer toasts stay bottom right. Run it with and without --phone. */
+   dialog. On a computer toasts stay bottom right. On a phone they sit bottom centre, risen above the whole sheet
+   (spec 3.17). Run it with and without --phone. */
 
 const overlaps = (a, b) =>
   a.x < b.x + b.width &&
@@ -66,11 +67,19 @@ export default async ({ page, url, state, settle, shot }) => {
 
   const box = toasts[0];
   const size = page.viewportSize();
-  if (phone)
+  if (phone) {
+    const sheet = await dialog.evaluate((d) => d.getBoundingClientRect().toJSON());
+    for (const t of toasts)
+      assert.ok(
+        t.y + t.height <= sheet.y,
+        `on a phone toasts rise above the sheet: ${JSON.stringify(t)} over the sheet at ${sheet.y}`,
+      );
+    const middle = box.x + box.width / 2;
     assert.ok(
-      box.y < size.height / 2,
-      `on a phone toasts sit at the top, not at ${box.y}`,
+      Math.abs(middle - size.width / 2) <= 2,
+      `on a phone toasts are centred, not at ${box.x} wide ${box.width}`,
     );
+  }
   else
     assert.ok(
       box.y > size.height / 2 && box.x > size.width / 2,
@@ -89,6 +98,6 @@ export default async ({ page, url, state, settle, shot }) => {
       .getPropertyValue("--toast-room")
       .trim(),
   );
-  assert.ok(!phone || room === "0px", `the room is given back, not ${room}`);
+  assert.ok(room === "" || room === "0px", `the room is given back, not ${room}`);
   await dialog.getByRole("button", { name: "Cancel" }).click();
 };
