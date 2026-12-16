@@ -11,7 +11,7 @@ const LICENSE = 'https://github.com/KRNL-Studio/krnl-os/blob/main/LICENSE';
 const link = 'underline underline-offset-4 hover:no-underline';
 
 const COPY: Record<HeldSlug, { title: string; body: ReactNode }> = {
-  download: {
+  'download': {
     title: 'Download KRNL OS',
     body: (
       <>
@@ -19,8 +19,7 @@ const COPY: Record<HeldSlug, { title: string; body: ReactNode }> = {
         <a href={RELEASES} className={link}>
           KRNL OS releases on GitHub
         </a>
-        . If the list there is empty, the first public build is still to come. KRNL OS is source available under
-        the{' '}
+        . If the list there is empty, the first public build is still to come. KRNL OS is source available under the{' '}
         <a href={LICENSE} className={link}>
           PolyForm Noncommercial License 1.0.0
         </a>
@@ -32,7 +31,7 @@ const COPY: Record<HeldSlug, { title: string; body: ReactNode }> = {
       </>
     ),
   },
-  docs: { title: 'KRNL Cloud guides', body: 'The KRNL Cloud guides are not published yet.' },
+  'docs': { title: 'KRNL Cloud guides', body: 'The KRNL Cloud guides are not published yet.' },
   'docs/billing': { title: 'KRNL Cloud billing', body: 'The KRNL Cloud guides are not published yet.' },
   'docs/export': { title: 'Exporting your workspace', body: 'The KRNL Cloud guides are not published yet.' },
 };
