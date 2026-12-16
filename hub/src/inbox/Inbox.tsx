@@ -22,6 +22,7 @@ import { useLocality } from '@/shell/locality';
 import { isAdmin, useShellActions, useWorkspace } from '@/shell/workspace';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { useListKeys } from '@/lib/useKeys';
+import { WelcomeJoiner } from '@/pages/WelcomeJoiner';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
 import { OPEN_LIMIT } from '../../shared/inbox';
@@ -200,6 +201,7 @@ export function Inbox() {
           )
         )}
         {openEmpty && !w.projects.length && !older.length && <GetStarted />}
+        {tab === 'open' && <WelcomeJoiner />}
       </PageBody>
       {picked.length > 0 && (
         // Straight in the panel, after the body: the dock is sticky at the foot of a long list and, on a short one,

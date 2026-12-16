@@ -1,0 +1,117 @@
+// @vitest-environment happy-dom
+// QH-15: someone who joins a workspace with a code lands on its Inbox with a welcome that names the workspace, a few
+// of its projects and #general, once. Whoever made the workspace, a local workspace and people who joined long ago
+// never see it.
+import { act, createElement as h } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MemoryRouter } from 'react-router';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
+
+vi.mock('../src/backend/react', () => ({
+  useQuery: () => undefined,
+  useMutation: () => vi.fn(async () => null),
+  useAction: () => vi.fn(async () => null),
+  useConvex: () => ({ subscribe: () => () => {}, current: () => ({ value: undefined, error: null, loaded: false }) }),
+}));
+
+const { HomesContext } = await import('../src/homes/context');
+const { WelcomeJoiner, JOINER_WINDOW_MS } = await import('../src/pages/WelcomeJoiner');
+
+const MADE = Date.UTC(2026, 10, 2, 9, 0);
+const JOINED = Date.UTC(2026, 11, 14, 10, 30);
+const NOW = JOINED + 60 * 60_000;
+
+function workspace(over: { joined?: number; role?: string; projects?: number } = {}): WorkspaceData {
+  const names = ['Website relaunch', 'Mobile', 'Launch', 'Billing'];
+  return {
+    workspace: { _id: 'w1', _creationTime: MADE, name: 'Northwind', color: '#888888' },
+    me: {
+      _id: 'm7',
+      _creationTime: over.joined ?? JOINED,
+      kind: 'human',
+      role: over.role ?? 'member',
+      name: 'Sam Ito',
+    },
+    perms: {},
+    projects: names
+      .slice(0, over.projects ?? 4)
+      .map((name, i) => ({ project: { _id: `p${i}`, name, color: '#b45309' }, perms: {} })),
+    channels: [{ _id: 'c1', name: 'general' }],
+    folders: [],
+  } as unknown as WorkspaceData;
+}
+
+let root: ReturnType<typeof createRoot>;
+let host: HTMLDivElement;
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  localStorage.clear();
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+});
+
+async function show(w: WorkspaceData, where: 'hosted' | 'local' = 'hosted') {
+  if (where === 'local') vi.stubGlobal('__KRNL_LOCAL__', { token: 't', platform: 'macos' });
+  const home = {
+    home: { id: where === 'local' ? 'local' : 'vps-1', hostType: where === 'local' ? 'local' : 'vps', name: 'Home' },
+  };
+  await act(() =>
+    root.render(
+      h(
+        HomesContext.Provider,
+        { value: home as never },
+        h(WorkspaceContext, { value: w }, h(MemoryRouter, null, h(WelcomeJoiner, { now: NOW }))),
+      ),
+    ),
+  );
+  return host.textContent ?? '';
+}
+
+const links = () => [...host.querySelectorAll('a')].map((a) => [a.textContent, a.getAttribute('href')]);
+
+test('a new joiner sees the workspace, three of its projects and #general', async () => {
+  const text = await show(workspace());
+  expect(text).toContain('Welcome to Northwind');
+  expect(links()).toEqual([
+    ['Website relaunch', '/w/w1/p/p0'],
+    ['Mobile', '/w/w1/p/p1'],
+    ['Launch', '/w/w1/p/p2'],
+    ['Say hello in #general', '/w/w1/chat/c1'],
+  ]);
+  expect(text).toContain('Everyone in the workspace is here');
+});
+
+test('it shows once: after leaving the Inbox it does not come back', async () => {
+  expect(await show(workspace())).toContain('Welcome to Northwind');
+  await act(() => root.unmount());
+  root = createRoot(host);
+  expect(await show(workspace())).toBe('');
+});
+
+test('Dismiss hides it at once, and for good', async () => {
+  await show(workspace());
+  const dismiss = host.querySelector<HTMLButtonElement>('button[aria-label="Dismiss"]')!;
+  await act(async () => dismiss.click());
+  expect(host.textContent).toBe('');
+  await act(() => root.unmount());
+  root = createRoot(host);
+  expect(await show(workspace())).toBe('');
+});
+
+test('whoever made the workspace, a local workspace, an old member and an empty workspace get none', async () => {
+  // The owner's row is made with the workspace.
+  expect(await show(workspace({ joined: MADE + 1_000, role: 'owner' }))).toBe('');
+  expect(await show(workspace(), 'local')).toBe('');
+  vi.unstubAllGlobals();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  expect(await show(workspace({ joined: NOW - JOINER_WINDOW_MS - 1 }))).toBe('');
+  expect(await show(workspace({ projects: 0 }))).toBe('');
+});
