@@ -97,6 +97,12 @@ function resolveCoordinate(c: Coordinate, rows: DatabaseRow[]): Coordinate {
   return { row, column: c.column, id: rows[row]?._id };
 }
 
+/**
+ * Space after the last column, in the header, the rows and the totals alike: room for the add-property button, and
+ * the table's right padding when there is none.
+ */
+export const GRID_TRAIL = 40;
+
 export function TableGrid({
   databaseId,
   rows: inputRows,
@@ -518,11 +524,7 @@ export function TableGrid({
             }
           }}
         >
-          <div
-            className="db-grid-header"
-            role="row"
-            style={{ width: virtualColumns.getTotalSize() + (onAddProperty ? 40 : 0) }}
-          >
+          <div className="db-grid-header" role="row" style={{ width: virtualColumns.getTotalSize() + GRID_TRAIL }}>
             {visibleColumns.map((i) => (
               <div
                 role="columnheader"
@@ -610,6 +612,7 @@ export function TableGrid({
             layout={layout}
             properties={properties}
             widths={gridWidths}
+            trailing={GRID_TRAIL}
             frozen={frozen}
             offset={offset}
             indexes={rowItems.map((v) => v.index)}
@@ -640,7 +643,7 @@ export function TableGrid({
             </div>
           )}
           {hasTotals && (
-            <div className="db-grid-totals" role="row" style={{ width: virtualColumns.getTotalSize() }}>
+            <div className="db-grid-totals" role="row" style={{ width: virtualColumns.getTotalSize() + GRID_TRAIL }}>
               {visibleColumns.map((i) => (
                 <div className="db-grid-cell" role="gridcell" key={properties[i].id} style={styles(i)}>
                   {config.totals?.[properties[i].id]
@@ -774,7 +777,7 @@ function CardList({
               key={row._id}
               className="db-card-row"
               data-select-row
-              style={{ paddingLeft: (row.ancestors?.length ?? 0) * 12 }}
+              style={{ marginLeft: (row.ancestors?.length ?? 0) * 12 }}
             >
               {ticks && !row.contextOnly && (
                 <SelectCheck

@@ -238,6 +238,20 @@ test('all Phase 1 types validate and untrusted SQL inputs remain parameters', ()
   expect(() =>
     validateProperties([{ id: "x');drop table atlas.documents;--", name: 'Title', type: 'title' }]),
   ).toThrow();
+  // A formula naming a missing property is refused with one plain message, not an error wrapped in an error.
+  let refusal: unknown;
+  try {
+    validateProperties([
+      { id: 'title', name: 'Title', type: 'title' },
+      { id: 'f', name: 'F', type: 'formula', settings: { formula: { expression: 'prop("Missing")', resultType: 'number' } } },
+    ]);
+  } catch (e) {
+    refusal = e;
+  }
+  expect((refusal as { data?: unknown })?.data).toEqual({
+    code: 'bad_request',
+    message: 'Formula refers to an unknown property',
+  });
   const attack = "'); drop table atlas.documents; --";
   const sql = compileDatabaseView(
     'db',

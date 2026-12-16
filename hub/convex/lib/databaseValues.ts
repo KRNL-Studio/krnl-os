@@ -103,17 +103,19 @@ export function validateProperties(properties: Property[], before?: Property[]) 
     if (p.type === 'formula') {
       if (!s?.formula || !['number', 'text', 'date', 'checkbox'].includes(s.formula.resultType))
         fail('bad_request', 'Choose a formula result type');
+      let dependencies: ReturnType<typeof formulaDependencies>;
       try {
-        const dependencies = formulaDependencies(parseFormula(s.formula.expression));
-        if (
-          dependencies.properties.some(
-            (name) => !properties.some((q) => q.name === name || q.id === s.formula?.bindings?.[name]),
-          )
-        )
-          fail('bad_request', 'Formula refers to an unknown property');
+        dependencies = formulaDependencies(parseFormula(s.formula.expression));
       } catch (e) {
         fail('bad_request', e instanceof Error ? e.message : 'Invalid formula');
       }
+      // Outside the try, so this message is sent once and not wrapped in a second one.
+      if (
+        dependencies.properties.some(
+          (name) => !properties.some((q) => q.name === name || q.id === s.formula?.bindings?.[name]),
+        )
+      )
+        fail('bad_request', 'Formula refers to an unknown property');
     }
     if (
       p.type === 'rollup' &&
