@@ -176,7 +176,7 @@ export type UiWidgetBinding =
       format?: UiValueFormat;
       filter?: UiFilter;
     }
-  | { kind: 'value'; value: string | number | boolean | null };
+  | { kind: 'value'; value: string | number | boolean | null; valueType?: 'number'; unconfirmed?: true };
 
 export type EmbeddedWidgetBlock = BlockBase & {
   type: 'embedded_widget';
@@ -594,7 +594,11 @@ function binding(ctx: Ctx, path: string, value: unknown) {
       filter(ctx, `${path}.filter`, value.filter);
       return;
     case 'value':
-      onlyKeys(ctx, path, value, ['kind', 'value']);
+      onlyKeys(ctx, path, value, ['kind', 'value', 'valueType', 'unconfirmed']);
+      if (value.valueType !== undefined && (value.valueType !== 'number' || !(value.value === null || typeof value.value === 'number')))
+        fail(ctx, path, 'Expected a numeric binding');
+      if (value.unconfirmed !== undefined && (value.unconfirmed !== true || value.valueType !== 'number' || typeof value.value !== 'number'))
+        fail(ctx, path, 'Expected a number to confirm');
       if (!(value.value === null || ['string', 'number', 'boolean'].includes(typeof value.value)))
         fail(ctx, `${path}.value`, 'Expected text, a number, true or false');
       if (typeof value.value === 'string') str(ctx, `${path}.value`, value.value, { required: false });

@@ -1910,26 +1910,21 @@ fn burn_tracker_v4_invents_no_cash_and_quotes_no_cap() {
     assert!(!text.contains("4200000") && !text.contains("3,00,000"), "{text}");
     let said = "Monthly spend against a hard cap you set, where it goes, and what renews next.";
     assert_eq!((&v4["description"], &v4["pages"][0]["spec"]["description"]), (&json!(said), &json!(said)));
-    // Apart from those, the page is v3's.
-    let (mut a, mut b) = (v3["pages"][0].to_string(), v4["pages"][0].to_string());
-    a = a
-        .replace("{\"kind\":\"value\",\"value\":4200000}", "CASH")
-        .replace(v3["description"].as_str().unwrap(), "SAID");
-    b = b.replace("{\"kind\":\"value\",\"value\":null}", "CASH").replace(said, "SAID");
-    assert_eq!(a, b);
+    assert_eq!(
+        v4["pages"][0]["spec"].pointer("/root/children/1/children/0/bindings/cashInBank").unwrap(),
+        &json!({"kind":"value","valueType":"number","value":null})
+    );
     let ts = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../hub/src/components/intelligent-ui/templates/burnTracker.ts"
     ))
     .unwrap();
     assert!(ts.contains(&format!("description: '{said}'")));
-    assert!(ts.contains("cashInBank: { kind: 'value', value: null }"));
+    assert!(ts.contains("cashInBank: { kind: 'value', valueType: 'number', value: null }"));
 }
 
-// burn-tracker@v4 (and `burn-tracker` alone) over a v3, v2 or v1 install upgrades it in place: a page still showing
-// the cash the earlier version invented loses it, and the page takes v4's description.
 #[test]
-fn burn_tracker_v4_over_an_earlier_install_clears_the_invented_cash() {
+fn burn_tracker_v4_keeps_the_old_sample_for_confirmation() {
     for from in ["burn-tracker@v1", "burn-tracker@v2", "burn-tracker@v3"] {
         let f = Fixture::new("ui-template-v4");
         let before = f.agent("template_install", json!({ "template": from, "project": "KOB" }));
@@ -1940,7 +1935,11 @@ fn burn_tracker_v4_over_an_earlier_install_clears_the_invented_cash() {
             (&json!(true), &json!(from), &json!("burn-tracker@v4"))
         );
         assert_eq!(up["pages"][0]["id"], before["pages"][0]["id"]);
-        assert_eq!(page_cash(&f), json!({ "kind": "value", "value": null }), "{from}");
+        assert_eq!(
+            page_cash(&f),
+            json!({ "kind": "value", "valueType": "number", "value": 4200000, "unconfirmed": true }),
+            "{from}"
+        );
         let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
         assert_eq!(page["template"]["id"], "burn-tracker@v4");
         assert_eq!(page["widgets"][0]["htmlBundle"], hub_gauge_html());
@@ -1950,40 +1949,68 @@ fn burn_tracker_v4_over_an_earlier_install_clears_the_invented_cash() {
     }
 }
 
-// A person who typed their own cash in the bank (and their own hard cap) keeps both when v4 upgrades the page.
 #[test]
-fn burn_tracker_v4_keeps_cash_a_person_set() {
-    // Changing only the cap leaves the old cash untouched. Zero, in contrast, is a real balance.
-    for (cash, expected_cash) in [(1850000, Some(1850000)), (0, Some(0)), (4200000, None)] {
-        let f = Fixture::new("ui-template-v4-own");
-        f.agent("template_install", json!({ "template": "burn-tracker@v3", "project": "KOB" }));
-        let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
-        let mut mine = page["spec"].clone();
-        let gauge = "/root/children/1/children/0/bindings";
-        let target = "/root/children/0/children/0/capTarget";
-        let bindings = mine.pointer_mut(gauge).unwrap();
-        bindings["cashInBank"]["value"] = json!(cash);
-        bindings["hardCap"]["value"] = json!(250000);
-        // The summary card stores its own target and warning threshold.
-        let card = mine.pointer_mut(target).unwrap();
-        card["value"] = json!(250000);
-        card["warnAt"] = json!(0.9);
-        let expected = card.clone();
-        // Today a person sets it through their agent, which reads the page and saves it with ui_page_update.
-        f.agent("ui_page_update", json!({ "page": page["_id"], "expected_version": page["version"], "spec": mine }));
-        assert_eq!(page_cash(&f), json!({ "kind": "value", "value": cash }));
-        let up = f.agent("template_install", json!({ "template": "burn-tracker", "project": "KOB" }));
-        assert_eq!(up["upgradedFrom"], "burn-tracker@v3");
-        assert_eq!(page_cash(&f), json!({ "kind": "value", "value": expected_cash }));
-        let now = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
-        assert_eq!(now["spec"].pointer(gauge).unwrap()["hardCap"]["value"], 250000);
-        assert_eq!(now["spec"].pointer(target), Some(&expected));
-        // The rest of the page is v4's.
-        assert_eq!(
-            now["spec"]["description"],
-            "Monthly spend against a hard cap you set, where it goes, and what renews next."
-        );
+fn burn_tracker_v4_preserves_edited_pages_and_repaired_bindings() {
+    for from in ["burn-tracker@v1", "burn-tracker@v2", "burn-tracker@v3"] {
+        for cash in [1850000, 0, 4200000] {
+            let f = Fixture::new("ui-template-v4-own");
+            f.agent("template_install", json!({ "template": from, "project": "KOB" }));
+            let get = || f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+            let path = "/root/children/1/children/0";
+            for amount in [250000, cash] {
+                let page = get();
+                let mut mine = page["spec"].clone();
+                mine["description"] = json!("Our figures");
+                let gauge = mine.pointer_mut(path).unwrap();
+                gauge["id"] = json!("our_balance");
+                gauge["bindings"]["cashInBank"]["value"] = json!(amount);
+                gauge["bindings"]["hardCap"]["value"] = json!(250000);
+                gauge["bindings"]["expenses"]["propertyIds"][0] = json!("p_vendor");
+                let card = mine.pointer_mut("/root/children/0/children/0/capTarget").unwrap();
+                card["value"] = json!(220000);
+                card["warnAt"] = json!(0.9);
+                f.agent(
+                    "ui_page_update",
+                    json!({ "page": page["_id"], "expected_version": page["version"], "spec": mine }),
+                );
+            }
+            let mut expected = get()["spec"].clone();
+            let binding = &mut expected.pointer_mut(path).unwrap()["bindings"]["cashInBank"];
+            binding["valueType"] = json!("number");
+            if cash == 4200000 {
+                binding["unconfirmed"] = json!(true);
+            }
+            for installed in [true, false] {
+                let up = f.agent("template_install", json!({ "template": "burn-tracker", "project": "KOB" }));
+                assert_eq!(up["installed"], installed);
+                let mut now = get()["spec"].clone();
+                if from == "burn-tracker@v1" {
+                    let tabs = now.pointer_mut("/root/children/2/children/0/tabs").unwrap().as_array_mut().unwrap();
+                    assert_eq!(tabs.pop().unwrap()["id"], "tab_metered");
+                }
+                assert_eq!(now, expected, "{from}, {cash}");
+            }
+        }
     }
+}
+
+#[test]
+fn burn_tracker_v4_refuses_an_ambiguous_gauge_without_changing_the_page() {
+    let f = Fixture::new("ui-template-v4-ambiguous");
+    f.agent("template_install", json!({ "template": "burn-tracker@v3", "project": "KOB" }));
+    let get = || f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    let page = get();
+    let mut spec = page["spec"].clone();
+    let children = spec.pointer_mut("/root/children/1/children").unwrap().as_array_mut().unwrap();
+    let mut other = children[0].clone();
+    other["id"] = json!("another_gauge");
+    children.push(other);
+    f.agent("ui_page_update", json!({ "page": page["_id"], "expected_version": page["version"], "spec": spec }));
+    let before = get();
+    let error =
+        f.w.call(&f.key, BOT, "template_install", json!({"template":"burn-tracker","project":"KOB"})).unwrap_err();
+    assert!(code_and_message(error).1.contains("Nothing was changed"));
+    assert_eq!(get(), before);
 }
 
 // P1-3: burn-tracker@v2 over a burn-tracker@v1 install upgrades it in place: every database, property and page

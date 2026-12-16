@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { IntelligentUiBlock } from '../IntelligentUiBlock';
 import { parseNumber } from '../blocks/SetValueRow';
-import { createStaticDataSource, setWidgetValue, type ResolveContext } from '../resolve';
+import { createStaticDataSource, resolveWidgetReads, setWidgetValue, type ResolveContext } from '../resolve';
 import type { EmbeddedWidgetBlock, UiBlock } from '../schema';
 import { burnRunwayGaugeWidget, burnTrackerSampleData, burnTrackerTemplateV1 } from '../templates/burnTracker';
 
@@ -85,6 +85,26 @@ describe("a widget's unset value", () => {
     expect(host.querySelector('[data-set-value] input')).toBeNull();
   });
 
+  test.each([['Keep', 4200000], ['Clear', null]] as const)('withholds the old sample until %s', async (choice, expected) => {
+    const spec = structuredClone(burnTrackerTemplateV1);
+    const widget = findWidget(spec.root, 'widget_runway')!;
+    widget.bindings.cashInBank = { kind: 'value', valueType: 'number', value: 4200000, unconfirmed: true };
+    const cash = (block: EmbeddedWidgetBlock) =>
+      resolveWidgetReads(block.id, burnRunwayGaugeWidget.manifest, block.bindings, data(), context).reads.cashInBank;
+    expect(cash(widget)).toEqual({ kind: 'value', value: null });
+    const onSetValue = vi.fn();
+    await act(async () => root.render(
+      <IntelligentUiBlock spec={spec} blockId={widget.id} data={data()} context={context} onSetValue={onSetValue} />,
+    ));
+    expect(host.textContent).toContain('42,00,000 (unconfirmed). Is this your real balance?');
+    await act(async () => button(choice)!.click());
+    const update = { blockId: widget.id, key: 'cashInBank', value: expected };
+    expect(onSetValue).toHaveBeenCalledWith(update);
+    const saved = findWidget(setWidgetValue(spec, update)!.root, widget.id)!;
+    expect(saved.bindings.cashInBank).not.toHaveProperty('unconfirmed');
+    expect(cash(saved)).toEqual({ kind: 'value', value: expected });
+  });
+
   test('a failed save keeps the field open with the number in it', async () => {
     const onSetValue = vi.fn(() => Promise.reject(new Error('refused')));
     await act(async () =>
@@ -121,8 +141,8 @@ describe('setWidgetValue', () => {
   test('sets one value binding in a copy and leaves the original alone', () => {
     const next = setWidgetValue(burnTrackerTemplateV1, { blockId: 'widget_runway', key: 'cashInBank', value: 1850000 });
     expect(next).not.toBeNull();
-    expect(findWidget(next!.root, 'widget_runway')!.bindings.cashInBank).toEqual({ kind: 'value', value: 1850000 });
-    expect(findWidget(burnTrackerTemplateV1.root, 'widget_runway')!.bindings.cashInBank).toEqual({ kind: 'value', value: null });
+    expect(findWidget(next!.root, 'widget_runway')!.bindings.cashInBank).toEqual({ kind: 'value', valueType: 'number', value: 1850000 });
+    expect(findWidget(burnTrackerTemplateV1.root, 'widget_runway')!.bindings.cashInBank).toEqual({ kind: 'value', valueType: 'number', value: null });
     // Nothing else moved.
     const before = findWidget(burnTrackerTemplateV1.root, 'widget_runway')!.bindings;
     const after = findWidget(next!.root, 'widget_runway')!.bindings;

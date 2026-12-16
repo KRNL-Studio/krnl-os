@@ -34,11 +34,11 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
   );
   const describe = useCallback((action: UiAction) => describeAction(action, env.data, env.resolve), [env.data, env.resolve]);
   const { onSetValue } = env;
-  // The `value` reads the manifest declares and the page leaves empty. Only a number can be set here.
+  // Only explicit numeric bindings can be set or confirmed here.
   const unset = (definition?.manifest.reads ?? []).filter((read) => {
     if (read.kind !== 'value' || !Object.prototype.hasOwnProperty.call(block.bindings, read.key)) return false;
     const binding = block.bindings[read.key];
-    return binding.kind === 'value' && binding.value === null;
+    return binding.kind === 'value' && binding.valueType === 'number' && (binding.value === null || binding.unconfirmed);
   });
 
   if (!definition || !resolved)
@@ -69,15 +69,20 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
         describeAction={describe}
         sandboxSrc={env.widgetSandboxSrc}
       />
-      {onSetValue &&
-        unset.map((read) => (
+      {unset.map((read) => {
+        const binding = block.bindings[read.key];
+        const pending = binding.kind === 'value' && typeof binding.value === 'number' ? binding.value : undefined;
+        if (!onSetValue && pending === undefined) return null;
+        return (
           <SetValueRow
             key={read.key}
             readKey={read.key}
             label={read.description ?? read.key}
-            onSave={(value) => onSetValue({ blockId: block.id, key: read.key, value })}
+            pending={pending}
+            onSave={onSetValue && ((value) => onSetValue({ blockId: block.id, key: read.key, value }))}
           />
-        ))}
+        );
+      })}
     </BlockFrame>
   );
 }

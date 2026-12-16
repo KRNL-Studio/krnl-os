@@ -300,7 +300,7 @@ export const burnTrackerTemplateV1: UiPageSpecV1 = {
               monthSpend: { kind: 'aggregate', databaseId: BURN_DB.expenses, propertyId: P.amount, aggregation: 'sum', format: 'currency_inr', filter: thisMonth },
               hardCap: { kind: 'value', value: HARD_CAP },
               // Nobody's cash is known when the page is made, so none is bound and the gauge says Not set.
-              cashInBank: { kind: 'value', value: null },
+              cashInBank: { kind: 'value', valueType: 'number', value: null },
               expenses: {
                 kind: 'rows',
                 databaseId: BURN_DB.expenses,

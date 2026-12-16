@@ -18,11 +18,13 @@ export function parseNumber(text: string): number | null {
 export function SetValueRow({
   readKey,
   label,
+  pending,
   onSave,
 }: {
   readKey: string;
   label: string;
-  onSave: (value: number) => void | Promise<unknown>;
+  pending?: number;
+  onSave?: (value: number | null) => void | Promise<unknown>;
 }) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState('');
@@ -36,13 +38,12 @@ export function SetValueRow({
     setOpen(false);
     setText('');
   };
-  const save = (e: FormEvent) => {
-    e.preventDefault();
-    if (value === null || saving.current) return;
+  const commit = (amount: number | null) => {
+    if (!onSave || saving.current) return;
     saving.current = true;
     setBusy(true);
     void Promise.resolve()
-      .then(() => onSave(value))
+      .then(() => onSave(amount))
       .then(close, () => {})
       .finally(() => {
         saving.current = false;
@@ -50,6 +51,25 @@ export function SetValueRow({
       });
   };
 
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    if (value !== null) commit(value);
+  };
+
+  if (pending !== undefined && !open)
+    return (
+      <div data-confirm-value={readKey} className="flex flex-wrap items-center gap-2 border-t border-border pt-2">
+        <p className="min-w-0 text-xs">
+          {label} · {pending.toLocaleString('en-IN')} (unconfirmed). {onSave && 'Is this your real balance?'}
+        </p>
+        {onSave && (
+          <>
+            <Button size="sm" variant="secondary" disabled={busy} onClick={() => commit(pending)}>Keep</Button>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => commit(null)}>Clear</Button>
+          </>
+        )}
+      </div>
+    );
   if (!open)
     return (
       <div data-set-value={readKey} className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">

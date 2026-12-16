@@ -426,7 +426,20 @@ fn binding(ctx: &mut Ctx, path: &str, value: &Value) {
             filter(ctx, &format!("{path}.filter"), b.get("filter"), 0, &mut 0);
         }
         Some("value") => {
-            only_keys(ctx, path, b, &["kind", "value"]);
+            only_keys(ctx, path, b, &["kind", "value", "valueType", "unconfirmed"]);
+            if let Some(ty) = b.get("valueType") {
+                if ty != "number" || !matches!(b.get("value"), Some(Value::Number(_) | Value::Null)) {
+                    ctx.fail(path, "Expected a numeric binding");
+                }
+            }
+            if let Some(flag) = b.get("unconfirmed") {
+                if flag != true
+                    || b.get("valueType").and_then(Value::as_str) != Some("number")
+                    || !b.get("value").is_some_and(Value::is_number)
+                {
+                    ctx.fail(path, "Expected a number to confirm");
+                }
+            }
             let v = b.get("value");
             if !matches!(v, Some(Value::Null | Value::String(_) | Value::Number(_) | Value::Bool(_))) {
                 ctx.fail(&format!("{path}.value"), "Expected text, a number, true or false");

@@ -1960,9 +1960,12 @@ fn upgrade(
                 w.rematerialize_if_journaled_v2(Table::UiPages, id).map_err(AppError::Internal)?;
                 let page = page_for(ctx, w, me, id, Level::Edit)?;
                 let version = page["version"].as_f64().unwrap_or(1.0);
-                let mut spec = spec;
-                let shipped = earlier.as_ref().and_then(|b| b["pages"].get(i)).and_then(|p| p.get("spec"));
-                keep_set_values(&mut spec, &page["spec"], shipped);
+                let spec = if record["source"] == "builtin" && key == "burn-tracker" {
+                    let shipped = earlier.as_ref().and_then(|b| b["pages"].get(i)).ok_or_else(unmapped_tracker)?;
+                    patch_tracker(page["spec"].clone(), &shipped["spec"], &spec, &from_id, &template_id)?
+                } else {
+                    spec
+                };
                 update_page(ctx, w, me, id, version, PageChange { spec: Some(spec), ..PageChange::default() })?
             }
             None => make_page(ctx, w, me, a, install_name, key, first_slug, i, p, spec)?,
@@ -1999,77 +2002,62 @@ fn upgrade(
                "pages": view["pages"], "databases": view["databases"], "widgets": view["widgets"] }))
 }
 
-/// A card and the gauge may show the same cap, but each stores its own value.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum PageValue {
-    Cap(String),
-    Binding(String, String),
+fn unmapped_tracker() -> AppError {
+    conflict("Could not match this edited burn tracker to the earlier template. Nothing was changed.")
 }
 
-fn page_values(spec: &Value, out: &mut BTreeMap<PageValue, Value>) {
-    match spec {
-        Value::Object(o) => {
-            let block = text_of(spec, "id");
-            match text_of(spec, "type") {
-                "kpi_card" => {
-                    if let Some(cap) = o.get("capTarget") {
-                        out.insert(PageValue::Cap(block.to_owned()), cap.clone());
-                    }
-                }
-                "embedded_widget" => {
-                    for (key, b) in o.get("bindings").and_then(Value::as_object).into_iter().flatten() {
-                        if b["kind"] == "value" {
-                            out.insert(PageValue::Binding(block.to_owned(), key.clone()), b["value"].clone());
-                        }
-                    }
-                }
-                _ => o.values().for_each(|v| page_values(v, out)),
-            }
+// Only the gauge definition identifies the block. People can move or rename it and repair its reads.
+fn patch_tracker(mut spec: Value, shipped: &Value, next: &Value, from: &str, to: &str) -> AppResult<Value> {
+    fn find<'a>(node: &'a mut Value, wanted: &impl Fn(&Value) -> bool, matches: &mut Vec<&'a mut Value>) {
+        if wanted(node) {
+            matches.push(node);
+            return;
         }
-        Value::Array(a) => a.iter().for_each(|v| page_values(v, out)),
-        _ => {}
-    }
-}
-
-/// Match by block id, so moving a block does not lose its values. Only an unchanged value takes the new
-/// default. In particular, v4 clears the cash that v3 invented even if the person changed just the cap.
-fn keep_set_values(spec: &mut Value, current: &Value, shipped: Option<&Value>) {
-    let mut now = BTreeMap::new();
-    page_values(current, &mut now);
-    let mut was = BTreeMap::new();
-    if let Some(shipped) = shipped {
-        page_values(shipped, &mut was);
-    }
-    now.retain(|k, v| was.get(k) != Some(v));
-    set_values(spec, &now);
-}
-
-fn set_values(spec: &mut Value, keep: &BTreeMap<PageValue, Value>) {
-    match spec {
-        Value::Object(o) => {
-            let block = o.get("id").and_then(Value::as_str).unwrap_or_default();
-            match o.get("type").and_then(Value::as_str) {
-                Some("kpi_card") => {
-                    if let Some(cap) = keep.get(&PageValue::Cap(block.to_owned())) {
-                        o.insert("capTarget".into(), cap.clone());
-                    }
-                }
-                Some("embedded_widget") => {
-                    let block = block.to_owned();
-                    for (key, b) in o.get_mut("bindings").and_then(Value::as_object_mut).into_iter().flatten() {
-                        if b["kind"] == "value" {
-                            if let Some(mine) = keep.get(&PageValue::Binding(block.clone(), key.clone())) {
-                                b["value"] = mine.clone();
-                            }
-                        }
-                    }
-                }
-                _ => o.values_mut().for_each(|v| set_values(v, keep)),
-            }
+        match node {
+            Value::Object(o) => o.values_mut().for_each(|v| find(v, wanted, matches)),
+            Value::Array(a) => a.iter_mut().for_each(|v| find(v, wanted, matches)),
+            _ => {}
         }
-        Value::Array(a) => a.iter_mut().for_each(|v| set_values(v, keep)),
-        _ => {}
     }
+    let path = "/root/children/1/children/0";
+    let gauge = next.pointer(path).ok_or_else(unmapped_tracker)?;
+    if spec["description"] == shipped["description"] {
+        spec["description"] = next["description"].clone();
+    }
+    if from == "burn-tracker@v1" {
+        let mut ledgers = Vec::new();
+        find(&mut spec["root"], &|n| n["type"] == "tabs" && n["id"] == "ledger_tabs", &mut ledgers);
+        let [ledger] = ledgers.as_mut_slice() else { return Err(unmapped_tracker()) };
+        let tabs = ledger["tabs"].as_array_mut().ok_or_else(unmapped_tracker)?;
+        let metered = next.pointer("/root/children/2/children/0/tabs/3").ok_or_else(unmapped_tracker)?;
+        if tabs.iter().any(|t| t["id"] == metered["id"]) {
+            return Err(unmapped_tracker());
+        }
+        tabs.push(metered.clone());
+    }
+    let mut matches = Vec::new();
+    find(
+        &mut spec["root"],
+        &|node| {
+            node["type"] == "embedded_widget"
+                && (node.get("widgetId").is_some() || node.get("widgetSlug").is_some())
+                && ["widgetId", "widgetSlug"].iter().all(|k| node.get(*k).is_none_or(|v| v == &gauge[*k]))
+        },
+        &mut matches,
+    );
+    let [block] = matches.as_mut_slice() else { return Err(unmapped_tracker()) };
+    if to == "burn-tracker@v4" {
+        let cash = &mut block["bindings"]["cashInBank"];
+        if cash["kind"] != "value" || !(cash["value"].is_number() || cash["value"].is_null()) {
+            return Err(unmapped_tracker());
+        }
+        cash["valueType"] = json!("number");
+        // Even the exact sample may be the person's real balance. Only they can decide.
+        if cash["value"].as_f64() == Some(4_200_000.0) {
+            cash["unconfirmed"] = json!(true);
+        }
+    }
+    Ok(spec)
 }
 
 /// A widget an upgrade keeps takes the new version's markup (`htmlBundle`) when it still has exactly the markup

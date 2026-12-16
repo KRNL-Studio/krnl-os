@@ -857,7 +857,7 @@ export function resolveWidgetReads(
     out.reads[read.key] = null;
     if (!binding || binding.kind !== read.kind) continue;
     if (binding.kind === 'value') {
-      out.reads[read.key] = { kind: 'value', value: binding.value };
+      out.reads[read.key] = { kind: 'value', value: binding.unconfirmed ? null : binding.value };
       continue;
     }
     const path: BindingPath = ['bindings', read.key];
@@ -1047,7 +1047,7 @@ export function repairBinding(spec: UiPageSpecV1, repair: BindingRepair): UiPage
 }
 
 /** A number a person gives a widget's `value` read, such as the cash a burn tracker has no way to know. */
-export type ValueSet = { blockId: string; key: string; value: number };
+export type ValueSet = { blockId: string; key: string; value: number | null };
 
 /**
  * A copy of the spec with one embedded widget's `value` binding set to a number, or null when the set is not
@@ -1056,14 +1056,15 @@ export type ValueSet = { blockId: string; key: string; value: number };
  */
 export function setWidgetValue(spec: UiPageSpecV1, set: ValueSet): UiPageSpecV1 | null {
   if (typeof set.key !== 'string' || RESERVED_KEYS.has(set.key)) return null;
-  if (typeof set.value !== 'number' || !Number.isFinite(set.value)) return null;
+  if (set.value !== null && !Number.isFinite(set.value)) return null;
   const next = structuredClone(spec);
   let applied = false;
   walkBlocks(next.root, (block) => {
     if (applied || block.id !== set.blockId || block.type !== 'embedded_widget') return;
     if (!Object.prototype.hasOwnProperty.call(block.bindings, set.key)) return;
-    if (block.bindings[set.key].kind !== 'value') return;
-    block.bindings[set.key] = { kind: 'value', value: set.value };
+    const binding = block.bindings[set.key];
+    if (binding.kind !== 'value' || binding.valueType !== 'number') return;
+    block.bindings[set.key] = { kind: 'value', valueType: 'number', value: set.value };
     applied = true;
   });
   if (!applied) return null;

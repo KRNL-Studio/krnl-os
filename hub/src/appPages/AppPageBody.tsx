@@ -104,7 +104,7 @@ export function AppPageBody({ page, blockId }: { page: AppPage; blockId?: string
       const spec = setWidgetValue(checked.value, set);
       if (!spec) return void toast.error('That value cannot go there.');
       return update({ pageId: page._id, expectedVersion: version, spec }).then(
-        () => toast.success('Value set'),
+        () => toast.success(set.value === null ? 'Value cleared' : 'Value set'),
         (e) => {
           toast.error(errorText(e));
           throw e;
