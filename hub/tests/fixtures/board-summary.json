@@ -416,5 +416,39 @@
    "cards": 0,
    "preview": []
   }
+ },
+ {
+  "name": "a label cut where an emoji starts keeps no half of it",
+  "board": "{\"id\": \"e1\", \"cards\": [{\"x\": 0, \"y\": 0, \"components\": [{\"text\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\ud83d\\ude00 and more\"}]}]}",
+  "want": {
+   "key": "e1",
+   "cards": 1,
+   "preview": [
+    {
+     "x": 0,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ]
+  }
+ },
+ {
+  "name": "a label with accents and an emoji inside the limit is kept whole",
+  "board": "{\"id\": \"e2\", \"cards\": [{\"x\": 0, \"y\": 0, \"components\": [{\"text\": \"Café ☕ plans 😀\"}]}]}",
+  "want": {
+   "key": "e2",
+   "cards": 1,
+   "preview": [
+    {
+     "x": 0,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": "Café ☕ plans 😀"
+    }
+   ]
+  }
  }
 ]

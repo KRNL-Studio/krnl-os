@@ -4,6 +4,11 @@ export type BoardPreviewBox = { x: number; y: number; w: number; h: number; labe
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const text = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+/** The first `n` UTF-16 units of a label, never half a character: the core's js_slice is the same. */
+const head = (s: string, n: number) => {
+  const cut = s.slice(0, n);
+  return /[\ud800-\udbff]$/.test(cut) ? cut.slice(0, -1) : cut;
+};
 
 /**
  * What the list of boards shows of one board: its key, how many cards it holds, and up to 24 of those cards
@@ -29,7 +34,7 @@ export function boardSummary(board: unknown): { key: string; cards: number; prev
       y: c.y,
       w: Math.max(100, Math.min(760, size('width', 380))),
       h: Math.max(80, Math.min(500, size('height', 180))),
-      label: label.slice(0, 36),
+      label: head(label, 36),
     });
   }
   return { key: text(b.id) ?? '', cards: cards.length, preview };
