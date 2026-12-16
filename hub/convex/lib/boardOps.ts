@@ -369,6 +369,43 @@ export function replayBoard(snapshot: string, operations: string[]): BoardNode {
   return board;
 }
 
+/* Places and sizes go into the canvas's markup as numbers (style attributes, SVG points, the
+   inspector's fields). The canvas forces them to numbers when a board opens (safePlaces in
+   public/canvas/app.js); the server refuses a board or change that holds any other value, on the
+   same keys: x, y, w, h and a card's measured _w and _h anywhere but inside a text field's marks, and
+   width and height, either a number or an object whose `value` is one. A missing place (null) is
+   allowed. */
+const PLACE_KEYS = new Set(['x', 'y', 'w', 'h', '_w', '_h']);
+const SIZE_KEYS = new Set(['width', 'height']);
+/** The furthest a card may sit from the middle of a board, either way, in pixels. */
+export const MAX_PLACE = 10_000_000;
+const isPlace = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= MAX_PLACE;
+/** Whether every place and size in a parsed board or op is a number the canvas can draw. */
+export function placesAreNumbers(root: unknown): boolean {
+  const pending: unknown[] = [root];
+  while (pending.length) {
+    const x = pending.pop();
+    if (Array.isArray(x)) {
+      for (const v of x) if (v && typeof v === 'object') pending.push(v);
+      continue;
+    }
+    if (!isObject(x)) continue;
+    for (const [k, v] of Object.entries(x)) {
+      if (k === 'marks') continue;
+      if (PLACE_KEYS.has(k)) {
+        if (v != null && !isPlace(v)) return false;
+      } else if (SIZE_KEYS.has(k)) {
+        if (isObject(v)) {
+          if (v.value != null && !isPlace(v.value)) return false;
+        } else if (v != null && !isPlace(v)) return false;
+      } else if (v && typeof v === 'object') pending.push(v);
+    }
+  }
+  return true;
+}
+export const BAD_PLACE_OP = 'That change has a place or size that is not a number';
+export const BAD_PLACE_BOARD = 'That board has a place or size that is not a number';
+
 // Count only containers. A scalar leaf at the limit adds no nesting.
 export const MAX_JSON_DEPTH = 201;
 function boardDepth(text: string) {

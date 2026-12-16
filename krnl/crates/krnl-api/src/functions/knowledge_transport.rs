@@ -482,6 +482,21 @@ fn import_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResu
     Ok(result)
 }
 
+/// The Markdown of an exported page's blocks. A stored page can hold a table too large to lay out as a
+/// page, since the editor never checks a table's size. Its Markdown is then made from its blocks directly,
+/// as a revision's is, so the export still holds it whole (DECISIONS.md, 16 Dec 2026). Anything else
+/// today's checks refuse fails the export as it does today, so the archive never holds a page that
+/// would stop a restore part way. It is a read: nothing is written either way.
+fn export_markdown(blocks: &Value) -> AppResult<String> {
+    match blocks_node(blocks) {
+        Ok(node) => document_markdown(&node),
+        Err(_) if krnl_docs::document::holds_oversized_table(blocks) => {
+            Ok(krnl_docs::blocknote::blocks_to_markdown(blocks.as_array().map(Vec::as_slice).unwrap_or_default()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 // TS: hub/convex/knowledgeTransport.ts:368-392 knowledge_export.
 fn export_call(ctx: &ActionCtx, req: &Request, c: &Context) -> AppResult<Value> {
     let auth = caller(req, &c.me);
@@ -506,7 +521,7 @@ fn export_call(ctx: &ActionCtx, req: &Request, c: &Context) -> AppResult<Value> 
         let mut doc = e["doc"].clone();
         doc["id"] = e["doc"]["_id"].clone();
         doc["documentId"] = e["doc"]["_id"].clone();
-        doc["markdown"] = json!(document_markdown(&blocks_node(&blocks)?)?);
+        doc["markdown"] = json!(export_markdown(&blocks)?);
         doc["blocks"] = blocks;
         doc["revision"] = e["revision"].clone();
         doc["baseVersion"] = e["baseVersion"].clone();
@@ -641,8 +656,14 @@ fn write_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResul
             content["markdown"] = json!(without_title_heading(markdown, title));
         }
     }
+    // Restoring a revision too large to lay out says what to do instead (docs.rs `revision_refusal`).
+    let input = c.historic.as_ref().map(|_| content.clone());
+    let refusal = |error: AppError| match (&input, &c.doc) {
+        (Some(input), Some(doc)) => super::docs::revision_refusal(|| str_of(doc, "title").to_owned(), input, error),
+        _ => error,
+    };
     let Some(doc) = &c.doc else {
-        let prepared = prepare_document(content)?;
+        let prepared = prepare_document(content).map_err(refusal)?;
         #[cfg(test)]
         if let Some(hook) = BEFORE_CREATE.with(|h| h.borrow_mut().take()) {
             hook(ctx);
@@ -667,7 +688,8 @@ fn write_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResul
         content["kind"] = json!("restore");
         content["restoredFrom"] = h.get("revision").cloned().unwrap_or(Value::Null);
     }
-    Ok(written(id, &write_document(ctx, content)?, false))
+    let wrote = write_document(ctx, content).map_err(refusal)?;
+    Ok(written(id, &wrote, false))
 }
 
 /// TS: hub/convex/knowledgeTransport.ts:169-249 context, restore branch (no current page required).

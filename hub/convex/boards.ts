@@ -7,7 +7,17 @@ import { visibleFolder } from './folders';
 import { takeVisible } from './lib/scan';
 import { claimsOf } from './lib/media';
 import { mintUploadUrl } from '../server/engine/runtime';
-import { assertBoardDepth, BOARD_OP_TYPES, MAX_BOARD, MAX_OP, parseBoardJson, parseBoardSnapshot } from './lib/boardOps';
+import {
+  assertBoardDepth,
+  BAD_PLACE_BOARD,
+  BAD_PLACE_OP,
+  BOARD_OP_TYPES,
+  MAX_BOARD,
+  MAX_OP,
+  parseBoardJson,
+  parseBoardSnapshot,
+  placesAreNumbers,
+} from './lib/boardOps';
 
 function starter(name: string) {
   return JSON.stringify({ id: 'b' + Math.random().toString(36).slice(2, 10), name, theme: 'paper', links: [], arrows: [], cards: [] });
@@ -138,6 +148,7 @@ export async function createBoard(
   assertBoardDepth(board);
   let theme: string;
   try { theme = a.theme ?? JSON.parse(board).theme ?? 'paper'; } catch { fail('bad_request', 'Board is not valid JSON'); }
+  if (a.board !== undefined && !placesAreNumbers(parseBoardSnapshot(board, 'Board is not valid JSON'))) fail('bad_request', BAD_PLACE_BOARD);
   return await ctx.db.insert('boards', {
     workspaceId: me.workspaceId,
     projectId: a.projectId,
@@ -231,6 +242,7 @@ function checkOpJson(text: string) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !BOARD_OP_TYPES.has((parsed as { type?: unknown }).type as string)) {
     fail('bad_request', 'That change is not a board operation');
   }
+  if (!placesAreNumbers(parsed)) fail('bad_request', BAD_PLACE_OP);
 }
 
 export const appendOps = mutation({
@@ -268,7 +280,12 @@ export const saveSnapshot = mutation({
     if (board.length > MAX_BOARD) fail('bad_request', 'That board is too large');
     assertBoardDepth(board, b.board);
     let theme = b.theme;
-    try { theme = JSON.parse(board).theme ?? theme; } catch { fail('bad_request', 'Board is not valid JSON'); }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(board);
+      theme = (parsed as { theme?: string }).theme ?? theme;
+    } catch { fail('bad_request', 'Board is not valid JSON'); }
+    if (!placesAreNumbers(parsed)) fail('bad_request', BAD_PLACE_BOARD);
     await ctx.db.patch('boards', boardId, { board, snapshotAt: at, theme });
     return null;
   },

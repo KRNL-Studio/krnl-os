@@ -315,6 +315,19 @@ async fn a_new_name_reaches_every_workspace_and_terms_take_only_the_current_vers
     assert_eq!(l.row(Table::Users, &user)["terms"], first, "accepting again keeps the first time");
 }
 
+/// The Terms are the hosted service's, and only the hosted UI asks for them (hub/src/app/App.tsx). The core
+/// records an acceptance and never waits on one: an account that has accepted nothing does everything.
+#[tokio::test]
+async fn nothing_on_a_core_waits_on_the_terms() {
+    let l = local();
+    let (ws, _, user) = l.studio().await;
+    let project = l.project(&ws, "Web").await;
+    l.mutation("users:rename", json!({ "name": "Rohit B" })).await;
+    assert!(!l.row(Table::Projects, &project).is_empty());
+    assert!(l.row(Table::Users, &user).get("terms").is_none());
+    assert!(l.query("users:me", json!({})).await.get("terms").is_none());
+}
+
 #[tokio::test]
 async fn an_empty_email_hint_keeps_the_email_on_file() {
     let l = local_as(Identity { token_identifier: "local|bea".into(), name: String::new(), email: String::new() });
