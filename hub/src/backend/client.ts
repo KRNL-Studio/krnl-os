@@ -77,6 +77,17 @@ const UNCERTAIN =
 /** A resent write refused because the sign-in ran out: the first attempt may still have been saved. */
 const SIGNED_OUT_UNCERTAIN =
   'You were signed out before the server confirmed this change, so it may or may not have been saved. Sign in again and check before trying again.';
+/** A pass fetched or asked for this recently is not asked for again when a join is refused: the refusal came before
+ *  it. While joins go on being refused, the wait doubles up to the last: the refusal is then about the topic (access
+ *  taken away), and a new pass will not change it. */
+const PASS_RETRY_MS = 5_000;
+const PASS_RETRY_MAX_MS = 300_000;
+/** While the home is not answering, how long to wait between tries: doubling from the first to the last. */
+const PROBE_FIRST_MS = 2_000;
+const PROBE_MAX_MS = 10_000;
+/** A query with no answer for this long means its home is not answering, though the request has not failed yet: a
+ *  server behind a network that drops packets never refuses, and each try waits for the whole timeout. */
+const HANG_MS = 15_000;
 
 /** The answer for a call made to, or still waiting in, a client that was closed: it was never sent. */
 export const CLOSED = 'closed';
@@ -131,6 +142,11 @@ export class ConvexReactClient {
   private receipts = false;
   private hiddenAt = 0;
   private closed = false;
+  /** False once a query has given up because its home did not answer, until the home answers again. */
+  private answering = true;
+  private readonly answeringListeners = new Set<() => void>();
+  private probeTimer: ReturnType<typeof setTimeout> | null = null;
+  private probeDelay = PROBE_FIRST_MS;
   /** Aborted by `close()`: every request this client has on its way stops with it. */
   private readonly lifetime = new AbortController();
   private readonly closers = new Set<() => void>();
@@ -245,13 +261,16 @@ export class ConvexReactClient {
 
   /** A pass for Realtime: kept until a minute before it expires, then fetched again, so
    *  someone removed from a workspace stops hearing it within the pass's lifetime. */
-  private pass: { token: string; expiresAt: number; workspaces: Set<string> } | null = null;
+  private pass: { token: string; expiresAt: number; workspaces: Set<string>; fetchedAt: number } | null = null;
   private passPromise: Promise<string | null> | null = null;
   /** The sign-in changed while nothing listened: the next topic joined hands Realtime a pass for the new one. */
   private renewPass = false;
   /** A pass on its way to Realtime. A channel joins once it has arrived: realtime-js puts the pass it holds into
    *  the join as it is sent, and the server refuses a join with none. */
   private authing: Promise<void> | null = null;
+  /** When a refused join last asked for a pass, and how long the next refusal waits before asking again. */
+  private passAskedAt = Number.NEGATIVE_INFINITY;
+  private passWait = PASS_RETRY_MS;
 
   /** Hands Realtime a new pass, and holds new joins until it has it. */
   private renewAuth(asked: Promise<unknown>) {
@@ -264,6 +283,30 @@ export class ConvexReactClient {
     this.authing = authing;
   }
 
+  /** Realtime refused a join, or a channel dropped with its socket. The pass may be one the server no longer
+   *  takes: a core that restarted with another secret, or a server after a move or a restore. Ask for a new one
+   *  and hand it to Realtime, which rejoins the channel with it by itself. One request covers every channel that
+   *  failed together, so a pass fetched in the last few seconds is not asked for again, and refusals that go on
+   *  ask less and less often. */
+  private passRefused() {
+    if (this.closed || !this.realtime || !this.fetchToken || this.passPromise) return;
+    const now = Date.now();
+    const last = Math.max(this.passAskedAt, this.pass?.fetchedAt ?? Number.NEGATIVE_INFINITY);
+    if (now - last < this.passWait) return;
+    // Only a pass that came and was refused all the same makes the wait grow: one that could not be fetched (the
+    // home away) says nothing about the topic.
+    if (this.pass && this.pass.fetchedAt >= this.passAskedAt)
+      this.passWait = Math.min(this.passWait * 2, PASS_RETRY_MAX_MS);
+    this.passAskedAt = now;
+    this.renewAuth(this.realtimePass(true));
+  }
+
+  /** A join went through, or the home answers again after a gap: the next refusal may be a new pass's business. */
+  private passAccepted() {
+    this.passAskedAt = Number.NEGATIVE_INFINITY;
+    this.passWait = PASS_RETRY_MS;
+  }
+
   private realtimePass(force = false): Promise<string | null> {
     if (!force && this.pass && this.pass.expiresAt - Date.now() > 60_000) return Promise.resolve(this.pass.token);
     this.passPromise ??= (async () => {
@@ -274,7 +317,7 @@ export class ConvexReactClient {
         const pass = res.ok ? ((await res.json()) as { pass: { token: string; expiresAt: number } | null }).pass : null;
         if (!pass) return (this.pass = null);
         const claims = JSON.parse(atob(pass.token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))) as { atlas_workspaces?: Record<string, true> };
-        this.pass = { ...pass, workspaces: new Set(Object.keys(claims.atlas_workspaces ?? {})) };
+        this.pass = { ...pass, workspaces: new Set(Object.keys(claims.atlas_workspaces ?? {})), fetchedAt: Date.now() };
         return pass.token;
       } catch {
         return this.pass?.token ?? null;
@@ -348,15 +391,23 @@ export class ConvexReactClient {
         const token = await this.token(attempt > 0);
         if (this.closed) return closedNow();
         dispatched = true;
-        const res = await this.transport.fetch('/api/rpc', {
-          method: 'POST',
-          // A request that never answers would hold up every write behind it, since writes go out one at a time.
-          // Closing the client stops it too.
-          signal: eitherSignal(AbortSignal.timeout(REQUEST_TIMEOUT_MS), this.lifetime.signal),
-          headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
-          body,
-          ...(calls.some((c) => c.keepalive) ? { keepalive: true } : {}),
-        });
+        const hung = resend ? setTimeout(() => this.unanswered(), HANG_MS) : null;
+        let res: Response;
+        try {
+          res = await this.transport.fetch('/api/rpc', {
+            method: 'POST',
+            // A request that never answers would hold up every write behind it, since writes go out one at a time.
+            // Closing the client stops it too.
+            signal: eitherSignal(AbortSignal.timeout(REQUEST_TIMEOUT_MS), this.lifetime.signal),
+            headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+            body,
+            ...(calls.some((c) => c.keepalive) ? { keepalive: true } : {}),
+          });
+        } finally {
+          if (hung) clearTimeout(hung);
+        }
+        // Any answer at all, even a refusal, means the home is there.
+        if (res.status < 500) this.answered();
         if (res.status === 401) {
           if (attempt < 1) continue;
           const message = lost && !resend ? SIGNED_OUT_UNCERTAIN : 'Unauthenticated';
@@ -375,10 +426,79 @@ export class ConvexReactClient {
         lost = true;
         const again = resend || (identified && this.receipts);
         if (!again) return failed(UNCERTAIN);
-        if (attempt >= 3) return failed(resend ? (e as Error).message || 'Network error' : UNCERTAIN);
+        if (attempt >= 3) {
+          // A query tried four times over about two seconds and its home never answered.
+          if (resend) this.unanswered();
+          return failed(resend ? (e as Error).message || 'Network error' : UNCERTAIN);
+        }
         await new Promise((r) => setTimeout(r, 300 * 2 ** attempt));
       }
     }
+  }
+
+  /* ------------------------------------------------------------ whether the home answers */
+
+  /** Whether the home answers. False after a query has given up on it (its server or the app on this computer
+   *  is down or still starting), until any request is answered again. The page stays as it was meanwhile. */
+  get isAnswering(): boolean {
+    return this.answering;
+  }
+
+  /** Run `fn` whenever `isAnswering` changes. Returns a function that stops it. */
+  onAnswering(fn: () => void): () => void {
+    this.answeringListeners.add(fn);
+    return () => this.answeringListeners.delete(fn);
+  }
+
+  /** Try the home again now, for a "Try again" button: every query shown is asked for again at once. */
+  retryNow() {
+    if (this.closed) return;
+    this.probeDelay = PROBE_FIRST_MS;
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    this.probeTimer = null;
+    this.refreshAll();
+    if (!this.answering) this.probeLater();
+  }
+
+  private setAnswering(answering: boolean) {
+    if (this.answering === answering || this.closed) return;
+    this.answering = answering;
+    for (const fn of [...this.answeringListeners]) fn();
+  }
+
+  private unanswered() {
+    if (this.closed) return;
+    const was = this.answering;
+    this.setAnswering(false);
+    if (was) {
+      this.probeDelay = PROBE_FIRST_MS;
+      this.probeLater();
+    }
+  }
+
+  private answered() {
+    if (this.answering || this.closed) return;
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    this.probeTimer = null;
+    this.setAnswering(true);
+    this.passAccepted();
+    // Back again: what the page shows may have changed meanwhile, and queries waiting on a long retry
+    // pause should not keep it waiting. The realtime socket reconnects by itself.
+    this.refreshAll();
+  }
+
+  /** While the home does not answer, ask again for what is shown, with growing pauses: one request
+   *  carries every query, so this costs one request each time, however many queries the page has. */
+  private probeLater() {
+    if (this.probeTimer || this.closed) return;
+    const delay = this.probeDelay;
+    this.probeDelay = Math.min(PROBE_MAX_MS, this.probeDelay * 2);
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = null;
+      if (this.answering || this.closed) return;
+      this.refreshAll();
+      this.probeLater();
+    }, delay);
   }
 
   /* ------------------------------------------------------------ queries */
@@ -441,7 +561,8 @@ export class ConvexReactClient {
 
   /** After a connection failure, fetch again with growing pauses (1s up to 30s) while anything watches it. */
   private retryLater(e: Entry) {
-    if (e.retryTimer || this.closed) return;
+    // While the home is not answering, its probe asks for every query at once (probeLater).
+    if (e.retryTimer || this.closed || !this.answering) return;
     const delay = Math.min(30_000, 1_000 * 2 ** e.failures++);
     e.retryTimer = setTimeout(() => {
       e.retryTimer = null;
@@ -572,7 +693,14 @@ export class ConvexReactClient {
       channel.subscribe((status) => {
         // A write made before this subscription was live was never broadcast to us, and after a reconnect
         // anything may have changed while we were away. Either way, refresh what depends on the topic.
-        if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) this.changed(topic, null);
+        if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
+          this.passAccepted();
+          this.changed(topic, null);
+        }
+        // Refused, or dropped with the socket: Realtime tries the join again by itself, with the pass it holds
+        // by then, so make sure that is one the server takes.
+        else if (status === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR && this.topics.get(topic)?.channel === channel)
+          this.passRefused();
       });
     this.topics.set(topic, { channel, count: 1 });
     if (!this.authing) subscribe();
@@ -882,6 +1010,9 @@ export class ConvexReactClient {
     this.entries.clear();
     this.overlays = [];
     for (const p of this.queue.splice(0)) p.resolve(unsent());
+    if (this.probeTimer) clearTimeout(this.probeTimer);
+    this.probeTimer = null;
+    this.answeringListeners.clear();
     this.fetchToken = null;
     this.onAuthChange = null;
     this.pass = null;

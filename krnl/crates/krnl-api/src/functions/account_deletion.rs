@@ -1,7 +1,10 @@
-//! Local native profile deletion, from hub/convex/accountDeletion.ts. Hosted login stays separate.
+//! Account deletion, from hub/convex/accountDeletion.ts. A local core deletes the profile on this computer
+//! only. A hosted core that signs in with WorkOS, and is told to (`KRNL_WORKOS_DELETE_LOGINS=1`), deletes the
+//! account's WorkOS login too once the account has gone, as os.krnl.studio does (`deleteLogin`).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
 
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
@@ -15,7 +18,9 @@ use super::purge::{purge, Options, Root, RootKind};
 use super::scan::take_visible;
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{current_members, deletion_day, refuse_workspace_scoped, require_account_user, take};
-use crate::rpc::{Ctx, Reply};
+use crate::outbound::Request;
+use crate::remote_auth::AuthMode;
+use crate::rpc::{ActionCtx, Ctx, Reply};
 use crate::{native_auth, scheduler, App};
 
 pub const FUNCTIONS: Functions = &[
@@ -23,11 +28,20 @@ pub const FUNCTIONS: Functions = &[
     ("accountDeletion:schedule", Run::Mutation(schedule)),
     ("accountDeletion:cancel", Run::Mutation(cancel)),
 ];
-pub const JOBS: Jobs = &[("accountDeletion:due", Job::Mutation(due))];
+pub const JOBS: Jobs =
+    &[("accountDeletion:due", Job::Mutation(due)), ("accountDeletion:deleteLogin", Job::Action(delete_login))];
 
 // TS: hub/shared/deletion.ts:8 and hub/convex/accountDeletion.ts:26.
 const ACCOUNT_GRACE_MS: f64 = 7.0 * 24.0 * 60.0 * 60_000.0;
 const BATCH: usize = 20;
+// TS: hub/convex/accountDeletion.ts:28-29. WorkOS refusing or unreachable: tried again this much later, this
+// many times.
+const RETRY_MS: f64 = 60.0 * 60_000.0;
+const TRIES: u32 = 24;
+/// How long one call to WorkOS may take.
+const WORKOS_TIMEOUT: Duration = Duration::from_secs(10);
+/// Set to 1 on a WorkOS core whose WorkOS logins are its own, so deleting an account deletes its login.
+pub(crate) const DELETE_LOGINS: &str = "KRNL_WORKOS_DELETE_LOGINS";
 // Native only: what a profile with no email types instead (krnl/DECISIONS.md, 20 Nov 2026). The
 // settings screen reads the same file, so the words it shows are the words checked here.
 const LOCAL_CONFIRM: &str = include_str!("../../../../../hub/src/pages/localProfileConfirm.txt").trim_ascii();
@@ -191,7 +205,7 @@ struct DueArgs {
     user_id: String,
 }
 
-// TS: hub/convex/accountDeletion.ts:129-158, excluding :143-144 hosted login deletion by decision.
+// TS: hub/convex/accountDeletion.ts:129-158.
 fn due(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     let DueArgs { user_id } = args(a)?;
     id_arg(&user_id, Table::Users, "userId")?;
@@ -213,8 +227,87 @@ fn due(app: &App, w: &Write, a: Value) -> AppResult<Value> {
         scheduler::run_after(w, 0.0, "accountDeletion:due", json!({ "userId": user_id }))?;
         return Ok(Value::Null);
     }
-    // Only the local user, bindings and history go. Never schedule a hosted/provider action.
+    // TS: :143-144. The WorkOS logins are read before the purge takes the bindings that name them, and their
+    // deletion is scheduled in the same write as the purge: the account goes whole, and only then do its logins,
+    // each tried again on its own until WorkOS takes it. Never on a local or token core (`workos_key`).
+    if workos_key(app).is_some() {
+        for subject in workos_logins(w, &user_id)? {
+            scheduler::run_after(w, 0.0, "accountDeletion:deleteLogin", json!({ "subject": subject, "attempt": 1 }))?;
+        }
+    }
     purge(w, &Root { kind: RootKind::User, id: user_id.clone() }, Options { by: Some(user_id), ..Options::default() })?;
+    Ok(Value::Null)
+}
+
+/// The WorkOS API key a deleted account's login is deleted with, or None where no login is deleted: a local or
+/// token core, a WorkOS core with no WorkOS client of its own (its logins belong to whoever signs people in for
+/// it, such as a KRNL Cloud dashboard), and a WorkOS core not told to with `KRNL_WORKOS_DELETE_LOGINS=1`. A
+/// WorkOS login is one person's across the whole WorkOS environment, so only a core whose environment is its
+/// own may delete one (docs/cutover.md).
+fn workos_key(app: &App) -> Option<&str> {
+    if app.remote_auth.mode() != AuthMode::Workos
+        || app.outbound.env(DELETE_LOGINS).as_deref().map(js_trim) != Some("1")
+    {
+        return None;
+    }
+    app.remote_auth.authkit.as_ref().map(|kit| kit.api_key())
+}
+
+/// The WorkOS users this account signs in as (`workos|<user id>`): every sign-in bound to it here (`krnl-serve auth
+/// rebind --also` can give a person a second). The TS reads the user row's own tokenIdentifier. The core does not: a
+/// row's tokenIdentifier never chooses who signs in (krnl-store/src/sign_in.rs), so it does not choose whose login is
+/// deleted either. On a hosted core every sign-in is bound, so none is missed.
+fn workos_logins(r: &Read, user_id: &str) -> AppResult<BTreeSet<String>> {
+    let bound = || -> anyhow::Result<Vec<Option<String>>> {
+        let mut stmt = r.conn().prepare(&format!(
+            "select doc ->> '$.tokenIdentifier' from {} where doc ->> '$.userId' = ?1",
+            Table::DeviceSignIns.name()
+        ))?;
+        let rows = stmt.query_map([user_id], |row| row.get(0))?;
+        Ok(rows.collect::<krnl_store::rusqlite::Result<_>>()?)
+    };
+    let tokens: Vec<String> = bound()?.into_iter().flatten().collect();
+    Ok(tokens.iter().filter_map(|t| t.strip_prefix("workos|").filter(|s| !s.is_empty()).map(str::to_owned)).collect())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteLoginArgs {
+    subject: String,
+    attempt: u32,
+}
+
+// TS: hub/convex/accountDeletion.ts:160-184 deleteLogin. The WorkOS login, so the address can no longer sign in
+// to this account. A WorkOS error is tried again later; a login already gone counts as done.
+fn delete_login(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
+    let DeleteLoginArgs { subject, attempt } = args(a)?;
+    // The core was set up again since this was scheduled: no longer one that deletes logins.
+    let Some(key) = workos_key(ctx.app) else {
+        tracing::warn!("[accounts] a WorkOS login was left in place: this core no longer deletes logins");
+        return Ok(Value::Null);
+    };
+    let url = format!(
+        "{}/user_management/users/{}",
+        crate::remote_auth::authkit::API,
+        super::whats_true::encode_uri_component(&subject)
+    );
+    let request = Request::new("DELETE", &url, WORKOS_TIMEOUT)
+        .reject_redirects()
+        .header("authorization", &format!("Bearer {key}"));
+    let done = ctx.app.outbound.send(&request).is_ok_and(|res| res.ok() || res.status == 404);
+    if !done && attempt < TRIES {
+        ctx.write(|w| {
+            scheduler::run_after(
+                w,
+                RETRY_MS,
+                "accountDeletion:deleteLogin",
+                json!({ "subject": subject, "attempt": attempt + 1 }),
+            )
+        })?;
+    }
+    if !done && attempt >= TRIES {
+        tracing::error!("[accounts] could not delete a WorkOS login after {TRIES} tries");
+    }
     Ok(Value::Null)
 }
 

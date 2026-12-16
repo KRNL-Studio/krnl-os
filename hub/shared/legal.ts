@@ -25,6 +25,12 @@ export const LEGAL_PAGES = [
 
 export type LegalSlug = (typeof LEGAL_PAGES)[number]['slug'];
 
+/** Pages a link may already point at (the download page, the KRNL Cloud guides). While the pages are off they say
+ *  they are not published yet (src/pages/NotPublished.tsx), rather than asking a visitor to sign in. */
+export const HELD_PAGES = ['download', 'docs', 'docs/billing', 'docs/export'] as const satisfies readonly LegalSlug[];
+
+export type HeldSlug = (typeof HELD_PAGES)[number];
+
 /** Whether someone must accept the Terms before going on: never while the pages are off. */
 export const needsTerms = (live: boolean, accepted: { version: number } | undefined) =>
   live && (accepted?.version ?? 0) < TERMS_VERSION;

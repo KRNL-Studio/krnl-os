@@ -16,12 +16,12 @@ use super::chat::note_reply;
 use super::doc_content::shared_workspace;
 use super::issue_bulk::BULK_MAX;
 use super::js::{js_len, js_number, js_number_text, js_space, js_trim, truthy};
-use super::notify::{notify, Notice};
+use super::notify::{acting_run, notify, Notice};
 use super::people::mention_ids;
 use super::prosemirror::take_rows;
 use super::runs::{anyone, comes_before, id, order_of, summon, text, SummonArgs};
 use super::scan::take_visible;
-use super::session_route::may_push;
+use super::session_route::{held_starters_may_push, may_push_from};
 use super::sessions::RESUME_QUIET_MS;
 use super::{fields, now_ms, str_of};
 use crate::access::{access, device_for, folders_of, lets, perms_for, unique, viewer_for, Feature, Level, Place};
@@ -99,7 +99,8 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
                     a.comment.is_some() || (!s.contains_key("endedAt") && now_ms() - last_seen < RESUME_QUIET_MS);
                 if there
                     && (a.comment.is_none() || s.get("keyId") == device.key.get("_id"))
-                    && may_push(w, &device.key, Some(id(by)))?
+                    && may_push_from(w, &device.key, Some(id(by)), [acting_run(ctx, w, by)?.as_deref(), None])?
+                    && held_starters_may_push(ctx, w, &device.key, Some(id(by)))?
                 {
                     return Ok(false);
                 }

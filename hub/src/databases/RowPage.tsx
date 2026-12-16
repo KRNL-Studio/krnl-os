@@ -789,6 +789,7 @@ function CommentBox({
       {data.canComment && (
         <form
           data-field-frame
+          data-toast-clear
           className="record-composer"
           onSubmit={async (e) => {
             e.preventDefault();

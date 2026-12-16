@@ -835,7 +835,11 @@ jobs:
   # whatever it and the Windows jobs above it did, and take the installer only when all of them passed.
   windows-gate:
     name: windows (switched on)
-    if: ${{ vars.KRNL_WINDOWS_RELEASE == 'true' && !github.event.deleted && github.event_name != 'pull_request' }}
+    if: &app_windows >-
+      ${{ vars.KRNL_WINDOWS_RELEASE == 'true' && !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v')) ||
+      github.event_name == 'workflow_dispatch'
+      ) }}
     runs-on: [self-hosted, linux, x64, krnl-2404]
     steps:
       - name: Say so
@@ -849,7 +853,7 @@ jobs:
     name: build (windows)
     needs: [ui, windows-gate]
     permissions: *stage_permissions
-    if: *app_mac
+    if: *app_windows
     runs-on: windows-2025
     timeout-minutes: 120
     outputs:
@@ -1089,7 +1093,7 @@ jobs:
     name: open (windows)
     needs: windows-installer
     permissions: *read_stage
-    if: *app_mac
+    if: *app_windows
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -1412,14 +1416,13 @@ jobs:
           # The release owner moves any approved optional entries above the draft-only heading.
           sed '1d; /^## Only if switched on at release$/,$d' "docs/release-notes/$v.md" > "$RUNNER_TEMP/notes.md"
           windows=
-          [ -z "$WINDOWS_PACKAGES" ] || windows="- **Windows** (x86-64, Windows 10 and 11): \`krnl-os_x64-setup.exe\`, signed with KRNL Studio's code signing certificate."
+          [ -z "$WINDOWS_PACKAGES" ] || windows=$'\n'"- **Windows** (x86-64, Windows 10 and 11): \`krnl-os_x64-setup.exe\`, signed with KRNL Studio's code signing certificate."
           cat >> "$RUNNER_TEMP/notes.md" <<EOF
 
           ## Downloads
 
           - **Mac** (Apple silicon or Intel): \`krnl-os_universal.dmg\`, signed with KRNL Studio's Developer ID and notarised by Apple.
-          - **Linux** (x86-64, Ubuntu 22.04, 24.04 and 26.04): \`krnl-os_amd64.deb\` or \`krnl-os_amd64.AppImage\`.
-          ${windows}
+          - **Linux** (x86-64, Ubuntu 22.04, 24.04 and 26.04): \`krnl-os_amd64.deb\` or \`krnl-os_amd64.AppImage\`.${windows}
 
           An installed KRNL OS updates itself to this release. Each update package's \`.sig\` is its signature by KRNL's release key, minisign \`0D5AD7D70F58B556\`. Built from KRNL-Studio/krnl-os at ${GITHUB_SHA::12}.
           EOF

@@ -16,7 +16,7 @@ import { Logo } from '@/shell/Logo';
 import { clearActiveHomeClient, setActiveHomeClient } from './active';
 import { clientFor, homesEnabled, pageHomes, remoteAuth, type HomeEnv, type RemoteAuth } from './connection';
 import { bindHistory, HomesContext, switchHome, useActiveHome, useSwitcherDocked } from './context';
-import { HostBadge } from './HomeBadge';
+import { BACK_TO_LOCAL, homeLabel, HostBadge } from './HomeBadge';
 import { HomeSwitcher } from './HomeSwitcher';
 import { CloudSignIn } from './CloudSignIn';
 import { LOCAL_HOME, type HomeRegistry } from './registry';
@@ -119,7 +119,7 @@ class HomeErrorBoundary extends Component<
           data-home-error={home.id}
         >
           <div className="w-full max-w-sm text-center">
-            <h1 className="type-title">{home.name} stopped working</h1>
+            <h1 className="type-title">{homeLabel(home)} stopped working</h1>
             <p className="mt-2 text-base text-muted-foreground">{this.state.error}</p>
             <div className="mt-6 flex justify-center gap-2">
               <Button type="button" variant="secondary" onClick={() => this.setState({ error: null })}>
@@ -127,7 +127,7 @@ class HomeErrorBoundary extends Component<
               </Button>
               {home.id !== LOCAL_HOME_ID && (
                 <Button type="button" variant="ghost" onClick={() => switchHome(registry, LOCAL_HOME_ID)}>
-                  Back to Local
+                  {BACK_TO_LOCAL}
                 </Button>
               )}
             </div>
@@ -232,7 +232,7 @@ export function HomeGate({
         <div className="w-full max-w-sm text-center">
           <Logo className="mx-auto mb-6 size-11" />
           <h1 className="type-display flex items-center justify-center gap-2 leading-tight">
-            {home.name} <HostBadge hostType={home.hostType} />
+            {homeLabel(home)} <HostBadge hostType={home.hostType} label={homeLabel(home)} />
           </h1>
           <p className="mt-1 font-mono text-xs text-muted-foreground">{home.endpointUrl}</p>
           {state.status === 'checking' && (
@@ -284,18 +284,12 @@ export function HomeGate({
               <p className="text-base text-muted-foreground" role="status">
                 {state.message}
               </p>
-              <CloudSignIn
-                registry={registry}
-                env={env}
-                variant="primary"
-                forCloudHome
-                onSignedIn={() => void retry()}
-              />
+              <CloudSignIn registry={registry} env={env} variant="primary" onSignedIn={() => void retry()} />
             </div>
           )}
           {state.status === 'unsupported' && <p className="mt-6 text-base text-muted-foreground">{state.message}</p>}
           <Button type="button" variant="ghost" className="mt-6" onClick={() => switchHome(registry, LOCAL_HOME_ID)}>
-            Back to Local
+            {BACK_TO_LOCAL}
           </Button>
         </div>
       </main>

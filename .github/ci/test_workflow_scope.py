@@ -249,8 +249,8 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertIn("schedule", workflow["on"])
         self.assertIn("github.event_name == 'schedule'", jobs["sync-tests"]["if"])
         self.assertIn("needs.core-checks.outputs.sync == 'true'", jobs["sync-tests"]["if"])
-        self.assertEqual(jobs["sync-tests"]["runs-on"], "boat")
-        self.assertEqual(jobs["core-tests"]["runs-on"], "boat")
+        self.assertEqual(jobs["sync-tests"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(jobs["core-tests"]["runs-on"], "ubuntu-24.04")
         for job in ("core-checks", "core-tests"):
             self.assertIn("github.event_name != 'schedule'", jobs[job]["if"])
             command = next(step["run"] for step in jobs[job]["steps"] if "--workspace" in step.get("run", ""))
@@ -304,12 +304,12 @@ class WorkflowScopeTests(unittest.TestCase):
 
     def test_hub_app_and_legacy_use_their_own_runners(self):
         jobs = read_workflow(HUB)["jobs"]
-        self.assertEqual(jobs["changes"]["runs-on"], "boat")
+        self.assertEqual(jobs["changes"]["runs-on"], "ubuntu-24.04")
         for suite in ("app", "legacy"):
             with self.subTest(suite=suite):
                 job = jobs[f"test-{suite}"]
-                self.assertEqual(job["runs-on"], "boat")
-                self.assertEqual(job["if"], guarded(f"needs.changes.outputs.{suite} == 'true'"))
+                self.assertEqual(job["runs-on"], "ubuntu-24.04")
+                self.assertEqual(job["if"], f"needs.changes.outputs.{suite} == 'true'")
                 commands = [step.get("run", "") for step in job["steps"]]
                 self.assertTrue(any(f"--project={suite}" in command for command in commands))
                 tests = next(i for i, command in enumerate(commands) if f"--project={suite}" in command)
@@ -324,7 +324,7 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertEqual(jobs["test-legacy"]["strategy"]["matrix"]["shard"], ["1", "2"])
 
     def test_hub_screen_tests_ride_on_the_app_job(self):
-        # The screen tests add no Boat VM start: they run in test-app, after its unit tests, and stop
+        # The screen tests add no runner start: they run in test-app, after its unit tests, and stop
         # their Postgres whatever happens.
         jobs = read_workflow(HUB)["jobs"]
         self.assertFalse(any("test:screens" in step.get("run", "") for name, job in jobs.items() if name != "test-app" for step in job.get("steps", [])))
@@ -346,26 +346,15 @@ class WorkflowScopeTests(unittest.TestCase):
         tests = next(i for i, step in enumerate(steps) if "--project=app" in step.get("run", ""))
         self.assertLess(setup, tests)
 
-    def test_fork_checks_have_no_write_token_and_run_the_package_and_policy_checks(self):
-        workflow = read_workflow("fork-pr")
-        self.assertEqual(workflow["permissions"], {"contents": "read"})
-        job = workflow["jobs"]["checks"]
-        self.assertEqual(job["steps"][0]["with"]["persist-credentials"], "false")
-        commands = "\n".join(step.get("run", "") for step in job["steps"])
-        self.assertIn("python3 -B .github/ci/check-runner-cost.py", commands)
-        self.assertIn("test_runner_cost.py", commands)
-        folders = [step.get("working-directory") for step in job["steps"] if "npm run check" in step.get("run", "")]
-        self.assertEqual(sorted(folders), ["packages/connectors", "packages/devmode"])
-        self.assertNotIn("secrets.", json.dumps(workflow))
-
     def test_smoke_keychain_fallback_runs_where_systemd_is_new_enough(self):
         jobs = read_workflow(SMOKE)["jobs"]
-        self.assertEqual(jobs["linux"]["runs-on"], "boat")
+        self.assertEqual(jobs["linux"]["runs-on"], "ubuntu-24.04")
         keychain = jobs["linux-keychain"]
-        # systemd-creds --user needs systemd 256: the 26.04 guest, never a Boat VM's 24.04.
+        # systemd-creds --user needs systemd 256: the 26.04 guest, never GitHub's 24.04.
         self.assertEqual(keychain["runs-on"], ["self-hosted", "linux", "x64", "krnl-2604"])
         self.assertEqual(keychain["needs"], "linux")
-        self.assertEqual(keychain["if"], jobs["linux"]["if"])
+        # The same runs as the Linux smoke, less a fork's pull request, which never reaches the guest.
+        self.assertEqual(keychain["if"], guarded(jobs["linux"]["if"]))
         commands = [step.get("run", "") for step in keychain["steps"]]
         self.assertIn("cargo test -p krnl-keys --locked -- --ignored", commands)
         self.assertTrue(any("--no-keyring" in command for command in commands))
@@ -888,6 +877,27 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
                     if step.get("name") == "Publish it, and offer it to installed apps")
         self.assertEqual(step["env"]["WINDOWS_ON"], "${{ vars.KRNL_WINDOWS_RELEASE == 'true' }}")
         self.assertIn('if [ -z "$WINDOWS_PACKAGES" ] && [ "$WINDOWS_ON" = true ]; then\n  echo "::warning::', step["run"])
+
+    def test_the_download_list_only_adds_a_line_for_a_windows_installer(self):
+        step = self.jobs["publish"]["steps"][-1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "docs/release-notes").mkdir(parents=True)
+            (root / "docs/release-notes/0.4.2.md").write_text("# Test\n")
+            publisher = root / "krnl/tools/release-publish.sh"
+            publisher.parent.mkdir(parents=True)
+            publisher.write_text('#!/bin/bash\ncat "$3"\n')
+            publisher.chmod(0o755)
+            for packages in ("", "installer"):
+                with self.subTest(packages=packages):
+                    env = {"PATH": "/usr/bin:/bin", "RUNNER_TEMP": directory, "TAG": "app-v0.4.2",
+                           "GITHUB_SHA": "a" * 40, "WINDOWS_PACKAGES": packages, "WINDOWS_ON": "true" if packages else "false"}
+                    notes = subprocess.check_output(["bash", "-e", "-c", step["run"]], cwd=root, env=env, text=True)
+                    downloads = notes.split("## Downloads\n\n")[1].split("\n\nAn installed")[0].split("\n")
+                    platforms = ["Mac", "Linux"] + (["Windows"] if packages else [])
+                    self.assertEqual(len(downloads), len(platforms))
+                    for line, platform in zip(downloads, platforms):
+                        self.assertTrue(line.startswith(f"- **{platform}**"), line)
 
     def test_the_windows_scripts_start_the_pull_request_test(self):
         paths = read_workflow(DESKTOP)["on"]["pull_request"]["paths"]

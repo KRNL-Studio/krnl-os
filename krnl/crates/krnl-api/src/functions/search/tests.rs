@@ -293,3 +293,139 @@ fn search_puts_an_exact_title_first_and_keeps_the_order_of_the_other_hits() {
     let titles: Vec<_> = hits.iter().map(|h| h["title"].as_str().unwrap()).collect();
     assert_eq!(titles, ["Revision test", "Mac walk test issue", "Notes"]);
 }
+
+// F06: an issue by its key, written as people write it, first, and only for whoever may see it.
+#[test]
+fn an_issue_key_finds_its_issue_first_however_it_is_written() {
+    let x = atlas("search-key");
+    let first = x.w.ok(&x.w.owner, "issues:create", json!({ "projectId": x.project, "title": "Header overlaps" }));
+    let second = x.w.ok(&x.w.owner, "issues:create", json!({ "projectId": x.project, "title": "Footer links" }));
+    // Another issue whose title has words the key's parts start with comes after the issue the key names.
+    x.w.ok(&x.w.owner, "issues:create", json!({ "projectId": x.project, "title": "2 footers on the page" }));
+    let key = second["key"].as_str().unwrap().to_owned();
+    let (project_key, number) = key.split_once('-').unwrap();
+    assert_eq!(number, "2", "{key}");
+    for q in [key.clone(), key.to_lowercase(), format!("{project_key} {number}"), format!(" {project_key}{number} ")] {
+        let hits = x.search(&x.w.owner, &q);
+        assert_eq!(hits[0]["id"], second["id"], "{q}: {hits:?}");
+        assert_eq!(hits[0]["kind"], "issue");
+        assert_eq!(hits.iter().filter(|h| h["id"] == second["id"]).count(), 1, "{q}: listed once");
+    }
+    let hits = x.search(&x.w.owner, &format!("{project_key}-1"));
+    assert_eq!(hits[0]["id"], first["id"]);
+    // A key no issue has finds no issue by key.
+    assert!(x
+        .search(&x.w.owner, &format!("{project_key}-99"))
+        .iter()
+        .all(|h| h["kind"] != "issue" || h["id"] != first["id"]));
+    // An issue in a folder Sam cannot open stays out, by key as by title.
+    let hidden = x.w.ok(
+        &x.w.owner,
+        "issues:create",
+        json!({ "projectId": x.project, "folderId": x.admin, "title": "Salary bands" }),
+    );
+    let hidden_key = hidden["key"].as_str().unwrap();
+    assert_eq!(x.search(&x.w.owner, hidden_key)[0]["id"], hidden["id"]);
+    assert!(x.search(&x.sam, hidden_key).iter().all(|h| h["id"] != hidden["id"]));
+}
+
+// F06: emoji are not words to the search indexes, so a query of emoji alone reads issue and page titles instead.
+#[test]
+fn an_emoji_finds_the_issues_and_pages_whose_titles_hold_it() {
+    let x = atlas("search-emoji");
+    let issue = x.w.ok(&x.w.owner, "issues:create", json!({ "projectId": x.project, "title": "Launch day 🚀" }));
+    x.w.ok(&x.w.owner, "issues:create", json!({ "projectId": x.project, "title": "Launch day" }));
+    let doc = x.doc("🚀 Rocket notes", "", json!({}));
+    let hidden = x.w.ok(
+        &x.w.owner,
+        "issues:create",
+        json!({ "projectId": x.project, "folderId": x.admin, "title": "Secret 🚀 plan" }),
+    );
+    let hits = x.search(&x.w.owner, "🚀");
+    assert_eq!(titles(&hits, "issue"), ["Secret 🚀 plan", "Launch day 🚀"]);
+    assert_eq!(titles(&hits, "doc"), ["🚀 Rocket notes"]);
+    let sams = x.search(&x.sam, " 🚀 ");
+    assert!(sams.iter().any(|h| h["id"] == issue["id"]) && sams.iter().any(|h| h["id"] == doc));
+    assert!(sams.iter().all(|h| h["id"] != hidden["id"]), "{sams:?}");
+    // Punctuation alone still finds nothing, as on today's backend.
+    x.w.ok(&x.w.owner, "issues:create", json!({ "projectId": x.project, "title": "Why?!" }));
+    assert!(x.search(&x.w.owner, "?!").is_empty());
+}
+
+// F06: a database by its name, listed with the rows, linking the database, where the member may see it.
+#[test]
+fn a_database_is_found_by_its_name_with_a_link_to_it() {
+    let x = atlas("search-database");
+    let put = |name: &str, more: Value| {
+        let mut d = json!({ "workspaceId": x.w.ws, "projectId": x.project, "name": name,
+                            "properties": [{ "id": "t", "name": "Name", "type": "title" }], "archived": false });
+        for (k, v) in more.as_object().unwrap() {
+            d[k] = v.clone();
+        }
+        x.w.put(Table::Databases, d)
+    };
+    let tasks = put("Imported tasks", json!({}));
+    put("Imported old tasks", json!({ "archived": true }));
+    let loose = x.w.put(
+        Table::Databases,
+        json!({ "workspaceId": x.w.ws, "name": "Launch tasks", "properties": [], "archived": false }),
+    );
+    let hidden = put("Imported salaries", json!({ "folderId": x.admin }));
+    let hits = x.search(&x.w.owner, "Imported tasks");
+    let found = hits.iter().find(|h| h["id"] == tasks).unwrap_or_else(|| panic!("{hits:?}"));
+    assert_eq!(
+        found,
+        &json!({ "kind": "row", "id": tasks, "title": "Imported tasks", "sub": "Database · Vale", "projectId": x.project,
+                 "url": format!("/w/{}/p/{}/databases/{tasks}", x.w.ws, x.project) })
+    );
+    assert_eq!(found, &hits[0], "an exact name comes first");
+    let launch = x.search(&x.w.owner, "launch tasks");
+    assert_eq!(
+        launch.iter().find(|h| h["id"] == loose).unwrap(),
+        &json!({ "kind": "row", "id": loose, "title": "Launch tasks", "sub": "Database",
+                 "url": format!("/w/{}/databases/{loose}", x.w.ws) })
+    );
+    let imported = x.search(&x.w.owner, "imported");
+    assert_eq!(titles(&imported, "row"), ["Imported salaries", "Imported tasks"], "no archived database");
+    assert!(x.search(&x.sam, "imported").iter().all(|h| h["id"] != hidden), "nor one in a folder Sam cannot open");
+}
+
+// F06: row pages and archived databases are passed over without counting towards the title budget, so a page or a
+// database older than thousands of them is still found.
+#[test]
+fn an_old_page_or_database_is_found_behind_thousands_of_row_pages_and_archived_databases() {
+    let x = atlas("search-budget");
+    let page = x.doc("🚀 Rocket notes", "", json!({}));
+    let tasks = x.w.put(
+        Table::Databases,
+        json!({ "workspaceId": x.w.ws, "projectId": x.project, "name": "Imported tasks", "properties": [],
+                "archived": false }),
+    );
+    x.w.app
+        .store
+        .write(|w| {
+            for n in 0..2001 {
+                w.insert(
+                    Table::Docs,
+                    crate::functions::fields(json!({
+                        "workspaceId": x.w.ws, "projectId": x.project, "title": format!("Row {n} 🚀"),
+                        "markdown": "", "databaseRowId": format!("r{n}"), "createdBy": x.w.me,
+                        "updatedBy": x.w.me, "updatedAt": now_ms(), "archived": false,
+                    })),
+                )?;
+                w.insert(
+                    Table::Databases,
+                    crate::functions::fields(json!({
+                        "workspaceId": x.w.ws, "projectId": x.project, "name": format!("Imported tasks {n}"),
+                        "properties": [], "archived": true,
+                    })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let rockets = x.search(&x.w.owner, "🚀");
+    assert_eq!(rockets.iter().filter(|h| h["kind"] == "doc").map(|h| &h["id"]).collect::<Vec<_>>(), [&json!(page)]);
+    let imported = x.search(&x.w.owner, "imported tasks");
+    assert_eq!(imported.iter().filter(|h| h["kind"] == "row").map(|h| &h["id"]).collect::<Vec<_>>(), [&json!(tasks)]);
+}

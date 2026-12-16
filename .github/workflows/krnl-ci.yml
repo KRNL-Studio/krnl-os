@@ -4,8 +4,8 @@ run-name: ${{ github.event.action == 'labeled' && github.event.label.name == 'ci
 # Run the Rust workspace checks for core code and its CI inputs.
 on:
   pull_request:
-    # labeled: adding the "mac windows" label runs the Mac and Windows jobs on that pull request. A
-    # label event runs only its requested jobs, including the opt-in mold trial.
+    # labeled: adding the "ci-mold-benchmark" label runs the opt-in mold trial. A label event runs
+    # nothing else.
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'krnl/**'
@@ -54,15 +54,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
-# The Linux jobs run on fresh Boat VMs, with no build cache of their own: the jobs with
-# Swatinem/rust-cache restore main's from GitHub, and the others build cold.
+# The Linux jobs run on GitHub's Ubuntu 24.04 runners, with no build cache of their own: the jobs
+# with Swatinem/rust-cache restore main's from GitHub, and the others build cold.
 jobs:
   core-checks:
     name: core checks (fmt, clippy)
-    if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event_name != 'schedule' && github.event.action != 'labeled')
-    runs-on: boat
+    if: github.event_name != 'schedule' && github.event.action != 'labeled'
+    runs-on: ubuntu-24.04
     outputs:
       sync: ${{ steps.scope.outputs.sync }}
     defaults:
@@ -120,17 +118,22 @@ jobs:
 
   core-tests:
     name: core tests
-    if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event_name != 'schedule' && (github.event.action != 'labeled' || github.event.label.name == 'ci-mold-benchmark'))
-    runs-on: boat
+    if: github.event_name != 'schedule' && (github.event.action != 'labeled' || github.event.label.name == 'ci-mold-benchmark')
+    runs-on: ubuntu-24.04
     env:
       # The workspace tests can outlast the compiler cache server's idle timeout.
       SCCACHE_IDLE_TIMEOUT: '0'
+      # A cold workspace test build is about 11 GB; incremental files would add to it on a runner
+      # that promises 14 GB free.
+      CARGO_INCREMENTAL: '0'
     defaults:
       run:
         working-directory: krnl
     steps:
+      # GitHub promises 14 GB free and the test build needs most of it. Drop SDKs these jobs never use.
+      - name: Free disk space
+        working-directory: .
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup && df -h /
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -167,7 +170,7 @@ jobs:
       # test-with-temp.py, so its scratch directory is not the per-step TMPDIR removed after each step.
       - name: Start the compiler cache server
         run: if [[ "${RUSTC_WRAPPER:-}" == */sccache ]]; then "$RUSTC_WRAPPER" --start-server || "$RUSTC_WRAPPER" --show-stats > /dev/null; fi
-      # Keep fixtures on the guest's quota disk. Both configurations share the Cargo target,
+      # Keep fixtures in /var/tmp (test-with-temp.py). Both configurations share the Cargo target,
       # and the feature-on suite runs even if the production-feature suite fails.
       - name: Test the workspace
         run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test --workspace --exclude krnl-desktop --exclude krnl-sync --exclude krnl-identity --locked --no-fail-fast
@@ -179,7 +182,7 @@ jobs:
         continue-on-error: true
         run: |
           if [[ "${RUSTC_WRAPPER:-}" != */sccache ]]; then
-            echo 'sccache is unavailable on this guest'
+            echo 'sccache is unavailable on this runner'
             exit 0
           fi
           "$RUSTC_WRAPPER" --show-stats
@@ -189,10 +192,9 @@ jobs:
     name: sync and identity (clippy, test)
     needs: core-checks
     if: >-
-      !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       needs.core-checks.outputs.sync == 'true')
-    runs-on: boat
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: krnl
@@ -207,6 +209,9 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.version }}
           components: rustfmt, clippy
+      # The key store these crates build against links libdbus, which GitHub's image lacks.
+      - name: Install libdbus
+        run: pkg-config --exists dbus-1 || (sudo apt-get update -q && sudo apt-get install -y -q libdbus-1-dev pkg-config)
       - name: Clippy
         run: bash ../.github/ci/with-memory-report.sh cargo clippy -p krnl-identity -p krnl-sync --features krnl-identity/testkit --all-targets --locked -- -D warnings
       - name: Test
@@ -216,10 +221,8 @@ jobs:
   # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job.
   desktop:
     name: desktop shell (clippy)
-    if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event_name != 'schedule' && github.event.action != 'labeled')
-    runs-on: boat
+    if: github.event_name != 'schedule' && github.event.action != 'labeled'
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: krnl
@@ -235,12 +238,12 @@ jobs:
           toolchain: ${{ steps.rust.outputs.version }}
           # Both, as rust-toolchain.toml lists them, so rustup has nothing to fetch inside krnl/.
           components: rustfmt, clippy
-      # The CI guests' images have them (.github/ci/runner/provision-guest.sh), so this only checks.
+      # GitHub's Ubuntu image lacks them, so this installs them. A self-hosted guest already has them.
       - name: Install WebKitGTK and GTK
         run: |
           packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config)
           dpkg -s "${packages[@]}" > /dev/null 2>&1 || { sudo apt-get update -q && sudo apt-get install -y -q "${packages[@]}"; }
-      # Keep the native build outputs, including vendored OpenSSL. The guest's sccache wraps rustc.
+      # Keep the native build outputs, including vendored OpenSSL.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -268,11 +271,8 @@ jobs:
   # Build and test on one Mac so the workspace and test binaries share one warm target.
   mac:
     name: mac (build, test)
-    # On demand and on a pull request labelled "mac windows".
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
+    # On demand and on every pull request: GitHub's runners are free for a public repository.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'labeled')
     runs-on: macos-15
     timeout-minutes: 120
     defaults:
@@ -291,6 +291,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only main writes the cache, as on Linux: pull request saves would evict main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
       - name: Stand in for the built UI
         run: mkdir -p ../hub/dist-desktop
@@ -303,11 +305,8 @@ jobs:
   # requests can land.
   windows:
     name: windows (check)
-    # On demand and on a pull request labelled "mac windows".
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac windows') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'mac windows'))
+    # On demand and on every pull request: GitHub's runners are free for a public repository.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'labeled')
     runs-on: windows-2025
     timeout-minutes: 90
     defaults:
@@ -338,6 +337,8 @@ jobs:
           "OPENSSL_SRC_PERL=$perl" >> $env:GITHUB_ENV
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only main writes the cache, as on Linux: pull request saves would evict main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
       - name: Stand in for the built UI
         run: New-Item -ItemType Directory -Force ../hub/dist-desktop | Out-Null

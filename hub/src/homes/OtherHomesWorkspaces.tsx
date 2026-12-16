@@ -2,18 +2,11 @@ import { DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel } from '@/compon
 import { homesEnabled } from './connection';
 import { switchHome, useHomeList, useHomesContext } from './context';
 import { useOtherHomesWorkspaces } from './everywhere';
-import { HostBadge } from './HomeBadge';
-
-/** The host badge for the open home's workspaces in the workspace menu, when other homes are listed beside them. */
-export function CurrentHomeBadge() {
-  const ctx = useHomesContext();
-  if (!ctx || !homesEnabled() || ctx.registry.list().length < 2) return null;
-  return <HostBadge hostType={ctx.home.hostType} />;
-}
+import { homeLabel, HostBadge } from './HomeBadge';
 
 /**
- * In the sidebar's workspace menu, under the open home's own workspaces: every other connected home's, each with
- * where it runs. Choosing one opens its home at that workspace. Only in the desktop app's own window.
+ * In the sidebar's workspace menu, under the open home's own workspaces: every other connected home's, under that
+ * home's name and where it runs. Choosing one opens its home at that workspace. Only in the desktop app's own window.
  */
 export function OtherHomesWorkspaces({ open }: { open: boolean }) {
   const ctx = useHomesContext();
@@ -30,14 +23,13 @@ function Others({ ctx, open }: { ctx: NonNullable<ReturnType<typeof useHomesCont
       {others.map(({ home, workspaces }) => (
         <DropdownMenuGroup key={home.id} data-home-workspaces={home.id}>
           <DropdownMenuLabel className="flex items-center gap-2">
-            <span className="truncate">{home.name}</span>
-            <HostBadge hostType={home.hostType} />
+            <span className="truncate">{homeLabel(home)}</span>
+            <HostBadge hostType={home.hostType} label={homeLabel(home)} />
           </DropdownMenuLabel>
           {workspaces.map((w) => (
             <DropdownMenuItem key={w._id} onClick={() => switchHome(ctx.registry, home.id, w._id)}>
               <span className="size-4 rounded" style={{ background: w.color }} aria-hidden />
               <span className="flex-1 truncate">{w.name}</span>
-              <HostBadge hostType={home.hostType} />
             </DropdownMenuItem>
           ))}
         </DropdownMenuGroup>
