@@ -151,3 +151,9 @@ test('chat messages and issue comments pass no remove handler to their files', (
     for (const use of uses) expect(use).not.toContain('onRemove');
   }
 });
+
+test('on a phone the comment’s ⋯ stays on the name’s line: the time wraps under it', () => {
+  // The time takes a whole line there, and the ⋯ after it in the markup fell to a third line of its own.
+  const css = readFileSync(resolve(import.meta.dirname, '../src/mobile.css'), 'utf8');
+  expect(css).toMatch(/\.issue-activity-heading time \{[^}]*flex-basis: 100%;[^}]*order: 1;/);
+});
