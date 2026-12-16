@@ -35,7 +35,7 @@ const SENT_AS_THEMSELVES = new Set([
 ]);
 /** How a stored file is sent: under its own type (parameters dropped) or as bytes, and whether a browser shows it in place. */
 export function servedAs(stored: unknown): { type: string; inline: boolean } {
-  const bare = (/^[A-Za-z0-9!#$&^_.+/-]*/.exec(String(stored ?? ''))?.[0] ?? '').toLowerCase();
+  const bare = (/^[A-Za-z0-9!#$&^_.+/-]*/.exec(typeof stored === 'string' ? stored : '')?.[0] ?? '').toLowerCase();
   if (!SENT_AS_THEMSELVES.has(bare)) return { type: 'application/octet-stream', inline: false };
   return { type: bare, inline: PICTURES.includes(bare) };
 }

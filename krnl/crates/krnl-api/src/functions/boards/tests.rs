@@ -669,7 +669,8 @@ fn a_place_or_size_that_is_not_a_number_is_refused() {
         }
         c
     };
-    let change = |hid: &str, op: Value, inv: Value| json!({"hid":hid,"label":"x","op":op.to_string(),"inv":inv.to_string()});
+    let change =
+        |hid: &str, op: Value, inv: Value| json!({"hid":hid,"label":"x","op":op.to_string(),"inv":inv.to_string()});
     let noop = json!({"type":"noop"});
     let refused = [
         json!({"type":"addComponent","cardId":"c1","component":widget(json!(markup))}),
@@ -697,7 +698,8 @@ fn a_place_or_size_that_is_not_a_number_is_refused() {
         json!({"type":"resizeCard","cardId":"c1","width":{"mode":"hug"},"height":{"mode":"fixed","value":120}}),
         json!({"type":"patchComponent","cardId":"c1","cmpId":"k1","patch":{"text":"Bold","marks":{"h":"k3x9a","r":[[0,4,"b"]]}}}),
     ];
-    let good: Vec<_> = allowed.iter().enumerate().map(|(i, op)| change(&format!("ok{i}"), op.clone(), noop.clone())).collect();
+    let good: Vec<_> =
+        allowed.iter().enumerate().map(|(i, op)| change(&format!("ok{i}"), op.clone(), noop.clone())).collect();
     append(&w, &b, good);
     assert_eq!(ops(&w, &b).len(), allowed.len());
 

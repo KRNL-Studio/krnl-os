@@ -331,7 +331,8 @@ async fn a_stored_file_is_sent_under_its_own_type_only_when_it_is_a_picture_a_so
         let f = &f;
         async move {
             let stored = f.stored(format!("<script>1</script>{kind}").as_bytes(), kind);
-            let file = f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId": f.doc, "storageId": stored, "name": "f" }));
+            let file =
+                f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId": f.doc, "storageId": stored, "name": "f" }));
             // The uploader's type stays in the metadata, for the UI.
             assert_eq!(file["contentType"], kind);
             let got = download(f, url_of(&file)).await;

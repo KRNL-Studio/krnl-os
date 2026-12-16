@@ -854,7 +854,7 @@ test('a stored file is sent under its own type only when it is a picture, a soun
 test('the type a stored file is sent as', () => {
   const bytes = { type: 'application/octet-stream', inline: false };
   for (const stored of ['text/javascript', 'text/html', 'image/svg+xml', 'text/css', 'application/ecmascript', 'text/xml',
-    'image/svg+xml; charset=utf-8', 'image/png/x', 'image/pngx', ' image/png', 'image\png', '', null, undefined, 42]) {
+    'image/svg+xml; charset=utf-8', 'image/png/x', 'image/pngx', ' image/png', 'image\\png', '', null, undefined, 42]) {
     expect(servedAs(stored), String(stored)).toEqual(bytes);
   }
   expect(servedAs('IMAGE/PNG')).toEqual({ type: 'image/png', inline: true });
