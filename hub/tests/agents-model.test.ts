@@ -186,6 +186,18 @@ describe('the questions that wait on you', () => {
     expect(questionText(q('@Zoë can you?'), [])).toBe('can you?');
   });
 
+  test('a package keeps its scope even when a member has the same name', () => {
+    const words = '@types/react 19 breaks the build. Pin to 18?';
+    expect(questionText(q(words), ['Types'])).toBe(words);
+    expect(questionText(q(`@Verify Owner, ${words}`), ['Verify Owner', 'types'])).toBe(words);
+    expect(questionText(q('@team.tools/core or the old package?'), ['team'])).toBe('@team.tools/core or the old package?');
+  });
+
+  test('punctuation in the first word after a mention stays with the word', () => {
+    expect(questionText(q('@Bea: .env or .env.local?'), ['Bea'])).toBe('.env or .env.local?');
+    expect(questionText(q('@Someone !important here?'), [])).toBe('!important here?');
+  });
+
   test('a name followed by punctuation still ends there, and a name the sentence uses keeps its words', () => {
     // A member named "Verify Owner", then an apostrophe: the name is part of the question, so only the @ goes.
     // Before, the name did not match and "@Verify" went as an unknown handle: "Owner's call: which venue?".

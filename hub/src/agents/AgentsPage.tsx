@@ -138,7 +138,7 @@ export function AgentsPage() {
     />
   );
   const recent = allRecent ? sections.recent : sections.recent.slice(0, RECENT_SHOWN);
-  const nothing = !loading && !agents.length && !runs.length && !waiting.length;
+  const nothing = !loading && !agents.length && !runs.length && !waiting.length && !older;
 
   // History (your own Claude Code, Codex and chat-export sessions) lives here rather than in the sidebar (spec 4.2).
   const history = (

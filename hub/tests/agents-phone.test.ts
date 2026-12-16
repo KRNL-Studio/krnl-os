@@ -117,6 +117,19 @@ test('with only older questions the section keeps its heading and the one line, 
   expect(section.querySelector('[data-slot="older-questions"]')?.textContent).toBe('1 older question in Inbox');
 });
 
+test('the last question still has a way back when there are no agents or runs', () => {
+  const members = answers['members:list'];
+  answers['members:list'] = [{ member: { _id: 'me', name: 'Verify Owner', kind: 'human' } }];
+  answers['inbox:list'] = [question('n2', 'Is the photographer approved?', true)];
+  try {
+    const host = page();
+    expect(host.querySelector('[data-slot="older-questions"]')?.getAttribute('href')).toBe('/w/w/inbox?older');
+    expect(host.textContent).not.toContain('No devices connected');
+  } finally {
+    answers['members:list'] = members;
+  }
+});
+
 test('on a phone Connections names its controls: Connect a client, and Copy server URL in the "⋯"', () => {
   // The copy button and the plug were two bare icons beside the title.
   const host = document.body.appendChild(document.createElement('div'));
