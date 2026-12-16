@@ -8,18 +8,43 @@ export const isChunkError = (e: unknown) =>
     e instanceof Error ? e.message : String(e),
   );
 
-/** Reload now, unless we already did in the last minute (then the files really are missing). */
+/** Reload, unless we already did in the last minute (then the files really are missing). A file also fails
+ *  when the home that serves this page does not answer (a local core stopped or still starting, a server
+ *  away): a reload then lands on the browser's own error page, which never comes back by itself. So the
+ *  reload waits until this page's address answers again, and happens at once after a deploy. */
 export function reloadForUpdate(): boolean {
+  if (waiting) return true;
   try {
     const last = Number(sessionStorage.getItem(KEY) ?? 0);
     if (Date.now() - last < 60_000) return false;
-    sessionStorage.setItem(KEY, String(Date.now()));
   } catch {
     return false;
   }
-  showUpdating();
-  window.location.reload();
+  waiting = true;
+  void served().then(() => {
+    try {
+      sessionStorage.setItem(KEY, String(Date.now()));
+    } catch {
+      // It was readable a moment ago; reload all the same.
+    }
+    showUpdating();
+    window.location.reload();
+  });
   return true;
+}
+
+let waiting = false;
+
+/** Settles once this page's address answers at all, asking again with pauses that grow to ten seconds. */
+async function served(): Promise<void> {
+  for (let pause = 1_000; ; pause = Math.min(pause * 2, 10_000)) {
+    try {
+      await fetch(window.location.href, { method: 'HEAD', cache: 'no-store' });
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, pause));
+    }
+  }
 }
 
 function showUpdating() {
