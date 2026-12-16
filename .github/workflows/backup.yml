@@ -55,7 +55,10 @@ env:
 jobs:
   backup:
     if: github.event.schedule == '17 2 * * *' || (github.event_name == 'workflow_dispatch' && inputs.job == 'backup')
-    runs-on: ubuntu-latest
+    # A self-hosted guest, while GitHub's hosted runners are locked for this account. The guest has
+    # the Postgres 17 tools, so there is no Docker here. Run by hand from this branch only:
+    #   gh workflow run backup.yml --ref ci/backup-on-self-hosted -f job=backup
+    runs-on: [self-hosted, linux, x64, krnl-2404]
     timeout-minutes: 30
     env:
       BACKUP_DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
@@ -81,23 +84,33 @@ jobs:
         run: |
           set -euo pipefail
           file="atlas-$(date -u +%F).dump"
-          docker run --rm -e BACKUP_DATABASE_URL "$PG_IMAGE" \
-            sh -c 'pg_dump --dbname "$BACKUP_DATABASE_URL" --format=custom --schema=atlas --no-owner --no-privileges --enable-row-security' > "$file"
+          pg=/usr/lib/postgresql/17/bin
+          "$pg/pg_dump" --version
+          "$pg/pg_dump" --dbname "$BACKUP_DATABASE_URL" --format=custom --schema=atlas --no-owner --no-privileges --enable-row-security > "$file"
           # --enable-row-security: every table has row level security on, and pg_dump turns it off unless
           # asked, which a role that does not own the tables is refused (the read-only role).
           # A dump that is empty, or has no documents in it, is a failure and not a backup.
           [ "$(stat -c %s "$file")" -gt 10000 ] || { echo "The dump is only $(stat -c %s "$file") bytes."; exit 1; }
           # The listing goes to a file first: grep -q stops reading at its match, and under pipefail the rest
           # of the listing hitting a closed pipe failed good dumps (KOB-73).
-          docker run --rm -i "$PG_IMAGE" pg_restore --list < "$file" > "$file.list"
+          "$pg/pg_restore" --list "$file" > "$file.list"
           grep -q 'TABLE DATA atlas documents' "$file.list" || { echo "The dump has no documents table in it."; exit 1; }
           rm "$file.list"
           # Rows per table just after the dump, for the monthly restore check to compare with.
-          docker run --rm -e BACKUP_DATABASE_URL "$PG_IMAGE" \
-            sh -c 'psql "$BACKUP_DATABASE_URL" --no-psqlrc --quiet --tuples-only --no-align --command "select tbl, count(*) from atlas.documents group by tbl order by tbl"' > "$file.counts"
+          "$pg/psql" "$BACKUP_DATABASE_URL" --no-psqlrc --quiet --tuples-only --no-align --command "select tbl, count(*) from atlas.documents group by tbl order by tbl" > "$file.counts"
           [ -s "$file.counts" ] || { echo "Could not count the rows."; exit 1; }
           echo "FILE=$file" >> "$GITHUB_ENV"
           ls -l "$file" "$file.counts"
+
+      # The guest has no AWS CLI. This is Amazon's own build, kept in the job's temp folder.
+      - name: Install the AWS CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o "$RUNNER_TEMP/awscli.zip"
+          unzip -q "$RUNNER_TEMP/awscli.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/aws/install" -i "$RUNNER_TEMP/aws-cli" -b "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/aws" --version
 
       - name: Upload to R2
         run: |
@@ -121,6 +134,10 @@ jobs:
                   aws s3 rm "s3://$R2_BUCKET/$key" --endpoint-url "$endpoint"
                 fi
               done
+
+      - name: Remove the copy from the guest
+        if: always()
+        run: rm -f atlas-*.dump atlas-*.dump.counts atlas-*.dump.list
 
       - name: Report a failure, or that it is working again
         if: always()
