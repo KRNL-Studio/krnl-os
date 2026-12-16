@@ -5,7 +5,9 @@
 # The app is the owner's decision D6 (reuse krnl-os-next or make a new app), so the name below is a
 # placeholder that names no app. Every command passes the real one: `fly deploy -c fly.prod.toml -a <app>`.
 #
-# Secrets are set with `fly secrets set`, never here (docs/cutover.md lists them).
+# Secrets are set with `fly secrets set`, never here (docs/cutover.md lists them). Among them, by decision D4,
+# WHAT_CHANGED_ENCRYPTION_KEY and WHATS_TRUE_ENCRYPTION_KEY, the legacy app's own keys, so what changed? and
+# what's true? links can be sealed and opened here. A hosted core reads the what changed? key; a desktop never does.
 
 app = "krnl-os-prod-undecided" # D6: always pass -a <app>
 primary_region = "sin" # Singapore: Fly no longer offers Mumbai (bom)

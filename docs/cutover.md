@@ -32,7 +32,7 @@ depends on one, it says so.
 | D1 | Who else is on os.krnl.studio. A hosted core serves one WorkOS organisation (`KRNL_WORKOS_ORG_ID`) or one person (`KRNL_WORKOS_SUBJECT`) | Which workspaces move (this page moves one, `KRNL_CUTOVER_WORKSPACE`; for each other workspace that moves to its own core, run steps 2.2 to 2.5 again with a work folder and a Fly app (1.3) of its own), the WorkOS setting, and the notice to people whose workspace does not move |
 | D2 | Carry device keys and form links across (work package 7), or make everyone reconnect | [What each person has to redo](#what-each-person-has-to-redo). If D2 says carry, work package 7 must be built and merged first: today's export and import drop them |
 | D3 | Sign-in page: WorkOS AuthKit's hosted page, or port KRNL OS's own email code page | Nothing here, if AuthKit. If port, work package 13 comes first |
-| D4 | Companion apps (what changed?, what's true?): keep their links, or let them lapse | The `WHAT_CHANGED_*` and `WHATS_TRUE_*` secrets in step 1.3. Their sealed links do not move (the export removes them), so each project links again either way |
+| D4 | Companion apps (what changed?, what's true?): keep their links, or let them lapse | The `WHAT_CHANGED_*` and `WHATS_TRUE_*` secrets in step 1.3. Their sealed links do not move (the export removes them), so each project links again either way. With `WHAT_CHANGED_ENCRYPTION_KEY` set, the core seals and opens what changed? links with the legacy app's own key, so a project links again with a product token pasted from what changed? (Enable releases is not ported); without it, linking is refused as "not configured" |
 | D5 | Personal session history and saved list filters: accept the loss, or build a move for them | Nothing here, if accepted |
 | D6 | The production Fly app: reuse `krnl-os-next`, or make a new one | `APP` below. `fly.prod.toml` names no app, so every `fly` command here passes `-a "$APP"` |
 
@@ -136,7 +136,7 @@ never on the command line):
 | `ATLAS_DEVMODE_KEYS` | The same value Vercel has |
 | `CRON_SECRET` | Any new random value. It opens `/api/health?deep=1` |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | The same values Vercel has |
-| `WHAT_CHANGED_ORIGINS`, `WHAT_CHANGED_ENCRYPTION_KEY`, `WHATS_TRUE_ORIGIN`, `WHATS_TRUE_ORIGINS`, `WHATS_TRUE_SECRET`, `WHATS_TRUE_ENCRYPTION_KEY` | By D4: the same values Vercel has, or none |
+| `WHAT_CHANGED_ORIGINS`, `WHAT_CHANGED_ENCRYPTION_KEY`, `WHATS_TRUE_ORIGIN`, `WHATS_TRUE_ORIGINS`, `WHATS_TRUE_SECRET`, `WHATS_TRUE_ENCRYPTION_KEY` | By D4: the same values Vercel has, or none. Keep each key exactly as Vercel has it, so a link sealed by either app opens on the other: after a rollback, or if a later move carries the sealed links. A desktop core never reads `WHAT_CHANGED_ENCRYPTION_KEY`; a hosted one does. `/api/health?deep=1` names a key that is not 32 bytes |
 
 ```sh
 fly secrets import -a "$APP" --stage < /secure/prod.env

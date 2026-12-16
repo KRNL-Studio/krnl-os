@@ -4,6 +4,24 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 16 Dec 2026 · A hosted core seals what changed? links with the legacy key
+
+Work package 5 of the move to the Rust core (docs/cutover.md, decision D4). Decided by the wave 3 cutover
+lead while Rohit was away, for his review.
+
+The 20 Nov entry below left the core with no key, so every what changed? seal and open answered
+`not_configured`. On a hosted core (token or WorkOS sign-in) the seam, `key` in
+`krnl/crates/krnl-api/src/functions/what_changed/lib.rs`, now reads `WHAT_CHANGED_ENCRYPTION_KEY` as `main`
+reads it (`hub/convex/lib/whatChanged.ts:133-137`, Buffer's base64), so a hosted core seals and opens exactly
+as os.krnl.studio does, and a credential either one sealed opens on the other. what's true? already did the
+same with `WHATS_TRUE_ENCRYPTION_KEY`. A key set but not 32 bytes is named by `/api/health?deep=1`, as
+`main`'s own check names it.
+
+A local core (the desktop) is unchanged: it reads no such key from its environment, and its links stay
+sealed with the device's key (`local:`). Today's export removes the links (`projects.whatChanged`), so after
+the move each project links again; with the key set, that works on the core with a pasted product token.
+Enable releases is still not ported, so it answers `not_set_up` where it answered `not_configured`.
+
 ## 16 Dec 2026 · Data fixes the TypeScript backend does not have
 
 Fixed in the core by the 11 Dec bug fixes (merge train E), with the TypeScript backend left as it is because
@@ -28,14 +46,16 @@ Before os.krnl.studio moves onto `krnl-serve`, `/api/health?deep=1` on a hosted 
 its configuration, as the TypeScript one does (`hub/server/configCheck.ts`), and answers 503 with `ok: false`
 until they are fixed (`krnl-api/src/functions/config_check.rs`). A local core still lists nothing (21 Nov,
 "desktop health checks the local store"). The core checks only what it reads and starts without: the public
-address (`ATLAS_PUBLIC_URL`, set and https, as remote MCP needs it), what's true?'s key, secret and origin, the
-origins a project may link to, and the dev mode keys. It does not ask the what changed? and what's true?
-services whether they answer, and it says "send events" where the TypeScript says "sign in", since the core
+address (`ATLAS_PUBLIC_URL`, set and https, as remote MCP needs it), what's true?'s key, secret and origin,
+what changed?'s key (since 16 Dec: "A hosted core seals what changed? links with the legacy key"), the origins
+a project may link to, and the dev mode keys. It does not ask the what changed? and what's true? services
+whether they answer, and it says "send events" where the TypeScript says "sign in", since the core
 does not sign people in to what's true? today. Left out, as the core never needs them: the other "is not set"
 checks (krnl-serve will not start without what it needs), the what changed? origin and secret pair and the
 shared secret check (the core does not hand people off to what changed?), the production and preview split
-(every hosted core counts as production), and `WHATS_TRUE_ENCRYPTION_KEY` being unset (the core only opens
-links the TypeScript backend sealed with it). If what's true? sign-in moves to the core, its checks come back
+(every hosted core counts as production), `WHATS_TRUE_ENCRYPTION_KEY` being unset (the core only opens
+links the TypeScript backend sealed with it), and `WHAT_CHANGED_ENCRYPTION_KEY` being unset (keeping what changed?
+links is decision D4 in docs/cutover.md). If what's true? sign-in moves to the core, its checks come back
 with it. This replaces the 21 Nov entry's "returns an empty configuration list" for a hosted core.
 
 ## 3 Dec 2026 · A cloud agent can have a doorbell
@@ -1402,6 +1422,9 @@ token, enable stops there before it takes the project's lease, and a command or 
 saved elsewhere is refused the same way. The key is to be derived later from the workspace's sync
 scope key, so that every member's device can open a link, and the seam is where that goes. The core's
 tests give the seam a key through `WHAT_CHANGED_ENCRYPTION_KEY`, as `main`'s tests do.
+
+A hosted core has the key since 16 Dec 2026 ("A hosted core seals what changed? links with the legacy key").
+This entry still holds for a local core.
 
 ## 20 Nov 2026: outbound redirects use HTTPS only
 
