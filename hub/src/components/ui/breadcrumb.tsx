@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { ChevronLeft, type LucideIcon } from 'lucide-react';
 import { Link } from 'react-router';
 import { cn } from '@/lib/utils';
-import { markColour as mapped } from '@/shell/projectColour';
+import { markColour as mapped, markFill } from '@/shell/projectColour';
 
 export type Crumb = {
   label: ReactNode;
@@ -18,7 +18,7 @@ export type Crumb = {
   whole?: boolean;
 };
 
-/** The 8 px project mark: a circle in the project's colour, mixed toward the panel so it never shouts (spec 2.5). */
+/** The 8 px project mark: a circle in the project's colour, softened so it never shouts and still reads (spec 2.5). */
 export function CrumbMark({ colour, className }: { colour: string; className?: string }) {
   const shown = mapped(colour);
   return (
@@ -27,7 +27,7 @@ export function CrumbMark({ colour, className }: { colour: string; className?: s
       data-slot="project-mark"
       data-colour={shown}
       className={cn('size-2 shrink-0 rounded-full', className)}
-      style={{ background: `color-mix(in oklab, ${shown} 65%, var(--background))` }}
+      style={{ background: markFill(shown) }}
     />
   );
 }

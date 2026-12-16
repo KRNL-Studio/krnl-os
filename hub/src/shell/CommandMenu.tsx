@@ -61,7 +61,7 @@ import {
 } from '@/components/ui/command';
 import { atLeast, isAdmin, NEW_ISSUE_EVENT, useShellActions, useWorkspace, type WorkspaceData } from './workspace';
 import { listedProjects, offersAgents, offersKnowledge, projectPages } from './projectPages';
-import { markColour } from './projectColour';
+import { markFill } from './projectColour';
 import { useLocality } from './locality';
 import { useRegisteredSuggestions, type CommandSuggestion } from './commandSuggestions';
 
@@ -98,13 +98,13 @@ const TEXTURES: { value: Texture; label: string }[] = [
   { value: 'grain', label: 'Grain' },
 ];
 
-/** The 8 px project mark (spec 2.5): the mapped colour, mixed toward the ground. */
+/** The 8 px project mark (spec 2.5). */
 function Mark({ color }: { color?: string }) {
   return (
     <span className="grid size-4 shrink-0 place-items-center" aria-hidden>
       <span
         className="size-2 rounded-full"
-        style={{ background: `color-mix(in oklab, ${markColour(color)} 65%, var(--background))` }}
+        style={{ background: markFill(color) }}
       />
     </span>
   );

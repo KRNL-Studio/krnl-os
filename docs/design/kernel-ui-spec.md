@@ -191,7 +191,9 @@ Everything else is neutral:
   in both themes (dark measured: warning 8.63, review 6.84, success 7.87, danger 5.47 on the popover).
 - Identity: `--id-c` dark `0.13 -> 0.08`, light `0.15 -> 0.10`; `--tint-c` dark `0.045 -> 0.03`. Avatars stay
   hue-coded but stop glowing pink (`13-project-overview-dark`).
-- Project marks: an 8 px circle in `color-mix(in oklab, markColour(c) 65%, var(--background))`. No 22 px
+- Project marks: an 8 px circle in `markFill(c)`, which is `color-mix(in oklab, markColour(c) 65%, var(--foreground))`:
+  the chroma stays as it was and the lightness moves away from every ground, so a mark reaches 3:1 (WCAG 1.4.11) in
+  both themes, on a hovered or selected row too. Mixed toward `--background` it was 1.1 to 2.3:1 in dark. No 22 px
   coloured "W" tiles anywhere.
 - Workspace tile: 20 px, `--radius-xs`, `--fill-selected` ground, text-1 initial 11/600 (an initials case,
   see 2.8). The workspace colour is not shown in chrome.
@@ -507,11 +509,13 @@ Phone: 32 px face, 44 hit.
   Open/Done pill and the Knowledge switch.
 - **Tabs** (page-level views: database views, settings on phone does not use tabs): 28 px items, 13/500
   text-2, active text-1 with a 2 px text-1 underline at the bottom of the 36 px bar, `--border` under the bar.
-- **Switch**: 28 x 16 track, full radius; off `--ink-300`, on `--foreground`; thumb 12 px, `--background`
+- **Switch**: 28 x 16 track, full radius; off `--faint-foreground` (text-4, the 3:1 level; `--ink-300` was 1.5:1),
+  on `--foreground`; thumb 12 px, `--background`
   when on, `--card` when off (dark) or white (light). Disabled 0.45.
-- **Checkbox**: 16 px, `--radius-xs`, 1px `--input`; checked fill `--foreground`, 12 px check in
+- **Checkbox**: 16 px, `--radius-xs`, 1px `--faint-foreground` (3:1; `--input` was about 1.4:1), hover
+  `--subtle-foreground`; checked fill `--foreground`, 12 px check in
   `--background`. Indeterminate a 8 x 2 bar.
-- **Radio**: 16 px circle, 1px `--input`; selected 6 px `--foreground` centre.
+- **Radio**: 16 px circle, 1px `--faint-foreground`, hover `--subtle-foreground`; selected 6 px `--foreground` centre.
 
 ```tsx
 <SegmentedControl value={view} onValueChange={setView} items={[{ value: 'list', icon: List, label: 'List' }]} iconOnly />

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { coloursOf } from '../src/boards/useBoardPresence';
 import { TONE_TOKENS } from '../src/databases/presentation';
+import { markColour, markFill, oklab, PROJECT_COLOURS } from '../src/shell/projectColour';
 
 /*
  * The colour tokens in src/index.css, measured. Every text colour must reach 4.5:1 on the grounds it is
@@ -228,6 +229,60 @@ describe('people on a board', () => {
     });
     expect(new Set(colours).size).toBe(8);
     expect(failing).toEqual([]);
+  });
+});
+
+// Project marks (spec 2.5) and the edges of a box, a radio and a switch's track are graphics a person must see to use
+// the screen, so each reaches 3:1 on every ground it sits on (WCAG 1.4.11), a hovered or selected row included. A mark
+// mixed toward the panel was 1.1 to 2.3:1 in dark; a box's edge in --input was about 1.4:1, the off track 1.5:1.
+const hex = ([r, g, b]: Rgba) => `#${[r, g, b].map((c) => Math.round(c).toString(16).padStart(2, '0')).join('')}`;
+function fromOklab([L, a, b]: [number, number, number]): Rgba {
+  const [l, m, s] = [L + 0.3963377774 * a + 0.2158037573 * b, L - 0.1055613458 * a - 0.0638541728 * b, L - 0.0894841775 * a - 1.291485548 * b].map(
+    (x) => x ** 3,
+  );
+  const gamma = (c: number) => 255 * Math.min(1, Math.max(0, c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055));
+  return [
+    gamma(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+    gamma(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+    gamma(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s),
+    1,
+  ];
+}
+/** The colour `markFill` draws, worked out from the CSS it writes. */
+function markIn(theme: Theme, stored: string): Rgba {
+  const [, colour, share, toward] = /^color-mix\(in oklab, (#[0-9a-f]{6}) (\d+)%, var\(--([\w-]+)\)\)$/.exec(markFill(stored))!;
+  const p = Number(share) / 100;
+  const a = oklab(colour)!;
+  const b = oklab(hex(token(theme, toward)))!;
+  return fromOklab([0, 1, 2].map((i) => a[i] * p + b[i] * (1 - p)) as [number, number, number]);
+}
+const ROWS = BASE_GROUNDS.flatMap((g): [string, [string, number][]][] => [
+  [g, []],
+  [g, [['fill-hover', 1]]],
+  [g, [['fill-selected', 1]]],
+]);
+
+describe.each(['light', 'dark'] as const)('graphics a person must see, %s mode', (theme) => {
+  it('every project mark reaches 3:1 on every ground, hovered and selected too', () => {
+    // The picker's colours, and the legacy ones that show as another hue.
+    const stored = [...PROJECT_COLOURS, '#b45309', '#be123c', '#9f1239'];
+    const failing = stored.flatMap((c) =>
+      ROWS.flatMap(([g, tints]) => {
+        const r = contrast(markIn(theme, c), ground(theme, g, tints));
+        return r < LINE ? [`${markColour(c)} on ${g}${tints.length ? ` + ${tints[0][0]}` : ''}: ${r.toFixed(2)}`] : [];
+      }),
+    );
+    expect(failing).toEqual([]);
+  });
+
+  it('the edge of a box or radio, and an off switch, reach 3:1 on every base ground; the off thumb on its track too', () => {
+    for (const g of BASE_GROUNDS) expect(ratio(theme, 'faint-foreground', g), g).toBeGreaterThanOrEqual(LINE);
+    expect(ratio(theme, 'card', 'faint-foreground')).toBeGreaterThanOrEqual(LINE);
+    const read = (f: string) => readFileSync(new URL(`../src/components/ui/${f}`, import.meta.url), 'utf8');
+    expect(read('checkbox.tsx')).toContain('border border-faint-foreground bg-card');
+    expect(read('radio-group.tsx')).toContain('border border-faint-foreground bg-card');
+    expect(read('switch.tsx')).toContain('data-unchecked:bg-faint-foreground');
+    expect(read('switch.tsx')).toContain('data-unchecked:bg-card');
   });
 });
 
