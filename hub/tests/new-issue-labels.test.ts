@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
-// New issue takes labels (audit F39). They sit in the dialog's row of property chips, as on the issue page: typed,
-// added with Enter, taken off with their own button, and sent with the create call. Enter in the label field adds
-// the label and does not create the issue; ⌘↵ creates it, with a label still being typed.
+// New issue takes labels (audit F39). They are one chip in the dialog's row of property chips, so adding one never
+// reflows the row (F44): the chip opens a field where a label is typed and added with Enter, above the labels picked,
+// each with its own button to take it off. They go with the create call. Enter in the label field adds the label and
+// does not create the issue; ⌘↵ creates it, with a label still being typed.
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
@@ -41,6 +42,7 @@ let host: HTMLDivElement;
 
 beforeEach(async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  localStorage.clear();
   create.mockClear();
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
@@ -67,12 +69,26 @@ afterEach(async () => {
 });
 
 const titleField = () => document.querySelector<HTMLInputElement>('#issue-title')!;
+const labelsChip = () => document.querySelector<HTMLButtonElement>('button[aria-label^="Labels: "]')!;
 const labelField = () =>
   document.querySelector<HTMLInputElement>('input[aria-label="Add label, up to 30 characters"]')!;
 const removeButton = (label: string) =>
   document.querySelector<HTMLButtonElement>(`button[aria-label="Remove label ${label}"]`);
-const chips = () =>
-  [...document.querySelectorAll<HTMLButtonElement>('button[aria-label^="Remove label "]')].map((b) => b.textContent);
+/** The labels as the chip shows them, and as the open field lists them with their remove buttons. */
+const chips = () => {
+  const shown = labelsChip().textContent === 'Labels' ? [] : labelsChip().textContent!.split(', ');
+  const listed = [...document.querySelectorAll<HTMLButtonElement>('button[aria-label^="Remove label "]')].map((b) =>
+    b.getAttribute('aria-label')!.slice('Remove label '.length),
+  );
+  expect(listed).toEqual(shown);
+  return shown;
+};
+
+async function openLabels() {
+  if (labelField()) return;
+  await act(async () => labelsChip().click());
+  expect(labelField()).not.toBeNull();
+}
 
 async function type(field: HTMLInputElement, value: string) {
   await act(async () => {
@@ -88,13 +104,16 @@ async function enter(field: HTMLInputElement, init: KeyboardEventInit = {}) {
 }
 
 async function addLabel(value: string) {
+  await openLabels();
   await type(labelField(), value);
   await enter(labelField());
 }
 
 test('labels picked in New issue go with the create call, a typed one included', async () => {
   await type(titleField(), 'Fix the sign-in loop');
-  expect(labelField()).not.toBeNull();
+  // One chip, whatever is picked: no field of its own in the row.
+  expect(labelsChip().textContent).toBe('Labels');
+  expect(labelField()).toBeNull();
 
   await addLabel(' Bug ');
   // Kept as the server keeps it, and Enter here added a label rather than creating the issue.
@@ -106,9 +125,9 @@ test('labels picked in New issue go with the create call, a typed one included',
   await addLabel('BUG');
   expect(chips()).toEqual(['bug']);
 
-  // A label still being typed when the issue is created goes with it.
+  // A label still being typed when the issue is created goes with it, ⌘↵ in the label field creating it.
   await type(labelField(), 'ui');
-  await enter(titleField(), { metaKey: true });
+  await enter(labelField(), { metaKey: true });
   expect(create).toHaveBeenCalledTimes(1);
   expect(create.mock.calls[0][0]).toMatchObject({
     projectId: 'p1',
@@ -136,4 +155,12 @@ test('an issue made without labels sends none', async () => {
   await enter(titleField(), { metaKey: true });
   expect(create).toHaveBeenCalledTimes(1);
   expect(create.mock.calls[0][0].labels).toBeUndefined();
+});
+
+test('past two labels the chip shows a count, so it keeps near one width; its name still says them all', async () => {
+  await addLabel('docs');
+  await addLabel('urgent');
+  await addLabel('launch');
+  expect(labelsChip().textContent).toBe('docs, urgent +1');
+  expect(labelsChip().getAttribute('aria-label')).toBe('Labels: docs, urgent, launch. Change labels');
 });

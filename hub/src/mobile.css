@@ -294,6 +294,17 @@
   .issue-board > section { scroll-snap-align: start; width: min(280px, calc(100vw - 48px)); }
   .issue-activity-heading { flex-wrap: wrap; }
   .issue-activity-heading time { flex-basis: 100%; margin-left: 28px; }
+  /* New issue's property chips (spec 7, 2.7): a 32 px face, as a FilterChip's, each reaching 44 px to the touch above
+     and below it, with room between rows so two never share a hit. */
+  [data-slot='issue-chips'] { gap: 12px 8px; }
+  [data-slot='issue-chips'] > button { position: relative; min-height: 0; height: 32px; padding-inline: 10px; }
+  [data-slot='issue-chips'] > button::after { content: ''; position: absolute; inset: -6px 0; }
+  /* Its title on the line of the sheet's 44 px close, which sits 2 px down. A long title ("New issue in Marketing")
+     stops short of the close, which takes 4 to 48 px from the edge. */
+  [data-new-issue-header] { padding-top: 13px; }
+  [data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-header'][data-new-issue-header] { padding-right: 52px; }
+  /* The draft offer's band holds its Restore and Discard at their 44 px phone height. */
+  [data-slot='issue-draft-offer'] { height: 44px; }
 }
 
 /* == owner: S9 settings and project (overview) == */
