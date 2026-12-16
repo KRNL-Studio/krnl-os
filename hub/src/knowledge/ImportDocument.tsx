@@ -16,7 +16,10 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { errorText } from '@/lib/errors';
-import { conflictDocId, documentUrl, parseImportedDocument, readableError } from './document';
+import { useAuth } from '@/auth';
+import { conflictDocId, documentUrl, isConflict, parseImportedDocument, readableError } from './document';
+import { uploadDocumentAttachment } from './attachments';
+import { alreadyImported, importWithImages } from './importImages';
 
 type PendingImport = ReturnType<typeof parseImportedDocument> & {
   sourceId: string;
@@ -24,6 +27,11 @@ type PendingImport = ReturnType<typeof parseImportedDocument> & {
   filename: string;
 };
 type LatestDocument = { doc: Doc<'docs'>; revision: number; baseVersion: number; markdown: string };
+
+const versionsOf = (version: LatestDocument) => ({
+  expectedRevision: version.revision,
+  baseVersion: version.baseVersion,
+});
 
 type ImportTarget = { workspaceId: Id<'workspaces'>; projectId?: Id<'projects'>; folderId?: Id<'folders'> };
 
@@ -49,6 +57,7 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
   const input = useRef<HTMLInputElement>(null);
   const importDocument = useAction(api.knowledge.importDocument);
   const exportPage = useAction(api.knowledge.exportPage);
+  const { getAccessToken } = useAuth();
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<PendingImport | null>(null);
@@ -60,17 +69,38 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
     setMessage('');
     try {
       const { filename: _filename, ...content } = file;
-      const result = await importDocument({
+      const place = {
         workspaceId,
         projectId,
         folderId,
         ...content,
         ...(copy ? { sourceId: `${file.sourceId}:copy:${crypto.randomUUID()}` } : {}),
-        ...(version ? { expectedRevision: version.revision, baseVersion: version.baseVersion } : {}),
-      });
-      toast.success(result.changed ? 'Document imported as a draft' : 'This source is already up to date');
+      };
+      const open = (docId: Id<'docs'>) => {
+        void navigate(documentUrl({ _id: docId, workspaceId, projectId: version?.doc.projectId ?? projectId }));
+      };
+      const { markdown, sourceHash, ...rest } = place;
+      const { result, failed } =
+        markdown === undefined
+          ? { result: await importDocument({ ...place, ...(version ? versionsOf(version) : {}) }), failed: undefined }
+          : await importWithImages(
+              {
+                importDocument: (args) => importDocument({ ...rest, ...args }),
+                upload: async (docId, image) =>
+                  `atlas://file/${(await uploadDocumentAttachment(docId, image, getAccessToken)).storageId}`,
+                missing: (error) => isConflict(error) && conflictDocId(error) === undefined,
+              },
+              { markdown, sourceHash },
+              version && !copy ? { docId: version.doc._id, ...versionsOf(version) } : undefined,
+            );
       setPending(null);
-      navigate(documentUrl({ _id: result.docId, workspaceId, projectId: version?.doc.projectId ?? projectId }));
+      setLatest(null);
+      if (failed) {
+        // Importing the same file again finishes the page; a copy has a source of its own, so it cannot be.
+        const next = copy ? 'Add them to the copy by hand.' : 'Import the file again to add them.';
+        toast.error(`The page was imported without its images. ${readableError(failed, errorText)} ${next}`);
+      } else toast.success(result.changed ? 'Document imported as a draft' : 'This source is already up to date');
+      open(result.docId);
     } catch (error) {
       const existingId = conflictDocId(error);
       if (existingId) {
@@ -78,6 +108,13 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
         setLatest(null);
         try {
           const current = (await exportPage({ docId: existingId })) as LatestDocument;
+          if (alreadyImported(current, file.sourceHash)) {
+            // A file with images is sent under a hash of its own first, so an unchanged file collides with itself.
+            setPending(null);
+            toast.success('This source is already up to date');
+            void navigate(documentUrl({ _id: existingId, workspaceId, projectId: current.doc.projectId ?? projectId }));
+            return;
+          }
           setLatest(current);
           setMessage('The existing document changed. Review its latest content before replacing it.');
         } catch (readError) {
@@ -106,8 +143,10 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
           const selected = event.currentTarget.files?.[0];
           event.currentTarget.value = '';
           if (!selected) return;
-          if (selected.size > 5 * 1024 * 1024) {
-            toast.error('Choose a document smaller than 5 MB.');
+          // Markdown may carry its images inside it (Download Markdown does), so it may be larger.
+          const limit = /\.(?:md|markdown)$/i.test(selected.name) ? 25 : 5;
+          if (selected.size > limit * 1024 * 1024) {
+            toast.error(`Choose a document smaller than ${limit} MB.`);
             return;
           }
           setBusy(true);

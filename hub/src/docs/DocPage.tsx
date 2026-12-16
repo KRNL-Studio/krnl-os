@@ -56,6 +56,7 @@ import { DocProperties, type DocOwner } from './DocProperties';
 import { acknowledgeTitle, blurSavesTitle, normalizeTitle, serverTitleChange, TITLE_SAVE_MS } from './saveState';
 import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
+import { useReadableExport } from './useReadableExport';
 import { composing } from '@/lib/keys';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { Hint } from '@/components/Hint';
@@ -108,6 +109,8 @@ function DocumentPage() {
   const update = useMutation(api.docs.update);
   const metadata = useMutation(api.knowledge.updateMetadata);
   const exportPage = useAction(api.knowledge.exportPage);
+  // Markdown for a person (F13): tables, images inside the file, links without this computer's address.
+  const readableExport = useReadableExport(exportPage);
   const mobile = useIsMobile();
   const [busy, setBusy] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -296,7 +299,7 @@ function DocumentPage() {
   const exportMarkdown = async (copy: boolean) => {
     setBusy(true);
     try {
-      const exported = await exportPage({ docId: doc._id });
+      const exported = await readableExport({ docId: doc._id, images: !copy });
       if (copy) {
         await navigator.clipboard.writeText(exported.markdown);
         toast.success('Copied as Markdown');
