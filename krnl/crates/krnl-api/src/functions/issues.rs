@@ -2772,11 +2772,12 @@ pub(crate) fn comment_on(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, body: &
             continue;
         };
         // Someone hidden from a guest stays an id in the text, named to no one and told nothing (chat.rs, mentions_in).
-        let shown = match &directory {
-            Some(directory) => directory.sees(ctx, w, &m)?,
-            None => true,
-        };
-        if str_of(&m, "workspaceId") == workspace_id && shown {
+        let shown = str_of(&m, "workspaceId") == workspace_id
+            && match &directory {
+                Some(directory) => directory.sees(ctx, w, &m)?,
+                None => true,
+            };
+        if shown {
             names.insert(str_of(&m, "_id").to_owned(), str_of(&m, "name").to_owned());
             // An archived agent keeps its name in the comment and is told nothing (KOB-3).
             if !truthy(m.get("archivedAt")) {

@@ -448,4 +448,6 @@ fn a_guests_comment_names_and_tells_only_the_members_their_directory_shows() {
     // A member's comment naming the same agent tells it, by name.
     w.ok(&priya, "issues:comment", json!({ "issueId": i["id"], "body": format!("<@{codex}> ready?") }));
     assert_eq!(told(&codex), 1);
+    let codexs = w.app.store.read(|r| r.first(Table::Notifications, &[("recipientId", json!(codex))])).unwrap();
+    assert_eq!(codexs.map(|n| n["preview"].clone()), Some(json!("@codex@rog ready?")));
 }

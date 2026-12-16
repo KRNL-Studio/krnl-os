@@ -165,11 +165,12 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
                     continue;
                 }
                 let Some(x) = w.get(Table::Members, &raw)? else { continue };
-                let shown = match &directory {
-                    Some(directory) => directory.sees(ctx, w, &x)?,
-                    None => true,
-                };
-                if x.get("workspaceId") == agent.get("workspaceId") && shown {
+                let shown = x.get("workspaceId") == agent.get("workspaceId")
+                    && match &directory {
+                        Some(directory) => directory.sees(ctx, w, &x)?,
+                        None => true,
+                    };
+                if shown {
                     names.insert(raw, str_of(&x, "name").to_owned());
                 }
             }
