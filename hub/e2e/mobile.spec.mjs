@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
+import os from 'node:os';
+import path from 'node:path';
 import { screens, openScreen, loadPreview } from './screens.mjs';
 test.beforeEach(async ({page},testInfo)=>{
  await page.addInitScript(theme=>{localStorage.setItem('atlas.theme',theme);localStorage.setItem('atlas.issues.view','list')},testInfo.project.use.colorScheme);
@@ -303,7 +305,7 @@ test('visual viewport keyboard events keep document tools and chat actions visib
  await expect(editor.locator('.bn-inline-content').last()).toHaveText('/');await expect(menu).toBeVisible();
  const scroll=await page.evaluate(()=>document.documentElement.scrollWidth);expect(scroll).toBeLessThanOrEqual(page.viewportSize().width);
  console.log(`doc-keyboard ${testInfo.project.use.colorScheme} ${page.viewportSize().width} ${scroll} ${testInfo.project.use.browserName}`);
- await page.screenshot({path:`/mnt/rog-data/Media/atlas-mobile/after/doc-keyboard-${testInfo.project.use.colorScheme}-${page.viewportSize().width}-${testInfo.project.use.browserName}.png`,clip:{x:0,y:24,width:page.viewportSize().width,height:380}});
+ await page.screenshot({path:`${process.env.ATLAS_MOBILE_DIR || path.join(os.tmpdir(), 'atlas-mobile')}/after/doc-keyboard-${testInfo.project.use.colorScheme}-${page.viewportSize().width}-${testInfo.project.use.browserName}.png`,clip:{x:0,y:24,width:page.viewportSize().width,height:380}});
  await loadPreview(page,'/w/ws1/chat/c_general');
  await page.getByRole('textbox',{name:'Message #general'}).focus();await page.evaluate(()=>window.setPreviewViewport(380,24));
  await expect.poll(()=>page.locator('.chat-composer').evaluate(el=>Math.round(el.getBoundingClientRect().bottom))).toBe(404);

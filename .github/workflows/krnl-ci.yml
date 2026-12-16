@@ -93,6 +93,8 @@ jobs:
           node --test tools/check-release-version.test.mjs tools/gates.test.mjs
       - name: Check the VPS setup script
         run: node --test tools/vps-setup.test.mjs
+      - name: Check the cutover checks
+        run: node --test tools/cutover/check.test.mjs
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"

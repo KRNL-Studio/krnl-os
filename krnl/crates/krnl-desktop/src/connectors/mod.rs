@@ -6,6 +6,9 @@
 //! connector's options and the keys a person typed. Nothing of it is in the database, the browser's
 //! storage or the log, and none of it goes back to the page: the page learns only which keys are set.
 //!
+//! Node is the person's own if they have 22.13 or newer, and otherwise one this app downloads the first
+//! time a connector is turned on (`node_download`, a pinned release checked against its SHA-256).
+//!
 //! When a connector is set up and Node 22.13 or newer is on this computer, the sidecar runs as a
 //! supervised child (`supervisor`): `node <bundled runtime>/dist/bin.js host --data-dir <db>.connectors`,
 //! given its settings and keys on stdin, talking to this core over its public HTTP API on loopback
@@ -16,12 +19,13 @@
 //! `packages/connectors/dist` next door, once `npm run build` has made it there.
 
 pub(crate) mod node;
+pub(crate) mod node_download;
 pub(crate) mod supervisor;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use krnl_api::native_connectors::{
@@ -260,9 +264,16 @@ pub(crate) struct Host {
     /// The sidecar admin API's token, made for this launch.
     admin_token: String,
     http: reqwest::Client,
+    /// Where Node is downloaded from when this computer has none new enough, and how far it got.
+    node_source: node_download::Source,
+    download: Mutex<node_download::Progress>,
+    runtime_handle: tokio::runtime::Handle,
+    /// This host, for the download to start the sidecar once Node is in place.
+    this: Weak<Host>,
 }
 
 impl Host {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         keychain: Arc<dyn Keychain>,
         runtime_handle: &tokio::runtime::Handle,
@@ -270,12 +281,13 @@ impl Host {
         data_dir: PathBuf,
         runtime: Option<PathBuf>,
         find_node: Arc<dyn Fn() -> node::Found + Send + Sync>,
+        node_source: node_download::Source,
         backoff: Backoff,
-    ) -> Self {
+    ) -> Arc<Self> {
         // reqwest is built without a TLS provider of its own (Cargo.toml); the sidecar is plain HTTP on
         // loopback, but a client still needs one installed, as remote_homes does.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        Host {
+        Arc::new_cyclic(|this| Host {
             keychain,
             record: tokio::sync::Mutex::new(None),
             supervisor: Supervisor::start(runtime_handle, backoff),
@@ -291,7 +303,76 @@ impl Host {
                 .no_proxy()
                 .build()
                 .expect("a plain HTTP client"),
+            node_source,
+            download: Mutex::new(node_download::Progress::Idle),
+            runtime_handle: runtime_handle.clone(),
+            this: this.clone(),
+        })
+    }
+
+    /// Where the app keeps the Node it downloads: `<data>/node`.
+    fn own_node_root(&self) -> PathBuf {
+        self.data_dir.join("node")
+    }
+
+    /// Starts downloading Node, unless a download runs, this computer has no pinned release, or one
+    /// failed and this is not a retry (a person pressing Try again). Once Node is in place, the
+    /// sidecar starts.
+    fn start_download(&self, retry: bool) {
+        if self.node_source.release.is_none() {
+            return;
         }
+        {
+            let mut download = self.download.lock().unwrap_or_else(|e| e.into_inner());
+            match &*download {
+                node_download::Progress::Running { .. } => return,
+                node_download::Progress::Failed(_) if !retry => return,
+                _ => {}
+            }
+            *download = node_download::Progress::Running { received: 0, total: None };
+        }
+        let Some(host) = self.this.upgrade() else { return };
+        self.runtime_handle.spawn(async move {
+            let http = node_download::client(&host.node_source.base);
+            let root = host.own_node_root();
+            let progress = |received, total| {
+                *host.download.lock().unwrap_or_else(|e| e.into_inner()) =
+                    node_download::Progress::Running { received, total };
+            };
+            // fetch answers a program already in place without looking at it again.
+            let was_there = host.node_source.release.is_some_and(|r| node_download::program(&root, r.version).is_file());
+            let fetched = node_download::fetch(&http, &host.node_source, &root, progress).await;
+            let outcome = match fetched {
+                Ok(_) if matches!(host.node(true).await, node::Found::Ready { .. }) => node_download::Progress::Idle,
+                // One that was already there may have been damaged since (cut short by a power cut,
+                // changed by another program), and would be answered again on every Try again. Remove
+                // it, and the next try downloads it afresh. One just downloaded matched its checksum, so
+                // it stays: a slow first start (a virus scan, say) is not helped by downloading again.
+                Ok(program) if was_there => {
+                    if let Some(folder) = node_download::version_folder(&root, &program) {
+                        let _ = tokio::fs::remove_dir_all(folder).await;
+                    }
+                    node_download::Progress::Failed(format!(
+                        "The Node.js KRNL OS downloaded before would not start, so it was removed. Try again, or install Node.js {} or newer yourself, then check again.",
+                        node::MINIMUM
+                    ))
+                }
+                Ok(_) => node_download::Progress::Failed(format!(
+                    "The Node.js KRNL OS downloaded would not start. Try again, or install Node.js {} or newer yourself, then check again.",
+                    node::MINIMUM
+                )),
+                Err(message) => node_download::Progress::Failed(message),
+            };
+            let ready = outcome == node_download::Progress::Idle;
+            *host.download.lock().unwrap_or_else(|e| e.into_inner()) = outcome;
+            if ready {
+                let mut slot = host.record.lock().await;
+                if let Ok(record) = host.loaded(&mut slot).await {
+                    let record = record.clone();
+                    host.apply(&record).await;
+                }
+            }
+        });
     }
 
     async fn node(&self, fresh: bool) -> node::Found {
@@ -401,6 +482,12 @@ impl Host {
     async fn apply(&self, record: &Record) -> bool {
         let spec = self.spec(record).await;
         let runs = spec.is_some();
+        // A connector is on, but this computer has no Node new enough: fetch one.
+        let wanted =
+            self.runtime.is_some() && record.workspace.is_some() && record.connectors.values().any(|c| c.enabled);
+        if !runs && wanted && !matches!(self.node(false).await, node::Found::Ready { .. }) {
+            self.start_download(false);
+        }
         self.supervisor.set(spec);
         runs
     }
@@ -477,8 +564,22 @@ impl Host {
                 out
             })
             .collect();
+        let download = match &*self.download.lock().unwrap_or_else(|e| e.into_inner()) {
+            node_download::Progress::Idle => Value::Null,
+            node_download::Progress::Running { received, total } => {
+                json!({ "state": "downloading", "received": received, "total": total })
+            }
+            node_download::Progress::Failed(message) => json!({ "state": "failed", "message": message }),
+        };
         json!({
-            "runtime": { "node": node, "minimumNode": node::MINIMUM.to_string(), "bundled": self.runtime.is_some() },
+            "runtime": {
+                "node": node,
+                "minimumNode": node::MINIMUM.to_string(),
+                "bundled": self.runtime.is_some(),
+                // The Node this app downloads when there is none new enough, if it can for this computer.
+                "download": download,
+                "downloadVersion": self.node_source.release.map(|r| r.version),
+            },
             "sidecar": sidecar,
             "workspace": record.workspace.as_ref().map(|w| json!({ "id": w.id, "projectId": w.project_id, "projectName": w.project_name, "keyEndsAt": w.expires_at })),
             "connectors": connectors,
@@ -604,6 +705,15 @@ impl Host {
                 self.apply(&next).await;
                 Ok(HostReply { value: Value::Null, release: Some(old) })
             }
+            HostRequest::InstallNode => {
+                let mut slot = self.record.lock().await;
+                let record = self.loaded(&mut slot).await?.clone();
+                drop(slot);
+                if !matches!(self.node(true).await, node::Found::Ready { .. }) {
+                    self.start_download(true);
+                }
+                Ok(self.status(&record, false).await.into())
+            }
             HostRequest::Sync { connector } => {
                 let State::Running { admin, .. } = self.supervisor.state() else {
                     return Err(HostError::new("connectors_not_running", "Connectors are not running right now."));
@@ -688,15 +798,19 @@ pub(crate) fn host(
     origin: &str,
     resources: Option<PathBuf>,
 ) -> Arc<Host> {
-    let host = Arc::new(Host::new(
+    let data = data_dir(db);
+    let source = node_download::Source::default();
+    let own = source.release.map(|r| node_download::program(&data.join("node"), r.version));
+    let host = Host::new(
         Arc::new(krnl_keys::ConnectorsEntry::new(profile, db)),
         runtime,
         origin.to_owned(),
-        data_dir(db),
+        data,
         find_runtime(resources),
-        Arc::new(node::find),
+        Arc::new(move || node::find(own.clone())),
+        source,
         Backoff::default(),
-    ));
+    );
     let resumed = host.clone();
     runtime.spawn(async move { resumed.resume().await });
     host

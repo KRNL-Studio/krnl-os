@@ -5,7 +5,9 @@
    answers with the name it saved under or why it would not. The window never leaves the core.
    Only the callers below go this way: `window.open` itself is left alone for every other link. */
 
+import { ConvexError } from 'convex/values';
 import { nativeBridge, nativeError } from '@/homes/native';
+import { errorText, readableError } from '@/lib/errors';
 
 const STORAGE = '/api/storage/';
 
@@ -95,7 +97,8 @@ export async function openFileBlock(link: string, resolve: ((url: string) => Pro
     if (opened.outcome === 'blocked')
       say.error('Your browser blocked the file window. Allow pop-ups for KRNL OS and open the file again.');
   } catch (error) {
-    say.error(error instanceof Error && error.message ? error.message : 'This file could not be opened.');
+    // A refusal from the core is a ConvexError, whose message is raw JSON: read its words instead.
+    say.error(readableError(error, (e) => (e instanceof ConvexError ? errorText(e) : 'This file could not be opened.')));
   }
 }
 

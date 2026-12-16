@@ -1,4 +1,4 @@
-import { lazy, Suspense, useImperativeHandle, useState, type Ref } from 'react';
+import { lazy, Suspense, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
@@ -71,6 +71,23 @@ export function TemplateMenu({
     }
   };
   const [doomed, setDoomed] = useState<Doc<'databaseTemplates'> | null>(null);
+  // New template picks a free name from the list as it stands, and the list has not caught up between two quick
+  // clicks: one template at a time, or a double click made two called "New template".
+  const adding = useRef(false);
+  const [addingTemplate, setAddingTemplate] = useState(false);
+  const addTemplate = async () => {
+    if (adding.current) return;
+    adding.current = true;
+    setAddingTemplate(true);
+    try {
+      let name = 'New template';
+      for (let i = 2; templates?.some((t) => t.name === name); i++) name = `New template ${i}`;
+      setSelected(await save({ databaseId: database._id, name, values: {} }));
+    } finally {
+      adding.current = false;
+      setAddingTemplate(false);
+    }
+  };
   useImperativeHandle(ref, () => ({ create, manage: () => setManaging(true) }));
   return (
     <>
@@ -87,17 +104,7 @@ export function TemplateMenu({
             <SheetDescription>Preset properties and notes for new rows.</SheetDescription>
           </SheetHeader>
           <div className="space-y-3 p-5">
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() =>
-                void run(async () => {
-                  let name = 'New template';
-                  for (let i = 2; templates?.some((t) => t.name === name); i++) name = `New template ${i}`;
-                  setSelected(await save({ databaseId: database._id, name, values: {} }));
-                })
-              }
-            >
+            <Button size="sm" variant="ghost" disabled={addingTemplate} onClick={() => void run(addTemplate)}>
               <Plus />
               New template
             </Button>
@@ -188,7 +195,8 @@ export function TemplateMenu({
         description="The template is removed. Rows already created from it are not changed."
         confirmLabel="Delete template"
         destructive
-        onConfirm={() => run(() => remove({ databaseId: database._id, templateId: doomed!._id }))}
+        // ConfirmDialog says what went wrong and stays open; caught here, a failed delete closed it as if it had worked.
+        onConfirm={() => remove({ databaseId: database._id, templateId: doomed!._id })}
       />
     </>
   );

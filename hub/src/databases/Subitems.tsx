@@ -8,13 +8,14 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu';
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import type { DatabaseRow } from '../../shared/databases';
 import { errorText } from '@/lib/errors';
+import type { MenuItemSpec } from '@/components/ui/context-menu';
 
 export function SubitemToggle({
   row,
@@ -53,6 +54,36 @@ export function SubitemToggle({
     </span>
   );
 }
+/**
+ * A row's actions as a ListRow menu (the hover "⋯", right click and the phone sheet, spec 3.1): the same three as
+ * RowMenu, with Archive asking about the sub-items in a submenu.
+ */
+export function useRowMenuItems(databaseId: Id<'databases'>): (row: DatabaseRow) => MenuItemSpec[] {
+  const add = useMutation(api.databaseSubitems.add);
+  const parent = useMutation(api.databaseSubitems.setParent);
+  const archive = useMutation(api.databases.rowsUpdate);
+  return useCallback(
+    (row: DatabaseRow) => {
+      const rowId = row._id as Id<'databaseRows'>;
+      const run = (fn: () => Promise<unknown>) => () => void fn().catch((e: unknown) => toast.error(errorText(e)));
+      const archiveWith = (all: boolean) => run(() => archive({ databaseId, edits: [{ rowId, values: {}, archived: true, archiveChildren: all }] }));
+      return [
+        { id: 'add', label: 'Add sub-item', disabled: (row.ancestors?.length ?? 0) >= 4, onSelect: run(() => add({ databaseId, rowId })) },
+        ...(row.parentId ? [{ id: 'top', label: 'Move to top level', onSelect: run(() => parent({ databaseId, rowId, parentId: null })) }] : []),
+        {
+          id: 'archive',
+          label: 'Archive',
+          items: [
+            { id: 'archive-all', label: 'Archive with sub-items', onSelect: archiveWith(true) },
+            { id: 'archive-one', label: 'Keep sub-items', onSelect: archiveWith(false) },
+          ],
+        },
+      ];
+    },
+    [add, parent, archive, databaseId],
+  );
+}
+
 export function RowMenu({ databaseId, row }: { databaseId: Id<'databases'>; row: DatabaseRow }) {
   const add = useMutation(api.databaseSubitems.add);
   const parent = useMutation(api.databaseSubitems.setParent);

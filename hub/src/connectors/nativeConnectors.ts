@@ -34,6 +34,14 @@ export type ConnectorsStatus = {
     node: { state: 'ready' | 'old'; version: string } | { state: 'missing' };
     minimumNode: string;
     bundled: boolean;
+    /**
+     * The Node the app downloads when this computer has none new enough, the first time a connector is on. `null`
+     * while none is being downloaded. Absent from a core that does not download Node.
+     */
+    download?:
+      { state: 'downloading'; received: number; total: number | null } | { state: 'failed'; message: string } | null;
+    /** The Node release it downloads, or null where it cannot for this computer. */
+    downloadVersion?: string | null;
   };
   sidecar:
     | { state: 'stopped' | 'starting' }
@@ -58,7 +66,9 @@ export type ConnectorsCommand =
     }
   | { operation: 'enable'; connector: ConnectorId; enabled: boolean }
   | { operation: 'sync'; connector?: ConnectorId }
-  | { operation: 'remove'; connector: ConnectorId };
+  | { operation: 'remove'; connector: ConnectorId }
+  /** Downloads Node again after a download that failed. */
+  | { operation: 'installNode' };
 
 /** The desktop window's launch token, while the Local home is open. Elsewhere there are no local connectors. */
 export function connectorsToken(): string | undefined {

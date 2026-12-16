@@ -3,7 +3,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link } from 'react-router';
-import { formatDistanceToNowStrict } from 'date-fns';
 import { Plus, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -24,6 +23,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
 import { Hint } from '@/components/Hint';
+import { Ago } from '@/lib/Ago';
 
 /** "Review round 2 of 2 · 1 blocking", as the issue page and the issues list say it. */
 export function reviewSummary(review: NonNullable<Doc<'issues'>['review']>, allowed: number) {
@@ -129,7 +129,7 @@ export function IssueReviews({
                       </>
                     )}
                     {' · '}
-                    {formatDistanceToNowStrict(r.at, { addSuffix: true })}
+                    <Ago at={r.at} />
                   </span>
                 </div>
                 {r.findings.length > 0 && (

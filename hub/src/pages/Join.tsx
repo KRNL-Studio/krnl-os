@@ -26,6 +26,7 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
   const enter = useMutation(api.rooms.enter);
   const navigate = useNavigate();
   const tried = useRef('');
+  const field = useRef<HTMLInputElement>(null);
   // Reached from the account menu or the command menu, outside the shell: Back and Escape return there.
   const back = useGoBack();
   useEscapeGoesBack(back, !embedded && !busy);
@@ -53,6 +54,12 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
     }
   };
 
+  // The field is disabled while a join runs, which takes its focus. When the code is refused, focus goes back to it,
+  // so the person can correct the code without finding the field again.
+  useEffect(() => {
+    if (error && !busy) field.current?.focus();
+  }, [error, busy]);
+
   // A code that arrived in the link goes straight through.
   useEffect(() => {
     if (code.length === ROOM_CODE_LENGTH && tried.current !== code) void submit(code);
@@ -75,6 +82,7 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
           Invite code
         </label>
         <InputOTP
+          ref={field}
           id="room-code"
           maxLength={ROOM_CODE_LENGTH}
           value={code}

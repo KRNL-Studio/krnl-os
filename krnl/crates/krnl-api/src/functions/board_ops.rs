@@ -9,6 +9,7 @@ use krnl_docs::js::JsValue;
 use krnl_docs::knowledge::rich_text_with_limit;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt;
 
 pub const MAX_BOARD: usize = 900_000;
@@ -123,16 +124,49 @@ impl<'de> Deserialize<'de> for Node {
                 Ok(Node::Array(out))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Node, A::Error> {
-                let mut out = Node::object();
+                let mut out = ObjectReader::default();
                 while let Some((k, v)) = a.next_entry::<String, Node>()? {
-                    out.set(&k, v);
+                    out.put(k, v);
                 }
-                Ok(out)
+                Ok(out.finish())
             }
         }
         d.deserialize_any(V)
     }
 }
+#[cfg(test)]
+thread_local! {
+    /// How often `Node::index_key` ran on this thread, so a test can see how much work a parse did.
+    static INDEX_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An object as it is read from JSON. A repeated key keeps its first place and takes the later value, as
+/// JSON.parse does, found through `at` rather than a scan, and the keys are put in JS order once, at the
+/// end. `Node::set` per key scanned the object for the key and sorted it again on every new key, so a
+/// board of 100,000 keys (well inside MAX_BOARD) took minutes to read, some of it inside a write.
+#[derive(Default)]
+struct ObjectReader {
+    entries: Vec<(String, Node)>,
+    at: HashMap<String, usize>,
+}
+
+impl ObjectReader {
+    fn put(&mut self, k: String, v: Node) {
+        if let Some(&i) = self.at.get(&k) {
+            self.entries[i].1 = v;
+        } else {
+            self.at.insert(k.clone(), self.entries.len());
+            self.entries.push((k, v));
+        }
+    }
+
+    /// Integer keys first, ascending, then the others in the order they came (the sort is stable).
+    fn finish(mut self) -> Node {
+        self.entries.sort_by_cached_key(|(k, _)| Node::index_key(k));
+        Node::Object(self.entries)
+    }
+}
+
 impl Node {
     pub(crate) fn object() -> Self {
         Self::Object(vec![])
@@ -186,6 +220,8 @@ impl Node {
         matches!(self, Self::Array(_))
     }
     fn index_key(k: &str) -> (u8, u32) {
+        #[cfg(test)]
+        INDEX_KEYS.with(|n| n.set(n.get() + 1));
         k.parse::<u32>().ok().filter(|n| *n != u32::MAX && n.to_string() == k).map_or((1, 0), |n| (0, n))
     }
     pub(crate) fn obj(&self) -> bool {
@@ -931,12 +967,20 @@ pub(crate) fn parse_board_snapshot(mut text: &str, invalid: &str) -> AppResult<N
         return decode_board_json(text, invalid);
     }
     decode_board_json::<de::IgnoredAny>(text, invalid)?;
-    let mut frames: Vec<(Node, Option<String>)> = Vec::new();
+    enum Open {
+        Object(ObjectReader, Option<String>),
+        Array(Vec<Node>),
+    }
+    let mut frames: Vec<Open> = Vec::new();
     loop {
         text = text.trim_start_matches([' ', '\n', '\r', '\t']);
         let value = match text.as_bytes().first().copied().ok_or_else(|| bad(invalid))? {
             b'{' | b'[' => {
-                frames.push((if text.starts_with('{') { Node::object() } else { Node::Array(vec![]) }, None));
+                frames.push(if text.starts_with('{') {
+                    Open::Object(ObjectReader::default(), None)
+                } else {
+                    Open::Array(vec![])
+                });
                 text = &text[1..];
                 continue;
             }
@@ -946,13 +990,16 @@ pub(crate) fn parse_board_snapshot(mut text: &str, invalid: &str) -> AppResult<N
             }
             b'}' | b']' => {
                 text = &text[1..];
-                frames.pop().expect("validated container").0
+                match frames.pop().expect("validated container") {
+                    Open::Object(object, _) => object.finish(),
+                    Open::Array(items) => Node::Array(items),
+                }
             }
             _ => {
                 let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
                 let value = stream.next().expect("validated scalar").map_err(|_| bad(invalid))?;
                 text = &text[stream.byte_offset()..];
-                if let Some((Node::Object(_), key @ None)) = frames.last_mut() {
+                if let Some(Open::Object(_, key @ None)) = frames.last_mut() {
                     *key = Some(value.as_str().expect("validated object key").to_owned());
                     continue;
                 }
@@ -960,8 +1007,8 @@ pub(crate) fn parse_board_snapshot(mut text: &str, invalid: &str) -> AppResult<N
             }
         };
         match frames.last_mut() {
-            Some((Node::Array(items), _)) => items.push(value),
-            Some((object, key)) => object.set(&key.take().expect("validated object key"), value),
+            Some(Open::Array(items)) => items.push(value),
+            Some(Open::Object(object, key)) => object.put(key.take().expect("validated object key"), value),
             None => return Ok(value),
         }
     }

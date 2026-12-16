@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Hint } from '@/components/Hint';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
-import { errorText } from '@/lib/errors';
+import { readableError } from '@/lib/errors';
 import { openFile, savedMessage } from '@/lib/openFile';
 import { cn } from '@/lib/utils';
 import { formatSize, isImage, type AttachedFile } from './files';
@@ -159,7 +159,7 @@ function useOpen() {
       if (opened.outcome === 'blocked')
         toast.error('Your browser blocked the file window. Allow pop-ups for KRNL OS and open the file again.');
     } catch (error) {
-      toast.error(errorText(error));
+      toast.error(readableError(error));
     }
   };
 }
@@ -294,7 +294,7 @@ export function AttachedFiles<F extends AttachedFile>({
             await onRemove(removing);
             toast.success('File removed');
           } catch (error) {
-            toast.error(errorText(error));
+            toast.error(readableError(error));
           }
         }}
       />

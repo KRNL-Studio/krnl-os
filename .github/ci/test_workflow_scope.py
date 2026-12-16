@@ -306,8 +306,31 @@ class WorkflowScopeTests(unittest.TestCase):
                 self.assertEqual(job["if"], f"needs.changes.outputs.{suite} == 'true'")
                 commands = [step.get("run", "") for step in job["steps"]]
                 self.assertTrue(any(f"--project={suite}" in command for command in commands))
-                self.assertEqual(any("postgres.sh start" in command for command in commands), suite == "legacy")
+                tests = next(i for i, command in enumerate(commands) if f"--project={suite}" in command)
+                postgres = [i for i, command in enumerate(commands) if "postgres.sh start" in command]
+                self.assertEqual(len(postgres), 1)
+                # The app's unit tests run before any database exists, so none can come to need one.
+                # Only the screen tests after them use the Postgres this job starts.
+                if suite == "app":
+                    self.assertGreater(postgres[0], tests)
+                else:
+                    self.assertLess(postgres[0], tests)
         self.assertEqual(jobs["test-legacy"]["strategy"]["matrix"]["shard"], ["1", "2"])
+
+    def test_hub_screen_tests_ride_on_the_app_job(self):
+        # The screen tests add no Boat VM start: they run in test-app, after its unit tests, and stop
+        # their Postgres whatever happens.
+        jobs = read_workflow(HUB)["jobs"]
+        self.assertFalse(any("test:screens" in step.get("run", "") for name, job in jobs.items() if name != "test-app" for step in job.get("steps", [])))
+        steps = jobs["test-app"]["steps"]
+        commands = [step.get("run", "") for step in steps]
+        units = next(i for i, command in enumerate(commands) if "--project=app" in command)
+        screens = next(i for i, command in enumerate(commands) if "npm run test:screens" in command)
+        stop = next(i for i, command in enumerate(commands) if "postgres.sh stop" in command)
+        self.assertLess(units, screens)
+        self.assertLess(screens, stop)
+        self.assertTrue(steps[stop]["if"].startswith("always()"))
+        self.assertIn("--only-shell chromium", "".join(commands))
 
     def test_hub_app_tests_cannot_skip_the_scope_tests(self):
         job = read_workflow(HUB)["jobs"]["test-app"]
@@ -428,6 +451,85 @@ class CloudImageWorkflowTests(unittest.TestCase):
         for path in ("krnl/Cargo.lock", "krnl/rust-toolchain.toml", "krnl/crates/krnl-cloud/src/lib.rs"):
             with self.subTest(path=path):
                 self.assertTrue(matches_paths(path, patterns))
+
+
+class CloudCorePublishWorkflowTests(unittest.TestCase):
+    NAME = "krnl-cloud-core-publish"
+
+    def setUp(self):
+        self.text = (WORKFLOWS / f"{self.NAME}.yml").read_text()
+        self.workflow = read_workflow(self.NAME)
+        self.job = self.workflow["jobs"]["publish"]
+        self.steps = self.job["steps"]
+
+    def test_runs_only_by_hand_from_main(self):
+        self.assertEqual(self.workflow["on"], {"workflow_dispatch": ""})
+        self.assertEqual(self.job["if"], "github.ref == 'refs/heads/main'")
+        self.assertEqual(self.workflow["concurrency"]["cancel-in-progress"], "false")
+
+    def test_pushes_the_core_image_to_fly_and_deploys_nothing(self):
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertNotIn("permissions", self.job)
+        self.assertEqual(self.job["runs-on"], ["self-hosted", "linux", "x64", "krnl-2604"])
+        self.assertEqual(self.job["environment"], "krnl-cloud-core")
+        self.assertEqual(self.job["env"]["REPOSITORY"], "registry.fly.io/krnl-cloud-core")
+        commands = "\n".join(step.get("run", "") for step in self.steps)
+        self.assertIn("--file krnl/Dockerfile.serve", commands)
+        self.assertIn("--push", commands)
+        self.assertNotIn("Dockerfile.cloud", commands)
+        deploy = re.compile(r"(^|[\s;&|(])(fly|flyctl)\s|\bdocker\s+(run|push)\b|\b(curl|wget)\b", re.MULTILINE)
+        self.assertIsNone(deploy.search(commands))
+        for step in self.steps:
+            self.assertNotIn("superfly", step.get("uses", ""))
+
+    def test_the_token_reaches_only_the_check_and_the_push(self):
+        self.assertEqual(re.findall(r"secrets\.[A-Z_]+", self.text), ["secrets.FLY_API_TOKEN"] * 2)
+        with_token = [step["name"] for step in self.steps if "FLY_API_TOKEN" in step.get("env", {})]
+        self.assertEqual(with_token, ["Check the token is set", "Build the image and push it"])
+        # A job that holds the token runs only actions pinned to a commit, never a tag that can move.
+        for step in self.steps:
+            if "uses" in step:
+                self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+        checkout_index = next(i for i, step in enumerate(self.steps) if step.get("uses", "").startswith("actions/checkout@"))
+        self.assertLess(
+            [step.get("name") for step in self.steps].index("Check the token is set"),
+            checkout_index,
+        )
+        self.assertEqual(self.steps[checkout_index]["with"]["persist-credentials"], "false")
+        push = next(step for step in self.steps if step.get("name") == "Build the image and push it")["run"]
+        self.assertIn("--password-stdin", push)
+        self.assertNotRegex(push, r"--password[ =]|-p ")
+        self.assertNotRegex(push, r"echo[^\n]*FLY_API_TOKEN")
+        sign_out = self.steps[-1]
+        self.assertEqual(sign_out["if"], "always()")
+        self.assertIn("docker logout registry.fly.io", sign_out["run"])
+        self.assertIn('rm -rf "$RUNNER_TEMP/docker-config"', sign_out["run"])
+
+    def test_records_a_checked_digest_reference(self):
+        record = next(step for step in self.steps if step.get("name") == "Record the digest")["run"]
+        self.assertIn('[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]', record)
+        self.assertIn('reference="$REPOSITORY@$digest"', record)
+        self.assertIn('imagetools inspect "$reference"', record)
+        self.assertIn("KRNL_CLOUD_FLY_IMAGE_DIGEST", record)
+
+    def test_the_digest_check_rejects_anything_but_one_sha256(self):
+        record = next(step for step in self.steps if step.get("name") == "Record the digest")["run"]
+        check = next(line.strip() for line in record.splitlines() if line.lstrip().startswith('[[ "$digest"'))
+        good = "sha256:" + "a1" * 32
+        for digest, accepted in {
+            good: True,
+            good + "0": False,
+            "sha256:" + "A1" * 32: False,
+            "sha256:" + "g1" * 32: False,
+            good + "\nsha256:" + "b2" * 32: False,
+            "": False,
+        }.items():
+            with self.subTest(digest=digest):
+                result = subprocess.run(
+                    ["bash", "-c", check], env={"digest": digest, "PATH": "/usr/bin:/bin"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, accepted, result.stderr)
 
 
 if __name__ == "__main__":

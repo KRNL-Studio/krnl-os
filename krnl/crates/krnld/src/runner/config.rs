@@ -123,6 +123,13 @@ pub fn load_config(path: &Path) -> anyhow::Result<Config> {
     if url.is_none() {
         bad.push("url must be the KRNL OS address (https://os.krnl.studio)".into());
     }
+    // The key goes with every poll. Over plain http to another machine anyone on the way reads it, as the
+    // address `krnld pair` saves already refuses (homes.rs `home_url`). This computer's own core is fine.
+    let off_machine_http =
+        |u: &str| u.starts_with("http://") && !reqwest::Url::parse(u).is_ok_and(|u| crate::homes::is_loopback(&u));
+    if url.is_some_and(off_machine_http) {
+        bad.push("url is plain http, and the key would cross the network unencrypted. Use its https:// address".into());
+    }
     let key = c.get("key").and_then(Js::as_str).filter(|k| k.encode_utf16().count() >= 20);
     if key.is_none() {
         bad.push("key must be a key from Settings → Agents".into());
@@ -521,6 +528,23 @@ mod tests {
         let host = hostname().split('.').next().unwrap_or("").to_lowercase();
         let device: String = host.chars().filter(|c| matches!(c, 'a'..='z' | '0'..='9' | '-')).collect();
         assert_eq!(t.get("device"), Some(&Js::Str(device)));
+    }
+
+    #[test]
+    fn a_hub_over_plain_http_is_only_this_computer() {
+        let t = Temp::new();
+        let at = |url: &str| {
+            t.config(&format!(
+                r#"{{"url": "{url}", "key": "{KEY}", "device": "d", "agents": {{"a": {{"cmd": ["a"]}}}}}}"#
+            ))
+        };
+        for url in ["http://hub.example", "http://192.168.1.20:4001", "http://127.0.0.1.evil.example", "http://"] {
+            let e = load_config(&at(url)).unwrap_err().to_string();
+            assert!(e.contains("url is plain http, and the key would cross the network unencrypted"), "{url}: {e}");
+        }
+        for url in ["https://hub.example", "http://127.0.0.1:4001", "http://localhost:4001", "http://[::1]:4001"] {
+            assert!(load_config(&at(url)).is_ok(), "{url}");
+        }
     }
 
     #[test]

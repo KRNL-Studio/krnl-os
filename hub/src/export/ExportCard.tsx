@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import { useConvex } from 'convex/react';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { Download } from 'lucide-react';
@@ -43,10 +43,9 @@ export function describe(p: Progress) {
 export function ExportRow({ target, title, description, action }: { target: Target; title: string; description: string; action: string }) {
   const convex = useConvex();
   const key = keyOf(target);
-  const view: View = useSyncExternalStore(
-    (listener) => subscribe(key, listener),
-    () => viewOf(key),
-  );
+  // The same subscribe function each render: a new one made React subscribe again on every progress tick.
+  const listen = useCallback((listener: () => void) => subscribe(key, listener), [key]);
+  const view: View = useSyncExternalStore(listen, () => viewOf(key));
   useEffect(() => {
     void look(key);
   }, [key]);

@@ -346,8 +346,17 @@ impl Server {
 /// Serve one run over stdin and stdout until stdin closes. Calls run one at a time, in the order
 /// they came, as the kit's server runs them; anything else is answered at once.
 pub async fn serve(server: Server) -> anyhow::Result<()> {
+    serve_on(server, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+/// [`serve`] over any reader and writer.
+async fn serve_on<R, W>(server: Server, input: R, output: W) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let server = Arc::new(server);
-    let out = Arc::new(Mutex::new(tokio::io::stdout()));
+    let out = Arc::new(Mutex::new(output));
     let (calls, mut queue) = mpsc::unbounded_channel::<(Value, Value)>();
     let worker = {
         let (server, out) = (server.clone(), out.clone());
@@ -358,13 +367,20 @@ pub async fn serve(server: Server) -> anyhow::Result<()> {
             }
         })
     };
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut input = BufReader::new(input);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        if input.read_until(b'\n', &mut raw).await? == 0 {
+            break;
+        }
+        // Malformed input, a line that is not UTF-8 included, is ignored, as the kit's server
+        // ignores it. Reading by lines of text would end the whole server on one bad byte.
+        let Ok(line) = std::str::from_utf8(&raw) else { continue };
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        // Malformed input is ignored, as the kit's server ignores it.
         let Ok(msg) = serde_json::from_str::<Value>(line) else { continue };
         match server.answer(&msg) {
             Ok(Some(answer)) => send(&out, &answer).await?,
@@ -380,12 +396,11 @@ pub async fn serve(server: Server) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An answer's JSON body, or null when it has none.
 async fn body_json(res: reqwest::Response) -> Value {
     res.bytes().await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-async fn send(out: &Mutex<tokio::io::Stdout>, msg: &Value) -> std::io::Result<()> {
+async fn send<W: tokio::io::AsyncWrite + Unpin>(out: &Mutex<W>, msg: &Value) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
     line.push(b'\n');
     let mut out = out.lock().await;

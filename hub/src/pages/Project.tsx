@@ -56,7 +56,7 @@ export function ProjectPage() {
   const wait = (label: string, kind: PageSkeletonKind) => <Waiting label={label} kind={kind} />;
   return (
     <Routes>
-      <Route index element={<Overview />} />
+      <Route index element={<Overview key={projectId} />} />
       <Route path="chat/:channelId?" element={<ProjectChat />} />
       <Route path="issues" element={<IssuesPage />} />
       <Route path="issues/:issueId" element={<IssueDetail />} />
@@ -236,10 +236,14 @@ function Overview() {
  * The project's description, 13 text-2. Someone who may change it clicks it to edit in place; it saves on blur. Empty,
  * it shows nothing until "Add description" in the "⋯" opens the field.
  */
-function Description({ project, canManage, editing, onEditing }: { project: Doc<'projects'>; canManage: boolean; editing: boolean; onEditing: (v: boolean) => void }) {
+export function Description({ project, canManage, editing, onEditing }: { project: Doc<'projects'>; canManage: boolean; editing: boolean; onEditing: (v: boolean) => void }) {
   const update = useMutation(api.projects.update);
-  const [draft, setDraft] = useState(project.description ?? '');
   const text = project.description ?? '';
+  // The draft belongs to one project. Going from one project's overview to another's keeps this component
+  // mounted, so a draft kept for another project is dropped rather than offered (and saved) here.
+  const [kept, setKept] = useState({ projectId: project._id, text });
+  const draft = kept.projectId === project._id ? kept.text : text;
+  const setDraft = (value: string) => setKept({ projectId: project._id, text: value });
   if (editing)
     return (
       <Textarea

@@ -287,7 +287,7 @@ impl FileSaver {
 /// Save a core file to Downloads and show it. Answers the name it was saved under.
 #[tauri::command]
 pub async fn save_core_file(app: AppHandle, saver: State<'_, FileSaver>, link: String) -> Result<String, String> {
-    let downloads = app.path().download_dir().ok();
+    let downloads = crate::downloads::folder(app.path().download_dir().ok(), app.path().home_dir().ok());
     let file = save(&saver.origin, &saver.http, downloads, &link).await?;
     reveal(&file);
     Ok(file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())

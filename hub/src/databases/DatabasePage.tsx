@@ -576,7 +576,7 @@ export function DatabaseView({
   const [localAction, setLocalAction] = useState<FormAction>(null);
   const action = controlledAction !== undefined ? controlledAction : localAction;
   const setAction = setControlledAction ?? setLocalAction;
-  const [anchor, setAnchor] = useState(() => new Date().toISOString().slice(0, 10));
+  const [anchor, setAnchor] = useState(() => localDay());
   // The side peek keeps the row's id, so its prev/next can step to another row in place.
   const [peekId, setPeekId] = useState<Id<'databaseRows'> | null>(null);
   const [matched, setMatched] = useState<number>();

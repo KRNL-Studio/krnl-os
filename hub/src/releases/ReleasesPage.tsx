@@ -19,6 +19,8 @@ import { PageBody, PageHeader, PageSection } from '@/shell/PageHeader';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
+import { useLocality } from '@/shell/locality';
+import { RouteNotFound } from '@/shell/NotFound';
 import { useWorkspace } from '@/shell/workspace';
 import { EnableDialog } from './EnableDialog';
 import { GitHubFeeds } from './GitHubFeeds';
@@ -63,9 +65,22 @@ const KIND_FIELD: FilterField = {
  * A project's releases (spec 7, Releases and changelog), read and written through the linked changelog service. The
  * header holds Filter (on the log), the view switch (Log, Releases, Deliveries), New release and a "⋯" with the public
  * changelog, what GitHub sends, the product when there are several, and Manage products. Before a product is linked
- * the page is one line and "Set up releases".
+ * the page is one line and "Set up releases". The local app has no changelog service and offers no link here, so an
+ * old address leads to not found rather than to "Set up releases", which it could never finish.
  */
 export function ReleasesPage() {
+  const local = useLocality() === 'local';
+  return local ? <NotInLocalApp /> : <Releases />;
+}
+
+/** Releases, and a release, in the local app: not found, with the way back to the project. */
+export function NotInLocalApp() {
+  const { projectId } = useParams();
+  const w = useWorkspace();
+  return <RouteNotFound parent={[homeCrumb(w, projectId)]} back={{ label: 'Go to the project', href: `/w/${w.workspace._id}/p/${projectId}` }} />;
+}
+
+function Releases() {
   const { projectId } = useParams();
   const pid = projectId as Id<'projects'>;
   const w = useWorkspace();

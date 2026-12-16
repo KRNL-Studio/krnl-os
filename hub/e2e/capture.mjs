@@ -1,16 +1,20 @@
 import { webkit, chromium } from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { screens, openScreen } from './screens.mjs';
+import { writeBoxes } from '../scripts/hue-budget.mjs';
 const phase = process.argv[2] || 'before';
 const engine = process.env.ENGINE || 'webkit';
 const heights = {390:844,375:667,430:932,360:780,844:390,667:375,932:430,780:360,1024:900,1440:900};
 const widths = (process.env.WIDTHS || '390,1024,1440').split(',').map(Number);
 const themes = (process.env.THEMES || 'light,dark').split(',');
 const selected = process.env.SCREENS?.split(',');
-const dir = process.env.OUT || `/mnt/rog-data/Media/atlas-mobile/${phase}`;
+const dir = process.env.OUT || `${process.env.ATLAS_MOBILE_DIR || path.join(os.tmpdir(), 'atlas-mobile')}/${phase}`;
 const baseURL = process.env.BASE_URL || 'http://localhost:3058';
 await mkdir(dir,{recursive:true});
-const browser = await ({webkit,chromium}[engine]).launch();
+// Greyscale text edges: LCD smoothing paints orange and blue fringes on black text, which the colour budget would count.
+const browser = await ({webkit,chromium}[engine]).launch(engine==='chromium'?{args:['--disable-lcd-text']}:{});
 const results=[];
 const measurements = `${dir}/measurements-${engine}-${widths.join('-')}${selected ? '-selected' : ''}.json`;
 const saveMeasurements = () => writeFile(measurements, JSON.stringify(results, null, 2));
@@ -24,7 +28,10 @@ try {
    try {
     await openScreen(page,screen);
     const measure=await page.evaluate(()=>({width:innerWidth,scroll:document.documentElement.scrollWidth}));
-    await page.screenshot({path:`${dir}/${screen[0]}-${theme}-${width}-${engine}.png`});
+    const shot=`${dir}/${screen[0]}-${theme}-${width}-${engine}.png`;
+    await page.screenshot({path:shot});
+    // What the colour budget leaves out (npm run hue-budget): the mark, avatars and user content.
+    await writeBoxes(page,shot);
     results.push({name:screen[0],theme,width,...measure});console.log(screen[0],theme,width,measure.scroll);
    }catch(e){results.push({name:screen[0],theme,width,error:e.message});console.log('ERROR',screen[0],e.message.slice(0,180));if(!browser.isConnected())throw e;}
    await saveMeasurements();

@@ -132,11 +132,20 @@ pub(crate) fn report_server_error(app: &App, path: &str, error: &AppError) {
     report_at(app, path, &format!("{error:#}"), now_ms());
 }
 
+/// What tells one held-back server error from another: the function and the text with its numbers
+/// read as one. A digest, not the text, because the text of a refused argument quotes the argument
+/// whole, and up to 200 of them are kept.
+pub(super) fn held_key(path: &str, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{path}\n{}", without_numbers(text)).as_bytes());
+    format!("{path}\n{digest:x}")
+}
+
 /// The same server error can happen on every call for a while. It is reported once in a while, with
 /// how many were held back, so a bad build writes a row a minute and not a row a call.
 /// TS: server/clientErrors.ts:80
 pub(crate) fn report_at(app: &App, path: &str, text: &str, now: f64) {
-    let key = format!("{path}\n{}", without_numbers(text));
+    let key = held_key(path, text);
     let count = {
         let mut held = lock(&app.errors.held);
         let last = held.recent.get(&key).copied();

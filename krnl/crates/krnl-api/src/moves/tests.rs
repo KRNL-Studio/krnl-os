@@ -6,7 +6,7 @@ use krnl_store::test_support::test_dir;
 use krnl_store::{DbLock, Store};
 use serde_json::json;
 
-use super::{check_url, install_pending, moved_path, moved_to, parse_key, summary, MovedTo};
+use super::{check_url, install_pending, moved_path, moved_to, parse_key, receive_copy, summary, MovedTo};
 use crate::functions::fields;
 use crate::functions::world::World;
 
@@ -119,4 +119,44 @@ fn a_moved_copy_comes_back_fenced_whatever_its_fence_file_says() {
     // As App::new reads it.
     w.app.restore_fence();
     assert!(w.app.read_only());
+}
+
+/// A body that sends `first` and then nothing, without ending: a mover that stopped sending.
+fn stalled_body(first: &'static [u8]) -> axum::body::Body {
+    use futures_util::StreamExt as _;
+    let chunk =
+        futures_util::stream::once(async move { Ok::<_, std::io::Error>(axum::body::Bytes::from_static(first)) });
+    axum::body::Body::from_stream(chunk.chain(futures_util::stream::pending()))
+}
+
+fn uploads_in(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("move-upload"))
+        .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mover_that_stops_sending_is_given_up_and_leaves_no_partial_copy() {
+    let dir = test_dir("krnl-move-upload-");
+    let db = dir.path().join("krnl.db");
+    let idle = std::time::Duration::from_secs(120);
+
+    // It stops after the first chunk: given up once nothing has come for `idle`, not held for ever
+    // (which kept every other export and import here answering busy).
+    let (upload, received) = tokio::time::timeout(idle * 10, receive_copy(&db, stalled_body(b"part"), 10, idle))
+        .await
+        .expect("a stalled copy is given up")
+        .unwrap();
+    assert!(received.unwrap_err().to_string().contains("nothing arrived"));
+    assert_eq!(uploads_in(dir.path()), 1);
+    drop(upload);
+    assert_eq!(uploads_in(dir.path()), 0);
+
+    // The request is dropped part way: its partial copy goes with it.
+    let mut copy = Box::pin(receive_copy(&db, stalled_body(b"part"), 10, idle));
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(1), &mut copy).await.is_err());
+    assert_eq!(uploads_in(dir.path()), 1);
+    drop(copy);
+    assert_eq!(uploads_in(dir.path()), 0);
 }

@@ -1,8 +1,9 @@
 // The scheduler's sweep: jobs whose instance died mid-run, the index it reads, and retention.
 import postgres from 'postgres';
-import { afterAll, expect, test } from 'vitest';
+import { afterAll, expect, test, vi } from 'vitest';
 import { setup, signIn } from '../tests/setup';
-import { JOB_LEASE_MS, JOB_RETENTION_MS, runDueJobs } from './engine/runtime';
+import { internal } from '../convex/_generated/api';
+import { JOB_LEASE_MS, JOB_RETENTION_MS, newRoot, runDueJobs, runInlineMutation, runJob, settleJobs } from './engine/runtime';
 
 const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', { max: 2, onnotice: () => {} });
 afterAll(() => sql.end());
@@ -38,6 +39,42 @@ test('a job whose instance died mid-run is run again, or failed if it is an acti
   expect((await stateOf(live)).state.kind).toBe('inProgress');
   // One that keeps killing its instance is not tried forever.
   expect((await stateOf(hopeless)).state.kind).toBe('failed');
+});
+
+test('a job whose timer fires before it is due still runs, not at the next sweep', async () => {
+  const { t, job, stateOf } = await world();
+  const id = await job('history:clearBatch', { kind: 'pending' }, { scheduledTime: Date.now() + 400 });
+  // Node's timers count from the event loop's cached clock, so one can fire before Date.now() reaches
+  // the time it was set for. The job's timer here fires at half its time, every time.
+  const real = globalThis.setTimeout;
+  let early = 0;
+  const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (!early && ms !== undefined && ms > 0 && ms <= 400) {
+      early++;
+      return real(fn, ms / 2, ...args);
+    }
+    return real(fn, ms, ...args);
+  }) as unknown as typeof setTimeout);
+  try {
+    await t.withEngine(() => runJob(id));
+  } finally {
+    timers.mockRestore();
+  }
+  expect(early).toBe(1);
+  expect((await stateOf(id)).state.kind).toBe('success');
+});
+
+test('settleJobs waits for a job started on a root nobody awaits', async () => {
+  const { t, userId, stateOf } = await world();
+  // As a cron sweep does: the mutation runs on a root of its own, and nothing awaits the job it
+  // schedules. A test that drops its schema must still wait for that job first.
+  await t.withEngine(() => runInlineMutation(newRoot(null), async (ctx) => {
+    await ctx.scheduler.runAfter(2_000, internal.history.clearBatch, { userId });
+  }));
+  const [row] = await sql.unsafe(`select id from ${t.schema}.documents where tbl = '_scheduled_functions'`);
+  // A job is never claimed before it is due, so without the wait this reads pending.
+  await settleJobs();
+  expect((await stateOf(row.id)).state.kind).toBe('success');
 });
 
 test('a running job renews its lease, and a finished one records when it finished', async () => {

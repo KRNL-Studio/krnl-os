@@ -288,9 +288,10 @@ fn prepare(w: &Write, wake_id: &str, message_id: &str) -> AppResult<Option<Call>
 
 /// Sends the call and reads what came of it.
 fn deliver(app: &App, call: &Call) -> Rang {
-    if let Err(why) = reachable(&call.url) {
-        return why;
-    }
+    let pinned = match reachable(&call.url) {
+        Ok(pinned) => pinned,
+        Err(why) => return why,
+    };
     let timestamp = (now_ms() / 1000.0).floor() as i64;
     let request = Request::new("POST", call.url.as_str(), TIMEOUT)
         .reject_redirects()
@@ -301,6 +302,10 @@ fn deliver(app: &App, call: &Call) -> Rang {
         .header("webhook-signature", &signature(&call.key, &call.message_id, timestamp, &call.body))
         .bounded_success_body(64 * 1024)
         .body(call.body.clone());
+    let request = match pinned {
+        Some(address) => request.connect_to(address),
+        None => request,
+    };
     match app.outbound.send(&request) {
         Ok(response) => {
             let status = response.status;
@@ -319,24 +324,31 @@ fn deliver(app: &App, call: &Call) -> Rang {
     }
 }
 
-/// Every address the name resolves to is public. A test answers from its routes and resolves nothing.
+/// Every address the name resolves to is public, and the one to call: the call connects to it rather
+/// than looking the name up again, which a name that changes its answer (DNS rebinding) could point
+/// inside a network. A test answers from its routes and resolves nothing.
 #[cfg(not(test))]
-fn reachable(url: &Url) -> Result<(), Rang> {
+fn reachable(url: &Url) -> Result<Option<IpAddr>, Rang> {
     use std::net::ToSocketAddrs;
-    let Some(Host::Domain(name)) = url.host() else { return Ok(()) };
-    let found: Vec<IpAddr> = match (name, 0).to_socket_addrs() {
-        Ok(found) => found.map(|a| a.ip()).collect(),
-        Err(_) => return Err(Rang::Again("The endpoint's name could not be looked up.".into())),
-    };
-    if found.is_empty() || !found.into_iter().all(public) {
-        return Err(Rang::Refused("The endpoint's name points inside a network, so it was not called.".into()));
-    }
-    Ok(())
+    let Some(Host::Domain(name)) = url.host() else { return Ok(None) };
+    let found = (name, 0).to_socket_addrs().map(|found| found.map(|a| a.ip()).collect());
+    checked(found).map(Some)
 }
 
 #[cfg(test)]
-fn reachable(_: &Url) -> Result<(), Rang> {
-    Ok(())
+fn reachable(_: &Url) -> Result<Option<IpAddr>, Rang> {
+    Ok(None)
+}
+
+/// The address to call out of what a name resolved to, when every one of them is public.
+fn checked(found: std::io::Result<Vec<IpAddr>>) -> Result<IpAddr, Rang> {
+    let Ok(found) = found else {
+        return Err(Rang::Again("The endpoint's name could not be looked up.".into()));
+    };
+    match found.first() {
+        Some(&first) if found.iter().all(|&ip| public(ip)) => Ok(first),
+        _ => Err(Rang::Refused("The endpoint's name points inside a network, so it was not called.".into())),
+    }
 }
 
 /// Keeps what a try came to, and books the next try when it is worth one.

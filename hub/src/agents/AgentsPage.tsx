@@ -27,19 +27,18 @@ import { ConnectDevice } from './ConnectDevice';
 import { LocalRunner } from './LocalRunner';
 import { NewAgent } from './NewAgent';
 import { HeldRuns } from './DeviceRunLimits';
-import { DevicesSection } from './Devices';
 import { AgentRow, ArchivedRow, NotAskedRow, SessionRow } from './AgentRows';
 import { RunDetails, RunRow, RunsBar } from './RunRows';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
-import { devicesOf, isLive, LEAD, runSections, whyNoRun, type Member } from './model';
+import { isLive, LEAD, runSections, whyNoRun, type Member } from './model';
 
 /** How many finished runs show before "Show all". */
 const RECENT_SHOWN = 10;
 
 /**
  * Agents (docs/design/kernel-ui-spec.md 7, Agents): what waits on you, what is running, what is queued and what ran
- * lately, then the agents, your sessions and the devices they run on. Each section shows only with something in it;
- * with no agent at all the page is one line and Connect a device.
+ * lately, then the agents and your sessions. Each section shows only with something in it; with no agent at all the
+ * page is one line and Connect a device. The devices agents run on are in Settings > Devices, and only there.
  */
 export function AgentsPage() {
   const w = useWorkspace();
@@ -49,7 +48,6 @@ export function AgentsPage() {
   const inbox = useQuery(api.inbox.list, { workspaceId: w.workspace._id });
   const availability = useRunAvailability();
   const refreshAt = useQuotaClock();
-  const policies = useQuery(api.runLimits.devices, { workspaceId: w.workspace._id, refreshAt });
   const admin = isAdmin(w);
   const archived = useQuery(api.agents.archived, admin ? { workspaceId: w.workspace._id } : 'skip');
   // Your own devices' Claude Code and Codex sessions (KOB-13). Nobody else's are shown.
@@ -73,7 +71,6 @@ export function AgentsPage() {
   useEscapeClears(checked.size > 0, clear);
   const now = refreshAt * 60_000;
   const agents = useMemo(() => (members ?? []).filter((m) => isAgent(m.member)), [members]);
-  const devices = useMemo(() => devicesOf(agents), [agents]);
   const { active, idle } = useMemo(() => foldIdle(agents, now), [agents, now]);
   const sections = useMemo(() => runSections(runs ?? []), [runs]);
   const liveIds = useMemo(() => [...sections.running, ...sections.queue].map((r) => r.run._id as string), [sections]);
@@ -302,7 +299,6 @@ export function AgentsPage() {
                   ))}
                 </List>
               </PageSection>
-              <DevicesSection devices={devices} policies={policies} members={members ?? []} now={now} />
               <HeldRuns key={w.workspace._id} workspaceId={w.workspace._id} />
               <div className="mt-8 empty:hidden">
                 <LocalRunner />

@@ -69,6 +69,8 @@ pub enum Command {
     Remove {
         connector: String,
     },
+    /// Downloads Node.js for connectors again, after a download that failed.
+    InstallNode,
 }
 
 /// The sidecar's workspace key as the host holds it: which key, never the key.
@@ -116,6 +118,8 @@ pub enum HostRequest {
     Remove {
         connector: String,
     },
+    /// Downloads Node.js for connectors again, after a download that failed.
+    InstallNode,
 }
 
 /// What the host answers: the page's reply, and a workspace key it no longer uses, to revoke.
@@ -328,6 +332,7 @@ async fn run(app: Arc<App>, installed: Installed, command: Command) -> Result<Va
         Command::Enable { connector, enabled } => HostRequest::Enable { connector, enabled },
         Command::Sync { connector } => HostRequest::Sync { connector },
         Command::Remove { connector } => HostRequest::Remove { connector },
+        Command::InstallNode => HostRequest::InstallNode,
         Command::Save { workspace_id, project_id, connector, enabled, config, secrets } => {
             let held = host.held().await.map_err(host_error)?;
             let (ws, pj, kept) = (workspace_id.clone(), project_id.clone(), held.clone());

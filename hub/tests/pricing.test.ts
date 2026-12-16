@@ -42,6 +42,13 @@ describe('the gate', () => {
     vi.doUnmock('../src/lib/legal');
   });
 
+  test('the switch stays off until Rohit turns it on, after the lawyer review (docs/go-live.md)', async () => {
+    // Turning it on publishes draft pages and asks everyone signed in to accept the Terms, which is recorded on
+    // their account and cannot be undone. A change that turns it on changes this line, with the owner's OK.
+    const { LEGAL_LIVE } = await import('../shared/legal');
+    expect(LEGAL_LIVE).toBe(false);
+  });
+
   test('production follows the legal switch', async () => {
     vi.stubEnv('DEV', false);
     vi.resetModules();

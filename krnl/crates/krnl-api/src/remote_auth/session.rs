@@ -501,9 +501,15 @@ impl Sessions {
 /// sign-in page sends `Referrer-Policy: same-origin` (`page`) so its own form names its origin.
 fn same_origin(app: &App, headers: &HeaderMap) -> bool {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
-    let public = app.public_origin.get().map(|o| o.origin().ascii_serialization());
+    let public = app.public_origin.get();
+    // A core whose public address is https is never this core over plain http: a page there could only be
+    // one put in the way of the connection, so it signs no one in. Without a public address, either may be.
+    let plain = public.is_none_or(|o| o.scheme() == "http");
+    let public = public.map(|o| o.origin().ascii_serialization());
     request_origin_allowed(headers, |origin| {
-        origin == format!("https://{host}") || origin == format!("http://{host}") || public.as_deref() == Some(origin)
+        origin == format!("https://{host}")
+            || (plain && origin == format!("http://{host}"))
+            || public.as_deref() == Some(origin)
     })
 }
 

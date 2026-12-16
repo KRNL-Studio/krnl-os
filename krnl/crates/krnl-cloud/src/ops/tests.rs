@@ -28,6 +28,7 @@ async fn operator_route_requires_its_own_token_and_never_proxies_to_a_tenant() {
             "KRNL_CLOUD_WORKOS_CLIENT_ID" => "fixture".into(),
             "KRNL_CLOUD_WORKOS_ISSUER" => "https://login.example.test".into(),
             "KRNL_WORKOS_API_KEY" => "synthetic-api-key".into(),
+            "KRNL_CLOUD_INIT" => "1".into(),
             _ => return None,
         })
     };

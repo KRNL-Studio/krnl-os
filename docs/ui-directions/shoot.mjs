@@ -1,13 +1,14 @@
 /* Screenshots of the design directions (KOB-166).
    node docs/ui-directions/shoot.mjs [a-console b-paper c-signal d-kernel]
    SCREENS=mission,issues WIDTHS=1440 THEMES=dark narrow a run.
-   Writes /mnt/rog-data/Media/krnl-ui/directions/<direction>/<screen>-<theme>-<width>.png */
+   Writes $OUT/<direction>/<screen>-<theme>-<width>.png (OUT is krnl-ui-directions in the temporary folder by default). */
 import { chromium } from '../../hub/node_modules/@playwright/test/index.mjs';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
 
 const here = path.dirname(new URL(import.meta.url).pathname);
-const out = process.env.OUT || '/mnt/rog-data/Media/krnl-ui/directions';
+const out = process.env.OUT || path.join(os.tmpdir(), 'krnl-ui-directions');
 const directions = process.argv.slice(2).length ? process.argv.slice(2) : ['a-console', 'b-paper', 'c-signal', 'd-kernel'];
 const screens = (process.env.SCREENS || 'mission,issues,doc,chat,inbox,terminal,offline,lock,recovery,pair,web,regions').split(',');
 const desktopOnly = ['web', 'regions'];

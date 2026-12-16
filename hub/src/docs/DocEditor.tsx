@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { atlasDocumentSchema, DatabaseBlockContext, type DocumentEditor } from './databaseBlock';
 import { useBlockNoteSync } from '@convex-dev/prosemirror-sync/blocknote';
 import { PagePicker } from '@/knowledge/PagePicker';
+import { IssueKeyLinks } from './issueKeyLinks';
 import { fileId, useDocumentAttachments } from '@/knowledge/attachments';
 import { homeScopedKey } from '@/homes/scope';
 import { filePaste } from './filePaste';
@@ -102,7 +103,7 @@ function StandaloneDocEditor(props: DocEditorProps) {
   const { uploadFile, resolveFileUrl } = useDocumentAttachments(docId);
   const paste = useAttachmentPaste(docId);
   const sync = useBlockNoteSync<DocumentEditor>(api.prosemirror, docId, {
-    editorOptions: { uploadFile, resolveFileUrl, schema: atlasDocumentSchema, extensions: [paste] },
+    editorOptions: { uploadFile, resolveFileUrl, schema: atlasDocumentSchema, extensions: [paste, IssueKeyLinks()] },
     onSyncError: (error) => {
       // Lost sends are retried below; the typing is also kept on this device until it saves.
       if (error.message.includes(DATA_LOSS))
@@ -285,7 +286,7 @@ function NativeDocEditor({
     const blocks = docToBlocks(doc);
     const editor: DocumentEditor = BlockNoteEditor.create({
       ...options,
-      extensions: [NativeHistory(), paste],
+      extensions: [NativeHistory(), paste, IssueKeyLinks()],
       initialContent: blocks.length ? blocks : undefined,
     });
     return { editor, draft, backup };

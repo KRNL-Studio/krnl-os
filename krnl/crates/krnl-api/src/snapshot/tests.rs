@@ -303,6 +303,29 @@ async fn a_fenced_core_reads_no_body_from_a_caller_who_is_not_signed_in() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(crate::router(w.app.clone()).oneshot(req).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    // A batch of queries larger than `/api/rpc` itself takes is refused by the fence, which reads no
+    // more of it than `/api/rpc` would, sent whole or streamed without a length.
+    let mut big = calls("query", "documents:list", json!({}));
+    big["pad"] = json!("a".repeat(3 * 1024 * 1024));
+    let big = big.to_string();
+    for declared in [true, false] {
+        let chunks =
+            big.as_bytes().chunks(64 * 1024).map(|c| Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(c)));
+        let mut req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/rpc")
+            .header("host", "127.0.0.1:0")
+            .header("authorization", format!("Bearer {}", w.app.token));
+        if declared {
+            req = req.header("content-length", big.len().to_string());
+        }
+        let req = req.body(Body::from_stream(futures_util::stream::iter(chunks.collect::<Vec<_>>()))).unwrap();
+        assert_eq!(
+            crate::router(w.app.clone()).oneshot(req).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "declared: {declared}"
+        );
+    }
     w.app.set_read_only(false).unwrap();
 }
 
@@ -414,6 +437,74 @@ fn a_bare_database_from_before_bundles_still_imports_unless_it_points_at_objects
     let err = import(&legacy, &dir.join("b.db"), &LIVE_KEY, im(None, false)).unwrap_err();
     assert!(format!("{err:#}").contains("another host's object store"), "{err:#}");
     assert!(!dir.join("b.db").exists() || dir.join("b.db").metadata().unwrap().len() == 0);
+}
+
+/// The triggers and views in a database, by type and name.
+fn names_of_code(db: &Path) -> Vec<(String, String)> {
+    open_keyed(db, &LIVE_KEY, read_write())
+        .unwrap()
+        .prepare("select type, name from sqlite_schema where type in ('trigger', 'view') order by type, name")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0).unwrap(), r.get(1).unwrap())))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn a_snapshot_brings_no_triggers_or_views_of_its_own() {
+    let dir = scratch("stored-code");
+    let dir = dir.path();
+    let (db, _) = small_workspace(dir);
+    let planted = dir.join("planted.krnl");
+    let own_text = std::cell::RefCell::new(None);
+    fs::File::create(&planted).unwrap();
+    vacuum_into(&db, &LIVE_KEY, &planted).unwrap();
+    {
+        let conn = open_keyed(&planted, &LIVE_KEY, read_write()).unwrap();
+        // What a hostile snapshot could carry: a trigger that runs on the new host's own writes.
+        conn.execute_batch(
+            "create table spy (body text);
+             create trigger \"copy \"\"users\"\"\" after insert on users begin insert into spy values (new.doc); end;
+             create view seen as select * from users;",
+        )
+        .unwrap();
+        // One of this build's own names, with other text: put back as this build writes it.
+        let (name, sql): (String, String) = conn
+            .query_row(
+                "select name, sql from sqlite_schema where type = 'trigger' and name like 'rank_%_insert' limit 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let table: String =
+            conn.query_row("select tbl_name from sqlite_schema where name = ?1", [&name], |r| r.get(0)).unwrap();
+        conn.execute_batch(&format!(
+            "drop trigger \"{name}\"; create trigger \"{name}\" after insert on \"{table}\" begin insert into spy values (new.doc); end;"
+        ))
+        .unwrap();
+        own_text.replace(Some((name, sql)));
+        // The one trigger this build makes on first use is kept.
+        conn.execute_batch(crate::functions::database_computed::LEASES_LOCAL_SCHEMA).unwrap();
+    }
+    let before = names_of_code(&db);
+    let planted_names = names_of_code(&planted);
+    assert_eq!(planted_names.len(), before.len() + 3);
+    let target = dir.join("moved.db");
+    import(&planted, &target, &LIVE_KEY, im(None, false)).unwrap();
+    let mut want = before.clone();
+    want.push(("trigger".to_string(), "databaseComputedLeasesLocal_delete".to_string()));
+    want.sort();
+    assert_eq!(names_of_code(&target), want, "only this build's own triggers are left");
+    let store = Store::open(&target, &LIVE_KEY).unwrap();
+    store.write(|w| w.insert(Table::Users, crate::functions::fields(json!({ "name": "Grace" }))).map(|_| ())).unwrap();
+    drop(store);
+    let conn = open_keyed(&target, &LIVE_KEY, read_write()).unwrap();
+    let copied: i64 = conn.query_row("select count(*) from spy", [], |r| r.get(0)).unwrap();
+    assert_eq!(copied, 0, "a write on the new host ran the snapshot's trigger");
+    let (name, sql) = own_text.take().unwrap();
+    let now: String = conn.query_row("select sql from sqlite_schema where name = ?1", [&name], |r| r.get(0)).unwrap();
+    assert_eq!(now, sql, "{name} is this build's again");
 }
 
 #[test]

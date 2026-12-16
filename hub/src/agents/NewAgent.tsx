@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -33,6 +33,10 @@ export function NewAgent({ onClose, onConnect }: { onClose: () => void; onConnec
   const [instructions, setInstructions] = useState('');
   const [hostId, setHostId] = useState('');
   const host = hostId || hosts.find((h) => h.status?.runner)?.member._id || hosts[0]?.member._id || '';
+  // One create at a time: a double click or a second Enter would ask again, and the second ask fails on the name
+  // the first just took, with an error for an agent that was made.
+  const sending = useRef(false);
+  const [busy, setBusy] = useState(false);
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -41,6 +45,9 @@ export function NewAgent({ onClose, onConnect }: { onClose: () => void; onConnec
           className="grid gap-4"
           onSubmit={async (e) => {
             e.preventDefault();
+            if (sending.current || !name.trim() || !host) return;
+            sending.current = true;
+            setBusy(true);
             try {
               await create({
                 workspaceId: w.workspace._id,
@@ -52,6 +59,9 @@ export function NewAgent({ onClose, onConnect }: { onClose: () => void; onConnec
               onClose();
             } catch (err) {
               toast.error(errorText(err));
+            } finally {
+              sending.current = false;
+              setBusy(false);
             }
           }}
         >
@@ -108,7 +118,7 @@ export function NewAgent({ onClose, onConnect }: { onClose: () => void; onConnec
             <Button type="button" variant="ghost" onClick={onClose}>
               Cancel
             </Button>
-            <Button type="submit" variant="primary" disabled={!name.trim() || !host}>
+            <Button type="submit" variant="primary" disabled={!name.trim() || !host || busy}>
               Create agent
             </Button>
           </DialogFooter>

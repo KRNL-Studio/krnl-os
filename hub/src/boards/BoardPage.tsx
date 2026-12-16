@@ -33,7 +33,7 @@ import type { ExportCanvas, ExportFormat, ExportWhich } from '@/boards/boardExpo
 import { BOARD_TEMPLATES } from '@/boards/templates';
 import { BoardComments } from '@/boards/BoardComments';
 import { useBoardPresence, type BoardActivity, type BoardPerson } from '@/boards/useBoardPresence';
-import { emptyBoardLine } from '@/boards/listModel';
+import { boardRename, emptyBoardLine } from '@/boards/listModel';
 import './boards.css';
 
 type Msg = {
@@ -610,13 +610,37 @@ function BoardPage() {
       onSelect: () => setTalk(''),
     },
     { separator: true },
-    { id: 'png', label: 'Download as PNG', icon: ImageDown, disabled: !ready || exporting, onSelect: () => void download('png', 'board') },
-    { id: 'pdf', label: 'Download as PDF', icon: FileDown, disabled: !ready || exporting, onSelect: () => void download('pdf', 'board') },
+    {
+      id: 'png',
+      label: 'Download as PNG',
+      icon: ImageDown,
+      disabled: !ready || exporting,
+      onSelect: () => void download('png', 'board'),
+    },
+    {
+      id: 'pdf',
+      label: 'Download as PDF',
+      icon: FileDown,
+      disabled: !ready || exporting,
+      onSelect: () => void download('pdf', 'board'),
+    },
     ...(picked > 0
       ? [
           { separator: true } as const,
-          { id: 'png-sel', label: 'Download selection as PNG', icon: ImageDown, disabled: !ready || exporting, onSelect: () => void download('png', 'selection') },
-          { id: 'pdf-sel', label: 'Download selection as PDF', icon: FileDown, disabled: !ready || exporting, onSelect: () => void download('pdf', 'selection') },
+          {
+            id: 'png-sel',
+            label: 'Download selection as PNG',
+            icon: ImageDown,
+            disabled: !ready || exporting,
+            onSelect: () => void download('png', 'selection'),
+          },
+          {
+            id: 'pdf-sel',
+            label: 'Download selection as PDF',
+            icon: FileDown,
+            disabled: !ready || exporting,
+            onSelect: () => void download('pdf', 'selection'),
+          },
         ]
       : []),
     ...(canEdit
@@ -667,7 +691,10 @@ function BoardPage() {
   }
 
   const rename = () => {
-    if (name.trim() && name !== load?.name) void update({ boardId: id, name }).catch((err) => toast.error(errorText(err)));
+    const next = boardRename(name, load?.name);
+    if (next.show !== name) setName(next.show);
+    if (next.save !== undefined)
+      void update({ boardId: id, name: next.save }).catch((err) => toast.error(errorText(err)));
   };
 
   return (
@@ -701,7 +728,13 @@ function BoardPage() {
               {hosted && <BoardPeople people={present} max={mobile ? 2 : 3} />}
               {/* Labelled on a computer, an icon on a phone (which shows no hints). The key works in the canvas. */}
               <Hint label="Present" shortcut="board.present">
-                <Button variant="ghost" size="sm" aria-label="Present" onClick={() => command('present')} disabled={!ready}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label="Present"
+                  onClick={() => command('present')}
+                  disabled={!ready}
+                >
                   <Play aria-hidden />
                   <span className="max-md:hidden">Present</span>
                 </Button>
@@ -709,7 +742,9 @@ function BoardPage() {
               <DropdownMenu
                 onOpenChange={(open) => {
                   if (open)
-                    setPicked((frame.current?.contentWindow as CanvasWindow | null)?.Atlas?.exportPicked?.().length ?? 0);
+                    setPicked(
+                      (frame.current?.contentWindow as CanvasWindow | null)?.Atlas?.exportPicked?.().length ?? 0,
+                    );
                 }}
               >
                 <Hint label="Board actions">

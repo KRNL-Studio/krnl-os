@@ -254,6 +254,7 @@ async fn a_download_sends_the_bytes_privately_and_whole_or_in_a_range() {
     );
     assert_eq!(got.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert_eq!(got.headers[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(got.headers[header::CONTENT_SECURITY_POLICY], "sandbox; default-src 'none'; frame-ancestors 'none'");
     assert_eq!(got.headers[header::ACCEPT_RANGES], "bytes");
     assert_eq!(got.headers[header::CONTENT_TYPE], "application/pdf");
     assert_eq!(got.headers[header::CONTENT_LENGTH], "25");
@@ -289,6 +290,35 @@ async fn a_download_sends_the_bytes_privately_and_whole_or_in_a_range() {
     let got = download(&f, url_of(&empty)).await;
     assert_eq!((got.status, got.body.len()), (StatusCode::OK, 0));
     assert_eq!(got.headers[header::CONTENT_LENGTH], "0");
+}
+
+// Someone's HTML or SVG, opened from its link in a tab or the app's window, runs nothing on the core's
+// origin: it is sandboxed with no scripts, styles or requests, however it is typed or named.
+#[tokio::test]
+async fn a_stored_page_or_picture_never_runs_as_the_app() {
+    let f = files("active-content");
+    for (bytes, kind, name) in [
+        (&b"<script>parent.fetch('/api/rpc')</script>"[..], "text/html", "page.html"),
+        (b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>", "image/svg+xml", "a.svg"),
+        (b"<script>1</script>", "application/xhtml+xml", "x.xhtml"),
+        (&[1, 2, 3], "image/png", "shown.png"),
+    ] {
+        let stored = f.stored(bytes, kind);
+        let file =
+            f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId": f.doc, "storageId": stored, "name": name }));
+        let got = download(&f, url_of(&file)).await;
+        assert_eq!(got.status, StatusCode::OK, "{kind}");
+        let csp = got.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.split(';').any(|d| d.trim() == "sandbox"), "{kind}: {csp}");
+        assert!(csp.contains("default-src 'none'"), "{kind}: {csp}");
+        assert_eq!(got.headers.get_all(header::CONTENT_SECURITY_POLICY).iter().count(), 1, "{kind}");
+    }
+    // A part of a file carries the same policy.
+    let page = f.stored(b"<script>1</script>", "text/html");
+    let page = f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId": f.doc, "storageId": page, "name": "p.html" }));
+    let part = get(f.app(), url_of(&page), Some("bytes=0-3")).await;
+    assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(part.headers[header::CONTENT_SECURITY_POLICY], storage::STORED_FILE_CSP);
 }
 
 // TS: files-r2.test.ts:397

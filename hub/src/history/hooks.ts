@@ -9,7 +9,10 @@ import { filtersFromParams, filtersToParams } from './model';
 /** The filters in the address (model.ts), shared by the list and the map. */
 export function useHistoryFilters(): [ActiveFilter[], (f: ActiveFilter[]) => void] {
   const [params, setParams] = useSearchParams();
-  const filters = useMemo(() => filtersFromParams(params), [params]);
+  // Keyed by what the filters say, not by the whole address: selecting a session on the map changes `s`, and a
+  // new array then rebuilt the map's tree and dropped the zoom to that session.
+  const key = JSON.stringify(filtersFromParams(params));
+  const filters = useMemo(() => JSON.parse(key) as ActiveFilter[], [key]);
   const set = useCallback((f: ActiveFilter[]) => setParams((p) => filtersToParams(p, f), { replace: true }), [setParams]);
   return [filters, set];
 }

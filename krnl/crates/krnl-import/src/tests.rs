@@ -581,6 +581,16 @@ fn a_file_that_does_not_add_up_changes_nothing() {
             }),
             "is in the file twice",
         ),
+        (
+            "a row from the future",
+            s.edited(|l| l[ISSUE]["creationTime"] = json!(4_000_000_000_000.0)),
+            "says it was made at",
+        ),
+        (
+            "a row from no time",
+            s.edited(|l| l[ISSUE]["creationTime"] = json!(-1.0)),
+            "not a time it could have been made",
+        ),
         ("a stranger", s.lines.clone(), "no one in the export has the email"),
         (
             "not a member",

@@ -38,7 +38,9 @@ export function LiveSpec({
     <LiveDatabases workspaceId={workspaceId} databaseIds={databaseIds}>
       {(data) =>
         data.loading ? (
-          <div aria-busy aria-label="Reading this page's data" className="space-y-3">
+          <div role="status" aria-busy className="space-y-3">
+            {/* A plain div's label is not read out: the words go in the status itself. */}
+            <span className="sr-only">Reading this page's data</span>
             <Skeleton className="h-24 w-full" />
             <Skeleton className="h-48 w-full" />
           </div>
@@ -85,7 +87,7 @@ export function AppPageBody({ page, blockId }: { page: AppPage; blockId?: string
       if (!checked.ok) return;
       const spec = repairBinding(checked.value, fix);
       if (!spec) return void toast.error('That property cannot go there.');
-      update({ pageId: page._id, expectedVersion: version, spec }).then(
+      return update({ pageId: page._id, expectedVersion: version, spec }).then(
         () => toast.success('Binding repaired'),
         (e) => toast.error(errorText(e)),
       );

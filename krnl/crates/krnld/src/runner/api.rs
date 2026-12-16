@@ -165,9 +165,16 @@ impl Hub {
             .await
             .map_err(|e| no_answer(chain(&e)))?;
         let status = res.status();
-        let data: Value = match res.bytes().await {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => Value::Null,
+        let data: Value = match res.bytes().await.map(|bytes| serde_json::from_slice(&bytes)) {
+            Ok(Ok(data)) => data,
+            // A success whose answer was cut off, or is not JSON, says nothing about what the hub
+            // did: it is no answer, and may be asked again (a claim with the same nonce), never a
+            // null result. TS read it as `{}`, which lost a claim the hub had given.
+            Ok(Err(e)) if status.is_success() => return Err(no_answer(format!("the hub's answer is not JSON: {e}"))),
+            Err(e) if status.is_success() => {
+                return Err(no_answer(format!("the hub's answer was cut off: {}", chain(&e))))
+            }
+            _ => Value::Null,
         };
         let error = data.get("error").filter(|e| truthy(e));
         if !status.is_success() || error.is_some() {
@@ -214,6 +221,54 @@ fn chain(e: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hub that answers every call with `reply`, as raw HTTP, then hangs up.
+    async fn hub_answering(reply: &'static str) -> Hub {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut io, _)) = listener.accept().await {
+                let mut request = vec![0u8; 64 * 1024];
+                let _ = io.read(&mut request).await;
+                let _ = io.write_all(reply.as_bytes()).await;
+            }
+        });
+        let cfg = Config {
+            path: std::path::PathBuf::from("agent.json"),
+            url,
+            key: "key".into(),
+            device: "dev".into(),
+            agents: vec![("claude".into(), vec!["claude".into()])],
+            chat: Default::default(),
+            presets: Default::default(),
+            dirs: Vec::new(),
+            max_concurrent: 1,
+            timeout_minutes: 60.0,
+            auto_update: false,
+        };
+        Hub::new(cfg).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_success_cut_off_or_not_json_is_no_answer_and_worth_asking_again() {
+        let cut = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 50\r\n\r\n{\"result\"";
+        let not_json = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 6\r\n\r\n<html>";
+        for reply in [cut, not_json] {
+            let e = hub_answering(reply).await.api("run_claim", &serde_json::json!({})).await.unwrap_err();
+            assert_eq!(e.status, None, "{e:?}");
+            assert!(!e.refused());
+        }
+        let fine = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 15\r\n\r\n{\"result\":true}";
+        assert_eq!(
+            hub_answering(fine).await.api("run_claim", &serde_json::json!({})).await.unwrap(),
+            Value::Bool(true)
+        );
+        // A refusal with an answer that cannot be read is still the refusal its status says.
+        let refused = "HTTP/1.1 403 Forbidden\r\ncontent-length: 3\r\n\r\nno.";
+        let e = hub_answering(refused).await.api("run_claim", &serde_json::json!({})).await.unwrap_err();
+        assert_eq!(e.status, Some(403));
+    }
 
     #[test]
     fn only_a_server_error_too_many_requests_or_no_answer_is_worth_asking_again() {

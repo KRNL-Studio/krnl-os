@@ -358,11 +358,14 @@ pub fn fail(handle: &AppHandle, failure: Failure) {
     // Writes to stderr are let fail (a closed pipe, say): what matters is that the app goes on to say so
     // in the dialog and exit.
     let entry = log_entry(&failure, &handle.package_info().version.to_string());
-    let log = handle.path().app_log_dir().ok().and_then(|folder| match write_log(&folder, &entry) {
-        Ok(file) => Some(file),
-        Err(e) => {
-            let _ = writeln!(std::io::stderr(), "could not write the start-up log in {}: {e}", folder.display());
-            None
+    // A named profile logs in a folder of its own (profile.rs), never in the person's log.
+    let log = handle.path().app_log_dir().ok().map(|folder| crate::profile::log_dir(&folder)).and_then(|folder| {
+        match write_log(&folder, &entry) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "could not write the start-up log in {}: {e}", folder.display());
+                None
+            }
         }
     });
     let args: Vec<String> = std::env::args().collect();

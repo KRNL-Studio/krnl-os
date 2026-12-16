@@ -13,7 +13,7 @@ import { Label } from '@/components/ui/label';
 import { OptionSelect } from '@/components/OptionSelect';
 import { cn } from '@/lib/utils';
 import { cloudHomeOf, openable } from './cloud';
-import { CloudSignIn } from './CloudSignIn';
+import { CloudSignIn, useCloudAnswers } from './CloudSignIn';
 import type { HomeEnv } from './connection';
 import { normalizeEndpoint } from './endpoint';
 import { deviceName, parseInvite } from './invite';
@@ -25,12 +25,6 @@ const HOSTS = [
   { value: 'vps', label: 'VPS (self-hosted)' },
   { value: 'cloud', label: 'KRNL Cloud' },
 ];
-// A home added by address connects with a token. KRNL Cloud workspaces are added by signing in to KRNL Cloud
-// (above the form), which keeps no token on the page.
-const AUTHS = [
-  { value: 'token', label: 'Bearer token' },
-  { value: 'workos', label: 'WorkOS (not in the desktop app yet)', disabled: true },
-];
 
 export type AddHost = NewHome['hostType'];
 
@@ -41,33 +35,55 @@ type Props = {
   env: HomeEnv;
   /** The host the form starts on: a VPS unless the caller asks for KRNL Cloud. */
   host?: AddHost;
+  /** Offer the KRNL Cloud sign-in above the form (when KRNL Cloud answers). False where the page offers it already. */
+  cloud?: boolean;
   /** After the home is saved, with it, so the caller can open it. */
   onAdded?: (home: WorkspaceHome) => void;
 };
 
-/** Add Remote Home: a VPS or KRNL Cloud core, by address, with how it signs in. */
+/**
+ * Add Remote Home: a server's core, by address, with an invite or a bearer token, the one sign-in the desktop app
+ * has for a server. KRNL Cloud is offered only while its dashboard answers: its workspaces are added by signing in
+ * (above the form), which keeps no token on the page, and only then is it a host type to choose.
+ */
 export function AddHomeDialog({ open, onOpenChange, ...rest }: Props) {
+  // While a home is being added it cannot be called off: its token or invite is already on its way, and closing
+  // the dialog then still added the home and switched to it. Escape, a click outside and Cancel wait for it.
+  const [adding, setAdding] = useState(false);
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(next) => (next || !adding) && onOpenChange(next)}>
       <DialogContent size="md">
         {/* Mounted only while open, so every opening starts from an empty form. */}
-        {open && <AddHomeForm onOpenChange={onOpenChange} {...rest} />}
+        {open && <AddHomeForm onOpenChange={onOpenChange} onAdding={setAdding} {...rest} />}
       </DialogContent>
     </Dialog>
   );
 }
 
-function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omit<Props, 'open'>) {
+function AddHomeForm({
+  onOpenChange,
+  onAdding,
+  registry,
+  env,
+  onAdded,
+  host = 'vps',
+  cloud = true,
+}: Omit<Props, 'open'> & { onAdding: (adding: boolean) => void }) {
+  const cloudAnswers = useCloudAnswers(env.bridge) === true;
   const [name, setName] = useState('');
-  const [hostType, setHostType] = useState<NewHome['hostType']>(host);
+  const [chosenHost, setHostType] = useState<NewHome['hostType']>(host);
+  const hostType = cloudAnswers ? chosenHost : 'vps';
   const [endpoint, setEndpoint] = useState('');
-  const [authMode, setAuthMode] = useState<NewHome['authMode']>('token');
   const [token, setToken] = useState('');
   const [urlError, setUrlError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [probe, setProbe] = useState<ProbeResult | null>(null);
   const [testing, setTesting] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusyState] = useState(false);
+  const setBusy = (next: boolean) => {
+    setBusyState(next);
+    onAdding(next);
+  };
   // Each test is numbered; an answer for an earlier one, or for a form changed since, is dropped.
   const probeRun = useRef(0);
   const forgetProbe = () => {
@@ -76,9 +92,8 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
     setTesting(false);
   };
 
-  const needsToken = authMode === 'token';
   // The token field also takes an invite, as a link or a code: it is traded for this device's own token.
-  const invite = needsToken ? parseInvite(token) : null;
+  const invite = parseInvite(token);
   const checkUrl = () => {
     const r = normalizeEndpoint(endpoint);
     setUrlError(r.ok ? null : r.error);
@@ -92,7 +107,7 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
     setTesting(true);
     setProbe(null);
     const result = await testConnection(
-      { endpointUrl: r.url, token: needsToken && !invite ? token : undefined },
+      { endpointUrl: r.url, token: invite ? undefined : token },
       { bridge: env.bridge },
     );
     if (run !== probeRun.current) return;
@@ -109,7 +124,7 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
     e.preventDefault();
     setError(null);
     if (!checkUrl().ok) return;
-    if (needsToken && !token.trim()) return setError('Paste an invite or the bearer token for this server.');
+    if (!token.trim()) return setError('Paste an invite or the bearer token for this server.');
     const url = normalizeEndpoint(endpoint);
     if (invite?.origin && url.ok && invite.origin !== url.url)
       return setError(`This invite is for ${invite.origin}, not this server.`);
@@ -118,14 +133,10 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
     // and a token whose home could not be listed is forgotten again.
     let saved: WorkspaceHome | null = null;
     try {
-      const home = registry.draft({ name, hostType, endpointUrl: endpoint, authMode });
-      if (invite) {
-        await env.vault.redeem(home, invite.code, deviceName());
-        saved = home;
-      } else if (needsToken) {
-        await env.vault.save(home, token);
-        saved = home;
-      }
+      const home = registry.draft({ name, hostType, endpointUrl: endpoint, authMode: 'token' });
+      if (invite) await env.vault.redeem(home, invite.code, deviceName());
+      else await env.vault.save(home, token);
+      saved = home;
       const added = registry.insert(home);
       saved = null;
       onOpenChange(false);
@@ -142,26 +153,30 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
     <form onSubmit={submit} noValidate>
       <DialogHeader>
         <DialogTitle>Add remote home</DialogTitle>
-        <DialogDescription>A KRNL OS server on your own VPS or on KRNL Cloud.</DialogDescription>
+        <DialogDescription>
+          {cloudAnswers ? 'A KRNL OS server on your own VPS or on KRNL Cloud.' : 'A KRNL OS server on your own VPS.'}
+        </DialogDescription>
       </DialogHeader>
       <div className="my-4 grid gap-4">
-        <CloudSignIn
-          registry={registry}
-          env={env}
-          className="grid gap-1 border-b border-border pb-4"
-          onSignedIn={(account, added) => {
-            // Open what the sign-in added, or the account's first workspace already listed.
-            const first =
-              added[0] ??
-              account.workspaces
-                .filter(openable)
-                .map((w) => cloudHomeOf(registry, w.id))
-                .find((h) => !!h);
-            if (!first) return;
-            onOpenChange(false);
-            onAdded?.(first);
-          }}
-        />
+        {cloud && (
+          <CloudSignIn
+            registry={registry}
+            env={env}
+            className="grid gap-1 border-b border-border pb-4"
+            onSignedIn={(account, added) => {
+              // Open what the sign-in added, or the account's first workspace already listed.
+              const first =
+                added[0] ??
+                account.workspaces
+                  .filter(openable)
+                  .map((w) => cloudHomeOf(registry, w.id))
+                  .find((h) => !!h);
+              if (!first) return;
+              onOpenChange(false);
+              onAdded?.(first);
+            }}
+          />
+        )}
         <div className="grid gap-1.5">
           <Label htmlFor="home-name">Name</Label>
           <Input
@@ -173,7 +188,7 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
             autoComplete="off"
           />
         </div>
-        <div className="grid grid-cols-2 gap-3">
+        {cloudAnswers && (
           <div className="grid gap-1.5">
             <Label htmlFor="home-host">Host type</Label>
             <OptionSelect
@@ -181,25 +196,12 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
               value={hostType}
               options={HOSTS}
               onChange={(v) => {
-                const next = v as NewHome['hostType'];
-                setHostType(next);
+                setHostType(v as NewHome['hostType']);
                 forgetProbe();
               }}
             />
           </div>
-          <div className="grid gap-1.5">
-            <Label htmlFor="home-auth">Auth mode</Label>
-            <OptionSelect
-              id="home-auth"
-              value={authMode}
-              options={AUTHS}
-              onChange={(v) => {
-                setAuthMode(v as NewHome['authMode']);
-                forgetProbe();
-              }}
-            />
-          </div>
-        </div>
+        )}
         <div className="grid gap-1.5">
           <Label htmlFor="home-url">Server URL</Label>
           <Input
@@ -208,7 +210,7 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
             onChange={(e) => {
               // An invite link pasted here: its server goes here, and the link to the invite field.
               const pasted = parseInvite(e.target.value);
-              if (pasted?.origin && needsToken) {
+              if (pasted?.origin) {
                 setEndpoint(pasted.origin);
                 setToken(e.target.value.trim());
               } else setEndpoint(e.target.value);
@@ -230,33 +232,31 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
             </p>
           )}
         </div>
-        {needsToken && (
-          <div className="grid gap-1.5">
-            <Label htmlFor="home-token">Invite or token</Label>
-            <Input
-              id="home-token"
-              type="password"
-              value={token}
-              onChange={(e) => {
-                const next = e.target.value;
-                setToken(next);
-                // An invite link names its server: fill the address in if it is empty.
-                const pasted = parseInvite(next);
-                if (pasted?.origin && !endpoint.trim()) setEndpoint(pasted.origin);
-                forgetProbe();
-              }}
-              placeholder="An invite link or code, or a bearer token"
-              autoComplete="off"
-              spellCheck={false}
-              className="font-mono placeholder:font-sans"
-            />
-            <p className="text-xs text-subtle-foreground" data-testid="home-token-hint">
-              {invite
-                ? 'An invite works once. This device gets a token of its own, kept in your system keychain.'
-                : 'Kept in your system keychain, never in the app’s storage.'}
-            </p>
-          </div>
-        )}
+        <div className="grid gap-1.5">
+          <Label htmlFor="home-token">Invite or token</Label>
+          <Input
+            id="home-token"
+            type="password"
+            value={token}
+            onChange={(e) => {
+              const next = e.target.value;
+              setToken(next);
+              // An invite link names its server: fill the address in if it is empty.
+              const pasted = parseInvite(next);
+              if (pasted?.origin && !endpoint.trim()) setEndpoint(pasted.origin);
+              forgetProbe();
+            }}
+            placeholder="An invite link or code, or a bearer token"
+            autoComplete="off"
+            spellCheck={false}
+            className="font-mono placeholder:font-sans"
+          />
+          <p className="text-xs text-subtle-foreground" data-testid="home-token-hint">
+            {invite
+              ? 'An invite works once. This device gets a token of its own, kept in your system keychain.'
+              : 'Kept in your system keychain, never in the app’s storage.'}
+          </p>
+        </div>
         <div className="flex items-center gap-3">
           <Button type="button" variant="secondary" size="sm" onClick={test} disabled={testing || !endpoint.trim()}>
             {testing ? 'Testing…' : 'Test connection'}
@@ -278,7 +278,7 @@ function AddHomeForm({ onOpenChange, registry, env, onAdded, host = 'vps' }: Omi
         )}
       </div>
       <DialogFooter>
-        <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+        <Button type="button" variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>
           Cancel
         </Button>
         <Button type="submit" variant="primary" disabled={busy || !name.trim() || !endpoint.trim()}>

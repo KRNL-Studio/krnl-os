@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
+import { Link } from 'react-router';
 import { Hash, RotateCcw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -11,6 +12,7 @@ import { List, ListRow } from '@/components/ui/list-row';
 import { ListSkeleton } from '@/components/ui/skeleton';
 import { Empty } from '@/components/ui/empty';
 import { CrumbMark } from '@/components/ui/breadcrumb';
+import { listedProjects } from '@/shell/projectPages';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { useChecked, useEscapeClears } from '@/lib/selection';
@@ -23,7 +25,7 @@ type Deleting = { kind: 'project'; id: Id<'projects'> } | { kind: 'channel'; id:
 /**
  * Settings, Archive (KOB-35): archived projects and workspace channels as rows, with Restore and Delete forever in each
  * row's menu, or ticked several at a time. A project can first send its docs, databases and boards elsewhere. A
- * project's own channels are in its settings' Archive.
+ * project's own pages, boards and channels are in its settings' Archive, and a line at the top says so (F28).
  */
 export function SettingsArchive() {
   const w = useWorkspace();
@@ -60,9 +62,16 @@ export function SettingsArchive() {
     act(project._id, () => update({ projectId: project._id, status: 'active' }), `${project.name} is back in the sidebar`);
 
   if (channels === undefined && !archived.length) return <ListSkeleton density="default" rows={3} />;
-  if (!all.length) return <Empty line="Nothing archived" texture={false} />;
+  if (!all.length)
+    return (
+      <>
+        <InEachProject />
+        <Empty line="Nothing archived" texture={false} />
+      </>
+    );
   return (
     <div data-selecting={checked.size ? '' : undefined}>
+      <InEachProject />
       <SettingsList title="Projects" count={archived.length} empty={!archived.length}>
         <List aria-label="Archived projects" density="default" columns={['16px']}>
           {archived.map((project) => (
@@ -118,6 +127,7 @@ export function SettingsArchive() {
           onSelectAll={() => tickAll(ids)}
           restore
           remove
+          archived
           onClear={clear}
         />
       )}
@@ -125,6 +135,7 @@ export function SettingsArchive() {
         <DeleteForeverDialog
           target={deleting}
           open
+          archived
           onOpenChange={(open) => {
             if (!open) setDeleting(null);
           }}
@@ -135,6 +146,35 @@ export function SettingsArchive() {
         />
       )}
     </div>
+  );
+}
+
+/** How many projects the line below names by name; the rest are counted. */
+const NAMED = 3;
+
+/**
+ * The other archive, one line (F28): what a project archives itself, with a link to the first few projects' archives.
+ * A workspace with no live project has nowhere else to look, so it shows nothing.
+ */
+function InEachProject() {
+  const w = useWorkspace();
+  const projects = listedProjects(w).filter((p) => !p.project.deletingAt).map((p) => p.project);
+  if (!projects.length) return null;
+  const named = projects.slice(0, NAMED);
+  const more = projects.length - named.length;
+  return (
+    <p data-slot="archive-elsewhere" className="mb-6 text-sm text-muted-foreground">
+      Pages, boards and project channels are archived in each project:{' '}
+      {named.map((p, i) => (
+        <Fragment key={p._id}>
+          {i > 0 && (i === named.length - 1 && !more ? ' and ' : ', ')}
+          <Link to={`/w/${w.workspace._id}/p/${p._id}/settings/archive`} className="text-foreground underline-offset-2 hover:underline">
+            {p.name}
+          </Link>
+        </Fragment>
+      ))}
+      {more > 0 && ` and ${more} more`}.
+    </p>
   );
 }
 

@@ -132,10 +132,13 @@ spctl --assess --type execute --verbose=4 "$app"
 exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
 /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"
 lipo -archs "$app/Contents/MacOS/$exe"
+codesign -dvv "$app/Contents/MacOS/krnld" 2>&1 | grep '^Authority=Developer ID Application:'
+lipo -archs "$app/Contents/MacOS/krnld"
+"$app/Contents/MacOS/krnld" version
 open -na "$app" --args --db "$test_dir/krnl.db" --windows 2
 ```
 
-Expect Developer ID Application, valid staples, Gatekeeper acceptance, version `0.1.0` and `arm64` plus `x86_64`. Mark each item with the run ID and Mac/OS used.
+Expect Developer ID Application, valid staples, Gatekeeper acceptance, version `0.1.0` and `arm64` plus `x86_64`, for the app and for krnld beside it, which says `krnld 0.1.0`. Mark each item with the run ID and Mac/OS used.
 
 Quit the native instance before launching the Intel slice on Apple silicon with Rosetta.
 

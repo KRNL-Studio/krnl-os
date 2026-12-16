@@ -44,11 +44,13 @@ pub(crate) enum Found {
 const NODE: &str = if cfg!(windows) { "node.exe" } else { "node" };
 
 /// Every place to look, best first, without duplicates: `KRNL_NODE` if set, then each folder on
-/// PATH, then where installers and version managers put it. `list` reads a folder's entries.
+/// PATH, then where installers and version managers put it, and last the Node this app downloaded
+/// (`own`, node_download.rs). `list` reads a folder's entries.
 pub(crate) fn candidates(
     explicit: Option<OsString>,
     path: Option<OsString>,
     home: Option<PathBuf>,
+    own: Option<PathBuf>,
     list: impl Fn(&Path) -> Vec<PathBuf>,
 ) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
@@ -93,6 +95,9 @@ pub(crate) fn candidates(
                 add(dir.join(bin).join(NODE));
             }
         }
+    }
+    if let Some(own) = own {
+        add(own);
     }
     out
 }
@@ -156,13 +161,13 @@ pub(crate) fn version_of(path: &Path) -> Option<(Version, PathBuf)> {
     parse_answer(&text)
 }
 
-/// Looks for Node on this computer.
-pub(crate) fn find() -> Found {
+/// Looks for Node on this computer, `own` (the Node this app downloaded) last.
+pub(crate) fn find(own: Option<PathBuf>) -> Found {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     let list = |dir: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect()
     };
-    let all = candidates(std::env::var_os("KRNL_NODE"), std::env::var_os("PATH"), home, list);
+    let all = candidates(std::env::var_os("KRNL_NODE"), std::env::var_os("PATH"), home, own, list);
     choose(&all, version_of)
 }
 
@@ -195,6 +200,7 @@ mod tests {
             Some("/custom/node".into()),
             Some("/usr/local/bin:relative/bin:/opt/homebrew/bin".into()),
             Some(home),
+            Some("/data/node/v22.23.5/bin/node".into()),
             list,
         );
         assert_eq!(found[0], PathBuf::from("/custom/node"));
@@ -206,6 +212,8 @@ mod tests {
         assert_eq!(nvm[0], &PathBuf::from("/home/me/.nvm/versions/node/v22.14.0/bin/node"));
         assert_eq!(nvm[1], &PathBuf::from("/home/me/.nvm/versions/node/v22.9.0/bin/node"));
         assert_eq!(nvm[2], &PathBuf::from("/home/me/.nvm/versions/node/v20.11.0/bin/node"));
+        // The app's own download comes last: a Node the person installed is used first.
+        assert_eq!(found.last(), Some(&PathBuf::from("/data/node/v22.23.5/bin/node")));
     }
 
     #[test]

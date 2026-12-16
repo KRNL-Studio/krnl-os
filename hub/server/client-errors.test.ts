@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import postgres from 'postgres';
 import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
 import { ddl } from './engine/sql';
+import { dropSchema } from './testing';
 
 const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
 const SCHEMA = `atlas_errors_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
@@ -35,7 +36,7 @@ afterEach(async () => {
 
 afterAll(async () => {
   delete process.env.ATLAS_SCHEMA;
-  await sql.unsafe(`drop schema if exists ${SCHEMA} cascade`);
+  await dropSchema(sql, SCHEMA);
   await sql.end();
 });
 

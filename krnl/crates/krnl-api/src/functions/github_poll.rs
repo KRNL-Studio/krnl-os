@@ -213,6 +213,8 @@ pub(crate) fn start(app: &Arc<App>) {
     let shutdown = &app.shutdown;
     let app = app.clone();
     let task = tokio::spawn(async move {
+        // The desktop smoke test (krnl/tools/smoke.mjs) waits for this line: nothing else shows the poller is on.
+        tracing::info!("[github] the poller started");
         loop {
             if app.shutdown.is_set() {
                 break;

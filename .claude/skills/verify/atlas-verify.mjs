@@ -156,7 +156,10 @@ async function up() {
   // Built: the bundles a person downloads, not the dev server's hundreds of modules (timing, KOB-83).
   const dist = path.join(state, 'dist');
   if (built) {
-    const b = spawnSync(process.execPath, [vite, 'build', '--config', config, '--outDir', dist, '--emptyOutDir', '--logLevel', 'warn'], { cwd: hub, env: serverEnv(port, null), stdio: ['ignore', log, log] });
+    // The build is told only where live updates come from (vite.verify.config.ts bakes that address into the
+    // bundles): the server's settings stay with the server.
+    const env = { ...serverEnv(port, null), ATLAS_REALTIME: 'local', ATLAS_PUBLIC_URL: base };
+    const b = spawnSync(process.execPath, [vite, 'build', '--config', config, '--outDir', dist, '--emptyOutDir', '--logLevel', 'warn'], { cwd: hub, env, stdio: ['ignore', log, log] });
     if (b.status !== 0) fail(`the build failed; see ${path.join(state, 'server.log')}`);
   }
   if (!preview) {

@@ -100,6 +100,20 @@ test('each fault fails its own check', async (t) => {
   }
 });
 
+test('the signed-out page may be invite-only or open sign-up, but must be one of them', async (t) => {
+  const open = await fakeControlPlane(t, (req, a) => {
+    if (req.url === '/' && req.headers.host === DASHBOARD) {
+      a.body = '<h1>KRNL Cloud</h1><p><a href="/signup">Create an account</a> or <a href="/login">sign in</a>.</p>';
+    }
+  });
+  assert.ok((await run(options(open.connect))).every((r) => r.ok));
+  const neither = await fakeControlPlane(t, (req, a) => {
+    if (req.url === '/' && req.headers.host === DASHBOARD) a.body = '<p><a href="/login">Sign in</a></p>';
+  });
+  const failed = (await run(options(neither.connect))).filter((r) => !r.ok).map((r) => r.name);
+  assert.deepEqual(failed, ['dashboard page']);
+});
+
 test('a different running commit fails the health check', async (t) => {
   const server = await fakeControlPlane(t);
   const [health] = await run(options(server.connect, { commit: 'fff0000' }));

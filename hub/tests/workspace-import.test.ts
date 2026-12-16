@@ -14,7 +14,7 @@ vi.mock('../src/homes/active', () => ({
   },
 }));
 
-const { importWorkspaceExport, IMPORT_PATH, leftOutLabel, NOT_HERE, NOT_REMOTE, summary, welcomeHold } =
+const { importWorkspaceExport, IMPORT_PATH, leftOutLabel, NO_REPORT, NOT_HERE, NOT_REMOTE, summary, welcomeHold } =
   await import('../src/export/importer');
 
 const zip = () => new File([new Uint8Array([80, 75, 5, 6])], 'krnl-os-studio.zip', { type: 'application/zip' });
@@ -61,6 +61,17 @@ describe('importWorkspaceExport', () => {
     await expect(importWorkspaceExport(zip(), token)).rejects.toThrow('The import failed (500).');
   });
 
+  test('a success with no report says so instead of showing nothing', async () => {
+    for (const make of [
+      () => new Response(null, { status: 204 }),
+      () => new Response('ok', { status: 200 }),
+      () => new Response('{}', { status: 200 }),
+    ]) {
+      answer = make;
+      await expect(importWorkspaceExport(zip(), token)).rejects.toThrow(NO_REPORT);
+    }
+  });
+
   test('signed out, nothing is sent', async () => {
     await expect(importWorkspaceExport(zip(), () => Promise.resolve(null))).rejects.toThrow('Sign in again');
     expect(sent).toHaveLength(0);
@@ -89,6 +100,11 @@ describe('leftOutLabel', () => {
   test('names a left-out table in plain words, and keeps a name it does not know', () => {
     expect(leftOutLabel('apiKeys')).toBe('Device and agent keys');
     expect(leftOutLabel('someNewTable')).toBe('someNewTable');
+  });
+
+  test('says invite codes and product docs links, not room codes or a product name', () => {
+    expect(leftOutLabel('roomCodes')).toBe('Invite codes');
+    expect(leftOutLabel('whatsTrueLinks')).toBe('Product docs links');
   });
 });
 

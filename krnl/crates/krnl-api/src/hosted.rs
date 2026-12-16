@@ -19,7 +19,7 @@
 //! whatever the file says, and its fence cannot be taken down.
 //!
 //! While fenced, a request that may write is refused before its body is read, unless it is signed in: an
-//! `/api/rpc` body is read (32 MiB at most) only for a signed-in caller, to see whether it only asks.
+//! `/api/rpc` body is read (2 MiB at most, as `/api/rpc` takes) only for a signed-in caller, to see whether it only asks.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -547,8 +547,10 @@ const FENCED_ALLOWED: [&str; 13] = [
     crate::remote_auth::session::SIGN_OUT,
 ];
 pub(crate) const ADMIN_FENCE: &str = "/api/admin/fence";
-/// The most of an `/api/rpc` body a fenced core reads to see whether it only asks.
-const RPC_BODY_LIMIT: usize = 32 * 1024 * 1024;
+/// The most of an `/api/rpc` body a fenced core reads to see whether it only asks: what `/api/rpc`
+/// itself takes (axum's default body limit, 2 MiB). A larger body would be refused there anyway,
+/// so reading more only lets a caller make the core hold it.
+const RPC_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 /// While fenced: a request that may write is refused, except an `/api/rpc` batch of queries only.
 pub(crate) async fn fence(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {

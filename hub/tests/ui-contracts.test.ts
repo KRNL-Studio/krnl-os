@@ -1,6 +1,10 @@
 // @vitest-environment happy-dom
 // The wave 2.0 contracts (docs/design/kernel-ui-spec.md 3 and 8): every name the screen agents import exists, renders,
 // and keeps the rules its props promise. Wave 2 owners replace the plain fallbacks and extend these tests.
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { act, createElement as h } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
@@ -21,7 +25,7 @@ import { AgentGlyph } from '../src/components/texture/AgentGlyph';
 import { TextureField } from '../src/components/texture/TextureField';
 import { ContextMenu, isMenuItem } from '../src/components/ui/context-menu';
 // @ts-expect-error: a plain .mjs script with no types
-import { analyse } from '../scripts/hue-budget.mjs';
+import { analyse, main as hueBudget, overBudget, pictures } from '../scripts/hue-budget.mjs';
 
 let root: Root;
 let host: HTMLDivElement;
@@ -272,5 +276,53 @@ describe('hue-budget', () => {
     const marked = analyse(img, { dpr: 1, exclude: [{ x: 0, y: 0, w: 10, h: 10 }] });
     expect(marked.orange).toBe(0);
     expect(marked.families).toHaveLength(1);
+  });
+
+  // Checklist 3 and 5 (spec 9) as a command anyone can run on a folder of screenshots (U74).
+  test('is an npm script that fails on what it is meant to', () => {
+    const scripts = JSON.parse(readFileSync(join(__dirname, '../package.json'), 'utf8')).scripts;
+    expect(scripts['hue-budget']).toBe('node scripts/hue-budget.mjs --check');
+    const family = (from: number) => ({ from, to: from + 30, pixels: 100 });
+    const three = [family(0), family(60), family(210)];
+    expect(overBudget({ file: 'issues-dark-1440.png', families: three, orange: 0 })).toEqual([]);
+    expect(overBudget({ file: 'issues-dark-1440.png', families: [...three, family(120)], orange: 0 })).toEqual([
+      '4 hue families, more than 3',
+    ]);
+    expect(overBudget({ file: 'issues-dark-1440.png', families: three, orange: 12 })).toEqual(['12 orange px with nothing waiting']);
+    // A screen seeded with something waiting may show orange: the Inbox count and the waiting dot.
+    expect(overBudget({ file: 'inbox-dark-1440.png', families: three, orange: 12 }, { waiting: ['inbox'] })).toEqual([]);
+  });
+
+  test('reads a folder as the pictures in it', () => {
+    const fs = { isDir: (p: string) => p === 'shots', list: () => ['b.png', 'a.png', 'a.png.boxes.json', 'log.txt'] };
+    expect(pictures(['shots', 'one.png'], fs)).toEqual(['shots/a.png', 'shots/b.png', 'one.png']);
+  });
+
+  test('exits 1 on a folder over the budget, 0 when its orange waits on you, and 2 on no pictures', () => {
+    const { PNG } = createRequire(import.meta.url)('playwright-core/lib/utilsBundle');
+    const dir = mkdtempSync(join(tmpdir(), 'hue-budget-'));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const write = (name: string, paint: (x: number, y: number) => [number, number, number]) => {
+        const png = new PNG({ width: 20, height: 20 });
+        const img = image(20, 20, paint);
+        png.data = Buffer.from(img.data);
+        writeFileSync(join(dir, name), PNG.sync.write(png));
+      };
+      write('issues-light-1440.png', () => [20, 20, 19]);
+      expect(hueBudget(['--check', dir])).toBe(0);
+      write('inbox-light-1440.png', (x, y) => (x < 10 && y < 10 ? [0xea, 0x47, 0x11] : [20, 20, 19]));
+      expect(hueBudget(['--check', dir])).toBe(1);
+      expect(hueBudget([dir])).toBe(0);
+      expect(hueBudget(['--check', '--waiting', 'inbox', dir])).toBe(0);
+      expect(hueBudget(['--check', '--waiting', 'hue-budget', dir])).toBe(1);
+      expect(hueBudget(['--check'])).toBe(2);
+      expect(hueBudget(['--check', join(dir, 'missing')])).toBe(2);
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

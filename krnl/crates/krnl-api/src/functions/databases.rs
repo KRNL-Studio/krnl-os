@@ -42,7 +42,7 @@ use super::database_templates::{
 use super::database_values::{
     clean_config, search_text, validate_cell, validate_config, validate_properties, validate_values,
 };
-use super::js::{js_len, js_number, js_slice, js_trim, to_iso_string, truthy};
+use super::js::{js_len, js_number, js_slice, js_trim, order_cmp, to_iso_string, truthy};
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
     access, active_deletion, assert_can_at, in_workspace, live_project, member_of, require_member, viewer_for,
@@ -397,8 +397,7 @@ fn visible_views(r: &Read, database_id: &str, me: &Doc) -> AppResult<Vec<Value>>
     let mut views: Vec<Value> = views_of(r, database_id)?.into_iter().filter(|v| visible_view(v, me)).collect();
     // Array.prototype.sort is stable, as sort_by is.
     views.sort_by(|a, b| {
-        let (a, b) = (field(a, "order").as_f64().unwrap_or(f64::NAN), field(b, "order").as_f64().unwrap_or(f64::NAN));
-        a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+        order_cmp(field(a, "order").as_f64().unwrap_or(f64::NAN), field(b, "order").as_f64().unwrap_or(f64::NAN))
     });
     Ok(views)
 }

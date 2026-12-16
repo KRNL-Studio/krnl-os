@@ -1,5 +1,6 @@
 //! Private operator status and control database recovery commands.
 
+mod alerts;
 mod backup;
 mod metrics;
 
@@ -24,6 +25,7 @@ use crate::{db_result, now, Dashboard, DatabaseConfig, HttpResult};
 pub(crate) struct Config {
     token_hash: Option<[u8; 32]>,
     backup: Option<backup::Bucket>,
+    alerting: Option<alerts::Alerting>,
 }
 
 impl Config {
@@ -36,7 +38,8 @@ impl Config {
             .map(zeroize::Zeroizing::new)
             .filter(|token| !token.is_empty())
             .map(|token| Sha256::digest(token.as_bytes()).into());
-        Ok(Self { token_hash, backup: backup::Bucket::read(get)? })
+        let backup = backup::Bucket::read(&get)?;
+        Ok(Self { token_hash, backup, alerting: alerts::Alerting::read(&get)? })
     }
 }
 
@@ -64,6 +67,22 @@ impl Operations {
             tokio::runtime::Handle::try_current()
                 .context("KRNL Cloud operations backup requires a Tokio runtime")?
                 .spawn(bucket.run(db.clone(), self.latest_backup.clone()));
+        }
+        Ok(())
+    }
+
+    /// Email the operator when the alerts change, when KRNL_CLOUD_ALERT_EMAIL and Resend are set.
+    pub(crate) fn start_alert_worker(&mut self, db: &crate::db::ControlDb) -> Result<()> {
+        if let Some(alerting) = self.config.alerting.take() {
+            let evidence = alerts::Evidence {
+                backup_configured: self.backup_configured,
+                latest_backup: self.latest_backup.clone(),
+                telemetry: self.telemetry.clone(),
+                started_at: now(),
+            };
+            tokio::runtime::Handle::try_current()
+                .context("KRNL Cloud operator alerts require a Tokio runtime")?
+                .spawn(alerts::run(db.clone(), evidence, alerting));
         }
         Ok(())
     }

@@ -594,6 +594,9 @@ async fn a_server_that_cannot_be_checked_keeps_the_laptop_paused() {
         }
     };
     tokio::time::timeout(Duration::from_secs(60), reached).await.expect("the move reaches the step");
+    // The server puts the copy in place on its own once it has it. A kill in the middle of that swap
+    // leaves an interrupted install, which the store rightly refuses to open, so wait until it is done.
+    settled(&p.server.url, &p.device).await;
     p.server.child.kill().unwrap();
     p.server.child.wait().unwrap();
     assert!(mover.cancel());

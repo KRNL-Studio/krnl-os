@@ -18,7 +18,7 @@ import { Label } from '@/components/ui/label';
 import type { DeleteTarget } from '@/components/DeleteForeverDialog';
 import { errorText } from '@/lib/errors';
 import { plural, skippedText } from '@/lib/selection';
-import { countOf } from '@/lib/deleteForever';
+import { cannotUndo, countOf } from '@/lib/deleteForever';
 
 /**
  * Deletes several things for good (KOB-146). It names them, says which may not go and why, and what goes with the
@@ -32,6 +32,7 @@ export function DeleteManyDialog({
   open,
   onOpenChange,
   onDeleted,
+  archived,
 }: {
   workspaceId: Id<'workspaces'>;
   targets: DeleteTarget[];
@@ -39,6 +40,8 @@ export function DeleteManyDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onDeleted?: () => void;
+  /** Every one is archived already, as in an Archive view, so the warning does not suggest archiving them. */
+  archived?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   // Cancel takes the focus first, not the count field: Enter or a stray key never starts a delete.
@@ -51,6 +54,7 @@ export function DeleteManyDialog({
             workspaceId={workspaceId}
             targets={targets}
             nameOf={nameOf}
+            archived={!!archived}
             busy={busy}
             setBusy={setBusy}
             cancelRef={cancel}
@@ -69,6 +73,7 @@ function Confirm({
   workspaceId,
   targets: chosen,
   nameOf,
+  archived,
   busy,
   setBusy,
   onDeleted,
@@ -77,6 +82,7 @@ function Confirm({
   workspaceId: Id<'workspaces'>;
   targets: DeleteTarget[];
   nameOf: (id: string) => string;
+  archived: boolean;
   busy: boolean;
   setBusy: (busy: boolean) => void;
   onDeleted: () => void;
@@ -126,7 +132,7 @@ function Confirm({
           {preview === undefined
             ? 'Counting what goes with them…'
             : going.length
-              ? 'This cannot be undone. Archiving can, if you are not sure.'
+              ? cannotUndo(targets.map((t) => t.kind), archived)
               : 'None of these can be deleted for good by you.'}
         </AlertDialogDescription>
       </AlertDialogHeader>
