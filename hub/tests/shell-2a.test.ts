@@ -242,6 +242,26 @@ describe('the sidebar', () => {
     expect(css).toMatch(/\[data-header-actions\] > \[data-slot='segmented'\]:last-child \{ margin-right: 12px; \}/);
   });
 
+  test("on a phone a dialog's heading stops short of the close button's 44 px target", () => {
+    // The heading kept 36 px for the close, and in a dialog that pads its own parts (p-0) the close's target starts
+    // 48 px from the edge, so a long title ran under it.
+    const css = readFileSync(join(__dirname, '../src/mobile.css'), 'utf8');
+    const dialog = readFileSync(join(__dirname, '../src/components/ui/dialog.tsx'), 'utf8');
+    const px = (re: RegExp) => Number(css.match(re)?.[1]);
+    const TARGET = 44;
+    const GAP = 4;
+    // A dialog padded by the sheet: 20 px in, and the close at the corner's right-4 (16 px).
+    const sheetPad = Number(css.match(/\[data-slot='dialog-content'\] \{[^}]*padding: 24px (\d+)px/)?.[1]);
+    expect(dialog).toMatch(/className="absolute top-4 right-4"/);
+    const header = px(/\[data-slot='dialog-content'\]:has\(> \[data-slot='dialog-close'\]\) \[data-slot='dialog-header'\]:not\(\.sr-only\) \{ padding-right: (\d+)px; \}/);
+    expect(sheetPad + header).toBeGreaterThanOrEqual(16 + TARGET + GAP);
+    // A p-0 dialog: the header reaches the edge, and the close sits 4 px in.
+    const closeRight = px(/\[data-slot='dialog-content'\]\.p-0 > \[data-slot='dialog-close'\] \{ top: \d+px; right: (\d+)px; \}/);
+    const flush = px(/\[data-slot='dialog-content'\]\.p-0:has\(> \[data-slot='dialog-close'\]\) \[data-slot='dialog-header'\]:not\(\.sr-only\) \{ padding-right: (\d+)px; \}/);
+    expect(closeRight).toBe(4);
+    expect(flush).toBeGreaterThanOrEqual(closeRight + TARGET + GAP);
+  });
+
   test("a menu's checked row says it is chosen on a computer too", async () => {
     const { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } = await import('../src/components/ui/dropdown-menu');
     const { MenuItems } = await import('../src/components/ui/context-menu');

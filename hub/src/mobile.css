@@ -146,8 +146,11 @@
   [data-slot='dialog-content'].p-0 { padding: 0 0 env(safe-area-inset-bottom); }
   /* Its 44 px close centres on the title's line (16 px down), not 22 px under it. */
   [data-slot='dialog-content'].p-0 > [data-slot='dialog-close'] { top: 2px; right: 4px; }
-  /* Room for the close button in the corner. A question (AlertDialog) has none, so its text spans the sheet. */
-  [data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 36px; }
+  /* Room for the close button in the corner: the heading stops 4 px short of its 44 px target, which takes 16 to 60 px
+     from the edge (20 px of it the sheet's padding), or 4 to 48 px in a p-0 dialog. A question (AlertDialog) has no
+     close, so its text spans the sheet. */
+  [data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 44px; }
+  [data-slot='dialog-content'].p-0:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 52px; }
   [data-slot='dialog-title'] { line-height: 1.4; }
   [data-slot='dialog-content'] form { min-width: 0; }
   [data-slot='dialog-footer'] { margin-inline: -20px; margin-bottom: calc(-20px - env(safe-area-inset-bottom)); padding-bottom: calc(16px + env(safe-area-inset-bottom)); border-radius: 0; bottom: calc(-20px - env(safe-area-inset-bottom)); }
