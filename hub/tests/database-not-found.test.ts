@@ -12,7 +12,11 @@ import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 import type { Perms } from '../src/shell/access';
 import { newId } from '../server/engine/ids';
 
-const answer = vi.hoisted(() => ({ error: null as unknown, values: {} as Record<string, unknown>, asked: [] as string[] }));
+const answer = vi.hoisted(() => ({
+  error: null as unknown,
+  values: {} as Record<string, unknown>,
+  asked: [] as string[],
+}));
 vi.mock('../src/backend/react', async () => {
   const { getFunctionName } = await import('convex/server');
   return {
@@ -160,14 +164,17 @@ const leads = (databaseId: string) => ({
 test.each([
   ['a cut-off row id', () => newId(10111).slice(0, 20)],
   ['a database id in place of the row', () => newId(10110)],
-])('a row link with %s under a live database is the row’s Not found, and the row is never asked for', async (_, rowId) => {
-  const databaseId = newId(10110);
-  answer.values = { 'databases:get': leads(databaseId) };
-  await open(databaseId, rowId());
-  expect(document.body.textContent).toContain('This row does not exist or was deleted');
-  expect(back(`/w/w1/databases/${databaseId}`)).toContain('Go to Leads');
-  expect(answer.asked).not.toContain('databases:row');
-});
+])(
+  'a row link with %s under a live database is the row’s Not found, and the row is never asked for',
+  async (_, rowId) => {
+    const databaseId = newId(10110);
+    answer.values = { 'databases:get': leads(databaseId) };
+    await open(databaseId, rowId());
+    expect(document.body.textContent).toContain('This row does not exist or was deleted');
+    expect(back(`/w/w1/databases/${databaseId}`)).toContain('Go to Leads');
+    expect(answer.asked).not.toContain('databases:row');
+  },
+);
 
 test('a row that was deleted from a live database is Not found, with the way back to the database', async () => {
   const databaseId = newId(10110);

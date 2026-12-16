@@ -130,11 +130,12 @@ function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
   const id = Array.isArray(values) ? values[0] : first?.match(/^atlas:\/\/file\/([a-zA-Z0-9_-]+)$/)?.[1];
   const attachment = useQuery(api.filesAccess.read, id ? { storageId: id as Id<'_storage'> } : 'skip');
   // Only a picture the server sends as one: an SVG or another type is sent as a file to save (server/files.ts).
-  const src = attachment && isImage(attachment.contentType)
-    ? attachment.url
-    : first && /^https?:\/\//.test(first)
-      ? first
-      : undefined;
+  const src =
+    attachment && isImage(attachment.contentType)
+      ? attachment.url
+      : first && /^https?:\/\//.test(first)
+        ? first
+        : undefined;
   return src ? <img src={src} alt="" loading="lazy" className="w-full h-36 object-cover rounded-t-lg" /> : null;
 }
 /** A gallery card: cover, the title, four key properties and the owner. */
