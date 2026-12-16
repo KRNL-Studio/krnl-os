@@ -199,6 +199,15 @@ describe('the sidebar', () => {
       }
       expect(sheet!.textContent).toContain('Theme');
       expect(sheet!.textContent).toContain('Texture');
+      // Each labelled section is a group named by its label, as on a computer.
+      const groups = [...sheet!.querySelectorAll('[role="group"]')].map((g) => ({
+        name: document.getElementById(g.getAttribute('aria-labelledby') ?? '')?.textContent,
+        rows: [...g.querySelectorAll('[role^="menuitem"]')].map((r) => r.textContent?.trim()),
+      }));
+      expect(groups).toEqual([
+        { name: 'Theme', rows: ['System', 'Light', 'Dark'] },
+        { name: 'Texture', rows: ['None', 'Dither', 'Grain'] },
+      ]);
     } finally {
       window.matchMedia = real;
     }
@@ -210,6 +219,28 @@ describe('the sidebar', () => {
     const css = readFileSync(join(__dirname, '../src/mobile.css'), 'utf8');
     expect(css).toMatch(/\.atlas-header \{[^}]*padding: env\(safe-area-inset-top\) 4px 0;/);
     expect(css).toMatch(/\[data-header-actions\] > \[data-slot='segmented'\]:last-child \{ margin-right: 12px; \}/);
+  });
+
+  test("a menu's checked row says it is chosen on a computer too", async () => {
+    const { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } = await import('../src/components/ui/dropdown-menu');
+    const { MenuItems } = await import('../src/components/ui/context-menu');
+    const items = [
+      { id: 'list', label: 'List', checked: true, onSelect: () => {} },
+      { id: 'board', label: 'Board', checked: false, onSelect: () => {} },
+      { separator: true as const },
+      { id: 'copy', label: 'Copy link', onSelect: () => {} },
+    ];
+    await render(h(DropdownMenu, { open: true }, h(DropdownMenuTrigger, null, 'View'), h(DropdownMenuContent, null, h(MenuItems, { items }))));
+    const rows = [...document.querySelectorAll('[data-slot="dropdown-menu-content"] [role^="menuitem"]')].map((r) => [
+      r.textContent?.trim(),
+      r.getAttribute('role'),
+      r.getAttribute('aria-checked'),
+    ]);
+    expect(rows).toEqual([
+      ['List', 'menuitemradio', 'true'],
+      ['Board', 'menuitemradio', 'false'],
+      ['Copy link', 'menuitem', null],
+    ]);
   });
 
   test('a menu sheet opened inside another sheet still dims what is behind it', async () => {
