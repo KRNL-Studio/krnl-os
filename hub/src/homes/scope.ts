@@ -38,10 +38,11 @@ export function forgetHomeData(homeId: string, storage: Storage | null = safeSto
 export function unsentHomeData(
   homeId: string,
   storage: Storage | null = safeStorage(),
-): { boards: number; pages: number } {
-  const boards = new Set<string>();
+): { boards: number; changes: number; pages: number } {
+  let boards = 0;
+  let changes = 0;
   const pages = new Set<string>();
-  if (!storage || homeId === LOCAL_HOME_ID) return { boards: 0, pages: 0 };
+  if (!storage || homeId === LOCAL_HOME_ID) return { boards: 0, changes: 0, pages: 0 };
   try {
     const prefix = prefixOf(homeId);
     for (let i = 0; i < storage.length; i++) {
@@ -50,7 +51,9 @@ export function unsentHomeData(
       const rest = k.slice(prefix.length);
       const board = /^atlas\.canvas\.outbox\.(.+)$/.exec(rest);
       if (board) {
-        if (queued(storage.getItem(k))) boards.add(board[1]);
+        const pending = queued(storage.getItem(k));
+        if (pending) boards++;
+        changes += pending;
         continue;
       }
       // A backup of unsaved typing, or a page's journal of edits not yet sent (behind the person's id, or not).
@@ -60,15 +63,15 @@ export function unsentHomeData(
   } catch {
     /* storage blocked */
   }
-  return { boards: boards.size, pages: pages.size };
+  return { boards, changes, pages: pages.size };
 }
 
-function queued(text: string | null): boolean {
+function queued(text: string | null): number {
   try {
     const value: unknown = JSON.parse(text ?? '[]');
-    return Array.isArray(value) && value.length > 0;
+    return Array.isArray(value) ? value.length : 0;
   } catch {
-    return false;
+    return 0;
   }
 }
 

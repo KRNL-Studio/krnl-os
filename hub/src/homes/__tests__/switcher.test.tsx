@@ -430,7 +430,8 @@ describe('Manage homes', () => {
     registry.setActive(vps.id);
     // Board changes queued for this home, and the Local home's own (#2).
     const queued = homeScopedKey('atlas.canvas.outbox.b1', vps.id);
-    localStorage.setItem(queued, JSON.stringify([{ hid: 'h1', label: 'Move', op: '{}', inv: '{}' }]));
+    const change = { label: 'Move', op: '{}', inv: '{}' };
+    localStorage.setItem(queued, JSON.stringify([{ ...change, hid: 'h1' }, { ...change, hid: 'h2' }]));
     localStorage.setItem('atlas.canvas.outbox.b1', '[]');
     // A board whose queue has emptied holds nothing unsent; two pages hold typing not yet saved on the server.
     localStorage.setItem(homeScopedKey('atlas.canvas.outbox.b2', vps.id), '[]');
@@ -457,7 +458,7 @@ describe('Manage homes', () => {
     // home, and counts what is unsent.
     const said = [...document.querySelectorAll('[data-slot$="description"]')].map((d) => d.textContent ?? '').join(' ');
     expect(said).toMatch(
-      /This (Mac|computer) forgets it, along with unsent changes to 1 board and 2 pages kept only here\. The server and its workspaces stay\./,
+      /This (Mac|computer) forgets the home and any saved token\. It deletes drafts for 2 pages, 2 unsent changes to 1 board and any unfinished exports\. The server and its workspaces stay\./,
     );
     expect(said).not.toContain('this device');
     expect(said).not.toContain('add it again');
@@ -471,12 +472,25 @@ describe('Manage homes', () => {
     expect(localStorage.getItem('atlas.canvas.outbox.b1')).toBe('[]');
   });
 
+  test('a Cloud home has no token of its own and counts only its own changes', () => {
+    const cloud = registry.add({
+      name: 'Studio',
+      hostType: 'cloud',
+      endpointUrl: 'https://studio.example.com',
+      authMode: 'cloud',
+      cloudWorkspace: '12345678-1234-1234-1234-123456789abc',
+    });
+    localStorage.setItem(homeScopedKey('atlas.canvas.outbox.b1', cloud.id), '[{}]');
+    localStorage.setItem(homeScopedKey('atlas.unsaved.d1', 'other'), '{}');
+    expect(removeLine(cloud)).toContain('forgets the home. It deletes 1 unsent change to 1 board and any unfinished exports.');
+  });
+
   test('a home with nothing unsent is still said to take its drafts and unsent changes with it', () => {
     const vps = registry.add({ name: 'Work VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
     // The Local home's own drafts are not the removed home's.
     localStorage.setItem('atlas.unsaved.d1', '{"blocks":[],"savedAt":1}');
     expect(removeLine(vps)).toMatch(
-      /^This (Mac|computer) forgets it, along with any drafts and unsent changes kept here for it\. The server and its workspaces stay\.$/,
+      /^This (Mac|computer) forgets the home and any saved token\. It deletes any drafts, unsent changes and unfinished exports for this home\. The server and its workspaces stay\.$/,
     );
   });
 });
