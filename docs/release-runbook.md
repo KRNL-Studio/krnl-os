@@ -25,9 +25,10 @@ Expect a clean checkout, two prints of `0.1.0` and green required checks for tha
 
 ## 2. Check credentials by name and the hosted site
 
-In the source repository's **Settings → Secrets and variables → Actions → Secrets**, add `KRNL_RELEASES_TOKEN` just before release. Use an owner-provisioned fine-grained token with **Contents: Read and write** for the public releases repository. Record its expiry. The workflows check write access by creating and deleting a draft. The source repo's automatic token has access to the source repo.
+The release secrets live in the GitHub environment `release` ([The release environment](#the-release-environment)). Add `KRNL_RELEASES_TOKEN` there just before release. Use an owner-provisioned fine-grained token with **Contents: Read and write** for the public releases repository. Record its expiry. The workflows check write access by creating and deleting a draft. The source repo's automatic token has access to the source repo.
 
 ```sh
+gh secret list --repo "$source_repo" --env release
 gh secret list --repo "$source_repo"
 gh variable list --repo "$source_repo" --json name --jq '.[].name'
 curl -fsSL https://os.krnl.studio/api/health | jq -e '.ok and .database == "ok" and (.commit | length == 40)'
@@ -37,13 +38,34 @@ node --input-type=module -e 'import { manifestFor } from "./hub/scripts/kit-sign
 curl -fsSL https://os.krnl.studio/agent/kit.json | jq -r .version
 ```
 
-Expect the token name, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Restore or renew any missing or expired item in the owner console. Check that **Enable Device Flow** is still ticked in KRNL OS's OAuth App settings. Keep these build inputs fixed from rehearsal through publication.
+Expect, in the `release` environment, the token name, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, and none of them among the repository's own secrets. Restore or renew any missing or expired item in the owner console. Check that **Enable Device Flow** is still ticked in KRNL OS's OAuth App settings. Keep these build inputs fixed from rehearsal through publication.
 
 The health commit must match the chosen hosted deployment. The kit signature and all file hashes must pass. Compare the two kit versions when deploying the same checkout. The kit version is a content hash and the web version is a Git commit. The GitHub releases and their manifests carry the desktop and krnld version. If the web rollout needs a new deploy, use `npm run deploy` in `hub/` with the owner's approved credentials as described in [Go live](go-live.md), then repeat the checks. If the hosted kit stays on an earlier deploy by design, record its SHA and kit hash.
 
+### The release environment
+
+Every job that names a release secret reads it from the environment `release`: `releases-token`, `sign` and `publish` in both release workflows, and the desktop release's `apple` job. The repository policy fails a workflow in which any job names `TAURI_SIGNING_*`, `APPLE_*` or `KRNL_RELEASES_TOKEN` without `environment: release` (`.github/ci/check-runner-cost.py`). The Linux ones also run only on the `krnl-release` runner, which takes nothing but a release tag's push and a manual run on main ([Linux runners](#linux-runners)).
+
+Set it up once, as the owner. GitHub cannot show a secret's value, so take each from VaultOS. The order keeps every release working at every step:
+
+1. **Settings → Environments → New environment**, named `release`. If a run has already created it, open it instead: a run that names an environment that does not exist creates it, with no protection rules, and its jobs still read the repository's secrets.
+2. Under **Deployment protection rules**, tick **Required reviewers** and add the owner. Leave **Prevent self-review** off, as the owner pushes the tags. Untick **Allow administrators to bypass configured protection rules**. Save.
+3. Under **Deployment branches and tags**, choose **Selected branches and tags**. Add a branch rule `main`, then tag rules `app-v*` and `krnld-v*`. These match the tag ruleset that lets only admins create those tags.
+4. Add each secret to the environment with the value it has today: `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, `KRNL_RELEASES_TOKEN`, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_API_KEY`, `APPLE_API_ISSUER` and `APPLE_API_PRIVATE_KEY`. `gh secret set <name> --repo "$source_repo" --env release` reads the value from standard input. An environment's secret takes precedence over a repository secret of the same name, so while both exist the jobs that name the environment get the environment's, and the values are the same.
+5. Check the release workflows on main name the environment (`grep -c 'environment: release' .github/workflows/krnl-release.yml .github/workflows/krnld-release.yml` gives 4 and 3). Then delete the repository-level copies: `gh secret delete <name> --repo "$source_repo"` for each of the nine. From now on a tag on a commit whose workflows do not name the environment fails at `releases-token`, before anything is built, with "KRNL_RELEASES_TOKEN is missing".
+6. Check: `gh secret list --repo "$source_repo" --env release` lists the nine, and `gh secret list --repo "$source_repo"` lists none of them.
+
+Every job of a tag run that names the environment then waits for the owner's approval under the run's **Review deployments**. A manual rehearsal from main waits too, for the Mac signing job. A rehearsal from any other branch cannot enter the environment, so its Mac signing job does not run and the Mac checks after it are skipped. Rehearse from main.
+
+`FLY_API_TOKEN` follows the same rule in its own environment, `krnl-cloud-core` ([Cloud deploy](cloud-deploy.md), step 8): create it with a required reviewer and only `main` allowed before the secret is added, and never add the token as a repository secret.
+
 ## 3. Rehearse the signed candidate
 
-Open **Actions → Desktop release → Run workflow → main** and **Actions → krnld release → Run workflow → main**. These branch runs build and check the packages. The desktop Mac signing job should sign and notarise when its credentials are present. Publication and release-key signing run on the tag push.
+Open **Actions → Desktop release → Run workflow → main** and **Actions → krnld release → Run workflow → main**. These branch runs build and check the packages. The desktop Mac signing job should sign and notarise when its credentials are present, once the owner approves it under **Review deployments**. Publication and release-key signing run on the tag push.
+
+### Linux runners
+
+The Linux jobs run on guests on one workstation, one job per guest, each from a fresh copy of its Ubuntu image (`.github/ci/runner/`). The host registers each guest with GitHub for that one job only, so nothing a job can read in its guest lets anyone take the next job. Jobs that sign or publish run on their own guest, `krnl-release`, which takes only a release tag's push and a manual run on main, and has no build cache. A build guest building a release tag sets its shared build cache aside first. Installing and rolling back the runner code is in [`.github/ci/runner/README.md`](../.github/ci/runner/README.md).
 
 ### Mac runner
 
@@ -68,6 +90,16 @@ To remove the runner, stop it first and run these commands from the same directo
 ./svc.sh uninstall
 ./config.sh remove --token "$(gh api -X POST repos/KRNL-Studio/krnl-os/actions/runners/remove-token --jq .token)"
 ```
+
+### Mac signing runner
+
+The `apple` job signs with the Developer ID. It runs on `krnl-mac` as the same macOS user as the `mac` build, whose npm and Cargo dependencies run their own code. A process one of them leaves running outlives its job, and could use the signing keychain while `apple` has it unlocked, or read the notarisation key. Separate jobs do not separate them. `.github/ci/test_workflow_scope.py` lists `apple` as the one signing job that shares a runner with a build, and fails if another joins it. The owner closes the gap with a runner of its own for `apple`:
+
+1. Make a second macOS user for signing alone, a **Standard** user (not an administrator), for example `krnl-sign`. Keep the build user's `sudo` behind a password, so a build cannot reach the other user's files. A disposable macOS VM per release is stronger still, and the same steps apply inside it.
+2. Sign in as that user. Install a runner of the same version as `krnl-mac` in `~/actions-runner-sign`, registered with `./config.sh --url https://github.com/KRNL-Studio/krnl-os --token <token> --name krnl-mac-sign --labels krnl-mac-sign`. Get the token with `gh api -X POST repos/KRNL-Studio/krnl-os/actions/runners/registration-token --jq .token`, which lasts an hour.
+3. Copy `.github/ci/runner/job-gate.sh` to `~/actions-runner-sign/hooks/job-gate.sh` and write `release` to `~/actions-runner-sign/hooks/krnl-ci-role`. With that file the gate takes only a release tag's push and a manual run on main. Put `ACTIONS_RUNNER_HOOK_JOB_STARTED=/Users/krnl-sign/actions-runner-sign/hooks/job-gate.sh` in `~/actions-runner-sign/.env`, then `./svc.sh install` and `./svc.sh start`. It runs while that user is signed in.
+4. Check `krnl-mac-sign` is idle under **Settings → Actions → Runners**.
+5. Only then merge a change that moves `apple` to `runs-on: [self-hosted, macOS, ARM64, krnl-mac-sign]`, adds that runner to the Mac rules in `.github/ci/check-runner-cost.py` (a tag or a manual run, with a timeout, and the only Mac runner for `APPLE_*`), and empties `SHARED_SIGNING_RUNNERS` in `.github/ci/test_workflow_scope.py`. Merged earlier, the next release waits for a runner that is not there.
 
 ### Check the rehearsal
 
