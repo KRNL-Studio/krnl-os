@@ -199,7 +199,7 @@ fn phone_like(v: &str) -> bool {
 }
 
 /// TS: hub/shared/databaseCsv.ts phoneName: whether a column's name has the word Phone, Mobile, Tel,
-/// Telephone or WhatsApp. A word ends at the name's ends, at any byte but an ASCII letter (so `Phone2`
+/// Telephone or WhatsApp, or one of them with an s (`Phones`). A word ends at the name's ends, at any byte but an ASCII letter (so `Phone2`
 /// counts), or where a lower-case letter meets a capital (`PhoneNumber`). Only ASCII letters change case: the
 /// TS walks UTF-16 units and this walks bytes, and every non-ASCII unit or byte is a break in both.
 fn phone_name(name: &str) -> bool {
@@ -210,12 +210,16 @@ fn phone_name(name: &str) -> bool {
     let lower_then_capital = |x: Option<u8>, y: Option<u8>| {
         x.is_some_and(|x| x.is_ascii_lowercase()) && y.is_some_and(|y| y.is_ascii_uppercase())
     };
+    let ends_at = |e: usize| !word_byte(at(e)) || lower_then_capital(at(e - 1), at(e));
+    // TS PHONE_WORDS, the same list. A new word must not overlap itself (start with the letters it ends with):
+    // match_indices skips overlapping matches and the TS finds them, so the two would disagree. Nor may it be a word
+    // that names columns of other things: `cell`, `mob` and `contact` stay out. ASCII letters only.
     ["phone", "mobile", "tel", "telephone", "whatsapp"].iter().any(|word| {
         lower.match_indices(word).any(|(start, _)| {
             let end = start + word.len();
             let before = start.checked_sub(1).and_then(at);
             (!word_byte(before) || lower_then_capital(before, at(start)))
-                && (!word_byte(at(end)) || lower_then_capital(at(end - 1), at(end)))
+                && (ends_at(end) || (lower.as_bytes().get(end) == Some(&b's') && ends_at(end + 1)))
         })
     })
 }

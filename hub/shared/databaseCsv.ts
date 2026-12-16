@@ -79,13 +79,17 @@ function phoneShaped(v: string) {
   return v.length <= 30 && /^\+?[0-9(][0-9 ()-]*[0-9]$/.test(v) && digits >= 7 && digits <= 15;
 }
 const phoneLike = (v: string) => phoneShaped(v) && (/[+ ()]/.test(v) || (v.match(/-/g)?.length ?? 0) >= 2);
+// The words that make a column's name a phone name, with database_csv.rs phone_name the same. A new word must not
+// overlap itself (start with the letters it ends with): this side finds overlapping matches and the Rust side does not,
+// so the two would disagree. Nor may it be a word that names columns of other things: `cell`, `mob` and `contact`
+// stay out, as "Cell", "Mob size" and "Contact name" are not phone numbers. ASCII letters only.
 const PHONE_WORDS = ['phone', 'mobile', 'tel', 'telephone', 'whatsapp'];
 const lowerThenCapital = (a: string | undefined, b: string | undefined) =>
   !!a && !!b && /[a-z]/.test(a) && /[A-Z]/.test(b);
 const asciiLetter = (c: string | undefined) => !!c && /[A-Za-z]/.test(c);
 /**
  * Whether a column's name says it holds phone numbers: it has the word Phone, Mobile, Tel, Telephone or
- * WhatsApp, in any case. A word ends at the name's ends, at any character but an ASCII letter (so
+ * WhatsApp, in any case, or one of them with an s (`Phones`, `Mobiles`). A word ends at the name's ends, at any character but an ASCII letter (so
  * `phone_number`, `Mobile no.` and `Phone2` count), or where a lower-case letter meets a capital
  * (`PhoneNumber`, `homePhone`). Inside a word it does not count: `Hotel` and `Telegram` are not phone names.
  * Only ASCII letters change case for the match, as database_csv.rs does it, and any other letter is a break:
@@ -98,8 +102,8 @@ export function phoneName(name: string) {
     for (let at = lower.indexOf(word); at >= 0; at = lower.indexOf(word, at + 1)) {
       const end = at + word.length;
       const starts = !asciiLetter(name[at - 1]) || lowerThenCapital(name[at - 1], name[at]);
-      const ends = !asciiLetter(name[end]) || lowerThenCapital(name[end - 1], name[end]);
-      if (starts && ends) return true;
+      const endsAt = (e: number) => !asciiLetter(name[e]) || lowerThenCapital(name[e - 1], name[e]);
+      if (starts && (endsAt(end) || (lower[end] === 's' && endsAt(end + 1)))) return true;
     }
     return false;
   });
