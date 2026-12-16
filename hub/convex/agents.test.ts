@@ -671,7 +671,7 @@ test('an agent’s name may not start with "-", and one made before that rule ke
   const { t, owner, workspaceId, scout, desktopHost } = await movable();
   for (const name of ['-x', ' --help', '-']) {
     await expect(owner.mutation(api.agents.createAgent, { workspaceId, name, hostId: desktopHost })).rejects.toThrow(
-      'An agent\'s name cannot start with "-"',
+      /An agent's name cannot start with/,
     );
   }
   // A dash inside the name is fine.
