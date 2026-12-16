@@ -326,6 +326,7 @@ const Atlas = {
        written straight back the moment the caret left the card, so undoing while
        still in the sentence you were writing appeared to do nothing at all. */
     pending = null;
+    safePlaces(e.inverse);
     const back = OPS[e.inverse.type](this, e.inverse);
     const redo = { label: e.label, inverse: back, time: Date.now() };
     this.redoStack.push(redo);
@@ -342,6 +343,7 @@ const Atlas = {
     const e = this.redoStack.pop();
     if (!e) return false;
     pending = null;                       // as undo, for the same reason
+    safePlaces(e.inverse);
     const back = OPS[e.inverse.type](this, e.inverse);
     const again = { label: e.label, inverse: back, time: Date.now() };
     this.log.push(again);
@@ -419,6 +421,7 @@ const Atlas = {
       apply: (op) => OPS[op.type](this, op),
       // The inverse of a change that went back on is relative to the board it now sits on.
       reapplied: (item, inverse) => {
+        safePlaces(inverse);
         if (item.hid === RUN_HID) { run.inverse = inverse; run.entry.inverse = inverse; return; }
         const own = this.ownHist.get(item.hid);
         if (own) own.entry.inv = inverse;
@@ -1950,7 +1953,9 @@ async function loadSizes() {
   try {
     const raw = await Store.readSidecar('sizes.json');
     if (!raw) return;
-    for (const [id, v] of Object.entries(JSON.parse(raw))) sizeCache.set(id, v);
+    for (const [id, v] of Object.entries(JSON.parse(raw))) {
+      if (v && typeof v === 'object') sizeCache.set(id, { ...v, w: place(v.w), h: place(v.h) });
+    }
     boardChanged();
   } catch {}
 }

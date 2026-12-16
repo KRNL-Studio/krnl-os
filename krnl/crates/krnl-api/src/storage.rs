@@ -142,7 +142,7 @@ pub fn link_expiry(now: u64) -> u64 {
     (now + DOWNLOAD_TTL_MS).div_ceil(LINK_WINDOW_MS) * LINK_WINDOW_MS
 }
 
-// TS: hub/server/files.ts:23
+// TS: hub/server/files.ts (STORED_FILE_CSP)
 /// The policy every stored file is served with: an opaque origin, and nothing it may load or run. An image
 /// shown in place in an `<img>` is not affected (an image's own policy only governs it as a document).
 pub(crate) const STORED_FILE_CSP: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";

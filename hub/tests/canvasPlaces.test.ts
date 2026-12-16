@@ -168,5 +168,13 @@ describe("a card's measured size, the arrows' points and the canvas's own change
     expect(apply).toContain('safePlaces(op);');
     const own = slice('  appendOwn(entry, holder', 'Store.appendHistory(entry);');
     expect(own).toMatch(/safePlaces\(entry\.op\);\s*safePlaces\(entry\.inv\);/);
+    // Undo and redo apply an inverse read off the board, and a rebase rewrites inverses.
+    expect(slice('  takeBack(e) {', 'const back = OPS[e.inverse.type](this, e.inverse);')).toContain('safePlaces(e.inverse);');
+    expect(slice('  redo() {', 'const back = OPS[e.inverse.type](this, e.inverse);')).toContain('safePlaces(e.inverse);');
+    expect(slice('reapplied: (item, inverse) => {', 'if (item.hid')).toContain('safePlaces(inverse);');
+    // The snapshot is kept to the same bound.
+    const store = readFileSync(resolve(here, '../public/canvas/store-embed.js'), 'utf8');
+    const flush = store.slice(store.indexOf('async flushBoard()'), store.indexOf("Bridge.call('board.save'"));
+    expect(flush).toContain('safePlaces(board);');
   });
 });
