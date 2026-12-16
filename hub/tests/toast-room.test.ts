@@ -5,9 +5,11 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { toast } from 'sonner';
 import { AppToaster } from '../src/shell/AppToaster';
+import { ThemeProvider } from '../src/lib/theme';
 import { TOAST_EDGE, toastBottom, type Box } from '../src/shell/toastRoom';
 
 const box = (top: number, bottom: number, left: number, right: number): Box => ({ top, bottom, left, right });
@@ -65,30 +67,33 @@ describe('AppToaster on a computer', () => {
   });
 
   test('a toast shown over the comment box rises above it, and goes back once the box has gone', async () => {
-    await act(async () => root.render(createElement(AppToaster)));
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
     const composer = document.createElement('div');
     composer.setAttribute('data-toast-clear', '');
     composer.getBoundingClientRect = () => DOMRect.fromRect({ x: 265, y: 788, width: 703, height: 44 });
     document.body.append(composer);
 
-    await act(async () => {
-      toast.success('Branch name copied');
-    });
-    expect(document.querySelector('[data-sonner-toast]')).not.toBeNull();
+    // Sonner adds a toast on its next task, so wait for it to be there.
+    const shown = async (text: string) =>
+      vi.waitFor(async () => {
+        await act(async () => {});
+        expect(document.querySelector('[data-sonner-toast]')?.textContent).toContain(text);
+      });
+    toast.success('Branch name copied');
+    await shown('Branch name copied');
     expect(document.documentElement.style.getPropertyValue('--toast-bottom')).toBe('120px');
     const list = document.querySelector<HTMLElement>('[data-sonner-toaster]');
     expect(list?.style.getPropertyValue('--offset-bottom')).toBe('var(--toast-bottom, 24px)');
 
     composer.remove();
-    await act(async () => {
-      toast('Saved');
-    });
+    toast('Saved');
+    await shown('Saved');
     expect(document.documentElement.style.getPropertyValue('--toast-bottom')).toBe('');
   });
 });
 
 test('the composers that hold a Send or Comment button keep toasts clear', () => {
   for (const file of ['src/chat/Composer.tsx', 'src/databases/RowPage.tsx']) {
-    expect(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')).toContain('data-toast-clear');
+    expect(readFileSync(resolve(import.meta.dirname, '..', file), 'utf8')).toContain('data-toast-clear');
   }
 });

@@ -6,6 +6,7 @@
 import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 vi.mock('../src/backend/react', () => ({
@@ -87,8 +88,8 @@ describe('SentFilesMenu', () => {
 
 test('chat messages and issue comments pass no remove handler to their files', () => {
   for (const file of ['src/chat/ChatView.tsx', 'src/issues/IssueDetail.tsx']) {
-    const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
-    const uses = source.match(/<AttachedFiles[^>]*\/>/gs) ?? [];
+    const source = readFileSync(resolve(import.meta.dirname, '..', file), 'utf8');
+    const uses = source.match(/<AttachedFiles\b[\s\S]*?\/>/g) ?? [];
     expect(uses.length).toBeGreaterThan(0);
     for (const use of uses) expect(use).not.toContain('onRemove');
   }
