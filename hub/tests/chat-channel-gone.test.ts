@@ -134,7 +134,8 @@ test('an archived channel says so, and an owner or admin restores it there, typi
   await chat.server.archive(design);
   // An inbox item about a message in it links here, as every link to the channel does.
   await chat.open(`${chat.base}/${design}`);
-  expect(chat.host.textContent).toContain('This channel is archived');
+  // The page says which channel: on a computer the project's tabs take the header, so the line names it.
+  expect(chat.host.querySelector('[data-slot="archived"]')?.textContent).toContain('#design is archived');
   expect(chat.host.textContent).not.toContain(notFound);
   // The trail names the channel, not "Not found".
   expect(chat.host.querySelector('[data-slot="page-header"]')?.textContent).toContain('design');
@@ -159,7 +160,7 @@ test('a member who cannot restore an archived channel is told who can, and where
   const old = chat.server.addChannel('old-launch');
   chat.server.channels.find((c) => c._id === old)!.archivedAt = chat.server.tick();
   await chat.open(`/w/${chat.server.workspaceId}/chat/${old}`);
-  expect(chat.host.textContent).toContain('This channel is archived');
+  expect(chat.host.querySelector('[data-slot="archived"]')?.textContent).toContain('#old-launch is archived');
   expect(chat.host.textContent).toContain('An owner or admin can restore it in Settings, under Archive.');
   expect(chat.button('Restore')).toBeUndefined();
   expect(chat.button('Go to #general')?.getAttribute('href')).toBe(`/w/${chat.server.workspaceId}/chat/${chat.server.general}`);
@@ -172,5 +173,5 @@ test("an archived channel linked under another project's chat is Not found there
   chat.server.channels.find((c) => c._id === old)!.archivedAt = chat.server.tick();
   await chat.open(`${chat.base}/${old}`);
   expect(chat.host.textContent).toContain(notFound);
-  expect(chat.host.textContent).not.toContain('This channel is archived');
+  expect(chat.host.textContent).not.toContain('is archived');
 });

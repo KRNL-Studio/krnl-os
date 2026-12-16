@@ -162,7 +162,7 @@ function ChannelGone({
           <PageHeader trail={trail(archived.name)} />
           <div data-slot="archived" className="relative flex-1">
             <Empty
-              line="This channel is archived"
+              line={`#${archived.name} is archived`}
               hint={
                 isAdmin(w)
                   ? undefined
