@@ -733,7 +733,7 @@ describe("a local workspace's Sharing tab", () => {
     expect(document.getElementById('home-host')?.textContent).toContain('KRNL Cloud');
   });
 
-  test('while KRNL Cloud does not answer, the dialog it opens is for a server only', async () => {
+  test('KRNL Cloud is asked only once Set up KRNL Cloud is chosen; while it does not answer, a server can be added', async () => {
     native.health.set(CLOUD_DASHBOARD, { ok: false, kind: 'unreachable', message: 'Could not reach the server.' });
     const client = { close: async () => {} } as unknown as ConvexReactClient;
     render(
@@ -742,10 +742,16 @@ describe("a local workspace's Sharing tab", () => {
       </HomesContext.Provider>,
     );
     await settle();
+    const cloudChecks = () =>
+      native.calls.filter((c) => c.command === 'remote_home_probe' && c.args.endpoint === CLOUD_DASHBOARD);
+    expect(cloudChecks()).toHaveLength(0);
     await click(byText('Set up KRNL Cloud', 'button'));
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
-    expect(document.getElementById('home-host')).toBeNull();
-    expect(dialog.textContent).not.toMatch(/KRNL Cloud/);
+    expect(cloudChecks()).toHaveLength(1);
+    expect(document.querySelector('[data-testid="cloud-closed"]')).toBeTruthy();
+    expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
+    await click(document.getElementById('home-host')!);
+    await click(byText('VPS (self-hosted)', '[role="option"]')!);
+    expect(document.querySelector('[data-testid="cloud-closed"]')).toBeNull();
     await type(document.getElementById('home-name'), 'Office');
     await type(document.getElementById('home-url'), 'https://office.example.com');
     await type(document.getElementById('home-token'), TOKEN);
