@@ -53,7 +53,6 @@ vi.mock('../src/export/importer', async (original) => ({
 const { Welcome } = await import('../src/pages/Welcome');
 const { HomesContext } = await import('../src/homes/context');
 const { welcomeHold } = await import('../src/export/importer');
-const { STOP_WAITING_AFTER_MS } = await import('../src/export/ImportCard');
 
 let root: ReturnType<typeof createRoot>;
 let host: HTMLDivElement;
@@ -159,6 +158,29 @@ describe('first run', () => {
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain('That file is not a workspace export.');
   });
 
+  test('leaving during upload lets go of the ticket and a late reply cannot take it back', async () => {
+    let finish: (r: ImportReport) => void = () => {};
+    importWorkspaceExport.mockImplementationOnce(() => new Promise<ImportReport>((resolve) => (finish = resolve)));
+    await render('local');
+    await importIt();
+    expect(welcomeHold.get()).toBe(true);
+    await act(() => root.render(h('div')));
+    await render('local');
+    expect(welcomeHold.get()).toBe(false);
+    expect(text()).toContain('Name your workspace');
+    await act(async () => finish(report));
+    expect(welcomeHold.report()).toBeNull();
+    expect(text()).toContain('Name your workspace');
+  });
+
+  test('Escape closes an idle import', async () => {
+    await render('local');
+    await act(async () => button('Import a workspace export')!.click());
+    await act(async () => document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+    expect(welcomeHold.get()).toBe(false);
+  });
+
   test('Escape does not close the dialog while the import runs', async () => {
     let finish: (r: ImportReport) => void = () => {};
     importWorkspaceExport.mockImplementationOnce(() => new Promise<ImportReport>((resolve) => (finish = resolve)));
@@ -196,12 +218,12 @@ describe('first run', () => {
     await render('local');
     await importIt();
     expect(welcomeHold.get()).toBe(true);
-    await act(async () => vi.advanceTimersByTime(STOP_WAITING_AFTER_MS - 1));
+    await act(async () => vi.advanceTimersByTime(29_999));
     expect(button('Stop waiting')).toBeUndefined();
     await act(async () => vi.advanceTimersByTime(1));
     // It cannot stop the server, so it is not called Cancel, and it says what may still happen.
     expect(button('Cancel')).toBeUndefined();
-    expect(text()).toContain('If you stop waiting, the workspace may still appear when the server finishes.');
+    expect(text()).toContain('The server may finish the import even if you stop waiting. Check your workspaces before trying again.');
     vi.useRealTimers();
     await act(async () => button('Stop waiting')!.click());
     await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());

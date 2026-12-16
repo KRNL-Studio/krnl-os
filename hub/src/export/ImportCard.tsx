@@ -14,7 +14,7 @@ import { importWorkspaceExport, leftOutLabel, summary, welcomeHold, type ImportR
  */
 
 /** How long an import runs before the card offers to stop waiting for it. */
-export const STOP_WAITING_AFTER_MS = 30_000;
+const STOP_WAITING_AFTER_MS = 30_000;
 
 /**
  * `onWelcome`: on the first-run screen, which stays open until the report has been read. There the report is the
@@ -50,6 +50,12 @@ export function ImportCard({
     const timer = setTimeout(() => setSlow(true), STOP_WAITING_AFTER_MS);
     return () => clearTimeout(timer);
   }, [busy]);
+
+  // Leaving Welcome gives up only this pending request. A landed report belongs to Welcome.
+  useEffect(() => () => {
+    waiting.current++;
+    if (ticket.current) welcomeHold.releasePending(ticket.current);
+  }, []);
 
   const run = async (file: File) => {
     const mine = ++waiting.current;
@@ -103,7 +109,7 @@ export function ImportCard({
           {slow && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <p className="text-xs text-subtle-foreground">
-                If you stop waiting, the workspace may still appear when the server finishes.
+                The server may finish the import even if you stop waiting. Check your workspaces before trying again.
               </p>
               <Button type="button" size="sm" variant="ghost" onClick={stopWaiting}>
                 Stop waiting

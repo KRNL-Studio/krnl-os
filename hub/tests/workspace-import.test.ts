@@ -138,6 +138,7 @@ class FakeXhr {
   };
   onload: (() => void) | null = null;
   onerror: (() => void) | null = null;
+  onabort: (() => void) | null = null;
   constructor() {
     FakeXhr.last = this;
   }
@@ -189,6 +190,14 @@ describe('importWorkspaceExport with progress', () => {
     ]);
     // Nothing went through fetch as well.
     expect(sent).toHaveLength(0);
+  });
+
+  test('an aborted upload rejects and says to check before trying again', async () => {
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const pending = importWorkspaceExport(zip(), token, () => {});
+    const xhr = await opened();
+    xhr.onabort!();
+    await expect(pending).rejects.toThrow('Check your workspaces before trying again');
   });
 
   test('a refusal and a lost connection read as they do without progress', async () => {

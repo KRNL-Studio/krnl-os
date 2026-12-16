@@ -43,6 +43,9 @@ export const welcomeHold = {
     tell();
     return held.ticket;
   },
+  releasePending: (ticket: number) => {
+    if (held?.ticket === ticket && !held.report) welcomeHold.release(ticket);
+  },
   /** Letting go of the screen forgets what landed too. With a ticket, only that import's hold is let go: an import
    *  given up on (Stop waiting) that fails later does not let go of a newer one. */
   release: (ticket?: number) => {
@@ -122,7 +125,8 @@ function postWithProgress(path: string, headers: Record<string, string>, file: F
       const empty = [204, 205, 304].includes(xhr.status) || !xhr.responseText;
       resolve(new Response(empty ? null : xhr.responseText, { status: xhr.status }));
     };
-    xhr.onerror = () => reject(new Error(NO_ANSWER));
+    xhr.onerror = xhr.ontimeout = () => reject(new Error(NO_ANSWER));
+    xhr.onabort = () => reject(new Error('The upload stopped. Check your workspaces before trying again.'));
     xhr.send(file);
   });
 }
