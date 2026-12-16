@@ -29,9 +29,13 @@ test('shortAgo counts minutes, hours and days, then gives the date', () => {
   expect(shortAgo(now - 2 * 86_400_000, now)).toBe('2d');
   expect(shortAgo(Date.UTC(2026, 11, 3, 12) - 6 * 86_400_000, now)).toMatch(/^\d{1,2} Nov$/);
   expect(shortAgo(Date.UTC(2025, 5, 1, 12), now)).toMatch(/2025$/);
+  // Three letters for every month, whatever the browser's ICU (en-GB writes "Sept" on current ones).
+  const late = new Date(2026, 11, 20, 12).getTime();
+  expect(shortAgo(new Date(2026, 8, 3, 12).getTime(), late)).toBe('3 Sep');
+  expect(shortAgo(new Date(2025, 8, 3, 12).getTime(), late)).toBe('3 Sep 2025');
 });
 
-test('when writes a 24-hour clock and the day first, whatever the browser's locale', () => {
+test("when writes a 24-hour clock and the day first, whatever the browser's locale", () => {
   const now = new Date(2026, 11, 5, 9, 0).getTime();
   expect(when(new Date(2026, 11, 5, 14, 5).getTime(), now)).toBe('14:05');
   expect(when(new Date(2026, 11, 8, 9, 0).getTime(), now)).toBe('Tue, 09:00');

@@ -52,7 +52,7 @@ export function shortAgo(at: number, now = Date.now()): string {
   const d = Math.floor(h / 24);
   if (d < 7) return `${d}d`;
   const sameYear = new Date(at).getFullYear() === new Date(now).getFullYear();
-  return new Intl.DateTimeFormat('en-GB', sameYear ? { day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short', year: 'numeric' }).format(at);
+  return format(at, sameYear ? 'd MMM' : 'd MMM yyyy');
 }
 
 /** The greeting for the hour of the day where the person is. */
