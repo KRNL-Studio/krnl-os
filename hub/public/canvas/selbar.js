@@ -160,9 +160,44 @@ const Selbar = (() => {
     return x0 === Infinity ? null : { left: x0, top: y0, right: x1, bottom: y1 };
   }
 
+  /* The top of the bars at the foot of the window (the tool bar and the view bar) over the columns from x0 to x1:
+     what is drawn lower is under them. */
+  function footTop(x0, x1) {
+    let top = innerHeight;
+    for (const id of ['tools', 'status']) {
+      const el = document.getElementById(id);
+      const b = el && el.getClientRects().length ? el.getBoundingClientRect() : null;
+      if (b && b.width && b.left < x1 && x0 < b.right) top = Math.min(top, b.top);
+    }
+    return top;
+  }
+
+  /* The row that adds a part hangs below a selected card. Where it would be under the bars at the foot of the
+     window, it goes above the card instead, when there is room there: that row is how a part is added, so it is
+     never left where it cannot be pressed. Returns the row when it is above the card, for this bar to clear. */
+  function placeAdder(s) {
+    // While the board moves under it the row stays where it was: it is placed again once the board stops.
+    if (moving) return null;
+    const id = s?.cards?.length === 1 ? s.cards[0].id : null;
+    const adder = id ? cardElement(id)?.querySelector(':scope > .adder') : null;
+    const r = adder?.getBoundingClientRect();
+    let up = false;
+    if (r && r.height) {
+      const card = adder.parentElement.getBoundingClientRect();
+      const gap = 8 * camera.z;
+      up = card.bottom + gap + r.height > footTop(r.left, r.right) - 8 && card.top - gap - r.height >= 8;
+    }
+    const was = adderUp;
+    adderUp = up ? id : null;
+    if (was && was !== adderUp) cardElement(was)?.querySelector(':scope > .adder')?.classList.remove('up');
+    if (up) adder.classList.add('up');
+    return up ? adder : null;
+  }
+
   function place() {
     queued = 0;
     const s = subject();
+    const above = placeAdder(s);
     const r = s && !moving ? rectOf(s) : null;
     const left = railInset() + 8;
     const right = innerWidth - (sidebarHidden() ? 8 : document.getElementById('side').offsetWidth + 8);
@@ -171,11 +206,12 @@ const Selbar = (() => {
       return;
     }
     const w = bar.offsetWidth, h = bar.offsetHeight, gap = 10;
-    let top = r.top - h - gap;
+    // Over the card, and over the row that adds a part when that is above it.
+    let top = Math.min(r.top, above ? above.getBoundingClientRect().top : r.top) - h - gap;
     if (top < 8) {
       // No room above: go below, clear of the "add a part" row a selected card shows.
       // Read off the page, so it is as tall as the zoom makes it.
-      const adder = s.cards?.length === 1 ? mountedEls.get(s.cards[0].id)?.querySelector(':scope > .adder') : null;
+      const adder = s.cards?.length === 1 ? cardElement(s.cards[0].id)?.querySelector(':scope > .adder') : null;
       const below = Math.max(r.bottom, adder ? adder.getBoundingClientRect().bottom : r.bottom);
       top = Math.min(below + gap, innerHeight - h - 8);
     }

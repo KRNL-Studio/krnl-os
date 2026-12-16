@@ -25,12 +25,13 @@ describe('element ids on the canvas', () => {
   });
 
   test('every lookup by element id names one of the page\u2019s own elements', () => {
-    // These three read a fixed list of the page's own ids; findEl is only called with a literal.
+    // These four read a fixed list of the page's own ids; findEl is only called with a literal.
     expect(where((line) => /getElementById\((?!'[\w-]+'\))/.test(line))).toEqual([
       "app.js:" + (app.split('\n').findIndex((l) => l.includes("for (const id of ['talk', 'people'])")) + 1) +
         ": for (const id of ['talk', 'people']) unzoomed(document.getElementById(id));",
       "app.js:" + (app.split('\n').findIndex((l) => l.startsWith('const findEl =')) + 1) + ': const findEl = id => document.getElementById(id);',
       expect.stringMatching(/^dock\.js:\d+: const node = document\.getElementById\(id\);$/),
+      expect.stringMatching(/^selbar\.js:\d+: const el = document\.getElementById\(id\);$/),
     ]);
     expect(where((line) => /findEl\((?!'[\w-]+'\))/.test(line) && !line.includes('const findEl ='))).toEqual([]);
     expect(where((line) => /querySelector(All)?\(`#\$\{/.test(line))).toEqual([]);

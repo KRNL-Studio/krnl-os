@@ -210,8 +210,9 @@ const HIDDEN_OK = [
   '[data-field-frame] :is(input, textarea):focus-visible',
   // A pointer user sees no ring at all; the keyboard brings it back (index.css).
   ":root[data-input-modality='pointer'] :focus-visible",
-  // The board's shape menu is a menu: its highlighted item is the fill, as Menu's are (spec 3.10).
+  // The board's shape and More menus are menus: the highlighted item is the fill, as Menu's are (spec 3.10).
   '#shapeMenu button:focus-visible',
+  '#moreMenu button:focus-visible',
 ];
 
 describe('CSS focus states use the one outline', () => {

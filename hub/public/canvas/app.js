@@ -1980,7 +1980,7 @@ function cardHTML(c, nested = false, placed = !nested) {
 
   const selected = Atlas.sel.cardId === c.id;
   const kids = c.children.length ? `<div class="kids">${c.children.map(k => cardMarkup(k, true)).join('')}</div>` : '';
-  const adder = `<div class="adder">
+  const adder = `<div class="adder${adderUp === c.id ? ' up' : ''}">
       <button data-add="text">+ Text</button>
       <button data-add="title">+ Title</button>
       <button data-add="headline">+ Headline</button>
@@ -2033,6 +2033,9 @@ const mountedEls = new Map();  // cardId -> element
 /* A card's element is found by its data-c attribute inside #viewport. No element on the board takes its id
    from the board, so the page's own element ids (#hint, #side) and named globals (window.READONLY) are
    always the page's. */
+/* The card whose row that adds a part is drawn above it, clear of the bars at the foot of the window
+   (Selbar.place decides), so a card drawn again keeps it there. */
+let adderUp = null;
 const cardElement = id => document.querySelector(`#viewport [data-c="${CSS.escape(String(id))}"]`);
 let pinned = new Set();   // cards that must stay mounted regardless of the camera
 
@@ -4589,12 +4592,14 @@ function newCardPlace(w) {
   return { x, y: clearY(x, y) };
 }
 
-/* The tool bar's Shape button opens a short menu of shapes above it (KOB-104). Arrow keys move through it,
-   Enter or a click adds one, and Esc or a click elsewhere closes it. */
-function openShapeMenu() {
-  const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
+/* Two buttons of the tool bar open a short menu above them: Shape, a menu of shapes (KOB-104), and More, the
+   tools a phone's tool bar has no room for. Arrow keys move through it, Enter or a click adds one, and Esc or a
+   click elsewhere closes it. */
+const shapeMenuParts = () => [document.getElementById('shapeBtn'), document.getElementById('shapeMenu')];
+const moreMenuParts = () => [document.getElementById('moreBtn'), document.getElementById('moreMenu')];
+function openToolMenu([btn, menu]) {
   if (!btn || !menu || window.READONLY) return;
-  if (!menu.hidden) { closeShapeMenu(); return; }
+  if (!menu.hidden) { closeToolMenu([btn, menu]); return; }
   const r = btn.getBoundingClientRect();
   menu.hidden = false;
   // The bar runs along the bottom, so the menu opens above its button.
@@ -4603,32 +4608,36 @@ function openShapeMenu() {
   btn.setAttribute('aria-expanded', 'true');
   menu.querySelector('[role="menuitem"]')?.focus();
 }
-function closeShapeMenu(refocus = true) {
-  const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
+function closeToolMenu([btn, menu], refocus = true) {
   if (!menu || menu.hidden) return;
   menu.hidden = true;
   btn?.setAttribute('aria-expanded', 'false');
   if (refocus) btn?.focus();
 }
-function wireShapeMenu() {
-  const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
+function wireToolMenu(parts, pick) {
+  const [btn, menu] = parts;
   if (!btn || !menu) return;
-  btn.onclick = () => openShapeMenu();
-  menu.querySelectorAll('[data-shape-add]').forEach(b => b.onclick = () => {
-    closeShapeMenu(false);
-    MENU.addShape(b.dataset.shapeAdd);
+  btn.onclick = () => openToolMenu(parts);
+  menu.querySelectorAll('[role="menuitem"]').forEach(b => b.onclick = () => {
+    closeToolMenu(parts, false);
+    pick(b);
   });
   menu.addEventListener('keydown', (e) => {
     const items = [...menu.querySelectorAll('[role="menuitem"]')];
     const at = items.indexOf(document.activeElement);
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeShapeMenu(); }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeToolMenu(parts); }
     else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); items[(at + 1) % items.length].focus(); }
     else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); items[(at - 1 + items.length) % items.length].focus(); }
-    else if (e.key === 'Tab') closeShapeMenu(false);
+    else if (e.key === 'Tab') closeToolMenu(parts, false);
   });
   addEventListener('pointerdown', (e) => {
-    if (!menu.hidden && !menu.contains(e.target) && !btn.contains(e.target)) closeShapeMenu(false);
+    if (!menu.hidden && !menu.contains(e.target) && !btn.contains(e.target)) closeToolMenu(parts, false);
   }, true);
+}
+const openShapeMenu = () => openToolMenu(shapeMenuParts());
+function wireToolMenus() {
+  wireToolMenu(shapeMenuParts(), b => MENU.addShape(b.dataset.shapeAdd));
+  wireToolMenu(moreMenuParts(), b => MENU.add(b.dataset.moreAdd));
 }
 
 /** A card holding one empty line, ready to be written in. */
@@ -6316,7 +6325,7 @@ async function boot() {
   document.getElementById('keysHead').onclick = () => showKeys();
   document.getElementById('keysBtn').onclick = () => showKeys();
   document.querySelectorAll('#tools [data-tool]').forEach((b) => { b.onclick = () => MENU.add(b.dataset.tool); });
-  wireShapeMenu();
+  wireToolMenus();
   wireFind();
   labelShortcuts();
 
