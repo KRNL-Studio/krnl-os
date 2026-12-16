@@ -9,8 +9,8 @@ import { PageSection } from '@/shell/PageHeader';
 import { useLocality } from '@/shell/locality';
 import { useWorkspace, type WorkspaceData } from '@/shell/workspace';
 
-/** How long after joining the welcome still shows, so people who joined long ago never meet it. */
-export const JOINER_WINDOW_MS = 7 * 24 * 60 * 60_000;
+/** How long after joining the welcome still shows, so people who joined before it shipped never meet it. */
+export const JOINER_WINDOW_MS = 48 * 60 * 60_000;
 /** Joining this long after the workspace was made means someone else made it: its owner's own row is made with it. */
 const MADE_WITH_IT_MS = 60_000;
 /** The projects shown by name; the sidebar lists the rest. */
@@ -39,30 +39,34 @@ export function isNewJoiner(w: WorkspaceData, now: number): boolean {
   const joined = w.me._creationTime;
   const made = w.workspace._creationTime;
   if (typeof joined !== 'number' || typeof made !== 'number') return false;
-  return w.me.kind === 'human' && joined - made > MADE_WITH_IT_MS && now - joined < JOINER_WINDOW_MS;
+  // Whoever made it, by the account that made it, where both backends say (they do today).
+  const maker = w.workspace.createdBy !== undefined && w.workspace.createdBy === w.me.userId;
+  return w.me.kind === 'human' && !maker && joined - made > MADE_WITH_IT_MS && now - joined < JOINER_WINDOW_MS;
 }
 
 /**
  * The first visit of someone who joined with a code (QH-15): the workspace's name, a few of its projects and its
  * #general, in the Get started card's shape (spec 7: three 32 px rows in one card, no orange). It shows on their
- * first visit to the Inbox: once they dismiss it or leave (a row's link counts), it does not come back. Never in a
- * local workspace, which nobody joins, nor for whoever made the workspace, nor when it has no projects yet (Get
- * started covers that).
+ * first visit to the Inbox and stays for that visit: once they dismiss it, leave or reload, it does not come back.
+ * Never in a local workspace, which nobody joins, nor for whoever made the workspace, nor when it has no projects
+ * yet (Get started covers that).
  */
 export function WelcomeJoiner({ now = Date.now() }: { now?: number }) {
   const w = useWorkspace();
   const local = useLocality() === 'local';
-  const [gone, setGone] = useState(() => seen(w.me._id));
-  const shown = !local && !gone && w.projects.length > 0 && isNewJoiner(w, now);
   const memberId = w.me._id;
+  // Seen is read for the member this is now: the Inbox can stay mounted while the workspace changes under it. The
+  // visit that first shows it keeps it, so it is read once per member.
+  const [first, setFirst] = useState<{ memberId: string; seen: boolean } | null>(null);
+  const known = first?.memberId === memberId ? first : { memberId, seen: seen(memberId) };
+  if (known !== first) setFirst(known);
+  const shown = !local && !known.seen && w.projects.length > 0 && isNewJoiner(w, now);
+  // Marked as soon as it shows, so a reload or a closed tab does not bring it back; this visit keeps it.
   useEffect(() => {
-    if (shown) return () => markSeen(memberId);
+    if (shown) markSeen(memberId);
   }, [shown, memberId]);
   if (!shown) return null;
-  const done = () => {
-    markSeen(memberId);
-    setGone(true);
-  };
+  const done = () => setFirst({ memberId, seen: true });
   const base = `/w/${w.workspace._id}`;
   const general = w.channels.find((c) => !c.projectId);
   const projects = w.projects.slice(0, SHOWN);

@@ -46,7 +46,7 @@ export function useOptionalQuery<Args extends Record<string, unknown>, T>(
   if (!state) return { status: 'loading' };
   if (state.error) {
     if (!isMissingFunction(state.error)) return { status: 'error', error: state.error };
-    rememberMissing(client, name);
+    rememberMissing(client, name, state.error);
     return { status: 'missing' };
   }
   return state.loaded ? { status: 'ok', value: state.value as T } : { status: 'loading' };

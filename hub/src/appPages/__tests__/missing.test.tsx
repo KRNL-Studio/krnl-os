@@ -4,17 +4,35 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 /* A backend that has no App Pages, as the legacy hosted one: every question is a function it lacks. Each client
-   counts what it was asked, so a test can see a page ask again or not. */
+   counts what it was asked, so a test can see a page ask again or not. As the real client, it keeps its last answer
+   to each question (one Error object) until a fresh one comes, and a fresh one comes after each ask. `next` is the
+   backend's next answer: the same "not here", or, once the core has taken over, the value it now has. */
+type Answer = { value: unknown; error: Error | null; loaded: boolean };
 function legacy() {
   const asked: string[] = [];
-  return {
+  const last = new Map<string, Answer>();
+  const notHere = (name: string): Answer => ({
+    value: undefined,
+    error: new Error(`Could not find public function for '${name}'`),
+    loaded: true,
+  });
+  const backend = {
     asked,
-    subscribe: (name: string) => {
+    next: notHere as (name: string) => Answer,
+    subscribe: (name: string, _args: unknown, changed: () => void) => {
       asked.push(name);
+      queueMicrotask(() => {
+        last.set(name, backend.next(name));
+        changed();
+      });
       return () => {};
     },
-    current: (name: string) => ({ value: undefined, error: new Error(`Could not find public function for '${name}'`), loaded: true }),
+    current: (name: string) => {
+      if (!last.has(name)) last.set(name, backend.next(name));
+      return last.get(name)!;
+    },
   };
+  return backend;
 }
 let client = legacy();
 vi.mock('convex/react', () => ({ useConvex: () => client }));
@@ -25,7 +43,11 @@ const { forgetMissing, RECHECK_MS } = await import('../missing');
 function Page() {
   const available = useAppPagesAvailable('w1');
   const pages = useAppPages('w1');
-  return <p>{available ? 'apps' : 'no apps'} {pages.length}</p>;
+  return (
+    <p>
+      {available ? 'apps' : 'no apps'} {pages.length}
+    </p>
+  );
 }
 
 let root: Root;
@@ -45,6 +67,12 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+/** A visit that does not check what the page shows: for answers other than "not here". */
+async function visit2() {
+  await act(async () => root.render(<Page />));
+  await act(async () => root.render(null));
+}
 
 /** Opens the page, then leaves it, as moving from one page to the next does. */
 async function visit() {
@@ -85,6 +113,39 @@ describe('a backend without App Pages is asked once, not on every page', () => {
     await visit();
     window.dispatchEvent(new Event('online'));
     await visit();
+    expect(client.asked).toHaveLength(4);
+  });
+
+  test('a tab waking after a while hidden asks again; a glance away does not', async () => {
+    await visit();
+    const hide = async (ms: number) => {
+      Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      vi.setSystemTime(Date.now() + ms);
+      Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    await hide(5_000);
+    await visit();
+    expect(client.asked).toHaveLength(2);
+    await hide(60_000);
+    await visit();
+    expect(client.asked).toHaveLength(4);
+  });
+
+  test('once the core has taken over, the old answer the client still holds does not hide App Pages again', async () => {
+    await visit();
+    // The core now answers; the client still holds the old "not here" until its fresh answer comes.
+    client.next = () => ({ value: [], error: null, loaded: true });
+    window.dispatchEvent(new Event('online'));
+    await act(async () => root.render(<Page />));
+    expect(host.textContent).toBe('apps 0');
+  });
+
+  test('an error that is not a missing function is never remembered', async () => {
+    client.next = () => ({ value: undefined, error: new Error('Server Error'), loaded: true });
+    await visit2();
+    await visit2();
     expect(client.asked).toHaveLength(4);
   });
 });

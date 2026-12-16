@@ -22,12 +22,15 @@ const MADE = Date.UTC(2026, 10, 2, 9, 0);
 const JOINED = Date.UTC(2026, 11, 14, 10, 30);
 const NOW = JOINED + 60 * 60_000;
 
-function workspace(over: { joined?: number; role?: string; projects?: number } = {}): WorkspaceData {
+function workspace(
+  over: { joined?: number; role?: string; projects?: number; id?: string; maker?: string } = {},
+): WorkspaceData {
   const names = ['Website relaunch', 'Mobile', 'Launch', 'Billing'];
   return {
-    workspace: { _id: 'w1', _creationTime: MADE, name: 'Northwind', color: '#888888' },
+    workspace: { _id: 'w1', _creationTime: MADE, name: 'Northwind', color: '#888888', createdBy: over.maker ?? 'u1' },
     me: {
-      _id: 'm7',
+      _id: over.id ?? 'm7',
+      userId: 'u7',
       _creationTime: over.joined ?? JOINED,
       kind: 'human',
       role: over.role ?? 'member',
@@ -114,4 +117,16 @@ test('whoever made the workspace, a local workspace, an old member and an empty 
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   expect(await show(workspace({ joined: NOW - JOINER_WINDOW_MS - 1 }))).toBe('');
   expect(await show(workspace({ projects: 0 }))).toBe('');
+});
+
+test('the account that made the workspace gets none, however late its member row is', async () => {
+  expect(await show(workspace({ maker: 'u7' }))).toBe('');
+});
+
+test('a dismissal holds when the Inbox stays mounted while the workspace changes under it', async () => {
+  await show(workspace());
+  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Dismiss"]')!.click());
+  // Another workspace, where this person is a different member and new too.
+  expect(await show(workspace({ id: 'm8' }))).toContain('Welcome to Northwind');
+  expect(await show(workspace())).toBe('');
 });
