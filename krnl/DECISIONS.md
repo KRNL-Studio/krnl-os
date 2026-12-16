@@ -19,8 +19,9 @@ place it runs; the core also runs as KRNL Cloud workspaces and the pilot, where 
 so the person's login, is shared with other workspaces and must not be deleted from one of them. The same
 goes for os.krnl.studio if decision D1 moves other workspaces to cores of their own on the same WorkOS
 environment, so `fly.prod.toml` ships with the switch off and the runbook (step 1.4) leaves it to the owner.
-Every WorkOS login the account signs in as is deleted, not only its own `tokenIdentifier`:
-`krnl-serve auth rebind --also` can give a person a second.
+Every WorkOS login bound to the account as a sign-in is deleted: `krnl-serve auth rebind --also` can give a
+person a second. The user row's own `tokenIdentifier` is not read, as `main` reads it: on the core a row's
+`tokenIdentifier` never chooses who signs in, so it does not choose whose login goes.
 
 Like `main`, the core does nothing about other apps that share the WorkOS environment: their sign-in goes
 too. The runbook asks the owner to check that before the cutover. A hosted core still cannot schedule an

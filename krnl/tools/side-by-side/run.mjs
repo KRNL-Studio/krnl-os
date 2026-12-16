@@ -385,7 +385,13 @@ console.log(`\n${same} of ${total} calls answered the same, as ${[PERSON, ...[..
 if (jobWaits) console.log(`Waited for scheduled jobs ${jobWaits} times: today's backend's for ${longestJobWait.ts} ms at most, the core's for ${longestJobWait.rust} ms.`);
 // A job today's backend's server lost or was slow to claim: a GitHub annotation, and in the report, so it is seen.
 const tsJobsRun = waits?.lost() ?? 0;
-if (tsJobsRun) console.log(`::warning::Ran ${tsJobsRun} of today's backend's jobs through its own runner: its server made no progress on them (jobs/wait.mjs).`);
+const tsJobNames = waits?.lostNames() ?? [];
+if (tsJobsRun) {
+  const line = `Handed ${tsJobsRun} of today's backend's jobs to its own runner (${[...new Set(tsJobNames)].join(', ')}): its server made no progress on them (jobs/wait.mjs).`;
+  console.log(`::warning::${line}`);
+  // The run's summary page too: an annotation on a run that passed is easy to miss.
+  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `**Jobs today's backend's server lost:** ${line}\n`);
+}
 if (envelopeOrder) console.log(`The envelope's keys came in another order in ${envelopeOrder} calls (rpc.rs writes them sorted).`);
 if (tablesDiffer.size) {
   console.log(`Live-update tables differed in ${[...tablesDiffer.values()].reduce((a, b) => a + b, 0)} calls:`);
@@ -394,6 +400,6 @@ if (tablesDiffer.size) {
 const OUT = arg('--out');
 if (OUT) {
   const byModule = Object.fromEntries([...modules].sort(([a], [b]) => a.localeCompare(b)));
-  fs.writeFileSync(OUT, JSON.stringify({ person: PERSON, scripts: scripts.map(([s]) => s), same, total, modules: byModule, envelopeOrder, tsJobsRun, report }, null, 1));
+  fs.writeFileSync(OUT, JSON.stringify({ person: PERSON, scripts: scripts.map(([s]) => s), same, total, modules: byModule, envelopeOrder, tsJobsRun, tsJobNames, report }, null, 1));
 }
 process.exit(same === total ? 0 : 1);
