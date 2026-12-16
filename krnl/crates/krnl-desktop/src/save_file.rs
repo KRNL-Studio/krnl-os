@@ -42,11 +42,14 @@ pub const NOT_READ: &str = "The file could not be read. Try again.";
 pub const NOT_WRITTEN: &str = "The file could not be saved in your Downloads folder.";
 pub const NO_SPACE: &str = "There is not enough space in your Downloads folder to save the file.";
 pub const NOT_ALLOWED: &str = "KRNL OS is not allowed to save in your Downloads folder. Check its permissions.";
+/// A disk that holds no file this big, such as a FAT32 drive's 4 GB, whatever space it has.
+pub const TOO_BIG_FOR_DISK: &str = "This file is too big for the disk your Downloads folder is on.";
 
 /// What to tell the person when writing in the Downloads folder failed with `error`.
 pub fn write_error(error: &io::Error) -> &'static str {
     match error.kind() {
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded | io::ErrorKind::FileTooLarge => NO_SPACE,
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => NO_SPACE,
+        io::ErrorKind::FileTooLarge => TOO_BIG_FOR_DISK,
         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => NOT_ALLOWED,
         _ => NOT_WRITTEN,
     }
@@ -250,6 +253,38 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// How long a staging file goes untouched before a later start of the app takes it for one left behind.
+/// Another copy of the app (another profile) may be saving into the same folder, so only an old one goes.
+pub const STALE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A name `Staging::create` makes, and nothing else: `.krnl-`, 16 hex digits, `.download`.
+pub fn is_staging(name: &str) -> bool {
+    name.strip_prefix(".krnl-")
+        .and_then(|rest| rest.strip_suffix(".download"))
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Remove the staging files a crash or a forced quit left in `folder`: ours by name, untouched for `STALE`
+/// by `now`. A save the page makes can be 4 GB (page_file.rs), so one left behind matters.
+pub fn sweep_staging(folder: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_staging) {
+            continue;
+        }
+        // Never through a link, and only a plain file.
+        let Ok(meta) = entry.path().symlink_metadata() else { continue };
+        let stale = meta.modified().ok().and_then(|at| now.duration_since(at).ok()).is_some_and(|age| age >= STALE);
+        if meta.is_file() && stale {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => tracing::info!("removed a staging file left in the Downloads folder"),
+                Err(error) => tracing::debug!(%error, "could not remove an old staging file"),
+            }
+        }
     }
 }
 

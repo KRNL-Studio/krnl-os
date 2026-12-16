@@ -305,3 +305,42 @@ fn the_downloads_folder_is_the_system_setting_or_home_downloads_on_linux() {
     assert_eq!(downloads_folder(Some(dir.join("gone")), None), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_staging_file_a_crash_left_goes_at_a_later_start_and_nothing_else_does() {
+    let dir = folder("sweep");
+    // One the app left: made as a save makes it, then never dropped, as when the app is killed.
+    let (left, file) = Staging::create(&dir).unwrap();
+    drop(file);
+    let left = std::mem::ManuallyDrop::new(left);
+    let name = left.0.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(is_staging(&name), "{name}");
+    // Files that only look like it are the person's.
+    for theirs in [".krnl-notours.download", ".krnl-0123456789abcdeg.download", "report.download", "a.zip"] {
+        assert!(!is_staging(theirs), "{theirs}");
+        std::fs::write(dir.join(theirs), b"theirs").unwrap();
+    }
+    let at = std::fs::metadata(&left.0).unwrap().modified().unwrap();
+    // Not yet old: another copy of the app may still be writing it.
+    sweep_staging(&dir, at + STALE - Duration::from_secs(60));
+    assert!(left.0.exists());
+    sweep_staging(&dir, at + STALE);
+    assert!(!left.0.exists());
+    assert_eq!(names(&dir), [".krnl-0123456789abcdeg.download", ".krnl-notours.download", "a.zip", "report.download"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_sweep_never_follows_a_link_named_like_a_staging_file() {
+    let dir = folder("sweep-link");
+    let outside = folder("sweep-outside");
+    std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+    let link = dir.join(".krnl-0123456789abcdef.download");
+    std::os::unix::fs::symlink(outside.join("keep.txt"), &link).unwrap();
+    sweep_staging(&dir, std::time::SystemTime::now() + STALE * 400);
+    assert!(link.symlink_metadata().is_ok(), "the link stays");
+    assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}

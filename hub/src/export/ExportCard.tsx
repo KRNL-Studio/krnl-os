@@ -82,7 +82,11 @@ export function ExportRow({ target, title, description, action }: { target: Targ
       <SettingsRow
         title={title}
         description={
-          view.download.ok ? (
+          view.saving || !view.download ? (
+            <span aria-live="polite" className="break-all">
+              Saving {view.name}, {size(view.size)}
+            </span>
+          ) : view.download.ok ? (
             <span aria-live="polite" className="break-all">
               {view.download.text}, {size(view.size)}
             </span>
@@ -110,10 +114,10 @@ export function ExportRow({ target, title, description, action }: { target: Targ
           ) : undefined
         }
       >
-        <Button variant="ghost" size="sm" onClick={() => reset(key)}>
+        <Button variant="ghost" size="sm" disabled={view.saving} onClick={() => reset(key)}>
           Done
         </Button>
-        <Button variant="secondary" size="sm" onClick={() => void saveAgain(key)}>
+        <Button variant="secondary" size="sm" disabled={view.saving} onClick={() => void saveAgain(key)}>
           <Download aria-hidden /> Download again
         </Button>
       </SettingsRow>
