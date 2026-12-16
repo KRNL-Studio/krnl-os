@@ -6,6 +6,8 @@ import {
   elapsed,
   glyphOf,
   kitState,
+  olderLine,
+  olderQuestions,
   questionText,
   questionWhere,
   runSections,
@@ -173,10 +175,34 @@ describe('the questions that wait on you', () => {
     expect(questionText(q('@Verify Owner ?'), ['Verify Owner'])).toBe('Scout mentioned you in Launch');
   });
 
+  test('a leading @ that is not a whole handle is part of what was said, and stays', () => {
+    // A package name, not a person: the fallback took "@types/react" as a handle and the row read
+    // "19 breaks the build: pin to 18?".
+    expect(questionText(q('@types/react 19 breaks the build: pin to 18?'), ['Verify Owner'])).toBe('@types/react 19 breaks the build: pin to 18?');
+    expect(questionText(q('@2pm, or later?'), [])).toBe('@2pm, or later?');
+    expect(questionText(q('@scope/pkg'), [])).toBe('@scope/pkg');
+    // A whole handle that names nobody here, with its device and session, still goes.
+    expect(questionText(q('@claude-code@old-mac.local#7f3a is it done?'), [])).toBe('is it done?');
+    expect(questionText(q('@Zoë can you?'), [])).toBe('can you?');
+  });
+
+  test('a name followed by punctuation still ends there, and a name the sentence uses keeps its words', () => {
+    // A member named "Verify Owner", then an apostrophe: the name is part of the question, so only the @ goes.
+    // Before, the name did not match and "@Verify" went as an unknown handle: "Owner's call: which venue?".
+    expect(questionText(q("@Verify Owner's call: which venue?"), ['Verify Owner', 'Scout'])).toBe("Verify Owner's call: which venue?");
+    expect(questionText(q('@Verify Owner\u2019s call: which venue?'), ['Verify Owner'])).toBe('Verify Owner\u2019s call: which venue?');
+    expect(questionText(q('@Verify Owner. Which venue?'), ['Verify Owner'])).toBe('Which venue?');
+    expect(questionText(q('@Verify Owner! Which venue?'), ['Verify Owner'])).toBe('Which venue?');
+    expect(questionText(q('(@Verify Owner) which venue?'), ['Verify Owner'])).toBe('(@Verify Owner) which venue?');
+  });
+
   test('where a question was asked comes from its notice, a project or a channel', () => {
     expect(questionWhere(q('x'))).toBe('Launch');
     expect(questionWhere({ n: { kind: 'question', title: 'Scout mentioned you in #general', preview: 'x' } })).toBe('#general');
     expect(questionWhere({ n: { kind: 'question', title: 'Scout asked you', preview: 'x' } })).toBeUndefined();
+    // A question put to a channel rather than to you by name: the notice says "asked a question in".
+    expect(questionWhere({ n: { kind: 'question', title: 'Scout asked a question in #general', preview: 'x' } })).toBe('#general');
+    expect(questionWhere({ n: { kind: 'question', title: 'Scout asked a question in Launch', preview: 'x' } })).toBe('Launch');
   });
 
   test('a question with no words of its own keeps the notice title', () => {
@@ -187,6 +213,13 @@ describe('the questions that wait on you', () => {
   test('only open questions that have not moved to Older wait, as the orange Inbox count reads them', () => {
     const items = [q('a'), q('b', { older: true }), { n: { kind: 'mention', title: 'm', preview: 'x' } }, q('c', { older: false })];
     expect(waitingQuestions(items).map((i) => i.n.preview)).toEqual(['a', 'c']);
+  });
+
+  test('the older questions are counted apart, and the line that names them says one or many', () => {
+    const items = [q('a'), q('b', { older: true }), { n: { kind: 'mention', title: 'm', preview: 'x' }, older: true }, q('c', { older: true })];
+    expect(olderQuestions(items).map((i) => i.n.preview)).toEqual(['b', 'c']);
+    expect(olderLine(1)).toBe('1 older question in Inbox');
+    expect(olderLine(3)).toBe('3 older questions in Inbox');
   });
 });
 

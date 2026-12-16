@@ -140,25 +140,58 @@ type Waiting = { n: { kind: string; preview?: string | null; title: string }; ol
  */
 export const waitingQuestions = <T extends Waiting>(items: T[]): T[] => items.filter((i) => i.n.kind === 'question' && !i.older);
 
+/** The questions that have waited a week with nothing happening: the Inbox lists them under Older, and nothing
+ *  else counts them as waiting. */
+export const olderQuestions = <T extends Waiting>(items: T[]): T[] => items.filter((i) => i.n.kind === 'question' && !!i.older);
+
+/** The quiet line under "Waiting on you" that says where the older questions went. */
+export const olderLine = (n: number) => `${n} older ${n === 1 ? 'question' : 'questions'} in Inbox`;
+
+/** A letter, digit, underscore or hyphen: what a handle is made of. Anything else ends a name. */
+const NAME_CHAR = /[\p{L}\p{N}_-]/u;
+/** An agent's session after its name ("@claude-code@rog#7f3a"), as chat writes it (convex/messages.ts). */
+const SESSION = /^#[a-z0-9]{4,40}(?![\p{L}\p{N}_-])/iu;
+/** A handle that names nobody here: name characters, maybe a device after an "@" and a session after a "#", then a
+ *  space or the end. Anything else ("@types/react", "@2pm,") is part of what was said, and stays. */
+const UNKNOWN = /^@[\p{L}\p{N}_-]+(?:@[\p{L}\p{N}_.-]*[\p{L}\p{N}_-])?(?:#[a-z0-9]{4,40})?(?=\s|$)/iu;
+
 /**
  * What an agent asked, in its own words. A question's preview is the message as written, so it opens with whoever it
  * was put to ("@Verify Owner Which venue?"): those leading names go, longest first so a name with a space in it is
- * taken whole. A name counts only when a space, punctuation or the end follows it, so "@Bea_bot" is not "@Bea". A
- * leading "@" that names nobody here now (someone renamed or removed, a session) goes as one word. Names later in
- * the question stay. With no words left, the notice's own title stands in.
+ * taken whole. A name ends at anything that is not a letter, digit, "_" or "-", so "@Bea_bot" is not "@Bea" and
+ * "@Bea, can you" is. A name that the sentence goes on to use ("@Verify Owner's call: which venue?") is part of the
+ * question: only its "@" goes. A leading "@" that names nobody here now (someone renamed or removed, a session) goes
+ * only when it is a whole handle followed by a space or the end; "@types/react 19 breaks the build" is kept as it is.
+ * Names later in the question stay. With no words left, the notice's own title stands in.
  */
 export function questionText(item: Waiting, names: string[]): string {
   const known = [...new Set(names)].filter(Boolean).sort((a, b) => b.length - a.length);
-  const ends = (c: string) => c === '' || /[\s,.:;!?]/.test(c);
   let text = (item.n.preview ?? '').trim();
   while (text.startsWith('@')) {
-    const name = known.find((k) => text.slice(1, k.length + 1).toLowerCase() === k.toLowerCase() && ends(text.charAt(k.length + 1)));
-    text = text.slice(name ? name.length + 1 : /^@\S*/.exec(text)![0].length).replace(/^[\s,:;]+/, '');
+    const name = known.find((k) => text.slice(1, k.length + 1).toLowerCase() === k.toLowerCase() && !NAME_CHAR.test(text.charAt(k.length + 1)));
+    if (name) {
+      const rest = text.slice(name.length + 1);
+      // "@Verify Owner's call": the name belongs to the sentence.
+      if (/^['’]\p{L}/u.test(rest)) {
+        text = text.slice(1);
+        break;
+      }
+      text = rest.replace(SESSION, '');
+    } else {
+      const handle = UNKNOWN.exec(text);
+      if (!handle) break;
+      text = text.slice(handle[0].length);
+    }
+    text = text.replace(/^[\s,.:;!?]+/, '');
   }
   return /[\p{L}\p{N}]/u.test(text) ? text : item.n.title;
 }
 
-/** Where a question was asked, as the server names it in the notice ("… mentioned you in Launch", "… in #general"). */
+/**
+ * Where a question was asked, as the server names it in the notice: "Scout mentioned you in Launch" when it was put
+ * to you by name, "Scout asked a question in #general" when it was put to the channel (convex/messages.ts, and the
+ * core's chat.rs).
+ */
 export function questionWhere(item: Waiting): string | undefined {
-  return / mentioned you in (.+)$/.exec(item.n.title)?.[1];
+  return / (?:mentioned you|asked a question) in (.+)$/.exec(item.n.title)?.[1];
 }
