@@ -35,6 +35,7 @@ use tauri::webview::{DownloadEvent, PageLoadEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod connectors;
+mod focus;
 mod local_runner;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -516,6 +517,7 @@ async fn serve_moving(maker: Maker, mut app: Arc<App>, listener: tokio::net::Tcp
         // The database and its lock go with the last hold on the core. A request or task still holding it
         // is waited for, and so is the lock, rather than failing the app while it lets go.
         let token = app.token.clone();
+        maker.handle.state::<focus::Focus>().detach();
         drop(app);
         let store = match reopen_when_free(&maker).await {
             Ok(store) => store,
@@ -525,6 +527,7 @@ async fn serve_moving(maker: Maker, mut app: Arc<App>, listener: tokio::net::Tcp
             }
         };
         app = Arc::new(maker.app(store, Some(&token)));
+        tell_focus(&maker.handle, &app);
         listener = match krnl_api::bind(port).await {
             Ok(l) => Some(l),
             Err(error) => {
@@ -648,6 +651,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         started,
     };
     let app = Arc::new(maker.app(store, None));
+    tell_focus(&handle, &app);
     if let Err(error) = remote_homes::install(&handle, &profile, &origin, &app.token, &db) {
         tracing::warn!(%error, "could not enable remote homes");
     }
@@ -683,6 +687,12 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     Ok(())
 }
 
+/// The core hears which windows are in front from now on, for its GitHub poller (src/focus.rs).
+fn tell_focus(handle: &tauri::AppHandle, app: &Arc<App>) {
+    let sink: Arc<dyn focus::Sink> = app.clone();
+    handle.state::<focus::Focus>().attach(&sink);
+}
+
 /// Stops the connectors sidecar before the app exits, so it is never left running on its own.
 fn stop_connectors(handle: &tauri::AppHandle) {
     let (Some(host), Some(core)) = (handle.try_state::<Arc<connectors::Host>>(), handle.try_state::<Core>()) else {
@@ -706,6 +716,7 @@ fn main() -> Result<()> {
     let app = shell
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        .manage(focus::Focus::default())
         .invoke_handler(tauri::generate_handler![
             remote_homes::remote_home_save,
             remote_homes::remote_home_redeem,
@@ -742,19 +753,13 @@ fn main() -> Result<()> {
         ])
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Destroyed => {
-                if let Some(app) = window.app_handle().try_state::<Arc<App>>() {
-                    app.github_window_focus(window.label(), false);
-                }
+                window.state::<focus::Focus>().changed(window.label(), false);
                 remote_homes::page_gone(window.app_handle(), window.label());
                 page_file::page_gone(window.app_handle(), window.label());
             }
-            // The GitHub poller pauses while no window of the app has been in front for long. Each window says
-            // so for itself, so the order the system sends focus and blur in does not matter.
-            tauri::WindowEvent::Focused(focused) => {
-                if let Some(app) = window.app_handle().try_state::<Arc<App>>() {
-                    app.github_window_focus(window.label(), *focused);
-                }
-            }
+            // The GitHub poller slows down while no window of the app has been in front for long (src/focus.rs).
+            // Each window says so for itself, so the order the system sends focus and blur in does not matter.
+            tauri::WindowEvent::Focused(focused) => window.state::<focus::Focus>().changed(window.label(), *focused),
             _ => {}
         })
         .setup(move |tauri_app| {

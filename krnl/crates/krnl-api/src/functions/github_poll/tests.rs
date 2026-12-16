@@ -872,6 +872,38 @@ fn the_app_is_in_the_background_only_when_no_window_has_focus() {
 }
 
 #[test]
+fn in_the_background_it_checks_every_half_hour_and_catches_up_when_a_window_is_back() {
+    let f = Fixture::desktop("background-slow");
+    let p = &f.device().poll;
+    let t0 = now_ms();
+    p.focus("main-0", true, t0);
+    f.sweep(t0);
+    p.focus("main-0", false, t0 + MINUTES);
+    f.asked();
+    // Just gone to the background: the usual pace for a while.
+    f.sweep(t0 + 5.0 * MINUTES);
+    assert!(!f.asked().is_empty(), "it slowed down too soon");
+    // No window in front for long: nothing until half an hour after the last check, whatever is due.
+    assert_eq!(f.sweep(t0 + 12.0 * MINUTES), t0 + 35.0 * MINUTES);
+    assert!(f.asked().is_empty());
+    assert_eq!(f.sweep(t0 + 34.0 * MINUTES), t0 + 35.0 * MINUTES);
+    assert!(f.asked().is_empty());
+    // It never stops for good: every half hour it reads what GitHub has, and says when it looks next.
+    let next = f.sweep(t0 + 35.0 * MINUTES);
+    assert!(!f.asked().is_empty(), "the background check did not run");
+    assert_eq!(next, t0 + 65.0 * MINUTES);
+    f.sweep(t0 + 40.0 * MINUTES);
+    assert!(f.asked().is_empty());
+    assert_eq!(p.status(&f.ctx(), &f.project, t0 + 40.0 * MINUTES).unwrap()["pause"]["reason"], "background");
+    // A window back in front: everything is due at once, and the usual pace is back.
+    p.focus("main-1", true, t0 + 41.0 * MINUTES);
+    let next = f.sweep(t0 + 41.0 * MINUTES);
+    assert!(!f.asked().is_empty(), "it did not catch up");
+    assert!(next < t0 + 41.0 * MINUTES + BACKGROUND_EVERY, "{}", (next - t0) / MINUTES);
+    assert!(p.status(&f.ctx(), &f.project, t0 + 41.0 * MINUTES).unwrap()["pause"].is_null());
+}
+
+#[test]
 fn two_pull_requests_updated_in_the_same_second_are_both_read() {
     let f = Fixture::desktop("same-second");
     let t0 = (now_ms() / SECOND).floor() * SECOND;

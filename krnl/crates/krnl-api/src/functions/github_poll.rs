@@ -12,7 +12,8 @@
 //!
 //! It is polite: every list is asked for with the ETag GitHub last gave (a 304 costs no rate limit), a quiet
 //! repository is asked less often, a rate limit or `Retry-After` pauses it, GitHub not answering backs it
-//! off, and after the window has been in the background for a while it stops until the window is back.
+//! off, and once no window has been in front for a while it slows to one check every half hour, never stopping,
+//! so nothing piles up past what a check reads, and catches up at once when a window is back.
 //!
 //! What it remembers between polls (ETags, the pull requests and releases it has seen, the default
 //! branch's head) is kept per repository in the store's `meta` table, which never leaves this device.
@@ -53,8 +54,10 @@ const MINUTE: f64 = 60.0 * SECOND;
 const EVERY: f64 = 2.0 * MINUTE;
 /// The longest a quiet repository waits.
 const QUIET_MOST: f64 = 16.0 * MINUTE;
-/// How long the window may be in the background before polling stops until it is back.
+/// How long the window may be in the background before polling slows down until it is back.
 const BACKGROUND_PAUSE: f64 = 10.0 * MINUTE;
+/// In the background, the least time between two checks.
+const BACKGROUND_EVERY: f64 = 30.0 * MINUTE;
 /// After a refusal of the sign-in, or a repository GitHub will not show: how long until the next try.
 const LATER: f64 = 15.0 * MINUTE;
 /// The longest GitHub not answering backs off for.
@@ -114,6 +117,8 @@ struct Runtime {
     /// The windows that say they have focus. Each says so for itself, in whatever order the system sends it.
     focused: HashSet<String>,
     paused: Option<(Pause, f64)>,
+    /// When a sweep last went past its pauses to look at the repositories.
+    swept_at: Option<f64>,
     offline_failures: u32,
     /// When each repository (`Target::key`) is next due.
     next: HashMap<String, f64>,
@@ -146,6 +151,9 @@ impl Poller {
     /// A window (`label`) gained or lost focus, or closed. The app is in the background only when no window has
     /// focus, so "B focused" arriving before "A blurred" does not count as one. Back from a long absence, every
     /// repository is due at once.
+    ///
+    /// The desktop shell says so for each of its windows (krnl-desktop src/focus.rs). With no window in front
+    /// for `BACKGROUND_PAUSE`, a sweep runs at most every `BACKGROUND_EVERY` instead of stopping.
     pub(crate) fn focus(&self, label: &str, focused: bool, now: f64) {
         let mut rt = self.runtime();
         if focused {
@@ -331,14 +339,16 @@ pub(crate) fn sweep(app: &App, now: f64) -> f64 {
     let poll = &device.poll;
     {
         let mut rt = poll.runtime();
-        if rt.background(now) {
-            return now + 60.0 * MINUTE;
-        }
         match rt.paused {
             Some((_, until)) if until > now => return until,
             Some(_) => rt.paused = None,
             None => {}
         }
+        // Nobody is looking: a check every half hour keeps what GitHub has from piling up past what one reads.
+        if let Some(at) = rt.swept_at.filter(|&at| rt.background(now) && now - at < BACKGROUND_EVERY) {
+            return at + BACKGROUND_EVERY;
+        }
+        rt.swept_at = Some(now);
     }
     let ctx = ActionCtx::new(app, Some(&app.identity));
     let connected = match targets(&ctx) {
@@ -375,7 +385,12 @@ pub(crate) fn sweep(app: &App, now: f64) -> f64 {
     // The first repository due, connected or read for strays. With none, look again for new connections.
     let due = connected.iter().map(|t| rt.next.get(&t.key).copied().unwrap_or(now));
     let strays = rt.next.iter().filter(|(k, _)| k.starts_with("stray:")).map(|(_, &at)| at);
-    due.chain(strays).reduce(f64::min).unwrap_or(now + EVERY)
+    let next = due.chain(strays).reduce(f64::min).unwrap_or(now + EVERY);
+    if rt.background(now) {
+        next.max(now + BACKGROUND_EVERY)
+    } else {
+        next
+    }
 }
 
 /// Notes how a poll went. Answers whether the sweep goes on to the next repository.
