@@ -730,7 +730,9 @@ describe("a local workspace's Sharing tab", () => {
     await settle();
     const card = document.querySelector<HTMLElement>('[data-slot="sharing-card"]')!;
     expect(card.querySelector('h2')?.textContent).toMatch(/^Just you, on this (Mac|computer)$/);
-    expect(card.textContent).toContain('nothing in it moves over');
+    expect(card.textContent).toContain('nothing in this one moves over');
+    // General offers to move this home to a server, so Sharing does not say it can never move.
+    expect(card.textContent).toContain('move this home to your own server in General');
     expect(card.textContent).not.toMatch(/Invite|Members|Sign out|room/);
     await click(byText('Set up KRNL Cloud', 'button'));
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;

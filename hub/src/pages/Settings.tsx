@@ -204,8 +204,9 @@ function TabNotFound({ line, base }: { line: string; base: string }) {
 
 /**
  * A local workspace's Sharing tab (spec 4.2): it is one person's, on this computer, so there is no one to invite.
- * The way to work with others is a KRNL Cloud home, with a workspace of its own: nothing here moves over, so the
- * copy never says it does.
+ * The way to work with others is a KRNL Cloud home, with a workspace of its own: nothing here moves into KRNL Cloud
+ * (its core has no move routes yet, `moveTargets`), so the copy never says it does. Moving the whole home to a
+ * server of one's own does work, from General, so the card says where.
  */
 export function Sharing() {
   const homes = useHomeChoices();
@@ -216,7 +217,8 @@ export function Sharing() {
         <h2 className="type-section">Just you, on {where}</h2>
         <p className="mt-1 text-sm text-muted-foreground">
           This workspace lives on {where} and only you can open it. To work with other people, add a KRNL Cloud home and
-          make a workspace there. This one stays here, and nothing in it moves over.
+          make a workspace there; nothing in this one moves over. To bring this one along, move this home to your own
+          server in General.
         </p>
         {homes?.cloud && (
           <div className="mt-4 flex items-center gap-2">
