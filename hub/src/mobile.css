@@ -97,6 +97,9 @@
   .atlas-header h1 { min-width: 0; }
   .atlas-header [data-slot='sidebar-trigger'], [data-mobile-only] { display: inline-flex; }
   [data-header-actions] { gap: 0; padding-right: 0; }
+  /* The header's buttons carry a 4 px transparent edge; a segmented control has none and sat 4 px from the screen's
+     edge (the Inbox's Open and Done), so it keeps the page's 16 px. */
+  [data-header-actions] > [data-slot='segmented']:last-child { margin-right: 12px; }
   /* A 44px target with a 36px face: the transparent border takes the difference, and the fill stops at the padding box.
      The face keeps the control radius (spec 2.6). */
   [data-header-actions] [data-slot='button'], .touch-face { border: 4px solid transparent; box-shadow: none; padding-inline: 8px; border-radius: calc(var(--radius-md) + 4px); }

@@ -192,6 +192,14 @@ describe('the sidebar', () => {
     }
   });
 
+  test("on a phone a segmented control at the header's end keeps the page's 16 px from the screen's edge", () => {
+    // The header keeps 4 px and its buttons a 4 px transparent edge; a segmented control (the Inbox's Open and
+    // Done) has no such edge and sat 4 px from the screen's edge.
+    const css = readFileSync(join(__dirname, '../src/mobile.css'), 'utf8');
+    expect(css).toMatch(/\.atlas-header \{[^}]*padding: env\(safe-area-inset-top\) 4px 0;/);
+    expect(css).toMatch(/\[data-header-actions\] > \[data-slot='segmented'\]:last-child \{ margin-right: 12px; \}/);
+  });
+
   test('the account menu has one left edge: the theme and texture choices start where the icon rows start', async () => {
     await sidebar('hosted');
     await open('Maya Chen: account and settings');
