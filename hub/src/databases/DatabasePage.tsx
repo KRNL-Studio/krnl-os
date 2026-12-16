@@ -15,9 +15,8 @@ import { SegmentedControl } from '@/components/ui/segmented';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
-import { NotFound } from '@/shell/NotFound';
-import { errorCode } from '@/shell/PanelBoundary';
 import { isIdOf } from '@/lib/ids';
+import { MissingDatabase, useFoundQuery } from './missing';
 import { useWorkspace, type WorkspaceData } from '@/shell/workspace';
 import type { Crumb } from '@/components/ui/breadcrumb';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -185,37 +184,9 @@ function DatabaseLoading() {
   );
 }
 
-/**
- * The database, or null when there is none to open. Both backends answer a database that was deleted, or never
- * was, with a not_found error: that is the Not found page (spec 3.18), as for issues, docs and boards, and not a
- * failure. Any other error still reaches the page's boundary. useQuery calls all its hooks before it throws, so
- * catching its error keeps the hooks in the same order on every render.
- */
-function useOpenDatabase(databaseId: Id<'databases'>) {
-  try {
-    return useQuery(api.databases.open, { databaseId }) as DatabaseData | undefined;
-  } catch (error) {
-    if (errorCode(error) === 'not_found') return null;
-    throw error;
-  }
-}
-
-/** Not found under the Knowledge trail it would have had. */
-function MissingDatabase() {
-  const { projectId } = useParams();
-  const w = useWorkspace();
-  const knowledge = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/docs`;
-  return (
-    <div className="flex min-h-(--shell-h) flex-col">
-      <NotFound
-        kind="record"
-        noun="database"
-        parent={[...(projectId ? [homeCrumb(w, projectId)] : []), { label: 'Knowledge', to: knowledge }]}
-        back={{ label: 'Go to Knowledge', href: knowledge }}
-      />
-    </div>
-  );
-}
+/** The database, or null when there is none to open: Not found, not the error panel. */
+const useOpenDatabase = (databaseId: Id<'databases'>) =>
+  useFoundQuery(api.databases.open, { databaseId }) as DatabaseData | null | undefined;
 
 function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDelete: (leaveTo: string) => void }) {
   const data = useOpenDatabase(databaseId);

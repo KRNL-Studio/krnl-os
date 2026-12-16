@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
-// A link to a database that was deleted, or never was, shows Not found as issues, docs and boards do (spec 3.18).
-// Both backends answer databases:open for it with a not_found error, which used to reach the page's error panel.
+// A link to a database that was deleted, or never was, shows Not found (spec 3.18). Both backends answer
+// databases:open and databases:get for it with a not_found error, which used to reach the page's error panel.
+// A row's page is the same: a row of a deleted database, a cut-off row link and a deleted row each showed a panel
+// of their own ("Try again", which always failed; "Go to Inbox"; "Row unavailable").
 import { act, Component, createElement, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -10,19 +12,24 @@ import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 import type { Perms } from '../src/shell/access';
 import { newId } from '../server/engine/ids';
 
-const answer = vi.hoisted(() => ({ error: null as unknown }));
-vi.mock('../src/backend/react', () => ({
-  useQuery: () => {
-    if (answer.error) throw answer.error;
-    return undefined;
-  },
-  useMutation: () => vi.fn(),
-  useAction: () => vi.fn(),
-  useConvex: () => ({ query: vi.fn(), retryFailed: vi.fn() }),
-}));
+const answer = vi.hoisted(() => ({ error: null as unknown, values: {} as Record<string, unknown> }));
+vi.mock('../src/backend/react', async () => {
+  const { getFunctionName } = await import('convex/server');
+  return {
+    useQuery: (query: Parameters<typeof getFunctionName>[0], args: unknown) => {
+      if (answer.error) throw answer.error;
+      return args === 'skip' ? undefined : answer.values[getFunctionName(query)];
+    },
+    useMutation: () => vi.fn(),
+    useAction: () => vi.fn(),
+    useConvex: () => ({ query: vi.fn(), retryFailed: vi.fn() }),
+  };
+});
 vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
+vi.mock('../src/auth', () => ({ useAuth: () => ({ getAccessToken: vi.fn() }) }));
 
 const { DatabasePage } = await import('../src/databases/DatabasePage');
+const { RowPage } = await import('../src/databases/RowPage');
 
 const FULL: Perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
 const workspace = {
@@ -52,6 +59,7 @@ let host: HTMLDivElement;
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   answer.error = null;
+  answer.values = {};
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
 });
@@ -63,12 +71,12 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function open(databaseId: string) {
+async function open(databaseId: string, rowId?: string) {
   await act(async () =>
     root.render(
       createElement(
         MemoryRouter,
-        { initialEntries: [`/w/w1/databases/${databaseId}`] },
+        { initialEntries: [`/w/w1/databases/${databaseId}${rowId === undefined ? '' : `/rows/${rowId}`}`] },
         createElement(
           WorkspaceContext,
           { value: workspace },
@@ -81,6 +89,10 @@ async function open(databaseId: string) {
               createElement(Route, {
                 path: '/w/:workspaceId/databases/:databaseId',
                 element: createElement(DatabasePage),
+              }),
+              createElement(Route, {
+                path: '/w/:workspaceId/databases/:databaseId/rows/:rowId',
+                element: createElement(RowPage),
               }),
             ),
           ),
@@ -109,4 +121,43 @@ test('any other failure still reaches the error boundary', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   await open(newId(10110));
   expect(document.body.textContent).toBe('caught forbidden');
+});
+
+const back = (href: string) => [...document.querySelectorAll(`a[href="${href}"]`)].map((a) => a.textContent);
+
+test('a row of a database the backend does not have is Not found, not an error with Try again', async () => {
+  answer.error = new ConvexError({ code: 'not_found', message: 'No such database' });
+  await open(newId(10110), newId(10111));
+  expect(document.body.textContent).toContain('This database does not exist or was deleted');
+  expect(document.body.textContent).not.toContain('Try again');
+  expect(back('/w/w1/docs')).toContain('Go to Knowledge');
+});
+
+test.each([
+  ['a cut-off row id', () => [newId(10110), newId(10111).slice(0, 20)]],
+  ['a database id in place of the row', () => [newId(10110), newId(10110)]],
+  ['a row id in place of the database', () => [newId(10111), newId(10111)]],
+])('a row link with %s is Not found without a call', async (_, ids) => {
+  answer.error = new Error('the page should not ask');
+  const [databaseId, rowId] = ids();
+  await open(databaseId, rowId);
+  expect(document.body.textContent).toContain('This database does not exist or was deleted');
+  expect(document.body.textContent).not.toContain('Go to Inbox');
+});
+
+test('a row that was deleted from a live database is Not found, with the way back to the database', async () => {
+  const databaseId = newId(10110);
+  answer.values = {
+    'databases:get': {
+      database: { _id: databaseId, workspaceId: 'w1', name: 'Leads', properties: [{ id: 'title', name: 'Name', type: 'title' }] },
+      views: [],
+      canEdit: true,
+      canComment: true,
+    },
+    'databases:row': null,
+  };
+  await open(databaseId, newId(10111));
+  expect(document.body.textContent).toContain('This row does not exist or was deleted');
+  expect(document.body.textContent).not.toContain('Row unavailable');
+  expect(back(`/w/w1/databases/${databaseId}`)).toContain('Go to Leads');
 });

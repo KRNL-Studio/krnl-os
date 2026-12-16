@@ -653,6 +653,8 @@ rises above a box marked `data-toast-clear` (a composer, a dialog's or sheet's f
   shape before calling (`lib/ids.ts looksLikeId`: 32 characters of Convex base32, which krnl's `new_id` also
   emits); a bad shape renders Not found without a call. (2) A `null` result renders Not found. (3) An error
   whose message contains `ArgumentValidationError` (krnl says so; legacy dev does) renders Not found.
+  Databases add one rule: both backends answer a database that is deleted or unknown with the error code
+  `not_found`, not `null`, so on a database or row page that code renders Not found (`databases/missing.tsx`).
   (4) Anything else goes to the error panel. krnl gains side-by-side cases for an unknown and a malformed id.
 - **Error panel** (`PanelBoundary`): header stays; line "This page could not load", a 12 mono text-3 line with
   the short code if any, ghost "Try again" and "Copy details". Raw "Server Error" never shows. Offline: "You
