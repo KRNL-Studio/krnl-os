@@ -622,8 +622,9 @@
   .db-timeline .db-timeline-phone { position: absolute; inset: 0; display: block !important; min-width: 44px; padding: 0 8px; }
   /* clip, not hidden: hidden makes the button the scroller its sticky name keeps to. */
   .db-timeline .db-timeline-phone { text-align: left; white-space: nowrap; overflow: clip; text-overflow: ellipsis; }
-  /* A row is no taller than the chip here, so the chip drops its frame. */
-  .db-timeline-edge-chip { border-color: transparent; background: var(--background); }
+  /* A row is only a touch target tall here, so the chip drops its frame and keeps off the row's hairlines. */
+  .db-timeline-edge-chip { height: var(--h-32); min-height: 0; box-shadow: none; background: var(--background); }
+  .db-timeline-edge-chip::after { content: ''; position: absolute; inset: -6px 0; } /* a 44 px target in a 32 px face */
 }
 
 /* A linked view inside a document: one edge, the name and the view tabs leading its view bar. */
