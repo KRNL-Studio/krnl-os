@@ -32,6 +32,8 @@ on:
     paths:
       - '.github/workflows/krnl-release.yml'
       - '.github/actions/release-transfer/**'
+      - 'krnl/tools/osslsigncode-install.sh'
+      - 'krnl/tools/windows-check-signed.sh'
       - 'krnl/tools/windows-sign.sh'
       - 'krnl/tools/windows-release-test.sh'
       - 'hub/vite.desktop.config.ts'
@@ -827,8 +829,8 @@ jobs:
   # tag's release and a rehearsal once the repository variable KRNL_WINDOWS_RELEASE is `true`, set when
   # the code signing certificate is in place (docs/release-runbook.md). Until then no Windows job runs
   # and a release holds what it always has. The build and the open check run on GitHub's hosted
-  # Windows (windows-2025, billed by the minute; the owner has to approve that before the variable is
-  # set, AGENTS.md); the installer is made and signed on Linux, as is everything else that can be.
+  # Windows (windows-2025, which AGENTS.md asks the owner to approve before the variable is set); the
+  # installer is made and signed on Linux, as is everything else that can be.
   # Windows never holds Linux and the Mac back: sign and publish wait for windows-result, but run
   # whatever it and the Windows jobs above it did, and take the installer only when all of them passed.
   windows-gate:
@@ -913,14 +915,15 @@ jobs:
         if: always()
         run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue target, ../hub/dist-desktop
 
-  # The installer, packed and signed on a fresh Linux runner for the reason the apple job is apart: the
-  # certificate's key could sign anything as KRNL Studio, so it never reaches a job where the app's
-  # build scripts run. Nothing of the app is compiled here, only osslsigncode, from its pinned and
-  # checked source (krnl/tools/osslsigncode-install.sh). Tauri's bundler, pinned and installed
-  # without install scripts, packs the build's program with the UI and the connectors (it makes Windows
-  # installers on Linux too), and calls krnl/tools/windows-sign.sh on each program as it packs it: the
-  # app, NSIS's plugins, the uninstaller and the installer itself. The NSIS plugin it downloads is
-  # checked against a hash built into the pinned bundler. The key stays in its hardware (an HSM,
+  # The installer, packed and signed on a fresh Linux runner: the certificate's key could sign
+  # anything as KRNL Studio, so it never reaches a job where the app's build scripts run. Nothing of
+  # the app is compiled here, only osslsigncode, from its pinned and checked source
+  # (krnl/tools/osslsigncode-install.sh). Unlike the apple job, the signing runs inside a third-party
+  # tool: Tauri's bundler, pinned and installed without install scripts, packs the build's program
+  # with the UI and the connectors (it makes Windows installers on Linux too), and calls
+  # krnl/tools/windows-sign.sh on each program as it packs it (signCommand): the app, NSIS's plugins,
+  # the uninstaller and the installer itself. The NSIS plugin it downloads is checked against a hash
+  # built into the pinned bundler. The key stays in its hardware (an HSM,
   # reached through its PKCS#11 module), and only the step that packs has what unlocks it. These are
   # the secrets of the environment windows-signing, which only main and app-v tags may use
   # (docs/release-runbook.md), so no other branch's run can reach them:
@@ -940,6 +943,8 @@ jobs:
     runs-on: [self-hosted, linux, x64, krnl-2404]
     outputs:
       packages: ${{ steps.packages.outputs.digest }}
+      # The signing certificate's SHA-1 thumbprint, as Windows names it, for open-windows. Empty when unsigned.
+      thumbprint: ${{ steps.signed.outputs.thumbprint }}
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
@@ -964,8 +969,9 @@ jobs:
         run: |
           krnl/tools/osslsigncode-install.sh "$RUNNER_TEMP/osslsigncode"
           echo "$RUNNER_TEMP/osslsigncode/bin" >> "$GITHUB_PATH"
+      # With an npm cache of its own: the runner's shared one is written by other jobs.
       - name: Install the bundler
-        run: npm install --prefix "$RUNNER_TEMP/tauri" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
+        run: npm install --prefix "$RUNNER_TEMP/tauri" --cache "$RUNNER_TEMP/npm-cache" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
       - name: Receive the UI
         uses: ./.github/actions/release-transfer
         with:
@@ -1027,16 +1033,26 @@ jobs:
             --config tauri.nsis.conf.json "${sign[@]}"
       # Every program the installer holds, and the installer, signed with this certificate and
       # time-stamped, so the signatures stay valid after the certificate expires.
+      # 7-Zip unpacks the app, the signed uninstaller NSIS stored and each plugin; every one of them
+      # must be there, so a check that found nothing cannot pass. Packing the installer on Linux
+      # gives exactly these (checked by hand with Tauri's bundler 2.12.4).
       - name: Check the installer and what it holds are signed and time-stamped
+        id: signed
         if: steps.has.outputs.id
         env:
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
         run: |
           setup=$(find krnl/target/x86_64-pc-windows-msvc/release/bundle/nsis -name '*-setup.exe')
           [ "$(printf '%s\n' "$setup" | grep -c .)" = 1 ] || { echo "expected one installer: $setup"; exit 1; }
-          serial=$(printf '%s\n' "$WINDOWS_CERTIFICATE" | openssl x509 -noout -serial | sed 's/^serial=//')
-          7z x -o"$RUNNER_TEMP/installer" "$setup" > /dev/null
-          bash krnl/tools/windows-release-test.sh --check-signed "$serial" "$setup" "$RUNNER_TEMP/installer"
+          printf '%s\n' "$WINDOWS_CERTIFICATE" > "$RUNNER_TEMP/certificate.pem"
+          7z x -y -o"$RUNNER_TEMP/installer" "$setup" > /dev/null
+          for program in krnl-desktop.exe uninstall.exe '$PLUGINSDIR/nsis_tauri_utils.dll' '$PLUGINSDIR/nsDialogs.dll' \
+            '$PLUGINSDIR/NSISdl.dll' '$PLUGINSDIR/StartMenu.dll' '$PLUGINSDIR/System.dll'; do
+            [ -f "$RUNNER_TEMP/installer/$program" ] || { echo "::error::the installer holds no $program"; exit 1; }
+          done
+          bash krnl/tools/windows-check-signed.sh "$RUNNER_TEMP/certificate.pem" "$setup" "$RUNNER_TEMP/installer"
+          thumbprint=$(openssl x509 -in "$RUNNER_TEMP/certificate.pem" -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g')
+          echo "thumbprint=${thumbprint^^}" >> "$GITHUB_OUTPUT"
       - name: Collect the installer
         run: |
           mkdir -p "$RUNNER_TEMP/windows-packages/nsis"
@@ -1048,12 +1064,15 @@ jobs:
           path: ${{ runner.temp }}/windows-packages
       - name: Remove the build output
         if: always()
-        run: rm -rf krnl/target hub/dist-desktop packages/connectors/dist "$RUNNER_TEMP/windows-build" "$RUNNER_TEMP/installer"
+        run: rm -rf krnl/target hub/dist-desktop packages/connectors/dist "$RUNNER_TEMP/windows-build" "$RUNNER_TEMP/installer" "$RUNNER_TEMP/certificate.pem"
 
-  # The installer on a clean Windows: its signature as Windows reads it, a silent install for this
-  # user, the installed app and uninstaller signed alike, KRNL OS kept open for 20 seconds, then a
-  # silent uninstall. The update from one version to the next is checked on Linux (update-linux); the
-  # Windows updater hands over to this same installer.
+  # The installer on a clean Windows: its signature as Windows reads it, by the certificate
+  # windows-installer signed with, a silent install for this user, the installed app and uninstaller
+  # signed alike, KRNL OS kept open for 20 seconds; then the installer again as the updater runs it
+  # (passive, /UPDATE) over the open app, which it must close and replace; then a silent uninstall,
+  # which must leave neither the app nor its entry in Windows' list of programs. The update from one
+  # version to the next is checked on Linux (update-linux); the Windows updater hands over to this
+  # same installer.
   open-windows:
     name: open (windows)
     needs: windows-installer
@@ -1071,37 +1090,62 @@ jobs:
         with:
           path: ${{ runner.temp }}/packages
           digest: ${{ needs.windows-installer.outputs.packages }}
-      - name: Install, open and uninstall
+      - name: Install, open, update over the open app and uninstall
         shell: pwsh
         env:
           RELEASE: ${{ github.event_name == 'push' }}
+          EXPECTED: ${{ needs.windows-installer.outputs.thumbprint }}
+          # A start that fails ends the app with a message in its log, never a dialog that would keep
+          # it "open" (startup.rs).
+          KRNL_NO_DIALOG: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           $setup = @(Get-ChildItem -Recurse -Filter '*-setup.exe' (Join-Path $env:RUNNER_TEMP packages))
           if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count)" }
-          $sig = Get-AuthenticodeSignature $setup[0].FullName
-          "installer: $($sig.Status), $($sig.SignerCertificate.Subject)"
-          $signed = $sig.Status -eq 'Valid'
-          if (-not $signed -and $env:RELEASE -eq 'true') { throw "a release's installer must carry a valid signature, not $($sig.Status)" }
-          $install = Start-Process $setup[0].FullName -ArgumentList '/S' -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "the installer exited with $($install.ExitCode)" }
+          $setup = $setup[0].FullName
+          function Signed($file) {
+            $s = Get-AuthenticodeSignature $file
+            if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Thumbprint -ne $env:EXPECTED) {
+              throw "$file is $($s.Status), signed by $($s.SignerCertificate.Thumbprint) ($($s.SignerCertificate.Subject)), not $env:EXPECTED"
+            }
+          }
+          if ($env:EXPECTED) { Signed $setup; "the installer is signed by $env:EXPECTED, and Windows trusts it" }
+          elseif ($env:RELEASE -eq 'true') { throw "a release's installer must be signed" }
+          else { "this rehearsal's installer is unsigned" }
           $dir = Join-Path $env:LOCALAPPDATA 'KRNL OS'
           $exe = Join-Path $dir 'krnl-desktop.exe'
           $uninstall = Join-Path $dir 'uninstall.exe'
-          if (-not (Test-Path $exe) -or -not (Test-Path $uninstall)) { Get-ChildItem -Recurse $dir | Select-Object FullName; throw "the app is not installed in $dir" }
-          if ($signed) {
-            foreach ($file in $exe, $uninstall) {
-              $s = Get-AuthenticodeSignature $file
-              if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Thumbprint -ne $sig.SignerCertificate.Thumbprint) { throw "$file is $($s.Status), signed by $($s.SignerCertificate.Subject)" }
+          $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\KRNL OS'
+          function Installed {
+            if (-not (Test-Path $exe) -or -not (Test-Path $uninstall) -or -not (Test-Path $entry)) {
+              Get-ChildItem -Recurse $dir -ErrorAction SilentlyContinue | Select-Object FullName
+              throw "KRNL OS is not installed in $dir, or not listed in $entry"
             }
-            "the installed app and uninstaller carry the installer's signature"
+            if ($env:EXPECTED) { Signed $exe; Signed $uninstall }
           }
-          $app = Start-Process $exe -PassThru
-          if ($app.WaitForExit(20000)) { throw "KRNL OS closed by itself, with $($app.ExitCode)" }
-          "KRNL OS is still open after 20 seconds"
+          function Open {
+            $app = Start-Process $exe -PassThru
+            if ($app.WaitForExit(20000)) { throw "KRNL OS closed by itself, with $($app.ExitCode)" }
+            Write-Host "KRNL OS is still open after 20 seconds"
+            return $app
+          }
+          $install = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "the installer exited with $($install.ExitCode)" }
+          Installed
+          $app = Open
+          $update = Start-Process $setup -ArgumentList '/P', '/UPDATE' -Wait -PassThru
+          if ($update.ExitCode -ne 0) { throw "the installer, run as the updater runs it, exited with $($update.ExitCode)" }
+          if (-not $app.WaitForExit(10000)) { throw "the installer left the open KRNL OS running" }
+          Installed
+          "the installer closed the open KRNL OS and installed over it"
+          $app = Open
           Stop-Process -Id $app.Id -Force
-          $removed = Start-Process $uninstall -ArgumentList '/S' -Wait -PassThru
-          if ($removed.ExitCode -ne 0) { throw "the uninstaller exited with $($removed.ExitCode)" }
+          $app.WaitForExit()
+          # The uninstaller copies itself away and starts the copy; Start-Process waits for both,
+          # but reports the first one's exit code, so what it leaves behind is what is checked.
+          Start-Process $uninstall -ArgumentList '/S' -Wait | Out-Null
+          if ((Test-Path $exe) -or (Test-Path $entry)) { throw "the uninstaller left $exe or $entry" }
+          "uninstalled: no app in $dir and no entry in the list of programs"
 
   # What a run has of Windows, once Windows is switched on: the checked installer, when every Windows
   # job passed. Otherwise this job fails, so the run shows it, and the release goes ahead without

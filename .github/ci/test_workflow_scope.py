@@ -629,7 +629,7 @@ def run_jobs(jobs, event, windows=False, failing=(), fork=False):
                 if token.rstrip().endswith("("):
                     python.append(f"F[{token.rstrip()[:-1].strip()!r}](")
                 else:
-                    python.append(f"V({token!r})")
+                    python.append(f"V({token.strip()!r})")
             else:
                 raise ValueError(f"{name}: cannot read {token!r} in {expression!r}")
         return bool(eval("".join(python), {"__builtins__": {}}, {"F": functions, "V": value}))
@@ -790,6 +790,29 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
                 self.assertLess(build, names.index(before))
         cache = next(step for step in self.jobs["windows-pr"]["steps"] if step.get("uses", "").startswith("actions/cache@"))
         self.assertIn("hashFiles('krnl/tools/osslsigncode-install.sh')", cache["with"]["key"])
+
+    def test_the_windows_scripts_start_the_pull_request_test(self):
+        paths = read_workflow(DESKTOP)["on"]["pull_request"]["paths"]
+        tools = WORKFLOWS.parents[1] / "krnl/tools"
+        scripts = sorted(path.name for path in tools.glob("windows-*.sh")) + ["osslsigncode-install.sh"]
+        self.assertEqual(len(scripts), 4)
+        for script in scripts:
+            self.assertTrue(matches_paths(f"krnl/tools/{script}", paths), script)
+
+    def test_the_installer_check_needs_every_program_and_the_open_check_the_certificate(self):
+        installer = self.jobs["windows-installer"]
+        check = next(step for step in installer["steps"] if step.get("id") == "signed")
+        for program in ("krnl-desktop.exe", "uninstall.exe", "nsis_tauri_utils.dll", "nsDialogs.dll", "NSISdl.dll",
+                        "StartMenu.dll", "System.dll"):
+            self.assertIn(program, check["run"])
+        self.assertIn("windows-check-signed.sh", check["run"])
+        self.assertIn("7z x -y", check["run"])
+        self.assertEqual(installer["outputs"]["thumbprint"], "${{ steps.signed.outputs.thumbprint }}")
+        step = self.jobs["open-windows"]["steps"][-1]
+        self.assertEqual(step["env"]["EXPECTED"], "${{ needs.windows-installer.outputs.thumbprint }}")
+        self.assertEqual(step["env"]["KRNL_NO_DIALOG"], "1")
+        for part in ("'/P', '/UPDATE'", "Uninstall\\KRNL OS", "Thumbprint -ne $env:EXPECTED"):
+            self.assertIn(part, step["run"])
 
     def result_script(self, installer, opened, packages):
         step = self.jobs["windows-result"]["steps"][0]
