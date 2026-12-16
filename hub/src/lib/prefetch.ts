@@ -19,8 +19,10 @@ export function prefetchBoards() {
   void import('@/boards/BoardPage');
 }
 
-/** The project page: its own code, under every page of a project. */
+/** The project page: its own code, under every page of a project. Not when the person has asked the browser to
+ *  save data: it is fetched when the page opens instead. */
 export function prefetchProject() {
+  if ((navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData) return;
   void import('@/pages/Project');
 }
 
