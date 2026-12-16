@@ -4,7 +4,7 @@
 //!
 //! Only in the core: `archive:projectCounts`, what Settings > Archive says each project holds, in one call.
 
-use krnl_core::access::{Viewer, Visible};
+use krnl_core::access::{Viewer, Visible, Walk};
 use krnl_core::{AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::Deserialize;
@@ -19,13 +19,16 @@ use super::many::each_once;
 use super::projects::{assert_may_change_project, update_project_for, ProjectPatch, Status};
 use super::{str_of, Functions, Run};
 use crate::access::{
-    access, ask_page, assert_can_at, in_workspace, is_admin, require_member, seen_member, visible_project_ids, Feature,
+    access, assert_can_at, in_workspace, is_admin, require_member, seen_member, visible_project_ids, Access, Feature,
     Level, Place,
 };
 use crate::rpc::{Ctx, Reply};
 
-pub const FUNCTIONS: Functions =
-    &[("archive:setMany", Run::Mutation(set_many)), ("archive:projectCounts", Run::Query(project_counts))];
+pub const FUNCTIONS: Functions = &[
+    ("archive:setMany", Run::Mutation(set_many)),
+    ("archive:projectCounts", Run::Query(project_counts)),
+    ("archive:projectItems", Run::Query(project_items)),
+];
 
 /// What can be archived several at a time. TS: archive.ts:16 archivable
 #[derive(Clone, Debug, Deserialize)]
@@ -153,14 +156,97 @@ struct CountsArgs {
     workspace_id: String,
 }
 
-/// Pages archived with their parents come back together. Count the visible roots as Project Archive does.
-fn top_pages(docs: &[Visible<Doc>]) -> usize {
-    let ids: std::collections::HashSet<_> = docs.iter().map(|d| str_of(d.get(), "_id")).collect();
-    docs.iter().filter(|d| !ids.contains(str_of(d.get(), "parentId"))).count()
+// The board and channel lists show up to 200 items. At this point the UI says "200+".
+const CAP: usize = 200;
+
+/// Count only rows the viewer can see. A detail request also takes the rows to show.
+/// Stop at the cap itself, even if a long run of inaccessible items follows.
+fn visit(
+    walk: Walk<impl Iterator<Item = Doc>>,
+    viewer: &Viewer,
+    allowed: impl Fn(&Doc) -> AppResult<bool>,
+    mut show: impl FnMut(Visible<Doc>),
+) -> AppResult<usize> {
+    let mut n = 0;
+    for row in walk.visible_rows(viewer, &in_workspace) {
+        if allowed(row.get())? {
+            show(row);
+            n += 1;
+            if n == CAP {
+                break;
+            }
+        }
+    }
+    Ok(n)
 }
 
-/// Count the archive of each live project the viewer can see. Use the same permissions as the three
-/// archive lists, without their display limits. Read only the fields needed to place and count each row.
+struct Archive<'a> {
+    r: &'a Read<'a>,
+    viewer: &'a Viewer,
+    ac: &'a Access<'a>,
+    workspace: &'a str,
+    project: &'a str,
+}
+
+impl Archive<'_> {
+    fn range(&self, table: Table, index: &str) -> AppResult<krnl_store::IndexRange> {
+        Ok(Index::get(table, index)?.eq("workspaceId", self.workspace).eq("projectId", self.project))
+    }
+
+    fn visible_page(&self, d: &Doc) -> AppResult<bool> {
+        Ok(d.get("archived") == Some(&Value::Bool(true))
+            && !d.contains_key("databaseRowId")
+            && !d.contains_key("databaseTemplateId")
+            && self.ac.open(self.ac.list_place(d, None)?.folder_id.as_deref())?)
+    }
+
+    // A child comes back with its parent only when the same archive can show that parent.
+    fn root(&self, d: &Doc) -> AppResult<bool> {
+        if !self.visible_page(d)? {
+            return Ok(false);
+        }
+        if let Some(parent) = d.get("parentId").and_then(Value::as_str) {
+            if let Some(p) = self.r.get(Table::Docs, parent)? {
+                if str_of(&p, "workspaceId") == self.workspace
+                    && str_of(&p, "projectId") == self.project
+                    && self.visible_page(&p)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn pages(&self, detail: bool, show: impl FnMut(Visible<Doc>)) -> AppResult<usize> {
+        let range = self.range(Table::Docs, "by_workspaceId_and_projectId_and_archived")?.eq("archived", true);
+        let mut fields =
+            vec!["workspaceId", "projectId", "folderId", "parentId", "databaseRowId", "databaseTemplateId", "archived"];
+        if detail {
+            fields.extend(["title", "updatedAt", "createdBy"]);
+        }
+        visit(self.r.walk_projected(&range, Order::Desc, &fields)?, self.viewer, |d| self.root(d), show)
+    }
+
+    fn boards(&self) -> AppResult<usize> {
+        let range = self.range(Table::Boards, "by_workspaceId_and_projectId_and_archived")?.eq("archived", true);
+        let rows = self.r.walk_projected(&range, Order::Asc, &["workspaceId", "projectId", "folderId"])?;
+        visit(rows, self.viewer, |b| self.ac.can(&Place::of(b), Feature::Boards, Level::View), |_| {})
+    }
+
+    fn channels(&self, show: impl FnMut(Visible<Doc>)) -> AppResult<usize> {
+        let range =
+            self.range(Table::Channels, "by_workspaceId_and_projectId_and_archivedAt")?.gt("archivedAt", Value::Null);
+        let rows = self.r.walk_projected(&range, Order::Desc, &["workspaceId", "folderId", "archivedAt", "name"])?;
+        visit(
+            rows,
+            self.viewer,
+            |c| Ok(truthy(c.get("archivedAt")) && self.ac.open(c.get("folderId").and_then(Value::as_str))?),
+            show,
+        )
+    }
+}
+
 fn project_counts(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let CountsArgs { workspace_id } = args(a)?;
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
@@ -174,51 +260,69 @@ fn project_counts(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             && p.get("status").and_then(Value::as_str) != Some("archived")
             && !truthy(p.get("deletingAt"))
     };
-    let (projects, _) = r
-        .scan(Table::Projects, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?
-        .visible_page(&viewer, &listed, usize::MAX);
-    let ac = access(ctx, r, me.get());
+    let projects = r.scan(Table::Projects, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?;
     let mut out = vec![];
-    for p in projects {
+    for p in projects.visible_rows(&viewer, &listed) {
         let id = str_of(p.get(), "_id");
-        let range = |table, index| -> AppResult<krnl_store::IndexRange> {
-            Ok(Index::get(table, index)?.eq("workspaceId", workspace_id.as_str()).eq("projectId", id))
-        };
+        let ac = access(ctx, r, me.get());
         let perms = ac.perms(Some(id))?;
-        let pages = if perms.docs >= Level::View {
-            let docs = range(Table::Docs, "by_workspaceId_and_projectId")?;
-            let fields =
-                ["workspaceId", "projectId", "folderId", "parentId", "databaseRowId", "databaseTemplateId", "archived"];
-            let archived = r.walk_projected(&docs, Order::Asc, &fields)?.filter(|d| {
-                truthy(d.get("archived")) && !d.contains_key("databaseRowId") && !d.contains_key("databaseTemplateId")
-            });
-            let (rows, _) =
-                ask_page(archived, &viewer, |d| ac.open(ac.list_place(d, None)?.folder_id.as_deref()), usize::MAX)?;
-            top_pages(&rows)
-        } else {
-            0
-        };
-        let boards = if perms.boards >= Level::View {
-            let boards = range(Table::Boards, "by_workspaceId_and_projectId_and_archived")?.eq("archived", true);
-            let archived = r.walk_projected(&boards, Order::Asc, &["workspaceId", "projectId", "folderId"])?;
-            ask_page(archived, &viewer, |b| ac.can(&Place::of(b), Feature::Boards, Level::View), usize::MAX)?.0.len()
-        } else {
-            0
-        };
-        let channels = if is_admin(me.get()) {
-            let channels = range(Table::Channels, "by_workspaceId_and_projectId")?;
-            let archived = r
-                .walk_projected(&channels, Order::Asc, &["workspaceId", "folderId", "archivedAt"])?
-                .filter(|c| truthy(c.get("archivedAt")));
-            ask_page(archived, &viewer, |c| ac.open(c.get("folderId").and_then(Value::as_str)), usize::MAX)?.0.len()
-        } else {
-            0
-        };
+        let archive = Archive { r, viewer: &viewer, ac: &ac, workspace: &workspace_id, project: id };
+        let pages = if perms.docs >= Level::View { archive.pages(false, |_| {})? } else { 0 };
+        let boards = if perms.boards >= Level::View { archive.boards()? } else { 0 };
+        let channels = if is_admin(me.get()) { archive.channels(|_| {})? } else { 0 };
         if pages + boards + channels > 0 {
-            out.push(p.map(|project| json!({ "projectId": project["_id"], "pages": pages, "boards": boards, "channels": channels })));
+            out.push(p.map(|project| {
+                json!({
+                    "projectId": project["_id"], "name": project["name"], "color": project.get("color"),
+                    "pages": pages, "boards": boards, "channels": channels, "cap": CAP
+                })
+            }));
         }
     }
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProjectArgs {
+    workspace_id: String,
+    project_id: String,
+}
+
+// Use the same ranges and permission checks for the links as for their counts.
+fn project_items(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let ProjectArgs { workspace_id, project_id } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    id_arg(&project_id, Table::Projects, "projectId")?;
+    let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else { return Ok(Visible::empty()) };
+    if !visible_project_ids(ctx, r, me.get())?.has(&project_id) {
+        return Ok(Visible::empty());
+    }
+    let ac = access(ctx, r, me.get());
+    let perms = ac.perms(Some(&project_id))?;
+    let archive = Archive { r, viewer: &viewer, ac: &ac, workspace: &workspace_id, project: &project_id };
+    let mut pages = vec![];
+    let mut channels = vec![];
+    if perms.docs >= Level::View {
+        archive.pages(true, |row| {
+            pages.push(row.map(|d| {
+                json!({
+                    "_id": d["_id"], "title": d.get("title"), "updatedAt": d["updatedAt"], "createdBy": d["createdBy"]
+                })
+            }))
+        })?;
+    }
+    if is_admin(me.get()) {
+        archive.channels(|row| {
+            channels.push(row.map(|c| {
+                json!({
+                    "_id": c["_id"], "projectId": project_id, "name": c["name"], "archivedAt": c["archivedAt"]
+                })
+            }))
+        })?;
+    }
+    Ok(Visible::from_rows(pages).flatten().zip(Visible::from_rows(channels).flatten()).map(|(docs, channels)|
+        json!({ "docs": docs, "canEdit": perms.docs >= Level::Edit, "channels": channels, "hasBoards": perms.boards >= Level::View })))
 }
 
 #[cfg(test)]

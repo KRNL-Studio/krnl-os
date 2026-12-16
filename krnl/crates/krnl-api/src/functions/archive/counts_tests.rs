@@ -8,7 +8,15 @@ use crate::functions::world::person;
 use crate::Identity;
 
 fn counts(x: &Fx, who: &Identity) -> Value {
-    x.ok(who, "archive:projectCounts", json!({ "workspaceId": x.s.ws }))
+    let mut result = x.ok(who, "archive:projectCounts", json!({ "workspaceId": x.s.ws }));
+    for entry in result.as_array_mut().unwrap() {
+        assert_eq!(entry["cap"], 200);
+        assert!(entry["name"].is_string());
+        for field in ["name", "color", "cap"] {
+            entry.as_object_mut().unwrap().remove(field);
+        }
+    }
+    result
 }
 
 fn archive(x: &Fx, targets: Value) {
@@ -82,6 +90,8 @@ fn nothing_in_a_folder_or_a_project_the_person_cannot_see_is_counted_or_named() 
         x.made(&x.rohit, path, a)
     };
     let pay = in_hr("docs:create", json!({ "title": "Pay" }));
+    x.doc(&x.rohit, "Pay details", Some(&pay));
+    let room = in_hr("channels:create", json!({ "name": "restricted" }));
     let map = in_hr("boards:create", json!({ "name": "Map" }));
     // Ops, which Gita, a guest of Vale, cannot see.
     let ops = x.w.project(&x.s, "Ops");
@@ -90,12 +100,15 @@ fn nothing_in_a_folder_or_a_project_the_person_cannot_see_is_counted_or_named() 
     x.ok(&gita, "users:ensure", json!({}));
     let code = x.ok(&x.rohit, "rooms:createCode", json!({ "workspaceId": ws, "projectId": vale }));
     x.ok(&gita, "rooms:enter", json!({ "code": code["display"] }));
-    archive(&x, json!([{ "kind": "doc", "id": pay }, { "kind": "board", "id": map }, { "kind": "doc", "id": rota }]));
+    archive(
+        &x,
+        json!([{ "kind": "doc", "id": pay }, { "kind": "channel", "id": room }, { "kind": "board", "id": map }, { "kind": "doc", "id": rota }]),
+    );
 
     // Rohit sees both projects' archives.
     let mut all = counts(&x, &x.rohit).as_array().unwrap().clone();
     all.sort_by_key(|r| r["projectId"].as_str().unwrap().to_owned());
-    let mut want = vec![row(vale, (1, 1, 0)), row(&ops, (1, 0, 0))];
+    let mut want = vec![row(vale, (1, 1, 1)), row(&ops, (1, 0, 0))];
     want.sort_by_key(|r| r["projectId"].as_str().unwrap().to_owned());
     assert_eq!(all, want);
     // Priya may not open HR: Vale holds nothing archived she may see, so it is not named; Ops is hers to see.
@@ -131,7 +144,7 @@ fn every_project_is_counted_not_only_the_first_twenty() {
 }
 
 #[test]
-fn counts_continue_past_the_archive_lists_display_limits() {
+fn counts_stop_at_the_display_limit_for_each_kind() {
     use crate::functions::fields;
     use krnl_core::Table;
 
@@ -164,5 +177,41 @@ fn counts_continue_past_the_archive_lists_display_limits() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(counts(&x, &x.rohit), json!([row(&x.vale, (1001, 201, 201))]));
+    assert_eq!(counts(&x, &x.rohit), json!([row(&x.vale, (200, 200, 200))]));
+}
+
+#[test]
+fn counting_stops_before_reading_another_row_at_the_cap() {
+    use krnl_core::access::{Membership, Role, Viewer, Walk};
+    let member = Membership { member_id: "me".into(), role: Role::Owner };
+    let viewer = Viewer { user_id: "u".into(), memberships: [("ws".into(), member)].into() };
+    let rows = Walk::new((0..).map(|n| {
+        assert!(n < 200, "read past the cap");
+        crate::functions::fields(json!({"workspaceId":"ws"}))
+    }));
+    assert_eq!(super::visit(rows, &viewer, |_| Ok(true), |_| {}).unwrap(), 200);
+}
+
+#[test]
+fn project_items_filter_before_the_channel_limit() {
+    let x = Fx::new("archive-project-channels");
+    let other = x.w.project(&x.s, "Other");
+    x.w.app
+        .store
+        .write(|tx| {
+            for i in 0..=200 {
+                let project = if i < 200 { &other } else { &x.vale };
+                tx.insert(
+                    krnl_core::Table::Channels,
+                    crate::functions::fields(json!({
+                        "workspaceId":x.s.ws, "projectId": project, "name": format!("room-{i}"), "archivedAt": 1
+                    })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let items = |who| x.ok(who, "archive:projectItems", json!({"workspaceId": x.s.ws, "projectId": x.vale}));
+    assert_eq!(items(&x.rohit)["channels"][0]["name"], "room-200");
+    assert_eq!(items(&x.priya)["channels"], json!([]));
 }

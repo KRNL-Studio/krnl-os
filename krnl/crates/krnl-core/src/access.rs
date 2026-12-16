@@ -121,6 +121,19 @@ impl<T, I: Iterator<Item = T>> Walk<I> {
         Walk { rows: self.rows.take_while(go) }
     }
 
+    /// Stream checked rows for aggregates that can stop without looking ahead or keeping a page.
+    pub fn visible_rows<'a>(
+        self,
+        viewer: &'a Viewer,
+        policy: &'a impl Policy<T>,
+    ) -> impl Iterator<Item = Visible<T>> + 'a
+    where
+        I: 'a,
+        T: 'a,
+    {
+        self.rows.filter_map(move |row| check(viewer, row, policy))
+    }
+
     /// Up to `n` rows the viewer may see, stopping at the `n`th, as a query's `.take(n)` reads: it
     /// never looks past the page, so it cannot say whether more follow.
     pub fn visible_take(self, viewer: &Viewer, policy: &impl Policy<T>, n: usize) -> Vec<Visible<T>> {
