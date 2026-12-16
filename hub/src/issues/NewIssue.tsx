@@ -301,8 +301,7 @@ export function NewIssueDialog({
     // project it can no longer reach.
     // An archived project is no place to file it: the issue would land out of sight.
     const there = w?.projects.find(
-      (p) =>
-        p.project._id === d.projectId && p.project.status !== 'archived' && atLeast(p.perms.issues, 'edit'),
+      (p) => p.project._id === d.projectId && p.project.status !== 'archived' && atLeast(p.perms.issues, 'edit'),
     );
     // A folder since deleted or hidden is dropped too: the issue would be refused. Someone who has since left is
     // dropped once the people are known (above).

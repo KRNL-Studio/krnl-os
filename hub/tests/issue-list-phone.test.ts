@@ -303,7 +303,9 @@ describe('the Issue keys on the keyboard row', () => {
     const host = await render(issuesPage());
     await moveTo(host, 'Nobody has this one');
     const expanded = () => [
-      ...host.querySelectorAll('[aria-label^="Status:"][aria-expanded=true], [aria-label^="Priority:"][aria-expanded=true]'),
+      ...host.querySelectorAll(
+        '[aria-label^="Status:"][aria-expanded=true], [aria-label^="Priority:"][aria-expanded=true]',
+      ),
     ];
     // Typed into a field: the letters are words, not shortcuts.
     const field = document.body.appendChild(document.createElement('input'));
