@@ -306,13 +306,18 @@ export function ChatView({
     });
   // The delete question waits, and can still be cancelled, while a message chosen is still on its way.
   const [waitingMany, setWaitingMany] = useState(false);
+  // Counts each try, so a cancelled one that ends late does not change the flag of a later one.
+  const manyTries = useRef(0);
   const deleteMany = async (signal: AbortSignal) => {
     if (!confirming?.ids.length) return;
     const keys = confirming.ids as Id<'messages'>[];
     const waits = keys.some((key) => !knownId(key));
-    if (waits) setWaitingMany(true);
+    const ask = ++manyTries.current;
+    setWaitingMany(waits);
     // One that failed to send is not there to delete: the rest still go.
-    const found = await Promise.allSettled(keys.map((key) => serverId(key))).finally(() => waits && setWaitingMany(false));
+    const found = await Promise.allSettled(keys.map((key) => serverId(key))).finally(
+      () => waits && manyTries.current === ask && setWaitingMany(false),
+    );
     if (signal.aborted) return;
     const ids = found.flatMap((f) => (f.status === 'fulfilled' ? [f.value] : []));
     if (!ids.length) return setPick(null);

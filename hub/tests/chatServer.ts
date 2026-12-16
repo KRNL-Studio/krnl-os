@@ -216,6 +216,8 @@ export function chatServer() {
     hold: (...paths: string[]) => paths.forEach((p) => holding.add(p)),
     /** How many answers are being held. */
     heldCount: () => held.length,
+    /** Let the first held write run and answer. Later ones stay held. */
+    releaseFirst: () => held.shift()?.('answer'),
     /** Let the held writes run and answer. */
     release: () => {
       holding.clear();

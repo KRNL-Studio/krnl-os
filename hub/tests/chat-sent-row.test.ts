@@ -265,6 +265,8 @@ test('the delete question waiting for its message to send says so, and can still
   await act(async () => chat.menuItem('Delete')!.click());
   await act(async () => chat.button(chat.dialog()!, 'Delete')!.click());
   expect(chat.dialog()!.querySelector('[role="status"]')?.textContent).toBe(WAITING_TO_SEND);
+  // It only waits so far: the button says so, not that it is working.
+  expect(chat.button(chat.dialog()!, 'Waiting…')?.disabled).toBe(true);
   const cancel = chat.button(chat.dialog()!, 'Cancel')!;
   expect(cancel.disabled).toBe(false);
   await act(async () => cancel.click());
@@ -273,6 +275,39 @@ test('the delete question waiting for its message to send says so, and can still
   // Cancelled before it landed: it stays.
   expect(chat.bodies()).toContain('Not this one');
   expect(chat.server.calls).not.toContain('messages:remove');
+});
+
+test('a delete question cancelled while it waits does not stop a later one from waiting, or from being cancelled', async () => {
+  const chat = await mount();
+  await chat.send('First pick');
+  await chat.type(chat.box(), 'Second pick');
+  await chat.key(chat.box(), 'Enter');
+  await vi.waitFor(() => expect(chat.row('Second pick')).toBeDefined());
+  await chat.openMenu('First pick');
+  await act(async () => chat.menuItem('Select')!.click());
+  const bar = () => document.querySelector<HTMLElement>('[role="toolbar"][aria-label="Selected messages"]')!;
+  const status = () => chat.dialog()?.querySelector('[role="status"]')?.textContent;
+  // The first try waits for "First pick" alone, and is cancelled.
+  await act(async () => chat.button(bar(), 'Delete')!.click());
+  await act(async () => chat.button(chat.dialog()!, 'Delete')!.click());
+  expect(status()).toBe(WAITING_TO_SEND);
+  await act(async () => chat.button(chat.dialog()!, 'Cancel')!.click());
+  // The second try takes both, so it still waits once "First pick" has landed.
+  await act(async () => chat.row('Second pick')!.querySelector<HTMLElement>('[role="checkbox"]')!.click());
+  await act(async () => chat.button(bar(), 'Delete')!.click());
+  await act(async () => chat.button(chat.dialog()!, 'Delete')!.click());
+  expect(status()).toBe(WAITING_TO_SEND);
+  // "First pick" lands. The client has its id from the answer; its row may still wait for a refresh held with the
+  // second send. Everything after the answer is promise work, which a turn of the event loop lets finish.
+  chat.server.releaseFirst();
+  await vi.waitFor(() => expect(chat.bodies()).toContain('First pick'));
+  await chat.server.settle();
+  expect(status()).toBe(WAITING_TO_SEND);
+  expect(chat.button(chat.dialog()!, 'Cancel')!.disabled).toBe(false);
+  await act(async () => chat.button(chat.dialog()!, 'Cancel')!.click());
+  await chat.release();
+  expect(chat.bodies()).toEqual(expect.arrayContaining(['First pick', 'Second pick']));
+  expect(chat.server.calls).not.toContain('messages:removeMany');
 });
 
 test('"Mark answered" on a question still on its way says it waits, then marks it once it lands', async () => {
