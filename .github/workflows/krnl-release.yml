@@ -1033,30 +1033,36 @@ jobs:
           fi
           "$RUNNER_TEMP/tauri/node_modules/.bin/tauri" bundle --ci --target x86_64-pc-windows-msvc --bundles nsis \
             --config tauri.nsis.conf.json "${sign[@]}"
-          # The bundler writes into the app that NSIS installed it. The app reads that to ask before an
-          # update closes it (update.rs). The bundler only warns when it cannot, so this checks.
-          grep -qaF __TAURI_BUNDLE_TYPE_VAR_NSS ../../target/x86_64-pc-windows-msvc/release/krnl-desktop.exe ||
-            { echo "::error::the bundler did not mark the app as installed by NSIS"; exit 1; }
-      # Every program the installer holds, and the installer, signed with this certificate and
-      # time-stamped, so the signatures stay valid after the certificate expires.
       # 7-Zip unpacks the app, the signed uninstaller NSIS stored and each plugin; every one of them
       # must be there, so a check that found nothing cannot pass. Packing the installer on Linux
       # gives exactly these (checked by hand with Tauri's bundler 2.12.4).
-      - name: Check the installer and what it holds are signed and time-stamped
-        id: signed
-        if: steps.has.outputs.id
-        env:
-          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+      - name: Unpack the installer and check what it holds
+        id: unpacked
         run: |
           setup=$(find krnl/target/x86_64-pc-windows-msvc/release/bundle/nsis -name '*-setup.exe')
           [ "$(printf '%s\n' "$setup" | grep -c .)" = 1 ] || { echo "expected one installer: $setup"; exit 1; }
-          printf '%s\n' "$WINDOWS_CERTIFICATE" > "$RUNNER_TEMP/certificate.pem"
           7z x -y -o"$RUNNER_TEMP/installer" "$setup" > /dev/null
           for program in krnl-desktop.exe uninstall.exe '$PLUGINSDIR/nsis_tauri_utils.dll' '$PLUGINSDIR/nsDialogs.dll' \
             '$PLUGINSDIR/NSISdl.dll' '$PLUGINSDIR/StartMenu.dll' '$PLUGINSDIR/System.dll'; do
             [ -f "$RUNNER_TEMP/installer/$program" ] || { echo "::error::the installer holds no $program"; exit 1; }
           done
-          bash krnl/tools/windows-check-signed.sh "$RUNNER_TEMP/certificate.pem" "$setup" "$RUNNER_TEMP/installer"
+          # The bundler marks the app it packs as installed by NSIS (and puts the build back as it was
+          # afterwards). The app reads the mark to ask before an update closes it (update.rs), and the
+          # bundler only warns when it cannot write it.
+          grep -qaF __TAURI_BUNDLE_TYPE_VAR_NSS "$RUNNER_TEMP/installer/krnl-desktop.exe" ||
+            { echo "::error::the installer's app is not marked as installed by NSIS"; exit 1; }
+          echo "setup=$setup" >> "$GITHUB_OUTPUT"
+      # Every program the installer holds, and the installer, signed with this certificate and
+      # time-stamped, so the signatures stay valid after the certificate expires.
+      - name: Check the installer and what it holds are signed and time-stamped
+        id: signed
+        if: steps.has.outputs.id
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          SETUP: ${{ steps.unpacked.outputs.setup }}
+        run: |
+          printf '%s\n' "$WINDOWS_CERTIFICATE" > "$RUNNER_TEMP/certificate.pem"
+          bash krnl/tools/windows-check-signed.sh "$RUNNER_TEMP/certificate.pem" "$SETUP" "$RUNNER_TEMP/installer"
           thumbprint=$(openssl x509 -in "$RUNNER_TEMP/certificate.pem" -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g')
           echo "thumbprint=${thumbprint^^}" >> "$GITHUB_OUTPUT"
       - name: Collect the installer

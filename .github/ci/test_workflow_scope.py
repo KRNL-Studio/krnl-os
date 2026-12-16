@@ -847,12 +847,41 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
                         with self.subTest(job=name, line=line):
                             self.assertIn('--cache "$RUNNER_TEMP/npm-cache"', line)
 
+    def unpack(self, marker, leave_out=None):
+        """Runs the installer job's unpacking step on a stand-in installer whose app holds `marker`."""
+        step = next(step for step in self.jobs["windows-installer"]["steps"] if step.get("id") == "unpacked")
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            nsis = root / "krnl/target/x86_64-pc-windows-msvc/release/bundle/nsis"
+            nsis.mkdir(parents=True)
+            (nsis / "KRNL OS_0.4.2_x64-setup.exe").write_text("installer")
+            # Tauri's bundler puts the build in target/ back unmarked once it has packed it, so only
+            # the app in the installer can show the mark.
+            (root / "krnl/target/x86_64-pc-windows-msvc/release/krnl-desktop.exe").write_text("__TAURI_BUNDLE_TYPE_VAR_UNK")
+            tools = root / "tools"
+            tools.mkdir()
+            programs = ["krnl-desktop.exe", "uninstall.exe"] + [f"$PLUGINSDIR/{name}.dll" for name in
+                                                                ("nsis_tauri_utils", "nsDialogs", "NSISdl", "StartMenu", "System")]
+            lines = [f"mkdir -p \"$out\"/$(dirname '{p}'); printf x > \"$out\"/'{p}'" for p in programs if p != leave_out]
+            lines.append(f'printf %s {marker} > "$out/krnl-desktop.exe"' if leave_out != "krnl-desktop.exe" else ":")
+            (tools / "7z").write_text("#!/bin/bash\nfor a; do case $a in -o*) out=${a#-o};; esac; done\n" + "\n".join(lines) + "\n")
+            (tools / "7z").chmod(0o755)
+            output = root / "output"
+            output.touch()
+            env = {"PATH": f"{tools}:/usr/bin:/bin", "RUNNER_TEMP": str(root / "temp"), "GITHUB_OUTPUT": str(output)}
+            done = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, env=env, capture_output=True, text=True)
+            return done.returncode, done.stdout + done.stderr, output.read_text()
+
     def test_the_installer_job_checks_the_app_knows_how_it_was_installed(self):
-        pack = next(step for step in self.jobs["windows-installer"]["steps"]
-                    if step.get("name") == "Pack the installer, each program in it signed")
-        self.assertIn("grep -qaF __TAURI_BUNDLE_TYPE_VAR_NSS ../../target/x86_64-pc-windows-msvc/release/krnl-desktop.exe",
-                      pack["run"])
-        self.assertLess(pack["run"].index(" bundle --ci "), pack["run"].index("__TAURI_BUNDLE_TYPE_VAR_NSS"))
+        code, said, output = self.unpack("__TAURI_BUNDLE_TYPE_VAR_NSS")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(output, "setup=krnl/target/x86_64-pc-windows-msvc/release/bundle/nsis/KRNL OS_0.4.2_x64-setup.exe\n")
+        code, said, _ = self.unpack("__TAURI_BUNDLE_TYPE_VAR_UNK")
+        self.assertNotEqual(code, 0)
+        self.assertIn("not marked as installed by NSIS", said)
+        code, said, _ = self.unpack("__TAURI_BUNDLE_TYPE_VAR_NSS", leave_out="$PLUGINSDIR/System.dll")
+        self.assertNotEqual(code, 0)
+        self.assertIn("the installer holds no $PLUGINSDIR/System.dll", said)
 
     def test_a_release_without_windows_says_so_when_windows_is_on(self):
         step = next(step for step in self.jobs["publish"]["steps"]
@@ -870,12 +899,17 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
 
     def test_the_installer_check_needs_every_program_and_the_open_check_the_certificate(self):
         installer = self.jobs["windows-installer"]
-        check = next(step for step in installer["steps"] if step.get("id") == "signed")
+        ids = [step.get("id") for step in installer["steps"]]
+        unpacked, check = installer["steps"][ids.index("unpacked")], installer["steps"][ids.index("signed")]
+        # Unpacked and checked whether signed or not, before the signatures are.
+        self.assertNotIn("if", unpacked)
+        self.assertLess(ids.index("unpacked"), ids.index("signed"))
         for program in ("krnl-desktop.exe", "uninstall.exe", "nsis_tauri_utils.dll", "nsDialogs.dll", "NSISdl.dll",
                         "StartMenu.dll", "System.dll"):
-            self.assertIn(program, check["run"])
-        self.assertIn("windows-check-signed.sh", check["run"])
-        self.assertIn("7z x -y", check["run"])
+            self.assertIn(program, unpacked["run"])
+        self.assertIn("7z x -y", unpacked["run"])
+        self.assertEqual(check["env"]["SETUP"], "${{ steps.unpacked.outputs.setup }}")
+        self.assertIn('windows-check-signed.sh "$RUNNER_TEMP/certificate.pem" "$SETUP" "$RUNNER_TEMP/installer"', check["run"])
         self.assertEqual(installer["outputs"]["thumbprint"], "${{ steps.signed.outputs.thumbprint }}")
         step = self.jobs["open-windows"]["steps"][-1]
         self.assertEqual(step["env"]["EXPECTED"], "${{ needs.windows-installer.outputs.thumbprint }}")
