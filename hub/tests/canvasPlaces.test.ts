@@ -126,7 +126,9 @@ describe("a part's size and every id, from disk or another person", () => {
 
   test('ids written straight into markup are escaped where they are written', () => {
     // An arrow's id once went into its SVG unescaped. Nothing in a template may write an id raw.
-    expect(app).not.toMatch(/="\$\{[A-Za-z_.]*\.id\}"/);
+    // A selector passed to querySelector is not markup, so those lines are left out.
+    const markup = app.split('\n').filter((line) => !line.includes('querySelector'));
+    expect(markup.filter((line) => /="\$\{[A-Za-z_.]*\.id\}"/.test(line))).toEqual([]);
   });
 });
 
