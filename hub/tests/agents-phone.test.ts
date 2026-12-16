@@ -99,9 +99,9 @@ test('questions that moved to Older are named at the foot of "Waiting on you", w
   expect(section.querySelectorAll('[data-slot="list-row"]')).toHaveLength(1);
   // Older questions are not counted as waiting: the section's count stays the one that waits.
   expect(section.querySelector('h2')?.nextElementSibling?.textContent).toBe('1');
-  const line = section.querySelector<HTMLAnchorElement>('[data-slot="older-questions"]')!;
-  expect(line.textContent).toBe('2 older questions in Inbox');
-  expect(line.getAttribute('href')).toBe('/w/w/inbox?older');
+  const line = section.querySelector<HTMLAnchorElement>('[data-slot="older-questions"]');
+  expect(line?.textContent).toBe('2 older questions in Inbox');
+  expect(line?.getAttribute('href')).toBe('/w/w/inbox?older');
   // It ends the section, after the questions.
   expect(section.lastElementChild).toBe(line);
 });
@@ -137,8 +137,7 @@ test('on a phone Connections names its controls: Connect a client, and Copy serv
 test("a waiting question's words are found by their own slot, and its row keeps no room for a menu it never has", () => {
   const host = page();
   const row = host.querySelector('[aria-label="Waiting on you"] [data-slot="list-row"]')!;
-  const title = row.querySelector('[data-slot="row-title-text"]')!;
-  expect(title.textContent).toBe('Which venue do you want for the launch party?');
+  expect(row.querySelector('[data-slot="row-title-text"]')?.textContent).toBe('Which venue do you want for the launch party?');
   expect(row.querySelector('[data-slot="row-menu"]')).toBeNull();
   const css = readFileSync(join(__dirname, '../src/agents/agents.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
   // The two-line rule names the slot, not the spans that happen to hold the title today.
