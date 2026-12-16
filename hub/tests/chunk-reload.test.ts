@@ -90,16 +90,31 @@ test('after a deploy it reloads at once, and not again within the minute', async
   expect(p.reload).toHaveBeenCalledTimes(1);
 });
 
-test("Vite's failed preload goes on to the page that asked, so its panel says why, and the reload still waits", async () => {
-  // Cancelling the event made Vite swallow the error and hand React.lazy nothing, so the built app's panel said
-  // "This page could not load" with Try again while offline, instead of saying it opens once you reconnect.
+test('a failed preload alone (a prefetch on hover) arms no reload, and is left to reach whoever asked', async () => {
+  // Every failed preload armed a reload, a prefetch too: a pointer passing over a sidebar link offline, then the home
+  // answering, reloaded the page and threw away a message being typed. Cancelling it also made Vite swallow the error
+  // and hand React.lazy nothing, so a page's panel could not say why it did not open.
+  const p = page();
+  const { installChunkReload } = await import('../src/lib/chunkReload');
+  installChunkReload();
+  expect(p.listeners.has('vite:preloadError')).toBe(false);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(p.heads).toBe(0);
+  expect(p.reload).not.toHaveBeenCalled();
+});
+
+test('a page that really asked for a missing file still reloads once the home answers, and only once', async () => {
   const p = page();
   p.up = false;
   const { installChunkReload } = await import('../src/lib/chunkReload');
   installChunkReload();
-  const event = { payload: new TypeError('Failed to fetch dynamically imported module: /assets/MyIssues-abc.js'), preventDefault: vi.fn() };
-  p.listeners.get('vite:preloadError')!(event);
-  expect(event.preventDefault).not.toHaveBeenCalled();
+  const failed = () => {
+    const e = { reason: new TypeError('Failed to fetch dynamically imported module: /assets/MyIssues-abc.js'), preventDefault: vi.fn() };
+    p.listeners.get('unhandledrejection')!(e);
+    return e;
+  };
+  expect(failed().preventDefault).toHaveBeenCalled();
+  failed();
   await vi.advanceTimersByTimeAsync(30_000);
   expect(p.reload).not.toHaveBeenCalled();
   p.up = true;

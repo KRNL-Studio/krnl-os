@@ -54,3 +54,22 @@ test("the data for a link is asked for only when its workspace id is a workspace
   prefetchData(client, '/w/not-an-id/inbox');
   expect(asked).toEqual(['m570pc2nfafw9t8e6dc7v8p7xg8kc000']);
 });
+
+vi.mock('../src/agents/AgentsPage', () => {
+  throw new TypeError('Failed to fetch dynamically imported module: /assets/AgentsPage-abc.js');
+});
+
+test('a prefetch that fails is dropped: it reaches no handler that would arm a reload', async () => {
+  // Offline, or just after a deploy, a pointer passing over a link failed its prefetch, and the failure armed a full
+  // reload that could throw away what someone was typing. Opening the page asks again, and that failure is heard.
+  const unhandled = vi.fn();
+  process.on('unhandledRejection', unhandled);
+  try {
+    prefetchRoute('/w/verify/agents');
+    await vi.dynamicImportSettled();
+    await new Promise((r) => setImmediate(r));
+    expect(unhandled).not.toHaveBeenCalled();
+  } finally {
+    process.off('unhandledRejection', unhandled);
+  }
+});
