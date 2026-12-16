@@ -471,8 +471,8 @@ description paragraph. A section with no items does not render (no "None yet" li
 ### 3.5 Toolbar, Filter and Display
 
 The rule: **a page header shows at most four controls**, in this order: Filter, Display, view
-SegmentedControl, one creation action. Plus, on record pages only, a "⋯" menu. Search is not a box on list
-pages.
+SegmentedControl, one creation action. Plus, on record pages, a "⋯" menu. On a phone Agents and Connections keep
+a "⋯" too: it holds the header actions that would otherwise be bare icons. Search is not a box on list pages.
 - **Filter** (28 px ghost, `ListFilter`, label "Filter" from 1024 px up): a Popover (not a Menu) holding the
   existing cmdk `Command`: a search field over the field list (Assignee, Folder, Status, Priority, Label,
   Pinned, Stale). Enter or click on a field opens its value page in the same popover; Backspace on an empty
@@ -761,11 +761,12 @@ with the page ("Knowledge", not "Northwind Studio / All knowledge").
   no close "x", Esc closes). A removable context chip "in Website relaunch" when opened from a project.
 - Empty query groups, in order: **Suggestions** (the current page's actions, max 4), then, when opened from a
   project, a group named for it with **every page of the project** the person may open (Overview, Issues, Chat,
-  Knowledge, Boards, Apps, the set-up tools of 4.2 and Project settings, less the page on screen), **Actions** (New issue C,
+  Knowledge, Boards, Apps, the set-up tools of 4.2 that are set up there and Project settings, less the page on
+  screen; typing reaches every tool), **Actions** (New issue C,
   New doc, New board, New project, Toggle sidebar ⌘\, Switch theme, Texture), **Go to** (Inbox G I, My issues
   G M, Chat G C, Knowledge G K, Agents G A, History G H, Settings G S), **Projects**. Typing: records (issues,
   docs, boards, databases, channels, people when hosted) mixed with matching actions, settings and every page of
-  every project, grouped by kind, max 6 records per group. On a phone the placeholder is cut to "Search…" only
+  every project, grouped by kind, max 6 records per group. A row is matched on its words, never on an id. On a phone the placeholder is cut to "Search…" only
   beside the project chip, and to "Choose…" in a step, where the row also holds Cancel.
 - Rows 40, radius 6, 16 px icon, label 13 text-1, context 12 text-3 (lifts to text-2 on the selected row), Kbd
   right. Selected `--fill-selected`.
