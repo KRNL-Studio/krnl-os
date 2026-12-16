@@ -130,3 +130,54 @@ export function kitState(s: Device['status'], latest: string | null, now: number
             : null;
   return { needsUpdate, behind, updating, word };
 }
+
+type Waiting = { n: { kind: string; preview?: string | null; title: string }; older?: boolean };
+
+/**
+ * The questions that wait on you: open, not snoozed (the inbox list leaves those out) and not moved to Older, as
+ * the server's waitingCount counts them for the orange Inbox count. A question that has gone quiet for a week sits
+ * under Older in the Inbox and no longer waits.
+ */
+export const waitingQuestions = <T extends Waiting>(items: T[]): T[] => items.filter((i) => i.n.kind === 'question' && !i.older);
+
+/** The questions that have waited a week with nothing happening: the Inbox lists them under Older, and nothing
+ *  else counts them as waiting. */
+export const olderQuestions = <T extends Waiting>(items: T[]): T[] => items.filter((i) => i.n.kind === 'question' && !!i.older);
+
+/** The quiet line under "Waiting on you" that says where the older questions went. */
+export const olderLine = (n: number) => `${n} older ${n === 1 ? 'question' : 'questions'} in Inbox`;
+
+// A name can end with a session and punctuation. A slash or a dot inside a word belongs to the question.
+const NAME_END = /^(?:#[a-z0-9]{4,40})?(?:[,:;，：；、。！？،؛؟۔।]|[.!?]*(?=\s|$))/iu;
+
+/**
+ * What an agent asked, in its own words. A question's preview is the message as written, so it opens with whoever it
+ * was put to ("@Verify Owner Which venue?"): those leading names go, longest first so a name with a space in it is
+ * taken whole. Only a whole name counts, even if someone shares a name with a package scope. A possessive
+ * keeps the name. Names later in the question stay. With no words left, the notice's own title stands in.
+ */
+export function questionText(item: Waiting, names: string[]): string {
+  const known = [...new Set(names)].filter(Boolean).sort((a, b) => b.length - a.length);
+  let text = (item.n.preview ?? '').trim();
+  while (text.startsWith('@')) {
+    const lower = text.slice(1).toLowerCase();
+    const name = known.find((k) => lower.startsWith(k.toLowerCase()));
+    if (!name) break;
+    const rest = text.slice(name.length + 1);
+    // In "@Verify Owner's call" the name belongs to the sentence.
+    if (/^['’]\p{L}/u.test(rest)) return text.slice(1);
+    const end = NAME_END.exec(rest);
+    if (!end) break;
+    text = rest.slice(end[0].length).trimStart();
+  }
+  return /[\p{L}\p{N}]/u.test(text) ? text : item.n.title;
+}
+
+/**
+ * Where a question was asked, as the server names it in the notice: "Scout mentioned you in Launch" when it was put
+ * to you by name, "Scout asked a question in #general" when it was put to the channel (convex/messages.ts, and the
+ * core's chat.rs).
+ */
+export function questionWhere(item: Waiting): string | undefined {
+  return / (?:mentioned you|asked a question) in (.+)$/.exec(item.n.title)?.[1];
+}

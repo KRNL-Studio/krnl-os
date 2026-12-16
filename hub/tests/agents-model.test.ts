@@ -6,14 +6,20 @@ import {
   elapsed,
   glyphOf,
   kitState,
+  olderLine,
+  olderQuestions,
+  questionText,
+  questionWhere,
   runSections,
   runsAs,
   stepOf,
+  waitingQuestions,
   whyNoRun,
   type Availability,
   type Member,
   type Run,
 } from '../src/agents/model';
+import { phoneMore } from '../src/agents/headerMenu';
 
 const NOW = Date.UTC(2026, 11, 5, 12);
 
@@ -138,5 +144,127 @@ describe('kitState', () => {
   test('says nothing when it knows nothing', () => {
     expect(kitState(s({}), '2', NOW, REQ).word).toBeNull();
     expect(kitState(s({ kit: '1' }), null, NOW, REQ).word).toBeNull();
+  });
+});
+
+describe('the questions that wait on you', () => {
+  const q = (preview: string, extra: Record<string, unknown> = {}) => ({
+    n: { kind: 'question', title: 'Scout mentioned you in Launch', preview },
+    ...extra,
+  });
+
+  test('a question leads with what was asked, without the @name it was put to', () => {
+    // The preview is the message as written: before, the row read "Scout mentioned you in Launch" over
+    // "@Verify Owner Which venue…", so a question looked like a mention.
+    expect(questionText(q('@Verify Owner Which venue do you want?'), ['Verify Owner', 'Scout'])).toBe('Which venue do you want?');
+    expect(questionText(q('@Verify Owner, @Bea: can the slides wait?'), ['Bea', 'Verify Owner'])).toBe('can the slides wait?');
+  });
+
+  test('names later in the question, and names that only start the same way, stay', () => {
+    expect(questionText(q('Should @Bea book it?'), ['Bea'])).toBe('Should @Bea book it?');
+  });
+
+  test.each([
+    '@media print or screen?',
+    '@2pm or 4pm?',
+    '@Maya Singh, time?',
+    '@Beatrice can you?',
+    '@Bea_bot can you?',
+    '@someone is the venue booked?',
+    '@claude-code@old-mac.local#7f3a is it done?',
+    '@Zoë can you?',
+  ])('keeps an uncertain leading handle in %s', (words) => {
+    expect(questionText(q(words), ['Bea', 'claude-code'])).toBe(words);
+    expect(questionText(q(`@Bea: ${words}`), ['Bea'])).toBe(words);
+  });
+
+  test('whole known names can end with punctuation from other scripts', () => {
+    expect(questionText(q('@李明，几点？'), ['李明'])).toBe('几点？');
+    expect(questionText(q('@雪：明日？'), ['雪'])).toBe('明日？');
+    expect(questionText(q('@سارة، متى؟'), ['سارة'])).toBe('متى؟');
+    expect(questionText(q('@Zoë、@李明。Which venue?'), ['Zoë', '李明'])).toBe('Which venue?');
+  });
+
+  test('a whole known name can include a session or a space', () => {
+    // A session mention: the agent's name, then its session after a #.
+    expect(questionText(q('@claude-code#7f3a is it done?'), ['claude-code'])).toBe('is it done?');
+    expect(questionText(q('@VERIFY OWNER which one?'), ['Verify Owner'])).toBe('which one?');
+    expect(questionText(q('@Verify Owner ?'), ['Verify Owner'])).toBe('Scout mentioned you in Launch');
+  });
+
+  test('a leading @ that is not a whole handle is part of what was said, and stays', () => {
+    // A package name, not a person: the fallback took "@types/react" as a handle and the row read
+    // "19 breaks the build: pin to 18?".
+    expect(questionText(q('@types/react 19 breaks the build: pin to 18?'), ['Verify Owner'])).toBe('@types/react 19 breaks the build: pin to 18?');
+    expect(questionText(q('@2pm, or later?'), [])).toBe('@2pm, or later?');
+    expect(questionText(q('@scope/pkg'), [])).toBe('@scope/pkg');
+  });
+
+  test('a package keeps its scope even when a member has the same name', () => {
+    const words = '@types/react 19 breaks the build. Pin to 18?';
+    expect(questionText(q(words), ['Types'])).toBe(words);
+    expect(questionText(q(`@Verify Owner, ${words}`), ['Verify Owner', 'types'])).toBe(words);
+    expect(questionText(q('@team.tools/core or the old package?'), ['team'])).toBe('@team.tools/core or the old package?');
+  });
+
+  test('punctuation in the first word after a mention stays with the word', () => {
+    expect(questionText(q('@Bea: .env or .env.local?'), ['Bea'])).toBe('.env or .env.local?');
+    expect(questionText(q('@Someone !important here?'), ['Someone'])).toBe('!important here?');
+  });
+
+  test('a name followed by punctuation still ends there, and a name the sentence uses keeps its words', () => {
+    // A member named "Verify Owner", then an apostrophe: the name is part of the question, so only the @ goes.
+    // Before, the name did not match and "@Verify" went as an unknown handle: "Owner's call: which venue?".
+    expect(questionText(q("@Verify Owner's call: which venue?"), ['Verify Owner', 'Scout'])).toBe("Verify Owner's call: which venue?");
+    expect(questionText(q('@Verify Owner\u2019s call: which venue?'), ['Verify Owner'])).toBe('Verify Owner\u2019s call: which venue?');
+    expect(questionText(q('@Verify Owner. Which venue?'), ['Verify Owner'])).toBe('Which venue?');
+    expect(questionText(q('@Verify Owner! Which venue?'), ['Verify Owner'])).toBe('Which venue?');
+    expect(questionText(q('(@Verify Owner) which venue?'), ['Verify Owner'])).toBe('(@Verify Owner) which venue?');
+  });
+
+  test('where a question was asked comes from its notice, a project or a channel', () => {
+    expect(questionWhere(q('x'))).toBe('Launch');
+    expect(questionWhere({ n: { kind: 'question', title: 'Scout mentioned you in #general', preview: 'x' } })).toBe('#general');
+    expect(questionWhere({ n: { kind: 'question', title: 'Scout asked you', preview: 'x' } })).toBeUndefined();
+    // A question put to a channel rather than to you by name: the notice says "asked a question in".
+    expect(questionWhere({ n: { kind: 'question', title: 'Scout asked a question in #general', preview: 'x' } })).toBe('#general');
+    expect(questionWhere({ n: { kind: 'question', title: 'Scout asked a question in Launch', preview: 'x' } })).toBe('Launch');
+  });
+
+  test('a question with no words of its own keeps the notice title', () => {
+    expect(questionText(q('@Verify Owner'), ['Verify Owner'])).toBe('Scout mentioned you in Launch');
+    expect(questionText(q(''), [])).toBe('Scout mentioned you in Launch');
+  });
+
+  test('only open questions that have not moved to Older wait, as the orange Inbox count reads them', () => {
+    const items = [q('a'), q('b', { older: true }), { n: { kind: 'mention', title: 'm', preview: 'x' } }, q('c', { older: false })];
+    expect(waitingQuestions(items).map((i) => i.n.preview)).toEqual(['a', 'c']);
+  });
+
+  test('the older questions are counted apart, and the line that names them says one or many', () => {
+    const items = [q('a'), q('b', { older: true }), { n: { kind: 'mention', title: 'm', preview: 'x' }, older: true }, q('c', { older: true })];
+    expect(olderQuestions(items).map((i) => i.n.preview)).toEqual(['b', 'c']);
+    expect(olderLine(1)).toBe('1 older question in Inbox');
+    expect(olderLine(3)).toBe('3 older questions in Inbox');
+  });
+});
+
+describe("the Agents header's phone menu", () => {
+  const ids = (items: ReturnType<typeof phoneMore>) => items.map((i) => ('id' in i ? i.id : 'group' in i ? `group:${i.group}` : '-'));
+
+  test('names Start a run, Connect a device for an admin, and History', () => {
+    const went: string[] = [];
+    const items = phoneMore({ run: { onSelect: () => {}, blocked: null }, connect: () => {}, history: '/w/w/history', navigate: (to) => went.push(to) });
+    expect(ids(items)).toEqual(['run', 'connect', 'history']);
+    const history = items.find((i) => 'id' in i && i.id === 'history');
+    if (history && 'id' in history) history.onSelect?.();
+    expect(went).toEqual(['/w/w/history']);
+  });
+
+  test('a run that cannot start is greyed under a line that says why; no device for someone who is not an admin', () => {
+    const items = phoneMore({ run: { onSelect: () => {}, blocked: 'No agent can start a run' }, history: '/h', navigate: () => {} });
+    expect(ids(items)).toEqual(['group:No agent can start a run', 'run', 'history']);
+    const run = items.find((i) => 'id' in i && i.id === 'run');
+    expect(run && 'id' in run && run.disabled).toBe(true);
   });
 });
