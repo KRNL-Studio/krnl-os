@@ -52,7 +52,7 @@ test('an empty value is marked, so a list can leave it blank', () => {
     expect(render('number', undefined, editable)?.textContent).toBe('Empty');
     expect(render('date', undefined, editable)?.textContent).toBe('Empty');
   }
-  expect(render('select', '', true, { options: [{ id: 'a', name: 'A' }] })?.textContent).toBe('Empty');
+  expect(render('select', undefined, true, { options: [{ id: 'a', name: 'A' }] })?.textContent).toBe('Empty');
 });
 
 test('a value is not marked empty', () => {

@@ -78,7 +78,10 @@ async function open(databaseId: string) {
             createElement(
               Routes,
               null,
-              createElement(Route, { path: '/w/:workspaceId/databases/:databaseId', element: createElement(DatabasePage) }),
+              createElement(Route, {
+                path: '/w/:workspaceId/databases/:databaseId',
+                element: createElement(DatabasePage),
+              }),
             ),
           ),
         ),

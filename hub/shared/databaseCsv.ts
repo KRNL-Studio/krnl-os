@@ -46,7 +46,8 @@ export function readCsv(text: string) {
  * plain format. Trailing zeros are not kept: 1200.50 is the number 1200.5.
  * Empty cells are left out of the guess. A column where any one value fails stays text.
  */
-const NUMBER_CELL = /^-?(?:([₹$]) ?)?([1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]?(?:,[0-9]{2})*,[0-9]{3}|0|[1-9][0-9]*)(\.[0-9]+)?(%)?$/;
+const NUMBER_CELL =
+  /^-?(?:([₹$]) ?)?([1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]?(?:,[0-9]{2})*,[0-9]{3}|0|[1-9][0-9]*)(\.[0-9]+)?(%)?$/;
 function numberColumn(values: string[]): Property['settings'] | null {
   if (!values.length) return null;
   const currencies = new Set<string>();

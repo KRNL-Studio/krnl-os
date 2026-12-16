@@ -37,8 +37,14 @@ describe('a board with nothing to group by', () => {
   it('offers nothing to someone who cannot edit', () => {
     for (const properties of [[prop('stage', 'status')], [prop('title', 'title')]])
       expect(
-        noGroupProperty({ properties, config: {}, editable: false, configurable: false, change: vi.fn(), addProperty: vi.fn() })
-          .action,
+        noGroupProperty({
+          properties,
+          config: {},
+          editable: false,
+          configurable: false,
+          change: vi.fn(),
+          addProperty: vi.fn(),
+        }).action,
       ).toBeUndefined();
   });
 

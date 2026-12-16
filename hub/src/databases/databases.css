@@ -64,15 +64,13 @@
   gap: 4px;
   flex: 1 1 auto;
   min-width: 0;
-  /* Down over the bar's hairline, so the active tab's 2 px underline covers it and is not cut off. */
-  margin-bottom: -1px;
+  margin-bottom: -1px; /* over the hairline, so the active tab's underline covers it */
   overflow: hidden;
 }
 .db-viewbar-lead > [data-slot='tabs'],
 .db-viewbar-lead > .db-linked-head,
 .db-linked-head > [data-slot='tabs'] { align-self: stretch; }
-/* The tab strip fills the bar, so the active tab's underline lands on the hairline, here and in a linked view. */
-/* min-height: 0 undoes the phone's 48 px tab strip (mobile.css), which the 44 px bar would cut the underline off. */
+/* The strip fills the bar (min-height undoes the phone's 48 px, mobile.css), so the underline lands on the hairline. */
 .db-viewbar-lead [role='tablist'] { height: 100%; min-height: 0; }
 .db-viewbar-lead [data-slot='tabs-trigger']::after { bottom: 0; }
 .db-tools { display: flex; align-items: center; gap: 4px; flex: none; }
@@ -108,18 +106,11 @@
 }
 @media (max-width: 767px) {
   .db-page-body { padding: 16px 16px 48px; }
-  /* The tabs get a 44 px row of their own, with the hairline under them, and the tools a row under that, so a
-     tab's name is never cut to a few letters. The hairline is drawn first, so the active tab's underline covers it. */
+  /* The tabs get a 44 px row of their own above the tools; its hairline is drawn first, under the underline. */
   .db-viewbar { height: var(--h-44); gap: 4px; }
   .db-viewbar:has(> .db-viewbar-lead) { flex-wrap: wrap; height: auto; border-bottom: 0; }
   .db-viewbar > .db-viewbar-lead { position: relative; flex: 1 0 100%; height: var(--h-44); margin-bottom: 0; }
-  .db-viewbar > .db-viewbar-lead::before {
-    content: '';
-    position: absolute;
-    inset: auto 0 0;
-    height: 1px;
-    background: var(--border);
-  }
+  .db-viewbar > .db-viewbar-lead::before { content: ''; position: absolute; inset: auto 0 0; height: 1px; background: var(--border); }
   .db-viewbar-lead + .db-tools { height: var(--h-44); margin-left: auto; }
   .db-viewbar-lead [role='tablist'] { mask-image: linear-gradient(to right, var(--foreground) calc(100% - 16px), transparent); }
   .db-tools { gap: 0; }
@@ -332,37 +323,17 @@
 .db-progress::-moz-progress-bar { background: var(--foreground); }
 .db-skeleton { min-height: 240px; }
 
-/* Phone table: rows become cards 8 px apart, each with its tick box inside the card's frame, top left. The whole
-   card past the tick box is the button that opens the row. */
+/* Phone table: cards 8 px apart, the tick box inside the frame; the rest of the card is the button that opens it. */
 .db-card-list { display: grid; gap: 8px; }
 .db-card-list > ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
-.db-card-row {
-  display: flex;
-  align-items: flex-start;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--card);
-  transition: background-color var(--dur-fast) var(--ease-standard);
-}
+.db-card-row { display: flex; align-items: flex-start; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card); }
+.db-card-row { transition: background-color var(--dur-fast) var(--ease-standard); }
 .db-card-row:has(> .select-check) { padding-left: 12px; }
 .db-card-row > .select-check { margin-top: 12px; }
 .db-card-row:has(> .db-card:hover) { background: var(--fill-hover); transition-duration: 0ms; }
-.db-card {
-  display: grid;
-  justify-content: stretch;
-  align-content: start;
-  flex: 1;
-  gap: 8px;
-  min-width: 0;
-  height: auto;
-  padding: 12px;
-  justify-items: start;
-  text-align: left;
-  white-space: normal;
-  font-weight: 400;
-  color: var(--foreground);
-  border-radius: var(--radius-lg);
-}
+.db-card { display: grid; flex: 1; gap: 8px; min-width: 0; height: auto; padding: 12px; border-radius: var(--radius-lg); }
+.db-card { justify-content: stretch; align-content: start; justify-items: start; text-align: left; white-space: normal; }
+.db-card { font-weight: 400; color: var(--foreground); }
 .db-card:hover { background: transparent; }
 .db-card-title { font-size: var(--text-md); font-weight: 600; overflow-wrap: anywhere; }
 .db-card-fields { display: grid; gap: 4px; width: 100%; margin: 0; }
@@ -401,10 +372,8 @@
 [data-slot='row-trailing'] .db-list-properties { max-width: 65cqw; }
 /* The second line of a narrow list row: each property's name, then its value, on one line. */
 .db-list-narrow .db-fields { display: flex; align-items: center; gap: 4px; }
-/* A wide list's values sit on fixed columns under a row of labels that stays at the top as the list scrolls. An
-   empty value shows nothing, so "Empty" does not run down the list, until its row is hovered or has focus. A
-   narrow list's second line shows the first two values that are set (listFields.ts), each cut with an ellipsis,
-   never part way through a letter at the edge. */
+/* A wide list: fixed columns under sticky labels, and an empty value blank until its row is hovered or focused.
+   A narrow list: the first two set values (listFields.ts), each cut with an ellipsis. */
 .db-list-head { position: sticky; top: 0; z-index: 1; background: var(--background); }
 .db-list-properties:not(.db-list-narrow) [data-empty] { visibility: hidden; }
 [data-slot='list-row']:is(:hover, :focus-within) .db-list-properties [data-empty] { visibility: visible; }
@@ -607,25 +576,14 @@
 }
 .db-timeline-edge { width: 8px; flex-shrink: 0; cursor: ew-resize; touch-action: none; }
 .db-timeline-edge:hover { background: var(--fill-pressed) !important; }
-/* The bar is its name. The open arrow lies over the bar's end, unseen until the bar is hovered or has focus, so it
-   never crowds the name out; it stays in the tab order and in reach of a screen reader, and shows on touch. */
-.db-timeline-open {
-  position: absolute;
-  top: 0;
-  right: 8px;
-  bottom: 0;
-  width: var(--h-24);
-  opacity: 0;
-}
+/* The open arrow lies over the bar's end, unseen until hover or focus (always on touch), and stays in reach. */
+.db-timeline-open { position: absolute; top: 0; right: 8px; bottom: 0; width: var(--h-24); opacity: 0; }
 .db-timeline-bar > .db-timeline-open,
 .db-timeline-bar > .db-timeline-open:hover { background: inherit; }
 .db-timeline-bar:is(:hover, :focus-within) > .db-timeline-open { opacity: 1; }
-@media (hover: none) {
-  .db-timeline-open { opacity: 1; }
-}
+@media (hover: none) { .db-timeline-open { opacity: 1; } }
 .db-timeline-phone { display: none !important; }
-/* A row whose bar is out of view, or only a sliver in it, shows a chip at that edge: after the pane's gap on the
-   left, 8 px in on the right. It comes after the pane's gap in the row, so the gap keeps its place. */
+/* A bar out of view, or a sliver, gets a chip at that edge; it comes after the pane's gap, which keeps its place. */
 .db-timeline-edge-chip { position: sticky; z-index: 3; order: 1; flex: none; max-width: 160px; }
 .db-timeline-edge-chip[data-side='before'] { left: calc(var(--timeline-inset, 0px) + 4px); }
 .db-timeline-edge-chip[data-side='after'] { right: 8px; margin-left: auto; }
@@ -661,19 +619,10 @@
 @media (max-width: 639px) {
   .db-timeline .db-timeline-bar { top: 4px; height: var(--h-36); overflow: visible; }
   .db-timeline-bar > [data-slot='button']:not(.db-timeline-phone) { display: none; }
-  .db-timeline .db-timeline-phone {
-    position: absolute;
-    inset: 0;
-    display: block !important;
-    min-width: 44px;
-    padding: 0 8px;
-    text-align: left;
-    white-space: nowrap;
-    /* clip, not hidden: hidden would make the button the scroller its sticky name keeps to, and hide the name. */
-    overflow: clip;
-    text-overflow: ellipsis;
-  }
-  /* On a phone a row is as tall as a touch target, so the edge chip drops its frame and reads as a line of text. */
+  .db-timeline .db-timeline-phone { position: absolute; inset: 0; display: block !important; min-width: 44px; padding: 0 8px; }
+  /* clip, not hidden: hidden makes the button the scroller its sticky name keeps to. */
+  .db-timeline .db-timeline-phone { text-align: left; white-space: nowrap; overflow: clip; text-overflow: ellipsis; }
+  /* A row is no taller than the chip here, so the chip drops its frame. */
   .db-timeline-edge-chip { border-color: transparent; background: var(--background); }
 }
 
@@ -751,19 +700,8 @@
 .bn-shadcn .db-linked-view svg.db-header-icon { width: 14px; height: 14px; }
 
 /* A form's hidden default: a 32 px value in a field's frame (spec 2.7, 3.9), so an empty one reads as a field. */
-.db-form-default {
-  display: flex;
-  flex: 1 1 auto;
-  align-items: center;
-  min-width: 0;
-  min-height: var(--h-32);
-  padding: 0 8px;
-  border: 1px solid var(--input);
-  border-radius: var(--radius-md);
-  font-size: var(--text-sm);
-}
+.db-form-default { display: flex; flex: 1 1 auto; align-items: center; min-width: 0; min-height: var(--h-32); }
+.db-form-default { padding: 0 8px; border: 1px solid var(--input); border-radius: var(--radius-md); font-size: var(--text-sm); }
 .db-form-default:hover { background: var(--fill-hover); }
 .db-form-default .db-cell-edit { opacity: 1; color: var(--faint-foreground); }
-@media (max-width: 767px) {
-  .db-form-default { min-height: var(--h-44); }
-}
+@media (max-width: 767px) { .db-form-default { min-height: var(--h-44); } }

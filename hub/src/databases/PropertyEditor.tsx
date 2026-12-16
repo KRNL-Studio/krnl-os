@@ -211,7 +211,11 @@ export function PropertyEditor({
   };
   const beginNew = () => {
     setIsNew(true);
-    setDraft({ id: `p_${crypto.randomUUID().replace(/-/g, '')}`, name: freeName('New property', properties), type: 'text' });
+    setDraft({
+      id: `p_${crypto.randomUUID().replace(/-/g, '')}`,
+      name: freeName('New property', properties),
+      type: 'text',
+    });
     setQuery('');
     setView({ step: 'type' });
   };

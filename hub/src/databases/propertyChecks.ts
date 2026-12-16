@@ -22,7 +22,8 @@ export function nameProblem(draft: Property, properties: Property[]) {
   if (other) return `Another property is called “${other.name}”. Choose a different name.`;
   // A new or changed name may not be another property's ID, which an agent could read as either.
   const saved = properties.find((p) => p.id === draft.id);
-  const owner = saved?.name === draft.name ? undefined : properties.find((p) => p.id !== draft.id && p.id === draft.name);
+  const owner =
+    saved?.name === draft.name ? undefined : properties.find((p) => p.id !== draft.id && p.id === draft.name);
   if (owner) return `“${draft.name}” is the ID of the property ${owner.name}. Choose a different name.`;
   return undefined;
 }

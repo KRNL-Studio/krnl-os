@@ -524,11 +524,7 @@ export function TableGrid({
             }
           }}
         >
-          <div
-            className="db-grid-header"
-            role="row"
-            style={{ width: virtualColumns.getTotalSize() + GRID_TRAIL }}
-          >
+          <div className="db-grid-header" role="row" style={{ width: virtualColumns.getTotalSize() + GRID_TRAIL }}>
             {visibleColumns.map((i) => (
               <div
                 role="columnheader"

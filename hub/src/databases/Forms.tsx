@@ -222,7 +222,9 @@ export function FormBuilder({
       </fieldset>
       <fieldset className="space-y-2">
         <legend className="mb-1 text-sm font-medium">Hidden defaults</legend>
-        <p className="text-xs text-muted-foreground">Every response gets these values. Leave one empty to set nothing.</p>
+        <p className="text-xs text-muted-foreground">
+          Every response gets these values. Leave one empty to set nothing.
+        </p>
         {database.properties
           .filter((p) => !automatic(p.type) && p.type !== 'files' && !fields.some((f) => f.propertyId === p.id))
           .map((p) => (

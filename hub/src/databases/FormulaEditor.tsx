@@ -110,16 +110,17 @@ export function FormulaEditor({
         <p className="text-xs font-medium text-muted-foreground">Preview</p>
         {!working && <p className="text-sm text-muted-foreground">Values show here once the expression works.</p>}
         {working && preview?.rows.length === 0 && <p className="text-sm text-muted-foreground">No rows yet.</p>}
-        {working && preview?.rows.map(
-          (row: { id: string; title: string; value: Parameters<typeof displayValue>[0]; error?: string }) => (
-            <p key={row.id} className="flex min-w-0 items-baseline gap-2 text-sm">
-              <span className="min-w-0 truncate text-ink-600">{row.title}</span>
-              <span className={`ml-auto shrink-0 font-mono text-sm ${row.error ? 'text-danger-fg' : ''}`}>
-                {row.error ?? (displayValue(row.value) || 'Empty')}
-              </span>
-            </p>
-          ),
-        )}
+        {working &&
+          preview?.rows.map(
+            (row: { id: string; title: string; value: Parameters<typeof displayValue>[0]; error?: string }) => (
+              <p key={row.id} className="flex min-w-0 items-baseline gap-2 text-sm">
+                <span className="min-w-0 truncate text-ink-600">{row.title}</span>
+                <span className={`ml-auto shrink-0 font-mono text-sm ${row.error ? 'text-danger-fg' : ''}`}>
+                  {row.error ?? (displayValue(row.value) || 'Empty')}
+                </span>
+              </p>
+            ),
+          )}
       </div>
       <Card render={<details />} className="group p-3">
         <summary className="flex cursor-pointer list-none items-center gap-1.5 text-sm font-medium text-ink-700 [&::-webkit-details-marker]:hidden">

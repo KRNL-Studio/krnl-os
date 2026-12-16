@@ -29,7 +29,11 @@ export function noGroupProperty({ properties, config, editable, configurable, ch
     return {
       line: 'Choose a status, select or person property to make the board’s columns',
       action: configurable
-        ? { label: `Group by ${candidate.name}`, icon: Kanban, onClick: () => change({ ...config, groupBy: candidate.id }) }
+        ? {
+            label: `Group by ${candidate.name}`,
+            icon: Kanban,
+            onClick: () => change({ ...config, groupBy: candidate.id }),
+          }
         : undefined,
     };
   return {

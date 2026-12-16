@@ -44,7 +44,9 @@ const database = {
 const question = (propertyId: string, label: string): FormField => ({ propertyId, label, help: '', required: false });
 
 function render(fields?: FormField[]) {
-  const form = fields ? ({ _id: 'f1', name: 'Leads', fields, defaults: {} } as unknown as Doc<'databaseForms'>) : undefined;
+  const form = fields
+    ? ({ _id: 'f1', name: 'Leads', fields, defaults: {} } as unknown as Doc<'databaseForms'>)
+    : undefined;
   act(() => root.render(<FormBuilder database={database} form={form} saved={() => {}} />));
 }
 

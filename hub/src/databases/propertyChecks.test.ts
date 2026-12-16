@@ -50,9 +50,23 @@ test('Add is allowed only once the server would accept the property', () => {
   expect(canSave(formula('prop("Nope")'), properties)).toBe(false);
   expect(canSave(formula('prop("Points") + 1'), properties)).toBe(true);
   expect(canSave({ id: 'r', name: 'Link', type: 'relation' }, properties)).toBe(false);
-  expect(canSave({ id: 'r', name: 'Link', type: 'relation', settings: { relation: { databaseId: '' } } }, properties)).toBe(false);
-  expect(canSave({ id: 'r', name: 'Link', type: 'relation', settings: { relation: { databaseId: 'db2' } } }, properties)).toBe(true);
-  expect(canSave({ id: 'u', name: 'Count', type: 'rollup', settings: { rollup: { relationId: '', operation: 'count' } } }, properties)).toBe(false);
-  expect(canSave({ id: 'u', name: 'Count', type: 'rollup', settings: { rollup: { relationId: 'p_link', operation: 'count' } } }, properties)).toBe(true);
+  expect(
+    canSave({ id: 'r', name: 'Link', type: 'relation', settings: { relation: { databaseId: '' } } }, properties),
+  ).toBe(false);
+  expect(
+    canSave({ id: 'r', name: 'Link', type: 'relation', settings: { relation: { databaseId: 'db2' } } }, properties),
+  ).toBe(true);
+  expect(
+    canSave(
+      { id: 'u', name: 'Count', type: 'rollup', settings: { rollup: { relationId: '', operation: 'count' } } },
+      properties,
+    ),
+  ).toBe(false);
+  expect(
+    canSave(
+      { id: 'u', name: 'Count', type: 'rollup', settings: { rollup: { relationId: 'p_link', operation: 'count' } } },
+      properties,
+    ),
+  ).toBe(true);
   expect(canSave({ id: 'x', name: 'Points', type: 'text' }, properties)).toBe(false);
 });
