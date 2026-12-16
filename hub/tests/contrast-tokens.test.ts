@@ -233,8 +233,9 @@ describe('people on a board', () => {
 });
 
 // Project marks (spec 2.5) and the edges of a box, a radio and a switch's track are graphics a person must see to use
-// the screen, so each reaches 3:1 on every ground it sits on (WCAG 1.4.11), a hovered or selected row included. A mark
-// mixed toward the panel was 1.1 to 2.3:1 in dark; a box's edge in --input was about 1.4:1, the off track 1.5:1.
+// the screen, so each reaches 3:1 (WCAG 1.4.11). A mark does on every ground, a hovered or selected row included; it
+// was 1.1 to 2.3:1 in dark, mixed toward the panel. An edge does on every base ground (a box's edge in --input was
+// about 1.4:1, the off track 1.5:1); on a filled row in dark it can fall to 2.5:1, which is not checked here.
 const hex = ([r, g, b]: Rgba) => `#${[r, g, b].map((c) => Math.round(c).toString(16).padStart(2, '0')).join('')}`;
 function fromOklab([L, a, b]: [number, number, number]): Rgba {
   const [l, m, s] = [L + 0.3963377774 * a + 0.2158037573 * b, L - 0.1055613458 * a - 0.0638541728 * b, L - 0.0894841775 * a - 1.291485548 * b].map(
@@ -273,6 +274,17 @@ describe.each(['light', 'dark'] as const)('graphics a person must see, %s mode',
       }),
     );
     expect(failing).toEqual([]);
+  });
+
+  it("the colour picker's check, drawn on the chosen mark, reaches 3:1", () => {
+    // In text-foreground it sat on a mark mixed toward that same colour: 1.6 to 3.1:1.
+    const failing = PROJECT_COLOURS.flatMap((c) => {
+      const r = contrast(token(theme, 'background'), markIn(theme, c));
+      return r < LINE ? [`${c}: ${r.toFixed(2)}`] : [];
+    });
+    expect(failing).toEqual([]);
+    const picker = readFileSync(new URL('../src/shell/ColourPicker.tsx', import.meta.url), 'utf8');
+    expect(picker).toMatch(/<Check className="[^"]*text-background/);
   });
 
   it('the edge of a box or radio, and an off switch, reach 3:1 on every base ground; the off thumb on its track too', () => {

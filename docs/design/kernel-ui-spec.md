@@ -192,8 +192,9 @@ Everything else is neutral:
 - Identity: `--id-c` dark `0.13 -> 0.08`, light `0.15 -> 0.10`; `--tint-c` dark `0.045 -> 0.03`. Avatars stay
   hue-coded but stop glowing pink (`13-project-overview-dark`).
 - Project marks: an 8 px circle in `markFill(c)`, which is `color-mix(in oklab, markColour(c) 65%, var(--foreground))`:
-  the chroma stays as it was and the lightness moves away from every ground, so a mark reaches 3:1 (WCAG 1.4.11) in
-  both themes, on a hovered or selected row too. Mixed toward `--background` it was 1.1 to 2.3:1 in dark. No 22 px
+  the hue stays and the lightness moves away from every ground (the chroma drops by a third), so a mark reaches 3:1 (WCAG 1.4.11) in
+  both themes, on a hovered or selected row too. Mixed toward `--background` it was 1.1 to 2.3:1 in dark. A check drawn on a mark
+  (the colour picker) is `--background`, the mark's own contrast. No 22 px
   coloured "W" tiles anywhere.
 - Workspace tile: 20 px, `--radius-xs`, `--fill-selected` ground, text-1 initial 11/600 (an initials case,
   see 2.8). The workspace colour is not shown in chrome.

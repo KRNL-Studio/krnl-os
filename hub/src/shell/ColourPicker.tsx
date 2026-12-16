@@ -94,7 +94,7 @@ export function ColourPicker({
                 onClick={() => pick(c)}
               >
                 <CrumbMark colour={c} className="size-4" />
-                {on && <Check className="absolute size-2.5 text-foreground" strokeWidth={3} aria-hidden />}
+                {on && <Check className="absolute size-2.5 text-background" strokeWidth={3} aria-hidden />}
               </Button>
             </Hint>
           );

@@ -69,8 +69,8 @@ export function markColour(stored: string | null | undefined): string {
 }
 
 /**
- * The fill of a project's 8 px mark (spec 2.5): its colour mixed 35% toward the text colour. That keeps the hue's
- * chroma as it was and moves its lightness away from every ground, so the mark reaches 3:1 as a graphic (WCAG
+ * The fill of a project's 8 px mark (spec 2.5): its colour mixed 35% toward the text colour. That keeps the hue
+ * and moves its lightness away from every ground (the chroma drops by a third), so the mark reaches 3:1 as a graphic (WCAG
  * 1.4.11) in both themes, on a selected row too. Mixed toward the panel it was 1.1 to 2.3:1 in dark.
  */
 export function markFill(stored: string | null | undefined): string {

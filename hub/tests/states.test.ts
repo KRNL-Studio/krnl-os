@@ -272,7 +272,7 @@ describe('Empty', () => {
     vi.restoreAllMocks();
   });
 
-  test('an empty in a section, or outside a panel, keeps its own 96 px', () => {
+  test('a section empty keeps its own 96 px, and outside a panel nothing is measured', () => {
     render(h('main', { 'data-slot': 'sidebar-inset' }, h(Empty, { line: 'None', texture: false })));
     expect(host.querySelector<HTMLElement>('[data-slot=empty]')!.style.getPropertyValue('--empty-at')).toBe('');
     render(h('div', null, h(Empty, { line: 'None' })));
