@@ -137,7 +137,7 @@ export function DeleteAccount() {
       title={native ? 'Delete local profile' : 'Delete account'}
       description={
         native
-          ? 'Your local profile and History go. Your hosted account is not touched'
+          ? 'Your local profile and History go. Accounts on servers are not touched'
           : 'Your account, History and sign-in go. What you wrote for others stays'
       }
     >

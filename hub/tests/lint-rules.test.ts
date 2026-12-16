@@ -257,9 +257,13 @@ tester.run('atlas/system-dialog', atlas.rules['system-dialog'], {
 tester.run('atlas/class-discipline', atlas.rules['class-discipline'], {
   valid: [
     { code: `<div className="transition-colors duration-(--dur-fast) font-medium rounded-md h-9 w-60" />`, ...jsx },
-    // A calc or percentage is not a px size, and min-h is not h.
-    { code: `<div className="max-h-[calc(100dvh-2rem)] w-[calc(100%-1rem)] min-h-[40px] h-(--h-44)" />`, ...jsx },
+    // A calc with no px in it, a rem or a percentage is not a px size.
+    { code: `<div className="max-h-[calc(100dvh-2rem)] w-[calc(100%-1rem)] max-w-[12rem] min-h-16 h-(--h-44)" />`, ...jsx },
     `const tracking = 'tracking-tight';`,
+    // The one ring, placed inside a tab; a ring that is not about focus (today in a calendar); white is not text-white-ish.
+    { code: `<a className="focus-visible:rounded-md focus-visible:-outline-offset-2 data-today:ring-1 data-today:ring-border text-primary-foreground" />`, ...jsx },
+    // A popup that shows on focus keeps its elevation.
+    { code: `<nav className="sr-only focus-within:not-sr-only focus-within:shadow-float" />`, ...jsx },
   ],
   invalid: [
     { code: `<div className="transition-all hover:-translate-y-px" />`, ...jsx, errors: [{ messageId: 'found' }] },
@@ -271,6 +275,17 @@ tester.run('atlas/class-discipline', atlas.rules['class-discipline'], {
     // The agent table's group row and the old dark-only button patches (spec 9, item 6).
     { code: `<TableRow className="bg-muted/40 hover:bg-muted/40" />`, ...jsx, errors: [{ messageId: 'found' }] },
     { code: `<div className="bg-black/5 dark:bg-white/10" />`, ...jsx, errors: [{ messageId: 'found' }] },
+    // U72: the doc column at 828px, a table at 700px, the mention list at 280px.
+    { code: `<article className="mx-auto max-w-[828px]" />`, ...jsx, errors: [{ messageId: 'found', data: { name: 'max-w-[828px]', why: 'is a width or height in pixels; use a step, a PageBody width or calc(var(--spacing) * n) (spec 2.7)' } }] },
+    { code: 'const c = `sm:min-w-[700px] max-h-[min(280px,45vh)] min-h-[40px]`;', errors: [{ messageId: 'found' }, { messageId: 'found' }, { messageId: 'found' }] },
+    // U30: the box-shadow rings and the hidden ones (ProjectTabs, FormulaEditor, EnableDialog, the doc title).
+    { code: `<Link className="focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none" />`, ...jsx, errors: [{ messageId: 'found' }, { messageId: 'found' }, { messageId: 'found' }] },
+    { code: `<div className="focus-within:ring-3 focus-within:ring-ring" />`, ...jsx, errors: [{ messageId: 'found' }, { messageId: 'found' }] },
+    // The same rings and hidden rings behind a prefixed focus variant, or as a border.
+    { code: `<div className="keyboard-focus-within:ring-2 group-focus-visible:outline-hidden focus-visible:border-ring focus:outline-0" />`, ...jsx, errors: [{ messageId: 'found' }, { messageId: 'found' }, { messageId: 'found' }, { messageId: 'found' }] },
+    { code: `const field = 'outline-none focus-visible:ring-0';`, errors: [{ messageId: 'found', data: { name: 'focus-visible:ring-0', why: 'draws a second focus ring or hides the one ring; index.css draws it, and a framed field takes data-field-frame (spec 2.10)' } }] },
+    // U58: white in both themes, on the Inbox count and the release logos.
+    { code: `<span className="data-waiting:bg-primary-fill data-waiting:text-white text-white/80" />`, ...jsx, errors: [{ messageId: 'found' }, { messageId: 'found' }] },
   ],
 });
 
@@ -299,13 +314,15 @@ tester.run('atlas/no-interactive-title', atlas.rules['no-interactive-title'], {
 
 tester.run('atlas/no-raw-controls', atlas.rules['no-raw-controls'], {
   valid: [
-    { code: `<><Button variant="ghost">Go</Button><Input value={v} /></>`, ...jsx },
+    { code: `<><Button variant="ghost">Go</Button><Input value={v} /><Textarea variant="bare" /></>`, ...jsx },
     // A bare element that only says what a primitive renders as: the sidebar's sub-link drawn as a button.
     { code: `<SidebarMenuSubButton render={<button type="button" aria-label="New folder" onClick={add} />}>New folder</SidebarMenuSubButton>`, ...jsx },
   ],
   invalid: [
     { code: `<button type="button" onClick={go}>Go</button>`, ...jsx, errors: [{ messageId: 'found', data: { name: 'button' } }] },
     { code: `<input value={v} />`, ...jsx, errors: [{ messageId: 'found', data: { name: 'input' } }] },
+    // U72: five raw text areas had none of the field's frame or ring (the release title, the composer, a formula).
+    { code: `<textarea rows={1} value={v} className="w-full resize-none bg-transparent outline-none" />`, ...jsx, errors: [{ messageId: 'found', data: { name: 'textarea' } }] },
     // The workspace switcher before wave 5: a trigger drawn by hand, with its own height, padding and hover.
     {
       code: `<DropdownMenuTrigger render={<button type="button" className="flex h-7 w-full items-center rounded-md px-1.5 hover:bg-fill-hover" />}>{name}</DropdownMenuTrigger>`,
@@ -385,7 +402,6 @@ describe('the overhaul rules hold everywhere', () => {
       'src/lib/utils.ts',
       'src/homes/HomeSwitcher.tsx',
       'src/app/App.tsx',
-      'src/folders/SidebarFolders.tsx',
       'src/devmode/embed/panel.ts',
       'desktop/authkit.tsx',
       'preview/fixtures.ts',

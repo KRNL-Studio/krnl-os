@@ -5,6 +5,7 @@ import type { Challenge, CheckpointReceipt, CheckpointRef, ControlReceipt, Manif
 import { BackupClient, hashJson, hex, keyFromSeed, makeCheckpoint, newKey, openCheckpoint, ownerFromEntropy, publicKey, verifySigned } from './backup.test-client';
 import { ddl } from './engine/sql';
 import { startFakeR2, type FakeR2 } from './fake-r2';
+import { dropSchema } from './testing';
 
 const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
 const SCHEMA = `t_backup_${hex(8)}`;
@@ -34,7 +35,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   try {
-    if (sql) await sql`drop schema if exists ${sql(SCHEMA)} cascade`;
+    if (sql) await dropSchema(sql, SCHEMA);
   } finally {
     vi.unstubAllEnvs();
     await Promise.all([sql?.end(), bucket?.close()]);

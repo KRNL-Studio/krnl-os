@@ -603,7 +603,7 @@ function SidebarMenuBadge({
       data-sidebar="menu-badge"
       data-waiting={waiting ? "" : undefined}
       className={cn(
-        "pointer-events-none absolute right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-fill-selected px-1 text-2xs font-medium text-muted-foreground tabular-nums data-waiting:bg-primary-fill data-waiting:text-white select-none group-data-[collapsible=icon]:hidden peer-data-[size=default]/menu-button:top-1.5 max-md:peer-data-[size=default]/menu-button:top-3.5 max-md:right-2.5 peer-data-[size=lg]/menu-button:top-4 peer-data-[size=sm]/menu-button:top-1.5",
+        "pointer-events-none absolute right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-fill-selected px-1 text-2xs font-medium text-muted-foreground tabular-nums data-waiting:bg-primary-fill data-waiting:text-primary-foreground select-none group-data-[collapsible=icon]:hidden peer-data-[size=default]/menu-button:top-1.5 max-md:peer-data-[size=default]/menu-button:top-3.5 max-md:right-2.5 peer-data-[size=lg]/menu-button:top-4 peer-data-[size=sm]/menu-button:top-1.5",
         className
       )}
       {...props}

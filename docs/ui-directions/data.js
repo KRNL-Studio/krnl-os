@@ -258,7 +258,7 @@ window.KRNL = (() => {
     lockedAfter: '15 minutes idle',
     unlockWith: 'Touch ID',
     recoveryKey: ['K7QF', '2M9X', 'TR4D', 'P8WN', 'Z3HC', 'V6JB', 'L1YE', 'Q5SG'],
-    pairing: { device: 'ROG workstation', platform: 'Ubuntu 26.04', via: 'Tailscale, 100.84.12.7', code: '482 913', requested: 'just now' },
+    pairing: { device: 'ROG workstation', platform: 'Ubuntu 26.04', via: 'LAN, 192.0.2.7', code: '482 913', requested: 'just now' },
     devices: [
       { name: 'MacBook Air', platform: 'macOS', added: '2 Sep', current: true },
       { name: 'iPhone 16', platform: 'iOS', added: '2 Sep' },

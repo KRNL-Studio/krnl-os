@@ -233,7 +233,7 @@ export function Greeting({ name, empty, now = new Date() }: { name: string; empt
   return (
     <div data-slot="inbox-greeting" data-empty={empty ? '' : undefined} className={cn('relative w-full shrink-0', empty ? 'h-50' : 'h-36')}>
       <TextureField surface="band" className="absolute inset-0" />
-      <div className="relative z-1 mx-auto flex h-full w-full max-w-240 flex-col justify-end px-6 pb-4 max-md:px-4">
+      <PageBody width="list" className="relative z-1 flex h-full flex-col justify-end pt-0 pb-4">
         {/* The day in the mono label face (spec 10.12). Grey: it is not a wait. */}
         <p data-slot="inbox-date" className="font-mono text-2xs font-medium tracking-wider text-subtle-foreground uppercase tabular-nums">
           {format(now, 'EEE d MMM')}
@@ -242,7 +242,7 @@ export function Greeting({ name, empty, now = new Date() }: { name: string; empt
           {greeting()}, {name}
         </p>
         {empty && <p className="mt-1 text-sm text-muted-foreground">Nothing needs you</p>}
-      </div>
+      </PageBody>
     </div>
   );
 }
@@ -324,8 +324,8 @@ export function InboxBar({
 }
 
 /** The first five minutes: a new workspace has a #general and nothing else, so say what to do next. Three 32 px rows
- *  in one card, no orange (spec 7). A local workspace has no one to invite. */
-function GetStarted() {
+ *  in one card, no orange (spec 7). A local workspace has no one to invite, and its channel row does not say who is there. */
+export function GetStarted() {
   const w = useWorkspace();
   const local = useLocality() === 'local';
   const { newProject, invite } = useShellActions();
@@ -345,7 +345,7 @@ function GetStarted() {
             <ListRow
               lead={[icon(Hash)]}
               title={`Say hello in #${general.name}`}
-              meta="Everyone in the workspace is here"
+              meta={local ? undefined : 'Everyone in the workspace is here'}
               href={`/w/${w.workspace._id}/chat/${general._id}`}
             />
           )}

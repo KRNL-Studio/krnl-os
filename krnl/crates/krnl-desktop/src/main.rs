@@ -2,8 +2,10 @@
 //! starts the core on 127.0.0.1 at a free port, and opens a window on it. The window is the same
 //! React UI as the hosted app, given the core's launch token before any page script runs.
 //!
-//!   krnl-desktop [--windows N] [--db PATH] [--import FILE --as EMAIL]
+//!   krnl-desktop [--windows N] [--profile NAME] [--db PATH] [--import FILE --as EMAIL]
 //!
+//! `--profile` launches a profile other than the person's, with its own keys, data folder, port file,
+//! log and window storage (src/profile.rs), so a real window can be driven without touching theirs.
 //! `--import` moves a workspace exported from os.krnl.studio into the database before the window
 //! opens (krnl-import), as the person with that email, and prints what went where.
 //!
@@ -28,16 +30,19 @@ use krnl_api::{App, Identity};
 use krnl_keys::KeySource;
 use krnl_store::{DbLock, Store};
 use startup::{At, Failure, Step};
-use tauri::webview::PageLoadEvent;
+use tauri::webview::{DownloadEvent, PageLoadEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod connectors;
+mod downloads;
 mod local_runner;
 #[cfg(target_os = "macos")]
 mod macos;
 mod menu;
 mod native_auth;
 mod navigation;
+mod port;
+mod profile;
 mod remote_homes;
 mod save_file;
 mod startup;
@@ -58,25 +63,25 @@ fn arg(name: &str) -> Option<String> {
 }
 
 /// The smoke test's launch (krnl/tools/smoke.mjs), compiled only into a debug build with the `smoke`
-/// feature, and only when asked for: `--smoke PROFILE`. It keeps the database key under that keychain
-/// profile rather than the person's, refuses to start without `--db`, and prints the core's address
-/// and launch token for the test. Launched without `--smoke`, the build behaves as the app ships.
+/// feature, and only when asked for: `--smoke PROFILE`. It is a launch on that profile (src/profile.rs),
+/// refuses to start without `--db`, and prints the core's address and launch token for the test.
+/// Launched without `--smoke`, the build behaves as the app ships.
 #[cfg(feature = "smoke")]
 mod smoke {
     use anyhow::{ensure, Result};
 
-    pub fn profile() -> Result<Option<String>> {
+    pub fn check() -> Result<()> {
         if !std::env::args().any(|a| a == "--smoke") {
-            return Ok(None);
+            return Ok(());
         }
         // A `--smoke` with no profile after it is refused below, never taken as an ordinary launch.
         let profile = super::arg("--smoke").unwrap_or_default();
         let named = profile
             .strip_prefix("smoke-")
-            .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric()));
-        ensure!(named, "--smoke takes a keychain profile named smoke-<letters and digits>");
+            .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+        ensure!(named, "--smoke takes a keychain profile named smoke-<lowercase letters and digits>");
         ensure!(super::arg("--db").is_some(), "--smoke needs --db, so a smoke launch never opens your own database");
-        Ok(Some(profile))
+        Ok(())
     }
 
     pub fn announce(origin: &str, token: &str) {
@@ -86,13 +91,11 @@ mod smoke {
     }
 }
 
-/// The keychain profile the database key is kept under: the person's, or a smoke launch's own.
-fn key_profile() -> Result<String> {
+/// This launch's profile: the person's, one named with `--profile`, or a smoke launch's own.
+fn launch_profile() -> Result<profile::Profile> {
     #[cfg(feature = "smoke")]
-    if let Some(profile) = smoke::profile()? {
-        return Ok(profile);
-    }
-    Ok("default".into())
+    smoke::check()?;
+    profile::chosen()
 }
 
 /// The file `DbLock` locks for the database at `db`.
@@ -182,6 +185,10 @@ struct Windows {
     started: Instant,
     /// The number in the next window's label, `main-N`.
     next: AtomicUsize,
+    /// A named profile's own browser storage (profile.rs): a folder, and on a Mac a store's name.
+    webview_dir: Option<PathBuf>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    webview_store: Option<[u8; 16]>,
 }
 
 impl Windows {
@@ -191,6 +198,7 @@ impl Windows {
         let script = token_script(&self.origin, &self.token, &self.name, &label);
         let (windows, opener) = (self.clone(), app.clone());
         let allowed = self.origin.clone();
+        let core = self.origin.clone();
         let started = self.started;
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
             .title("KRNL OS")
@@ -199,6 +207,15 @@ impl Windows {
             // The chrome colour, so the native strip and a resize never flash white before the page paints. The
             // page keeps it in step with its own theme (hub/src/shell/desktopWindow.ts).
             .background_color(window_drag::chrome(system_is_dark()));
+        let builder = match &self.webview_dir {
+            Some(dir) => builder.data_directory(dir.clone()),
+            None => builder,
+        };
+        #[cfg(target_os = "macos")]
+        let builder = match self.webview_store {
+            Some(store) => builder.data_store_identifier(store),
+            None => builder,
+        };
         // On a Mac the page draws its own title bar under the traffic lights (spec 4.1).
         #[cfg(target_os = "macos")]
         let builder = {
@@ -210,7 +227,7 @@ impl Windows {
         };
         builder
             .initialization_script(&script)
-            .initialization_script(navigation::link_script(&self.origin))
+            .initialization_script(navigation::link_script(&self.origin, &navigation::click_key(&self.token)))
             // The window stays on the core. A link elsewhere is not followed inside it, so no other
             // site ever runs where the launch token is.
             .on_navigation(move |url| {
@@ -227,7 +244,7 @@ impl Windows {
             // A link that opens in a new tab, or `window.open`. Another site opens in the system
             // browser and a page of the core in another window. This window stays where it is.
             .on_new_window(move |url, _| {
-                match navigation::new_window(url.as_str(), &windows.origin) {
+                match navigation::new_window(url.as_str(), &windows.origin, &navigation::click_key(&windows.token)) {
                     navigation::NewWindow::App => windows.open_later(&opener, url),
                     navigation::NewWindow::Browser(url) => {
                         if open_in_browser(&url) {
@@ -236,9 +253,46 @@ impl Windows {
                             tracing::warn!("could not open a link in the system browser");
                         }
                     }
+                    navigation::NewWindow::System(link) => {
+                        if open_in_system(&link) {
+                            tracing::info!("opened an email or phone link in the system");
+                        } else {
+                            tracing::warn!("could not open an email or phone link in the system");
+                        }
+                    }
                     navigation::NewWindow::Refused => tracing::info!("refused a new window that is not a web page"),
                 }
                 tauri::webview::NewWindowResponse::Deny
+            })
+            // A file the page made itself (a board's PNG, an export) goes to Downloads; nothing else is saved.
+            // On Linux every window shares one webview context and the first window's handler decides for
+            // all of them. Tauri runs it only while that window is open, so once the first window closes,
+            // downloads from the others fail. A handler on the shared context is never asked where to save
+            // (WebKitGTK 2.52), so the fix is a native save command the page calls, as save_file.rs is.
+            .on_download(move |w, event| match event {
+                DownloadEvent::Requested { url, destination } => {
+                    let path = w.path();
+                    let folder = downloads::folder(path.download_dir().ok(), path.home_dir().ok());
+                    match downloads::destination(&core, url.as_str(), destination, folder.as_deref()) {
+                        Some(to) => {
+                            *destination = to;
+                            true
+                        }
+                        None => {
+                            tracing::warn!("refused a download: not a file the app made, or no Downloads folder");
+                            false
+                        }
+                    }
+                }
+                DownloadEvent::Finished { success, .. } => {
+                    if success {
+                        tracing::info!("saved a download in the Downloads folder");
+                    } else {
+                        tracing::warn!("a download failed");
+                    }
+                    true
+                }
+                _ => true,
             })
             .on_page_load(move |w, payload| {
                 // The page is going: the remote homes' sockets it opened go with it.
@@ -363,6 +417,8 @@ struct Maker {
     ui: PathBuf,
     name: String,
     origin: String,
+    /// Where the core was before its port moved, if it did (port.rs).
+    moved_from: Option<String>,
     started: Instant,
     /// Settings, Connectors: one sidecar for the app's life, given to each core made.
     connectors: Arc<connectors::Host>,
@@ -383,6 +439,9 @@ impl Maker {
         // MCP clients on this computer (Claude Code, Codex) reach the core here, and every connection they
         // make is bound to this address (D7).
         app.set_mcp_origin(&self.origin);
+        if let Some(from) = &self.moved_from {
+            app.set_moved_from(from);
+        }
         native_auth::install(&mut app);
         // Device Flow signs in with KRNL OS's own OAuth App, unless the build was given another App's
         // Client ID (docs/github.md).
@@ -520,31 +579,6 @@ impl Drop for Core {
     }
 }
 
-/// Listen on the port this database used last time, so the window keeps its origin and with it
-/// everything the UI saved in the browser storage (the theme, view choices, unsent drafts), and MCP
-/// connections keep their address. Only when that port is taken does it move to a new one, and
-/// remember that.
-async fn listen(db: &Path) -> Result<(tokio::net::TcpListener, u16), Failure> {
-    let mut name = db.as_os_str().to_owned();
-    name.push(".port");
-    let file = PathBuf::from(name);
-    let last: Option<u16> = std::fs::read_to_string(&file).ok().and_then(|p| p.trim().parse().ok());
-    let listener = match last {
-        Some(p) => match krnl_api::bind(p).await {
-            Ok(l) => l,
-            Err(_) => krnl_api::bind(0).await?,
-        },
-        None => krnl_api::bind(0).await?,
-    };
-    let port = listener.local_addr().context("reading the port the core listens on")?.port();
-    if last != Some(port) {
-        std::fs::write(&file, port.to_string())
-            .with_context(|| format!("saving the port in {}", file.display()))
-            .at(Step::Files(file.clone()))?;
-    }
-    Ok((listener, port))
-}
-
 /// Open a fixed GitHub destination in the system browser.
 fn open_github_browser(url: &str) -> bool {
     open_in_browser(url)
@@ -553,9 +587,17 @@ fn open_github_browser(url: &str) -> bool {
 /// Open a web address in the system browser. Only an http or https address comes here
 /// (navigation.rs), so the command never reads it as one of its options.
 fn open_in_browser(url: &str) -> bool {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return false;
-    }
+    (url.starts_with("https://") || url.starts_with("http://")) && system_opens(url)
+}
+
+/// Open an email or phone link in the system's mail or phone app. Only a `mailto:` or `tel:` link the person
+/// clicked comes here (navigation.rs), so the command never reads it as one of its options.
+fn open_in_system(link: &str) -> bool {
+    (link.starts_with("mailto:") || link.starts_with("tel:")) && system_opens(link)
+}
+
+/// Hand `url` to the system's opener. Callers check it starts with its scheme.
+fn system_opens(url: &str) -> bool {
     #[cfg(target_os = "macos")]
     let command = std::process::Command::new("/usr/bin/open").arg(url).status();
     #[cfg(target_os = "linux")]
@@ -570,13 +612,17 @@ fn open_in_browser(url: &str) -> bool {
 /// Everything from the shell being ready to the windows being open.
 fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result<(), Failure> {
     tracing::info!(target: "krnl::timing", "shell ready at {} ms", started.elapsed().as_millis());
-    let profile = key_profile()?;
+    let chosen = launch_profile()?;
+    let profile = chosen.name().to_owned();
     let handle = tauri_app.handle().clone();
-    let data = handle.path().app_data_dir().context("no app data folder")?;
+    let app_data = handle.path().app_data_dir().context("no app data folder")?;
+    let data = chosen.data_dir(&app_data);
     std::fs::create_dir_all(&data)
         .with_context(|| format!("making {}", data.display()))
         .at(Step::Files(data.clone()))?;
     let given = arg("--db").map(PathBuf::from).unwrap_or_else(|| data.join("krnl.db"));
+    chosen.check_database(&given, &app_data)?;
+    tracing::info!("profile {profile}: data in {}, database {}", data.display(), given.display());
     let Opened { db, store, key } = open_database(&given, &KeySource::Keychain { profile: profile.clone() }, started)?;
     if let Some(file) = arg("--import") {
         let email = arg("--as").context("--import needs --as EMAIL: which of the workspace's people you are")?;
@@ -594,7 +640,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     let ui = ui.context("the UI is not built: run `npm run build:desktop` in hub/")?;
     let name = os_name();
     let core = Core::start()?;
-    let (listener, port) = core.block_on(listen(&db))?;
+    let port::Listening { listener, port, moved } = core.block_on(port::listen(&db))?;
     let origin = format!("http://127.0.0.1:{port}");
     if let Err(error) = window_theme::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable the native window theme");
@@ -616,6 +662,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         ui,
         name: name.clone(),
         origin: origin.clone(),
+        moved_from: moved.map(|m| format!("http://127.0.0.1:{}", m.from)),
         started,
     };
     let app = Arc::new(maker.app(store, None));
@@ -623,7 +670,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         tracing::warn!(%error, "could not enable remote homes");
     }
     // krnld, the runner, for this core: started again if it ran with the app last time.
-    if let Err(error) = local_runner::install(&handle, &origin, &db) {
+    if let Err(error) = local_runner::install(&handle, &origin, &db, &profile) {
         tracing::warn!(%error, "could not enable running agents on this computer");
     }
     // The server runs until the core stops (`Core`), made again in place when a move asks.
@@ -632,7 +679,15 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);
     let home: tauri::Url = format!("{origin}/").parse().context("reading the core's address")?;
-    let opener = Arc::new(Windows { origin, token: app.token.clone(), name, started, next: AtomicUsize::new(0) });
+    let opener = Arc::new(Windows {
+        origin,
+        token: app.token.clone(),
+        name,
+        started,
+        next: AtomicUsize::new(0),
+        webview_dir: chosen.webview_dir(&app_data),
+        webview_store: chosen.webview_store(),
+    });
     for _ in 0..windows {
         opener.open(&handle, home.clone())?;
     }

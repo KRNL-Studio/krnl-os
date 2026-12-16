@@ -36,10 +36,10 @@ export function Logo({ name, size = 16, className }: { name: LogoName; size?: nu
 /** A provider's mark on its colour, or KRNL OS's own mark, which is a picture with its ground drawn in. */
 type Mark = { bg: string; fg?: string; logo?: LogoName; Icon?: LucideIcon } | { krnl: true };
 const MARKS: Record<string, Mark> = {
-  // The hosted page is the changelog service's own surface, so it takes the neutral tile, never orange (spec 2.4).
-  hosted: { bg: '#141b2d', Icon: Newspaper },
-  widget: { bg: '#141b2d', Icon: AppWindow },
-  embed: { bg: '#141b2d', Icon: Code2 },
+  // The changelog service's own surfaces take the neutral tile, never orange (spec 2.4), in both themes.
+  hosted: { bg: 'var(--muted)', fg: 'var(--foreground)', Icon: Newspaper },
+  widget: { bg: 'var(--muted)', fg: 'var(--foreground)', Icon: AppWindow },
+  embed: { bg: 'var(--muted)', fg: 'var(--foreground)', Icon: Code2 },
   rss: { bg: LOGOS.rss.color, logo: 'rss' },
   email: { bg: LOGOS.resend.color, logo: 'resend' },
   github: { bg: LOGOS.github.color, logo: 'github' },
@@ -57,6 +57,10 @@ const MARKS: Record<string, Mark> = {
   webhook: { bg: 'var(--muted)', fg: 'var(--foreground)', Icon: Webhook },
 };
 
+/** A brand's tile: its mark in white on the brand's colour. In dark a hairline ring keeps a near-black tile (GitHub, X,
+ *  OpenAI) from melting into the panel. */
+const TILE = 'inline-grid shrink-0 place-items-center rounded-xs text-primary-foreground dark:ring-1 dark:ring-border-strong dark:ring-inset';
+
 /** Where a release goes: the provider's own mark on its colour, or a plain icon for the changelog service's own
  *  surfaces. Sized as an Avatar is (16, 20, 24 or 32), on the 4 px radius of an agent's square avatar. */
 export function DestinationLogo({ kind, size = 'md', className }: { kind: string; size?: AvatarSize; className?: string }) {
@@ -65,7 +69,7 @@ export function DestinationLogo({ kind, size = 'md', className }: { kind: string
   if ('krnl' in mark) return <img src="/brand/krnl-os-mark.svg" alt="" width={px} height={px} className={cn('shrink-0', className)} />;
   const inner = Math.round(px * 0.6);
   return (
-    <span aria-hidden className={cn('inline-grid shrink-0 place-items-center rounded-xs text-white', className)} style={{ width: px, height: px, background: mark.bg, color: mark.fg }}>
+    <span aria-hidden className={cn(TILE, className)} style={{ width: px, height: px, background: mark.bg, color: mark.fg }}>
       {mark.logo ? <Logo name={mark.logo} size={inner} /> : mark.Icon ? <mark.Icon size={inner} /> : null}
     </span>
   );
@@ -85,7 +89,7 @@ export function AuthorMark({ author, size = 'md', className }: { author: Author;
   if (!logo) return <Avatar name={author.name} agent={author.type === 'agent'} size={size} className={className} />;
   const px = avatarPx(size);
   return (
-    <span role="img" aria-label={author.name} className={cn('inline-grid shrink-0 place-items-center rounded-xs text-white', className)} style={{ width: px, height: px, background: LOGOS[logo].color }}>
+    <span role="img" aria-label={author.name} className={cn(TILE, className)} style={{ width: px, height: px, background: LOGOS[logo].color }}>
       <Logo name={logo} size={Math.round(px * 0.6)} />
     </span>
   );

@@ -10,16 +10,21 @@ fn operator_commands_print_each_secret_once_and_store_only_its_digest() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("control.db");
     let key = [2u8; 32];
-    let run = |args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_krnl-cloud"))
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_krnl-cloud"));
+        command
             .env_clear()
             .env("KRNL_CLOUD_DB_PATH", &path)
             .env("KRNL_CLOUD_DB_KEY_HEX", hex::encode(key))
-            .env("KRNL_CLOUD_CALLBACK_URL", "https://app.krnlcloud.test/auth/callback")
-            .args(args)
-            .output()
-            .unwrap()
+            .env("KRNL_CLOUD_CALLBACK_URL", "https://app.krnlcloud.test/auth/callback");
+        command
     };
+    // Without its database, the command makes none unless told this is the first start.
+    let refused = command().args(["invite", "list"]).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("KRNL_CLOUD_INIT=1"));
+    assert!(!path.exists());
+    let run = |args: &[&str]| -> Output { command().env("KRNL_CLOUD_INIT", "1").args(args).output().unwrap() };
     let stdout = |output: Output| {
         assert!(output.status.success());
         assert!(output.stderr.is_empty());

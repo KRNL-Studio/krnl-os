@@ -696,7 +696,15 @@ pub(crate) fn backup_at(
 ) -> Result<BackupInfo> {
     let object = new_object(client, now)?;
     let mut info = write_backup(db, key, client, config, now, object, false)?;
-    info.pruned = prune(client, config.retain)?;
+    // The backup is written and marked: a prune that fails does not undo that. Failing here made the
+    // scheduler take it for a failed backup, so a bucket that refuses deletes got a full copy every tick.
+    info.pruned = match prune(client, config.retain) {
+        Ok(pruned) => pruned,
+        Err(e) => {
+            tracing::warn!("[backup] {} is verified, but older backups were not pruned: {e:#}", info.object);
+            0
+        }
+    };
     Ok(info)
 }
 

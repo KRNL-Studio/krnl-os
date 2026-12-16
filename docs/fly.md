@@ -4,6 +4,9 @@ The hosted pilot at `next.os.krnl.studio` is `krnl-serve` on Fly.io: one machine
 database on a Fly volume, stored files and encrypted backups in Cloudflare R2. The legacy
 Vercel app at `os.krnl.studio` keeps running until the cutover.
 
+The cutover itself, production's config (`fly.prod.toml`) and its secrets are in
+[docs/cutover.md](cutover.md).
+
 What is in the repository:
 
 - `fly.toml` at the root: the app, the volume mount, the health check, and every setting that is
@@ -87,6 +90,10 @@ quietly bring back an older copy on a wrong volume.
 
 Set with `fly secrets set NAME=value` (values from VaultOS, project `Atlas`). Never in `fly.toml`,
 never in a commit, never pasted into an issue.
+
+One value is not a secret of the app but of its build: os.krnl.studio's image signs the device kit
+with `ATLAS_KIT_SIGNING_KEY` as a build secret (`krnl/Dockerfile.serve`, [docs/cutover.md](cutover.md)).
+No other image is given it.
 
 | Name | What |
 |---|---|

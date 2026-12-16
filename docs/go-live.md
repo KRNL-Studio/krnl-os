@@ -3,14 +3,25 @@
 KRNL OS moved from Convex to Supabase Postgres on 5 October 2026, after the Convex
 deployment was disabled for going over the free plan. This is how it runs now.
 
+Names in angle brackets stand for the real account and project identifiers. Each one is kept in
+Vault OS (project Atlas) or shown in the provider's own dashboard:
+
+| Placeholder | What it is | Where the real value is |
+| --- | --- | --- |
+| `<vercel-project>`, `<vercel-team>` | The Vercel project that serves os.krnl.studio, and its team | Vercel dashboard, or Vault OS → Atlas |
+| `<marketing-vercel-project>` | The Vercel project that serves app.krnl.studio | Vercel dashboard |
+| `<supabase-project-ref>` | The Supabase project's reference id | Supabase dashboard (Project Settings), or the host in `ATLAS_DATABASE_URL` |
+| `<workos-client-id>`, `<former-workos-client-id>` | The WorkOS client of the Production environment, and the staging one it replaced | WorkOS dashboard, or `WORKOS_CLIENT_ID` in Vault OS → Atlas |
+| `<google-cloud-project-id>` | The Google Cloud project that holds the Google sign-in client | Google Cloud console |
+
 ## Where everything is
 
 | Part | Where |
 | --- | --- |
-| Site and API | Vercel project `atlas` (team `rohit-krnl`), deployed from `hub/` by the CLI; functions in `bom1` (Mumbai) |
-| Database | Supabase project **KRNL OS** (Mumbai, `jrlkifrwgcabqyfnwwvf`), schema `atlas`, role `atlas_app` (owns `atlas`, nothing else) |
+| Site and API | Vercel project `<vercel-project>` (team `<vercel-team>`), deployed from `hub/` by the CLI; functions in `bom1` (Mumbai) |
+| Database | Supabase project **KRNL OS** (Mumbai, `<supabase-project-ref>`), schema `atlas`, role `atlas_app` (owns `atlas`, nothing else) |
 | Live updates | Supabase Realtime in the same project, on private channels: `atlas_private.announce_private` sends the change notices, and the `atlas_listen` / `atlas_presence` policies on `realtime.messages` admit listeners with a pass from `/api/realtime-token` |
-| Sign-in | Our own page on WorkOS, **Production** environment of the team Convex created (now signed in with the owner's own account), client `client_01M37P9W1S4GXW1J31BNCCMJ36`. See [Sign-in](#sign-in) |
+| Sign-in | Our own page on WorkOS, **Production** environment of the team Convex created (now signed in with the owner's own account), client `<workos-client-id>`. See [Sign-in](#sign-in) |
 | Secrets | Vault OS → **Atlas**: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`, `WORKOS_*`, `GOOGLE_OAUTH_CLIENT_*`, `GITHUB_OAUTH_CLIENT_*`, `ATLAS_KIT_SIGNING_KEY`; the first four are also set on Vercel (the kit signing key never is) |
 | Files | Cloudflare R2 bucket (`R2_BUCKET`), with metadata in Postgres. See [File storage](#file-storage-cloudflare-r2) |
 | Watching | GitHub Actions: `uptime.yml` (manual-only until a schedule is turned on) and `backup.yml` (nightly dump to R2, monthly restore check). Errors the app reports are rows in `clientErrors`. See [Watching it](#watching-it) and [Backups](#backups) |
@@ -20,16 +31,16 @@ original IDs (`hub/scripts/import-convex.ts`), so links and device keys kept wor
 
 ## Domains
 
-`os.krnl.studio` is the address (Vercel project `atlas`; `www.os.krnl.studio` redirects to it). The
+`os.krnl.studio` is the address (Vercel project `<vercel-project>`; `www.os.krnl.studio` redirects to it). The
 old `atlas.krnl.studio` stays on the same project so nothing that knows it breaks: pages redirect to
 `os.krnl.studio` (`hub/vercel.json`), while `/api`, `/agent`, `/connect`, `/callback` and
 `/.well-known` are served there directly. Devices paired before the move keep calling it; a
 redirect would drop their `Authorization` header. The KRNL marketing app that used `os.krnl.studio`
-before now lives at `app.krnl.studio` (Vercel project `krnl`).
+before now lives at `app.krnl.studio` (Vercel project `<marketing-vercel-project>`).
 
 ## Deploy
 
-From `hub/`, with `.vercel/project.json` linked (`vercel link --project atlas --scope rohit-krnl`):
+From `hub/`, with `.vercel/project.json` linked (`vercel link --project <vercel-project> --scope <vercel-team>`):
 
 ```sh
 vault inject Atlas .env.deploy --format shell
@@ -276,12 +287,12 @@ without them. Fix forward instead. Both the R2 objects and the Postgres copies e
 ## Sign-in
 
 KRNL OS signs in through its own WorkOS **Production** environment (moved from the staging
-environment Convex provisioned, `client_01M3P7ZS712SZF53RQCWRNZYFH`, on 5 October 2026).
+environment Convex provisioned, `<former-workos-client-id>`, on 5 October 2026).
 
 - **Methods**: Google, GitHub and a one-time email code. No passwords, no SSO.
 - **Google**: OAuth client "Atlas sign-in (WorkOS)" in Google Cloud project **Atlas**
-  (`articulate-ego-510622-g7`, owned by team@krnl.studio), published to production.
-- **GitHub**: OAuth app **Atlas** on rohit3a (its client ID is in Vault OS → **Atlas**).
+  (`<google-cloud-project-id>`, owned by team@krnl.studio), published to production.
+- **GitHub**: OAuth app **Atlas** on the owner's GitHub account (its client ID is in Vault OS → **Atlas**).
 - **Access token**: a JWT template adds `email` and `email_verified`.
 - **Sessions**: 365 days, refreshed every 5 minutes, ended after 2 days idle.
 - **Our own sign-in page.** People never see a WorkOS page. `/signin` (`src/pages/SignIn.tsx`)
@@ -347,15 +358,17 @@ changelog is not served from here; it is what changed?, which has its own limits
 
 ### Privacy, Terms, Refunds, DPA, Security, Pricing and Contact (KOB-16)
 
-The seven pages are in `hub/src/pages/legal/*.md` and render at `/privacy`, `/terms`, `/refunds`,
+The legal pages are in `hub/src/pages/legal/*.md` and render at `/privacy`, `/terms`, `/refunds`,
 `/dpa`, `/security`, `/pricing` and `/contact`. They describe selling through Dodo Payments as merchant
 of record. Dodo's verification reviews the live site: a visitor with no account must be able to reach
 Pricing, Terms, Privacy, Refunds and Contact from the footer. Production hides these routes and links
-while `LEGAL_LIVE` in `hub/shared/legal.ts` is `false`. Local development and the verify skill show
-the pages with a draft note.
+while `LEGAL_LIVE` in `hub/shared/legal.ts` is `false`, and with them the KRNL Cloud guides (`/docs`,
+`/docs/billing`, `/docs/export`), the download page (`/download`) and the pricing section of the landing
+page, which are drafts too. It is `false` until Rohit turns it on. Local development and the verify
+skill's dev server show the pages with a draft note; `up --built` shows production's view.
 
-Set `LEGAL_LIVE = true` to publish the pages. Complete the lawyer review before taking
-the first payment. Anyone signed in to the legacy app who has yet to accept the current
+Complete the lawyer review first, then set `LEGAL_LIVE = true` to publish the pages (and change the
+test in `hub/tests/pricing.test.ts` that holds it off). Anyone signed in who has yet to accept the current
 `TERMS_VERSION` then sees "Before you go on". `users.acceptTerms` records the version and time
 on their account. Raise `TERMS_VERSION` when the Terms change in a way people must accept again.
 
@@ -716,7 +729,7 @@ new key has to arrive inside a kit signed by the old one:
 
 ## If something breaks
 
-- **Function errors**: Vercel → atlas → Logs (or `vercel logs os.krnl.studio`).
+- **Function errors**: Vercel → `<vercel-project>` → Logs (or `vercel logs os.krnl.studio`).
 - **Live updates stop** but saving works: check that `select atlas_private.announce_private('{"tables":[]}'::jsonb, 'probe')`
   raises no warning as `atlas_app` (`npm run db:migrate` prints this check).
 - **Restore from the Convex export** into an empty schema:

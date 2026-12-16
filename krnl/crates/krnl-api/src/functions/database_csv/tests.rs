@@ -86,3 +86,19 @@ fn blank_person_tokens_never_match_a_carried_member_without_a_name() {
     let values = csv_values(&[" , , ".into()], &mapping, &[json!({"id":"blank","name":""})]).unwrap();
     assert_eq!(values["person"], json!([]));
 }
+
+/// A long quoted line is read in linear time: each closing quote used to copy the rest of the line,
+/// which made this line take many minutes. No clock is read: a slow run shows as a stuck test.
+#[test]
+fn a_long_line_of_quoted_cells_is_refused_quickly() {
+    let refused = "Use a header, at most 100 columns and 50,000 rows.";
+    let header = vec!["\"a,b\""; 200_000].join(",");
+    assert_eq!(read_csv(&format!("{header}\nx")).err().as_deref(), Some(refused));
+}
+
+/// Spaces between a closing quote and the delimiter are still skipped, a no-break space included.
+#[test]
+fn spaces_after_a_closing_quote_are_still_skipped() {
+    let csv = read_csv("\"Name\"\u{a0} ,\"Age\"  \n\"Ann\" ,\"4\"").unwrap();
+    assert_eq!(csv.headers, ["Name", "Age"]);
+}

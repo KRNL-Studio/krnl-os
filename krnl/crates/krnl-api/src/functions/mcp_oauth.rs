@@ -24,7 +24,7 @@ use super::many::each_once;
 use super::mcp_config::{self, known_scopes, same_resource, valid_redirect};
 use super::members::PermsArg;
 use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
-use crate::access::{in_workspace, is_admin, require_member, require_user, viewer_for, Perms};
+use crate::access::{in_workspace, is_admin, require_member, require_user, viewer_for, workspace_scope, Perms};
 use crate::rpc::{Ctx, Reply};
 use crate::App;
 
@@ -75,8 +75,16 @@ fn existing_agent(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 
 /// TS: mcpOAuth.ts:56-61. Duplicate registrations fail `.unique()` rather than choosing a name.
+///
+/// A lookup that finds no client is still a read of the table, as TS's `streamNext` notes an empty
+/// lookup (`global:mcpClients`): a connect screen that found none runs again when that client is
+/// registered. A walk notes only the rows it gives, so the miss is noted with `first`, which does.
 fn client_for(r: &Read, client_id: &str) -> AppResult<Option<Doc>> {
-    unique_in(r, &Index::get(Table::McpClients, "by_clientId")?.eq("clientId", client_id))
+    let found = unique_in(r, &Index::get(Table::McpClients, "by_clientId")?.eq("clientId", client_id))?;
+    if found.is_none() {
+        r.first(Table::McpClients, &[("clientId", json!(client_id))])?;
+    }
+    Ok(found)
 }
 
 // TS: hub/convex/mcpOAuth.ts:430-434
@@ -111,6 +119,13 @@ fn place(cursor: Option<&str>) -> AppResult<Option<Cursor>> {
     }
 }
 
+/// Whether `grant` is the caller's to see or revoke: theirs, and in the one workspace a limited sign-in
+/// reaches (`workspace_scope`), so such a sign-in neither learns the account's other workspaces nor cuts
+/// their connections.
+fn mine(ctx: &Ctx, user: &Doc, grant: &Doc) -> bool {
+    grant.get("userId") == user.get("_id") && workspace_scope(ctx).is_none_or(|ws| str_of(grant, "workspaceId") == ws)
+}
+
 /// Stored connections belong to their consenting user, even after their membership/workspace goes.
 /// TS: mcpOAuth.ts:520-571. Names are the two joins exposed by that owned grant, never whole rows.
 fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
@@ -129,7 +144,9 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         );
     }
     let viewer = Viewer { user_id: str_of(&user, "_id").to_owned(), memberships: Default::default() };
-    let own = |v: &Viewer, d: &Doc| str_of(d, "userId") == v.user_id;
+    let scope = workspace_scope(ctx);
+    let own =
+        |v: &Viewer, d: &Doc| str_of(d, "userId") == v.user_id && scope.is_none_or(|ws| str_of(d, "workspaceId") == ws);
     let after = place(opts.cursor.as_deref())?;
     let end = place(opts.end_cursor.as_deref())?;
     let range = Index::get(Table::McpGrants, "by_userId")?.eq("userId", viewer.user_id.as_str());
@@ -185,7 +202,7 @@ fn revoke(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     id_arg(&grant_id, Table::McpGrants, "grantId")?;
     let user = require_user(ctx, w)?;
     let grant = w.get(Table::McpGrants, &grant_id)?;
-    let Some(grant) = grant.filter(|g| g.get("userId") == user.get("_id")) else {
+    let Some(grant) = grant.filter(|g| mine(ctx, &user, g)) else {
         return Err(AppError::app("forbidden", "Not your connection"));
     };
     if !grant.contains_key("revokedAt") {
@@ -209,7 +226,7 @@ fn revoke_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let user = require_user(ctx, w)?;
     each_once(&grant_ids, "connections", |id| {
         let grant = w.get(Table::McpGrants, id)?;
-        let Some(grant) = grant.filter(|g| g.get("userId") == user.get("_id")) else {
+        let Some(grant) = grant.filter(|g| mine(ctx, &user, g)) else {
             return Ok(Some("gone".into()));
         };
         if grant.contains_key("revokedAt") {

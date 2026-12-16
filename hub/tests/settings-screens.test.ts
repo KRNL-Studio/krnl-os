@@ -258,6 +258,45 @@ test('an edit queued after the field moved to another project saves to that proj
   expect(field().value).toBe('Beta two');
 });
 
+test('Escape while a save is on its way, then a refusal, sends that save once and says so once', async () => {
+  let refuse = (_: Error) => {};
+  const onSave = vi.fn((_: string) => new Promise<void>((_done, fail) => (refuse = fail)));
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Old', onSave, 'aria-label': 'Name' })),
+  );
+  await type('First');
+  await key('Enter');
+  await type('Typo');
+  await key('Escape');
+  await key('Enter');
+  await act(async () => refuse(new Error('Network down')));
+  // Before, leaving the field queued "First" again, so a refused save went a second time with a second toast.
+  expect(onSave.mock.calls).toEqual([['First']]);
+  expect(toast.error).toHaveBeenCalledTimes(1);
+  expect(field().value).toBe('Old');
+});
+
+test('a value from the server that lands during a save stays the base, so typing the saved value again saves it', async () => {
+  let finish = () => {};
+  let calls = 0;
+  const onSave = vi.fn((_: string) => (++calls === 1 ? new Promise<void>((done) => (finish = done)) : Promise.resolve()));
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Old', onSave, 'aria-label': 'Name' })),
+  );
+  await type('Mine');
+  await key('Enter');
+  // Someone else's edit arrives after ours, then ours finishes.
+  await act(() =>
+    root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Theirs', onSave, 'aria-label': 'Name' })),
+  );
+  await act(async () => finish());
+  expect(field().value).toBe('Theirs');
+  await type('Mine');
+  await key('Enter');
+  // Without the guard the field took "Mine" as saved and sent nothing, leaving "Theirs" on the server.
+  expect(onSave.mock.calls).toEqual([['Mine'], ['Mine']]);
+});
+
 test('an empty required field is not saved', async () => {
   const onSave = vi.fn(async () => {});
   await act(() =>

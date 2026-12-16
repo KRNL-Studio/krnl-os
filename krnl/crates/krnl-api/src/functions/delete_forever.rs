@@ -770,14 +770,7 @@ fn remove(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
 /// Each target once, by id, in the order first named, as the kind it was last named with (a `Map` set
 /// again keeps its place).
 fn by_id(targets: Vec<Target>) -> Vec<Target> {
-    let mut out: Vec<Target> = Vec::new();
-    for t in targets {
-        match out.iter_mut().find(|x| x.id() == t.id()) {
-            Some(x) => *x = t,
-            None => out.push(t),
-        }
-    }
-    out
+    super::many::last_of_each(targets, Target::id)
 }
 
 /// Deletes several things for good at once (KOB-146), each by its own rule; one that may not go is skipped,

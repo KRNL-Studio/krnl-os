@@ -317,3 +317,17 @@ fn an_issue_given_to_the_agent_rings_too() {
     w.issue(&s, json!({ "projectId": vale, "title": "Check the payment numbers", "assigneeId": grok }));
     assert_eq!(take_rings(&w).len(), 1);
 }
+
+#[test]
+fn the_doorbell_calls_the_address_it_checked() {
+    use std::net::{IpAddr, Ipv4Addr};
+    let public = IpAddr::V4(Ipv4Addr::new(93, 184, 215, 14));
+    let inside = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
+    assert_eq!(checked(Ok(vec![public])), Ok(public));
+    // The first public address is the one called, so a later answer for the name is never used.
+    assert_eq!(checked(Ok(vec![public, IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))])), Ok(public));
+    for found in [vec![inside], vec![public, inside], vec![]] {
+        assert!(matches!(checked(Ok(found.clone())), Err(Rang::Refused(_))), "{found:?} was called");
+    }
+    assert!(matches!(checked(Err(std::io::ErrorKind::NotFound.into())), Err(Rang::Again(_))));
+}

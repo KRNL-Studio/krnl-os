@@ -26,7 +26,7 @@
   letter-spacing: -0.01em;
 }
 .db-title:hover { border-color: transparent; background: var(--fill-hover); }
-.db-title:focus-visible { background: transparent; border-color: var(--input); }
+.db-title:focus-visible { background: transparent; }
 .db-description { margin-top: 4px; max-width: 62ch; font-size: var(--text-base); color: var(--muted-foreground); }
 
 /* A table, gallery or list fills the work panel from md up: the rows take the height that is left, so
@@ -295,7 +295,6 @@
 .db-date-editor { width: min(300px, calc(100vw - 32px)); }
 .db-property-value { min-height: var(--h-44); border: 1px solid transparent; }
 .db-property-value:hover { background: var(--fill-hover); }
-.db-property-value:focus-within { border-color: var(--ring); }
 .db-controls fieldset { min-width: 0; }
 .db-progress {
   display: block;
@@ -365,21 +364,15 @@
 }
 .db-card-name:hover { background: transparent; text-decoration: underline; text-underline-offset: 3px; }
 .db-view-rows { padding-top: 12px; }
-.db-list-row { border-radius: var(--radius-md); }
-.db-list-row:hover { background: var(--fill-hover); }
-/* A list row is one line: its pills do not wrap, and the row menu shows on hover or focus. */
+/* A list view row is a ListRow: its properties are the trailing cell, at most 65% of the list wide, and their pills
+   do not wrap. A narrow list puts them on the row's second line. */
 .db-list-properties [data-pills] { flex-wrap: nowrap; overflow: hidden; }
+[data-slot='row-trailing'] .db-list-properties { max-width: 65cqw; }
+/* The second line of a narrow list row: each property's name, then its value, on one line. */
+.db-list-narrow .db-fields { display: flex; align-items: center; gap: 4px; }
 @media (min-width: 640px) {
   .db-list-properties .db-fields { display: flex; align-items: center; min-height: var(--h-24); }
 }
-@media (hover: hover) {
-  .db-list-row > [data-row-actions] { opacity: 0; }
-  .db-list-row:hover > [data-row-actions],
-  .db-list-row > [data-row-actions]:focus-visible,
-  .db-list-row > [data-row-actions][data-popup-open] { opacity: 1; }
-}
-.db-list-name { flex: 1; min-width: 5rem; justify-content: flex-start; color: var(--foreground); }
-.db-list-name:hover { background: transparent; }
 .db-fields { font-size: var(--text-xs); }
 .db-field-label { line-height: 20px; color: var(--subtle-foreground); }
 .db-fields .db-cell-edit { width: var(--h-20); height: var(--h-20); }
@@ -396,11 +389,7 @@
   /* Card fields keep 32 px targets: still easy to tap, and a board card stays shorter than the screen. */
   .db-fields button { min-width: var(--h-32); min-height: var(--h-32); }
   .db-fields .db-cell-edit { width: var(--h-32); height: var(--h-32); }
-  .db-list-row { height: 104px !important; flex-wrap: wrap; align-content: center; gap: 0 8px; padding-block: 8px; }
-  .db-list-row > .db-list-name { flex: 1 1 100%; }
-  .db-list-row > :first-child,
-  .db-list-row > [data-row-actions] { display: none; }
-  .db-list-properties { width: 100%; max-width: none; gap: 12px; }
+  .db-list-properties { width: 100%; gap: 12px; }
   .db-list-properties > div { flex-shrink: 0; }
 }
 

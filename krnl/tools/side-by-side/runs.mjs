@@ -84,6 +84,8 @@ export default [
   action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Summarize the plan' }), 'run'),
   action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Check the launch list', issueId: s.i1 }), 'issueRun'),
   action('runs:start', (s) => ({ agentId: s.codex, prompt: '   ' })),
+  // A project of the other workspace takes no run, though its owner asks: the run would carry its name.
+  action('runs:start', (s) => ({ agentId: s.codex, prompt: 'Read the plan', projectId: s.away })),
   watch(),
   listRuns(false, 'queued', 'queuedRuns'),
   listRuns(true, 'queued', 'queuedIssueRuns'),

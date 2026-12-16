@@ -26,7 +26,13 @@ pub(super) fn plan(cfg: &Config, cmd: &[String], prompt: &str, agent: &str) -> a
     let escaped = &quoted[1..quoted.len() - 1];
     let mut args: Vec<_> = cmd.iter().map(|a| a.replace("{agent}", escaped)).collect();
     let stdin = if let Some(i) = args.iter().position(|a| a.contains("{prompt}")) {
-        args[i] = args[i].replace("{prompt}", prompt);
+        let replaced = args[i].replace("{prompt}", prompt);
+        // A prompt is text, never the tool's options: `claude -p {prompt}` given `--mcp-config=...` or
+        // `codex ... {prompt}` given `--dangerously-bypass-approvals-and-sandbox` would read it as a flag and
+        // run with what it names. A leading space keeps it an argument to every option parser and means
+        // nothing to the model.
+        let leads = args[i].starts_with("{prompt}") && prompt.starts_with('-');
+        args[i] = if leads { format!(" {replaced}") } else { replaced };
         None
     } else {
         Some(prompt.to_owned())
@@ -193,6 +199,21 @@ mod tests {
         let p = plan(&t.config(), &cmd, "hello", "{prompt}").unwrap();
         assert_eq!(p.args, ["hello", "{prompt}"]);
         assert_eq!(p.stdin, None);
+    }
+
+    #[test]
+    fn a_prompt_that_looks_like_an_option_stays_the_prompt() {
+        let t = Temp::new();
+        let cmd = t.command("tool", &["-p", "{prompt}", "--strict-mcp-config"]);
+        for prompt in ["--dangerously-skip-permissions", "-c", "--mcp-config={}", "-"] {
+            let p = plan(&t.config(), &cmd, prompt, "a").unwrap();
+            assert_eq!(p.args, ["-p".to_string(), format!(" {prompt}"), "--strict-mcp-config".into()], "{prompt}");
+        }
+        // Only a prompt that would begin the argument is changed; one inside it, or plain text, is as given.
+        let p = plan(&t.config(), &t.command("tool", &["--prompt={prompt}"]), "--x", "a").unwrap();
+        assert_eq!(p.args, ["--prompt=--x"]);
+        let p = plan(&t.config(), &cmd, "fix the build - then test", "a").unwrap();
+        assert_eq!(p.args, ["-p", "fix the build - then test", "--strict-mcp-config"]);
     }
 
     #[test]

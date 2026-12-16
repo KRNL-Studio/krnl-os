@@ -62,8 +62,17 @@ Options: `--no-caddy` when the server's own proxy already terminates TLS (point 
   `KRNL_AUTH_TOKENS`: `sudo grep KRNL_AUTH_TOKENS /srv/krnl/krnl.env`.
 - **Desktop app:** Add remote home, VPS (self-hosted), the same address, bearer token.
 
-More people: add entries to `KRNL_AUTH_TOKENS` in `krnl.env` (each token at least 32 characters, its own
-`id`), then `docker compose --project-directory /srv/krnl up -d krnl`.
+More people or devices: send an invite from the app (**Settings → Devices → Invite a device**, in the
+server's home), or on the server:
+
+```
+sudo docker compose --project-directory /srv/krnl exec krnl krnl-serve invite create --email ana@example.com --name Ana
+```
+
+They paste the link into **Add remote home**. [vps.md](vps.md#invite-another-person-or-device) has the rest:
+revoking a device, withdrawing an invite, and the admin routes. Or add entries to `KRNL_AUTH_TOKENS` in
+`krnl.env` (each token at least 32 characters, its own `id`), then
+`docker compose --project-directory /srv/krnl up -d krnl`.
 
 ## How it runs
 

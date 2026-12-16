@@ -195,11 +195,11 @@ export function EnableDialog({
                   </div>
                   <div className="space-y-1.5">
                     <Label htmlFor="enable-address">Changelog address</Label>
-                    <div className="flex items-center overflow-hidden rounded-md border border-input bg-background focus-within:ring-3 focus-within:ring-ring">
+                    <div data-field-frame className="flex items-center overflow-hidden rounded-md border border-input bg-background">
                       <span className="shrink-0 pl-2.5 text-sm text-muted-foreground">{host}/</span>
                       <Input
                         id="enable-address"
-                        className="h-8 min-w-0 flex-1 rounded-none border-0 bg-transparent px-1 shadow-none focus-visible:ring-0"
+                        className="h-8 min-w-0 flex-1 rounded-none border-0 bg-transparent px-1 shadow-none"
                         value={address}
                         autoComplete="off"
                         spellCheck={false}

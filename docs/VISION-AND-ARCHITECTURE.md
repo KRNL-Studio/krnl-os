@@ -96,11 +96,11 @@
 
 ### Phase 4 — KRNL Cloud Beta & Revenue
 - **Deliverables:**
-  1. **Cloud Control Plane:** Sign-up, WorkOS auth, workspace provisioning API (Fly.io Machines or Hetzner + Docker + Caddy), `*.krnl.cloud` Cloudflare routing, R2 bucket prefix per workspace, managed OAuth broker for Top 5 connectors.
+  1. **Cloud Control Plane:** Sign-up, WorkOS auth, workspace provisioning API on Fly.io Machines, `*.krnlcloud.app` routed by the control plane's own gateway (dashboard and gateway also on Fly.io, core images in Fly's registry), R2 bucket prefix per workspace, managed OAuth broker for Top 5 connectors.
   2. **Billing:** Merchant of Record integration (Paddle / LemonSqueezy / Dodo Payments) for `$19/mo` Solo Cloud + `$25/seat/mo` Team plans.
   3. **Retire legacy TS backend (`hub/server/`):** Migrate `os.krnl.studio` onto `krnl-serve` so there is only **one backend** across Local, VPS, and Cloud.
   4. **License update:** Apply `PolyForm-Noncommercial-1.0.0` to core repo + `MIT` to SDKs/templates + proprietary header to Cloud Control Plane & `ee/`.
-- **Exit Gate:** First external paying user signs up, gets an isolated `*.krnl.cloud` `krnl-serve` in <10 seconds, connects Gmail/GitHub in 1 click, connects their local `krnld` runner, and can export their `.krnl` snapshot back to their laptop at any time.
+- **Exit Gate:** First external paying user signs up, gets an isolated `*.krnlcloud.app` `krnl-serve` in <10 seconds, connects Gmail/GitHub in 1 click, connects their local `krnld` runner, and can export their `.krnl` snapshot back to their laptop at any time.
 
 ---
 

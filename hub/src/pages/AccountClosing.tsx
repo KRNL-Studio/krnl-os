@@ -11,7 +11,7 @@ import { useDeletionGrace } from '../lib/useDeletionGrace';
 /** What an account waiting to be deleted sees on signing in: when it goes, and the way back (KOB-17). */
 export function AccountClosing({ at }: { at: number }) {
   const { signOut, reauthenticate } = useAuth();
-  // The desktop app's own profile: no hosted sign-in to leave, and a hosted account of the same person is separate.
+  // The desktop app's own profile: no sign-in to leave, and the same person's accounts on other servers are separate.
   const native = !!reauthenticate;
   const cancel = useMutation(api.accountDeletion.cancel);
   const canCancel = useDeletionGrace(at);
@@ -24,7 +24,7 @@ export function AccountClosing({ at }: { at: number }) {
         {canCancel
           ? 'Until then it is locked and your agents are stopped. Keep it and everything comes back.'
           : 'The cancellation period has ended.'}
-        {native && ' Your hosted account stays as it is.'}
+        {native && ' Your accounts on servers stay as they are.'}
       </AuthHeading>
       <div className="mt-8 flex flex-col items-center gap-3">
         {canCancel && (

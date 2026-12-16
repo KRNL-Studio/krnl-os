@@ -140,7 +140,13 @@ async fn fake_s3(State(store): State<Arc<Store>>, req: Request) -> Response {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commands_verify_encrypted_backup_bytes_and_restore_in_isolation() {
     let dir = tempfile::tempdir().unwrap();
-    stdout(cloud(dir.path()).args(["invite", "create", "fixture@example.test"]).output().unwrap());
+    stdout(
+        cloud(dir.path())
+            .env("KRNL_CLOUD_INIT", "1")
+            .args(["invite", "create", "fixture@example.test"])
+            .output()
+            .unwrap(),
+    );
     let source = dir.path().join("live.sqlite");
     let conn = krnl_store::open_encrypted_connection(&source, &[2; 32]).unwrap();
     conn.execute_batch(

@@ -216,8 +216,7 @@ fn offer(conn: &Connection, billing: &Billing, owner: &str, workspace: &str, clo
         return Ok(Err(StatusCode::UNPROCESSABLE_ENTITY));
     }
     let customer = customer(conn, env, owner)?;
-    let trial_claimed: bool =
-        conn.query_row("SELECT EXISTS (SELECT 1 FROM owner_trials WHERE owner_id = ?1)", [owner], |r| r.get(0))?;
+    let trial_claimed = crate::db::trial_claimed(conn, owner)?;
     let trial_days = if let Some(attempt) = existing {
         if attempt.product != *product || attempt.quantity != quantity || attempt.generation != generation {
             return Ok(Err(StatusCode::CONFLICT));

@@ -295,7 +295,7 @@ export function DateField({
         )}
       >
         <CalendarDays aria-hidden />
-        <span className={cn('min-w-0 truncate', !shown && 'text-faint-foreground')}>{shown || placeholder}</span>
+        <span className={cn('min-w-0 truncate', !shown && 'text-subtle-foreground')}>{shown || placeholder}</span>
       </PopoverTrigger>
       <PopoverContent
         align="start"

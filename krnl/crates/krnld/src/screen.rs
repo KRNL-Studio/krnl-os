@@ -7,6 +7,39 @@ const SCROLLBACK_ROWS: usize = 1000;
 /// The most a snapshot may be: a screen frame's payload less its kind, stream and offset.
 const MOST: usize = crate::protocol::MAX_FRAME - 13;
 
+/// Switches a reset terminal to its alternate screen.
+const ALTERNATE: &str = "\x1b[?1049h";
+
+/// The visible screen as plain text and the cursor, in at most `room` bytes. A cell can hold a
+/// base character and many combining marks, so a full screen of them can be several MB even as
+/// plain text. Marks are dropped first, then trailing text, so the frame is never refused.
+fn plain(screen: &vt100::Screen, room: usize) -> String {
+    let (row, col) = screen.cursor_position();
+    let cursor = format!("\x1b[{};{}H", row + 1, col + 1);
+    let room = room.saturating_sub(cursor.len());
+    let mut text = screen.contents().replace('\n', "\r\n");
+    if text.len() > room {
+        let (rows, cols) = (screen.size().0.get(), screen.size().1.get());
+        let lines: Vec<String> = (0..rows)
+            .map(|r| {
+                let line: String = (0..cols)
+                    .map(|c| screen.cell(r, c).and_then(|cell| cell.contents().chars().next()).unwrap_or(' '))
+                    .collect();
+                line.trim_end().to_string()
+            })
+            .collect();
+        text = lines.join("\r\n").trim_end().to_string();
+    }
+    if text.len() > room {
+        let mut end = room;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text + &cursor
+}
+
 pub struct Screen {
     parser: vt100::Parser,
 }
@@ -37,13 +70,14 @@ impl Screen {
         let screen = self.parser.screen_mut();
         let (rows, cols) = (screen.size().0.get(), screen.size().1.get());
         let mut out = String::from("\x1bc");
+        let alternate = screen.alternate_screen();
+        let fixed = out.len() + if alternate { ALTERNATE.len() } else { 0 };
         let mut state = screen.state_formatted();
-        if out.len() + state.len() > MOST {
-            let (row, col) = screen.cursor_position();
-            state = format!("{}\x1b[{};{}H", screen.contents().replace('\n', "\r\n"), row + 1, col + 1);
+        if fixed + state.len() > MOST {
+            state = plain(screen, MOST - fixed);
         }
-        if screen.alternate_screen() {
-            out.push_str("\x1b[?1049h");
+        if alternate {
+            out.push_str(ALTERNATE);
         } else {
             let mut back: Vec<String> = Vec::new();
             screen.set_scrollback(usize::MAX);
@@ -140,5 +174,31 @@ mod tests {
         b.parser.screen_mut().set_scrollback(usize::MAX);
         a.parser.screen_mut().set_scrollback(usize::MAX);
         assert!(b.parser.screen().scrollback() < a.parser.screen().scrollback(), "the oldest rows were left out");
+    }
+
+    #[test]
+    fn a_screen_full_of_combining_marks_still_fits_one_frame() {
+        let mut a = Screen::new(200, 500);
+        let cell = format!("a{}", "\u{301}".repeat(9));
+        a.process(cell.repeat(99_999).as_bytes());
+        let shot = a.snapshot();
+        assert!(shot.len() <= MOST, "{} bytes", shot.len());
+        let mut b = Screen::new(200, 500);
+        b.process(&shot);
+        let first = b.parser.screen().cell(0, 0).map(|c| c.contents().chars().next());
+        assert_eq!(first, Some(Some('a')), "the screen's text is still there");
+        assert_eq!(b.parser.screen().cursor_position(), a.parser.screen().cursor_position());
+    }
+
+    #[test]
+    fn an_alternate_screen_full_of_combining_marks_still_fits_one_frame() {
+        let mut a = Screen::new(200, 500);
+        let cell = format!("a{}", "\u{301}".repeat(9));
+        a.process(format!("\x1b[?1049h{}", cell.repeat(100_000)).as_bytes());
+        let shot = a.snapshot();
+        assert!(shot.len() <= MOST, "{} bytes", shot.len());
+        let mut b = Screen::new(200, 500);
+        b.process(&shot);
+        assert!(b.parser.screen().alternate_screen());
     }
 }

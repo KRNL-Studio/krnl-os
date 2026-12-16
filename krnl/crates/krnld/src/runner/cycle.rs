@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::config::{expand_home, project_dirs, resolve};
+use super::cwd::safe_run_id;
 use super::{sweep_scratch, ApiError, Claim, Run, Runner, Started, State, Stop};
 
 const BACKOFF_FIRST: Duration = Duration::from_secs(5);
@@ -146,7 +147,10 @@ impl Runner {
             {
                 return None;
             }
-            if st.active.contains_key(&run.id)
+            // A run's id names its folder and files under `runs/`; one that would name `runs/`
+            // itself or share a folder with another run is never claimed.
+            if !safe_run_id(&run.id)
+                || st.active.contains_key(&run.id)
                 || st.starting.contains_key(&run.id)
                 || self.hub.mine(run.runs_as()).is_none()
             {

@@ -86,13 +86,15 @@ export function SettingsNavPage({
 }
 
 /**
- * The page under a settings header: the nav and the content, centred as a pair (176 + 32 + 640). On a phone the nav
- * is its own page, so only the content shows. The title is the tab's name, 20/600; on a phone the header says it.
+ * The page under a settings header: the nav and the content, centred as a pair (176 + 32 + 640) in a `list` column. On a
+ * phone the nav is its own page, so only the content shows. The title is the tab's name, 20/600; on a phone the header
+ * says it.
  */
 export function SettingsFrame({ nav, title, children }: { nav: ReactNode; title: string; children: ReactNode }) {
   return (
-    <PageBody width="full" className="mx-auto max-w-224">
-      <div className="flex gap-8">
+    <PageBody width="list">
+      {/* The content grows to its 640 and stops; what is left of the column goes either side of the pair. */}
+      <div className="flex justify-center gap-8">
         {nav}
         <div data-slot="settings-content" className="min-w-0 max-w-160 flex-1">
           <h1 className="type-title mb-6 max-md:hidden">{title}</h1>
@@ -316,7 +318,8 @@ export function AutosaveInput({
   }
   const save = async (next: string): Promise<void> => {
     if (busy.current) {
-      queued.current = next;
+      // The value on its way already is the latest edit (Escape went back to it): nothing more to send after it.
+      queued.current = next === sending.current ? null : next;
       return;
     }
     const { value: from, onSave: send, required: needed } = latest.current;

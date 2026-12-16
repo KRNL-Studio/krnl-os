@@ -22,37 +22,79 @@ import { PermsEditor } from '@/shell/PermsEditor';
 import { PRESETS, type Perms } from '@/shell/access';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
-import { fetchKitKey, krnldPairCommand, setupCommand, setupCommandState } from './setupCommand';
+import {
+  fetchKitKey,
+  homeAddress,
+  isLoopbackOrigin,
+  krnldPairCommand,
+  setupCommand,
+  setupCommandState,
+  systemOf,
+  type DeviceSystem,
+} from './setupCommand';
+import { localRunnerBridge, thisComputer, type LocalRunnerBridge } from './localRunnerBridge';
+import { useHomesContext } from '@/homes/context';
+import { LOCAL_HOME_ID } from '@/homes/types';
 
-// The agent API is served from this origin.
-const SITE = import.meta.env.VITE_ATLAS_API_URL || window.location.origin;
+/** What each system's krnld command does, and where krnld comes from there. */
+const KRNLD_NOTE: Record<Exclude<DeviceSystem, 'windows'>, { title: string; note: string }> = {
+  mac: {
+    title: 'On a Mac with the KRNL OS app',
+    note: 'It copies krnld, the KRNL OS runner, out of the app into ~/.local/bin unless one is there already, pairs it and starts it at login. If the app is not in Applications, change the path.',
+  },
+  linux: {
+    title: 'On Linux with krnld',
+    note: 'The KRNL OS app’s .deb puts krnld on your PATH; its AppImage does not. To put krnld on another machine, run krnld install --ssh <machine> from one that has it.',
+  },
+};
 
 /** Connect a machine in one command. Its agents run on the Claude Code and
  *  Codex installed there, signed in with that person's own subscription. */
-export function ConnectDevice({ onClose }: { onClose: () => void }) {
+export function ConnectDevice({ onClose, bridge }: { onClose: () => void; bridge?: LocalRunnerBridge | null }) {
   const w = useWorkspace();
   const start = useMutation(api.keys.startPairing);
   const [label, setLabel] = useState('');
   const [perms, setPerms] = useState<Perms>(PRESETS[0].perms);
   const [pairing, setPairing] = useState<{ id: Id<'pairings'>; code: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [os, setOs] = useState<'unix' | 'windows'>(/Windows/i.test(navigator.userAgent) ? 'windows' : 'unix');
+  const [system, setSystem] = useState<DeviceSystem>(() => systemOf(navigator.userAgent));
+  const os = system === 'windows' ? 'windows' : 'unix';
+  // The open home's addresses: a remote home in the desktop window is its own, not the window's.
+  const [{ site, api: apiUrl }] = useState(homeAddress);
   const status = useQuery(api.keys.pairing, pairing ? { pairingId: pairing.id } : 'skip');
   // KRNL OS on this computer vouches for the kit it ships with a key of its own; the command carries it.
   // Undefined while it is being asked for; the command waits for it on this computer.
   const [kitKey, setKitKey] = useState<string | null | undefined>(undefined);
   useEffect(() => {
     let live = true;
-    void fetchKitKey(window.location.origin).then((k) => live && setKitKey(k));
+    void fetchKitKey(site).then((k) => live && setKitKey(k));
     return () => {
       live = false;
     };
-  }, []);
-  const commandState = setupCommandState(window.location.origin, kitKey);
-  const command = pairing ? setupCommand({ origin: window.location.origin, api: SITE, code: pairing.code, os, kitKey }) : '';
+  }, [site]);
+  // A KRNL OS at this computer's own address, in the desktop app with krnld inside it, runs krnld itself and moves its
+  // pairing when its port moves (local_runner.rs); a pairing made by hand would keep the old port. Anywhere else (a
+  // browser, a headless krnl-serve, a remote home at a loopback address) the command is the way.
+  const homes = useHomesContext();
+  const here = isLoopbackOrigin(apiUrl);
+  const localHome = !homes || homes.home.id === LOCAL_HOME_ID;
+  const [runner] = useState(() => (bridge === undefined ? localRunnerBridge() : bridge));
+  const asks = here && localHome && !!runner;
+  // Undefined while the app is asked; neither krnld block shows until it answers.
+  const [appRunsKrnld, setAppRunsKrnld] = useState<boolean | undefined>(asks ? undefined : false);
+  useEffect(() => {
+    if (!asks || !runner) return;
+    let live = true;
+    void runner.status().then((s) => live && setAppRunsKrnld(!!s && s.state !== 'unavailable'));
+    return () => {
+      live = false;
+    };
+  }, [asks, runner]);
+  const commandState = setupCommandState(site, kitKey);
+  const command = pairing ? setupCommand({ origin: site, api: apiUrl, code: pairing.code, os, kitKey }) : '';
   const connected = status?.state === 'connected';
   // krnld, the runner, first; the device kit for machines krnld has no build for.
-  const krnld = pairing ? krnldPairCommand({ api: SITE, code: pairing.code, os }) : null;
+  const krnld = pairing ? krnldPairCommand({ api: apiUrl, code: pairing.code, system }) : null;
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -85,23 +127,36 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
             <SegmentedControl
               aria-label="Device's system"
               className="justify-self-start"
-              value={os}
-              onValueChange={setOs}
+              value={system}
+              onValueChange={setSystem}
               items={[
-                { value: 'unix', label: 'macOS or Linux' },
+                { value: 'mac', label: 'macOS' },
+                { value: 'linux', label: 'Linux' },
                 { value: 'windows', label: 'Windows' },
               ]}
             />
-            {krnld && (
+            {krnld && system !== 'windows' && appRunsKrnld === true && (
               <div className="grid gap-1.5">
-                <p className="text-sm font-medium">With krnld, the KRNL OS runner</p>
+                <p className="text-sm text-muted-foreground" role="note">
+                  krnld comes with the KRNL OS app. To run agents on {thisComputer()}, use Run agents on{' '}
+                  {thisComputer()} in Settings → Devices: the app keeps it paired when its address changes.
+                </p>
+                <p className="pt-2 text-sm font-medium">Or use the device kit</p>
+              </div>
+            )}
+            {krnld && system !== 'windows' && appRunsKrnld === false && (
+              <div className="grid gap-1.5">
+                <p className="text-sm font-medium">{KRNLD_NOTE[system].title}</p>
                 <Copyable text={krnld} label="krnld command" />
                 <p className="text-xs text-subtle-foreground">
-                  For a Mac or Linux machine with krnld on it. To put krnld on another machine, run{' '}
-                  <code className="font-mono">krnld install --ssh &lt;machine&gt;</code> from one that has it. On the
-                  computer running the KRNL OS app, use Agents on this computer on the Agents page instead.
+                  {KRNLD_NOTE[system].note} To let edit runs work in your projects, add --projects and their folder
+                  after the code.
+                  {here &&
+                    ` If the KRNL OS app on ${thisComputer()} holds this workspace, use Run agents on ${thisComputer()} in Settings → Devices instead: it keeps krnld paired when the app's port changes.`}
                 </p>
-                <p className="pt-2 text-sm font-medium">No krnld for this machine? Use the device kit</p>
+                <p className="pt-2 text-sm font-medium">
+                  {system === 'mac' ? 'No KRNL OS app on that Mac?' : 'No krnld on that machine?'} Use the device kit
+                </p>
               </div>
             )}
             {!krnld && (

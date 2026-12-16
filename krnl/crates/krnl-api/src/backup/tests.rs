@@ -995,6 +995,27 @@ fn a_failed_scheduled_upload_is_retried_on_the_next_tick() {
 }
 
 #[test]
+fn a_bucket_that_refuses_deletes_still_records_the_backup_and_does_not_upload_it_again() {
+    let (w, s3) = scheduled_workspace("backup-refused-prune");
+    let config = quick(1);
+    let mut backups = ScheduledBackups::default();
+    let now = Instant::now();
+    let first = backups.tick(&w.app, &config, now).unwrap().unwrap();
+    w.put(Table::Users, json!({ "name": "Ada" }));
+    s3.state.lock().unwrap().refuse_deletes = true;
+    // Written and marked, so it counts, though the older one could not be pruned.
+    let second = backups.tick(&w.app, &config, now + config.interval).unwrap().unwrap();
+    assert_eq!(second.pruned, 0);
+    assert_eq!(verified(&client(&s3)).unwrap(), vec![second.object.clone(), first.object]);
+    // Nothing changed since: no third full copy.
+    assert!(backups.tick(&w.app, &config, now + config.interval * 2).unwrap().is_none());
+    s3.state.lock().unwrap().refuse_deletes = false;
+    w.put(Table::Users, json!({ "name": "Grace" }));
+    let third = backups.tick(&w.app, &config, now + config.interval * 3).unwrap().unwrap();
+    assert_eq!(verified(&client(&s3)).unwrap(), vec![third.object]);
+}
+
+#[test]
 fn a_scheduled_backup_is_due_after_a_day_or_a_restart() {
     let (w, _) = scheduled_workspace("backup-age");
     let config = quick(3);

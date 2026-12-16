@@ -143,6 +143,10 @@ pub fn link_expiry(now: u64) -> u64 {
 }
 
 // TS: hub/server/files.ts:23
+/// The policy every stored file is served with: an opaque origin, and nothing it may load or run. An image
+/// shown in place in an `<img>` is not affected (an image's own policy only governs it as a document).
+pub(crate) const STORED_FILE_CSP: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
+
 fn private_headers() -> [(HeaderName, &'static str); 3] {
     [
         (header::CACHE_CONTROL, "private, no-store"),
@@ -1116,6 +1120,10 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
     for (k, v) in private_headers() {
         headers.insert(k, axum::http::HeaderValue::from_static(v));
     }
+    // A stored file is someone's bytes, under whatever type they gave it, on the core's own origin. Should a
+    // browser or webview show one (an HTML or SVG file opened in a tab or the app's window) it is a sandboxed
+    // page with no scripts, styles, forms or requests of its own, never a page of the app.
+    headers.insert(header::CONTENT_SECURITY_POLICY, axum::http::HeaderValue::from_static(STORED_FILE_CSP));
     let values = [
         (header::CACHE_CONTROL, format!("private, max-age={cache_for}")),
         (header::ACCEPT_RANGES, "bytes".into()),
@@ -1661,6 +1669,12 @@ impl OffloadState {
     }
 }
 
+/// The key a failed delete of `remote` waits under in `OffloadState`, beside the stored files' ids (which
+/// never hold a NUL).
+fn delete_retry_key(remote: &Remote) -> String {
+    format!("delete\0{}\0{}", remote.bucket, remote.object)
+}
+
 /// The most files one pass offloads, and the most objects it deletes.
 const OFFLOAD_BATCH: i64 = 16;
 const DELETE_BATCH: i64 = 64;
@@ -1792,15 +1806,25 @@ pub fn offload_pass(app: &App, state: &mut OffloadState) -> Result<Offloaded> {
 
     let grace_ms = app.blob_delete_grace().as_millis() as i64;
     let before = now_ms() as i64 - grace_ms;
+    // Only this bucket's deletes, and none that failed and are waiting to be tried again: a batch full
+    // of rows for another bucket (after KRNL_S3_BUCKET changed) or of deletes the store keeps refusing
+    // would otherwise be the same batch every pass, and no later delete would ever run.
+    let now = std::time::Instant::now();
     let deletes: Vec<(Remote, i64)> = app.store.read(|r| {
-        let mut stmt = r
-            .conn()
-            .prepare_cached("select bucket, object, at from blobDeletes where at <= ?2 order by at limit ?1")?;
-        let rows = stmt.query_map(params![DELETE_BATCH, before], |row| {
+        let mut stmt = r.conn().prepare_cached(
+            "select bucket, object, at from blobDeletes where bucket = ?3 and at <= ?2 order by at limit ?1",
+        )?;
+        let waiting = state.retry.len().min(RETRY_LIMIT) as i64;
+        let rows = stmt.query_map(params![DELETE_BATCH + waiting, before, client.config.bucket], |row| {
             Ok((Remote { bucket: row.get(0)?, object: row.get(1)? }, row.get(2)?))
         })?;
         Ok(rows.collect::<krnl_store::rusqlite::Result<_>>()?)
     })?;
+    let deletes: Vec<_> = deletes
+        .into_iter()
+        .filter(|(remote, _)| !state.waiting(&delete_retry_key(remote), now))
+        .take(DELETE_BATCH as usize)
+        .collect();
     for (remote, deleted_at) in deletes {
         if app.read_only() || app.shutdown.is_set() {
             return Ok(done);
@@ -1818,9 +1842,11 @@ pub fn offload_pass(app: &App, state: &mut OffloadState) -> Result<Offloaded> {
                 continue;
             }
             if let Err(e) = client.delete(&remote.object) {
+                state.failed(&delete_retry_key(&remote), std::time::Instant::now());
                 tracing::warn!("[blobs] could not delete an object yet: {e:#}");
                 continue;
             }
+            state.retry.remove(&delete_retry_key(&remote));
             done.deleted += 1;
         }
         background_write(app, |w| {

@@ -263,6 +263,9 @@ fn an_export_imported_into_a_fresh_database_comes_back_whole_with_new_ids() {
     for table in ["apiKeys", "roomCodes", "grants"] {
         assert!(left_out.contains(&table), "{table} not reported: {report}");
     }
+    // In the words the app uses: invite codes, not room codes.
+    let words = report["leftOut"].to_string();
+    assert!(words.contains("Invite codes are not carried over") && !words.contains("Room codes"), "{words}");
 
     // Nothing the source had by id is here, and no secret came in.
     let source_ids: HashSet<String> =
@@ -466,6 +469,8 @@ fn secrets_in_a_hand_made_file_never_come_in() {
     for table in ["apiKeys", "whatsTrueLinks", "runs"] {
         assert!(left_out.contains(table), "{table}: {left_out}");
     }
+    // Named as the app names them: product docs, not a product's own name.
+    assert!(left_out.contains("Product docs links need") && !left_out.contains("What's true?"), "{left_out}");
 }
 
 #[test]

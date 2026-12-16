@@ -20,6 +20,7 @@ import { errorText } from '@/lib/errors';
 import { cellMembers } from './presentation';
 import { OptionSelect } from '@/components/OptionSelect';
 import { PropertyIcon } from './PropertyIcon';
+import { useLocality } from '@/shell/locality';
 
 const publicTypes = [
   'title',
@@ -85,7 +86,7 @@ export function Forms({
     </>
   );
 }
-function FormBuilder({
+export function FormBuilder({
   database,
   form,
   saved,
@@ -113,6 +114,11 @@ function FormBuilder({
   const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
   const publicationUrl =
     form && 'publicationUrl' in form && typeof form.publicationUrl === 'string' ? form.publicationUrl : undefined;
+  // The local app serves its forms at its own loopback address, which no one else can reach. It shows a link only
+  // when the core publishes the form to the internet (publicationUrl).
+  const local = useLocality() === 'local';
+  // Whether its link reaches anyone but this computer.
+  const reachable = !local || !!publicationUrl;
   // For a ConfirmDialog: a failure goes back to the dialog, which says what went wrong and stays open. Caught here,
   // a failed Regenerate link or Delete form closed the dialog as if it had worked.
   const confirmed = async (fn: () => Promise<unknown>) => {
@@ -133,7 +139,7 @@ function FormBuilder({
       <fieldset className="space-y-3">
         <legend className="mb-2 text-sm font-medium">Questions</legend>
         {fields.length > 0 && (
-          <Card variant="list" render={<ol />}>
+          <Card variant="list" render={<ol />} className="divide-y divide-border">
             {fields.map((f, i) => {
               const property = database.properties.find((p) => p.id === f.propertyId);
               return (
@@ -294,7 +300,9 @@ function FormBuilder({
       </Button>
       {form && (
         <div className="border-t pt-4 space-y-3">
-          <p className="text-sm">Public link: {form.enabled ? 'On' : 'Off'}</p>
+          <p className="text-sm">
+            {reachable ? 'Public link' : 'Link'}: {form.enabled ? 'On' : 'Off'}
+          </p>
           <div className="flex flex-wrap gap-2">
             <Button
               disabled={busy}
@@ -304,7 +312,7 @@ function FormBuilder({
                 void run(() => publish({ databaseId: database._id, formId: form._id, enabled: !form.enabled }))
               }
             >
-              {form.enabled ? 'Turn link off' : 'Turn public link on'}
+              {form.enabled ? 'Turn link off' : reachable ? 'Turn public link on' : 'Turn link on'}
             </Button>
             <Button disabled={busy} size="sm" variant="ghost" onClick={() => setConfirm('regenerate')}>
               Regenerate link
@@ -313,14 +321,17 @@ function FormBuilder({
               Delete form
             </Button>
           </div>
-          {form.token && (
-            <Input
-              aria-label="Public form URL"
-              readOnly
-              value={publicationUrl ?? `${location.origin}/api/forms/${form.token}`}
-              onFocus={(e) => e.target.select()}
-            />
-          )}
+          {form.token &&
+            (!reachable ? (
+              <p className="text-sm text-muted-foreground">Only this computer can open this form.</p>
+            ) : (
+              <Input
+                aria-label="Public form URL"
+                readOnly
+                value={publicationUrl ?? `${location.origin}/api/forms/${form.token}`}
+                onFocus={(e) => e.target.select()}
+              />
+            ))}
         </div>
       )}
       <ConfirmDialog

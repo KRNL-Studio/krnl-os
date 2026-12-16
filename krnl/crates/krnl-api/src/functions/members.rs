@@ -548,6 +548,13 @@ pub(crate) fn set_access_for(
     perms: Option<Perms>,
 ) -> AppResult<()> {
     decider_over(ctx, w, me, target, "Only an owner or admin can change access")?;
+    // A grant names a project of the member's own workspace. Taking one away is always allowed.
+    if let (Some(p), Some(_)) = (project_id, &perms) {
+        let project = w.get(Table::Projects, p)?;
+        if project.is_none_or(|project| project.get("workspaceId") != target.get("workspaceId")) {
+            return Err(not_found("No such project"));
+        }
+    }
     let project = project_id.map_or(Value::Null, |p| json!(p));
     let grant = unique(w, Table::Grants, &[("memberId", json!(id(target))), ("projectId", project.clone())])?;
     match (perms, grant) {
@@ -839,6 +846,29 @@ mod tests {
         w.ui_as(&who, "users:ensure", json!({})).unwrap();
         w.ui_as(&who, "rooms:enter", json!({ "code": code["display"] })).unwrap();
         who
+    }
+
+    #[test]
+    fn access_is_granted_only_in_a_project_of_the_members_own_workspace() {
+        let w = World::new("members-foreign-project");
+        let s = w.studio("Studio");
+        let elsewhere = w.studio("Elsewhere");
+        let ours = w.project(&s, "Vale");
+        let theirs = w.project(&elsewhere, "Secret");
+        join(&w, &s.ws, "priya", json!({}));
+        let priya = w.member(&s, "Priya");
+        let set = |project: &str| {
+            w.ui_as(
+                &w.app.identity,
+                "members:setAccess",
+                json!({ "memberId": priya, "projectId": project, "perms": Perms::ALL_EDIT }),
+            )
+        };
+        let refused = set(&theirs).unwrap_err().to_string();
+        assert!(refused.contains("No such project"), "{refused}");
+        assert!(w.first(Table::Grants, &[("memberId", json!(priya)), ("projectId", json!(theirs))]).is_none());
+        set(&ours).unwrap();
+        assert!(w.first(Table::Grants, &[("memberId", json!(priya)), ("projectId", json!(ours))]).is_some());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Provision an unregistered base image. Run as rohit on the workstation.
+# Provision an unregistered base image. Run as the runner host's own user, not root.
 set -euo pipefail
 umask 077
 cd -- "$(dirname -- "$0")"

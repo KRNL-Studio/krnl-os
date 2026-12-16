@@ -106,7 +106,7 @@ impl Credential {
 
     /// `systemd-creds encrypt`, the key in on stdin, the credential out to `to`.
     fn encrypt(&self, hex: &str, to: &Path) -> Result<()> {
-        let mut child = Command::new("systemd-creds")
+        let child = Command::new("systemd-creds")
             .args(["encrypt", "--user", &format!("--name={}", self.bound_name()?), "-"])
             .arg(to)
             .stdin(Stdio::piped())
@@ -114,9 +114,7 @@ impl Credential {
             .stderr(Stdio::piped())
             .spawn()
             .context("running systemd-creds")?;
-        // Dropping stdin at the end of the statement closes it, which ends the input.
-        child.stdin.take().context("no stdin for systemd-creds")?.write_all(hex.as_bytes())?;
-        let out = child.wait_with_output()?;
+        let out = feed_and_wait(child, hex.as_bytes())?;
         ensure!(
             out.status.success(),
             "systemd-creds could not encrypt the key (a user's credentials need systemd 256 or newer): {}",
@@ -124,6 +122,23 @@ impl Credential {
         );
         Ok(())
     }
+}
+
+/// Writes `input` to `child`'s stdin, closes it, which ends the input, and waits for the child. The
+/// child is waited for even when the write fails, as it does when the child exits before reading (an
+/// older systemd that refuses `--user`, say): returning at the write left it unreaped, and its status
+/// and stderr, which say why, unread behind a bare "Broken pipe". A failed write by a child that then
+/// says it succeeded is still an error.
+fn feed_and_wait(mut child: std::process::Child, input: &[u8]) -> Result<std::process::Output> {
+    let fed = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(input).context("handing the key to systemd-creds"),
+        None => Err(anyhow!("no stdin for systemd-creds")),
+    };
+    let out = child.wait_with_output().context("waiting for systemd-creds")?;
+    if out.status.success() {
+        fed?;
+    }
+    Ok(out)
 }
 
 impl Store for Credential {
@@ -587,5 +602,31 @@ mod tests {
         let bytes = std::fs::read(&root.path).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains(&hex));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_helper_that_exits_before_reading_is_waited_for_and_says_why() {
+        // More than a pipe holds, so the write is still going when the child exits without reading.
+        let child = Command::new("sh")
+            .args(["-c", "echo 'credentials need systemd 256' >&2; exit 3"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = feed_and_wait(child, &vec![b'0'; 1 << 20]).unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "credentials need systemd 256");
+        // A child that reads it all and succeeds hands back its output as before.
+        let child = Command::new("sh")
+            .args(["-c", "wc -c >&2"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = feed_and_wait(child, b"0123456789abcdef").unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "16");
     }
 }

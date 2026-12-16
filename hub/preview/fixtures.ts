@@ -625,7 +625,7 @@ const answers: Record<string, (a: Any) => Any> = {
   }),
   'workspaces:mine': () => [
     { _id: 'ws1', name: 'KRNL', color: '#4f46e5', role: 'owner' },
-    { _id: 'ws2', name: 'Staffio', color: '#0e7490', role: 'member' },
+    { _id: 'ws2', name: 'Northwind', color: '#0e7490', role: 'member' },
   ],
   'workspaces:get': () => ({
     workspace,
@@ -977,17 +977,17 @@ const hRand = (() => {
 const HP: [string, number][] = [
   ['General', 44],
   ['ResumeGuru-Website', 29],
-  ['rohit_brain', 16],
-  ['marketing-os', 13],
+  ['notes', 16],
+  ['marketing-site', 13],
   ['krnl-studio', 10],
-  ['careerbubble', 6],
+  ['mobile-app', 6],
   ['krnl-os', 6],
-  ['rog-control', 3],
-  ['rohit-krnl-studio', 3],
-  ['staffio', 3],
+  ['home-server', 3],
+  ['studio-site', 3],
+  ['hiring-tool', 3],
   ['krnl', 2],
   ['atlas', 1],
-  ['smg-field-sales', 1],
+  ['field-sales', 1],
   ['after-dark', 1],
 ];
 const TOPICS = [

@@ -142,8 +142,9 @@ function Loaded({ page }: { page: AppPage }) {
           )
         }
       />
+      {/* An App Page is a dashboard of blocks: it takes the whole panel, as a database does (spec 2.7). */}
       <PageBody width="full">
-        <div className="mx-auto w-full max-w-6xl space-y-5" data-app-page={page._id}>
+        <div className="space-y-5" data-app-page={page._id}>
           <div className="flex items-start gap-3">
             <span className="mt-1 flex w-7 shrink-0 justify-center text-xl leading-none" aria-hidden>
               {page.icon ?? <AppWindow className="size-6 text-muted-foreground" />}
@@ -185,7 +186,7 @@ export function PageTitle({
     <TitleField
       id="app-page-title"
       aria-label="App page name"
-      className="w-full min-w-0 bg-transparent text-xl font-semibold tracking-display text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring read-only:cursor-default"
+      className="w-full min-w-0 bg-transparent type-title text-foreground read-only:cursor-default"
       value={draft}
       maxLength={TITLE_MAX}
       readOnly={readOnly}

@@ -100,7 +100,16 @@ impl Daemon {
             Ok(id) if !id.trim().is_empty() => id.trim().to_string(),
             _ => {
                 let id = format!("m_{}", uuid::Uuid::now_v7().simple());
-                fs::write(&id_file, &id)?;
+                // Synced before it takes the name, so a power cut cannot leave an empty file and a
+                // new machine id on the next start.
+                let tmp = state.join("machine-id.tmp");
+                let mut file = fs::File::create(&tmp)?;
+                std::io::Write::write_all(&mut file, id.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(&tmp, &id_file)?;
+                // And the rename itself, so the id is not lost with the folder's entry.
+                fs::File::open(state)?.sync_all()?;
                 id
             }
         };
@@ -120,10 +129,20 @@ impl Daemon {
             work: AtomicUsize::new(0),
             work_ended: Notify::new(),
         });
+        let cutoff = now_ms() - KEEP_ENDED_MS;
         for entry in fs::read_dir(&daemon.sessions_dir)? {
             let dir = entry?.path();
-            if let Some(s) = Session::load(dir, daemon.changes.clone()) {
+            if let Some(s) = Session::load(dir.clone(), daemon.changes.clone()) {
                 daemon.sessions().insert(s.id.clone(), s);
+            } else if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+                && last_touched_ms(&dir).is_some_and(|t| t < cutoff)
+            {
+                // A folder that does not load (a spawn cut short, a session file lost in a crash)
+                // is never listed, so `sweep` never sees it. It goes once it is as old as an ended
+                // session is kept, output and all.
+                if let Err(e) = fs::remove_dir_all(&dir) {
+                    tracing::warn!(dir = %dir.display(), "could not remove a session folder that does not load: {e}");
+                }
             }
         }
         daemon.sweep();
@@ -303,6 +322,17 @@ impl Daemon {
     fn key(&self) -> u64 {
         self.next_key.fetch_add(1, Ordering::Relaxed)
     }
+}
+
+/// When a session folder or anything directly in it last changed, in milliseconds since 1970.
+fn last_touched_ms(dir: &Path) -> Option<i64> {
+    let ms =
+        |m: fs::Metadata| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as i64);
+    let mut newest = ms(fs::symlink_metadata(dir).ok()?)?;
+    for entry in fs::read_dir(dir).ok()? {
+        newest = newest.max(ms(entry.ok()?.metadata().ok()?)?);
+    }
+    Some(newest)
 }
 
 fn hostname() -> String {
@@ -730,8 +760,25 @@ fn lock_state(state: &Path) -> anyhow::Result<fs::File> {
 /// refuses any peer that is not this user.
 #[cfg(unix)]
 pub async fn listen(daemon: Arc<Daemon>, socket: &Path) -> anyhow::Result<()> {
+    let listener = bind(socket)?;
+    tracing::info!(socket = %socket.display(), machine = %daemon.machine.id, "krnld is listening");
+    serve_listener(daemon, listener).await
+}
+
+/// Binds the local socket, in a folder made this user's alone, with the socket itself only theirs.
+/// A path too long for a socket is refused with what to do about it, before anything is made.
+#[cfg(unix)]
+fn bind(socket: &Path) -> anyhow::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt;
 
+    let (len, room) = (socket.as_os_str().len(), crate::paths::SOCKET_ROOM);
+    if len > room {
+        anyhow::bail!(
+            "krnld's socket would be {}, which is {len} bytes, and a socket's path can be at most {room} bytes \
+             here; use a shorter --dir or --socket",
+            socket.display()
+        );
+    }
     let dir = socket.parent().ok_or_else(|| anyhow::anyhow!("no folder for {}", socket.display()))?;
     crate::paths::private_dir(dir)?;
     if socket.exists() {
@@ -742,8 +789,12 @@ pub async fn listen(daemon: Arc<Daemon>, socket: &Path) -> anyhow::Result<()> {
     }
     let listener = tokio::net::UnixListener::bind(socket)?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
-    tracing::info!(socket = %socket.display(), machine = %daemon.machine.id, "krnld is listening");
+    Ok(listener)
+}
 
+/// Serves every connection to `listener` that this user makes, until accepting fails for good.
+#[cfg(unix)]
+async fn serve_listener(daemon: Arc<Daemon>, listener: tokio::net::UnixListener) -> anyhow::Result<()> {
     let sweeper = daemon.clone();
     tokio::spawn(async move {
         loop {
@@ -753,7 +804,18 @@ pub async fn listen(daemon: Arc<Daemon>, socket: &Path) -> anyhow::Result<()> {
     });
     let me = crate::paths::uid();
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            // Out of file descriptors, or a caller that gave up before it was accepted: that one
+            // connection fails, and krnld (with every session it runs) goes on. A short wait lets
+            // descriptors free up instead of trying again at once in a tight loop.
+            Err(e) if accept_can_wait(&e) => {
+                tracing::warn!("could not accept a connection, trying again shortly: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         match stream.peer_cred() {
             Ok(cred) if cred.uid() == me => {
                 tokio::spawn(serve_connection(daemon.clone(), stream));
@@ -761,5 +823,84 @@ pub async fn listen(daemon: Arc<Daemon>, socket: &Path) -> anyhow::Result<()> {
             Ok(cred) => tracing::warn!(uid = cred.uid(), "refused a connection from another user"),
             Err(e) => tracing::warn!("refused a connection whose owner could not be read: {e}"),
         }
+    }
+}
+
+/// Whether a failed accept is about the one connection or a passing shortage, not the socket:
+/// krnld then keeps listening rather than stopping and taking its sessions with it.
+#[cfg(unix)]
+fn accept_can_wait(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(e.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted)
+        || e.raw_os_error()
+            .is_some_and(|n| [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM, libc::EPROTO].contains(&n))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::client::Client;
+    use crate::paths::{Dirs, SOCKET_ROOM};
+
+    /// Short, so a socket in it fits within macOS's limit under macOS's long temp folder.
+    fn temp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("krnld-d{name}-{}-{:x}", std::process::id(), rand::random::<u64>()))
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// A folder under the temp folder whose path is 120 bytes long, or a little longer when the
+    /// temp folder's own path leaves no room. Nothing is made.
+    fn long_dir() -> PathBuf {
+        let base = temp("long");
+        let pad = 120usize.saturating_sub(base.as_os_str().len() + 1).max(1);
+        base.join("d".repeat(pad))
+    }
+
+    #[tokio::test]
+    async fn a_krnld_in_a_folder_too_long_for_its_socket_is_reached_from_the_folder_alone() {
+        let root = long_dir();
+        assert!(root.join("krnld.sock").as_os_str().len() > SOCKET_ROOM, "the folder is too long for a socket");
+        let dirs = Dirs::under(&root);
+        let daemon = Daemon::open(&dirs.state).unwrap();
+        let listener = bind(&dirs.socket).expect("the socket krnld works out fits");
+        let served = tokio::spawn(serve_listener(daemon.clone(), listener));
+
+        // A client given the same folder, as `krnld ls --dir` is, finds the same krnld.
+        let viewer = Viewer { name: "ada".into(), device: "test".into() };
+        let c = Client::connect(&Dirs::under(&root).socket, viewer, "krnld-tests").await.unwrap();
+        assert_eq!(c.machine.id, daemon.machine.id);
+        assert_eq!(mode(dirs.socket.parent().unwrap()), 0o700, "in a folder of this user's alone");
+        assert_eq!(mode(&dirs.socket), 0o600, "and only theirs to connect to");
+
+        drop(c);
+        served.abort();
+        let _ = fs::remove_file(&dirs.socket);
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_socket_path_too_long_to_bind_is_refused_with_the_limit() {
+        let socket = long_dir().join("krnld.sock");
+        let err = bind(&socket).unwrap_err().to_string();
+        assert!(err.contains(&format!("at most {SOCKET_ROOM} bytes")), "{err}");
+        assert!(err.contains(&socket.display().to_string()) && err.contains("--dir"), "{err}");
+        assert!(!socket.parent().unwrap().exists(), "nothing was made");
+    }
+
+    #[test]
+    fn a_socket_folder_that_is_a_link_is_refused() {
+        let (target, link) = (temp("target"), temp("link"));
+        fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = bind(&link.join("krnld.sock")).unwrap_err();
+        assert!(err.to_string().contains("is a link"), "{err}");
+        assert!(!target.join("krnld.sock").exists(), "nothing was bound where the link leads");
+        fs::remove_file(&link).unwrap();
+        fs::remove_dir_all(&target).unwrap();
     }
 }

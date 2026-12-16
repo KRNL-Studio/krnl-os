@@ -548,6 +548,15 @@
     outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
+  /* A field inside a box that frames it (data-field-frame: the composers, a field with a fixed prefix): the box draws the
+     ring, so it is not drawn twice or clipped by the frame. */
+  :root:not([data-input-modality='pointer']) [data-field-frame]:has(:is(input, textarea):focus-visible) {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+  :root:not([data-input-modality='pointer']) [data-field-frame] :is(input, textarea):focus-visible {
+    outline: none;
+  }
   :root[data-input-modality='pointer'] :focus-visible { outline: none; }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {

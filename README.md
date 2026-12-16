@@ -49,17 +49,16 @@ There is no Windows app yet.
 Packages are published in the
 [releases repository](https://github.com/KRNL-Studio/krnl-os-releases/releases). If its list is
 still empty, the first public build is still to come: [build from source](#build-from-source) until
-then. The app checks
-for a new version when it starts and every 12 hours. It installs one only when the package carries
-KRNL's release signature.
+then. The app checks for a new version when it starts and every 12 hours. It installs one only when
+the package carries KRNL's release signature.
 
 Then follow [Getting started](docs/guide/getting-started.md).
 
 ## Run it on your own server
 
 The core that runs inside the desktop app, `krnl-serve`, also runs on its own on a Linux server.
-Your team opens it from the desktop app, and your agents keep working while your laptop is shut.
-One command sets it up with Docker and TLS:
+Your team opens it from the desktop app, joining with an invite link, and your agents keep working
+while your laptop is shut. One command sets it up with Docker and TLS:
 
 ```sh
 git clone https://github.com/KRNL-Studio/krnl-os.git && cd krnl-os
@@ -76,17 +75,13 @@ Agents run through the official Claude Code and Codex command-line tools on your
 signed in with your own subscriptions. KRNL OS only asks the tool on your machine to start.
 
 Open **Agents**. On the computer the app runs on, **Run agents on this Mac** (or **this
-computer**) starts the runner, krnld, for you. For another machine, **Connect a device** shows one
-command to run there. [Agents](docs/guide/agents.md) has the details, what each machine needs, and
-how to connect any other MCP client.
-
-The first packages do not carry krnld yet. Until a release does, build it from source (see
-[Build from source](#build-from-source)).
-
-<!-- LAUNCH: 0.1.0 packages do not carry krnld yet (PR 533 adds it) and krnld has no published release yet (PR 536 adds an install script). Check both before this goes public. -->
+computer**) starts the runner, krnld, which the app carries inside it. For another machine,
+**Connect a device** shows one command to run there. [Agents](docs/guide/agents.md) has the details,
+what each machine needs, and how to connect any other MCP client.
 
 ## Documentation
 
+- [Release notes for 0.1.0](docs/release-notes/0.1.0.md): what is new, and what does not work yet.
 - [User guide](docs/guide/README.md): getting started, workspaces and people, chat, issues,
   knowledge and databases, boards, agents, keyboard shortcuts.
 - [Your own server](docs/vps-setup.md).

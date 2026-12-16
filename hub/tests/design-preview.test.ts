@@ -10,7 +10,7 @@ import { makeFunctionReference } from 'convex/server';
 import { describe, expect, test, vi } from 'vitest';
 import { looksLikeId as realShape } from '../src/lib/ids';
 import { looksLikeId as previewShape } from '../preview/ids';
-import { needsTerms, LEGAL_LIVE } from '../shared/legal';
+import { needsTerms } from '../shared/legal';
 
 const ROOT = join(import.meta.dirname, '..');
 const read = (f: string) => readFileSync(join(ROOT, f), 'utf8');
@@ -77,7 +77,8 @@ describe('the design preview signs in past the Terms', () => {
   test('the sample account has accepted the current Terms', async () => {
     const { answer } = await import('../preview/fixtures');
     const me = answer('users:me', {}) as { terms?: { version: number } };
-    expect(needsTerms(LEGAL_LIVE, me.terms)).toBe(false);
+    // Asked as if the pages were live, so it holds whichever way the switch is set.
+    expect(needsTerms(true, me.terms)).toBe(false);
   });
 });
 

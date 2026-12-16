@@ -172,28 +172,66 @@ fn starts_like_html(text: &str, forms: bool) -> bool {
 /// `/<(?:form|title)[^>]*>[\s\S]{0,2000}(?:ServiceLogin|Sign in|sign-in)|accounts\.google\.com\/ServiceLogin/i`:
 /// Google's sign-in page. `[^>]*>` ends at the first `>`, and the phrase may start up to 2000 UTF-16
 /// units after it.
+///
+/// Read in one pass: the tags come in order, so the next `>`, the next phrase and the UTF-16 count
+/// up to each only move forward. A body of `<form<form…` or `<form>x<form>x…` from the sheet's
+/// author used to cost a scan per tag.
 fn sign_in_page(text: &str) -> bool {
     if find_ci(text, "accounts.google.com/ServiceLogin") {
         return true;
     }
-    text.match_indices('<').any(|(at, _)| {
-        let rest = &text[at + 1..];
-        let Some(after) = strip_ci(rest, "form").or_else(|| strip_ci(rest, "title")) else { return false };
-        let Some(close) = after.find('>') else { return false };
-        let body = &after[close + 1..];
-        let mut units = 0;
-        for (i, c) in body.char_indices() {
-            if units > 2000 {
-                break;
-            }
-            let here = &body[i..];
-            if ["ServiceLogin", "Sign in", "sign-in"].iter().any(|phrase| strip_ci(here, phrase).is_some()) {
-                return true;
-            }
-            units += c.len_utf16();
+    const PHRASES: [&str; 3] = ["ServiceLogin", "Sign in", "sign-in"];
+    let bytes = text.as_bytes();
+    // The UTF-16 units before `pos`, counted forward only.
+    struct Units {
+        pos: usize,
+        units: usize,
+    }
+    impl Units {
+        fn at(&mut self, text: &str, to: usize) -> usize {
+            self.units += text[self.pos..to].chars().map(char::len_utf16).sum::<usize>();
+            self.pos = to;
+            self.units
         }
-        false
-    })
+    }
+    let (mut from_body, mut from_phrase) = (Units { pos: 0, units: 0 }, Units { pos: 0, units: 0 });
+    // The next `>` and the next phrase found so far, and where their searches began.
+    let mut close: Option<usize> = None;
+    let mut phrase: Option<usize> = None;
+    let mut phrase_from = 0;
+    for (at, _) in text.match_indices('<') {
+        let rest = &text[at + 1..];
+        let Some(after) = strip_ci(rest, "form").or_else(|| strip_ci(rest, "title")) else { continue };
+        let start = text.len() - after.len();
+        if close.is_none_or(|c| c < start) {
+            match text[start..].find('>') {
+                Some(c) => close = Some(start + c),
+                // No `>` after this tag means none after any later one either.
+                None => return false,
+            }
+        }
+        let body = close.unwrap_or_default() + 1;
+        if phrase.is_none_or(|p| p < body) {
+            phrase = None;
+            for i in body.max(phrase_from)..bytes.len() {
+                if text.is_char_boundary(i) && PHRASES.iter().any(|w| strip_ci(&text[i..], w).is_some()) {
+                    phrase = Some(i);
+                    break;
+                }
+            }
+            phrase_from = bytes.len();
+            if let Some(p) = phrase {
+                phrase_from = p;
+            }
+        }
+        // No phrase after this body means none after any later one either.
+        let Some(p) = phrase else { return false };
+        // `p` is past `body`, so both counters move forward.
+        if from_phrase.at(text, p) - from_body.at(text, body) <= 2000 {
+            return true;
+        }
+    }
+    false
 }
 
 /// What one request read: its text and its content type.

@@ -13,6 +13,7 @@ import { startFakeR2 } from '../fake-r2';
 import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, ORPHAN_AFTER_MS, sweepFiles } from '../files';
 import { moduleLoaders } from '../modules';
 import { purgeRpcCalls, takeRpcCalls } from '../rpcLimit';
+import { dropSchema } from '../testing';
 import {
   cleanupWriteReceipts,
   configure,
@@ -98,7 +99,7 @@ beforeAll(async () => {
   engine(leaked);
 });
 afterAll(async () => {
-  await other.unsafe(`drop schema if exists ${schema} cascade`);
+  await dropSchema(other, schema);
   await leaked.end();
   await other.end();
 });

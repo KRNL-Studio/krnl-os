@@ -249,7 +249,7 @@ mod unix {
                 daemon.stop_sessions_starting();
                 for r in &runners {
                     r.shutdown().await;
-                    write_health(&r.status_path(), &krnld::runner::Health::Stopped);
+                    krnld::runner::write_health(&r.status_path(), &krnld::runner::Health::Stopped);
                 }
                 stopped
             }
@@ -391,7 +391,7 @@ mod unix {
             ));
             let runner = Runner::new(cfg, launcher)?;
             tracing::info!("the runner claims runs for {} as {}", runner.hub.cfg.url, runner.hub.speaker);
-            write_health(&runner.status_path(), &runner.health());
+            krnld::runner::write_health(&runner.status_path(), &runner.health());
             runners.push(std::sync::Arc::new(runner));
         }
         Ok(runners)
@@ -439,25 +439,10 @@ mod unix {
                 return;
             }
             if said.as_ref() != Some(&health) {
-                write_health(&path, &health);
+                krnld::runner::write_health(&path, &health);
                 said = Some(health);
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        }
-    }
-
-    /// Writes what a runner is doing, with this krnld's pid and the time, for the desktop app and
-    /// `krnld homes`. Best effort: a runner runs the same without it.
-    fn write_health(path: &Path, health: &krnld::runner::Health) {
-        let mut said = serde_json::to_value(health).unwrap_or_default();
-        said["pid"] = json!(std::process::id());
-        said["at"] = json!(std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0));
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, said.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
         }
     }
 

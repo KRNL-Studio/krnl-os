@@ -32,7 +32,7 @@ printf "%s\\n" "The folder for your database isn't there" >&"$SMOKE_TEST_FD"
 exit 1`);
 
   const run = (fd) => {
-    const result = spawnSync(process.execPath, [smoke, '--bin', path.join(dir, 'mock desktop')], {
+    const result = spawnSync(process.execPath, [smoke, '--bin', path.join(dir, 'mock desktop'), '--no-agent-paths'], {
       encoding: 'utf8',
       env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, SMOKE_TEST_FD: fd },
       timeout: 10_000,
@@ -49,4 +49,17 @@ exit 1`);
   const onStdout = run('1');
   assert.match(onStdout.stderr, /stderr has no "The folder for your database isn't there"/);
   assert.doesNotMatch(onStdout.stdout, /a start that fails: exit 1/);
+});
+
+test('on Linux the agent paths need krnld, and say how to get it', { skip: process.platform !== 'linux' }, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krnl-smoke-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const app = path.join(dir, 'krnl-desktop');
+  fs.writeFileSync(app, '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+  const result = spawnSync(process.execPath, [smoke, '--bin', app], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, new RegExp(`no krnld at ${path.join(dir, 'krnld')}: build it \\(cargo build -p krnld\\)`));
+  const elsewhere = spawnSync(process.execPath, [smoke, '--bin', app, '--krnld', path.join(dir, 'nowhere')], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(elsewhere.status, 2, elsewhere.stderr);
+  assert.match(elsewhere.stderr, /no krnld at .*nowhere/);
 });

@@ -61,8 +61,30 @@ pub(super) fn scratch(cfg: &Config) -> PathBuf {
     PathBuf::from(join(&[&kit.to_string_lossy(), "runs"]))
 }
 
+/// `runs/` beside the config, made if need be, and made this account's alone (mode 0700). Refused
+/// when it is a link, belongs to another account, or sits on a path another account could redirect
+/// (`paths::private_dir`): a config given with --config may sit in a folder others can write, and
+/// runs' folders and prompt files must not land where someone else chose. Checking only `runs/`
+/// left a race: someone who can write the folder above could swap in a link after the check.
+pub(super) async fn own_scratch(cfg: &Config) -> io::Result<PathBuf> {
+    let root = scratch(cfg);
+    tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).await?;
+    let checked = root.clone();
+    tokio::task::spawn_blocking(move || crate::paths::private_dir(&checked)).await.map_err(io::Error::other)??;
+    Ok(root)
+}
+
 // TS: atlas-runner.mjs SCRATCH_KEEP_MS
 pub(super) const SCRATCH_KEEP_MS: f64 = 7.0 * 86_400_000.0;
+
+/// Whether a hub-given run id may name a run's folder and files under `runs/`: 1 to 128 lower-case
+/// letters, digits, `_` and `-`, so `scratch_name` keeps it as it is and no two ids share a folder
+/// (`a.b` and `a_b` would, and so would `Ab` and `ab` on a Mac's disk, which ignores case), and an
+/// empty id never names `runs/` itself. Both backends make ids in lower-case base32.
+pub(super) fn safe_run_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
 
 // TS: atlas-runner.mjs scratchName
 pub(super) fn scratch_name(id: &str) -> String {
@@ -139,8 +161,7 @@ pub(super) fn made(cfg: &Config, name: &str, st: &fs::Metadata) {
 
 // TS: atlas-runner.mjs scratchFor. The folder goes on the list only when this call made it.
 pub(super) async fn scratch_for(cfg: &Config, run: &Run) -> io::Result<PathBuf> {
-    let root = scratch(cfg);
-    tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).await?;
+    let root = own_scratch(cfg).await?;
     let name = scratch_name(&run.id);
     let dir = PathBuf::from(join(&[&root.to_string_lossy(), &name]));
     match tokio::fs::DirBuilder::new().mode(0o700).create(&dir).await {
@@ -458,6 +479,40 @@ mod tests {
         let mut r = run();
         r.id = "not-a-folder".into();
         assert!(scratch_for(&cfg, &r).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn runs_beside_the_config_that_is_a_link_is_refused() {
+        let t = Temp::new();
+        let cfg = t.config(&[]);
+        let elsewhere = t.dir("elsewhere");
+        symlink(&elsewhere, scratch(&cfg)).unwrap();
+        let err = scratch_for(&cfg, &run()).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing is made through the link");
+    }
+
+    #[test]
+    fn a_run_id_that_could_share_a_folder_is_not_safe() {
+        assert!(safe_run_id("k17abc_d-e"));
+        for id in ["", ".", "..", "a/b", "a.b", "Ab", "\u{e9}", &"a".repeat(129)] {
+            assert!(!safe_run_id(id), "{id:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_in_a_folder_others_can_write_is_refused() {
+        let t = Temp::new();
+        let cfg = t.config(&[]);
+        // Others could rename runs/ away and put a link in its place once it was checked.
+        fs::set_permissions(&t.0, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = scratch_for(&cfg, &run()).await;
+        fs::set_permissions(&t.0, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(err.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        // A runs/ of ours that others could write is made private, so no one can plant a run's folder.
+        fs::set_permissions(scratch(&cfg), fs::Permissions::from_mode(0o777)).unwrap();
+        scratch_for(&cfg, &run()).await.unwrap();
+        assert_eq!(fs::metadata(scratch(&cfg)).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
     fn run_of(id: &str) -> Run {

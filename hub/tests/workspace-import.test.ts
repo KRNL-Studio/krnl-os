@@ -101,6 +101,11 @@ describe('leftOutLabel', () => {
     expect(leftOutLabel('apiKeys')).toBe('Device and agent keys');
     expect(leftOutLabel('someNewTable')).toBe('someNewTable');
   });
+
+  test('says invite codes and product docs links, not room codes or a product name', () => {
+    expect(leftOutLabel('roomCodes')).toBe('Invite codes');
+    expect(leftOutLabel('whatsTrueLinks')).toBe('Product docs links');
+  });
 });
 
 describe('welcomeHold', () => {
