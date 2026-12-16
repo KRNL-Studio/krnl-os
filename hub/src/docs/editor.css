@@ -148,6 +148,8 @@
 
 /* Tables: hairline grid, a tinted header row, and tokens for every edge. */
 .document-editor [data-content-type='table'] table {
+  width: max-content;
+  min-width: 100%;
   border-collapse: separate;
   border-spacing: 0;
   font-size: var(--text-md);
@@ -200,10 +202,6 @@
   overscroll-behavior-x: contain;
   scrollbar-width: thin;
   border-radius: var(--radius-lg);
-}
-.document-editor [data-content-type='table'] table {
-  width: max-content;
-  min-width: 100%;
 }
 
 /* A block's drag handle and placeholder use the muted ink. */

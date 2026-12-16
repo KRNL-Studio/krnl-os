@@ -42,6 +42,13 @@ function rule(block: string, ...selectors: string[]) {
   return found!.body;
 }
 
+test('one table rule lets a narrow table fill the page and a wide one keep its width', () => {
+  const table = rules(`{\n${css}\n}`).filter((r) => r.selectors.includes(".document-editor [data-content-type='table'] table"));
+  expect(table).toHaveLength(1);
+  expect(table[0].body).toContain('width: max-content;');
+  expect(table[0].body).toContain('min-width: 100%;');
+});
+
 describe('a wide table at phone width shows that it scrolls', () => {
   const phone = media('max-width: 767px');
   const more = ":has(> .tableWrapper[data-more='true'])";
