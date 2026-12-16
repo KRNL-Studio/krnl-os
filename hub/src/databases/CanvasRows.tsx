@@ -359,7 +359,9 @@ export function CanvasRows(props: Props) {
       const draw = (i: number, fixed: boolean) => {
         const x = starts[i] - (fixed ? 0 : el.scrollLeft);
         const width = widths[i];
-        if (x + width <= (fixed ? 0 : pinned) || x >= size.width) return;
+        // The last column's row runs on under the header's add-property cell, so its fill and hairline reach the end.
+        const span = i === properties.length - 1 ? width + (props.trailing ?? 0) : width;
+        if (x + span <= (fixed ? 0 : pinned) || x >= size.width) return;
         const p = properties[i];
         for (let r = first; r < last; r++) {
           const row = rows[r];
@@ -371,24 +373,25 @@ export function CanvasRows(props: Props) {
           const error = row.computedErrors?.[p.id];
           context.save();
           context.beginPath();
-          context.rect(Math.max(x, fixed ? 0 : pinned), y, Math.max(0, x + width - Math.max(x, fixed ? 0 : pinned)), h);
+          context.rect(Math.max(x, fixed ? 0 : pinned), y, Math.max(0, x + span - Math.max(x, fixed ? 0 : pinned)), h);
           context.clip();
           context.fillStyle = background;
-          context.fillRect(x, y, width, h);
+          context.fillRect(x, y, span, h);
           if (r === hovered.current?.row && !(props.engaged && r === end.row)) {
             context.fillStyle = fillHover;
-            context.fillRect(x, y, width, h);
+            context.fillRect(x, y, span, h);
           }
+          // A ticked row is filled to its end; a selected cell only within its column.
           if (ticked || selected) {
             context.fillStyle = fillSelected;
-            context.fillRect(x, y, width, h);
+            context.fillRect(x, y, ticked ? span : width, h);
           }
-          // One hairline under each row; no lines between cells (spec 7, database).
+          // One hairline under each row, to the row's end; no lines between cells (spec 7, database).
           context.strokeStyle = border;
           context.lineWidth = 1;
           context.beginPath();
           context.moveTo(x, y + h - 0.5);
-          context.lineTo(x + width, y + h - 0.5);
+          context.lineTo(x + span, y + h - 0.5);
           context.stroke();
           const alpha = row.contextOnly ? 0.65 : 1;
           context.globalAlpha = alpha;
@@ -610,6 +613,7 @@ export function CanvasRows(props: Props) {
     props.checked,
     props.engaged,
     props.tree,
+    props.trailing,
   ]);
   const hit = (event: React.PointerEvent | React.MouseEvent): Coordinate | null => {
     const el = scroll.current!;
