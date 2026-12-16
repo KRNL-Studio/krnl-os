@@ -16,7 +16,7 @@ vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation:
 const signOut = vi.fn();
 vi.mock('../src/auth', () => ({ useAuth: () => ({ signOut, user: null }) }));
 
-const { AppSidebar } = await import('../src/shell/Shell');
+const { AppSidebar, UserRow } = await import('../src/shell/Shell');
 const { ThemeProvider } = await import('../src/lib/theme');
 const { SidebarProvider } = await import('../src/components/ui/sidebar');
 const { HomesContext } = await import('../src/homes/context');
@@ -166,6 +166,25 @@ describe('the sidebar', () => {
     expect(menu).toContain('Invite people');
     await act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(await open('Maya Chen: account and settings')).toContain('Sign out');
+  });
+
+  test('on a phone the account menu, ten rows, opens as a bottom sheet with the theme checked', async () => {
+    const real = window.matchMedia;
+    window.matchMedia = ((q: string) => Object.defineProperty(real.call(window, q), 'matches', { value: true })) as typeof window.matchMedia;
+    try {
+      const w = workspace();
+      await render(h(ThemeProvider, null, h(WorkspaceContext, { value: w }, h(UserRow, { data: w }))));
+      await open('Maya Chen: account and settings');
+      const sheet = document.querySelector('[data-slot="menu-sheet"]');
+      expect(sheet).not.toBeNull();
+      expect(document.querySelector('[data-slot="dropdown-menu-content"]')).toBeNull();
+      const rows = [...sheet!.querySelectorAll('[role="menuitem"]')].map((r) => r.textContent?.trim());
+      expect(rows).toEqual(['Settings', 'Connections', 'Keyboard shortcuts', 'System', 'Light', 'Dark', 'None', 'Dither', 'Grain', 'Sign out']);
+      expect(sheet!.textContent).toContain('Theme');
+      expect(sheet!.textContent).toContain('Texture');
+    } finally {
+      window.matchMedia = real;
+    }
   });
 
   test('the account menu has one left edge: the theme and texture choices start where the icon rows start', async () => {

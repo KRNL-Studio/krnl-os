@@ -16,10 +16,14 @@ import {
   KeyRound,
   Link2,
   LogOut,
+  Monitor,
+  Moon,
   Plus,
   Search,
   Settings as SettingsIcon,
+  Sparkles,
   SquarePen,
+  Sun,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -56,6 +60,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Button } from '@/components/ui/button';
+import { MenuSheet, tidyMenu, useMenuAsSheet, type MenuItemSpec } from '@/components/ui/context-menu';
 import { Hint, ShortcutKeys } from '@/components/Hint';
 import { CrumbMark } from '@/components/ui/breadcrumb';
 import { Loading, PageLoading, RouteHeader } from './Loading';
@@ -527,7 +532,7 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
  * menu holds Settings, Connections, Keyboard shortcuts, Theme and Texture, and Sign out only when hosted: a local
  * workspace has no one to sign out to.
  */
-function UserRow({ data }: { data: WorkspaceData }) {
+export function UserRow({ data }: { data: WorkspaceData }) {
   const { signOut, user } = useAuth();
   const { theme, setTheme } = useTheme();
   const [texture, setTexture] = useTexture();
@@ -535,9 +540,44 @@ function UserRow({ data }: { data: WorkspaceData }) {
   const local = useLocality() === 'local';
   const navigate = useNavigate();
   const base = `/w/${data.workspace._id}`;
+  // The same menu as data, for a phone, where its ten rows open as a bottom sheet of 52 px rows (spec 3.10).
+  const current = theme ?? 'system';
+  const items: MenuItemSpec[] = tidyMenu([
+    { id: 'settings', label: 'Settings', icon: SettingsIcon, onSelect: () => navigate(`${base}/settings`) },
+    { id: 'connections', label: 'Connections', icon: Link2, onSelect: () => navigate(`${base}/connections`) },
+    { id: 'shortcuts', label: 'Keyboard shortcuts', icon: Keyboard, onSelect: openShortcuts },
+    { separator: true },
+    { group: 'Theme' },
+    ...(
+      [
+        ['system', 'System', Monitor],
+        ['light', 'Light', Sun],
+        ['dark', 'Dark', Moon],
+      ] as const
+    ).map(([value, label, icon]) => ({ id: `theme:${value}`, label, icon, checked: current === value, onSelect: () => setTheme(value) })),
+    { separator: true },
+    { group: 'Texture' },
+    ...(
+      [
+        ['none', 'None'],
+        ['dither', 'Dither'],
+        ['grain', 'Grain'],
+      ] as const
+    ).map(([value, label]) => ({ id: `texture:${value}`, label, icon: Sparkles, checked: texture === value, onSelect: () => setTexture(value) })),
+    ...(local ? [] : [{ separator: true } as const, { id: 'sign-out', label: 'Sign out', icon: LogOut, onSelect: () => void signOut() }]),
+  ]);
+  const asSheet = useMenuAsSheet(items);
+  const [open, setOpen] = useState(false);
+  const [sheet, setSheet] = useState(false);
   return (
     <div data-slot="sidebar-user-row" className="flex h-8 items-center gap-0.5 max-md:h-11">
-      <DropdownMenu>
+      <DropdownMenu
+        open={open}
+        onOpenChange={(v) => {
+          if (v && asSheet) return setSheet(true);
+          setOpen(v);
+        }}
+      >
         <DropdownMenuTrigger
           render={
             <Button
@@ -599,6 +639,7 @@ function UserRow({ data }: { data: WorkspaceData }) {
           )}
         </DropdownMenuContent>
       </DropdownMenu>
+      {asSheet && <MenuSheet title="Account" items={items} open={sheet} onOpenChange={setSheet} />}
       <Hint label="Settings" shortcut="go.settings">
         <Button variant="ghost" size="icon-sm" aria-label="Settings" render={<NavLink to={`${base}/settings`} />}>
           <SettingsIcon />
