@@ -1,8 +1,8 @@
-import { useCallback, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useSyncExternalStore } from 'react';
 import { useConvex } from 'convex/react';
 import { getFunctionName, type FunctionReference } from 'convex/server';
 import { isMissingFunction } from './core';
-import { knownMissing, rememberMissing } from './missing';
+import { knownMissing, missingUntil, onForgetMissing, rememberMissing } from './missing';
 
 export type OptionalResult<T> =
   | { status: 'loading' }
@@ -29,6 +29,20 @@ export function useOptionalQuery<Args extends Record<string, unknown>, T>(
   const stable = useMemo(() => args, [key]);
   const missing = stable !== 'skip' && knownMissing(client, name);
   const skip = stable === 'skip' || missing;
+  // While "not here" is held, nothing is asked, so nothing would ever change this page. It looks again when the answer
+  // runs out, and when every answer is forgotten (the network back, the tab waking): then it asks once more.
+  const [looks, lookAgain] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (!missing) return;
+    const stop = onForgetMissing(lookAgain);
+    const until = missingUntil(client, name);
+    const timer = until === undefined ? undefined : setTimeout(lookAgain, Math.max(0, until - Date.now()));
+    return () => {
+      stop();
+      clearTimeout(timer);
+    };
+    // `looks`: a timer that fires a moment early finds the answer still held, and waits again.
+  }, [missing, client, name, looks]);
   // A "not here" is remembered only when it comes while this hook is asking. One the client already held when the
   // hook started may be from before the backend changed (a cutover), so it is shown but not remembered.
   const subscribe = useCallback(

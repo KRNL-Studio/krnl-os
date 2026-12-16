@@ -7,7 +7,8 @@
  * The answer is kept for one client (one home: a home switch opens a new client, which starts from nothing),
  * and only until something suggests the backend may have changed under a tab that stays open: the network
  * coming back, the tab waking after a while hidden, or RECHECK_MS passing (a server updated in place, such as
- * the move from the legacy backend to the core). Then the next page asks once more.
+ * the move from the legacy backend to the core). Then the next page asks once more, and a page already showing
+ * "not here" asks again by itself: it listens (`onForgetMissing`) and waits out its answer (`missingUntil`).
  */
 
 /** How long a "not here" answer is trusted before the backend is asked again. */
@@ -37,15 +38,31 @@ export function knownMissing(client: object, name: string, now: number = Date.no
   return at !== undefined && now - at < RECHECK_MS;
 }
 
+/** When this client's "not here" for `name` stops being trusted, or undefined when none is held. */
+export function missingUntil(client: object, name: string): number | undefined {
+  const at = table(client).get(name);
+  return at === undefined ? undefined : at + RECHECK_MS;
+}
+
 /** Remembers that this client's backend has no function `name`. Only for an answer that came while asking: a client
  *  keeps its last answer for a while, so one it already held may be from before the backend changed. */
 export function rememberMissing(client: object, name: string, now: number = Date.now()): void {
   table(client).set(name, now);
 }
 
-/** Forgets every remembered answer, for every client: the backend may have changed. */
+const listeners = new Set<() => void>();
+
+/** Calls `listener` whenever every answer is forgotten; returns the way to stop. */
+export function onForgetMissing(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+}
+
+/** Forgets every remembered answer, for every client: the backend may have changed. Pages showing "not here" are
+ *  told, so they ask again. */
 export function forgetMissing(): void {
   generation += 1;
+  for (const listener of [...listeners]) listener();
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {

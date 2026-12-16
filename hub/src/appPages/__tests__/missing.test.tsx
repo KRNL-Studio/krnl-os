@@ -146,4 +146,57 @@ describe('a backend without App Pages is asked once, not on every page', () => {
     await visit2();
     expect(client.asked).toHaveLength(4);
   });
+
+  describe('a page already showing "not here" asks again by itself', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      vi.setSystemTime(new Date('2026-12-16T10:00:00Z'));
+    });
+
+    /** Opens the page and keeps it open, showing "not here"; then the core takes over. */
+    async function openPage() {
+      await act(async () => root.render(<Page />));
+      expect(host.textContent).toBe('no apps 0');
+      expect(client.asked).toHaveLength(2);
+      client.next = () => ({ value: [], error: null, loaded: true });
+    }
+
+    test('once the answer is old', async () => {
+      await openPage();
+      await act(async () => vi.advanceTimersByTime(RECHECK_MS - 1));
+      expect(client.asked).toHaveLength(2);
+      expect(host.textContent).toBe('no apps 0');
+      await act(async () => vi.advanceTimersByTime(1));
+      expect(client.asked).toHaveLength(4);
+      expect(host.textContent).toBe('apps 0');
+    });
+
+    test('when the network comes back', async () => {
+      await openPage();
+      await act(async () => window.dispatchEvent(new Event('online')));
+      expect(client.asked).toHaveLength(4);
+      expect(host.textContent).toBe('apps 0');
+    });
+
+    test('when the tab wakes after a while hidden', async () => {
+      await openPage();
+      await act(async () => {
+        Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+        vi.setSystemTime(Date.now() + 60_000);
+        Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(client.asked).toHaveLength(4);
+      expect(host.textContent).toBe('apps 0');
+    });
+
+    test('and stops listening once it has left', async () => {
+      await openPage();
+      await act(async () => root.render(null));
+      await act(async () => window.dispatchEvent(new Event('online')));
+      await act(async () => vi.advanceTimersByTime(RECHECK_MS));
+      expect(client.asked).toHaveLength(2);
+    });
+  });
 });
