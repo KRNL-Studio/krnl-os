@@ -62,7 +62,7 @@ const button = (text: string) =>
   [...document.querySelectorAll('button')].find((b) => b.textContent === text) as HTMLButtonElement | undefined;
 const text = () => document.body.textContent ?? '';
 
-async function ask(kind: string, more: { archived?: boolean; subject?: string } = {}) {
+async function ask(kind: string, more: { archived?: boolean; subject?: string; subIssues?: number } = {}) {
   await act(() =>
     root.render(
       createElement(DeleteForeverDialog, {
@@ -147,6 +147,32 @@ test('one issue with nothing else to go is asked plainly: its key, one sentence,
   expect(question()).toBe('Delete KS-12?This cannot be undone.CancelDelete');
   expect(text()).not.toContain('forever');
   expect(text()).not.toContain('itself is deleted');
+});
+
+test('an issue with sub-issues and nothing else going says they stay; one with none does not', async () => {
+  backend.preview = preview({ name: 'KS-12', stays: ['Chat messages about it stay in their channels.'] });
+  await ask('issue', { subIssues: 3 });
+  expect(text()).toContain('Its 3 sub-issues stay as issues of their own.');
+  // The chat line is still no warning, so it stays out of a question with nothing else going.
+  expect(text()).not.toContain('Chat messages');
+  await ask('issue', { subIssues: 1 });
+  expect(text()).toContain('Its sub-issue stays as an issue of its own.');
+  await ask('issue', { subIssues: 0 });
+  expect(text()).not.toContain('sub-issue');
+});
+
+test('an issue with sub-issues and comments says both what goes and that they stay', async () => {
+  backend.preview = preview({
+    name: 'KS-12',
+    goes: [{ count: 4, words: 'comments and changes' }],
+    stays: ['Chat messages about it stay in their channels.'],
+  });
+  await ask('issue', { subIssues: 2 });
+  expect(text()).toContain('Also deleted: 4 comments and changes.');
+  expect(text()).toContain('Its 2 sub-issues stay as issues of their own.');
+  expect(text()).toContain('Chat messages about it stay in their channels.');
+  await ask('issue', { subIssues: 0 });
+  expect(text()).not.toContain('sub-issue');
 });
 
 test('an issue with comments and files names them in one line, then what stays', async () => {

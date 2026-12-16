@@ -461,6 +461,7 @@ export function IssuesPage() {
         <DeleteForeverDialog
           target={{ kind: 'issue', id: deleting }}
           subject={data?.rows.find((r) => r.issue._id === deleting)?.issue.title}
+          subIssues={data?.rows.find((r) => r.issue._id === deleting)?.issue.children?.total ?? 0}
           open={!!deleting}
           onOpenChange={(o) => !o && setDeleting(null)}
           onDeleted={() => setDeleting(null)}

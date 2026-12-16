@@ -16,7 +16,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
-import { cannotUndo, deleteWords, goesWords, typesName } from '@/lib/deleteForever';
+import { cannotUndo, deleteWords, goesWords, subIssuesStay, typesName } from '@/lib/deleteForever';
 
 export type DeleteTarget = FunctionArgs<typeof api.deleteForever.remove>['target'];
 
@@ -35,10 +35,13 @@ export function DeleteForeverDialog({
   before,
   archived,
   subject,
+  subIssues = 0,
 }: {
   target: DeleteTarget;
   /** What the name alone does not say: an issue's title, shown after its key. */
   subject?: string;
+  /** An issue's sub-issues. They stay, and the question says so whenever there are any. */
+  subIssues?: number;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onDeleted?: () => void;
@@ -65,6 +68,7 @@ export function DeleteForeverDialog({
           <Confirm
             target={target}
             subject={subject}
+            subIssues={subIssues}
             before={before}
             archived={!!archived}
             busy={busy}
@@ -86,6 +90,7 @@ export function DeleteForeverDialog({
 function Confirm({
   target,
   subject,
+  subIssues,
   before,
   archived,
   busy,
@@ -97,6 +102,7 @@ function Confirm({
 }: {
   target: DeleteTarget;
   subject?: string;
+  subIssues: number;
   before?: ReactNode;
   archived: boolean;
   busy: boolean;
@@ -123,6 +129,7 @@ function Confirm({
   const going = !!preview?.deleting && !!refused;
   const resuming = !!preview?.deleting && !refused;
   const alsoGoes = !!preview && (preview.goes.length > 0 || preview.files > 0);
+  const kept = target.kind === 'issue' && subIssues > 0;
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!matches || busy) return;
@@ -178,9 +185,10 @@ function Confirm({
         </p>
       ) : (
         <>
-          {(alsoGoes || (preview.stays.length > 0 && target.kind !== 'issue')) && (
+          {(alsoGoes || kept || (preview.stays.length > 0 && target.kind !== 'issue')) && (
             // What goes with it, as one line, then what stays. An issue with nothing going with it is asked in its one
-            // sentence: that its chat messages stay is no warning.
+            // sentence, since that its chat messages stay is no warning; but its sub-issues staying is said always,
+            // or a person would take them to go with it.
             <div className="grid gap-1.5 text-sm text-muted-foreground">
               {alsoGoes && (
                 <p className="break-words">
@@ -198,9 +206,8 @@ function Confirm({
                   .
                 </p>
               )}
-              {preview.stays.map((st) => (
-                <p key={st}>{st}</p>
-              ))}
+              {kept && <p>{subIssuesStay(subIssues)}</p>}
+              {(alsoGoes || target.kind !== 'issue') && preview.stays.map((st) => <p key={st}>{st}</p>)}
             </div>
           )}
           {typing && (

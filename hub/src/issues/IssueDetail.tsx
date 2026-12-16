@@ -724,6 +724,7 @@ function Loaded({
       <DeleteForeverDialog
         target={{ kind: 'issue', id: issue._id }}
         subject={issue.title}
+        subIssues={issue.children?.total ?? 0}
         open={deleting}
         onOpenChange={setDeleting}
         onDeleted={() => navigate(back)}

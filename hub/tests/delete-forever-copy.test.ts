@@ -65,6 +65,13 @@ describe('the question in words', () => {
     expect(deleteWords('issue', 'KS-12', false, eighty).title).toBe(`Delete KS-12 “${eighty}”?`);
   });
 
+  it('never splits an emoji where it cuts a long title', () => {
+    // 78 letters, then emoji that each take two UTF-16 units: a cut by units would end on half of one.
+    const long = `${'x'.repeat(78)}🎉🎉🎉`;
+    const said = deleteWords('issue', 'KS-12', false, long).title.slice('Delete KS-12 “'.length, -'”?'.length);
+    expect(said).toBe(`${'x'.repeat(78)}🎉…`);
+  });
+
   it('says forever for everything that has an archive, and in an Archive view', () => {
     for (const kind of ['doc', 'database', 'row', 'board', 'channel', 'project'] as const)
       expect(deleteWords(kind, 'Plan')).toMatchObject({ title: 'Delete “Plan” forever?', button: 'Delete forever' });

@@ -49,6 +49,16 @@ export const saysForever = (kind: DeleteTarget['kind'], archived = false) => arc
 /** How much of an issue's title the delete question shows. */
 export const SUBJECT_MAX = 80;
 
+/** A title past SUBJECT_MAX characters, cut with an ellipsis. Counted in code points, so an emoji is never split. */
+const cut = (said: string) => {
+  const chars = Array.from(said);
+  return chars.length > SUBJECT_MAX ? `${chars.slice(0, SUBJECT_MAX - 1).join('').trimEnd()}…` : said;
+};
+
+/** What the question says about an issue's sub-issues: deleting it leaves them as issues of their own. */
+export const subIssuesStay = (n: number) =>
+  n === 1 ? 'Its sub-issue stays as an issue of its own.' : `Its ${n} sub-issues stay as issues of their own.`;
+
 /** The question's title, and its button. `subject` is what a name alone does not say: an issue's title after its key,
  *  "Delete KS-12 “Fix the sign-in loop”?". */
 export function deleteWords(kind: DeleteTarget['kind'], name: string | undefined, archived = false, subject?: string) {
@@ -56,7 +66,7 @@ export function deleteWords(kind: DeleteTarget['kind'], name: string | undefined
   const said = subject?.trim() ?? '';
   // A title of up to 300 characters would fill the question: past 80 it is cut, with an ellipsis.
   const named = said
-    ? `${name} “${said.length > SUBJECT_MAX ? `${said.slice(0, SUBJECT_MAX - 1).trimEnd()}…` : said}”`
+    ? `${name} “${cut(said)}”`
     : name;
   return {
     title:
