@@ -264,6 +264,8 @@ describe('widget reads', () => {
     const r = resolveWidgetReads(widgetBlock.id, burnRunwayGaugeWidget.manifest, widgetBlock.bindings, createStaticDataSource(sample()), ctx);
     expect(Object.keys(r.reads).sort()).toEqual(['cashInBank', 'expenses', 'hardCap', 'monthSpend']);
     expect(r.reads.monthSpend).toMatchObject({ kind: 'aggregate', value: 260_000, formatted: '₹2,60,000' });
+    // The template invents no cash in the bank: the person adds it.
+    expect(r.reads.cashInBank).toMatchObject({ kind: 'value', value: null });
     const expenses = r.reads.expenses;
     if (expenses?.kind !== 'rows') throw new Error('expected rows');
     expect(expenses.columns.map((c) => c.propertyId)).toEqual([P.item, P.amount, P.date]);

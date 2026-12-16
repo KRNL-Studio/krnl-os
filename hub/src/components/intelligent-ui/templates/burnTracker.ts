@@ -63,8 +63,8 @@ export const BURN_PROPS = {
   lastSynced: 'm_last_synced',
 } as const;
 
+/** A starting cap the person changes; the description calls it one they set. */
 const HARD_CAP = 300_000;
-const CASH_IN_BANK = 4_200_000;
 
 // ---------------------------------------------------------------------------------------------------------
 // The widget
@@ -227,7 +227,7 @@ export const burnTrackerTemplateV1: UiPageSpecV1 = {
   specVersion: 1,
   id: 'page_burn_tracker',
   title: 'Burn tracker',
-  description: 'Monthly spend against a hard cap of ₹3,00,000, where it goes, and what renews next.',
+  description: 'Monthly spend against a hard cap you set, where it goes, and what renews next.',
   templateKey: 'burn_tracker',
   locale: 'en-IN',
   embeddable: { allowed: true, blockIds: ['kpi_month_spend', 'widget_runway', 'chart_by_category', 'calendar_renewals'] },
@@ -298,7 +298,8 @@ export const burnTrackerTemplateV1: UiPageSpecV1 = {
             bindings: {
               monthSpend: { kind: 'aggregate', databaseId: BURN_DB.expenses, propertyId: P.amount, aggregation: 'sum', format: 'currency_inr', filter: thisMonth },
               hardCap: { kind: 'value', value: HARD_CAP },
-              cashInBank: { kind: 'value', value: CASH_IN_BANK },
+              // Nobody's cash is known when the page is made: the gauge says Not set until the person adds it.
+              cashInBank: { kind: 'value', value: null },
               expenses: {
                 kind: 'rows',
                 databaseId: BURN_DB.expenses,

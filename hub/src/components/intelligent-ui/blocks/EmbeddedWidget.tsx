@@ -43,12 +43,12 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
       </Card>
     );
   if (resolved.broken.length) return <RepairBindingCard broken={resolved.broken} title={block.title ?? definition.manifest.name} onRepair={env.onRepairBinding} />;
+  // No meta: the widget's slug and version are for the sandbox and the audit trail, not for the person reading it.
   return (
     <BlockFrame
       blockId={block.id}
       kind="embedded_widget"
       title={block.title ?? definition.manifest.name}
-      meta={<span className="font-mono">{`${definition.manifest.slug} ${definition.manifest.version}`}</span>}
       className="gap-2 overflow-hidden"
     >
       <SandboxedWidget

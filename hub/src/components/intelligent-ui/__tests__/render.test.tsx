@@ -92,6 +92,9 @@ describe('the burn tracker page, both tiers', () => {
     expect(frame.hasAttribute('srcdoc')).toBe(false);
     expect(host.innerHTML).not.toContain('Spend this month against the hard cap');
     expect(frame.style.height).toBe('300px');
+    // The block's header names the widget for a person: no slug, no version.
+    expect(text('[data-block-id="widget_runway"]')).not.toContain('burn-runway-gauge');
+    expect(text('[data-block-id="widget_runway"]')).not.toContain('1.0.0');
 
     // The action button has no host handler here, so it cannot run.
     // A Hint says why, so the button keeps its pointer events and is disabled through aria-disabled.
