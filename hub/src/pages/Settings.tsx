@@ -122,10 +122,10 @@ const ADMIN_TABS = new Set(['codes', 'agents', 'archive', 'connectors']);
  * person may not open, or no tab at all. A local workspace is one person, so its line never names members or invites.
  */
 export function missingTabLine(key: string, w: Workspace, local: boolean): string {
-  if (local && (key === 'members' || key === 'codes')) return 'This workspace is just you, so it has no such settings';
+  if (local && (key === 'members' || key === 'codes')) return 'This workspace is just you, so it has no such page';
   if (key === 'sharing') return 'Sharing is for a workspace on one computer, and this one is not';
-  if (key === 'connectors' && isAdmin(w)) return 'Connectors run only in the KRNL OS desktop app, on this computer';
-  if (ADMIN_TABS.has(key) || key === 'connectors') return 'Only an admin of this workspace can open these settings';
+  if (key === 'connectors' && isAdmin(w)) return "Connectors run only in this computer's own home, not on a server";
+  if (ADMIN_TABS.has(key)) return 'Only an admin of this workspace can open these settings';
   return 'This page does not exist';
 }
 
@@ -217,8 +217,8 @@ export function Sharing() {
         <h2 className="type-section">Just you, on {where}</h2>
         <p className="mt-1 text-sm text-muted-foreground">
           This workspace lives on {where} and only you can open it. To work with other people, add a KRNL Cloud home and
-          make a workspace there; nothing in this one moves over. To bring this one along, move this home to your own
-          server in General.
+          make a workspace there. Nothing in this one moves to KRNL Cloud. To share it, move this computer's home to your
+          own server from General.
         </p>
         {homes?.cloud && (
           <div className="mt-4 flex items-center gap-2">
@@ -788,7 +788,7 @@ function Codes({ onNew }: { onNew: () => void }) {
   return (
     <QueryState
       data={codes}
-      skeleton={<ListSkeleton density="compact" rows={4} trailingColumns={['96px', '120px']} />}
+      skeleton={<ListSkeleton density={phone ? 'two-line' : 'compact'} rows={4} trailingColumns={['96px', '120px']} />}
       empty={
         <Empty line="No invite codes yet" action={{ label: 'New code', icon: Plus, onClick: onNew }} texture={false} />
       }
@@ -818,8 +818,9 @@ function Codes({ onNew }: { onNew: () => void }) {
               <ListRow
                 key={c._id}
                 title={<span className={dead ? 'font-mono text-subtle-foreground' : 'font-mono'}>{c.display}</span>}
+                // A phone shows only the first trailing column, so when the code ends goes on its second line.
                 {...(phone
-                  ? { secondary: `${place} · ${describePerms(c.perms)}` }
+                  ? { secondary: `${place} · ${describePerms(c.perms)} · ${ends}` }
                   : { meta: `${place} · ${describePerms(c.perms)}` })}
                 trailing={[
                   <span key="u" className="tabular-nums">
@@ -1052,7 +1053,7 @@ function DeviceKeys({
   return (
     <QueryState
       data={keys}
-      skeleton={<ListSkeleton density="compact" rows={3} trailingColumns={['120px']} />}
+      skeleton={<ListSkeleton density={phone ? 'two-line' : 'compact'} rows={3} trailingColumns={['120px']} />}
       // One line: Connect a device is the header's action, so it is not offered twice.
       empty={<Empty line="No devices connected" texture={false} />}
     >

@@ -21,7 +21,7 @@ reach anything.
 
 ## How to get to it (user POV)
 
-- Settings, Devices tab (`/w/<ws>/settings/agents`), "Workspace API keys". Owners only: an admin sees Device keys
+- Settings, Devices tab (`/w/<ws>/settings/agents`), "Keys for bots and scripts". Owners only: an admin sees Device keys
   and not this section.
 
 ## Driving it with atlas-verify

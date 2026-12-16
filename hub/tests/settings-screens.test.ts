@@ -61,11 +61,18 @@ test('a local workspace has Sharing in place of members and invite codes', () =>
 test('a tab this workspace lacks says why, and a local one names no members or invites (principle 8, 6.6)', () => {
   for (const key of ['members', 'codes']) {
     const line = missingTabLine(key, as('owner'), true);
-    expect(line).toBe('This workspace is just you, so it has no such settings');
+    expect(line).toBe('This workspace is just you, so it has no such page');
     expect(line).not.toMatch(/member|invite/i);
   }
-  expect(missingTabLine('connectors', as('owner'), false)).toMatch(/desktop app/);
-  expect(missingTabLine('archive', as('member'), false)).toBe('Only an admin of this workspace can open these settings');
+  expect(missingTabLine('connectors', as('owner'), false)).toBe(
+    "Connectors run only in this computer's own home, not on a server",
+  );
+  expect(missingTabLine('connectors', as('member'), false)).toBe(
+    'Only an admin of this workspace can open these settings',
+  );
+  expect(missingTabLine('archive', as('member'), false)).toBe(
+    'Only an admin of this workspace can open these settings',
+  );
   expect(missingTabLine('sharing', as('owner'), false)).toMatch(/^Sharing is for a workspace on one computer/);
   expect(missingTabLine('nowhere', as('owner'), true)).toBe('This page does not exist');
 });
@@ -302,7 +309,9 @@ test('Escape while a save is on its way, then a refusal, sends that save once an
 test('a value from the server that lands during a save stays the base, so typing the saved value again saves it', async () => {
   let finish = () => {};
   let calls = 0;
-  const onSave = vi.fn((_: string) => (++calls === 1 ? new Promise<void>((done) => (finish = done)) : Promise.resolve()));
+  const onSave = vi.fn((_: string) =>
+    ++calls === 1 ? new Promise<void>((done) => (finish = done)) : Promise.resolve(),
+  );
   await act(() =>
     root.render(createElement(AutosaveInput, { 'id': 'n', 'value': 'Old', onSave, 'aria-label': 'Name' })),
   );

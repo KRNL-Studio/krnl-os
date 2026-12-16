@@ -7,6 +7,8 @@ import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
+import { Empty } from '@/components/ui/empty';
+import { ListSkeleton } from '@/components/ui/skeleton';
 import {
   Dialog,
   DialogContent,
@@ -384,7 +386,7 @@ function SetupDialog({
 /** Settings, Connectors: the desktop app's connectors sidecar. `state` is Settings' own `useConnectorsStatus`. */
 export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
   const w = useWorkspace();
-  const { token, status, setStatus, refresh } = state;
+  const { token, status, setStatus, refresh, failed } = state;
   const [editing, setEditing] = useState<ConnectorId | null>(null);
   const live = useRef(true);
   useEffect(() => {
@@ -397,7 +399,13 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
   }, [refresh]);
 
   if (!token || status === null) return null;
-  if (status === undefined) return <p className="text-base text-muted-foreground">Asking the connectors…</p>;
+  // Until the first answer: the rows' skeleton, or, when the ask failed, one line and a way to ask again.
+  if (status === undefined)
+    return failed ? (
+      <Empty line="The connectors did not answer" texture={false} action={{ label: 'Try again', onClick: () => void refresh() }} />
+    ) : (
+      <ListSkeleton density="two-line" rows={3} />
+    );
 
   const run = async (command: ConnectorsCommand, done?: string) => {
     try {
@@ -421,7 +429,8 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
   return (
     <SettingsList>
       <p className="mb-3 text-xs text-subtle-foreground">
-        Bring spend from other services into this workspace's burn tracker. They run on this computer while KRNL OS is open, and their keys stay in its keychain.
+        Bring spend from other services into this workspace's burn tracker.
+        {!blocked && ' They run on this computer while KRNL OS is open, and their keys stay in its keychain.'}
       </p>
       <RuntimeNotice
         status={status}
@@ -436,7 +445,7 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
             : `Connectors write to the ${status.workspace.projectName} project.`}
         </p>
       )}
-      {keyEnding && (
+      {keyEnding && !blocked && (
         <p className="mb-4 text-base" role="status">
           {keyEnding}
         </p>
@@ -461,7 +470,7 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
                 {c.configured && c.enabled && running && c.loaded !== false && (
                   <p className="mt-0.5 text-sm text-muted-foreground">{lastSync(c)}</p>
                 )}
-                {c.configured && problem && (
+                {c.configured && problem && !blocked && (
                   <p className="mt-0.5 text-sm text-destructive" role="status">
                     {problem}
                   </p>
