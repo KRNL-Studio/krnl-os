@@ -118,22 +118,27 @@ COPY hub/ ./
 # The device kit the build copied from public/agent is left out: the image takes it from the kit stage.
 RUN npm run build:desktop && rm -rf dist-desktop/agent
 
-# ----- The device kit: the committed kit files, signed in a stage of their own -----
+# ----- The device kit: the checkout's kit files, signed in a stage of their own -----
 # Signed with KRNL OS's own key for os.krnl.studio's image only (docs/cutover.md):
-#   fly deploy ... --build-arg KRNL_SIGN_KIT=1 --build-secret ATLAS_KIT_SIGNING_KEY=<the key>
-# This stage holds only the kit files from the repository and the signer, which uses nothing but
+#   fly deploy ... --build-arg KRNL_SIGN_KIT=1 --build-arg KRNL_BUILD_COMMIT=<sha> \
+#     --build-secret ATLAS_KIT_SIGNING_KEY=<the key>
+# This stage holds only the kit files from the build context and the signer, which uses nothing but
 # Node's own modules. No npm install runs here and no package's code, so the key meets nothing but
-# Node and kit-sign.mjs, and what is signed is the committed kit, whatever the UI build did.
+# Node and kit-sign.mjs, and what is signed is the kit in the checkout, whatever the UI build did.
+# Build from a clean checkout of the commit to deploy: an uncommitted change to a kit file is signed too.
 # The key is a BuildKit secret, so it is in no layer and in no running process's environment, and
 # kit-sign.mjs refuses one that is not the key atlas-kit.mjs pins. The kit is stamped with this build's
 # time, so an older image brought back serves an older kit, which devices refuse to go back to.
-# KRNL_SIGN_KIT is in the cache key, so a signed build never reuses an unsigned build's layer. A
-# kit.json left in the checkout by an earlier deploy is never shipped: an unsigned image has none.
+# KRNL_SIGN_KIT is in the cache key, so a signed build never reuses an unsigned build's layer. The
+# secret is not, so KRNL_BUILD_COMMIT is: each commit's build runs the signer again, with its own key
+# check and its own time, rather than reusing another commit's signed layer. A kit.json left in the
+# checkout by an earlier deploy is never shipped: an unsigned image has none.
 FROM node:${NODE_VERSION}-bookworm-slim AS kit
 WORKDIR /src/hub
 COPY hub/scripts/kit-sign.mjs scripts/kit-sign.mjs
 COPY hub/public/agent/ public/agent/
 ARG KRNL_SIGN_KIT=0
+ARG KRNL_BUILD_COMMIT=""
 RUN --mount=type=secret,id=ATLAS_KIT_SIGNING_KEY \
     rm -f public/agent/kit.json public/agent/kit.sig \
  && if [ "$KRNL_SIGN_KIT" = 1 ]; then \

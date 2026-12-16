@@ -31,11 +31,12 @@ below changes this.
 
 That deploy is the Vercel one. A hosted `krnl-serve` serves the UI its image was built with
 (`krnl/Dockerfile.serve`). Built with `--build-arg KRNL_SIGN_KIT=1` and the same key as the BuildKit secret
-`ATLAS_KIT_SIGNING_KEY`, the image signs the committed kit files with `kit-sign.mjs --dir public/agent --key-file`,
-in a build stage of their own where no package is installed, and the core serves `/agent/kit.json` and `/agent/kit.sig` as files. The key is in no layer and no running
-process, and the kit carries the time of the build, so an older image brought back serves an older kit that
-devices refuse to go back to. An image built without it has no `kit.json`, and Connect a device on it stops
-at "kit.json: HTTP 404". Only os.krnl.studio's image is signed (`docs/cutover.md`). KRNL Cloud's are not.
+`ATLAS_KIT_SIGNING_KEY`, the image signs its kit with `kit-sign.mjs --dir public/agent --key-file` in a build
+stage of its own, which installs no package, and the core serves `/agent/kit.json` and `/agent/kit.sig` as
+files. The key is in no layer and no running process, and the kit carries the time of the build, so an older
+image brought back serves an older kit that devices refuse to go back to. An image built without it has no
+`kit.json`, and Connect a device on it stops at "kit.json: HTTP 404". Only os.krnl.studio's image is signed
+(`docs/cutover.md`). KRNL Cloud's are not.
 
 **KRNL OS on this computer (the desktop app, at 127.0.0.1).** The app cannot hold KRNL OS's signing key:
 anyone who unpacks the app would then hold it. Being served from 127.0.0.1 proves nothing either. Another

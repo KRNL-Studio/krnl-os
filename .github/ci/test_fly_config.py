@@ -63,11 +63,17 @@ class ProductionFlyConfigTests(unittest.TestCase):
 
 def stages(text):
     """Each build stage of a Dockerfile, by its name, with its instructions and no comments."""
+    return {name: body for name, (_, body) in stage_bases(text).items()}
+
+
+def stage_bases(text):
+    """Each build stage of a Dockerfile, by its name: the image it starts from, and its instructions."""
     found = {}
     for block in text.split("\nFROM ")[1:]:
         header, _, body = block.partition("\n")
         lines = [line for line in body.splitlines() if not line.lstrip().startswith("#")]
-        found[header.split(" AS ")[-1].strip()] = "\n".join(lines) + "\n"
+        base, _, name = header.partition(" AS ")
+        found[name.strip()] = (base.strip(), "\n".join(lines) + "\n")
     return found
 
 
@@ -83,6 +89,8 @@ class ImageSignsTheKitTests(unittest.TestCase):
         kit = self.stages["kit"]
         sign = kit.index("RUN --mount=type=secret,id=ATLAS_KIT_SIGNING_KEY")
         self.assertLess(kit.index("ARG KRNL_SIGN_KIT=0"), sign)
+        # The secret is not in the cache key, so the commit is: each commit's signed build runs the signer.
+        self.assertLess(kit.index('ARG KRNL_BUILD_COMMIT=""'), sign)
         step = kit[sign:]
         self.assertIn('if [ "$KRNL_SIGN_KIT" = 1 ]', step)
         self.assertIn("node scripts/kit-sign.mjs --dir public/agent --key-file /run/secrets/ATLAS_KIT_SIGNING_KEY", step)
@@ -95,8 +103,14 @@ class ImageSignsTheKitTests(unittest.TestCase):
         with_key = [name for name, body in self.stages.items() if "ATLAS_KIT_SIGNING_KEY" in body]
         self.assertEqual(with_key, ["kit"])
         kit = self.stages["kit"]
-        for word in ("npm ", "npx ", "yarn", "pnpm", "corepack", "COPY --from", "apt-get"):
+        for word in ("npm ", "npx ", "yarn", "pnpm", "corepack", "COPY --from", "from=", "apt-get", "curl", "wget"):
             self.assertNotIn(word, kit)
+        # One step runs anything: the one that signs.
+        self.assertEqual([line.split()[0] for line in kit.splitlines() if line.startswith("RUN")], ["RUN"])
+        # It starts from the plain Node image, never from a stage that installed packages.
+        bases = stage_bases(self.text)
+        self.assertEqual(bases["kit"][0], bases["ui"][0])
+        self.assertTrue(bases["kit"][0].startswith("node:"), bases["kit"][0])
         copies = [line.split()[1] for line in kit.splitlines() if line.startswith("COPY ")]
         self.assertEqual(copies, ["hub/scripts/kit-sign.mjs", "hub/public/agent/"])
         self.assertNotIn("ATLAS_KIT_SIGNING_KEY", self.stages["ui"])
@@ -112,6 +126,10 @@ class ImageSignsTheKitTests(unittest.TestCase):
         imports = re.findall(r"^import .* from '([^']+)';", signer, re.MULTILINE)
         self.assertTrue(imports)
         self.assertTrue(all(name.startswith("node:") for name in imports), imports)
+        # Every import is one of those: none in double quotes, none loaded at run time.
+        self.assertEqual(len(re.findall(r"^import ", signer, re.MULTILINE)), len(imports))
+        for word in ("import(", "require(", "createRequire"):
+            self.assertNotIn(word, signer)
         self.assertIn("new URL('../public/agent/kit-files.json', import.meta.url)", signer)
 
 

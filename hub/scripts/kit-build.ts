@@ -9,7 +9,7 @@
 // The desktop build is the same. A core on this computer signs its own kit (krnl-api agent_kit.rs) and
 // its setup command points the device there, so it needs no kit.json. A hosted krnl-serve (krnl/Dockerfile.serve,
 // KRNL Cloud) is built with build:desktop too, and its devices check KRNL OS's own signature: it offers a
-// device kit only when the image signs it after the build (scripts/kit-sign.mjs, run by krnl/Dockerfile.serve
+// device kit only when the image signs it (scripts/kit-sign.mjs, run in krnl/Dockerfile.serve's kit stage
 // with KRNL_SIGN_KIT=1). Only os.krnl.studio's image is signed (docs/agent-api.md).
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';

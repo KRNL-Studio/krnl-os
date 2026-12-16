@@ -6,7 +6,7 @@
 //
 //   ATLAS_KIT_SIGNING_KEY=... node scripts/kit-sign.mjs     (vault: Atlas → ATLAS_KIT_SIGNING_KEY)
 //
-// A build that is not `npm run deploy` (krnl-serve's image) signs the committed kit files in a stage
+// A build that is not `npm run deploy` (krnl-serve's image) signs the checkout's kit files in a stage
 // with no packages, with the key in a file (a BuildKit secret), so the key is in no image layer and no
 // process's environment. This script must keep needing nothing but Node's own modules for that:
 //

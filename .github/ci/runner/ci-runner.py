@@ -75,7 +75,7 @@ BOOTSTRAP = """#!/bin/sh
 set -eu
 # A guest that cannot start its runner switches itself off, so the host registers a new one instead of
 # leaving the label with no listener. (The runner's own unit switches the guest off when it stops.)
-trap 'if [ "$?" -ne 0 ]; then echo "krnl-ci: the guest could not start its runner" >&2; systemctl poweroff --force --force; fi' EXIT
+trap 'if [ "$?" -ne 0 ]; then echo "krnl-ci: the runner could not start" >&2; systemctl poweroff --force --force; fi' EXIT
 install -d -m 700 /run/krnl-ci-seed
 mount -o ro LABEL=CIDATA /run/krnl-ci-seed
 # This guest's runner registration, made by the host for this guest alone. GitHub takes it back after
@@ -749,7 +749,7 @@ def check_token(api=None):
     needs = (f"The token in {TOKEN_FILE} must be a fine-grained token for {REPO_SLUG} "
              "with the repository permission Administration: Read and write")
     try:
-        reply = api("GET", f"/repos/{REPO_SLUG}/actions/runners?per_page=100")
+        reply = api("GET", f"/repos/{REPO_SLUG}/actions/runners?per_page=100&page=1")
     except GitHubError as error:
         raise RuntimeError(f"{error}. {needs}") from None
     for runner in reply.get("runners", []) if isinstance(reply, dict) else []:

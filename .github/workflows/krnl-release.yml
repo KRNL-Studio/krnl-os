@@ -400,11 +400,12 @@ jobs:
   # The Mac app and its .dmg signed with the Developer ID and notarised by Apple (GATE-APPLE), so a Mac
   # opens them without a warning. In a job of its own for the reason the release key is (see sign,
   # below): the certificate's key could sign anything as KRNL Studio, so no step of a build job has it.
-  # This job runs only Apple's own tools on the built packages. A separate job is not a separate
-  # machine, though: on krnl-mac this job runs as the same macOS user as the mac build above, so a
-  # process that build left running could use the keychain while this job has it unlocked. Until the
-  # job has a runner of its own, under another user or in a throwaway VM, that is the gap
-  # (docs/release-runbook.md, "Mac signing runner"). Its secrets are the release environment's.
+  # Its signing steps use Apple's own tools on the built packages. A separate job is not a separate
+  # machine, though: on krnl-mac this job runs as the same macOS user as the mac build above, which
+  # owns the runner's files and toolchains, so code a build left behind could run in this job or use
+  # the keychain while it is unlocked. Until the job has a runner of its own, under another user or in
+  # a throwaway VM, that is the gap (docs/release-runbook.md, "Mac signing runner"). Its secrets are
+  # the release environment's.
   # With no Developer ID among them it passes the build's ad hoc packages on.
   #   APPLE_CERTIFICATE           the Developer ID Application certificate and key, a .p12 in base64
   #   APPLE_CERTIFICATE_PASSWORD  the .p12's password
