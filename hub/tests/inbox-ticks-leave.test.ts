@@ -4,10 +4,12 @@ import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
-const inbox = vi.hoisted(() => ({ open: [] as unknown[] }));
+// A query's answer keeps its identity between renders, as the real client's does: a new [] each time would never
+// settle the page's lists.
+const inbox = vi.hoisted(() => ({ open: [] as unknown[], none: [] as unknown[] }));
 vi.mock('../src/backend/react', () => ({
   useMutation: () => vi.fn(),
-  useQuery: (_: unknown, args: { done?: boolean }) => ('done' in args ? (args.done ? [] : inbox.open) : []),
+  useQuery: (_: unknown, args: { done?: boolean }) => ('done' in args ? (args.done ? inbox.none : inbox.open) : inbox.none),
 }));
 vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
