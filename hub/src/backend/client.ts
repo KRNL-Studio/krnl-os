@@ -769,18 +769,21 @@ export class ConvexReactClient {
     ref: any,
     args?: any,
     opts?: {
-      optimisticUpdate?: (store: LocalStore, args: any) => void;
+      /** It may return a function, which is given the server's answer before the optimistic value gives way to the
+       *  server's: a row shown at once can then keep its place (and whatever is open on it) when its copy arrives. */
+      optimisticUpdate?: (store: LocalStore, args: any) => void | ((value: any) => void);
       /** The request outlives the page, for a write made as the page closes. */
       keepalive?: boolean;
     },
   ): Promise<any> {
     const name = nameOf(ref);
     let overlay: { id: number; values: Map<string, any> } | null = null;
+    let answered: void | ((value: any) => void) = undefined;
     if (opts?.optimisticUpdate) {
       overlay = { id: this.nextOverlay++, values: new Map() };
       this.overlays.push(overlay);
       const touched = new Set<string>();
-      opts.optimisticUpdate(this.localStore(overlay, touched), args ?? {});
+      answered = opts.optimisticUpdate(this.localStore(overlay, touched), args ?? {});
       for (const k of touched) {
         const e = this.entries.get(k);
         if (e) this.emit(e);
@@ -800,11 +803,18 @@ export class ConvexReactClient {
       throw toError(r);
     }
     this.ensureOpen('mutation');
+    const value = this.decode(r.value);
+    try {
+      if (typeof answered === 'function') answered(value);
+    } catch (e) {
+      // A broken callback must not keep the optimistic value on screen for good.
+      console.error(e);
+    }
     // Keep the optimistic value until the real one has arrived.
     await Promise.allSettled(this.applyWrites(r.writes ?? []));
     drop();
     this.ensureOpen('mutation');
-    return this.decode(r.value);
+    return value;
   }
 
   async action(ref: any, args?: any): Promise<any> {
