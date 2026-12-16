@@ -1,7 +1,9 @@
 name: Desktop smoke
 
 # Launches the desktop app on the real UI, waits for its first answer, writes, restarts it and reads
-# the writes back (krnl/tools/smoke.mjs). PRs run it on core and desktop bundle changes.
+# the writes back (krnl/tools/smoke.mjs). On Linux it also runs the device kit's setup, an MCP sign-in
+# through the window, krnld and the connectors sidecar, against stand-ins on loopback. PRs run it on
+# core and desktop bundle changes.
 on:
   pull_request:
     # labeled: adding the "mac smoke" label runs the Mac job. A label event runs nothing else, and no
@@ -100,6 +102,9 @@ jobs:
         run: npm ci && npm run build:desktop
       - name: Build the app, with the smoke feature
         run: bash ../.github/ci/with-memory-report.sh cargo build -p krnl-desktop --features smoke --locked
+      # The smoke test pairs krnld and has the app run it, from beside the app as a bundle has it.
+      - name: Build krnld
+        run: cargo build -p krnld --locked
       - name: Smoke test
         run: |
           node --test tools/smoke.test.mjs tools/screens.test.mjs
