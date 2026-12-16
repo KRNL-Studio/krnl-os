@@ -335,6 +335,26 @@ fn messages_and_the_live_feed_show_mentioned_names_and_leave_them_out_when_there
     assert_eq!(fed["mentions"], json!(["codex@test"]));
 }
 
+// TS: agentApi.test.ts, "messages name only the members a message was written with, never one of another workspace"
+#[test]
+fn messages_name_only_the_members_a_message_was_written_with() {
+    let w = World::new("mention-elsewhere");
+    let s = w.studio("Atlas");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let sam = w.put(Table::Users, json!({ "tokenIdentifier": "test|sam", "name": "Sam" }));
+    let elsewhere = w.put(Table::Workspaces, json!({ "name": "Elsewhere", "color": "#000", "createdBy": sam }));
+    let sam_id = w.put(
+        Table::Members,
+        json!({ "workspaceId": elsewhere, "kind": "human", "userId": sam, "name": "Sam", "role": "owner" }),
+    );
+    let general = w.channel(&s, None);
+    let id = w.send(&s, &general, &format!("<@{sam_id}> and <@{}>", s.owner), &[]);
+    let rows = w.ok(&key, "codex@test", "messages", json!({}));
+    let m = rows.as_array().unwrap().iter().find(|m| m["id"] == json!(id)).unwrap();
+    assert_eq!(m["text"], json!("@someone and @Rohit"));
+}
+
 // TS: agentApi.test.ts:151
 #[test]
 fn checkin_gives_a_compact_inbox_and_issue_summaries_with_full_on_request() {

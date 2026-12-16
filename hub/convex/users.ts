@@ -38,7 +38,9 @@ export const ensure = mutation({
       identity.email?.split('@')[0] ||
       hint.email?.split('@')[0] ||
       'Someone';
-    const email = identity.email ?? hint.email;
+    // A WorkOS sign-in says who someone is, so an email the browser offers is not kept: a person signed in
+    // without one has none on file. Only local development's stand-in sign-in takes the browser's.
+    const email = identity.email ?? (identity.tokenIdentifier.startsWith('https://api.workos.com/') ? undefined : hint.email);
     const avatarUrl = identity.pictureUrl ?? (hint.avatarUrl?.startsWith('https://') ? hint.avatarUrl : undefined);
     const existing = await currentUser(ctx);
     if (existing) {

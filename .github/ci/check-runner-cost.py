@@ -8,13 +8,14 @@ from pathlib import Path
 import yaml
 
 LINUX_LABELS = {"krnl-2204", "krnl-2404", "krnl-2604", "krnl-linux"}
-# GitHub-hosted Linux bills a whole minute a run while the repository is private. The CLA check skips
-# the owner's and bots' pull requests, so it runs only for outside contributors.
+# GitHub-hosted runners are free for a public repository's standard runners. These named jobs use
+# ubuntu-latest.
 HOSTED_LINUX = {"backup.yml": {"backup", "restore-check"}, "uptime.yml": {"uptime"}, "cla.yml": {"cla"}}
-# Boat (boat.dev) VMs, a paid third-party runner the owner approved on 5 December 2026. Only the
-# plain `boat` label (4 vCPU, 8 GB), and only in these pull request workflows: never a release.
-BOAT = "boat"
-BOAT_WORKFLOWS = {"hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml", "side-by-side.yml"}
+# The pull request and scheduled CI runs on GitHub's standard Ubuntu 24.04 runner (4 vCPU, 16 GB),
+# pinned so an image change is a pull request of its own. Never a larger runner, which bills, and
+# never in a release workflow. Boat is no longer used for CI.
+HOSTED_CI = "ubuntu-24.04"
+HOSTED_CI_WORKFLOWS = {"hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml", "side-by-side.yml"}
 HOSTED_DESKTOP = {"macos-15", "macos-15-intel", "windows-2025"}
 SCHEDULES = {
     "backup.yml": {"17 2 * * *", "47 3 1 * *"},
@@ -33,12 +34,10 @@ EVENTS = {"push", "pull_request", "schedule", "workflow_dispatch"}
 # which only these events allow. Its jobs may only be the GitHub-hosted ones listed in HOSTED_LINUX,
 # and test_cla.py fails if it ever checks out the pull request's code.
 EXTRA_EVENTS = {"cla.yml": {"pull_request_target", "issue_comment"}}
-# A pull request from a fork must never reach a self-hosted runner or a paid Boat VM. The self-hosted
-# runners refuse one themselves (runner/job-gate.sh); this keeps the job from being sent at all, so it
-# shows as skipped. A fork runs its own copy of the workflows and could drop the guard, so the real
-# stop is the repository's approval of a fork's workflows; Boat has no gate of its own (AGENTS.md).
+# A pull request from a fork must never reach a self-hosted runner. The runners refuse one themselves
+# (runner/job-gate.sh); this keeps the job from being sent at all, so it shows as skipped. A fork's
+# pull request runs on GitHub's runners instead, with no secrets and a read-only token.
 SAME_REPO = "github.event.pull_request.head.repo.full_name == github.repository"
-FORK_ONLY = "github.event.pull_request.head.repo.full_name != github.repository"
 GUARD = f"github.event_name != 'pull_request' || {SAME_REPO}"
 # Each of these is false for a pull request from a fork.
 NOT_FORK_PR = {
@@ -48,9 +47,6 @@ NOT_FORK_PR = {
     "github.event_name == 'schedule'",
     DISPATCH,
 }
-# The one GitHub-hosted Linux job that pull requests reach: fork-pr.yml's checks, only for forks.
-# A private repository has no forks, so it never runs, and so never bills, until the repository is public.
-FORK_CHECKS = ("fork-pr.yml", "checks")
 
 
 def split_top(expression, operator):
@@ -129,21 +125,13 @@ def one_expression(expression):
     return "${{" not in expression and "}}" not in expression
 
 
-def allowed_conditions(filename):
-    if filename in RELEASE_TAGS:
-        tag = f"github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/{RELEASE_TAGS[filename]}')"
-        release = tag.replace(" && !github.event.deleted", "")
-        label = "github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac smoke')"
-        gated = f"!github.event.deleted && ( ({release}) || {DISPATCH} || ({label}) )"
-        return {tag, gated, f"!cancelled() && {gated}"}
-
-    label = "mac windows" if filename == "krnl-ci.yml" else "mac smoke"
-    return {
-        DISPATCH,
-        f"{DISPATCH} || (github.event_name == 'pull_request' && "
-        f"contains(github.event.pull_request.labels.*.name, '{label}') && "
-        f"(github.event.action != 'labeled' || github.event.label.name == '{label}'))",
-    }
+# GitHub's Mac and Windows runners are free for a public repository, so the CI workflows run them on
+# every pull request and push, but not again for a label, which leaves the code as it was. The
+# release workflows build on krnl-mac and never use them.
+HOSTED_DESKTOP_CONDITIONS = {
+    DISPATCH,
+    f"{DISPATCH} || github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'labeled')",
+}
 
 
 def validate(filename, text):
@@ -175,10 +163,10 @@ def validate(filename, text):
             raise ValueError(f"{job_id}: expected a job mapping")
         runner = job.get("runs-on")
         condition = job.get("if", "")
-        if (pull_requests and (isinstance(runner, list) and runner[:1] == ["self-hosted"] or runner == BOAT) and
+        if (pull_requests and isinstance(runner, list) and runner[:1] == ["self-hosted"] and
                 (not isinstance(condition, str) or not one_expression(normalized(condition)) or
                  not excludes_fork_prs(normalized(condition)))):
-            errors.append(f"{job_id}: a pull request from a fork could reach a self-hosted or Boat runner; "
+            errors.append(f"{job_id}: a pull request from a fork could reach a self-hosted runner; "
                           f"add `if: {GUARD}`")
         if isinstance(runner, list) and runner[:3] == ["self-hosted", "linux", "x64"] and len(runner) == 4:
             label = runner[3]
@@ -210,20 +198,14 @@ def validate(filename, text):
                 errors.append(f"{job_id}: krnl-mac requires a timeout of 1 to 120 minutes")
         elif runner == "ubuntu-latest" and job_id in HOSTED_LINUX.get(filename, ()):
             continue
-        elif runner == BOAT and filename in BOAT_WORKFLOWS:
+        elif runner == HOSTED_CI and filename in HOSTED_CI_WORKFLOWS:
             continue
-        elif runner == "ubuntu-latest" and (filename, job_id) == FORK_CHECKS:
-            if names != {"pull_request"}:
-                errors.append(f"{job_id}: fork checks run only for pull requests")
-            if not isinstance(condition, str) or normalized(condition) != FORK_ONLY:
-                errors.append(f"{job_id}: fork checks require `if: {FORK_ONLY}`")
-            timeout = job.get("timeout-minutes", "")
-            if not isinstance(timeout, str) or not re.fullmatch(r"[1-9][0-9]?", timeout):
-                errors.append(f"{job_id}: fork checks require a timeout of 1 to 99 minutes")
         elif isinstance(runner, str) and runner in HOSTED_DESKTOP:
             condition = job.get("if", "")
-            if not isinstance(condition, str) or normalized(condition) not in allowed_conditions(filename):
-                errors.append(f"{job_id}: hosted Mac or Windows requires an approved tag or opt-in condition")
+            if filename not in HOSTED_CI_WORKFLOWS:
+                errors.append(f"{job_id}: hosted Mac or Windows is only for the CI workflows")
+            elif not isinstance(condition, str) or normalized(condition) not in HOSTED_DESKTOP_CONDITIONS:
+                errors.append(f"{job_id}: hosted Mac or Windows must not run for a label or on a schedule")
             timeout = job.get("timeout-minutes", "")
             if not isinstance(timeout, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", timeout) or int(timeout) > 120:
                 errors.append(f"{job_id}: hosted Mac or Windows requires a timeout of 1 to 120 minutes")
