@@ -169,9 +169,7 @@ cargo run -p krnl-api --bin krnl-serve -- --db /tmp/krnl/krnl.db --key-hex $(ope
   ```
 
   The Desktop smoke workflow runs it on Linux for every pull request that changes `krnl/` or `hub/`.
-  On the Mac runner it runs on main, from Actions on demand, on every pull request that changes
-  `crates/krnl-desktop/` or `crates/krnl-keys/` (the shell and the keychain, where a Mac breaks
-  first), and on pull requests labelled `mac smoke`.
+  On GitHub's Mac runner it runs on every pull request it covers, and from Actions on demand.
 
   `--installed` checks a package instead, a release build without the feature: it opens the app once
   on a new database, waits for the first answer, and with `--shot FILE` saves a picture of the window.
