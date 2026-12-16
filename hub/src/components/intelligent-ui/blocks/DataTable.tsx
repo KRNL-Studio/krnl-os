@@ -41,7 +41,7 @@ export function DataTable({ block }: { block: DataTableBlock }) {
   const { data } = r;
   const meta = data.shown < data.rowCount ? `${data.shown} of ${data.rowCount}` : `${data.rowCount} ${data.rowCount === 1 ? 'row' : 'rows'}`;
   return (
-    <BlockFrame blockId={block.id} kind="data_table" title={data.title ?? data.databaseName} meta={meta} className="px-0 pb-1">
+    <BlockFrame blockId={block.id} kind="data_table" title={data.title ?? data.databaseName} meta={meta} flush>
       {r.warnings.length > 0 && (
         <div className="px-4">
           <RepairBindingCard inline broken={r.warnings} onRepair={env.onRepairBinding} />
