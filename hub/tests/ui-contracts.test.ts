@@ -359,3 +359,23 @@ describe('hue-budget', () => {
     }
   });
 });
+
+describe('issue board card (spec 7, Project issues list and board)', () => {
+  test('the key lines up with the title: the closed select slot takes back the gap of the row it sits in', () => {
+    // It sat 6 px right of the title on a computer: the slot was 0 wide but the row's gap still came after it.
+    const source = readFileSync(join(__dirname, '../src/issues/IssuesPage.tsx'), 'utf8');
+    const card = source.slice(source.indexOf('function BoardCard('));
+    const row = card.match(/<div className="([^"]*)">\s*\{canEdit && \(/)![1].split(' ');
+    const slot = card.match(/<span className="([^"]*)">\s*<SelectCheck/)![1].split(' ');
+    expect(row).toContain('gap-2');
+    expect(slot).toContain('w-0');
+    expect(slot).toContain('-mr-2');
+    // Open, it holds the 16 px box and the 8 px the margin took back.
+    expect(slot.filter((c) => /(^|:)w-\d+$/.test(c) && !c.endsWith('w-0'))).toEqual([
+      'group-hover/card:w-6',
+      'group-focus-within/card:w-6',
+      '[&:has([data-checked])]:w-6',
+      '[[data-selecting]_&]:w-6',
+    ]);
+  });
+});
