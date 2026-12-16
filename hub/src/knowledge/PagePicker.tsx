@@ -120,7 +120,7 @@ function PagePickerResults({
               >
                 <span className="min-w-0">
                   <span className="block break-words">{hit.title}</span>
-                  <Preview line={hitPreview(hit.title, hit.snippet)} />
+                  <Preview line={hitPreview(hit.snippet)} />
                 </span>
               </Button>
             </li>

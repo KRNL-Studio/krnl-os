@@ -366,7 +366,7 @@ function SearchResults({ workspaceId, projectId, q, projects, folders }: { works
               lead={[<ItemIcon key="i" kind={HIT_KIND[hit.type] ?? 'doc'} />]}
               title={hit.title || 'Untitled'}
               meta={[HIT_LABEL[hit.type] ?? hit.type, place].filter(Boolean).join(' · ')}
-              secondary={hitPreview(hit.title, hit.snippet) || undefined}
+              secondary={hitPreview(hit.snippet) || undefined}
             />
           );
         })}

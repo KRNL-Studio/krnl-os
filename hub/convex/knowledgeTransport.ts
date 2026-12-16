@@ -5,6 +5,7 @@ import { internalAction, internalMutation, internalQuery } from './_generated/se
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
+import { markdownLength } from '../shared/markdownLength';
 import { agentFor, callerFor, docFor, projectFor, folderFor } from './agentApi';
 import { access, assertCanAt, fail, REVOKED_CONNECTION } from './lib/access';
 import { agentGrantLive, principalFor } from './mcpOAuth';
@@ -76,7 +77,9 @@ export function withoutTitleHeading(markdown: string, title: string | undefined)
     : markdown;
 }
 function input(a: Args): { markdown?: string; blocks?: unknown[] } {
-  const markdown = text(a, 'markdown', 900_000);
+  const markdown = a.markdown;
+  if (markdown !== undefined && (typeof markdown !== 'string' || markdownLength(markdown) > 900_000))
+    fail('bad_request', 'Invalid markdown');
   if (a.blocks !== undefined && !Array.isArray(a.blocks)) fail('bad_request', 'blocks must be an array');
   if ((markdown === undefined) === (a.blocks === undefined))
     fail('bad_request', 'Provide exactly one of markdown or blocks');

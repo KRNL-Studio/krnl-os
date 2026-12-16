@@ -254,7 +254,7 @@ function MenuOf({
           item={{
             title: item.page.title.trim() || 'Untitled',
             // The title is said once: a snippet that repeats it shows only what follows (F11).
-            subtext: short(hitPreview(item.page.title, item.page.snippet)) || undefined,
+            subtext: short(hitPreview(item.page.snippet)) || undefined,
             icon: <FileText size={18} />,
           }}
         />,

@@ -1324,3 +1324,30 @@ test('marking an approved document superseded treats a hidden saved successor as
   await expect(sam.mutation(api.knowledge.updateMetadata, { docId, status: 'superseded' })).rejects.toThrow('Choose a successor document');
   expect((await owner.query(api.docs.get, { docId }))!.doc.supersededBy).toBe(successor);
 });
+
+test('search snippets keep opening words and drop only a complete title heading', async () => {
+  const { owner, ws, project, importDoc } = await world();
+  await importDoc('heading', { title: 'Riverwatch', markdown: '## Riverwatch\n\nRiverwatch covers rainshadow data.' });
+  await importDoc('sentence', { title: 'Plan', markdown: 'Plan for the rainshadow survey.' });
+  await importDoc('prefix', { title: 'River', markdown: '## Riverbanks\n\nThe rainshadow habitat.' });
+  await importDoc('title', { title: 'Rainshadow graph', markdown: 'Check the axes.' });
+  await owner.mutation(api.issues.create, { projectId: project, title: 'Budget', description: 'Budget covers rainshadow costs.' });
+  const channelId = await owner.mutation(api.channels.create, { workspaceId: ws, name: 'launch' });
+  await owner.mutation(api.messages.send, { channelId, body: 'Launch follows the rainshadow study.' });
+  const hits = await allSearch(owner, { workspaceId: ws, q: 'rainshadow' });
+  expect(hits.map((hit) => hit.snippet).sort()).toEqual([
+    'Budget covers rainshadow costs.',
+    'Check the axes.',
+    'Launch follows the rainshadow study.',
+    'Plan for the rainshadow survey.',
+    'Riverbanks The rainshadow habitat.',
+    'Riverwatch covers rainshadow data.',
+  ]);
+});
+
+test('the import limit excludes one final Markdown newline', async () => {
+  const { importDoc } = await world();
+  const text = 'a'.repeat(900_000);
+  await expect(importDoc('limit', { markdown: text + '\n' })).resolves.toMatchObject({ changed: true });
+  await expect(importDoc('over', { markdown: text + '\n\n' })).rejects.toThrow('900,000');
+});
