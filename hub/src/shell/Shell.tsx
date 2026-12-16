@@ -118,12 +118,18 @@ export function Shell() {
     if (data) void visit({ workspaceId: data.workspace._id }).catch(() => {});
   }, [data?.workspace._id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // A workspace that went (left, deleted) while open: back to the start, which opens another.
+  // The workspace this shell has shown. A link to one that is not there (unknown, or never yours) is Not found
+  // (spec 3.18); only one that went (left, deleted) while open goes back to the start, which opens another.
+  const [opened, setOpened] = useState<string | null>(null);
   useEffect(() => {
-    if (data === null) navigate('/', { replace: true });
-  }, [data, navigate]);
+    if (activeWorkspace) setOpened(activeWorkspace);
+  }, [activeWorkspace]);
+  const went = data === null && opened === workspaceId;
+  useEffect(() => {
+    if (went) navigate('/', { replace: true });
+  }, [went, navigate]);
 
-  if (!wellFormed) return <LostPage line={notFoundLine('record', 'workspace')} />;
+  if (!wellFormed || (data === null && !went)) return <LostPage line={notFoundLine('record', 'workspace')} />;
   if (!data) return <Loading />;
   return (
     <WorkspaceContext.Provider value={data}>
