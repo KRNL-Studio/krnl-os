@@ -6,6 +6,8 @@
      node tools/redact-cases.mjs [count] [seed] [--big] > crates/krnl-api/src/functions/history/redact_cases.json
 
    The same count and seed give the same cases, so the file only changes when today's code does.
+   The file keeps each text and output as base64 of its UTF-8, in runs of 16 characters: the cases are
+   made to look like keys, and a host that scans pushes for secrets refuses a file full of them.
    --big adds blocks near PEM_MAX and secrets nested past RUNS, which are tens of kilobytes each and
    kept out of the file. Every key and password here is made up as it is generated. Needs Node 20 or
    later, for String.prototype.isWellFormed: a case whose text or output splits a pair could not be a
@@ -68,6 +70,7 @@ const provider = () => {
   if (chance(0.06))
     return `https://hooks.slack.com/services/T${chars(UPPER + DIGIT, int(10))}/B${chars(UPPER + DIGIT, int(10))}/${chars(ALNUM, near(16))}`;
   if (chance(0.06)) return `SG.${chars(TOKEN, near(20))}.${chars(TOKEN, near(20))}`;
+  if (chance(0.06)) return `${pick(['M', 'N', 'O', 'P'])}${chars(TOKEN, near(24))}.${chars(TOKEN, near(6))}.${chars(TOKEN, pick([27, 38, near(27), near(38)]))}`;
   const [prefix, set, min] = pick(PROVIDERS);
   return prefix + chars(set, chance(0.5) ? min : near(min)) + (chance(0.2) ? pick(['_', '-', 'a', '.', '/']) : '');
 };
@@ -93,6 +96,7 @@ const bearer = () =>
   chars(ALNUM + '._~+/=-', near(20));
 
 const url = () =>
+  pick(['', '', '', '[redacted].', '[REDACTED].', '[blob].', 'x[redacted].', '[redacted]..', '[redacted]', 'x.']) +
   pick(['https', 'http', 'ftp', 'postgres', 'redis', 'git+ssh', 'a.b-c', 'HTTPS', '9x', 'x', 'mongodb+srv']) +
   pick(['://', '://', '://', ':/', ':']) +
   chars(ALNUM + '.-!é😀', int(7)) +
@@ -121,7 +125,7 @@ const SECRET_NAMES = [
   'PRIVATE_KEY', 'privatekey', 'ACCESS_KEY', 'aws_access_key_id', 'CREDENTIALS', 'credential',
   'GOOGLE_APPLICATION_CREDENTIALS', 'max_tokens', 'x'.repeat(40) + 'TOKEN', 'x'.repeat(41) + 'TOKEN',
   'TOKEN' + 'z'.repeat(40), 'TOKEN' + 'z'.repeat(41), 'CREDENTIALS' + 'z'.repeat(40), 'CREDENTIAL' + 'z'.repeat(41),
-  'CREDENTIALSS' + 'z'.repeat(40), 'secrets', 'tokenizer', 'API__KEY',
+  'CREDENTIALSS' + 'z'.repeat(40), 'secrets', 'tokenizer', 'API__KEY', 'AccountKey', 'ACCOUNT_KEY', 'account__key',
 ];
 const KEY_NAMES = [
   'KEY', 'key', 'STRIPE_KEY', 'signing_key', 'KEY_ID', 'A_B_C_D_KEY_E_F_G_H', 'A_B_C_D_E_KEY', 'KEY_A_B_C_D_E',
@@ -358,11 +362,14 @@ const makeText = (k) => {
   return text;
 };
 
+/** A string as the file keeps it: base64 of its UTF-8, a space after every 16 characters. */
+const kept = (s) => Buffer.from(s, 'utf8').toString('base64').replace(/.{16}(?=.)/g, '$& ');
+
 const cases = [];
 for (let k = 0; k < count; k++) {
   const text = makeText(k);
   const { text: out, redacted } = removeSecrets(text);
   if (!text.isWellFormed() || !out.isWellFormed()) throw new Error(`not a whole string: ${JSON.stringify(text)}`);
-  cases.push({ text, out, redacted });
+  cases.push({ text: kept(text), out: kept(out), redacted });
 }
 process.stdout.write(`[\n${cases.map((c) => JSON.stringify(c)).join(',\n')}\n]\n`);

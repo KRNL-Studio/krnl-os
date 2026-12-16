@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A private Postgres 17 server for one CI job. The password is a test fixture.
 # The machine and data directory are discarded after the job, so durability syncs are off.
-# The self-hosted guests have PostgreSQL 17 (runner/provision-guest.sh). A Boat VM has none, so
+# The self-hosted guests have PostgreSQL 17 (runner/provision-guest.sh). GitHub's runners lack it, so
 # `start` installs it from the PostgreSQL apt repository, as provision-guest.sh does, when absent.
 set -euo pipefail
 

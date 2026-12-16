@@ -1,6 +1,7 @@
 import type { QueryCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
 import { v } from 'convex/values';
+import { foreignStarters } from './access';
 import { takeVisible } from './scan';
 import { CLAIM_LAPSE_MS } from '../../shared/claims';
 
@@ -63,12 +64,34 @@ export async function sessionFor(
   return undefined;
 }
 
+/** What decides whether an item may be pushed: who acted, the run they wrote in (lib/access.ts, actingRun), and for a run's own
+ *  notice, that run. */
+export type PushFrom = Partial<Pick<Doc<'notifications'>, 'actorId' | 'actorRunId' | 'kind' | 'runId'>>;
+
 /** Whether an item's sender may push into the device owner's running sessions (KOB-15): the owner, the owner's own
- *  agents, or someone the owner turned push on for. Anyone else's items wait in the inbox. */
-export async function mayPush(ctx: QueryCtx, key: Doc<'apiKeys'>, actorId: Id<'members'> | undefined) {
+ *  agents, or someone the owner turned push on for. An item a run wrote, or a run's own notice, is pushed only when
+ *  every person the run answers to is one of those people, as a run resumes an interactive session only for its owner
+ *  (docs/folders.md). Anyone else's items wait in the inbox. */
+export async function mayPush(ctx: QueryCtx, key: Doc<'apiKeys'>, n: PushFrom) {
+  const { actorId } = n;
   if (!actorId) return false;
-  if (actorId === key.createdBy || key.runSettings?.push?.includes(actorId)) return true;
+  const pushes = (id: Id<'members'>) => id === key.createdBy || !!key.runSettings?.push?.includes(id);
+  for (const runId of [n.actorRunId, n.kind === 'run' ? n.runId : undefined]) {
+    if (!runId) continue;
+    const run = await ctx.db.get('runs', runId);
+    if (!run || !answersTo(run).every(pushes)) return false;
+  }
   const actor = await ctx.db.get('members', actorId);
   const actorKey = actor?.kind === 'agent' && actor.agent?.keyId ? await ctx.db.get('apiKeys', actor.agent.keyId) : null;
+  // While a run someone else started is held on the actor's device, its process can call with the device key
+  // (docs/folders.md), so each of that run's starters must be someone who may push too.
+  if (actorKey && !(await foreignStarters(ctx, actorKey)).every((s) => !!s && pushes(s._id))) return false;
+  if (pushes(actorId)) return true;
   return !!actorKey && !actorKey.invited && actorKey.createdBy === key.createdBy;
+}
+
+/** The people a run answers to: its accountable starters, or for a run from before they were kept, the one who
+ *  stood behind it (lib/access.ts, foreignRun). */
+function answersTo(run: Doc<'runs'>) {
+  return run.accountableStarterIds ?? [run.requesterOwnerId ?? run.starterId ?? run.requestedBy];
 }
