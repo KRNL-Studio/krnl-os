@@ -806,12 +806,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
-      - name: Install NSIS, SoftHSM, OpenSSL's PKCS#11 engine and what osslsigncode is built with
+      - name: Install NSIS, SoftHSM, OpenSSL's PKCS#11 engine, 7-Zip and what osslsigncode is built with
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q nsis softhsm2 libengine-pkcs11-openssl cmake build-essential libssl-dev zlib1g-dev
-      # Ubuntu 24.04's osslsigncode crashes signing through the PKCS#11 engine, so the pinned one is
-      # built from its checked source (osslsigncode-install.sh) and kept in the Actions cache, keyed by
+          sudo apt-get install -y -q nsis softhsm2 libengine-pkcs11-openssl p7zip-full cmake build-essential libssl-dev zlib1g-dev
+      # Ubuntu 24.04's osslsigncode crashes in the PKCS#11 engine where it should refuse, so the pinned
+      # one is built from its checked source (osslsigncode-install.sh) and kept in the Actions cache, keyed by
       # that script. A pull request's runs share it. windows-installer, which has the signing key,
       # never restores a cache: it builds its own.
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -933,7 +933,8 @@ jobs:
   # and its variables
   #   WINDOWS_PKCS11_MODULE   the HSM's PKCS#11 module, installed on the krnl-2404 runners
   #   WINDOWS_TIMESTAMP_URL   the CA's RFC 3161 time-stamping service (unset: DigiCert's)
-  # With no certificate a rehearsal's installer is unsigned. A tag fails.
+  # With no certificate a rehearsal's installer is unsigned. A tag fails. A rehearsal from a branch
+  # other than main cannot enter the environment, so with Windows on its Windows jobs fail.
   windows-installer:
     name: sign and pack (windows)
     needs: [ui, windows]
@@ -967,6 +968,7 @@ jobs:
       # Built here from its checked source, never taken from a cache: this job can reach the key.
       - name: Build osslsigncode
         run: |
+          rm -rf "$RUNNER_TEMP/osslsigncode"
           krnl/tools/osslsigncode-install.sh "$RUNNER_TEMP/osslsigncode"
           echo "$RUNNER_TEMP/osslsigncode/bin" >> "$GITHUB_PATH"
       # With an npm cache of its own: the runner's shared one is written by other jobs.
@@ -1031,6 +1033,10 @@ jobs:
           fi
           "$RUNNER_TEMP/tauri/node_modules/.bin/tauri" bundle --ci --target x86_64-pc-windows-msvc --bundles nsis \
             --config tauri.nsis.conf.json "${sign[@]}"
+          # The bundler writes into the app that NSIS installed it. The app reads that to ask before an
+          # update closes it (update.rs). The bundler only warns when it cannot, so this checks.
+          grep -qaF __TAURI_BUNDLE_TYPE_VAR_NSS ../../target/x86_64-pc-windows-msvc/release/krnl-desktop.exe ||
+            { echo "::error::the bundler did not mark the app as installed by NSIS"; exit 1; }
       # Every program the installer holds, and the installer, signed with this certificate and
       # time-stamped, so the signatures stay valid after the certificate expires.
       # 7-Zip unpacks the app, the signed uninstaller NSIS stored and each plugin; every one of them
@@ -1260,8 +1266,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
+      # With an npm cache of its own: the runner's shared one is written by pull request jobs.
       - name: Install the signer
-        run: npm install --prefix "$RUNNER_TEMP/signer" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
+        run: npm install --prefix "$RUNNER_TEMP/signer" --cache "$RUNNER_TEMP/npm-cache" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
       - name: Receive the Linux packages
         uses: ./.github/actions/release-transfer
         with:
@@ -1390,8 +1397,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.KRNL_RELEASES_TOKEN }}
           TAG: ${{ github.ref_name }}
+          WINDOWS_ON: ${{ vars.KRNL_WINDOWS_RELEASE == 'true' }}
         run: |
           v=${TAG#app-v}
+          if [ -z "$WINDOWS_PACKAGES" ] && [ "$WINDOWS_ON" = true ]; then
+            echo "::warning::Windows is switched on but its jobs did not all pass, so this release has no Windows installer. Installed Windows apps stay on the version they have."
+          fi
           # The release owner moves any approved optional entries above the draft-only heading.
           sed '1d; /^## Only if switched on at release$/,$d' "docs/release-notes/$v.md" > "$RUNNER_TEMP/notes.md"
           windows=

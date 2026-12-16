@@ -90,6 +90,7 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
         jobs = read_workflow(DESKTOP)["jobs"]
         for gate in ("sign", "publish"):
             self.assertIn("update-linux", jobs[gate]["needs"])
+        for gate in ("sign", "publish", "update-live-linux"):
             # They may run with a need skipped, but only by naming every need that must pass
             # (DesktopReleaseOrderTests).
             self.assertNotRegex(jobs[gate]["if"], r"(always|failure)\(")
@@ -569,8 +570,11 @@ def needs_of(job):
     return [needs] if isinstance(needs, str) else list(needs)
 
 
-def run_jobs(jobs, event, windows=False, failing=(), fork=False):
-    """Each job's result in a run of these jobs: success, failure (those in `failing`) or skipped."""
+def run_jobs(jobs, event, windows=False, failing=(), fork=False, cancelled_at=None):
+    """Each job's result in a run of these jobs: success, failure (those in `failing`) or skipped.
+
+    With `cancelled_at`, the run is cancelled while that job runs: it ends cancelled, and every job
+    decided after it sees cancelled() true and success() false, as GitHub has them."""
     pull_request = event == "pull_request"
     context = {
         "github.event_name": event,
@@ -584,7 +588,7 @@ def run_jobs(jobs, event, windows=False, failing=(), fork=False):
         "github.event.label.name": "",
         "vars.KRNL_WINDOWS_RELEASE": "true" if windows else "",
     }
-    results, above = {}, {}
+    results, above, state = {}, {}, {"cancelled": False}
 
     def ancestors(name):
         if name not in above:
@@ -593,11 +597,15 @@ def run_jobs(jobs, event, windows=False, failing=(), fork=False):
                 above[name] |= {need} | ancestors(need)
         return above[name]
 
-    def value(name):
+    def value(job, name):
         if name in ("true", "false"):
             return name == "true"
         parts = name.split(".")
         if parts[0] == "needs":
+            # GitHub's needs context holds only the jobs this one lists: any other is empty, so a
+            # condition on it could never hold.
+            if parts[1] not in needs_of(jobs[job]):
+                raise ValueError(f"{job}: reads needs.{parts[1]}, which it does not list in needs")
             if parts[2] == "result":
                 return results[parts[1]]
             return ""
@@ -608,9 +616,9 @@ def run_jobs(jobs, event, windows=False, failing=(), fork=False):
         if not STATUS.search(expression):
             expression = f"success() && ({expression})" if expression else "success()"
         functions = {
-            "success": lambda: all(results[a] == "success" for a in ancestors(name)),
+            "success": lambda: not state["cancelled"] and all(results[a] == "success" for a in ancestors(name)),
             "failure": lambda: any(results[a] == "failure" for a in ancestors(name)),
-            "cancelled": lambda: False,
+            "cancelled": lambda: state["cancelled"],
             "always": lambda: True,
             "startsWith": lambda text, start: str(text).lower().startswith(str(start).lower()),
             "contains": lambda within, item: item in within,
@@ -632,14 +640,18 @@ def run_jobs(jobs, event, windows=False, failing=(), fork=False):
                     python.append(f"V({token.strip()!r})")
             else:
                 raise ValueError(f"{name}: cannot read {token!r} in {expression!r}")
-        return bool(eval("".join(python), {"__builtins__": {}}, {"F": functions, "V": value}))
+        return bool(eval("".join(python), {"__builtins__": {}}, {"F": functions, "V": lambda token: value(name, token)}))
 
     pending = list(jobs)
     while pending:
         name = next(n for n in pending if all(need in results for need in needs_of(jobs[n])))
         pending.remove(name)
         ran = holds(name, jobs[name].get("if", ""))
-        results[name] = ("failure" if name in failing else "success") if ran else "skipped"
+        if ran and name == cancelled_at:
+            results[name] = "cancelled"
+            state["cancelled"] = True
+        else:
+            results[name] = ("failure" if name in failing else "success") if ran else "skipped"
     return results
 
 
@@ -702,6 +714,19 @@ class DesktopReleaseOrderTests(unittest.TestCase):
                         self.assertEqual(results[name], "skipped", name)
                     self.assertTrue(any(results[name] != "success" for name in self.publishing))
 
+    def test_a_cancelled_run_never_signs_or_publishes(self):
+        tried = set()
+        for windows in (False, True):
+            for cancelled_at in sorted(self.release - self.publishing):
+                results = run_jobs(self.jobs, "push", windows=windows, cancelled_at=cancelled_at)
+                if results[cancelled_at] != "cancelled":
+                    continue  # a Windows job, with Windows off
+                tried.add(cancelled_at)
+                with self.subTest(windows=windows, cancelled_at=cancelled_at):
+                    for name in sorted(self.publishing):
+                        self.assertEqual(results[name], "skipped", name)
+        self.assertEqual(tried, self.release - self.publishing)
+
     def test_a_rehearsal_builds_but_never_signs_or_publishes(self):
         for windows in (False, True):
             with self.subTest(windows=windows):
@@ -732,6 +757,13 @@ class DesktopReleaseOrderTests(unittest.TestCase):
         }
         results = run_jobs(jobs, "push")
         self.assertEqual(results, {"off": "skipped", "after": "success", "plain": "skipped", "spelt": "success"})
+        # A condition on a job it does not list reads nothing on GitHub, so the reader refuses it.
+        with self.assertRaisesRegex(ValueError, "does not list"):
+            run_jobs({"a": {}, "b": {}, "c": {"needs": "b", "if": "${{ needs.a.result == 'success' }}"}}, "push")
+        # Once a run is cancelled, a job with no condition is skipped; one that asks for always() runs.
+        jobs = {"a": {}, "b": {"needs": "a"}, "c": {"needs": "a", "if": "${{ always() }}"}, "d": {"needs": "a", "if": "${{ !cancelled() }}"}}
+        self.assertEqual(run_jobs(jobs, "push", cancelled_at="a"),
+                         {"a": "cancelled", "b": "skipped", "c": "success", "d": "skipped"})
 
 
 class WindowsReleaseWorkflowTests(unittest.TestCase):
@@ -790,6 +822,43 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
                 self.assertLess(build, names.index(before))
         cache = next(step for step in self.jobs["windows-pr"]["steps"] if step.get("uses", "").startswith("actions/cache@"))
         self.assertIn("hashFiles('krnl/tools/osslsigncode-install.sh')", cache["with"]["key"])
+
+    def test_the_pull_request_test_has_every_tool_its_script_needs(self):
+        script = (WORKFLOWS.parents[1] / "krnl/tools/windows-release-test.sh").read_text()
+        needed = re.search(r"^for cmd in ([^;]+); do$", script, re.M).group(1).split()
+        # Where each comes from in windows-pr: an apt package, the node action, the pinned build, or
+        # (None) Ubuntu itself.
+        source = {"osslsigncode": "osslsigncode-install.sh", "softhsm2-util": "softhsm2", "makensis": "nsis",
+                  "7z": "p7zip-full", "node": "actions/setup-node@", "npx": "actions/setup-node@",
+                  "openssl": None, "sha256sum": None}
+        job = json.dumps(self.jobs["windows-pr"])
+        for command in needed:
+            with self.subTest(command=command):
+                self.assertIn(command, source, "say where windows-pr gets it")
+                if source[command]:
+                    self.assertIn(source[command], job)
+
+    def test_the_jobs_that_hold_keys_install_with_an_npm_cache_of_their_own(self):
+        # The runners' shared npm cache is written by pull request jobs.
+        for name in ("sign", "windows-installer"):
+            for step in self.jobs[name]["steps"]:
+                for line in step.get("run", "").splitlines():
+                    if re.search(r"\bnpm (install|ci)\b|\bnpx\b", line):
+                        with self.subTest(job=name, line=line):
+                            self.assertIn('--cache "$RUNNER_TEMP/npm-cache"', line)
+
+    def test_the_installer_job_checks_the_app_knows_how_it_was_installed(self):
+        pack = next(step for step in self.jobs["windows-installer"]["steps"]
+                    if step.get("name") == "Pack the installer, each program in it signed")
+        self.assertIn("grep -qaF __TAURI_BUNDLE_TYPE_VAR_NSS ../../target/x86_64-pc-windows-msvc/release/krnl-desktop.exe",
+                      pack["run"])
+        self.assertLess(pack["run"].index(" bundle --ci "), pack["run"].index("__TAURI_BUNDLE_TYPE_VAR_NSS"))
+
+    def test_a_release_without_windows_says_so_when_windows_is_on(self):
+        step = next(step for step in self.jobs["publish"]["steps"]
+                    if step.get("name") == "Publish it, and offer it to installed apps")
+        self.assertEqual(step["env"]["WINDOWS_ON"], "${{ vars.KRNL_WINDOWS_RELEASE == 'true' }}")
+        self.assertIn('if [ -z "$WINDOWS_PACKAGES" ] && [ "$WINDOWS_ON" = true ]; then\n  echo "::warning::', step["run"])
 
     def test_the_windows_scripts_start_the_pull_request_test(self):
         paths = read_workflow(DESKTOP)["on"]["pull_request"]["paths"]
@@ -871,6 +940,12 @@ class OsslsigncodeInstallTests(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("already", done.stdout)
             self.assertNotIn("downloaded", done.stderr)
+
+    def test_replaces_only_its_own_files(self):
+        # PREFIX may be a folder with other programs in it, such as ~/.local.
+        text = self.SCRIPT.read_text()
+        self.assertNotRegex(text, r'rm -[a-z]*r[a-z]* "\$prefix')
+        self.assertIn('mv -f "$prefix/bin/osslsigncode.new" "$prefix/bin/osslsigncode"', text)
 
 
 if __name__ == "__main__":
