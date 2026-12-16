@@ -43,6 +43,10 @@ const rpc = (calls: unknown[], headers: Record<string, string> = {}) =>
 
 test('/api/rpc limits each caller, before running anything, and other callers are unaffected', async () => {
   process.env.ATLAS_RPC_LIMIT = '5';
+  // The limit counts in one-minute windows of the wall clock (server/rpcLimit.ts). Pin Date, and only Date,
+  // to the middle of a minute, so the count cannot start again between the two requests.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Math.floor(Date.now() / 60_000) * 60_000 + 30_000);
   try {
     const from = (ip: string, n: number) =>
       handle(new Request('https://atlas.test/api/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ calls: Array.from({ length: n }, () => ({ kind: 'query', path: 'users:me', args: {} })) }) }), { remoteAddress: ip });
@@ -55,6 +59,7 @@ test('/api/rpc limits each caller, before running anything, and other callers ar
     // Someone else is counted on their own.
     expect((await from('198.51.100.9', 5)).status).toBe(200);
   } finally {
+    vi.useRealTimers();
     delete process.env.ATLAS_RPC_LIMIT;
   }
 });
