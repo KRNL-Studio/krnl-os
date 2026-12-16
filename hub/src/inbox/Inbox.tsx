@@ -20,7 +20,7 @@ import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { PageBody, PageHeader, PageSection } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { useLocality } from '@/shell/locality';
-import { isAdmin, useShellActions, useWorkspace, type WorkspaceData } from '@/shell/workspace';
+import { isAdmin, useShellActions, useWorkspace } from '@/shell/workspace';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { useListKeys } from '@/lib/useKeys';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -45,7 +45,7 @@ export function Inbox() {
   return <InboxVisit key={`${w.workspace._id}:${key}`} w={w} />;
 }
 
-function InboxVisit({ w }: { w: WorkspaceData }) {
+function InboxVisit({ w }: { w: ReturnType<typeof useWorkspace> }) {
   const mobile = useIsMobile();
   const [tab, setTabState] = useState<Tab>('open');
   // `?older` (the Agents page's line about older questions) opens the Older group and brings it into view.
