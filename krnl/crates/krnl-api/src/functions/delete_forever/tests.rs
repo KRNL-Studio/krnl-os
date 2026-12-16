@@ -295,7 +295,13 @@ fn an_issue_is_deleted_for_good_by_its_key() {
     let x = Fx::new("df-issue");
     let issue = x.ok(&x.priya, "issues:create", json!({ "projectId": x.vale, "title": "Book the hall" }));
     let (id, key) = (issue["id"].as_str().unwrap(), issue["key"].as_str().unwrap());
-    assert_eq!(x.what_goes(&x.priya, "issue", id)["name"], key);
+    let preview = x.what_goes(&x.priya, "issue", id);
+    assert_eq!(preview["name"], key);
+    // Deleting an issue leaves its sub-issues as issues of their own, and the question says so.
+    assert_eq!(
+        preview["stays"],
+        json!(["Chat messages about it stay in their channels.", "Any sub-issues stay as issues of their own."])
+    );
     let refusal = x.remove(&x.sam, "issue", id, key).unwrap_err().to_string();
     assert!(refusal.contains("Only whoever made this issue"), "{refusal}");
     let refusal = x.remove(&x.priya, "issue", id, "Book the hall").unwrap_err().to_string();

@@ -16,7 +16,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
-import { cannotUndo, deleteWords, inWords, typesName } from '@/lib/deleteForever';
+import { cannotUndo, deleteWords, goesWords, typesName } from '@/lib/deleteForever';
 
 export type DeleteTarget = FunctionArgs<typeof api.deleteForever.remove>['target'];
 
@@ -34,8 +34,11 @@ export function DeleteForeverDialog({
   onDeleting,
   before,
   archived,
+  subject,
 }: {
   target: DeleteTarget;
+  /** What the name alone does not say: an issue's title, shown after its key. */
+  subject?: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onDeleted?: () => void;
@@ -61,6 +64,7 @@ export function DeleteForeverDialog({
         {open && (
           <Confirm
             target={target}
+            subject={subject}
             before={before}
             archived={!!archived}
             busy={busy}
@@ -81,6 +85,7 @@ export function DeleteForeverDialog({
 
 function Confirm({
   target,
+  subject,
   before,
   archived,
   busy,
@@ -91,6 +96,7 @@ function Confirm({
   cancelRef,
 }: {
   target: DeleteTarget;
+  subject?: string;
   before?: ReactNode;
   archived: boolean;
   busy: boolean;
@@ -106,7 +112,7 @@ function Confirm({
   const [error, setError] = useState('');
 
   const name = preview?.name ?? '';
-  const words = deleteWords(target.kind, preview ? name : undefined, archived);
+  const words = deleteWords(target.kind, preview ? name : undefined, archived, subject);
   const refused = preview?.refused;
   // Only a project or a database asks for its name. For the rest the name the server sent is the confirmation:
   // both backends check `confirm` against it, so it is sent as it came.
@@ -178,15 +184,8 @@ function Confirm({
             <div className="grid gap-1.5 text-sm text-muted-foreground">
               {alsoGoes && (
                 <p className="break-words">
-                  <span className="font-medium text-foreground">
-                    {resuming ? 'Left to delete' : 'Also deleted'}:
-                  </span>{' '}
-                  {preview.more ? 'at least ' : ''}
-                  {inWords([
-                    ...preview.goes.map((g) => `${g.count} ${g.words}`),
-                    ...(preview.files > 0 ? [`${preview.files} ${preview.files === 1 ? 'file' : 'files'}`] : []),
-                  ])}
-                  .
+                  <span className="font-medium text-foreground">{resuming ? 'Left to delete' : 'Also deleted'}:</span>{' '}
+                  {goesWords(preview.goes, preview.files, preview.more)}.
                 </p>
               )}
               {preview.pages.length > 0 && (

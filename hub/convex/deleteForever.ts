@@ -264,7 +264,7 @@ const preview = v.object({
 });
 
 const STAYS: Partial<Record<Target['kind'], string[]>> = {
-  issue: ['Chat messages about it stay in their channels.'],
+  issue: ['Chat messages about it stay in their channels.', 'Any sub-issues stay as issues of their own.'],
   project: [
     'The GitHub installation stays with the workspace. Only this project’s repository links go.',
     'Any what changed? product stays in what changed?. Its link to this project was removed when it was unlinked.',

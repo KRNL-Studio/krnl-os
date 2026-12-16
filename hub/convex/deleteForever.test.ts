@@ -159,7 +159,13 @@ test('an issue is deleted for good by its key', async () => {
   const { owner, priya, sam, vale, gone } = await world();
   const issue = await priya.mutation(api.issues.create, { projectId: vale, title: 'Book the hall' });
   const target = { kind: 'issue' as const, id: issue.id };
-  expect((await priya.query(api.deleteForever.whatGoes, { target }))!.name).toBe(issue.key);
+  const preview = (await priya.query(api.deleteForever.whatGoes, { target }))!;
+  expect(preview.name).toBe(issue.key);
+  // Deleting an issue leaves its sub-issues as issues of their own (leaveFamily), and the question says so.
+  expect(preview.stays).toEqual([
+    'Chat messages about it stay in their channels.',
+    'Any sub-issues stay as issues of their own.',
+  ]);
   await expect(sam.mutation(api.deleteForever.remove, { target, confirm: issue.key })).rejects.toThrow(
     /Only whoever made this issue/,
   );

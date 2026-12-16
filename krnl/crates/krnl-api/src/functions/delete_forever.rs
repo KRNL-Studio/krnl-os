@@ -472,7 +472,10 @@ fn words(table: &str) -> Option<(&'static str, &'static str)> {
 /// What stays, said plainly. TS: deleteForever.ts:266 STAYS
 fn stays(t: &Target) -> Vec<&'static str> {
     match t {
-        Target::Issue(_) => vec!["Chat messages about it stay in their channels."],
+        Target::Issue(_) => vec![
+            "Chat messages about it stay in their channels.",
+            "Any sub-issues stay as issues of their own.",
+        ],
         Target::Project(_) => vec![
             "The GitHub installation stays with the workspace. Only this project’s repository links go.",
             "Any what changed? product stays in what changed?. Its link to this project was removed when it was unlinked.",
