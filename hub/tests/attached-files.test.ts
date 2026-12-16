@@ -165,6 +165,26 @@ describe('useRemoveFiles', () => {
     expect(hook.dialog).not.toBeNull();
   });
 
+  test('keeps its dialog mounted, closed, after the last file is removed, and gives focus back to the message', async () => {
+    let hook!: ReturnType<typeof useRemoveFiles<typeof notes>>;
+    const message = { current: null as HTMLElement | null };
+    const Probe = ({ files }: { files: (typeof notes)[] }) => {
+      hook = useRemoveFiles(files, onRemove, undefined, message);
+      return h('article', { ref: (el: HTMLElement | null) => void (message.current = el), tabIndex: 0 }, hook.dialog);
+    };
+    await render(h(Probe, { files: [notes] }));
+    await act(async () => hook.ask(notes));
+    const dialog = document.querySelector('[role="alertdialog"]')!;
+    const confirm = [...dialog.querySelectorAll('button')].find((b) => b.textContent === 'Remove file')!;
+    // The file goes from the list in the same moment the question closes.
+    await act(async () => confirm.click());
+    await render(h(Probe, { files: [] }));
+    // Not taken away in the render that closes it: it closes, and can fade out.
+    expect(hook.dialog).not.toBeNull();
+    await vi.waitFor(() => expect(document.querySelector('[role="alertdialog"]')).toBeNull());
+    await vi.waitFor(() => expect(document.activeElement).toBe(message.current));
+  });
+
   test('leaves out files still sending and files the reader may not remove', async () => {
     expect(await itemsFor([{ ...picture, sending: true }, notes], onRemove)).toEqual([
       { label: 'Remove launch-notes.txt' },
