@@ -232,14 +232,14 @@ export function AgentsPage() {
                     ))}
                   </List>
                 )}
-                {/* Quiet, under the questions' own words (gutter 12, avatar 24, gap 12), or under the heading alone. */}
+                {/* The list hangs into the gutter. Align with the question after its 24 px avatar and 12 px gap. */}
                 {older > 0 && (
                   <Link
                     to={`/w/${w.workspace._id}/inbox?older`}
                     data-slot="older-questions"
                     className={cn(
                       'flex h-8 w-fit items-center rounded-md px-1 text-sm text-subtle-foreground hover:text-foreground max-md:h-11',
-                      waiting.length ? 'mt-1 ml-11' : '-ml-1',
+                      waiting.length ? 'mt-1 ml-8' : '-ml-1',
                     )}
                   >
                     {olderLine(older)}

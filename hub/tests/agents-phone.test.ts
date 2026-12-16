@@ -102,6 +102,9 @@ test('questions that moved to Older are named at the foot of "Waiting on you", w
   const line = section.querySelector<HTMLAnchorElement>('[data-slot="older-questions"]');
   expect(line?.textContent).toBe('2 older questions in Inbox');
   expect(line?.getAttribute('href')).toBe('/w/w/inbox?older');
+  // The list hangs 12 px into the gutter. Only the avatar and gap precede the text (24 + 12).
+  expect(line?.classList.contains('ml-8')).toBe(true);
+  expect(line?.classList.contains('px-1')).toBe(true);
   // It ends the section, after the questions.
   expect(section.lastElementChild).toBe(line);
 });
