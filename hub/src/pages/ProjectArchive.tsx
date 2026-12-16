@@ -32,7 +32,7 @@ type Item = {
 /**
  * Project settings > Archive (KOB-35): archived pages, boards and, for owners and admins, channels, as rows. Restore and
  * Delete forever are in each row's menu, or several are ticked at once. Owners and admins are told, in one line at the
- * top, that archived projects and workspace channels are in Settings, Archive (F28).
+ * top, that archived projects and workspace channels are in the workspace's Archive settings.
  */
 export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
   const w = useWorkspace();
@@ -91,9 +91,9 @@ export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
   // Settings, Archive is for owners and admins (pages/Settings.tsx), so only they are sent there.
   const elsewhere = isAdmin(w) && (
     <p data-slot="archive-elsewhere" className="mb-6 text-sm text-muted-foreground">
-      Archived projects and workspace channels are in{' '}
+      Archived projects and workspace channels are in the workspace&apos;s{' '}
       <Link to={`/w/${ws}/settings/archive`} className="text-foreground underline-offset-2 hover:underline">
-        Settings, Archive
+        Archive settings
       </Link>
       .
     </p>

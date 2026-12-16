@@ -1,6 +1,5 @@
-import { Fragment, useState } from 'react';
+import { useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
-import { Link } from 'react-router';
 import { Hash, RotateCcw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -25,7 +24,8 @@ type Deleting = { kind: 'project'; id: Id<'projects'> } | { kind: 'channel'; id:
 /**
  * Settings, Archive (KOB-35): archived projects and workspace channels as rows, with Restore and Delete forever in each
  * row's menu, or ticked several at a time. A project can first send its docs, databases and boards elsewhere. A
- * project's own pages, boards and channels are in its settings' Archive, and a line at the top says so (F28).
+ * project's own pages, boards and channels are in its settings' Archive: each project that has any is a row under
+ * In projects, with what it holds, so this page never points at an empty one.
  */
 export function SettingsArchive() {
   const w = useWorkspace();
@@ -65,13 +65,12 @@ export function SettingsArchive() {
   if (!all.length)
     return (
       <>
+        <Empty line="No archived projects or channels" texture={false} />
         <InEachProject />
-        <Empty line="Nothing archived" texture={false} />
       </>
     );
   return (
     <div data-selecting={checked.size ? '' : undefined}>
-      <InEachProject />
       <SettingsList title="Projects" count={archived.length} empty={!archived.length}>
         <List aria-label="Archived projects" density="default" columns={['16px']}>
           {archived.map((project) => (
@@ -118,6 +117,7 @@ export function SettingsArchive() {
           ))}
         </List>
       </SettingsList>
+      <InEachProject />
       {picked.length > 0 && (
         <ItemsBar
           workspaceId={w.workspace._id}
@@ -149,32 +149,71 @@ export function SettingsArchive() {
   );
 }
 
-/** How many projects the line below names by name; the rest are counted. */
-const NAMED = 3;
+/** How many projects are asked what they hold: an admin with more opens each project's own Archive. */
+const ASKED = 20;
 
 /**
- * The other archive, one line (F28): what a project archives itself, with a link to the first few projects' archives.
- * A workspace with no live project has nowhere else to look, so it shows nothing.
+ * The other archive: each project that holds archived pages, boards or channels, as a row that opens its Archive.
+ * A project with none is not listed, and with none anywhere the section does not show.
  */
 function InEachProject() {
   const w = useWorkspace();
-  const projects = listedProjects(w).filter((p) => !p.project.deletingAt).map((p) => p.project);
+  const projects = listedProjects(w).filter((p) => !p.project.deletingAt).slice(0, ASKED);
+  const channels = useQuery(api.channels.archived, { workspaceId: w.workspace._id });
   if (!projects.length) return null;
-  const named = projects.slice(0, NAMED);
-  const more = projects.length - named.length;
   return (
-    <p data-slot="archive-elsewhere" className="mb-6 text-sm text-muted-foreground">
-      Pages, boards and project channels are archived in each project:{' '}
-      {named.map((p, i) => (
-        <Fragment key={p._id}>
-          {i > 0 && (i === named.length - 1 && !more ? ' and ' : ', ')}
-          <Link to={`/w/${w.workspace._id}/p/${p._id}/settings/archive`} className="text-foreground underline-offset-2 hover:underline">
-            {p.name}
-          </Link>
-        </Fragment>
-      ))}
-      {more > 0 && ` and ${more} more`}.
-    </p>
+    // Shown only once a row is: until then, and with nothing archived anywhere, there is nothing to say.
+    <section aria-label="In projects" data-slot="archive-elsewhere" className="mt-8 [&:not(:has([data-slot=list-row]))]:hidden">
+      <div className="mb-2 flex h-7 items-center">
+        <h2 className="type-section">In projects</h2>
+      </div>
+      <List aria-label="Projects with archived things" density="default" columns={['16px']}>
+        {projects.map(({ project, perms }) => (
+          <ProjectHolds
+            key={project._id}
+            project={project}
+            docs={perms.docs !== 'none'}
+            boards={perms.boards !== 'none'}
+            channels={(channels ?? []).filter((c) => c.projectId === project._id).length}
+          />
+        ))}
+      </List>
+    </section>
+  );
+}
+
+/** One project's archived pages, boards and channels, counted, or nothing when it holds none. */
+function ProjectHolds({
+  project,
+  docs,
+  boards,
+  channels,
+}: {
+  project: Pick<Project, '_id' | 'name' | 'color'>;
+  docs: boolean;
+  boards: boolean;
+  channels: number;
+}) {
+  const w = useWorkspace();
+  const ws = w.workspace._id;
+  const pages = useQuery(api.docs.list, docs ? { workspaceId: ws, projectId: project._id, archived: true } : 'skip');
+  const boarded = useQuery(api.boards.archived, boards ? { workspaceId: ws, projectId: project._id } : 'skip');
+  // As the project's Archive lists them: a page archived with its parent comes back with it, so only the top one.
+  const ids = new Set(pages?.docs.map((d) => d._id));
+  const counts = [
+    [(pages?.docs ?? []).filter((d) => !d.parentId || !ids.has(d.parentId)).length, 'page', 'pages'],
+    [boarded?.length ?? 0, 'board', 'boards'],
+    [channels, 'channel', 'channels'],
+  ] as const;
+  const held = counts.filter(([n]) => n > 0).map(([n, one, many]) => `${n} ${n === 1 ? one : many}`);
+  if (!held.length) return null;
+  return (
+    <ListRow
+      title={project.name}
+      lead={[<CrumbMark key="m" colour={project.color} />]}
+      meta={held.join(' · ')}
+      href={`/w/${ws}/p/${project._id}/settings/archive`}
+    />
   );
 }
 
