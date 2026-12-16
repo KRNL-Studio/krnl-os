@@ -303,7 +303,9 @@ test('visible validation errors preserve answers, link errors, hide database det
     checkbox: true,
     notes: answers.notes,
   });
-  // The limit check takes precedence over otherwise recoverable field errors, and says so.
+  // The limit check takes precedence over otherwise recoverable field errors, and says so. The address's
+  // bucket refills a turn every six seconds, so the clock is held still while it is used up.
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now());
   for (let i = 0; i < 10; i++) await post(token, { email: 'bad' }, '192.0.2.3');
   const limited = await post(token, { email: 'bad', title: 'Kept on limit' }, '192.0.2.3');
   expect(limited.status).toBe(429);
