@@ -221,7 +221,14 @@ test.each([
 test('archiving a row from its own page goes to the database', async () => {
   const databaseId = newId(10110);
   const rowId = newId(10111);
-  const row = { _id: rowId, databaseId, workspaceId: 'w1', values: { title: 'Acme' }, pageId: 'page1', archived: false };
+  const row = {
+    _id: rowId,
+    databaseId,
+    workspaceId: 'w1',
+    values: { title: 'Acme' },
+    pageId: 'page1',
+    archived: false,
+  };
   answer.values = { 'databases:get': leads(databaseId), 'databases:row': row };
   await open(databaseId, rowId);
   const click = async (element: Element | null | undefined) => {

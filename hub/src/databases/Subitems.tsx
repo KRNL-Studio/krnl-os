@@ -66,10 +66,24 @@ export function useRowMenuItems(databaseId: Id<'databases'>): (row: DatabaseRow)
     (row: DatabaseRow) => {
       const rowId = row._id as Id<'databaseRows'>;
       const run = (fn: () => Promise<unknown>) => () => void fn().catch((e: unknown) => toast.error(errorText(e)));
-      const archiveWith = (all: boolean) => run(() => archive({ databaseId, edits: [{ rowId, values: {}, archived: true, archiveChildren: all }] }));
+      const archiveWith = (all: boolean) =>
+        run(() => archive({ databaseId, edits: [{ rowId, values: {}, archived: true, archiveChildren: all }] }));
       return [
-        { id: 'add', label: 'Add sub-item', disabled: (row.ancestors?.length ?? 0) >= 4, onSelect: run(() => add({ databaseId, rowId })) },
-        ...(row.parentId ? [{ id: 'top', label: 'Move to top level', onSelect: run(() => parent({ databaseId, rowId, parentId: null })) }] : []),
+        {
+          id: 'add',
+          label: 'Add sub-item',
+          disabled: (row.ancestors?.length ?? 0) >= 4,
+          onSelect: run(() => add({ databaseId, rowId })),
+        },
+        ...(row.parentId
+          ? [
+              {
+                id: 'top',
+                label: 'Move to top level',
+                onSelect: run(() => parent({ databaseId, rowId, parentId: null })),
+              },
+            ]
+          : []),
         {
           id: 'archive',
           label: 'Archive',
@@ -117,7 +131,11 @@ export function RowMenu({
       }}
     >
       <Hint label="Row actions">
-        <DropdownMenuTrigger data-row-actions render={<Button size="icon-sm" variant="ghost" />} aria-label="Row actions">
+        <DropdownMenuTrigger
+          data-row-actions
+          render={<Button size="icon-sm" variant="ghost" />}
+          aria-label="Row actions"
+        >
           <MoreHorizontal />
         </DropdownMenuTrigger>
       </Hint>
