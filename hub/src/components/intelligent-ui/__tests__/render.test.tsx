@@ -64,9 +64,9 @@ describe('the burn tracker page, both tiers', () => {
     // Tier 1: KPIs with the hard cap.
     const spend = q('[data-block-id="kpi_month_spend"]')!;
     expect(spend.querySelector('[data-kpi-value]')?.textContent).toBe('₹2,60,000');
-    expect(spend.querySelector('[data-cap-state]')?.getAttribute('data-cap-state')).toBe('warning');
-    expect(spend.querySelector('[role="meter"]')?.getAttribute('aria-valuetext')).toBe('₹2,60,000 of ₹3,00,000');
-    expect(spend.textContent).toContain('₹40,000 left');
+    expect(spend.querySelector('[role="meter"]')).toBeNull();
+    expect(spend.textContent).not.toContain('left');
+    expect(text('[data-confirm-value="hardCap"]')).toContain('Starting cap in rupees');
     expect(text('[data-block-id="kpi_last_month"] [data-kpi-value]')).toBe('₹2,36,700');
     expect(text('[data-block-id="kpi_recurring"] [data-kpi-value]')).toBe('₹1,04,400');
     expect(text('[data-block-id="kpi_count"] [data-kpi-value]')).toBe('8');

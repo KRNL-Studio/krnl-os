@@ -62,7 +62,7 @@ describe("a widget's unset value", () => {
         <IntelligentUiBlock spec={burnTrackerTemplateV1} blockId="widget_runway" data={data()} context={context} onSetValue={onSetValue} />,
       ),
     );
-    // Cash is the one value the template leaves empty; the cap has one, so it gets no row.
+    // Cash is empty. The starting cap has its own question.
     const rows = [...host.querySelectorAll('[data-set-value]')];
     expect(rows.map((r) => r.getAttribute('data-set-value'))).toEqual(['cashInBank']);
     expect(rows[0].textContent).toContain('Cash in the bank in rupees: not set');
@@ -103,6 +103,28 @@ describe("a widget's unset value", () => {
     const saved = findWidget(setWidgetValue(spec, update)!.root, widget.id)!;
     expect(saved.bindings.cashInBank).not.toHaveProperty('unconfirmed');
     expect(cash(saved)).toEqual({ kind: 'value', value: expected });
+  });
+
+  test('the starting cap needs confirmation and changing it updates the linked card', async () => {
+    const spec = burnTrackerTemplateV1;
+    const widget = findWidget(spec.root, 'widget_runway')!;
+    const reads = resolveWidgetReads(widget.id, burnRunwayGaugeWidget.manifest, widget.bindings, data(), context).reads;
+    expect(reads.hardCap).toEqual({ kind: 'value', value: null });
+    const onSetValue = vi.fn();
+    await act(async () => root.render(
+      <IntelligentUiBlock spec={spec} blockId={widget.id} data={data()} context={context} onSetValue={onSetValue} />,
+    ));
+    expect(host.textContent).toContain('Starting cap in rupees · 3,00,000');
+    await act(async () => button('Confirm')!.click());
+    expect(onSetValue).toHaveBeenCalledWith({ blockId: widget.id, key: 'hardCap', value: 300000 });
+    await act(async () => button('Change')!.click());
+    await act(async () => type(host.querySelector<HTMLInputElement>('[data-set-value="hardCap"] input')!, '220000'));
+    await act(async () => button('Save')!.click());
+    const update = { blockId: widget.id, key: 'hardCap', value: 220000 };
+    expect(onSetValue).toHaveBeenCalledWith(update);
+    const changed = setWidgetValue(spec, update)!;
+    expect(findWidget(changed.root, widget.id)?.bindings.hardCap).toEqual({ kind: 'value', valueType: 'number', value: 220000 });
+    expect(JSON.stringify(changed.root)).toContain('"capTarget":{"value":220000,"warnAt":0.8,"label":"Hard cap"}');
   });
 
   test('a failed save keeps the field open with the number in it', async () => {
@@ -187,6 +209,8 @@ test('the gauge distinguishes zero cash and zero runway from missing data', () =
   };
   const onData = (render: (reads: unknown) => void) => {
     render({ expenses, cashInBank: { value: null } });
+    expect(host.querySelector('#g-note')?.textContent).toContain('Confirm or change');
+    expect(host.querySelector('#f-left')?.textContent).toBe('Not enough data');
     expect(host.querySelector('#f-cash')?.textContent).toBe('Not set');
     expect(host.querySelector('#f-runway')?.textContent).toBe('Not enough data');
     render({ expenses, cashInBank: { value: 0 } });

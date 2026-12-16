@@ -2056,6 +2056,25 @@ fn patch_tracker(mut spec: Value, shipped: &Value, next: &Value, from: &str, to:
         if cash["value"].as_f64() == Some(4_200_000.0) {
             cash["unconfirmed"] = json!(true);
         }
+        let cap = &mut block["bindings"]["hardCap"];
+        if cap["kind"] != "value" || !(cap["value"].is_number() || cap["value"].is_null()) {
+            return Err(unmapped_tracker());
+        }
+        if cap["value"].as_f64() == Some(300_000.0) {
+            cap["valueType"] = json!("number");
+            cap["unconfirmed"] = json!(true);
+            // Only the original linked target follows the gauge. Keep independent targets intact.
+            let mut cards = Vec::new();
+            let target = shipped.pointer("/root/children/0/children/0/capTarget").ok_or_else(unmapped_tracker)?;
+            find(
+                &mut spec["root"],
+                &|node| node["type"] == "kpi_card" && node["id"] == "kpi_month_spend" && &node["capTarget"] == target,
+                &mut cards,
+            );
+            if let [card] = cards.as_mut_slice() {
+                card["capTarget"]["unconfirmed"] = json!(true);
+            }
+        }
     }
     Ok(spec)
 }

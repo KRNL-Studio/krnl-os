@@ -529,7 +529,7 @@ export function resolveKpi(block: KpiCardBlock, source: UiDataSource, ctx: Resol
     const value = aggregate(rows, block.propertyId, block.aggregation);
     const format = block.aggregation === 'count' ? 'number' : block.format;
     let cap: KpiData['cap'];
-    if (block.capTarget) {
+    if (block.capTarget && !block.capTarget.unconfirmed) {
       const ratio = (value ?? 0) / block.capTarget.value;
       const warnAt = block.capTarget.warnAt ?? 0.8;
       const left = block.capTarget.value - (value ?? 0);
@@ -1064,6 +1064,17 @@ export function setWidgetValue(spec: UiPageSpecV1, set: ValueSet): UiPageSpecV1 
     if (!Object.prototype.hasOwnProperty.call(block.bindings, set.key)) return;
     const binding = block.bindings[set.key];
     if (binding.kind !== 'value' || binding.valueType !== 'number') return;
+    if (next.templateKey === 'burn_tracker' && set.key === 'hardCap' && binding.unconfirmed) {
+      const amount = set.value;
+      if (amount === null || amount <= 0) return;
+      walkBlocks(next.root, (card) => {
+        if (card.type !== 'kpi_card' || card.id !== 'kpi_month_spend') return;
+        if (card.capTarget?.unconfirmed && card.capTarget.value === binding.value) {
+          card.capTarget.value = amount;
+          delete card.capTarget.unconfirmed;
+        }
+      });
+    }
     block.bindings[set.key] = { kind: 'value', valueType: 'number', value: set.value };
     applied = true;
   });

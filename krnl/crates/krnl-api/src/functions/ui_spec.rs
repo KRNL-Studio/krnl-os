@@ -556,7 +556,10 @@ fn block(ctx: &mut Ctx, path: &str, value: Option<&Value>, depth: usize) {
                 let cp = p("capTarget");
                 match cap {
                     Value::Object(c) => {
-                        only_keys(ctx, &cp, c, &["value", "warnAt", "label"]);
+                        only_keys(ctx, &cp, c, &["value", "warnAt", "label", "unconfirmed"]);
+                        if c.get("unconfirmed").is_some_and(|v| v != true) {
+                            ctx.fail(&cp, "Expected an unconfirmed cap");
+                        }
                         if !c.get("value").and_then(Value::as_f64).is_some_and(|v| v.is_finite() && v > 0.0) {
                             ctx.fail(&format!("{cp}.value"), "Expected a number above 0");
                         }

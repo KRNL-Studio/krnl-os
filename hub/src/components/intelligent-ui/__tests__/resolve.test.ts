@@ -78,12 +78,14 @@ describe('aggregations', () => {
 describe('the burn tracker on sample data', () => {
   const data = createStaticDataSource(sample());
 
-  test('this month is near the hard cap', () => {
+  test('a starting cap gives no advice until confirmed', () => {
     const r = resolveKpi(block<'kpi_card'>('kpi_month_spend'), data, ctx);
     expect(r.status).toBe('ok');
     if (r.status !== 'ok') return;
     expect(r.data.formatted).toBe('₹2,60,000');
-    expect(r.data.cap).toMatchObject({ state: 'warning', formatted: '₹3,00,000', remaining: '₹40,000 left' });
+    expect(r.data.cap).toBeUndefined();
+    const confirmed = resolveKpi({ ...block<'kpi_card'>('kpi_month_spend'), capTarget: { value: 300000 } }, data, ctx);
+    expect(confirmed.status === 'ok' && confirmed.data.cap).toMatchObject({ state: 'warning', remaining: '₹40,000 left' });
   });
 
   test('a month over the cap is a breach', () => {

@@ -1908,12 +1908,15 @@ fn burn_tracker_v4_invents_no_cash_and_quotes_no_cap() {
     assert_eq!(v4["widgets"][0]["htmlBundle"], hub_gauge_html());
     let text = v4.to_string();
     assert!(!text.contains("4200000") && !text.contains("3,00,000"), "{text}");
-    let said = "Monthly spend against a hard cap you set, where it goes, and what renews next.";
+    let said = "See monthly spending and renewals. You can change the starting cap.";
     assert_eq!((&v4["description"], &v4["pages"][0]["spec"]["description"]), (&json!(said), &json!(said)));
     assert_eq!(
         v4["pages"][0]["spec"].pointer("/root/children/1/children/0/bindings/cashInBank").unwrap(),
         &json!({"kind":"value","valueType":"number","value":null})
     );
+    let root = &v4["pages"][0]["spec"]["root"];
+    assert_eq!(root.pointer("/children/1/children/0/bindings/hardCap/unconfirmed"), Some(&json!(true)));
+    assert_eq!(root.pointer("/children/0/children/0/capTarget/unconfirmed"), Some(&json!(true)));
     let ts = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../hub/src/components/intelligent-ui/templates/burnTracker.ts"
@@ -4848,7 +4851,7 @@ fn templates_are_listed_at_their_latest_version_by_the_name_an_install_takes() {
         (&json!("burn-tracker@v4"), &json!("burn-tracker"), &json!(4), &json!("Burn tracker"), &json!(1), &json!(3))
     );
     // No cap is quoted: the person sets their own.
-    assert_eq!(burn["description"], "Monthly spend against a hard cap you set, where it goes, and what renews next.");
+    assert_eq!(burn["description"], "See monthly spending and renewals. You can change the starting cap.");
     assert!(burn["description"].as_str().is_some_and(|d| !d.is_empty()));
     // Priya can list them, though she cannot install one.
     assert_eq!(

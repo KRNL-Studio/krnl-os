@@ -149,3 +149,9 @@ test('every tool has its own section', () => {
   const missing = createTools().filter((t) => !text.includes(`\n## ${t.name}\n`));
   expect(missing.map((t) => t.name)).toEqual([]);
 });
+
+test('the agent kit recommends the latest burn tracker', () => {
+  const install = createTools().find((tool) => tool.name === 'template_install')!;
+  expect(install.inputSchema.properties.template.description).toContain('burn-tracker.');
+  expect(JSON.stringify(install)).not.toContain('burn-tracker@');
+});

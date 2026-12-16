@@ -31,7 +31,9 @@ export function SetValueRow({
   const [busy, setBusy] = useState(false);
   // A second Save while the first runs would send the same page version again, which the server refuses.
   const saving = useRef(false);
-  const value = parseNumber(text);
+  const cap = readKey === 'hardCap';
+  const parsed = parseNumber(text);
+  const value = cap && parsed !== null && parsed <= 0 ? null : parsed;
   const wrong = text.trim() !== '' && value === null;
 
   const close = () => {
@@ -60,12 +62,17 @@ export function SetValueRow({
     return (
       <div data-confirm-value={readKey} className="flex flex-wrap items-center gap-2 border-t border-border pt-2">
         <p className="min-w-0 text-xs">
-          {label} · {pending.toLocaleString('en-IN')} (unconfirmed). {onSave && 'Is this your real balance?'}
+          {cap ? 'Starting cap in rupees' : label} · {pending.toLocaleString('en-IN')} (unconfirmed).
+          {onSave && (cap ? ' You can change it.' : ' Is this your real balance?')}
         </p>
         {onSave && (
           <>
-            <Button size="sm" variant="secondary" disabled={busy} onClick={() => commit(pending)}>Keep</Button>
-            <Button size="sm" variant="ghost" disabled={busy} onClick={() => commit(null)}>Clear</Button>
+            <Button size="sm" variant="secondary" disabled={busy} onClick={() => commit(pending)}>{cap ? 'Confirm' : 'Keep'}</Button>
+            {cap ? (
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => setOpen(true)}>Change</Button>
+            ) : (
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => commit(null)}>Clear</Button>
+            )}
           </>
         )}
       </div>

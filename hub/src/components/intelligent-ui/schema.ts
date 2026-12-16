@@ -65,6 +65,7 @@ export type UiSort = { propertyId: string; direction: 'asc' | 'desc' };
 
 /** A spending cap or target that turns a KPI into a progress bar. */
 export type UiCapTarget = {
+  unconfirmed?: true;
   value: number;
   /** Share of the cap at which the bar turns to a warning, 0 to 1. Default 0.8. */
   warnAt?: number;
@@ -682,7 +683,8 @@ function block(ctx: Ctx, path: string, value: unknown, depth: number) {
         const p = `${path}.capTarget`;
         if (!isObject(cap)) fail(ctx, p, 'Expected a cap');
         else {
-          onlyKeys(ctx, p, cap, ['value', 'warnAt', 'label']);
+          onlyKeys(ctx, p, cap, ['value', 'warnAt', 'label', 'unconfirmed']);
+          if (cap.unconfirmed !== undefined && cap.unconfirmed !== true) fail(ctx, p, 'Expected an unconfirmed cap');
           if (typeof cap.value !== 'number' || !Number.isFinite(cap.value) || cap.value <= 0) fail(ctx, `${p}.value`, 'Expected a number above 0');
           if (cap.warnAt !== undefined && (typeof cap.warnAt !== 'number' || cap.warnAt <= 0 || cap.warnAt > 1))
             fail(ctx, `${p}.warnAt`, 'Expected a share above 0 and up to 1');
