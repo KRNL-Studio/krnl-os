@@ -206,17 +206,16 @@ pub(crate) fn notify_routed(
         return Ok(());
     }
     let preview = n.preview.as_deref().filter(|p| !p.is_empty()).map(|p| js_slice(p, PREVIEW_MAX).to_string());
-    let mut doc =
-        fields(
-            serde_json::to_value(Notice {
-                session_id,
-                preview,
-                actor_run_id: recorded.run_id,
-                actor_run_people: recorded.people,
-                ..n
-            })
-            .map_err(anyhow::Error::from)?,
-        );
+    let mut doc = fields(
+        serde_json::to_value(Notice {
+            session_id,
+            preview,
+            actor_run_id: recorded.run_id,
+            actor_run_people: recorded.people,
+            ..n
+        })
+        .map_err(anyhow::Error::from)?,
+    );
     doc.insert("recipientId".into(), json!(to));
     w.insert(Table::Notifications, doc)?;
     Ok(())
@@ -315,7 +314,9 @@ mod tests {
         tell(&db, &x.agent, n(None));
         let got = inbox(&db, &x.agent);
         assert_eq!(got[0]["actorRunId"], json!("run-1"));
-        assert!(got[1].get("actorRunId").is_none());
+        // A run that names no one answers to no one: nothing it wrote may be pushed (session_route.rs, may_push_from).
+        assert_eq!(got[0]["actorRunPeople"], json!([]));
+        assert!(got[1].get("actorRunId").is_none() && got[1].get("actorRunPeople").is_none());
     }
 
     fn now() -> f64 {

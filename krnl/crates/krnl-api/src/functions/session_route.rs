@@ -393,7 +393,8 @@ pub(crate) mod tests {
                 json!({ "workspaceId": x.ws, "kind": "agent", "name": "a", "agent": { "keyId": k } }),
             )
         };
-        let push = |key: &Doc, actor: Option<&str>| db.read(|r| may_push_from(r, key, actor, [None, None]));
+        let none = Recorded::default();
+        let push = |key: &Doc, actor: Option<&str>| db.read(|r| may_push_from(r, key, actor, &none, None));
         assert!(push(&device, Some(&x.rohit)), "the owner");
         assert!(!push(&device, Some(&sam)), "someone else");
         assert!(!push(&device, None));

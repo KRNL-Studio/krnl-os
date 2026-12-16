@@ -25,6 +25,7 @@ fn import_skips_whole_rows_and_leaves_existing_notices_alone() {
     let existing = w.put(Table::Notifications, existing_doc);
     let imported = new_id(Table::Notifications);
     let snoozed = new_id(Table::Notifications);
+    let pushed = new_id(Table::Notifications);
     let created = 12.25;
     let until = 1000.0;
 
@@ -62,16 +63,19 @@ fn import_skips_whole_rows_and_leaves_existing_notices_alone() {
                 row(new_id(Table::Notifications), &w.me, json!({ "channelId": other_channel })),
                 row(new_id(Table::Notifications), &w.me, json!({ "issueIds": [new_id(Table::Issues)] })),
                 row(new_id(Table::Notifications), &w.me, json!({ "actorId": broken_actor })),
+                // Everyone the runs behind an item answer to are kept, and must be members of this workspace.
+                row(pushed.clone(), &w.me, json!({ "actorRunPeople": [w.me] })),
+                row(new_id(Table::Notifications), &w.me, json!({ "actorRunPeople": [w.me, new_id(Table::Members)] })),
                 row(new_id(Table::Notifications), &broken_recipient, json!({})),
             ],
         }
     };
     let store = &w.app.store;
     let first = import(store, archive()).unwrap();
-    assert_eq!((first.exported, first.imported, first.already_present), (7, 2, 1));
-    assert_eq!((first.missing_recipient, first.missing_actor, first.missing_target), (1, 1, 2));
+    assert_eq!((first.exported, first.imported, first.already_present), (9, 3, 1));
+    assert_eq!((first.missing_recipient, first.missing_actor, first.missing_target), (1, 1, 3));
     let second = import(store, archive()).unwrap();
-    assert_eq!((second.imported, second.already_present), (0, 3));
+    assert_eq!((second.imported, second.already_present), (0, 4));
 
     store
         .read(|r| {
@@ -79,6 +83,7 @@ fn import_skips_whole_rows_and_leaves_existing_notices_alone() {
             assert_eq!(get(&existing)?["title"], "After the move");
             assert_eq!(get(&imported)?["_creationTime"], created);
             assert_eq!(get(&imported)?["readAt"], 20.5);
+            assert_eq!(get(&pushed)?["actorRunPeople"], json!([w.me]));
             let since_wake = get(&snoozed)?;
             assert_eq!(since_wake["returnedAt"], until);
             assert_eq!(since_wake["readAt"], 20.5);
