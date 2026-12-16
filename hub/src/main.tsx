@@ -3,6 +3,7 @@ import { installChunkReload, reloadForUpdate } from '@/lib/chunkReload';
 import { watchRouteRise } from '@/lib/rise';
 import { hasSession } from '@/lib/session';
 import { Landing } from '@/pages/Landing';
+import { HomeAway, pageAnswers } from '@/shell/HomeAway';
 import './index.css';
 import './mobile.css';
 
@@ -25,5 +26,13 @@ if (window.location.pathname === '/' && !hasSession()) {
   document.addEventListener('pointerover', warm, { passive: true });
   document.addEventListener('focusin', warm);
 } else {
-  import('./boot').then((m) => m.boot(), () => void reloadForUpdate());
+  import('./boot').then(
+    (m) => m.boot(),
+    async () => {
+      // The app's first file failed. After a deploy this reloads at once. When the home is not answering, the
+      // window says so (from this first script, as the app cannot load) and reloads once it answers.
+      reloadForUpdate();
+      if (!(await pageAnswers())) createRoot(root).render(<HomeAway />);
+    },
+  );
 }

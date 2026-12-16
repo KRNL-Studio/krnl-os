@@ -3,36 +3,17 @@
 // came back by itself. The reload now waits until the page's address answers again. Time is faked.
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
-type Fake = { id: string; textContent: string; children: Fake[]; click?: () => void };
-
 function page() {
-  const state = { up: true, status: 200, heads: 0, overlays: 0, shown: new Map<string, Fake>(), reload: vi.fn() };
+  const state = { up: true, status: 200, heads: 0, overlays: 0, reload: vi.fn() };
   const stored = new Map<string, string>();
   vi.stubGlobal('sessionStorage', {
     getItem: (k: string) => stored.get(k) ?? null,
     setItem: (k: string, v: string) => void stored.set(k, v),
   });
-  const element = (): Fake & Record<string, unknown> => {
-    const el: Fake & Record<string, unknown> = {
-      id: '',
-      textContent: '',
-      children: [],
-      style: {},
-      setAttribute() {},
-      append: (...kids: Fake[]) => void el.children.push(...kids),
-      addEventListener: (_: string, fn: () => void) => void (el.click = fn),
-    };
-    return el;
-  };
   vi.stubGlobal('document', {
-    getElementById: (id: string) => state.shown.get(id) ?? null,
-    createElement: element,
-    body: {
-      appendChild: (el: Fake) => {
-        state.shown.set(el.id, el);
-        if (el.id === 'atlas-updating') state.overlays++;
-      },
-    },
+    getElementById: () => null,
+    createElement: () => ({ setAttribute() {}, style: {} }),
+    body: { appendChild: () => void state.overlays++ },
   });
   vi.stubGlobal('window', { location: { href: 'http://127.0.0.1:47000/w/one/docs', reload: state.reload } });
   vi.stubGlobal(
@@ -102,33 +83,4 @@ test('after a deploy it reloads at once, and not again within the minute', async
   expect(again.reloadForUpdate()).toBe(false);
   await vi.advanceTimersByTimeAsync(0);
   expect(p.reload).toHaveBeenCalledTimes(1);
-});
-
-test('while it waits the page says the home is not answering, and Try again asks at once', async () => {
-  const p = page();
-  p.up = false;
-  const { reloadForUpdate } = await import('../src/lib/chunkReload');
-  expect(reloadForUpdate()).toBe(true);
-  await vi.advanceTimersByTimeAsync(10);
-  // Before: "KRNL OS was updated. Reloading" with no way out, or a blank window at boot, for the whole outage.
-  const away = p.shown.get('atlas-away');
-  expect(away?.children.map((c) => c.textContent)).toEqual(['Cannot reach the server.', 'Try again']);
-  // Waiting through the growing pauses, then Try again: it asks at once, not after the pause.
-  await vi.advanceTimersByTimeAsync(20_000);
-  const heads = p.heads;
-  p.up = true;
-  away!.children[1].click!();
-  await vi.advanceTimersByTimeAsync(10);
-  expect(p.heads).toBe(heads + 1);
-  expect(p.reload).toHaveBeenCalledTimes(1);
-});
-
-test('in the desktop window the words are the app on this computer', async () => {
-  const p = page();
-  p.up = false;
-  (window as unknown as Record<string, unknown>).__KRNL_LOCAL__ = { token: 't' };
-  const { reloadForUpdate } = await import('../src/lib/chunkReload');
-  reloadForUpdate();
-  await vi.advanceTimersByTimeAsync(10);
-  expect(p.shown.get('atlas-away')?.children[0].textContent).toBe('KRNL OS on this computer is not running, or is still starting.');
 });

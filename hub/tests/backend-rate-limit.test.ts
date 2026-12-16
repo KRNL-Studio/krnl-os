@@ -74,7 +74,9 @@ test('a refusal for too many requests holds every call until the server’s wait
   // When the wait is over, one request carries every query the page shows.
   await vi.advanceTimersByTimeAsync(1_000);
   expect(seen.requests).toHaveLength(2);
-  expect(seen.requests[1]).toMatchObject({ at: START + 40_000 });
+  // The batch goes on the next tick after the wait ends, which fake timers put 1 ms later.
+  expect(seen.requests[1].at - START).toBeGreaterThanOrEqual(40_000);
+  expect(seen.requests[1].at - START).toBeLessThanOrEqual(40_001);
   expect(seen.requests[1].calls.sort()).toEqual([...QUERIES].sort());
   expect(client.retryingAt).toBeNull();
   expect(client.current('q:7', {})).toMatchObject({ loaded: true, error: null, value: { path: 'q:7' } });
@@ -118,7 +120,9 @@ test('a refusal again after the wait waits again, as long as the server now says
   client.subscribe('q:0', {}, () => {});
   await vi.advanceTimersByTimeAsync(10_010);
   expect(seen.requests).toHaveLength(2);
-  expect(client.retryingAt).toBe(START + 10_000 + 25_000);
+  // The new wait counts from the second refusal, sent on the tick after the first wait ended.
+  expect(seen.requests[1].at - START).toBeLessThanOrEqual(10_001);
+  expect(client.retryingAt).toBe(seen.requests[1].at + 25_000);
   await vi.advanceTimersByTimeAsync(24_900);
   expect(seen.requests).toHaveLength(2);
   await vi.advanceTimersByTimeAsync(200);
