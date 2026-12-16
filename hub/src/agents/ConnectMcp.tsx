@@ -13,6 +13,7 @@ import { List, ListRow } from '@/components/ui/list-row';
 import { ListSkeleton, Skeleton } from '@/components/ui/skeleton';
 import { AgentGlyph } from '@/components/texture/AgentGlyph';
 import { Hint } from '@/components/Hint';
+import { Toolbar } from '@/components/ui/toolbar';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
@@ -618,21 +619,22 @@ export function McpConnectionsPage() {
       <PageHeader
         trail={[{ label: 'Connections' }]}
         actions={
-          <>
-            <CopyServerUrl />
-            <Hint label={mobile ? 'Connect a client' : undefined}>
-              <Button
-                variant="ghost"
-                size={mobile ? 'icon-sm' : 'sm'}
-                aria-label={mobile ? 'Connect a client' : undefined}
-                aria-haspopup="dialog"
-                onClick={() => setConnecting(true)}
-              >
+          mobile ? (
+            // A phone shows no Hints: the one action stays an icon, as everywhere, and copying the address is named
+            // in the "⋯" menu rather than a second bare icon.
+            <Toolbar
+              action={{ label: 'Connect a client', icon: Plug, onClick: () => setConnecting(true) }}
+              more={[{ id: 'copy', label: 'Copy server URL', icon: Copy, onSelect: () => void copyServerUrl() }]}
+            />
+          ) : (
+            <>
+              <CopyServerUrl />
+              <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => setConnecting(true)}>
                 <Plug aria-hidden />
-                {!mobile && 'Connect a client'}
+                Connect a client
               </Button>
-            </Hint>
-          </>
+            </>
+          )
         }
       />
       <PageBody width="list">
@@ -714,13 +716,14 @@ function ServerUrl() {
 }
 
 /** Copies the server URL. In the header it is labelled; beside the address it is an icon with a Hint. */
+async function copyServerUrl() {
+  if (await copyText(serverUrl())) toast.success('Server URL copied');
+}
+
 function CopyServerUrl({ icon }: { icon?: boolean }) {
-  const copy = async () => {
-    if (await copyText(serverUrl())) toast.success('Server URL copied');
-  };
   return (
     <Hint label={icon ? 'Copy server URL' : serverUrl()}>
-      <Button variant="ghost" size={icon ? 'icon-sm' : 'sm'} aria-label="Copy server URL" onClick={() => void copy()}>
+      <Button variant="ghost" size={icon ? 'icon-sm' : 'sm'} aria-label="Copy server URL" onClick={() => void copyServerUrl()}>
         <Copy />
         {!icon && <span className="max-md:sr-only">Copy server URL</span>}
       </Button>

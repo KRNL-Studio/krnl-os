@@ -24,6 +24,20 @@
   .agents-page [data-slot='list-row'] > div:not(:has(> [data-slot='row-menu'], > [data-slot='row-persistent']))::after {
     width: 32px;
   }
+  /* A question waiting on you is read whole on a phone: it may take two lines, and its row grows from 60 px to hold
+     them, rather than cutting the question off mid-word. */
+  .agents-page [data-slot='list-row'][data-waiting] {
+    height: auto;
+    min-height: 60px;
+    padding-block: 8px;
+  }
+  .agents-page [data-slot='list-row'][data-waiting] [data-slot='row-title'] > span:first-child > span:first-child {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
 }
 
 @media (hover: hover) {

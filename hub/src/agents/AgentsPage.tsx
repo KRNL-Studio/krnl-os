@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { Link, useSearchParams } from 'react-router';
+import { Link, useNavigate, useSearchParams } from 'react-router';
 import { History, Laptop, Play, Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -10,6 +10,7 @@ import { Empty } from '@/components/ui/empty';
 import { List, ListGroup, ListRow } from '@/components/ui/list-row';
 import { ListSkeleton } from '@/components/ui/skeleton';
 import { Hint } from '@/components/Hint';
+import { Toolbar } from '@/components/ui/toolbar';
 import { PageBody, PageHeader, PageSection } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { Avatar } from '@/shell/Avatar';
@@ -22,6 +23,7 @@ import { useOpenItem } from '@/inbox/model';
 import { shortAgo as inboxAgo, type Item } from '@/inbox/actions';
 import { askAgainFor, useSkippedAgents } from '@/chat/confirmAgents';
 import { foldIdle } from '../../shared/agents';
+import { phoneMore } from './headerMenu';
 import { SummonDialog } from './SummonDialog';
 import { ConnectDevice } from './ConnectDevice';
 import { LocalRunner } from './LocalRunner';
@@ -30,7 +32,7 @@ import { HeldRuns } from './DeviceRunLimits';
 import { AgentRow, ArchivedRow, NotAskedRow, SessionRow } from './AgentRows';
 import { RunDetails, RunRow, RunsBar } from './RunRows';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
-import { isLive, LEAD, runSections, whyNoRun, type Member } from './model';
+import { isLive, LEAD, questionText, runSections, waitingQuestions, whyNoRun, type Member } from './model';
 
 /** How many finished runs show before "Show all". */
 const RECENT_SHOWN = 10;
@@ -56,6 +58,7 @@ export function AgentsPage() {
   const restore = useMutation(api.agents.restoreAgent);
   const skipped = useSkippedAgents();
   const openItem = useOpenItem();
+  const navigate = useNavigate();
   const [summon, setSummon] = useState<Id<'members'> | null | 'pick'>(null);
   const [connect, setConnect] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -71,10 +74,12 @@ export function AgentsPage() {
   useEscapeClears(checked.size > 0, clear);
   const now = refreshAt * 60_000;
   const agents = useMemo(() => (members ?? []).filter((m) => isAgent(m.member)), [members]);
+  // Everyone's name, so a question loses the "@name" it was put to.
+  const names = useMemo(() => (members ?? []).map((m) => m.member.name), [members]);
   const { active, idle } = useMemo(() => foldIdle(agents, now), [agents, now]);
   const sections = useMemo(() => runSections(runs ?? []), [runs]);
   const liveIds = useMemo(() => [...sections.running, ...sections.queue].map((r) => r.run._id as string), [sections]);
-  const waiting = useMemo(() => (inbox ?? []).filter((i) => i.n.kind === 'question'), [inbox]);
+  const waiting = useMemo(() => waitingQuestions(inbox ?? []), [inbox]);
   const notAsked = agents.filter((m) => skipped.has(m.member._id));
   const runBlocked = whyNoRun(agents, availability, now);
   const loading = members === undefined || runs === undefined;
@@ -134,19 +139,12 @@ export function AgentsPage() {
 
   // History (your own Claude Code, Codex and chat-export sessions) lives here rather than in the sidebar (spec 4.2).
   const history = (
-    <Hint label={mobile ? 'History' : undefined}>
-      <Button
-        variant="ghost"
-        size={mobile ? 'icon-sm' : 'sm'}
-        aria-label={mobile ? 'History' : undefined}
-        render={<Link to={`/w/${w.workspace._id}/history`} />}
-      >
-        <History aria-hidden />
-        {!mobile && 'History'}
-      </Button>
-    </Hint>
+    <Button variant="ghost" size="sm" render={<Link to={`/w/${w.workspace._id}/history`} />}>
+      <History aria-hidden />
+      History
+    </Button>
   );
-  const actions = (
+  const desktop = (
     <>
       {history}
       {admin && (
@@ -175,23 +173,38 @@ export function AgentsPage() {
               <Plus />
             </Button>
           </Hint>
-          <Hint label={runBlocked ?? (mobile ? 'Start a run' : undefined)}>
+          <Hint label={runBlocked ?? undefined}>
             <Button
               variant="ghost"
-              size={mobile ? 'icon-sm' : 'sm'}
+              size="sm"
               aria-label="Start a run"
               aria-haspopup="dialog"
               onClick={() => setSummon('pick')}
               disabled={runBlocked !== null}
             >
               <Play />
-              {!mobile && 'Start a run'}
+              Start a run
             </Button>
           </Hint>
         </>
       )}
     </>
   );
+  // A phone shows no Hints, so four bare icons were guesswork (spec 3.5, 3.12): the one creation action stays an
+  // icon, as everywhere, and the rest are named in the "⋯" menu. With nothing else to offer, History keeps its word.
+  const more = phoneMore({
+    run: canUse ? { onSelect: () => setSummon('pick'), blocked: runBlocked } : undefined,
+    connect: admin ? () => setConnect(true) : undefined,
+    history: `/w/${w.workspace._id}/history`,
+    navigate,
+  });
+  const phone =
+    canUse || more.length > 1 ? (
+      <Toolbar action={canUse ? { label: 'New agent', icon: Plus, onClick: () => setCreating(true) } : undefined} more={more} />
+    ) : (
+      history
+    );
+  const actions = mobile ? phone : desktop;
 
   return (
     <>
@@ -211,7 +224,7 @@ export function AgentsPage() {
               <PageSection title="Waiting on you" count={waiting.length} empty={!waiting.length}>
                 <List aria-label="Waiting on you" density="two-line" columns={LEAD} trailingColumns={['64px']}>
                   {waiting.map((i) => (
-                    <WaitingRow key={i.n._id} item={i} onAnswer={() => openItem(i)} />
+                    <WaitingRow key={i.n._id} item={i} names={names} onAnswer={() => openItem(i)} />
                   ))}
                 </List>
               </PageSection>
@@ -324,19 +337,24 @@ export function AgentsPage() {
   );
 }
 
-/** A question an agent asked you (spec 2.4): the orange dot in the gutter, and Answer on the hovered or current row. */
-function WaitingRow({ item, onAnswer }: { item: Item; onAnswer: () => void }) {
-  const { n } = item;
+/**
+ * A question an agent asked you (spec 2.4): the orange dot in the gutter, and Answer on the hovered or current row.
+ * It leads with the question itself; who asked and in which project are the second line. On a phone the question
+ * may take two lines (agents.css), so it is read whole rather than cut.
+ */
+function WaitingRow({ item, names, onAnswer }: { item: Item; names: string[]; onAnswer: () => void }) {
+  const w = useWorkspace();
   const who = item.actor?.name ?? item.source.name;
+  const project = item.projectId ? w.projects.find((p) => p.project._id === item.projectId)?.project.name : undefined;
   return (
     <ListRow
-      title={n.title}
+      title={questionText(item, names)}
       titleWeight={500}
-      secondary={n.preview || who}
+      secondary={project ? `${who} · ${project}` : who}
       lead={[<Avatar key="a" name={who} agent={item.actor?.kind === 'agent'} size="md" />]}
       trailing={[
         <span key="t" className="whitespace-nowrap">
-          {inboxAgo(n._creationTime)}
+          {inboxAgo(item.n._creationTime)}
         </span>,
       ]}
       waiting

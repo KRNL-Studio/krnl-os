@@ -130,3 +130,32 @@ export function kitState(s: Device['status'], latest: string | null, now: number
             : null;
   return { needsUpdate, behind, updating, word };
 }
+
+type Waiting = { n: { kind: string; preview?: string | null; title: string }; older?: boolean };
+
+/**
+ * The questions that wait on you: open, not snoozed (the inbox list leaves those out) and not moved to Older, as
+ * the server's waitingCount counts them for the orange Inbox count. A question that has gone quiet for a week sits
+ * under Older in the Inbox and no longer waits.
+ */
+export const waitingQuestions = <T extends Waiting>(items: T[]): T[] => items.filter((i) => i.n.kind === 'question' && !i.older);
+
+/**
+ * What an agent asked, in its own words. A question's preview is the message as written, so it opens with whoever it
+ * was put to ("@Verify Owner Which venue?"): those leading names go, longest first so a name with a space in it is
+ * taken whole. Names later in the question stay. With no words left, the notice's own title stands in.
+ */
+export function questionText(item: Waiting, names: string[]): string {
+  const known = [...new Set(names)].filter(Boolean).sort((a, b) => b.length - a.length);
+  let text = (item.n.preview ?? '').trim();
+  for (let again = true; again; ) {
+    again = false;
+    for (const name of known)
+      if (text.toLowerCase().startsWith(`@${name.toLowerCase()}`) && !/[\p{L}\p{N}]/u.test(text.charAt(name.length + 1))) {
+        text = text.slice(name.length + 1).replace(/^[\s,:;]+/, '');
+        again = true;
+        break;
+      }
+  }
+  return text || item.n.title;
+}
