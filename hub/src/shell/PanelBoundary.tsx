@@ -122,9 +122,15 @@ class Boundary extends Component<Props, State> {
           <p className="text-sm text-muted-foreground">This {this.props.label} could not load</p>
           {code && <p className="mt-1 font-mono text-xs text-subtle-foreground">{code}</p>}
           <div className="mt-4 flex flex-wrap items-center justify-center gap-1">
-            <Button variant="ghost" size="sm" onClick={this.retry}>
-              Try again
-            </Button>
+            {error instanceof SyntaxError ? (
+              <Button variant="ghost" size="sm" onClick={() => window.location.reload()}>
+                Reload
+              </Button>
+            ) : (
+              <Button variant="ghost" size="sm" onClick={this.retry}>
+                Try again
+              </Button>
+            )}
             <Button variant="ghost" size="sm" onClick={this.copy}>
               Copy details
             </Button>

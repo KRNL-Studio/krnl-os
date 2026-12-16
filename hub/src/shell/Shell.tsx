@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState, type ComponentType } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router';
 import { useAuth } from '@/auth';
@@ -99,7 +99,12 @@ import { OfflineBar, useOnline } from './OfflineBar';
 import { NotAnsweringBar } from './NotAnsweringBar';
 import { routeTrail } from './routeTrail';
 
-const KnowledgeWebMcp = lazy(() => import('@/knowledge/KnowledgeWebMcp').then((m) => ({ default: m.KnowledgeWebMcp })));
+// The background tools are optional. A missing file must leave the open editor in place.
+const KnowledgeWebMcp = lazy<ComponentType>(() =>
+  import('@/knowledge/KnowledgeWebMcp')
+    .then((m) => ({ default: m.KnowledgeWebMcp }))
+    .catch(() => ({ default: () => null })),
+);
 
 export function Shell() {
   const { workspaceId } = useParams();

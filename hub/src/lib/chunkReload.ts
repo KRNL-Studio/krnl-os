@@ -41,8 +41,15 @@ export function reloadForUpdate(onRefused?: () => void): (() => void) | undefine
   }
   waiting = { path, cancel };
 
+  function waitUntilVisible() {
+    if (document.visibilityState !== 'hidden') return false;
+    document.addEventListener('visibilitychange', () => void check(1_000), { once: true, signal });
+    return true;
+  }
+
   async function check(pause: number) {
     if (signal.aborted || window.location.pathname !== path) return cancel();
+    if (waitUntilVisible()) return;
     let answered = false;
     if (!offline()) {
       try {
@@ -53,12 +60,20 @@ export function reloadForUpdate(onRefused?: () => void): (() => void) | undefine
       }
     }
     if (signal.aborted || window.location.pathname !== path) return cancel();
+    if (waitUntilVisible()) return;
     if (!answered || offline()) {
       timer = setTimeout(() => void check(Math.min(pause * 2, 10_000)), pause);
       return;
     }
 
     cancel();
+    // A dialog may live outside the failed panel. Leave the choice with the person editing it.
+    if (
+      document.querySelector('dialog[open], [role="dialog"], [role="alertdialog"]') ||
+      document.activeElement?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')
+    ) {
+      return onRefused?.();
+    }
     try {
       // Without this stamp a missing file can send the tab into a reload loop.
       const stamp = String(Date.now());

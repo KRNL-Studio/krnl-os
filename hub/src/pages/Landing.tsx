@@ -1,5 +1,6 @@
 import { Component, lazy, useEffect, useState } from 'react';
 import { ArrowRight, History, KeyRound, ShieldCheck, Smartphone, Terminal as TerminalIcon, Users, Zap } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { ChunkFailure } from '@/shell/ChunkFailure';
 import { Logo } from '@/shell/Logo';
 import { LegalLinks } from '@/shell/LegalLinks';
@@ -11,8 +12,16 @@ import { Pricing, PricingNavLink } from './landing/Pricing';
 import './landing/landing.css';
 
 // The two big interactive demos load when they are about to scroll into view.
-const Rooms = lazy(() => import('./landing/Rooms').then((m) => ({ default: m.Rooms })));
-const Terminal = lazy(() => import('./landing/Terminal').then((m) => ({ default: m.Terminal })));
+const Rooms = lazy(() =>
+  import('./landing/Rooms')
+    .then((m) => ({ default: m.Rooms }))
+    .catch(() => ({ default: ChunkFailure })),
+);
+const Terminal = lazy(() =>
+  import('./landing/Terminal')
+    .then((m) => ({ default: m.Terminal }))
+    .catch(() => ({ default: ChunkFailure })),
+);
 
 class DemoBoundary extends Component<{ children: React.ReactNode }> {
   state = { failed: false };
@@ -22,7 +31,15 @@ class DemoBoundary extends Component<{ children: React.ReactNode }> {
   }
 
   render() {
-    return this.state.failed ? <ChunkFailure /> : this.props.children;
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div role="alert" className="py-12 text-center">
+        <p>This demo stopped working</p>
+        <Button variant="ghost" size="sm" onClick={() => this.setState({ failed: false })}>
+          Try again
+        </Button>
+      </div>
+    );
   }
 }
 

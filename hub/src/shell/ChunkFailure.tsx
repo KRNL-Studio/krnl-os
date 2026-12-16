@@ -4,12 +4,14 @@ import { offline, reloadForUpdate } from '@/lib/chunkReload';
 import { useOnline } from './OfflineBar';
 import { chunkLine } from './chunkLine';
 
-/** Also used before the app has loaded, so it needs no router or backend provider. */
+/** The landing demos also use this outside the router and backend provider. */
 export function ChunkFailure({ answering = true, fullPage = false }: { answering?: boolean; fullPage?: boolean }) {
   const online = useOnline();
   const [away] = useState(offline);
   const [reloading, setReloading] = useState(true);
-  useLayoutEffect(() => reloadForUpdate(() => setReloading(false)), []);
+  useLayoutEffect(() => {
+    if (answering && reloading) return reloadForUpdate(() => setReloading(false));
+  }, [answering, reloading]);
   const line = chunkLine(reloading, online, answering, away);
   return (
     <div

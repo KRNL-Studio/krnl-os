@@ -71,7 +71,7 @@ export default async ({ page, url, state, shot }) => {
   check('Manual reload', 0, 1);
   await page.evaluate(() => sessionStorage.removeItem('atlas.chunkReload'));
 
-  // Fail just the first stylesheet. Vite remembers its link even after the 404.
+  // A transient CSS failure should need a fresh request on opening, without a page reload.
   await page.route(/\/assets\/AgentsPage-[^/]+\.css$/, missing, { times: 1 });
   const agents = page.getByRole('link', { name: 'Agents', exact: true });
   await page.evaluate(() => {
@@ -82,13 +82,15 @@ export default async ({ page, url, state, shot }) => {
   await agents.hover();
   assert.match(await page.evaluate(() => window.cssFailure), /Unable to preload CSS/);
   check('Agents hover', 0, 0);
+  const retry = page.waitForResponse((r) => r.url().includes('/AgentsPage-') && r.url().endsWith('.css') && r.ok());
   await agents.click();
+  await retry;
   const empty = page.getByText('No devices connected', { exact: true });
   await empty.or(page.locator('.agents-page section')).first().waitFor();
   const rules = await page.evaluate(() => [...document.styleSheets].find((s) => s.href?.includes('AgentsPage-'))?.cssRules.length);
   console.log('Agents stylesheet rules', rules);
   assert.ok(rules > 0);
-  check('Agents opened', 1, 1);
+  check('Agents opened', 0, 0);
   await shot('agents-styled');
 
   // A returning browser warms Shell while signing in, even on a public page that never opens it.

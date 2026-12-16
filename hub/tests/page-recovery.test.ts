@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes, useNavigate, type NavigateFunction } from 
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { PanelBoundary } from '../src/shell/PanelBoundary';
 import { ErrorBoundary } from '../src/ErrorBoundary';
+import { ChunkFailure } from '../src/shell/ChunkFailure';
 
 vi.mock('../src/backend/react', () => ({
   useConvex: () => ({}),
@@ -170,4 +171,70 @@ test('a cached offline failure and a failure above the router give no evidence o
   expect(host.textContent).toContain('This page could not load');
   expect(button()?.textContent).toBe('Reload');
   expect(head).not.toHaveBeenCalled();
+});
+
+test('a tab hidden during the probe waits and asks again when shown', async () => {
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  const answer = Promise.withResolvers<Response>();
+  head.mockReturnValueOnce(answer.promise);
+  await openMine();
+  visibility.mockReturnValue('hidden');
+  answer.resolve(new Response());
+  await advance(30_000);
+  expect(reload).not.toHaveBeenCalled();
+  expect(head).toHaveBeenCalledOnce();
+  expect(sessionStorage.getItem(key)).toBeNull();
+  visibility.mockReturnValue('visible');
+  await act(async () => void document.dispatchEvent(new Event('visibilitychange')));
+  expect(head).toHaveBeenCalledTimes(2);
+  expect(reload).toHaveBeenCalledOnce();
+});
+
+test('a static host answering during a home outage cannot reload the page', async () => {
+  const answer = Promise.withResolvers<Response>();
+  head.mockReturnValueOnce(answer.promise);
+  await act(() => root.render(h(ChunkFailure, { answering: true })));
+  await act(() => root.render(h(ChunkFailure, { answering: false })));
+  answer.resolve(new Response());
+  await advance(10_000);
+  expect(reload).not.toHaveBeenCalled();
+  expect(sessionStorage.getItem(key)).toBeNull();
+  await act(async () => root.render(h(ChunkFailure, { answering: true })));
+  expect(head).toHaveBeenCalledTimes(2);
+  expect(reload).toHaveBeenCalledOnce();
+});
+
+test.each(['dialog', 'input', 'textarea', 'contenteditable'])('an open or focused %s makes reload a manual choice', async (kind) => {
+  const answer = Promise.withResolvers<Response>();
+  head.mockReturnValueOnce(answer.promise);
+  await openMine();
+  const editor = document.createElement(kind === 'dialog' || kind === 'contenteditable' ? 'div' : kind);
+  document.body.append(editor);
+  try {
+    if (kind === 'dialog') editor.setAttribute('role', 'dialog');
+    else {
+      if (kind === 'contenteditable') editor.contentEditable = 'true';
+      editor.tabIndex = 0;
+      editor.focus();
+    }
+    answer.resolve(new Response());
+    await advance(1000);
+    editor.remove();
+    await advance(60_000);
+    expect(reload).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(key)).toBeNull();
+    expect(button()?.textContent).toBe('Reload');
+    button()!.click();
+    expect(reload).toHaveBeenCalledOnce();
+  } finally {
+    editor.remove();
+  }
+});
+
+test('a malformed module offers Reload instead of retrying the same cached syntax error', async () => {
+  const Broken = lazy(() => Promise.reject(new SyntaxError('Unexpected token')));
+  await act(async () => root.render(h(MemoryRouter, null, h(PanelBoundary, { label: 'page' }, h(Broken)))));
+  expect(button()?.textContent).toBe('Reload');
+  button()!.click();
+  expect(reload).toHaveBeenCalledOnce();
 });

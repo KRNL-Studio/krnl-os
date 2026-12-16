@@ -21,19 +21,28 @@ const inPreview = (path: string) =>
 
 function imports(path: string, text: string) {
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest);
-  return source.statements.flatMap((node) => {
-    if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier)) return [];
-    const clause = node.importClause;
-    if (clause?.isTypeOnly) return [];
-    const spec = node.moduleSpecifier.text;
-    const bindings = clause?.namedBindings;
-    const names =
-      bindings && ts.isNamedImports(bindings)
-        ? bindings.elements.filter((e) => !e.isTypeOnly).map((e) => (e.propertyName ?? e.name).text)
-        : ['*'];
-    if (clause?.name) names.push('default');
-    return names.map((name) => ({ path, spec, name }));
-  });
+  const found: { path: string; spec: string; name: string; indirect?: boolean }[] = [];
+  function visit(node: ts.Node) {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      const { moduleSpecifier } = node;
+      if (!moduleSpecifier || !ts.isStringLiteral(moduleSpecifier)) return;
+      const spec = moduleSpecifier.text;
+      const indirect = ts.isExportDeclaration(node);
+      const clause = indirect ? node : node.importClause;
+      if (clause?.isTypeOnly) return;
+      const bindings = indirect ? node.exportClause : node.importClause?.namedBindings;
+      if (!indirect && node.importClause?.name) found.push({ path, spec, name: 'default' });
+      if (bindings && (ts.isNamedImports(bindings) || ts.isNamedExports(bindings))) {
+        for (const el of bindings.elements) {
+          if (!el.isTypeOnly) found.push({ path, spec, name: (el.propertyName ?? el.name).text, indirect });
+        }
+      } else if (bindings || indirect || !clause) found.push({ path, spec, name: '*' });
+    } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword && ts.isStringLiteralLike(node.arguments[0])) {
+      found.push({ path, spec: node.arguments[0].text, name: '*' });
+    } else ts.forEachChild(node, visit);
+  }
+  visit(source);
+  return found;
 }
 
 const used = files(join(root, 'src'))
@@ -49,12 +58,12 @@ test('every value the app takes from convex/react is in the preview stand-in', (
   expect(used.filter(({ spec, name }) => spec === 'convex/react' && !exported.has(name))).toEqual([]);
 });
 
-function bypassesPreview({ path, spec, name }: { path: string; spec: string; name: string }) {
+function bypassesPreview({ path, spec, name, indirect }: ReturnType<typeof imports>[number]) {
   if (!spec.startsWith('.') && !spec.startsWith('@/')) return false;
   const target = spec.startsWith('@/') ? posix.join('src', spec.slice(2)) : posix.join(posix.dirname(path), spec);
   if (target.replace(/\.[jt]sx?$/, '') !== 'src/backend/react') return false;
   // Only the desktop home's provider needs the real client.
-  return path !== 'src/homes/HomesRoot.tsx' || name !== 'ConvexProviderWithAuth';
+  return indirect || path !== 'src/homes/HomesRoot.tsx' || name !== 'ConvexProviderWithAuth';
 }
 
 test('the app reaches the backend hooks through convex/react, so the preview can swap them', () => {
@@ -72,4 +81,16 @@ test('the guard follows relative and aliased imports and exempts only the deskto
     expect(imports('src/pages/Page.tsx', text).filter(bypassesPreview)).toHaveLength(2);
   }
   expect(['src/foo.test.ts', 'src/foo.test.tsx', 'src/__tests__/hooks.ts'].filter(inPreview)).toEqual([]);
+});
+
+test('the guard finds re-exports and literal imports inside functions', () => {
+  const text = `
+    export { useQuery as read } from '../backend/react.js';
+    export const hooks = () => import('../backend/./react');
+    export type { Client } from '../backend/react';
+  `;
+  expect(imports('src/pages/Page.tsx', text).filter(bypassesPreview).map((i) => i.spec)).toEqual([
+    '../backend/react.js',
+    '../backend/./react',
+  ]);
 });

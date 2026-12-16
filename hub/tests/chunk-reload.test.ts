@@ -11,6 +11,7 @@ function page() {
     setItem: (k: string, v: string) => void stored.set(k, v),
   });
   vi.stubGlobal('document', {
+    querySelector: () => null,
     getElementById: () => null,
     createElement: () => ({ setAttribute() {}, style: {} }),
     body: { appendChild: () => void state.overlays++ },

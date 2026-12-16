@@ -1,14 +1,9 @@
 import { lazy, type ComponentType } from 'react';
 
-/** Vite remembers a stylesheet it tried to preload, even if the request failed. Keep the original
- *  promise so opening the page still throws that error. Only the speculative caller ignores it. */
+// Let the browser share successful imports. A failed prefetch must never become the page's result.
 function page<Props extends object>(load: () => Promise<ComponentType<Props>>) {
-  let pending: Promise<{ default: ComponentType<Props> }> | undefined;
-  const open = () => (pending ??= load().then((component) => ({ default: component })));
-  function prefetch() {
-    if (!pending) void open().catch(() => {});
-  }
-  return Object.assign(lazy(open), { prefetch });
+  const component = lazy(() => load().then((value) => ({ default: value })));
+  return Object.assign(component, { prefetch: () => void load().catch(() => {}) });
 }
 
 export const Shell = page(() => import('@/shell/Shell').then((m) => m.Shell));
