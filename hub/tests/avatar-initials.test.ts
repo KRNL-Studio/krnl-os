@@ -3,7 +3,8 @@
 import { act, createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, test, vi } from 'vitest';
-import { Avatar, initialsOf } from '../src/shell/Avatar';
+import { Avatar } from '../src/shell/Avatar';
+import { initialsOf } from '../src/shell/initials';
 
 test('two initials from sm up, one at xs', () => {
   expect(initialsOf('Maya Wong', 'lg')).toBe('MW');

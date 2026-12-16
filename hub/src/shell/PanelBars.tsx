@@ -28,8 +28,10 @@ export function PanelBarsEnd() {
       for (const el of bars) if (!watched.has(el)) sized?.observe(el);
       watched.clear();
       for (const el of bars) watched.add(el);
-      // The panel is the marker's offset parent (it is positioned), so this is the height of everything above it.
-      const top = Math.max(0, Math.round(end.offsetTop));
+      // The height of everything above the marker, from the panel's own top whether it is scrolled or not. Read to the
+      // fraction (offsetTop is a whole number) and rounded up: a bar 32.4 px tall rounded down left the page a
+      // fraction too tall for the panel, and a second scroll bar showed.
+      const top = Math.max(0, Math.ceil(end.getBoundingClientRect().top - panel.getBoundingClientRect().top - panel.clientTop + panel.scrollTop));
       if (top) panel.style.setProperty(PANEL_BARS, `${top}px`);
       else panel.style.removeProperty(PANEL_BARS);
     };

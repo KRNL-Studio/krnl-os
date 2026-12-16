@@ -16,16 +16,18 @@ describe('the marker after the bars', () => {
   let host: HTMLElement;
   let root: ReturnType<typeof createRoot>;
   let online = true;
+  let barHeight = 32;
 
   beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     online = true;
     vi.spyOn(navigator, 'onLine', 'get').mockImplementation(() => online);
-    // happy-dom lays nothing out: each element before the marker is a 32 px bar.
-    vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (this: HTMLElement) {
+    // happy-dom lays nothing out: each element before the marker is a bar `barHeight` px tall.
+    barHeight = 32;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       let top = 0;
-      for (let el = this.previousElementSibling; el; el = el.previousElementSibling) top += 32;
-      return top;
+      if (this !== host) for (let el = this.previousElementSibling; el; el = el.previousElementSibling) top += barHeight;
+      return DOMRect.fromRect({ x: 0, y: top, width: 100, height: 0 });
     });
     host = document.createElement('main');
     host.setAttribute('data-slot', 'sidebar-inset');
@@ -56,6 +58,14 @@ describe('the marker after the bars', () => {
     online = true;
     await act(async () => void window.dispatchEvent(new Event('online')));
     await vi.waitFor(() => expect(bars()).toBe(''));
+  });
+
+  test('rounds a bar of a fractional height up, so the page is never a fraction too tall', async () => {
+    // Rounded down, a 32.4 px bar left the page 0.4 px taller than the room under it, and a second scroll bar showed.
+    barHeight = 32.4;
+    online = false;
+    await act(async () => root.render(page()));
+    await vi.waitFor(() => expect(bars()).toBe('33px'));
   });
 
   test('counts a second bar too, and clears the panel when it goes', async () => {
