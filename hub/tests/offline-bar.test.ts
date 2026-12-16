@@ -1,0 +1,55 @@
+// @vitest-environment happy-dom
+// The offline bar (docs/design/kernel-ui-spec.md 3.18) says what is true where the data lives. A hosted workspace's
+// changes wait for the network; the desktop app's Local home keeps its data on this computer, so "Changes will sync
+// when you reconnect" was wrong there.
+import { act, createElement as h } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { HomesContext } from '../src/homes/context';
+import { OfflineBar, offlineLine } from '../src/shell/OfflineBar';
+
+let host: HTMLDivElement;
+let root: ReturnType<typeof createRoot>;
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function bar(where: 'local' | 'remote' | 'browser', online = false) {
+  vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(online);
+  if (where !== 'browser') vi.stubGlobal('__KRNL_LOCAL__', { token: 't', platform: 'linux' });
+  const home = { home: { id: where === 'local' ? 'local' : 'vps-1', hostType: where === 'local' ? 'local' : 'vps', name: 'Home' } };
+  await act(async () => root.render(h(HomesContext.Provider, { value: home as never }, h(OfflineBar))));
+  return host.querySelector('[data-slot="offline-bar"]')?.textContent ?? null;
+}
+
+describe('the offline bar', () => {
+  test('in the Local home of the desktop app it says the work is kept on this computer', async () => {
+    expect(await bar('local')).toBe('You are offline. Your work here is saved on this computer.');
+  });
+
+  test('in a hosted workspace it says changes sync on reconnecting', async () => {
+    expect(await bar('browser')).toBe('You are offline. Changes will sync when you reconnect.');
+    // A remote home opened in the desktop window is hosted too: its data is on the server.
+    expect(await bar('remote')).toBe('You are offline. Changes will sync when you reconnect.');
+  });
+
+  test('shows nothing while online', async () => {
+    expect(await bar('local', true)).toBeNull();
+  });
+
+  test('never promises a sync for local data', () => {
+    expect(offlineLine('local')).not.toMatch(/sync|reconnect/i);
+    expect(offlineLine('hosted')).toMatch(/sync when you reconnect/);
+  });
+});

@@ -655,7 +655,8 @@ text-1, optional 16 px icon (success text-2 check, error `--danger-fg`), one opt
 - **Error panel** (`PanelBoundary`): header stays; line "This page could not load", a 12 mono text-3 line with
   the short code if any, ghost "Try again" and "Copy details". Raw "Server Error" never shows. Offline: "You
   are offline. Changes will sync when you reconnect." as a 32 px bar at the top of the panel, text-2 on
-  `--raised`.
+  `--raised`. In the desktop app's Local home the data is on this computer, so the bar says "You are offline.
+  Your work here is saved on this computer." instead.
 
 ---
 
