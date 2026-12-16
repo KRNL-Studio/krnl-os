@@ -5,6 +5,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { messageKind } from './schema';
 import { access, assertCanAt, atLeast, fail, foldersOf, isAdmin, lets, memberOf, NONE, permsAt, permsFor, requireMember, seesOwn, widens } from './lib/access';
+import { directoryOf } from './lib/directory';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { onAgentAddressed, RUN_REFUSAL_ACK } from './lib/agentHooks';
@@ -148,13 +149,14 @@ async function hears(ctx: QueryCtx, folders: Folders, m: Doc<'members'>, channel
   return m.kind !== 'agent' || (await lets(ctx, folders, channel.folderId, m));
 }
 
-/** Who a body mentions: members of this workspace who are still in it. Of those, `hear` can see the
- *  channel and are told; `notTold` cannot, and are reported to the sender instead. */
+/** Who a body mentions: members of this workspace who are still in it and whom the sender's directory shows. Of
+ *  those, `hear` can see the channel and are told; `notTold` cannot, and are reported to the sender instead. */
 /** The handle after an agent's mention, `<@id>#7f3a`: the UI shows it as @claude-code@rog#7f3a. */
 const sessionHandle = (body: string, id: Id<'members'>) => body.match(new RegExp(`<@${id}>#([a-z0-9]{4,40})\\b`))?.[1];
 
 async function mentionsIn(ctx: MutationCtx, me: Doc<'members'>, channel: Doc<'channels'>, body: string) {
   const folders = await foldersOf(ctx, me.workspaceId);
+  const directory = await directoryOf(ctx, me);
   const out = {
     mentions: [] as Id<'members'>[],
     names: new Map<string, string>(),
@@ -167,6 +169,8 @@ async function mentionsIn(ctx: MutationCtx, me: Doc<'members'>, channel: Doc<'ch
     const id = ctx.db.normalizeId('members', raw);
     const m = id ? await ctx.db.get('members', id) : null;
     if (!m || m.workspaceId !== me.workspaceId || m.removed) continue;
+    // Someone hidden from a guest stays an id in the text, named to no one.
+    if (directory && !(await directory(m))) continue;
     out.mentions.push(m._id);
     out.names.set(m._id, m.name);
     const handle = m.kind === 'agent' ? sessionHandle(body, m._id) : undefined;

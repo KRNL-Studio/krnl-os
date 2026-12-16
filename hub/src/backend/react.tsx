@@ -174,6 +174,15 @@ function usePaginatedQueryImpl(ref: any, args: any, options: { initialNumItems: 
   return { results, status, isLoading: status === 'LoadingFirstPage' || status === 'LoadingMore', loadMore };
 }
 
+/** Whether the open home answers (`ConvexReactClient.isAnswering`), and a way to try it again at once. */
+export function useHomeAnswering(): { answering: boolean; retry: () => void } {
+  const client = useConvex();
+  const subscribe = useCallback((cb: () => void) => client.onAnswering(cb), [client]);
+  const answering = useSyncExternalStore(subscribe, () => client.isAnswering, () => true);
+  const retry = useCallback(() => client.retryNow(), [client]);
+  return { answering, retry };
+}
+
 export const useQuery = useQueryImpl as typeof Convex.useQuery;
 export const useMutation = useMutationImpl as unknown as typeof Convex.useMutation;
 export const useAction = useActionImpl as unknown as typeof Convex.useAction;

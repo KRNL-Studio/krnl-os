@@ -39,26 +39,27 @@ and adding one needs the coordinator's OK.
 
 - Work on a branch and open a PR. Never push to `main`, never force-push a branch someone
   else is using, and never commit `handoff/`.
-- Pull request CI runs on Boat (boat.dev) VMs, `runs-on: boat` (Ubuntu 24.04, 4 vCPU, 8 GB), in
-  `hub-ci.yml`, `krnl-ci.yml`, `krnl-smoke.yml`, `repo-policy.yml` and `side-by-side.yml`. Boat is
-  a paid third-party runner, billed per VM second to the owner's Boat plan or wallet. Rohit
-  approved it on 5 December 2026, when the self-hosted queue passed 60 runs.
-- The release workflows and the desktop smoke's keychain job stay on the self-hosted runners
-  (`[self-hosted, linux, x64, krnl-2204|2404|2604]`), which cost nothing.
-- A pull request from a fork must never reach Boat or a self-hosted runner. Every job on either
-  that a pull request can start carries
+- Pull request and scheduled CI runs on GitHub's standard hosted runners, free for a public
+  repository: `runs-on: ubuntu-24.04` (4 vCPU, 16 GB) in `hub-ci.yml`, `krnl-ci.yml`,
+  `krnl-smoke.yml`, `repo-policy.yml` and `side-by-side.yml`, and `macos-15` and `windows-2025` for
+  the Mac and Windows jobs, which run on every pull request and push to `main` they cover. Boat is
+  no longer used for CI.
+- The release workflows, the cloud image build and the desktop smoke's keychain job stay on the
+  self-hosted runners (`[self-hosted, linux, x64, krnl-2204|2404|2604]` and `krnl-mac`), which cost
+  nothing.
+- A pull request from a fork must never reach a self-hosted runner. Every self-hosted job that a
+  pull request can start carries
   `if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository`
   (or a condition the policy can show is false for a fork), and `check-runner-cost.py` fails
-  without it. A fork's pull request runs its own copy of the workflows and could drop that guard,
-  so the self-hosted runners also refuse one themselves (`.github/ci/runner/job-gate.sh`), and the
-  repository requires a maintainer's approval before a fork's workflows run. Boat has no gate of
-  its own, so never approve a fork's run that changes anything under `.github/`. A fork's pull request
-  gets `fork-pr.yml` on GitHub's runners instead. Only `cla.yml` may use
-  `pull_request_target` or `issue_comment`, and it must never check out the pull request's code.
+  without it. Since a fork's pull request runs its own copy of the workflows, the runners also
+  refuse one themselves (`.github/ci/runner/job-gate.sh`), and the repository requires approval
+  from all external contributors before a fork's workflows run (Settings → Actions). Read what a
+  fork changes under `.github/` before approving its run. A fork's pull request runs the hosted jobs
+  with no secrets and a read-only token. Only `cla.yml` may use `pull_request_target` or
+  `issue_comment`, and it must never check out the pull request's code.
 - `.github/ci/check-runner-cost.py` holds the runner allowlist. Ask before adding a runner, a
-  larger Boat size (`boat-large` and up), Boat in another workflow, dispatching a Mac or
-  Windows workflow, or adding the `mac windows` or `mac smoke` labels. Those runners bill by
-  the minute.
+  larger or paid runner size (any hosted label other than the standard ones above), a hosted
+  runner in a release workflow, or a schedule.
 - Don't delete or restart the parked sync branches (`kob-merge`, `kob-sync-s3`,
   `kob-sync-enroll`, `kob-verify-2`).
 

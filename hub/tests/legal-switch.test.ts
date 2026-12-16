@@ -16,6 +16,8 @@ vi.mock('../src/backend/react', () => {
   const ensure = async () => {};
   return {
     useConvex: () => backend,
+    // The not-answering bar on the loading screen: the home answers here.
+    useHomeAnswering: () => ({ answering: true, retry: () => {} }),
     useConvexAuth: () => ({ isAuthenticated: auth.signedIn, isLoading: false }),
     useMutation: () => ensure,
     // An account that has never accepted any Terms.

@@ -13,7 +13,6 @@ use super::args::js_number_json;
 use super::checklist::checklist_of;
 use crate::access::{folder_path, Access};
 use crate::functions::js::{js_len, js_slice, js_space, truthy};
-use crate::functions::people::mention_ids;
 use crate::functions::{now_ms, str_of};
 
 fn id(d: &Doc) -> &str {
@@ -137,11 +136,13 @@ pub fn template(v: Option<&Value>) -> String {
 /// A message as an agent reads it. `max` cuts its text. TS: agentApi.ts:683
 pub fn message_out(m: &Doc, look: &Lookups, max: Option<f64>) -> AppResult<Value> {
     let body = super::super::chat::message_body(m);
+    // Only the mentions the message was written with are named, as the chat shows them (messages.ts, namesFor).
     let mut names: Vec<(String, String)> = Vec::new();
-    for mid in mention_ids(body) {
-        let x = if is_id_of(&mid, Table::Members) { look.row(Table::Members, &mid)? } else { None };
+    let mentions = m.get("mentions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    for mid in mentions {
+        let x = if is_id_of(mid, Table::Members) { look.row(Table::Members, mid)? } else { None };
         if let Some(x) = x {
-            names.push((mid, str_of(&x, "name").to_owned()));
+            names.push((mid.to_owned(), str_of(&x, "name").to_owned()));
         }
     }
     let channel = look.row(Table::Channels, str_of(m, "channelId"))?;
