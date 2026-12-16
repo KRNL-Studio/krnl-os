@@ -1,4 +1,5 @@
 import { api } from '../../convex/_generated/api';
+import { isIdOf } from './ids';
 
 /** Start loading a heavy page's code before it is opened (on hover, focus or arrival at its list). */
 let docs = false;
@@ -53,7 +54,8 @@ export function prefetchData(client: unknown, path: string) {
   if (!prefetch) return;
   const ws = /^\/w\/([^/]+)/.exec(path)?.[1];
   if (!ws) return;
-  prefetch(api.workspaces.get, { workspaceId: ws });
+  // Only a workspace's id: both backends refuse any other with an error, and the Shell shows Not found without asking.
+  if (isIdOf(ws, 'workspaces')) prefetch(api.workspaces.get, { workspaceId: ws });
   const database = /\/databases\/([^/?#]+)/.exec(path)?.[1];
   if (database) prefetch(api.databases.open, { databaseId: database });
   const doc = /\/docs\/([^/?#]+)/.exec(path)?.[1];
