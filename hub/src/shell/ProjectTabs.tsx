@@ -1,4 +1,4 @@
-import { useContext } from 'react';
+import { useCallback, useContext, useLayoutEffect, useRef, useState } from 'react';
 import { Link, matchPath, useLocation } from 'react-router';
 import { cn } from '@/lib/utils';
 import { useHasAppPages } from '@/appPages/available';
@@ -57,8 +57,8 @@ export function useProjectTabs() {
 
 /**
  * The tabs in a project page's header, after the project's name: 13 px text-3, the current one text-1 with a 2 px
- * ink line on the header's foot. Orange stays for what waits on you. A phone keeps its back arrow and title, so the
- * tabs are not drawn below 768 px; the command menu still offers every page.
+ * ink line on the header's foot. Orange stays for what waits on you. Below 768 px they leave the header row for a row
+ * of their own under it (`PhoneProjectTabs`).
  */
 export function ProjectTabs({ tabs, current }: { tabs: ProjectTab[]; current: string }) {
   return (
@@ -67,30 +67,79 @@ export function ProjectTabs({ tabs, current }: { tabs: ProjectTab[]; current: st
       data-slot="project-tabs"
       className="ml-2 flex shrink-0 items-stretch self-stretch max-md:hidden"
     >
-      {tabs.map((t) => {
-        const on = t.key === current;
-        const warm = () => (prefetchFor[t.key] ?? prefetchRoute)(t.to);
-        return (
-          // A plain link: the tab is current by the route's kind (any channel is Chat), not by its exact address.
-          <Link
-            key={t.key}
-            to={t.to}
-            aria-current={on ? 'page' : undefined}
-            data-active={on ? '' : undefined}
-            onPointerEnter={warm}
-            onFocus={warm}
-            className={cn(
-              'relative flex items-center px-2.5 text-sm text-subtle-foreground transition-colors duration-(--dur-fast) hover:text-foreground hover:duration-0',
-              // The ring sits inside the tab: the header is only as tall as the tabs.
-              'focus-visible:rounded-md focus-visible:-outline-offset-2',
-              on &&
-                'font-medium text-foreground after:absolute after:inset-x-2.5 after:bottom-0 after:h-0.5 after:bg-foreground',
-            )}
-          >
-            {t.label}
-          </Link>
-        );
-      })}
+      {tabs.map((t) => (
+        <TabLink key={t.key} tab={t} on={t.key === current} className="px-2.5 after:inset-x-2.5" />
+      ))}
     </nav>
+  );
+}
+
+/**
+ * The same tabs on a phone (spec 3.7 Tabs, 2.7): a 44 px row of its own under the header, inside the sticky header
+ * block, so every page of a project is one tap from every other. Each tab is a 44 px target, the current one is
+ * marked as on a computer, and a hairline runs under the row. When the tabs are wider than the screen the row scrolls
+ * sideways, shows the current tab, and fades at the edge that has more (as a database's view tabs do).
+ */
+export function PhoneProjectTabs({ tabs, current }: { tabs: ProjectTab[]; current: string }) {
+  const strip = useRef<HTMLElement>(null);
+  const [more, setMore] = useState({ start: false, end: false });
+  const measure = useCallback(() => {
+    const el = strip.current;
+    if (!el) return;
+    const next = { start: el.scrollLeft > 1, end: el.scrollLeft + el.clientWidth < el.scrollWidth - 1 };
+    setMore((m) => (m.start === next.start && m.end === next.end ? m : next));
+  }, []);
+  // The current tab in view, centred where the row can scroll; never `scrollIntoView`, which would also move the
+  // page and the place the next Tab starts from.
+  useLayoutEffect(() => {
+    const el = strip.current;
+    const on = el?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (el && on && el.scrollWidth > el.clientWidth) el.scrollLeft = on.offsetLeft - (el.clientWidth - on.offsetWidth) / 2;
+    measure();
+  }, [current, tabs.length, measure]);
+  useLayoutEffect(() => {
+    const el = strip.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [measure]);
+  return (
+    <nav
+      ref={strip}
+      aria-label="Project pages"
+      data-slot="project-tabs-phone"
+      data-more-start={more.start ? '' : undefined}
+      data-more-end={more.end ? '' : undefined}
+      onScroll={measure}
+      className="flex h-11 items-stretch overflow-x-auto border-b border-border px-2 no-scrollbar md:hidden"
+    >
+      {tabs.map((t) => (
+        <TabLink key={t.key} tab={t} on={t.key === current} className="shrink-0 px-2 after:inset-x-2" />
+      ))}
+    </nav>
+  );
+}
+
+/** One tab: a plain link, current by the route's kind (any channel is Chat), not by its exact address. */
+function TabLink({ tab, on, className }: { tab: ProjectTab; on: boolean; className: string }) {
+  const warm = () => (prefetchFor[tab.key] ?? prefetchRoute)(tab.to);
+  return (
+    <Link
+      to={tab.to}
+      aria-current={on ? 'page' : undefined}
+      data-active={on ? '' : undefined}
+      onPointerEnter={warm}
+      onFocus={warm}
+      className={cn(
+        'relative flex items-center text-sm whitespace-nowrap text-subtle-foreground transition-colors duration-(--dur-fast) hover:text-foreground hover:duration-0',
+        // The ring sits inside the tab: the row is only as tall as the tabs.
+        'focus-visible:rounded-md focus-visible:-outline-offset-2',
+        on && 'font-medium text-foreground after:absolute after:bottom-0 after:h-0.5 after:bg-foreground',
+        className,
+      )}
+    >
+      {tab.label}
+    </Link>
   );
 }

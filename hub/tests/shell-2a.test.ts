@@ -112,6 +112,8 @@ describe('the sidebar', () => {
     const row = host.querySelector('[data-slot="sidebar-project"] [data-slot="sidebar-menu-button"]')!;
     expect(row.getAttribute('href')).toBe('/w/w1/p/p1');
     expect(row.getAttribute('data-active')).not.toBeNull();
+    // It is the page only on the Overview; on the project's Issues it says this is where the page is.
+    expect(row.getAttribute('aria-current')).toBe('true');
   });
 
   test('the foot of the sidebar carries the amber print, under everything', async () => {
@@ -217,7 +219,7 @@ describe('project tabs', () => {
     expect(tabs.filter((t) => t.getAttribute('aria-current') === 'page').map((t) => t.textContent)).toEqual(['Issues']);
     // The tab says the page's name, so its crumb is kept for a screen reader and a phone only; never in orange.
     expect(host.querySelector('h1')?.textContent).toBe('Issues');
-    expect(host.querySelector('h1')?.closest('li')?.className).toContain('md:sr-only');
+    expect(host.querySelector('h1')?.closest('li')?.classList.contains('sr-only')).toBe(true);
     expect(host.querySelector('[data-slot="project-tabs"]')?.outerHTML).not.toMatch(/brand|primary-fill|accent/);
   });
 
@@ -237,7 +239,7 @@ describe('project tabs', () => {
     ]);
     const crumbs = [...host.querySelectorAll('[data-slot="breadcrumb"] ol li')];
     expect(crumbs[0].className).not.toMatch(/(^|\s)md:(sr-only|hidden)/);
-    expect(crumbs[1].className).toContain('md:sr-only');
+    expect(crumbs[1].classList.contains('sr-only')).toBe(true);
     expect(crumbs[2].className).toContain('md:hidden');
     const after = host.querySelector('[data-slot="project-tabs"] + [data-slot="tab-control"]');
     expect(after?.textContent).toContain('design');
@@ -262,6 +264,72 @@ describe('project tabs', () => {
     for (const span of spans) expect(selectors.some((s) => span.matches(s))).toBe(true);
   });
 
+  test('a phone reaches every page of the project from a row of tabs under the header', async () => {
+    // On a phone the tabs had been hidden, so a project's Issues, Chat, Knowledge and Boards could not be reached from
+    // the project at all (only through the command menu). They now sit in a row of their own, 44 px a tab.
+    await header('/w/w1/p/p1/issues', [{ label: 'Website relaunch', to: '/w/w1/p/p1' }, { label: 'Issues' }]);
+    const row = host.querySelector<HTMLElement>('[data-slot="project-tabs-phone"]')!;
+    expect(row).not.toBeNull();
+    expect(row.tagName).toBe('NAV');
+    expect(row.getAttribute('aria-label')).toBe('Project pages');
+    // A phone row only: from 768 px the tabs are in the header row, as before.
+    expect(row.classList.contains('md:hidden')).toBe(true);
+    expect(host.querySelector('[data-slot="project-tabs"]')?.classList.contains('max-md:hidden')).toBe(true);
+    // Inside the sticky header block, under the header row and before any chips.
+    expect(row.parentElement?.getAttribute('data-slot')).toBe('page-header');
+    expect(row.previousElementSibling?.tagName).toBe('HEADER');
+    // 44 px tall, sideways scroll rather than wrapping, a hairline under it, and no tab squeezed into a smaller box.
+    expect(row.className).toMatch(/(^|\s)h-11(\s|$)/);
+    expect(row.className).toContain('overflow-x-auto');
+    expect(row.className).toContain('border-b');
+    const tabs = [...row.querySelectorAll<HTMLAnchorElement>('a')];
+    expect(tabs.map((t) => t.textContent)).toEqual(['Overview', 'Issues', 'Chat', 'Knowledge', 'Boards']);
+    expect(tabs.map((t) => t.getAttribute('href'))).toEqual(['/w/w1/p/p1', '/w/w1/p/p1/issues', '/w/w1/p/p1/chat', '/w/w1/p/p1/docs', '/w/w1/p/p1/boards']);
+    for (const t of tabs) expect(t.className).toMatch(/shrink-0/);
+    for (const t of tabs) expect(t.className).toContain('whitespace-nowrap');
+    expect(tabs.filter((t) => t.getAttribute('aria-current') === 'page').map((t) => t.textContent)).toEqual(['Issues']);
+    expect(row.outerHTML).not.toMatch(/brand|primary-fill|accent/);
+  });
+
+  test("on a phone a tab page's header is the sidebar button and the project, not a back arrow to the Overview", async () => {
+    await header('/w/w1/p/p1/issues', [{ label: 'Website relaunch', to: '/w/w1/p/p1' }, { label: 'Issues' }]);
+    expect(host.querySelector('[data-slot="crumb-back"]')).toBeNull();
+    expect(host.querySelector('[aria-label="Open navigation"]')).not.toBeNull();
+    const crumbs = [...host.querySelectorAll('[data-slot="breadcrumb"] ol li')];
+    // The project shows at every width, as a link to its Overview, and gives way when the header is full.
+    expect(crumbs[0].className).not.toContain('max-md:hidden');
+    expect(crumbs[0].className).toContain('min-w-0 shrink');
+    expect(crumbs[0].querySelector('a')?.getAttribute('href')).toBe('/w/w1/p/p1');
+    // The tab's name is the page's h1, said to a screen reader; the marked tab shows it.
+    expect(crumbs[1].classList.contains('sr-only')).toBe(true);
+    expect(crumbs[1].querySelector('h1')?.textContent).toBe('Issues');
+  });
+
+  test("on a phone a channel's switcher follows the project after a slash", async () => {
+    const switcher = h('button', { type: 'button' }, 'design');
+    await header('/w/w1/p/p1/chat/c9', [
+      { label: 'Website relaunch', to: '/w/w1/p/p1' },
+      { label: 'Chat', to: '/w/w1/p/p1/chat' },
+      { label: switcher as unknown as string },
+    ]);
+    const crumbs = [...host.querySelectorAll('[data-slot="breadcrumb"] ol li')];
+    expect(crumbs[2].className).not.toContain('max-md:hidden');
+    const slash = crumbs[2].querySelector('[aria-hidden]')!;
+    expect(slash.textContent).toBe('/');
+    expect(slash.className).not.toContain('max-md:hidden');
+    // The crumb that only says Chat stays hidden, with its slash.
+    expect(crumbs[1].classList.contains('sr-only')).toBe(true);
+    expect(host.querySelector('[data-slot="project-tabs-phone"] [aria-current="page"]')?.textContent).toBe('Chat');
+  });
+
+  test('the Overview has the tabs on a phone too, with Overview marked', async () => {
+    await header('/w/w1/p/p1', [{ label: 'Website relaunch' }]);
+    const row = host.querySelector('[data-slot="project-tabs-phone"]')!;
+    expect(row.querySelector('[aria-current="page"]')?.textContent).toBe('Overview');
+    expect(host.querySelector('h1')?.textContent).toBe('Website relaunch');
+    expect(host.querySelector('[aria-label="Open navigation"]')).not.toBeNull();
+  });
+
   test('only the tabs the person may see', async () => {
     const w = workspace();
     w.projects[0].perms = { ...FULL, boards: 'none', docs: 'none' };
@@ -275,6 +343,7 @@ describe('project tabs', () => {
       expect(projectTabAt(path)).toBeNull();
       await header(path, [{ label: 'Website relaunch', to: '/w/w1/p/p1' }, { label: 'Page' }]);
       expect(host.querySelector('[data-slot="project-tabs"]')).toBeNull();
+      expect(host.querySelector('[data-slot="project-tabs-phone"]')).toBeNull();
     }
     expect(projectTabAt('/w/w1/p/p1/boards')).toEqual({ projectId: 'p1', key: 'boards' });
     // The Apps tab lists a project's App Pages; one page open is a page of its own, like a doc.

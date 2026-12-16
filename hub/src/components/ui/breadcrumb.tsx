@@ -51,6 +51,9 @@ export function CrumbFace({ crumb }: { crumb: Crumb }) {
  *
  * `headless` is for pages whose heading is in the body: no h1 is made. Every crumb with `to` is a link, except the
  * last one, which is the current page.
+ *
+ * On a project's tab page (`tabbed`) a phone shows the project as the title and no back arrow: the tabs under the
+ * header reach the project's other pages, and the sidebar's button the rest.
  */
 export function Breadcrumb({
   items,
@@ -61,9 +64,9 @@ export function Breadcrumb({
   items: Crumb[];
   className?: string;
   headless?: boolean;
-  /** The page has project tabs that name it. From 768 px only the project's crumb shows, as the title: the crumbs
-   *  after it are said to a screen reader only, and a last crumb that is a control (a channel switcher) is drawn after
-   *  the tabs by the header instead, so the tabs sit in the same place on every tab page. */
+  /** The page has project tabs that name it. Only the project's crumb shows, as the title: the crumbs after it are
+   *  said to a screen reader only. A last crumb that is a control (a channel switcher) is drawn after the tabs by the
+   *  header from 768 px, so the tabs sit in the same place on every tab page, and after the project on a phone. */
   tabbed?: boolean;
 }) {
   const last = items.length - 1;
@@ -73,7 +76,7 @@ export function Breadcrumb({
   return (
     <nav aria-label="Breadcrumb" data-slot="breadcrumb" className={cn('flex min-w-0 items-center', className)}>
       {/* The phone's way back: the parent, as one 44 px target. */}
-      {parent && parentTo && (
+      {parent && parentTo && !tabbed && (
         <Link
           to={parentTo}
           data-slot="crumb-back"
@@ -94,14 +97,18 @@ export function Breadcrumb({
               className={cn(
                 'flex min-w-0 items-center',
                 // The last crumb takes the room and truncates unless it is read whole; parents keep their width.
-                isLast ? (whole ? 'shrink-0' : 'min-w-0 shrink') : whole && i === last - 1 ? 'min-w-0 shrink' : 'shrink-0',
-                // A phone keeps the title only: the back arrow above stands for the parents.
-                !isLast && 'max-md:hidden',
-                tabbed && i > 0 && (isLast && typeof c.label !== 'string' ? 'md:hidden' : 'md:sr-only'),
+                // On a tab page the project is the one crumb in view, so it gives way to the tabs and actions.
+                isLast ? (whole ? 'shrink-0' : 'min-w-0 shrink') : (whole && i === last - 1) || (tabbed && i === 0) ? 'min-w-0 shrink' : 'shrink-0',
+                // A phone keeps the title only: the back arrow above stands for the parents. A tab page keeps the project.
+                !isLast && !(tabbed && i === 0) && 'max-md:hidden',
+                tabbed && i > 0 && (isLast && typeof c.label !== 'string' ? 'md:hidden' : 'sr-only'),
               )}
             >
               {i > 0 && (
-                <span aria-hidden className="px-0.5 text-subtle-foreground select-none max-md:hidden">
+                <span
+                  aria-hidden
+                  className={cn('px-0.5 text-subtle-foreground select-none', !(tabbed && isLast) && 'max-md:hidden')}
+                >
                   /
                 </span>
               )}
@@ -117,7 +124,7 @@ export function Breadcrumb({
                   to={c.to}
                   className={cn(
                     'flex h-7 min-w-0 items-center gap-2 rounded-md px-2 text-subtle-foreground transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:text-foreground hover:duration-0',
-                    tabbed && i === 0 && 'md:font-medium md:text-foreground',
+                    tabbed && i === 0 && 'font-medium text-foreground max-md:px-1 max-md:text-md max-md:font-semibold',
                   )}
                 >
                   <CrumbFace crumb={c} />

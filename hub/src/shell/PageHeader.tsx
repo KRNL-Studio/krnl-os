@@ -7,7 +7,7 @@ import { Hint } from '@/components/Hint';
 import { Breadcrumb, CrumbFace, type Crumb } from '@/components/ui/breadcrumb';
 import { cn } from '@/lib/utils';
 import { useTitleBar } from './desktopWindow';
-import { ProjectTabs, useProjectTabs } from './ProjectTabs';
+import { PhoneProjectTabs, ProjectTabs, useProjectTabs } from './ProjectTabs';
 
 export type { Crumb };
 
@@ -45,7 +45,8 @@ function useScrolled() {
  * In the desktop window on a Mac the header is the second drag region (4.1): empty space and plain text move the
  * window, and a double-click zooms it. With the sidebar hidden it also keeps the traffic lights' corner clear and
  * offers the way back to the sidebar. On a phone it is 52 px under the safe area, with the trail as a back arrow
- * and the title (mobile.css).
+ * and the title (mobile.css). A project's tab page on a phone keeps the project as its title, with the sidebar's
+ * button before it, and the tabs in a row of their own under it.
  */
 export function PageHeader(props: PageHeaderProps) {
   // A header outside a router (a test, an embed) has no route to read, so no project tabs.
@@ -69,8 +70,9 @@ function HeaderView({ trail, title, headless, actions, chips, tabs }: PageHeader
   const { mark, scrolled } = useScrolled();
   const mac = platform === 'macos';
   const collapsed = !!sidebar && !sidebar.isMobile && sidebar.state === 'collapsed';
-  // A phone opens the sidebar from the top-level pages; a page with a parent shows the way back instead.
-  const phoneMenu = !!sidebar && items.length === 1;
+  // A phone opens the sidebar from the top-level pages and a project's tab pages (whose tabs reach each other); a
+  // page with a parent shows the way back instead.
+  const phoneMenu = !!sidebar && (items.length === 1 || tabbed);
   return (
     <>
       <div ref={mark} aria-hidden data-slot="page-header-mark" className="-mb-px h-px shrink-0" />
@@ -119,6 +121,7 @@ function HeaderView({ trail, title, headless, actions, chips, tabs }: PageHeader
             </div>
           )}
         </header>
+        {tabs && <PhoneProjectTabs tabs={tabs.tabs} current={tabs.current} />}
         {chips && (
           <div data-header-chips className="flex h-9 items-center gap-2 overflow-x-auto px-4 no-scrollbar">
             {chips}

@@ -401,7 +401,7 @@ function NavItem({
 /**
  * One project (spec 4.2): a 28 px row with its 8 px mark and name, which opens the Overview and stays lit on every
  * page of the project. The project's own pages (Overview, Issues, Chat, Knowledge, Boards) are tabs in its page
- * header (ProjectTabs), so the sidebar keeps one row per project. Set-up tools, folders, rules and the archive live
+ * header (ProjectTabs), on a phone in a row under it, so the sidebar keeps one row per project. Set-up tools, folders, rules and the archive live
  * in project settings, the project's "⋯" menu and the command menu. A doc dropped on the row leaves its folder.
  */
 function ProjectItem({ base, project }: { base: string; project: WorkspaceData['projects'][number]['project'] }) {
@@ -415,7 +415,16 @@ function ProjectItem({ base, project }: { base: string; project: WorkspaceData['
         <SidebarMenuButton
           isActive={here}
           className={cn(drop.over && 'bg-fill-selected ring-1 ring-border-strong')}
-          render={<NavLink to={root} onPointerEnter={() => prefetchRoute(root)} onFocus={() => prefetchRoute(root)} />}
+          // The row is lit on every page of the project, but it is the page only on the Overview it opens: elsewhere it
+          // says which project the page is in.
+          render={
+            <NavLink
+              to={root}
+              aria-current={pathname === root ? 'page' : 'true'}
+              onPointerEnter={() => prefetchRoute(root)}
+              onFocus={() => prefetchRoute(root)}
+            />
+          }
         >
           <span className="grid size-4 shrink-0 place-items-center max-md:size-5" aria-hidden>
             <CrumbMark colour={project.color} />
