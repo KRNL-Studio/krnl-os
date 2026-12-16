@@ -3,6 +3,7 @@ import { useConvex } from 'convex/react';
 import { toast } from 'sonner';
 import { BlockNoteView } from '@blocknote/shadcn';
 import {
+  FilePanelController,
   FormattingToolbar,
   FormattingToolbarController,
   getDefaultReactSlashMenuItems,
@@ -47,8 +48,18 @@ import './blocknote.css';
 import { keyCaps } from './keyCaps';
 import './editor.css';
 import { Hint } from '@/components/Hint';
+import { DocumentFilePanel } from './FilePanel';
 
 type Editor = DocumentEditor;
+
+/** The file panel opens under its block and stays there, 8 px below: it never flips up over the block before, and
+ *  the blocks after it make room for it (FilePanel.tsx). */
+const FILE_PANEL_BELOW = {
+  useFloatingOptions: {
+    placement: 'bottom' as const,
+    middleware: [{ name: 'below', fn: ({ y }: { y: number }) => ({ y: y + 8 }) }],
+  },
+};
 
 const SLASH_GROUPS = ['Text', 'Headings', 'Lists', 'Media', 'Database', 'Board', 'Apps', 'Callout', 'Code'] as const;
 type SlashGroup = (typeof SLASH_GROUPS)[number];
@@ -439,7 +450,10 @@ export function BlockNoteRender({
         formattingToolbar={false}
         sideMenu={!mobile}
         tableHandles={!mobile}
+        filePanel={false}
       >
+        {/* The app's own file panel: a button, not the browser's file field, and room made for it (F43). */}
+        <FilePanelController filePanel={DocumentFilePanel} floatingUIOptions={FILE_PANEL_BELOW} />
         {/* BlockNote's toolbar, with a file download that works in the desktop app (documentToolbar.tsx). */}
         <FormattingToolbarController
           formattingToolbar={() => <FormattingToolbar>{documentToolbarItems()}</FormattingToolbar>}

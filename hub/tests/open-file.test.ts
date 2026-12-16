@@ -165,15 +165,20 @@ test('window.open is left alone in the desktop', async () => {
   expect(window.open).toBe(native);
 });
 
-test("the editor toolbar replaces only BlockNote's download button", async () => {
+test("the editor toolbar replaces only BlockNote's download and replace-file buttons", async () => {
   const { getFormattingToolbarItems } = await import('@blocknote/react');
   const { documentToolbarItems } = await import('../src/docs/documentToolbar');
   const { FileOpenButton } = await import('../src/docs/FileOpenButton');
+  const { FileReplaceButton } = await import('../src/docs/FileReplaceButton');
   const theirs = getFormattingToolbarItems();
   const ours = documentToolbarItems();
   expect(ours.map((item) => item.key)).toEqual(theirs.map((item) => item.key));
   const changed = ours.filter((item, i) => item.type !== theirs[i].type);
-  expect(changed.map((item) => [item.key, item.type])).toEqual([['fileDownloadButton', FileOpenButton]]);
+  // Replacing a file opens the app's own panel, not the browser's file field (F43).
+  expect(changed.map((item) => [item.key, item.type])).toEqual([
+    ['replaceFileButton', FileReplaceButton],
+    ['fileDownloadButton', FileOpenButton],
+  ]);
 });
 
 test('the file block button reads a refusal from the core in its own words, not as raw JSON', async () => {
