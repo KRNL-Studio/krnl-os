@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { Hash, RotateCcw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
+import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
@@ -217,7 +218,7 @@ function ProjectHolds({
     if (!docs) return;
     let live = true;
     client.query(api.docs.list, { workspaceId: ws, projectId: project._id, archived: true }).then(
-      (r) => {
+      (r: FunctionReturnType<typeof api.docs.list>) => {
         // As the project's Archive lists them: a page archived with its parent comes back with it, so only the top one.
         const ids = new Set(r?.docs.map((d) => d._id));
         if (live) setPages((r?.docs ?? []).filter((d) => !d.parentId || !ids.has(d.parentId)).length);

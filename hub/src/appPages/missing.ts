@@ -20,9 +20,6 @@ const known = new WeakMap<object, Known>();
 /** Raised whenever the backend may have changed: every answer from an earlier generation is forgotten. */
 let generation = 0;
 const born = new WeakMap<object, number>();
-/** Answers already counted. A client keeps its last answer for a while, so after the memory is forgotten the next
- *  render can still see the old "not here" before the fresh answer comes: that one must not count again. */
-const counted = new WeakSet<object>();
 
 function table(client: object): Known {
   let t = known.get(client);
@@ -40,10 +37,9 @@ export function knownMissing(client: object, name: string, now: number = Date.no
   return at !== undefined && now - at < RECHECK_MS;
 }
 
-/** Remembers that this client's backend has no function `name`, from `answer`, the error it gave. */
-export function rememberMissing(client: object, name: string, answer: object, now: number = Date.now()): void {
-  if (counted.has(answer)) return;
-  counted.add(answer);
+/** Remembers that this client's backend has no function `name`. Only for an answer that came while asking: a client
+ *  keeps its last answer for a while, so one it already held may be from before the backend changed. */
+export function rememberMissing(client: object, name: string, now: number = Date.now()): void {
   table(client).set(name, now);
 }
 

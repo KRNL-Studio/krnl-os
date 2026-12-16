@@ -58,7 +58,7 @@ export function WelcomeJoiner({ now = Date.now() }: { now?: number }) {
   // Seen is read for the member this is now: the Inbox can stay mounted while the workspace changes under it. The
   // visit that first shows it keeps it, so it is read once per member.
   const [first, setFirst] = useState<{ memberId: string; seen: boolean } | null>(null);
-  const known = first?.memberId === memberId ? first : { memberId, seen: seen(memberId) };
+  const known = first && first.memberId === memberId ? first : { memberId, seen: seen(memberId) };
   if (known !== first) setFirst(known);
   const shown = !local && !known.seen && w.projects.length > 0 && isNewJoiner(w, now);
   // Marked as soon as it shows, so a reload or a closed tab does not bring it back; this visit keeps it.

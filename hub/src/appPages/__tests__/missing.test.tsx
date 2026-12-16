@@ -27,10 +27,8 @@ function legacy() {
       });
       return () => {};
     },
-    current: (name: string) => {
-      if (!last.has(name)) last.set(name, backend.next(name));
-      return last.get(name)!;
-    },
+    // Nothing until the first answer comes, as the real client before its first fetch.
+    current: (name: string) => last.get(name) ?? { value: undefined, error: null, loaded: false },
   };
   return backend;
 }
