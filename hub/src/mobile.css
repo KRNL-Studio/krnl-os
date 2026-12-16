@@ -32,7 +32,8 @@
       min-height: 44px;
       min-width: 44px;
     }
-    input:not([type='checkbox'], [type='radio']), select { min-height: 44px; min-width: 0; }
+    /* A bare text area (a chat or comment composer) sits in a box that frames it, and the box takes the touch. */
+    input:not([type='checkbox'], [type='radio']), select, textarea:not([data-variant='bare']) { min-height: 44px; min-width: 0; }
     textarea { min-width: 0; }
     /* The anchor for the 44 px square below. In the base layer, so a box placed with `absolute` (a library card's
        tick box) stays where its own class puts it. */
@@ -114,6 +115,10 @@
   [data-slot='project-tabs-scroll'][data-more-start][data-more-end] {
     mask-image: linear-gradient(to right, transparent, var(--foreground) 24px, var(--foreground) calc(100% - 24px), transparent);
   }
+  /* While the keyboard is up for a field, the row goes, so a chat keeps room for its messages (spec 4.2). It asks for
+     a focused field as well as the keyboard: focus is then in that field and never in the row, and a pinch zoom,
+     which also shrinks the visual viewport, leaves the row alone. */
+  :root[data-keyboard]:has(:is(input, textarea, [contenteditable='true']):focus) [data-slot='project-tabs-phone'] { display: none; }
   [data-mobile='true'] {
     top: var(--visual-top, 0px);
     height: var(--visual-h, 100dvh);
