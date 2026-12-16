@@ -668,7 +668,6 @@ const answers: Record<string, (a: Any) => Any> = {
     canEdit: true,
   }),
   'templates:list': () => [],
-  'uiPages:list': () => [],
   'inbox:list': (a) =>
     inbox
       .filter((i) => !!i.n.doneAt === !!a.done && (a.done || !asleep(i)))
