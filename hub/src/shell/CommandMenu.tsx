@@ -711,7 +711,7 @@ function HereGroup({
   go: (to: string) => () => void;
 }) {
   const tools = useProjectTools(entry.project._id, root, entry.perms, admin);
-  const on = new Set(tools.filter((t) => t.on && t.key !== 'github').map((t) => t.key));
+  const on = new Set(tools.filter((t) => t.on).map((t) => t.key));
   return (
     <CommandGroup heading={entry.project.name}>
       {pages
