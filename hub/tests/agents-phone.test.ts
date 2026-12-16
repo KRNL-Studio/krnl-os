@@ -3,7 +3,19 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { getFunctionName } from 'convex/server';
-import { afterEach, beforeAll, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, test, vi } from 'vitest';
+
+// The fixture's clock, pinned, so the row's "5m" never depends on when the test runs.
+const NOW = Date.UTC(2026, 11, 16, 9, 0);
+
+const question = (id: string, preview: string, older = false) => ({
+  n: { _id: id, _creationTime: NOW - 5 * 60_000, kind: 'question', title: 'Scout mentioned you in Launch', preview },
+  actor: { name: 'Scout', kind: 'agent' },
+  projectId: 'p1',
+  source: { key: `agent:a1:${id}`, kind: 'agent', name: 'Scout' },
+  older,
+});
+const WAITING = [question('n1', '@Verify Owner Which venue do you want for the launch party?')];
 
 // A phone, one agent, and one question it put to the viewer in the Launch project.
 const answers: Record<string, unknown> = {
@@ -13,15 +25,7 @@ const answers: Record<string, unknown> = {
   ],
   'runs:list': [],
   'runLimits:releaseHolds': { runs: [], cursor: null },
-  'inbox:list': [
-    {
-      n: { _id: 'n1', _creationTime: Date.now(), kind: 'question', title: 'Scout mentioned you in Launch', preview: '@Verify Owner Which venue do you want for the launch party?' },
-      actor: { name: 'Scout', kind: 'agent' },
-      projectId: 'p1',
-      source: { key: 'agent:a1:question', kind: 'agent', name: 'Scout' },
-      older: false,
-    },
-  ],
+  'inbox:list': WAITING,
 };
 vi.mock('../src/backend/react', () => ({
   useMutation: () => vi.fn(),
@@ -45,10 +49,15 @@ const { AgentsPage } = await import('../src/agents/AgentsPage');
 const { McpConnectionsPage } = await import('../src/agents/ConnectMcp');
 
 let root: ReturnType<typeof createRoot> | undefined;
-beforeAll(() => vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true));
+beforeAll(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
+});
+afterAll(() => vi.useRealTimers());
 afterEach(() => {
   act(() => root?.unmount());
   document.body.innerHTML = '';
+  answers['inbox:list'] = WAITING;
 });
 
 function page() {
@@ -75,6 +84,35 @@ test('a waiting question leads with what was asked, with who asked and where on 
   expect(row.textContent).not.toContain('mentioned you');
   expect(row.textContent).not.toContain('@Verify Owner');
   expect(row.hasAttribute('data-waiting')).toBe(true);
+  expect(row.querySelector('[data-slot="row-trailing"]')?.textContent).toBe('5m');
+  // Nothing older, so no line about it.
+  expect(host.querySelector('[data-slot="older-questions"]')).toBeNull();
+});
+
+test('questions that moved to Older are named at the foot of "Waiting on you", with the way to them', () => {
+  // They left Agents without a word: a question that had gone quiet for a week was simply gone from the page.
+  answers['inbox:list'] = [...WAITING, question('n2', 'Is the photographer approved?', true), question('n3', 'Slides by Friday?', true)];
+  const host = page();
+  const section = host.querySelector('[aria-label="Waiting on you"][data-slot="page-section"]')!;
+  expect(section.querySelectorAll('[data-slot="list-row"]')).toHaveLength(1);
+  // Older questions are not counted as waiting: the section's count stays the one that waits.
+  expect(section.querySelector('h2')?.nextElementSibling?.textContent).toBe('1');
+  const line = section.querySelector<HTMLAnchorElement>('[data-slot="older-questions"]')!;
+  expect(line.textContent).toBe('2 older questions in Inbox');
+  expect(line.getAttribute('href')).toBe('/w/w/inbox?older');
+  // It ends the section, after the questions.
+  expect(section.lastElementChild).toBe(line);
+});
+
+test('with only older questions the section keeps its heading and the one line, singular', () => {
+  answers['inbox:list'] = [question('n2', 'Is the photographer approved?', true)];
+  const host = page();
+  const section = host.querySelector('[aria-label="Waiting on you"][data-slot="page-section"]')!;
+  expect(section).not.toBeNull();
+  expect(section.querySelector('[data-slot="list-row"]')).toBeNull();
+  // No count of nothing beside the heading.
+  expect(section.querySelector('h2')?.parentElement?.textContent).toBe('Waiting on you');
+  expect(section.querySelector('[data-slot="older-questions"]')?.textContent).toBe('1 older question in Inbox');
 });
 
 test('on a phone Connections names its controls: Connect a client, and Copy server URL in the "⋯"', () => {

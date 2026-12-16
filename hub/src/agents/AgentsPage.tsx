@@ -16,6 +16,7 @@ import { useSkeletonDelay } from '@/shell/QueryState';
 import { Avatar } from '@/shell/Avatar';
 import { atLeast, isAdmin, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+import { cn } from '@/lib/utils';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { isAgent } from '@/lib/members';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -32,7 +33,7 @@ import { HeldRuns } from './DeviceRunLimits';
 import { AgentRow, ArchivedRow, NotAskedRow, SessionRow } from './AgentRows';
 import { RunDetails, RunRow, RunsBar } from './RunRows';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
-import { isLive, LEAD, questionText, questionWhere, runSections, waitingQuestions, whyNoRun, type Member } from './model';
+import { isLive, LEAD, olderLine, olderQuestions, questionText, questionWhere, runSections, waitingQuestions, whyNoRun, type Member } from './model';
 
 /** How many finished runs show before "Show all". */
 const RECENT_SHOWN = 10;
@@ -80,6 +81,8 @@ export function AgentsPage() {
   const sections = useMemo(() => runSections(runs ?? []), [runs]);
   const liveIds = useMemo(() => [...sections.running, ...sections.queue].map((r) => r.run._id as string), [sections]);
   const waiting = useMemo(() => waitingQuestions(inbox ?? []), [inbox]);
+  // A question that has gone quiet for a week moves to the Inbox's Older group and stops waiting: say where it went.
+  const older = useMemo(() => olderQuestions(inbox ?? []).length, [inbox]);
   const notAsked = agents.filter((m) => skipped.has(m.member._id));
   const runBlocked = whyNoRun(agents, availability, now);
   const loading = members === undefined || runs === undefined;
@@ -221,12 +224,27 @@ export function AgentsPage() {
             late && <ListSkeleton density="two-line" rows={6} columns={LEAD} trailingColumns={['64px']} />
           ) : (
             <>
-              <PageSection title="Waiting on you" count={waiting.length} empty={!waiting.length}>
-                <List aria-label="Waiting on you" density="two-line" columns={LEAD} trailingColumns={['64px']}>
-                  {waiting.map((i) => (
-                    <WaitingRow key={i.n._id} item={i} names={names} onAnswer={() => openItem(i)} />
-                  ))}
-                </List>
+              <PageSection title="Waiting on you" count={waiting.length || undefined} empty={!waiting.length && !older}>
+                {waiting.length > 0 && (
+                  <List aria-label="Waiting on you" density="two-line" columns={LEAD} trailingColumns={['64px']}>
+                    {waiting.map((i) => (
+                      <WaitingRow key={i.n._id} item={i} names={names} onAnswer={() => openItem(i)} />
+                    ))}
+                  </List>
+                )}
+                {/* Quiet, under the questions' own words (gutter 12, avatar 24, gap 12), or under the heading alone. */}
+                {older > 0 && (
+                  <Link
+                    to={`/w/${w.workspace._id}/inbox?older`}
+                    data-slot="older-questions"
+                    className={cn(
+                      'flex h-8 w-fit items-center rounded-md px-1 text-sm text-subtle-foreground hover:text-foreground max-md:h-11',
+                      waiting.length ? 'mt-1 ml-11' : '-ml-1',
+                    )}
+                  >
+                    {olderLine(older)}
+                  </Link>
+                )}
               </PageSection>
               <PageSection title="Running" count={sections.running.length} empty={!sections.running.length}>
                 <List aria-label="Running" density="two-line" columns={LEAD} trailingColumns={['64px']}>
