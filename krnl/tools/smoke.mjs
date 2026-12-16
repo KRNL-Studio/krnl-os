@@ -28,6 +28,21 @@
    so the app keeps its key as a systemd credential (krnl-keys' fallback, systemd 256 or newer). The
    test checks the credential is there after the first launch, and the restart proves it opens.
 
+   On Linux, unless --no-keyring or --no-agent-paths, it also walks the paths an agent and the native
+   side take, each against loopback stand-ins only (no network, no real agent CLI):
+   - the kit: fetches /agent/kit-local.{pub,json,sig}, runs the setup command Connect a device shows
+     (curl .../agent/setup.sh | sh) into a temporary HOME with a stand-in `claude` and `systemctl`, and
+     checks every signed file landed, the device paired and the runner service was asked for;
+   - MCP: registers a client, sends its sign-in through the window hand-off (the app shows the review
+     in its own window), approves it with the window's token, trades the code and calls a tool;
+   - krnld: pairs it (krnld beside the app, or --krnld PATH, with a stand-in agent) and marks it on as
+     the app does; the app starts it after the restart, and it claims and finishes a run;
+   - connectors: turns one connector on with a stand-in Node (KRNL_NODE), sees the app start the
+     sidecar with this workspace's settings, and start it again after the restart;
+   - the GitHub poller: starts on the core with no GitHub sign-in, and stays idle (nothing paused, no
+     repositories, nothing said in either launch).
+   --installed skips them: a release build reads neither KRNL_KRNLD nor its stand-ins' folders.
+
      node krnl/tools/smoke.mjs --installed --bin PATH [--shot FILE] [--expect TEXT]... [--timeout 120] [--out FILE]
 
    --installed checks an installed package instead: a release build, which has no `smoke` feature. It
@@ -39,15 +54,15 @@
    --expect waits, after the first answer, until the app prints a line holding TEXT (the updater's
    "update: 0.0.2 installed", say), and fails if none comes within the timeout. It can be repeated. */
 
-import { execFileSync, spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 function usage(why) {
-  console.error(`${why}\nusage: smoke.mjs [--installed [--shot FILE] [--expect TEXT]...] [--no-keyring] --bin PATH [--timeout SECONDS] [--keep] [--out FILE]`);
+  console.error(`${why}\nusage: smoke.mjs [--installed [--shot FILE] [--expect TEXT]...] [--no-keyring] [--no-agent-paths] [--krnld PATH] --bin PATH [--timeout SECONDS] [--keep] [--out FILE]`);
   process.exit(2);
 }
 
@@ -58,7 +73,7 @@ const opt = (name) => {
   if (argv[i + 1] === undefined || argv[i + 1].startsWith('--')) usage(`${name} needs a value`);
   return argv[i + 1];
 };
-const KNOWN = new Set(['--bin', '--timeout', '--keep', '--out', '--installed', '--shot', '--expect', '--no-keyring']);
+const KNOWN = new Set(['--bin', '--timeout', '--keep', '--out', '--installed', '--shot', '--expect', '--no-keyring', '--no-agent-paths', '--krnld']);
 for (const a of argv) if (a.startsWith('--') && !KNOWN.has(a)) usage(`unknown option ${a}`);
 const BIN = opt('--bin');
 const TIMEOUT = Number(opt('--timeout') ?? 120) * 1000;
@@ -77,6 +92,11 @@ if (!['linux', 'darwin'].includes(process.platform)) usage('the smoke test runs 
 const ISOLATED = process.platform === 'linux';
 const NO_KEYRING = argv.includes('--no-keyring');
 if (NO_KEYRING && !ISOLATED) usage('--no-keyring is for Linux, where the test runs its own keyring');
+// The agent and native paths: Linux only, where everything the app starts stays in the run's own folders and
+// bus. With --no-keyring there is no keychain for the connectors' settings, so they are left to the main run.
+const AGENT_PATHS = ISOLATED && !INSTALLED && !NO_KEYRING && !argv.includes('--no-agent-paths');
+const KRNLD = path.resolve(opt('--krnld') ?? path.join(path.dirname(BIN), 'krnld'));
+if (AGENT_PATHS && !fs.existsSync(KRNLD)) usage(`no krnld at ${KRNLD}: build it (cargo build -p krnld), or pass --krnld PATH or --no-agent-paths`);
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krnl-smoke-'));
 const DB = path.join(dir, 'krnl.db');
@@ -85,6 +105,21 @@ const PROFILE = `smoke-${randomBytes(6).toString('hex')}`;
 // Where the Linux wrapper writes the throwaway keyring daemon's process id. The daemon leaves its
 // process group, so quitting waits for it by this id.
 const KEYRING_PID = path.join(dir, 'keyring.pid');
+
+// The stand-ins the agent paths use, made by makeStandIns() in the run's folder.
+const STAND_INS = {
+  bin: path.join(dir, 'stand-ins'),
+  node: path.join(dir, 'stand-ins', 'connectors-node', 'node'),
+  sidecar: path.join(dir, 'stand-ins', 'connectors-node', 'sidecar.json'),
+  agent: path.join(dir, 'stand-ins', 'agent'),
+  calls: path.join(dir, 'stand-ins', 'calls.log'),
+};
+// The stand-in connectors runtime the run put beside the app: its files, then the folders it made, removed when
+// it ends.
+const madeRuntime = [];
+const RUNTIME_MARK = '// A stand-in for the smoke test (krnl/tools/smoke.mjs), removed when it ends.';
+// The kit's setup shell, while it runs: its process group goes with the run however it ends.
+let setupShell = null;
 
 // The marks the app logs while it starts (krnl::timing), in the order they come.
 const MARKS = [
@@ -103,6 +138,11 @@ function environment() {
   const env = { ...process.env, RUST_LOG: 'info', NO_COLOR: '1', KRNL_NAME: 'Smoke Test', KRNL_NO_DIALOG: '1' };
   if (!ISOLATED) return env;
   env.SMOKE_KEYRING_PID = KEYRING_PID;
+  if (AGENT_PATHS) {
+    // Connectors run on the stand-in Node (KRNL_NODE, read by any build), and krnld is the one this run pairs
+    // (KRNL_KRNLD, read only by a debug build, which a smoke build is). krnld polls often, so a run is claimed at once.
+    Object.assign(env, { KRNL_NODE: STAND_INS.node, KRNL_KRNLD: KRNLD, ATLAS_RUNNER_POLL_MS: '300', ATLAS_RUNNER_IDLE_MS: '300' });
+  }
   // TMPDIR too: xvfb-run keeps its Xauthority file in a folder of its own there.
   for (const [name, sub] of [['HOME', 'home'], ['XDG_DATA_HOME', 'data'], ['XDG_CONFIG_HOME', 'config'], ['XDG_CACHE_HOME', 'cache'], ['XDG_RUNTIME_DIR', 'run'], ['TMPDIR', 'tmp']]) {
     env[name] = path.join(dir, sub);
@@ -299,6 +339,16 @@ async function cleanUpOnce() {
       console.error(e.message);
     }
   }
+  if (setupShell) kill(-setupShell.pid, 'SIGKILL');
+  // The connectors runtime the run put beside the app, if it made one: files first, then the folders, deepest first.
+  for (const made of madeRuntime) {
+    try {
+      if (fs.statSync(made).isDirectory()) fs.rmdirSync(made);
+      else fs.rmSync(made, { force: true });
+    } catch {
+      // A folder something else has since put a file in stays.
+    }
+  }
   if (KEEP) {
     console.log(`kept ${dir}`);
     if (!ISOLATED && MAC_KEY) console.log(`its database key is in the login keychain; delete it with: security delete-generic-password ${MAC_KEY.map((a) => `'${a}'`).join(' ')}`);
@@ -472,9 +522,370 @@ async function failedStart() {
   console.log(`a start that fails: exit 1 after ${took} ms, said why on stderr and in startup.log`);
 }
 
+/* ---------------------------------------------------------------------------------------------------
+   The agent and native paths (Linux). Everything here talks to the app's own loopback core or to
+   stand-ins in the run's folder, and waits on conditions, never on time. */
+
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const base64url = (bytes) => Buffer.from(bytes).toString('base64url');
+const withRun = (e, run) => Object.assign(e, { run });
+
+/** Wait until `check` gives something, looking every 100 ms, up to the timeout. Fails if the app quits first. */
+async function until(what, run, check) {
+  for (let waited = 0; ; waited += 100) {
+    const got = await check();
+    if (got) return got;
+    if (run.exited) throw withRun(new Error(`${what}: the app quit first`), run);
+    if (waited >= TIMEOUT) throw withRun(new Error(`${what}: not within ${TIMEOUT / 1000} s`), run);
+    await pause(100);
+  }
+}
+
+/** A request to the core, as the window or a client on this computer makes it. */
+async function request(run, method, route, { body, headers = {}, bearer = true, redirect = 'error' } = {}) {
+  const res = await fetch(`${run.url}${route}`, {
+    method,
+    redirect,
+    headers: { ...(bearer ? { authorization: `Bearer ${run.token}` } : {}), ...(body !== undefined && typeof body !== 'string' ? { 'content-type': 'application/json' } : {}), ...headers },
+    body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    // Not JSON: the text is there.
+  }
+  return { status: res.status, json, text, headers: res.headers };
+}
+
+function expectStatus(what, got, want) {
+  if (got.status !== want) throw new Error(`${what}: HTTP ${got.status}, not ${want}: ${got.text.slice(0, 300)}`);
+  return got;
+}
+
+const script = (file, body) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+};
+
+/** The stand-ins: an agent CLI, `claude` and `systemctl` for the kit's setup, and a Node that runs a stand-in
+ *  connectors sidecar. Each writes what it was asked to calls.log; none prints or keeps a secret. */
+function makeStandIns() {
+  const node = process.execPath;
+  // krnld runs it as an agent: it says which run it got.
+  script(STAND_INS.agent, `printf 'stand-in ran %s as %s\\n' "$ATLAS_RUN_ID" "$ATLAS_AGENT"`);
+  // The kit asks whether Claude Code is signed in, and adds its MCP server to it.
+  script(path.join(STAND_INS.bin, 'claude'), `echo "claude $*" >> '${STAND_INS.calls}'
+if [ "$1" = auth ] && [ "$2" = status ]; then echo '{"loggedIn": true}'; exit 0; fi
+# As Claude Code answers for a server it does not have, so the kit adds its own.
+if [ "$1" = mcp ] && [ "$2" = get ]; then echo "No MCP server named $3 found." >&2; exit 1; fi
+exit 0`);
+  // The kit's scripts run on Node. A link to this Node, so the setup's PATH holds nothing else of this machine's
+  // (no real agent CLI).
+  fs.symlinkSync(node, path.join(STAND_INS.bin, 'node'));
+  // install.sh turns the runner on as a user service: noted, not done.
+  script(path.join(STAND_INS.bin, 'systemctl'), `echo "systemctl $*" >> '${STAND_INS.calls}'`);
+  // The app looks for Node with `-p "process.version + ' ' + process.execPath"`, with only HOME and PATH set,
+  // then runs the path it printed with the sidecar's arguments, and no PATH at all.
+  script(STAND_INS.node, `if [ "$1" = -p ]; then echo "v22.13.0 $0"; exit 0; fi
+exec '${node}' '${path.join(path.dirname(STAND_INS.node), 'sidecar.mjs')}' "$@"`);
+  fs.writeFileSync(
+    path.join(path.dirname(STAND_INS.node), 'sidecar.mjs'),
+    `// A stand-in for the connectors sidecar (packages/connectors): it takes the settings line the app sends on
+// stdin, notes what it was given (never a key), answers /admin/status on loopback and stays until stdin closes.
+import fs from 'node:fs';
+import http from 'node:http';
+import readline from 'node:readline';
+const lines = readline.createInterface({ input: process.stdin });
+lines.once('line', (line) => {
+  const s = JSON.parse(line);
+  const enabled = Object.entries(s.connectors ?? {}).filter(([, c]) => c.enabled).map(([id]) => id);
+  const server = http.createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ connectors: enabled.map((id) => ({ id, loaded: true, error: null, streams: [] })), running: [] }));
+  });
+  server.listen(0, '127.0.0.1', () => {
+    const seen = { args: process.argv.slice(2), workspaceId: s.workspaceId, project: s.project, krnlUrl: s.krnlUrl, enabled,
+      keys: ['masterKey', 'workspaceKey', 'adminToken'].filter((k) => typeof s[k] === 'string' && s[k].length >= 16) };
+    fs.appendFileSync(${JSON.stringify(STAND_INS.sidecar)}, JSON.stringify(seen) + '\\n');
+    console.log(JSON.stringify({ ready: true, admin: server.address().port }));
+  });
+  lines.on('close', () => { server.close(); process.exit(0); });
+});
+`,
+  );
+  // The app runs the sidecar only when its runtime is in the build: bin.js and host.js beside the app (a cargo
+  // output folder is the app's resource folder), or the source tree's. The stand-in Node never reads them.
+  const runtime = path.join(path.dirname(BIN), 'connectors', 'dist');
+  const folders = [];
+  for (let f = runtime; !fs.existsSync(f); f = path.dirname(f)) folders.push(f);
+  fs.mkdirSync(runtime, { recursive: true });
+  for (const f of ['bin.js', 'host.js']) {
+    const file = path.join(runtime, f);
+    // A real runtime stays; a stand-in an earlier run left (killed before it could clean up) is taken over.
+    if (fs.existsSync(file) && !fs.readFileSync(file, 'utf8').startsWith(RUNTIME_MARK)) continue;
+    fs.writeFileSync(file, `${RUNTIME_MARK}\n`);
+    madeRuntime.push(file);
+  }
+  madeRuntime.push(...folders);
+}
+
+/** What the stand-ins were asked, so far. */
+const calls = () => (fs.existsSync(STAND_INS.calls) ? fs.readFileSync(STAND_INS.calls, 'utf8') : '');
+
+/** A shell command as a person runs it in a terminal: here with no terminal, in its own session, so a
+ *  question the setup asks the terminal is skipped as it is with none. */
+function shell(command, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('sh', ['-c', command], { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    setupShell = child;
+    let out = '';
+    child.stdout.on('data', (c) => (out += c));
+    child.stderr.on('data', (c) => (out += c));
+    const timer = setTimeout(() => kill(-child.pid, 'SIGKILL'), TIMEOUT);
+    child.on('error', reject);
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      setupShell = null;
+      resolve({ code, signal, out });
+    });
+  });
+}
+
+/** The kit: the setup command Connect a device shows, run into a temporary HOME. */
+async function kitSetup(run, workspace) {
+  const pub = expectStatus('/agent/kit-local.pub', await request(run, 'GET', '/agent/kit-local.pub', { bearer: false }), 200).text.trim();
+  const manifest = expectStatus('/agent/kit-local.json', await request(run, 'GET', '/agent/kit-local.json', { bearer: false }), 200).json;
+  expectStatus('/agent/kit-local.sig', await request(run, 'GET', '/agent/kit-local.sig', { bearer: false }), 200);
+  const names = Object.keys(manifest?.files ?? {});
+  if (!names.length) throw new Error(`/agent/kit-local.json lists no files: ${JSON.stringify(manifest)}`);
+  const { code, pairingId } = await m(run, 'keys:startPairing', { workspaceId: workspace, label: 'smoke kit' });
+  const home = path.join(dir, 'kit-home');
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  // As src/agents/setupCommand.ts writes it for the desktop app's own address.
+  const command = `curl -fsSL ${run.url}/agent/setup.sh | sh -s -- ${run.url} ${code} --kit-key ${pub}`;
+  const env = { HOME: home, USER: os.userInfo().username, PATH: `${STAND_INS.bin}:/usr/bin:/bin`, LANG: 'C.UTF-8', TMPDIR: path.join(dir, 'tmp') };
+  const ran = await shell(command, env);
+  if (ran.code !== 0) throw new Error(`the kit's setup ended with ${ran.signal ?? `exit ${ran.code}`}:\n${ran.out.replaceAll(code, '<code>')}`);
+  const kit = path.join(home, '.atlas');
+  const problems = [];
+  for (const name of names) {
+    const file = path.join(kit, name);
+    if (!fs.existsSync(file)) problems.push(`${name} is not in ~/.atlas`);
+    else if (sha256(fs.readFileSync(file)) !== manifest.files[name]) problems.push(`${name} in ~/.atlas does not match the signed kit`);
+  }
+  const config = path.join(kit, 'agent.json');
+  if (!fs.existsSync(config)) problems.push('there is no ~/.atlas/agent.json');
+  else {
+    const c = JSON.parse(fs.readFileSync(config, 'utf8'));
+    if (c.url?.replace(/\/+$/, '') !== run.url) problems.push(`agent.json names ${c.url}, not ${run.url}`);
+    if (typeof c.key !== 'string' || c.key.length < 20) problems.push('agent.json has no device key');
+    if (c.kitKey !== pub) problems.push('agent.json does not keep the kit key');
+    if ((fs.statSync(config).mode & 0o777) !== 0o600) problems.push('agent.json can be read by others');
+  }
+  const pairing = await q(run, 'keys:pairing', { pairingId });
+  if (pairing?.state !== 'connected') problems.push(`the pairing is ${JSON.stringify(pairing?.state)}, not connected`);
+  if (!calls().includes('systemctl --user enable --now atlas-runner.service')) problems.push('setup never turned the runner service on');
+  if (!/^claude mcp add .*krnl-os/m.test(calls())) problems.push('setup never added the krnl-os MCP server to Claude Code');
+  if (problems.length) throw new Error(`the kit: ${problems.join('; ')}`);
+  console.log(`the kit: setup verified and installed ${names.length} signed files, paired the device, turned the runner service on and added the MCP server to Claude Code`);
+  return { files: names.length };
+}
+
+/** MCP: a client's sign-in through the window hand-off, approved in the window, then a tool call. */
+async function mcpSignIn(run, workspace) {
+  const redirect = 'http://127.0.0.1:9/callback';
+  const registered = expectStatus(
+    'registering an MCP client',
+    await request(run, 'POST', '/api/mcp/register', { bearer: false, body: { client_name: 'KRNL smoke', redirect_uris: [redirect] } }),
+    201,
+  ).json;
+  const verifier = base64url(randomBytes(32));
+  const state = base64url(randomBytes(12));
+  const query = new URLSearchParams({
+    response_type: 'code',
+    client_id: registered.client_id,
+    redirect_uri: redirect,
+    code_challenge: base64url(createHash('sha256').update(verifier).digest()),
+    code_challenge_method: 'S256',
+    scope: 'read write',
+    state,
+    resource: `${run.url}/api/mcp`,
+  });
+  // The client opens this in the default browser, which the core sends to its review page.
+  const sent = expectStatus('/api/mcp/authorize', await request(run, 'GET', `/api/mcp/authorize?${query}`, { bearer: false, redirect: 'manual' }), 302);
+  const review = new URL(sent.headers.get('location'), run.url);
+  if (review.pathname !== '/connect/mcp') throw new Error(`/api/mcp/authorize sent the browser to ${review.pathname}`);
+  // That page, in a browser with no token, hands the request to the app: 200 only once the app's own window
+  // has been sent to the review. The window then loads it, which the app logs as one more page load.
+  const loads = () => run.lines.filter((l) => /window main-0 loaded at/.test(l)).length;
+  const loadedBefore = loads();
+  const handed = expectStatus(
+    'handing the sign-in to the window',
+    await request(run, 'POST', '/api/native/mcp-handoff', { bearer: false, headers: { origin: run.url }, body: { search: review.search } }),
+    200,
+  ).json;
+  // Not printed: the answer holds the browser's poll capability.
+  if (handed?.ok !== true || !handed.id) throw new Error('the hand-off answered without ok and an id');
+  await until('the window loaded the review', run, () => loads() > loadedBefore);
+  // The window reads what waits and the person approves it there, with the window's token.
+  const waiting = expectStatus('reading the waiting sign-in', await request(run, 'GET', '/api/native/mcp-handoff'), 200).json;
+  if (waiting?.search !== review.search) throw new Error('the window was handed another request');
+  expectStatus(
+    'approving in the window',
+    await request(run, 'POST', `/api/native/mcp-handoff/${encodeURIComponent(waiting.review)}/done`, {
+      body: { decision: 'approve', selection: { workspaceId: workspace, scope: 'read' } },
+    }),
+    200,
+  );
+  // The browser page, polling, is sent back to the client with a code.
+  const done = await until('the browser was sent back to the client', run, async () => {
+    const r = await request(run, 'GET', '/api/native/mcp-handoff/poll', { bearer: false, headers: { 'x-krnl-mcp-poll': handed.id } });
+    return r.json?.state === 'done' ? r.json : null;
+  });
+  const back = new URL(done.to);
+  if (`${back.origin}${back.pathname}` !== redirect || back.searchParams.get('state') !== state || !back.searchParams.get('code')) {
+    throw new Error('the browser was sent back without a code and the client state');
+  }
+  const form = new URLSearchParams({
+    grant_type: 'authorization_code',
+    client_id: registered.client_id,
+    code: back.searchParams.get('code'),
+    code_verifier: verifier,
+    redirect_uri: redirect,
+    resource: `${run.url}/api/mcp`,
+  });
+  const token = expectStatus(
+    'trading the code',
+    await request(run, 'POST', '/api/mcp/token', { bearer: false, headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form.toString() }),
+    200,
+  ).json;
+  if (typeof token?.access_token !== 'string') throw new Error('the token answer has no access token');
+  const collected = expectStatus('the window asking how it ended', await request(run, 'GET', `/api/native/mcp-handoff/${encodeURIComponent(waiting.review)}/done`), 200).json;
+  if (collected?.state !== 'connected') throw new Error(`the window hears the sign-in ${JSON.stringify(collected?.state)}, not connected`);
+  // A tool, as the client calls it.
+  const answer = expectStatus(
+    'calling the issues tool',
+    await request(run, 'POST', '/api/mcp', {
+      bearer: false,
+      headers: { authorization: `Bearer ${token.access_token}`, accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2026-07-28', 'mcp-method': 'tools/call', 'mcp-name': 'issues' },
+      body: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'issues', arguments: {}, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} } },
+      },
+    }),
+    200,
+  ).json;
+  const text = answer?.result?.content?.[0]?.text ?? '';
+  if (answer?.result?.isError || !text.includes(ISSUE)) throw new Error(`the issues tool did not list the issue: ${JSON.stringify(answer).slice(0, 400)}`);
+  console.log('MCP: a client signed in through the window, approved there, and the issues tool listed the issue');
+}
+
+/** The connectors status, as Settings, Connectors asks for it. */
+async function connectorsStatus(run) {
+  return expectStatus('the connectors status', await request(run, 'POST', '/api/native/connectors', { body: { operation: 'status' } }), 200).json;
+}
+
+/** The sidecar runs, on the stand-in Node, and its admin port answered the app. */
+async function sidecarRunning(run, launch) {
+  const status = await until(`launch ${launch}: the connectors sidecar runs`, run, async () => {
+    const s = await connectorsStatus(run);
+    return s?.sidecar?.state === 'running' && s.connectors?.find((c) => c.id === 'burn-alerts')?.loaded === true ? s : null;
+  });
+  if (status.runtime?.node?.state !== 'ready') throw new Error(`the app's Node is ${JSON.stringify(status.runtime?.node)}`);
+  return status;
+}
+
+/** Connectors: one turned on, with the stand-in Node; the app starts the sidecar with this workspace's settings. */
+async function connectorsOn(run, workspace, project) {
+  const before = await connectorsStatus(run);
+  if (before?.sidecar?.state !== 'stopped') throw new Error(`with no connector on, the sidecar is ${JSON.stringify(before?.sidecar)}`);
+  expectStatus(
+    'turning burn alerts on',
+    await request(run, 'POST', '/api/native/connectors', {
+      body: { operation: 'save', workspaceId: workspace, projectId: project, connector: 'burn-alerts', enabled: true, config: {}, secrets: {} },
+    }),
+    200,
+  );
+  await sidecarRunning(run, 1);
+  const seen = fs.readFileSync(STAND_INS.sidecar, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const first = seen[0];
+  const problems = [];
+  if (first.workspaceId !== workspace) problems.push(`it was given workspace ${first.workspaceId}`);
+  if (first.project !== project) problems.push(`it was given project ${first.project}`);
+  if (first.krnlUrl !== run.url) problems.push(`it was told the core is at ${first.krnlUrl}`);
+  if (first.enabled.join() !== 'burn-alerts') problems.push(`it was given ${first.enabled.join(', ') || 'no connector'} on`);
+  if (first.keys.length !== 3) problems.push(`it was given only ${first.keys.join(', ') || 'no keys'}`);
+  if (first.args[1] !== 'host' || first.args[2] !== '--data-dir') problems.push(`it was started as ${first.args.join(' ')}`);
+  if (problems.length) throw new Error(`the connectors sidecar: ${problems.join('; ')}`);
+  console.log('connectors: one on, and the app started the sidecar with this workspace, its key and the core');
+}
+
+/** The GitHub poller: started by the core, with no GitHub sign-in, and idle. */
+async function githubIdle(run, project) {
+  await until('the GitHub poller started', run, () => run.lines.some((l) => l.includes('[github] the poller started')));
+  const status = expectStatus(
+    'the GitHub poll status',
+    await request(run, 'POST', '/api/native/github', { body: { projectId: project, command: { operation: 'pollStatus' } } }),
+    200,
+  ).json;
+  if (status?.pause !== null || !Array.isArray(status?.repos) || status.repos.length) throw new Error(`the GitHub poller is not idle: ${JSON.stringify(status)}`);
+  console.log('the GitHub poller: started with no sign-in, nothing paused, no repositories');
+}
+
+/** With no GitHub sign-in the poller says nothing but that it started, all launch long: checked just before it quits. */
+function githubSaidNothing(run) {
+  const said = run.lines.filter((l) => l.includes('[github]') && !l.includes('the poller started'));
+  if (said.length) throw withRun(new Error(`the GitHub poller said: ${said.join(' | ')}`), run);
+}
+
+/** krnld: paired with this workspace and marked on, as Agents > Run on this computer leaves it. The app
+ *  starts it when it launches (local_runner.rs `resume`). */
+async function krnldPair(run, workspace) {
+  const { code } = await m(run, 'keys:startPairing', { workspaceId: workspace, label: 'krnld smoke' });
+  const folder = path.join(dir, 'krnld');
+  const home = path.join(dir, 'krnld-home');
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  const paired = await new Promise((resolve) => {
+    execFile(
+      KRNLD,
+      ['pair', run.url, code, '--device', 'krnld-smoke', '--agent', `agent=${STAND_INS.agent}`, '--dir', folder],
+      { env: { HOME: home, PATH: '/usr/bin:/bin' }, timeout: TIMEOUT },
+      (error, stdout, stderr) => resolve({ error, out: `${stdout}${stderr}` }),
+    );
+  });
+  if (paired.error) throw new Error(`krnld pair failed: ${paired.out.replaceAll(code, '<code>')}`);
+  fs.writeFileSync(path.join(folder, 'desktop.json'), JSON.stringify({ enabled: true, keepRunning: false, origin: run.url, workspaceId: workspace }));
+  console.log('krnld: paired with the workspace as krnld-smoke, and on for the next launch');
+}
+
+/** krnld, started by the app, claims a run and the stand-in agent finishes it. */
+async function krnldRun(run, workspace) {
+  const agentId = await until('krnld, started by the app, reached the core', run, async () => {
+    const agents = await q(run, 'runLimits:availability', { workspaceId: workspace, refreshAt: 0 });
+    return (Array.isArray(agents) ? agents : []).find((a) => a.device === 'krnld-smoke' && a.runner === true)?.agentId;
+  });
+  const started = await call(run, 'action', 'runs:start', { agentId, prompt: 'Say hello to the smoke test' });
+  const id = typeof started === 'string' ? started : started.runId;
+  const ended = await until('the run ended', run, async () => {
+    const r = (await q(run, 'runs:list', { workspaceId: workspace })).find((x) => x.run?._id === id)?.run;
+    return ['done', 'failed', 'cancelled'].includes(r?.status) ? r : null;
+  });
+  if (ended.status !== 'done' || !String(ended.tail ?? '').includes(`stand-in ran ${id} as agent@krnld-smoke`)) {
+    throw new Error(`the run ended ${ended.status}: ${String(ended.tail ?? '').slice(-400)}`);
+  }
+  if (!fs.existsSync(path.join(dir, 'krnld', 'krnld.log'))) throw new Error('the app did not start krnld (it has no krnld.log)');
+  console.log('krnld: the app started it, it claimed a run, and the stand-in agent finished it');
+}
+
 /** The smoke test: write, restart, read back. */
 async function writeRestartReadBack() {
   if (ISOLATED && !NO_KEYRING) await failedStart();
+  if (AGENT_PATHS) makeStandIns();
   const first = await launch('first');
   report.launches.push({ url: first.url, marks: first.marks });
   console.log(`launch 1 (new database): ${marksOf(first)}`);
@@ -491,10 +902,22 @@ async function writeRestartReadBack() {
   report.wrote = wrote;
   report.before = await readBack(first, wrote);
   console.log(`wrote a workspace, a project, an issue and a message in #general; read back before quitting: ${JSON.stringify(report.before)}`);
+  if (AGENT_PATHS) {
+    report.agentPaths = {};
+    await githubIdle(first, project);
+    report.agentPaths.github = 'idle';
+    report.agentPaths.kit = await kitSetup(first, workspace);
+    await mcpSignIn(first, workspace);
+    report.agentPaths.mcp = 'signed in';
+    await connectorsOn(first, workspace, project);
+    report.agentPaths.connectors = 'running';
+    await krnldPair(first, workspace);
+  }
 
   // A crash reaches the core a moment after the page fails, as in openInstalled.
   await pause(2000);
   uiCaught(first);
+  if (AGENT_PATHS) githubSaidNothing(first);
   await quit(first);
   const second = await launch('second');
   report.launches.push({ url: second.url, marks: second.marks });
@@ -503,8 +926,16 @@ async function writeRestartReadBack() {
 
   report.after = await readBack(second, wrote);
   console.log(`read back after the restart: ${JSON.stringify(report.after)}`);
+  if (AGENT_PATHS) {
+    await sidecarRunning(second, 2);
+    console.log('connectors: the app started the sidecar again after the restart');
+    report.agentPaths.connectorsAfterRestart = 'running';
+    await krnldRun(second, workspace);
+    report.agentPaths.krnld = 'ran';
+  }
   await pause(2000);
   uiCaught(second);
+  if (AGENT_PATHS) githubSaidNothing(second);
   await quit(second);
 
   const b = report.before;
