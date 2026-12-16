@@ -106,6 +106,111 @@ class RunnerCostTests(unittest.TestCase):
         self.assertTrue(validate("krnl-release.yml", workflow(runner, extra=f"    if: {gate}\n")))
 
 
+RELEASE = "[self-hosted, linux, x64, krnl-release]"
+TAG = "github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')"
+
+
+def secret_job(runner=RELEASE, *, condition=TAG, environment="release", secret="secrets.TAURI_SIGNING_PRIVATE_KEY",
+               trigger="[push, pull_request, workflow_dispatch]", extra=""):
+    lines = [f"on: {trigger}", "jobs:", "  sign:", f"    runs-on: {runner}"]
+    if condition:
+        lines.append(f"    if: {condition}")
+    if environment:
+        lines.append(f"    environment: {environment}")
+    lines += ["    steps:", "      - run: sign", "        env:", f"          KEY: ${{{{ {secret} }}}}"]
+    return "\n".join(lines) + "\n" + extra
+
+
+class ReleaseRunnerTests(unittest.TestCase):
+    """Release secrets reach only the release runner, which no pull request or branch job can reach."""
+
+    def test_the_release_jobs_as_they_are_pass(self):
+        for secret in ("secrets.TAURI_SIGNING_PRIVATE_KEY", "secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+                       "secrets.KRNL_RELEASES_TOKEN"):
+            with self.subTest(secret=secret):
+                self.assertEqual(validate("krnl-release.yml", secret_job(secret=secret)), [])
+        krnld = secret_job(condition=TAG.replace("app-v", "krnld-v"))
+        self.assertEqual(validate("krnld-release.yml", krnld), [])
+        # A release tag or a manual run on main, the gate decides which.
+        for condition in (
+            "${{ !github.event.deleted && ( (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v'))"
+            " || github.event_name == 'workflow_dispatch' ) }}",
+            f"${{{{ !cancelled() && {TAG} && needs.linux.result == 'success' }}}}",
+        ):
+            with self.subTest(condition=condition):
+                self.assertEqual(validate("krnl-release.yml", secret_job(condition=condition)), [])
+
+    def test_a_release_secret_off_the_release_runner_fails(self):
+        for runner in ("[self-hosted, linux, x64, krnl-2404]", "[self-hosted, linux, x64, krnl-linux]",
+                       "[self-hosted, macOS, ARM64, krnl-mac]", "boat", "ubuntu-latest"):
+            with self.subTest(runner=runner):
+                errors = validate("krnl-release.yml", secret_job(runner, condition=f"{TAG} && {GUARD}"))
+                self.assertIn("sign: TAURI_SIGNING_PRIVATE_KEY may only reach the release runner: "
+                              "runs-on: [self-hosted, linux, x64, krnl-release]", errors)
+
+    def test_secret_names_are_matched_without_regard_to_case(self):
+        errors = validate("krnl-release.yml", secret_job("[self-hosted, linux, x64, krnl-2404]",
+                                                         secret="SECRETS.krnl_releases_token"))
+        self.assertIn("sign: KRNL_RELEASES_TOKEN may only reach the release runner: "
+                      "runs-on: [self-hosted, linux, x64, krnl-release]", errors)
+
+    def test_each_release_secret_needs_its_environment(self):
+        for environment in ("", "production", "'release '", "{name: other}"):
+            with self.subTest(environment=environment):
+                self.assertIn("sign: a job that names TAURI_SIGNING_PRIVATE_KEY needs `environment: release`",
+                              validate("krnl-release.yml", secret_job(environment=environment)))
+        self.assertEqual(validate("krnl-release.yml", secret_job(environment="{name: release, url: x}")), [])
+        mac = secret_job("[self-hosted, macOS, ARM64, krnl-mac]", secret="secrets.APPLE_CERTIFICATE",
+                         extra="    timeout-minutes: 60\n")
+        self.assertEqual(validate("krnl-release.yml", mac), [])
+        self.assertIn("sign: a job that names APPLE_CERTIFICATE needs `environment: release`",
+                      validate("krnl-release.yml", mac.replace("    environment: release\n", "")))
+        self.assertIn("sign: APPLE_CERTIFICATE may only reach the Mac release runner",
+                      validate("krnl-release.yml", secret_job(secret="secrets.APPLE_CERTIFICATE")))
+        fly = (f"on: workflow_dispatch\njobs:\n  publish:\n    runs-on: {LINUX}\n    environment: krnl-cloud-core\n"
+               "    steps:\n      - run: x\n        env:\n          T: ${{ secrets.FLY_API_TOKEN }}\n")
+        self.assertEqual(validate("krnl-cloud-core-publish.yml", fly), [])
+        self.assertEqual(validate("krnl-cloud-core-publish.yml", fly.replace("krnl-cloud-core\n", "release\n")),
+                         ["publish: a job that names FLY_API_TOKEN needs `environment: krnl-cloud-core`"])
+
+    def test_secrets_must_be_named(self):
+        for secret in ("secrets[format('TAURI_{0}', 'SIGNING_PRIVATE_KEY')]", "toJSON(secrets)", "toJson( secrets )"):
+            with self.subTest(secret=secret):
+                self.assertIn("sign: name each secret as secrets.NAME, not secrets[...] or toJSON(secrets)",
+                              validate("krnl-release.yml", secret_job(secret=secret)))
+
+    def test_no_release_secret_outside_a_job(self):
+        text = "env:\n  KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}\n" + job(GUARD)
+        self.assertIn("a release secret is named outside a job, where every job would get it", validate("pr.yml", text))
+
+    def test_the_release_runner_takes_only_the_release_workflows(self):
+        for filename in ("krnl-ci.yml", "krnl-smoke.yml", "krnl-cloud-core-publish.yml", "probe.yml"):
+            with self.subTest(filename=filename):
+                self.assertIn("sign: krnl-release takes only the release workflows' jobs",
+                              validate(filename, secret_job()))
+
+    def test_no_pull_request_can_start_a_job_on_the_release_runner(self):
+        message = ("sign: a pull request could start a job on krnl-release; "
+                   "its `if:` must be false for every pull request")
+        for condition in ("", GUARD, SAME_REPO, "always()", "!github.event.deleted",
+                          f"github.event_name == 'pull_request' && {SAME_REPO}",
+                          f"{TAG} || github.event_name == 'pull_request'",
+                          "${{ github.event_name == 'push' }} ${{ true }}"):
+            with self.subTest(condition=condition):
+                self.assertIn(message, validate("krnl-release.yml", secret_job(condition=condition)))
+        # Even in a workflow that pull requests do not start today: one may tomorrow.
+        self.assertIn(message, validate("krnl-release.yml", secret_job(condition="", trigger="push")))
+
+    def test_the_release_runner_is_never_in_a_matrix(self):
+        extra = "    strategy:\n      matrix:\n        include:\n          - runner: krnl-release\n"
+        text = workflow("[self-hosted, linux, x64, '${{ matrix.runner }}']", trigger="push", extra=extra)
+        self.assertEqual(validate("krnl-release.yml", text), ["example: runner matrix has a label outside the allowlist"])
+
+    def test_the_release_runner_has_no_docker_either(self):
+        self.assertIn("sign: the isolated runner has no Docker socket",
+                      validate("krnl-release.yml", secret_job(extra="    container: ubuntu:24.04\n")))
+
+
 class ForkPullRequestTests(unittest.TestCase):
     def test_self_hosted_jobs_skip_pull_requests_from_forks(self):
         for condition in (

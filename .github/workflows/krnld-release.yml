@@ -66,7 +66,8 @@ jobs:
   releases-token:
     name: releases token
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
-    runs-on: [self-hosted, linux, x64, krnl-2404]
+    runs-on: [self-hosted, linux, x64, krnl-release]
+    environment: release
     steps:
       - name: Check the token may publish in the releases repository
         env:
@@ -219,7 +220,8 @@ jobs:
     name: sign
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     needs: [build, build-linux-arm64, build-mac-arm64, build-mac-intel, check, check-mac-arm64, check-mac-intel]
-    runs-on: [self-hosted, linux, x64, krnl-2404]
+    runs-on: [self-hosted, linux, x64, krnl-release]
+    environment: release
     permissions: *stage_permissions
     outputs:
       signatures: ${{ steps.signatures.outputs.digest }}
@@ -434,7 +436,8 @@ jobs:
     name: publish
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     needs: [releases-token, build, build-linux-arm64, build-mac-arm64, build-mac-intel, sign, check, check-mac-arm64, check-mac-intel, release-files]
-    runs-on: [self-hosted, linux, x64, krnl-2404]
+    runs-on: [self-hosted, linux, x64, krnl-release]
+    environment: release
     permissions: *read_stage
     # Shares the group in krnl-release.yml because both jobs write the same branch.
     concurrency:

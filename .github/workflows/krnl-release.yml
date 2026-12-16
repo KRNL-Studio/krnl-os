@@ -82,7 +82,8 @@ jobs:
   releases-token:
     name: releases token
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
-    runs-on: [self-hosted, linux, x64, krnl-2404]
+    runs-on: [self-hosted, linux, x64, krnl-release]
+    environment: release
     steps:
       - name: Check the token may publish in the releases repository
         env:
@@ -398,9 +399,13 @@ jobs:
 
   # The Mac app and its .dmg signed with the Developer ID and notarised by Apple (GATE-APPLE), so a Mac
   # opens them without a warning. In a job of its own for the reason the release key is (see sign,
-  # below): the certificate's key could sign anything as KRNL Studio, so it never reaches a job where
-  # build scripts or the bundler run. This job runs only Apple's own tools on the built packages.
-  # With no Developer ID in this repository's secrets it passes the build's ad hoc packages on.
+  # below): the certificate's key could sign anything as KRNL Studio, so no step of a build job has it.
+  # This job runs only Apple's own tools on the built packages. A separate job is not a separate
+  # machine, though: on krnl-mac this job runs as the same macOS user as the mac build above, so a
+  # process that build left running could use the keychain while this job has it unlocked. Until the
+  # job has a runner of its own, under another user or in a throwaway VM, that is the gap
+  # (docs/release-runbook.md, "Mac signing runner"). Its secrets are the release environment's.
+  # With no Developer ID among them it passes the build's ad hoc packages on.
   #   APPLE_CERTIFICATE           the Developer ID Application certificate and key, a .p12 in base64
   #   APPLE_CERTIFICATE_PASSWORD  the .p12's password
   #   APPLE_TEAM_ID               the expected Developer ID team, required on tags
@@ -412,6 +417,7 @@ jobs:
     permissions: *stage_permissions
     if: *app_mac
     runs-on: [self-hosted, macOS, ARM64, krnl-mac]
+    environment: release
     timeout-minutes: 120
     # Every later job takes this digest when signed, or the build's digest for an ad hoc rehearsal.
     outputs:
@@ -848,7 +854,8 @@ jobs:
     name: sign
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
     needs: [linux, mac, apple, open-linux, open-mac, open-mac-intel, update-linux]
-    runs-on: [self-hosted, linux, x64, krnl-2404]
+    runs-on: [self-hosted, linux, x64, krnl-release]
+    environment: release
     permissions: *stage_permissions
     outputs:
       signatures: ${{ steps.signatures.outputs.digest }}
@@ -910,7 +917,8 @@ jobs:
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
     needs: [releases-token, linux, apple, open-linux, open-mac, open-mac-intel, update-linux, sign]
     permissions: *read_stage
-    runs-on: [self-hosted, linux, x64, krnl-2404]
+    runs-on: [self-hosted, linux, x64, krnl-release]
+    environment: release
     # Both publish jobs write the public repository's main branch. Let one finish before the other
     # switches its channel. GitHub keeps one waiting job, so finish the pair before pushing more tags.
     concurrency:

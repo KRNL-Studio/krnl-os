@@ -165,6 +165,75 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
         )
 
 
+# Secrets that sign or publish a release, and the GitHub environment each must be read from. The owner
+# keeps them there, behind the owner's approval and a rule that lets in only main and release tags.
+RELEASE_ENVIRONMENTS = {"TAURI_SIGNING_": "release", "APPLE_": "release", "KRNL_RELEASES_TOKEN": "release",
+                        "FLY_API_TOKEN": "krnl-cloud-core"}
+RELEASE_RUNNER = ["self-hosted", "linux", "x64", "krnl-release"]
+# Jobs that sign on a runner that also builds. Only ever shorter: the apple job leaves once the Mac
+# signing runner of docs/release-runbook.md exists.
+SHARED_SIGNING_RUNNERS = {("krnl-release", "apple")}
+BUILD_COMMAND = re.compile(r"(^|[\s;&|(])(npm|npx|cargo|rustup|node)\s")
+
+
+def all_jobs():
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        for job_id, job in read_workflow(path.stem)["jobs"].items():
+            yield path.stem, job_id, job
+
+
+def labels(job):
+    runner = job.get("runs-on")
+    return tuple(runner) if isinstance(runner, list) else (runner,)
+
+
+def secrets_named(job):
+    return {name.upper() for name in re.findall(r"secrets\.([A-Za-z_]\w*)", json.dumps(job), re.IGNORECASE)}
+
+
+class ReleaseSecretTests(unittest.TestCase):
+    def test_every_job_that_names_a_release_secret_reads_it_from_its_environment(self):
+        found = set()
+        for workflow, job_id, job in all_jobs():
+            for name in secrets_named(job):
+                wanted = next((env for prefix, env in RELEASE_ENVIRONMENTS.items() if name.startswith(prefix)), None)
+                if wanted:
+                    found.add((workflow, job_id))
+                    with self.subTest(workflow=workflow, job=job_id, secret=name):
+                        self.assertEqual(job.get("environment"), wanted)
+        self.assertTrue({(DESKTOP, "sign"), (DESKTOP, "publish"), (DESKTOP, "releases-token"), (DESKTOP, "apple"),
+                         (RUNNER, "sign"), (RUNNER, "publish"), (RUNNER, "releases-token"),
+                         ("krnl-cloud-core-publish", "publish")} <= found, found)
+
+    def test_the_linux_jobs_that_sign_or_publish_run_on_the_release_runner(self):
+        for workflow in (DESKTOP, RUNNER):
+            jobs = read_workflow(workflow)["jobs"]
+            for job_id in ("releases-token", "sign", "publish"):
+                with self.subTest(workflow=workflow, job=job_id):
+                    self.assertEqual(jobs[job_id]["runs-on"], RELEASE_RUNNER)
+                    self.assertNotIn("pull_request", jobs[job_id]["if"].replace("!= 'pull_request'", ""))
+        # And nothing else does: the release runner holds no job that builds.
+        on_release = {(workflow, job_id) for workflow, job_id, job in all_jobs() if job.get("runs-on") == RELEASE_RUNNER}
+        self.assertEqual(on_release, {(w, j) for w in (DESKTOP, RUNNER) for j in ("releases-token", "sign", "publish")})
+
+    def test_the_mac_signing_job_shares_its_runner_with_no_build(self):
+        # Every label set a job that signs with the Developer ID runs on, against every job that builds.
+        signing = {(workflow, job_id): labels(job) for workflow, job_id, job in all_jobs()
+                   if any(name.startswith("APPLE_") for name in secrets_named(job))}
+        self.assertIn((DESKTOP, "apple"), signing)
+        shared = set()
+        for workflow, job_id, job in all_jobs():
+            commands = "\n".join(step.get("run", "") for step in job.get("steps", []))
+            if not BUILD_COMMAND.search(commands):
+                continue
+            for signer, signer_labels in signing.items():
+                if labels(job) == signer_labels and (workflow, job_id) != signer:
+                    shared.add(signer)
+        self.assertEqual(shared, SHARED_SIGNING_RUNNERS,
+                         "a signing job shares its runner with a build: give it a runner of its own, or, once it "
+                         "has one, remove it from SHARED_SIGNING_RUNNERS")
+
+
 class WorkflowScopeTests(unittest.TestCase):
     def test_pr_paths(self):
         filters = {name: read_workflow(name)["on"]["pull_request"]["paths"] for name in SCOPED}

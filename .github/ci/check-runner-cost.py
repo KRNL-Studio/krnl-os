@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fail closed when a workflow can use a runner outside the CI cost policy."""
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -8,6 +9,22 @@ from pathlib import Path
 import yaml
 
 LINUX_LABELS = {"krnl-2204", "krnl-2404", "krnl-2604", "krnl-linux"}
+# The Linux guest that holds release secrets. Its gate (runner/job-gate.sh) takes only a release tag's
+# push and a manual run on main. Only the release workflows' own jobs may name it, never through a
+# matrix, and each with an `if:` that no pull request can meet.
+RELEASE_LABEL = "krnl-release"
+RELEASE_RUNNER = ["self-hosted", "linux", "x64", RELEASE_LABEL]
+MAC_RUNNER = ["self-hosted", "macOS", "ARM64", "krnl-mac"]
+# Secrets that sign or publish a release, and where a job that names one must run. Each is kept in a
+# GitHub environment whose rules let only the owner's refs in and need the owner's approval
+# (docs/release-runbook.md). Names are matched without regard to case, as GitHub does.
+RELEASE_SECRETS = re.compile(r"TAURI_SIGNING_\w*|KRNL_RELEASES_TOKEN")
+APPLE_SECRETS = re.compile(r"APPLE_\w*")
+ENVIRONMENTS = {"TAURI_SIGNING_": "release", "KRNL_RELEASES_TOKEN": "release", "APPLE_": "release",
+                "FLY_API_TOKEN": "krnl-cloud-core"}
+SECRET = re.compile(r"\bsecrets\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
+# secrets[...] and toJSON(secrets) reach a secret without naming it, so no rule above could see it.
+ANY_SECRET = re.compile(r"\bsecrets\s*(\[|\))", re.IGNORECASE)
 # GitHub-hosted Linux bills a whole minute a run while the repository is private. The CLA check skips
 # the owner's and bots' pull requests, so it runs only for outside contributors.
 HOSTED_LINUX = {"backup.yml": {"backup", "restore-check"}, "uptime.yml": {"uptime"}, "cla.yml": {"cla"}}
@@ -77,22 +94,55 @@ def split_top(expression, operator):
     return parts
 
 
-def excludes_fork_prs(expression):
-    """True only if the condition is false whenever the event is a pull request from a fork."""
+def excludes_fork_prs(expression, false_terms=NOT_FORK_PR):
+    """True only if the condition is false whenever the event is a pull request from a fork (or, with
+    NOT_PR, whenever it is any pull request)."""
     expression = expression.strip()
     if not expression:
         return False
     if len(alternatives := split_top(expression, "||")) > 1:
-        return all(excludes_fork_prs(part) for part in alternatives)
+        return all(excludes_fork_prs(part, false_terms) for part in alternatives)
     if len(terms := split_top(expression, "&&")) > 1:
-        return any(excludes_fork_prs(part) for part in terms)
+        return any(excludes_fork_prs(part, false_terms) for part in terms)
     if expression.startswith("(") and expression.endswith(")"):
         try:
             split_top(expression[1:-1], "||")  # "(a) == (b)" does not open and close at its ends
         except ValueError:
             return False
-        return excludes_fork_prs(expression[1:-1])
-    return expression in NOT_FORK_PR
+        return excludes_fork_prs(expression[1:-1], false_terms)
+    return expression in false_terms
+
+
+# Each of these is false for every pull request, a same-repository one included.
+NOT_PR = NOT_FORK_PR - {SAME_REPO}
+
+
+def environment_name(job):
+    environment = job.get("environment")
+    if isinstance(environment, dict):
+        environment = environment.get("name")
+    return environment if isinstance(environment, str) else None
+
+
+def check_secrets(job_id, job, runner):
+    """A job that names a release secret runs where only the owner's refs reach, in its environment."""
+    errors = []
+    text = json.dumps(job)
+    if ANY_SECRET.search(text):
+        errors.append(f"{job_id}: name each secret as secrets.NAME, not secrets[...] or toJSON(secrets)")
+    names = sorted({name.upper() for name in SECRET.findall(text)})
+    for name in names:
+        wanted = next((env for prefix, env in ENVIRONMENTS.items() if name.startswith(prefix)), None)
+        if wanted and environment_name(job) != wanted:
+            errors.append(f"{job_id}: a job that names {name} needs `environment: {wanted}`")
+    release = [name for name in names if RELEASE_SECRETS.fullmatch(name)]
+    if release and runner != RELEASE_RUNNER:
+        errors.append(f"{job_id}: {', '.join(release)} may only reach the release runner: "
+                      f"runs-on: [{', '.join(RELEASE_RUNNER)}]")
+    apple = [name for name in names if APPLE_SECRETS.fullmatch(name)]
+    if apple and runner != MAC_RUNNER:
+        errors.append(f"{job_id}: {', '.join(apple)} may only reach the Mac release runner")
+    return errors
 
 
 def triggers(events):
@@ -170,11 +220,28 @@ def validate(filename, text):
     elif events == "schedule" or isinstance(events, list) and "schedule" in events:
         errors.append("schedule is outside the allowlist")
 
+    outside = json.dumps({key: value for key, value in workflow.items() if key != "jobs"})
+    if ANY_SECRET.search(outside) or any(
+            next((True for prefix in ENVIRONMENTS if name.upper().startswith(prefix)), False)
+            for name in SECRET.findall(outside)):
+        errors.append("a release secret is named outside a job, where every job would get it")
+
     for job_id, job in workflow["jobs"].items():
         if not isinstance(job, dict):
             raise ValueError(f"{job_id}: expected a job mapping")
         runner = job.get("runs-on")
         condition = job.get("if", "")
+        errors.extend(check_secrets(job_id, job, runner))
+        if runner == RELEASE_RUNNER:
+            if filename not in RELEASE_TAGS:
+                errors.append(f"{job_id}: {RELEASE_LABEL} takes only the release workflows' jobs")
+            if (not isinstance(condition, str) or not one_expression(normalized(condition)) or
+                    not excludes_fork_prs(normalized(condition), NOT_PR)):
+                errors.append(f"{job_id}: a pull request could start a job on {RELEASE_LABEL}; "
+                              "its `if:` must be false for every pull request")
+            if "services" in job or "container" in job:
+                errors.append(f"{job_id}: the isolated runner has no Docker socket")
+            continue
         if (pull_requests and (isinstance(runner, list) and runner[:1] == ["self-hosted"] or runner == BOAT) and
                 (not isinstance(condition, str) or not one_expression(normalized(condition)) or
                  not excludes_fork_prs(normalized(condition)))):
