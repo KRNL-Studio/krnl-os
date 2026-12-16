@@ -6,6 +6,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { activeHomeClient, activeHomeId, activeHomeOrigin, fetchOn } from '@/homes/active';
 import { HOME_BEARER } from '@/homes/transport';
 import { eitherSignal, type ConvexReactClient } from '../backend/client';
+import { MAX_UPLOAD_BYTES, UPLOAD_EMPTY, UPLOAD_TOO_LARGE } from '@/lib/uploadLimits';
 
 export type DocumentAttachment = {
   storageId: Id<'_storage'>;
@@ -112,8 +113,8 @@ async function uploadTo(
   const check = () => {
     if (signal.aborted || client?.isClosed) throw cancelled();
   };
-  if (!file.size) throw new Error('Choose a file with content.');
-  if (file.size > 100 * 1024 * 1024) throw new Error('Files must be 100 MB or smaller.');
+  if (!file.size) throw new Error(UPLOAD_EMPTY);
+  if (file.size > MAX_UPLOAD_BYTES) throw new Error(UPLOAD_TOO_LARGE);
   options.onProgress?.(0);
   const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
   check();

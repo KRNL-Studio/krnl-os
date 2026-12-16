@@ -1,13 +1,15 @@
-import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { filenameFromURL } from '@blocknote/core';
 import { useBlockNoteEditor, type FilePanelProps } from '@blocknote/react';
+import { ConvexError } from 'convex/values';
 import { Loader2, Upload } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { SegmentedControl } from '@/components/ui/segmented';
 import { errorText } from '@/lib/errors';
 import type { DocumentEditor } from './databaseBlock';
-import { roomBelow, WEB_LINK } from './filePanelRoom';
+import { fileProblem, roomBelow, WEB_LINK } from './filePanelRoom';
+import { caretAfter } from './startBody';
 
 type BlockUpdate = Parameters<DocumentEditor['updateBlock']>[1];
 
@@ -23,6 +25,10 @@ const KIND: Record<string, { a: string; noun: string; short: string }> = {
  * An empty image, video, sound or file block's panel (F43): the app's own button to choose a file, never the
  * browser's "Choose File  No file chosen", and a field for a link. It opens under its block, and the blocks after
  * it move down while it is open, so it never covers them.
+ *
+ * From the keyboard: the panel takes the focus as it opens (Tab inside the editor would indent instead), Tab moves
+ * between its controls, and Escape closes it and gives the editor the focus back (BlockNote's FilePanelController).
+ * Once the block has its file the caret goes on past it and the editor has the focus again.
  */
 export function DocumentFilePanel({ blockId, reserveRoom = true }: FilePanelProps & { reserveRoom?: boolean }) {
   // A fresh panel for each block, so a half-typed link or an error never carries over to another one.
@@ -53,12 +59,23 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
     // The box first exists once the block does.
   }, [present]);
 
+  useEffect(() => {
+    box.current
+      ?.querySelector<HTMLElement>('button:not(:disabled), input:not([type="file"]):not(:disabled)')
+      ?.focus({ preventScroll: true });
+  }, [present]);
+
   if (!block) return null;
   const kind = KIND[block.type] ?? KIND.file;
   const accept = editor.schema.blockSpecs[block.type]?.implementation.meta?.fileBlockAccept?.join(',') || undefined;
 
   const upload = async (file: File) => {
     if (!editor.uploadFile) return;
+    const problem = fileProblem(file, accept, kind.a);
+    if (problem) {
+      setFailed(problem);
+      return;
+    }
     setBusy(true);
     setFailed('');
     try {
@@ -66,8 +83,10 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
       if (!editor.getBlock(blockId)) return;
       const update = typeof uploaded === 'string' ? { props: { name: file.name, url: uploaded } } : uploaded;
       editor.updateBlock(blockId, update as BlockUpdate);
+      caretAfter(editor, blockId);
     } catch (error) {
-      setFailed(errorText(error) || 'Could not upload. Try again');
+      // The server's own words when it sent some; otherwise a network or storage failure, which a retry may fix.
+      setFailed(error instanceof ConvexError ? errorText(error) : 'Could not upload. Try again.');
     } finally {
       setBusy(false);
     }
@@ -78,10 +97,11 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
     const url = link.trim();
     if (!url || !editor.getBlock(blockId)) return;
     if (!WEB_LINK.test(url)) {
-      setFailed('Paste a link that starts with https:// or http://');
+      setFailed('Paste a link that starts with https:// or http://.');
       return;
     }
     editor.updateBlock(blockId, { props: { name: filenameFromURL(url), url } } as BlockUpdate);
+    caretAfter(editor, blockId);
   };
 
   return (

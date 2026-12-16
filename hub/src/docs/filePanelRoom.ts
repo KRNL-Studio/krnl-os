@@ -1,3 +1,5 @@
+import { MAX_UPLOAD_BYTES, UPLOAD_EMPTY, UPLOAD_TOO_LARGE } from '@/lib/uploadLimits';
+
 /** The room left between the panel and the block after it: the panel's 8 px offset, then 8 px of air. */
 export const PANEL_GAP = 16;
 
@@ -13,3 +15,28 @@ export function roomBelow(blockId: string, height: number) {
 
 /** Only a web address can be shown or played from a link; anything else (`javascript:`, `data:`) is refused. */
 export const WEB_LINK = /^https?:\/\/\S+$/i;
+
+/** Whether `file` is a kind the block takes, by its `accept` list (`image/*`, `.pdf`, `video/mp4`). */
+export function accepts(file: File, accept: string | undefined) {
+  const kinds = (accept ?? '')
+    .split(',')
+    .map((kind) => kind.trim().toLowerCase())
+    .filter(Boolean);
+  if (!kinds.length) return true;
+  const type = file.type.toLowerCase();
+  const name = file.name.toLowerCase();
+  return kinds.some((kind) =>
+    kind.startsWith('.') ? name.endsWith(kind) : kind.endsWith('/*') ? type.startsWith(kind.slice(0, -1)) : type === kind,
+  );
+}
+
+/**
+ * What is wrong with a chosen file before it is sent, or '' when nothing is: one the block does not show (the
+ * picker can be set to any file), an empty one, or one past the upload service's limit (uploadLimits.ts).
+ */
+export function fileProblem(file: File, accept: string | undefined, kind: string) {
+  if (!accepts(file, accept)) return `That file is not ${kind}. Choose ${kind}.`;
+  if (!file.size) return UPLOAD_EMPTY;
+  if (file.size > MAX_UPLOAD_BYTES) return UPLOAD_TOO_LARGE;
+  return '';
+}
