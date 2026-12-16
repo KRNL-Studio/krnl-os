@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { ConvexReactClient, retryAfterSeconds } from '../src/backend/client';
 import type { HomeTransport } from '../src/homes/transport';
-import { rateLimitedText, secondsUntil } from '../src/shell/NotAnsweringBar';
+import { rateLimitedText, secondsUntil } from '../src/shell/barText';
 
 vi.mock('@supabase/realtime-js', () => ({
   REALTIME_SUBSCRIBE_STATES: { SUBSCRIBED: 'SUBSCRIBED', CHANNEL_ERROR: 'CHANNEL_ERROR' },
@@ -279,7 +279,11 @@ test('a sign-in token that cannot be fetched afresh is tried again later, not ta
   let away = true;
   const { client, seen } = server(() => (seen.requests.at(-1)?.token === 'fresh' ? { status: 200 } : { status: 401 }));
   const refused = vi.fn();
-  client.setAuth(async ({ forceRefreshToken }) => (forceRefreshToken ? (away ? null : 'fresh') : 'held'), undefined, refused);
+  client.setAuth(
+    async ({ forceRefreshToken }) => (forceRefreshToken ? (away ? null : 'fresh') : 'held'),
+    undefined,
+    refused,
+  );
   client.subscribe('users:me', {}, () => {});
   await vi.advanceTimersByTimeAsync(10);
   expect(seen.requests.map((r) => r.token)).toEqual(['held', null]);

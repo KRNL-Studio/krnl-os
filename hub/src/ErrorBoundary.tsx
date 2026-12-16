@@ -2,7 +2,8 @@ import { Component, type ReactNode } from 'react';
 import { isChunkError, reloadForUpdate } from '@/lib/chunkReload';
 import { reportClientError } from '@/lib/reportError';
 import { Button } from '@/components/ui/button';
-import { HomeAway, pageAnswers } from '@/shell/HomeAway';
+import { HomeAway } from '@/shell/HomeAway';
+import { pageAnswers } from '@/shell/pageAnswers';
 
 /** `home` is for a page file that failed: whether this page's address answers, null until asked. */
 type State = { error: unknown; chunk: boolean; reloading: boolean; home: 'asking' | 'answers' | 'away' | null };

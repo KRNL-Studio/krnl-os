@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { ConvexReactClient } from '../src/backend/client';
 import type { HomeTransport } from '../src/homes/transport';
-import { notAnsweringText } from '../src/shell/NotAnsweringBar';
+import { notAnsweringText } from '../src/shell/notAnsweringText';
 
 vi.mock('@supabase/realtime-js', () => ({
   REALTIME_SUBSCRIBE_STATES: { SUBSCRIBED: 'SUBSCRIBED', CHANNEL_ERROR: 'CHANNEL_ERROR' },

@@ -1,26 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { notAnsweringText } from './notAnsweringText';
+import { pageAnswers } from './pageAnswers';
 
-/** A probe that hangs is an answer too: no answer. */
-const PROBE_TIMEOUT_MS = 5_000;
 /** Pauses between asks, growing to ten seconds, the way src/lib/chunkReload.ts waits. */
 const FIRST_PAUSE_MS = 1_000;
 const LAST_PAUSE_MS = 10_000;
-
-/** Whether this page's own address answers. A 5xx is a proxy or a server still starting, so not yet. */
-export async function pageAnswers(): Promise<boolean> {
-  const stop = new AbortController();
-  const timer = setTimeout(() => stop.abort(), PROBE_TIMEOUT_MS);
-  try {
-    const res = await fetch(window.location.href, { method: 'HEAD', cache: 'no-store', signal: stop.signal });
-    return res.status < 500;
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 /** The page's files come from the app on this computer in its own window, whichever home is open there. Read here
  *  rather than from ./locality, which needs the homes: this screen is shown when the app itself failed to load. */

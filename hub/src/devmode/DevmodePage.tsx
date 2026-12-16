@@ -122,9 +122,7 @@ export function DevmodePage() {
                       in to this KRNL OS: it waits for your answer and then connects.
                     </p>
                   )}
-                  {!local && handoff === 'app' && (
-                    <p data-slot="devmode-no-app">{NO_APP_BEFORE}</p>
-                  )}
+                  {!local && handoff === 'app' && <p data-slot="devmode-no-app">{NO_APP_BEFORE}</p>}
                 </div>
               )}
               {signing === false && (

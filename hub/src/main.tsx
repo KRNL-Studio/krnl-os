@@ -3,7 +3,8 @@ import { installChunkReload, reloadForUpdate } from '@/lib/chunkReload';
 import { watchRouteRise } from '@/lib/rise';
 import { hasSession } from '@/lib/session';
 import { Landing } from '@/pages/Landing';
-import { HomeAway, pageAnswers, UpdatedScreen } from '@/shell/HomeAway';
+import { HomeAway, UpdatedScreen } from '@/shell/HomeAway';
+import { pageAnswers } from '@/shell/pageAnswers';
 import './index.css';
 import './mobile.css';
 

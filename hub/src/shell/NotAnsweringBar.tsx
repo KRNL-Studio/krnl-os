@@ -1,40 +1,38 @@
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 import { CloudOff, Hourglass } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useHomeAnswering } from '@/backend/react';
 import { useOnline } from './OfflineBar';
 import { useLocality } from './locality';
 import { notAnsweringText } from './notAnsweringText';
+import { rateLimitedSpoken, rateLimitedText, secondsUntil } from './barText';
 
-export { notAnsweringText };
-
-/** Whole seconds until `at`, never below 1: the bar shows while the wait runs, and the client asks again at `at`. */
-export function secondsUntil(at: number, now: number): number {
-  return Math.max(1, Math.ceil((at - now) / 1000));
+/** One clock for every bar on the page, read again each second while anything watches it. */
+let clockNow = Date.now();
+const clockListeners = new Set<() => void>();
+let clockTimer: ReturnType<typeof setInterval> | null = null;
+function watchClock(listener: () => void) {
+  clockListeners.add(listener);
+  if (!clockTimer) {
+    clockNow = Date.now();
+    clockTimer = setInterval(() => {
+      clockNow = Date.now();
+      for (const l of [...clockListeners]) l();
+    }, 1000);
+  }
+  return () => {
+    clockListeners.delete(listener);
+    if (!clockListeners.size && clockTimer) {
+      clearInterval(clockTimer);
+      clockTimer = null;
+    }
+  };
 }
-
-/** What the bar says while the server refuses this account for too many requests. */
-export function rateLimitedText(seconds: number): string {
-  return `Too many requests. Trying again in ${seconds} s.`;
-}
-
-/** What a screen reader hears of the wait, once: the time it ends, which stays true, rather than a count that does
- *  not. */
-export function rateLimitedSpoken(at: number): string {
-  const time = new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
-  return `Too many requests. Trying again at ${time}.`;
-}
+const still = () => () => {};
 
 /** The time now, read again every second while `on`. */
 function useNow(on: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!on) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [on]);
-  return now;
+  return useSyncExternalStore(on ? watchClock : still, () => clockNow);
 }
 
 const BAR =
