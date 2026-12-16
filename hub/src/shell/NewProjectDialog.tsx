@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
@@ -9,6 +9,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
+import { prefetchProject } from '@/lib/prefetch';
 import { ColourPicker, cleanKey } from './ColourPicker';
 import { PROJECT_COLOURS } from './projectColour';
 import { useWorkspace } from './workspace';
@@ -36,6 +37,11 @@ export function NewProjectDialog({ open, onOpenChange }: { open: boolean; onOpen
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const key = typedKey ?? (name.trim() ? projectKey(name.trim()) : '');
+  // Create lands on the new project's page, whose code loads on its first visit. Fetched only then, it kept the
+  // old page on screen for seconds after the dialog closed on a slow link, so it loads while the name is typed.
+  useEffect(() => {
+    if (open) prefetchProject();
+  }, [open]);
   const shownColour = colour ?? colourFor(name.trim());
 
   // A refusal is about what was sent: it goes once the form changes or the dialog closes.

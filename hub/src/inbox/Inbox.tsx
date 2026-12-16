@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FocusEvent } from 'react';
 import { useQuery } from 'convex/react';
+import { useLocation, useSearchParams } from 'react-router';
 import { format } from 'date-fns';
 import { Archive, ArchiveRestore, CheckCheck, Clock, FolderPlus, Hash, ListChecks, MailOpen, Undo2, UserPlus } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
@@ -39,9 +40,18 @@ type Ids = Id<'notifications'>[];
 
 export function Inbox() {
   const w = useWorkspace();
+  const { key } = useLocation();
+  // Back to ?older starts a fresh visit. A manual collapse and the first scroll belong to this visit only.
+  return <InboxVisit key={`${w.workspace._id}:${key}`} w={w} />;
+}
+
+function InboxVisit({ w }: { w: ReturnType<typeof useWorkspace> }) {
   const mobile = useIsMobile();
   const [tab, setTabState] = useState<Tab>('open');
-  const [olderShown, setOlderShown] = useState(false);
+  // `?older` (the Agents page's line about older questions) opens the Older group and brings it into view.
+  const [params] = useSearchParams();
+  const askedForOlder = params.has('older');
+  const [olderShown, setOlderShown] = useState(askedForOlder);
   const [openGroups, setOpenGroups] = useState<ReadonlySet<string>>(new Set());
   const [cursor, setCursor] = useState(-1);
   const listed = useQuery(api.inbox.list, { workspaceId: w.workspace._id, done: tab === 'done' });
@@ -65,6 +75,7 @@ export function Inbox() {
   const rows = useMemo(() => [...main, ...(olderShown ? olderRows : [])], [main, olderRows, olderShown]);
   const openEmpty = tab === 'open' && !!listed && !current.length;
   const nothing = !loading && !rows.length && !olderRows.length;
+  const hasOlder = olderRows.length > 0;
 
   // Ticking rows to act on several (KOB-52): a group is one row, and its items go together.
   const entries = useMemo(() => rows.flatMap((r) => (r.entry ? [r.entry] : [])), [rows]);
@@ -107,6 +118,13 @@ export function Inbox() {
   );
   // A row that takes focus (a click, Tab, the list's own arrows) becomes the current row, so E and H act on it.
   const listRef = useRef<HTMLDivElement>(null);
+  // The person asked to go to the older questions: the group is the list's only one. Once, on arrival.
+  const broughtOlder = useRef(false);
+  useEffect(() => {
+    if (!askedForOlder || !hasOlder || broughtOlder.current) return;
+    broughtOlder.current = true;
+    listRef.current?.querySelector('[data-slot=list-group]')?.scrollIntoView?.({ block: 'center' });
+  }, [askedForOlder, hasOlder]);
   const onFocus = (e: FocusEvent) => {
     const el = e.target instanceof Element ? e.target.closest('[data-slot=list-row]') : null;
     const list = listRef.current;
