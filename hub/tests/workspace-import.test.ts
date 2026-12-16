@@ -106,6 +106,10 @@ describe('leftOutLabel', () => {
     expect(leftOutLabel('roomCodes')).toBe('Invite codes');
     expect(leftOutLabel('whatsTrueLinks')).toBe('Product docs links');
   });
+
+  test('names the files of chat messages as it names the other attachments', () => {
+    expect(leftOutLabel('messageMedia')).toBe('Chat attachments');
+  });
 });
 
 describe('welcomeHold', () => {
