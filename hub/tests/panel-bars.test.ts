@@ -91,6 +91,8 @@ describe('the panel and its pages', () => {
   test('the shell puts the marker after every bar and before the page', () => {
     const shell = read('src/shell/Shell.tsx');
     const at = (s: string) => shell.indexOf(s);
+    // The two connection states used to overlap while the bars updated independently.
+    expect(shell).toContain('online ? <NotAnsweringBar /> : <OfflineBar />');
     // Each bar is there, once, so the order below means something.
     for (const bar of ['<OfflineBar />', '<NotAnsweringBar />', '<ClosingBanner />', '<PanelBarsEnd />']) expect(shell.split(bar).length, bar).toBe(2);
     expect(at('<PanelBarsEnd />')).toBeGreaterThan(at('<OfflineBar />'));

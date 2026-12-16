@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client';
-import { installChunkReload, reloadForUpdate } from '@/lib/chunkReload';
+import { installChunkReload } from '@/lib/chunkReload';
+import { ChunkFailure } from '@/shell/ChunkFailure';
 import { watchRouteRise } from '@/lib/rise';
 import { hasSession } from '@/lib/session';
 import { Landing } from '@/pages/Landing';
@@ -17,7 +18,7 @@ if (window.location.pathname === '/' && !hasSession()) {
   // Start fetching the app the moment someone reaches for "Sign in", so the next page is quick.
   const warm = (e: Event) => {
     if ((e.target as Element | null)?.closest?.('a[href="/signin"]')) {
-      void import('./boot');
+      void import('./boot').catch(() => {});
       document.removeEventListener('pointerover', warm);
       document.removeEventListener('focusin', warm);
     }
@@ -25,5 +26,8 @@ if (window.location.pathname === '/' && !hasSession()) {
   document.addEventListener('pointerover', warm, { passive: true });
   document.addEventListener('focusin', warm);
 } else {
-  import('./boot').then((m) => m.boot(), () => void reloadForUpdate());
+  import('./boot').then(
+    (m) => m.boot(),
+    () => createRoot(root).render(<ChunkFailure fullPage />),
+  );
 }

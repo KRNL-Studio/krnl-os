@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { DocEditor as Editor } from '@/lib/lazyPages';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
@@ -69,7 +70,6 @@ function useNarrow() {
   );
 }
 
-const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
 export type RowData = {
   database: Doc<'databases'>;
   views?: Doc<'databaseViews'>[];

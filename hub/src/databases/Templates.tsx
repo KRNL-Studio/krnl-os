@@ -1,4 +1,5 @@
-import { lazy, Suspense, useImperativeHandle, useRef, useState, type Ref } from 'react';
+import { Suspense, useImperativeHandle, useRef, useState, type Ref } from 'react';
+import { DocEditor as Editor } from '@/lib/lazyPages';
 import { useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
@@ -20,8 +21,6 @@ import { Check, Plus } from 'lucide-react';
 import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
 import { Hint } from '@/components/Hint';
 import { PageSkeleton } from '@/components/ui/skeleton';
-
-const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
 
 /** What the database's actions menu reaches in TemplateMenu: a new row from a template, and the Templates sheet. */
 export type TemplateActions = { create: (template?: string) => void; manage: () => void };

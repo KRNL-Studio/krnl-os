@@ -311,6 +311,7 @@ describe.each(['light', 'dark'] as const)('graphics a person must see, %s mode',
     // A row that draws its own fill around the control (a label with hover:bg-fill-hover, as a dialog's list of
     // choices is) gets the lift too: in dark an unchecked radio on such a hovered popover row was 2.96:1.
     expect(found?.[1] ?? '').toContain('label:hover,');
+    expect(rule).toContain("[data-slot='row-check']:not([data-checked], [data-indeterminate], [aria-invalid='true'])");
     expect(rule).toMatch(/\[data-slot='checkbox'\]:not\(\[data-checked\][^{]*\[data-slot='radio-group-item'\][^{]*\{\s*border-color: var\(--subtle-foreground\)/);
     expect(rule).toMatch(/\[data-slot='switch'\]\[data-unchecked\] \{\s*background-color: var\(--subtle-foreground\)/);
     // Unlayered (at the top level, not inside an @layer block), so it wins over the controls' own classes.

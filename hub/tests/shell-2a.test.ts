@@ -65,6 +65,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   resetTitleBarForTests();
   localStorage.clear();
+  sessionStorage.clear();
 });
 
 async function render(node: ReactNode, path = '/w/w1/p/p1/issues') {
@@ -543,7 +544,7 @@ describe('not found and the error panel', () => {
     }
   });
 
-  test('a page whose code has not loaded offers Reload only when a reload can work and none is coming', () => {
+  test('a page whose code has not loaded enables Reload only when a reload can work', () => {
     // Reload offline, or with the home away, lands on the browser's error page.
     expect(chunkLine(true, false, true)).toEqual({ text: 'You are offline. This page opens once you reconnect', reload: false });
     expect(chunkLine(false, false, true)).toEqual({ text: 'You are offline. Reload once you reconnect', reload: false });
@@ -553,8 +554,9 @@ describe('not found and the error panel', () => {
       expect(line.reload).toBe(false);
       expect(line.text).not.toMatch(/updated/);
     }
-    expect(chunkLine(true, true, true).reload).toBe(false);
-    expect(chunkLine(false, true, true)).toEqual({ text: 'KRNL OS was updated. Reload to get the new version', reload: true });
+    // A HEAD request can hang. Leave a manual way out even while it waits.
+    expect(chunkLine(true, true, true).reload).toBe(true);
+    expect(chunkLine(false, true, true)).toEqual({ text: 'This page could not load. Reload to open it', reload: true });
     // It failed offline within a minute of a reload (so none is coming), and the connection is back: nothing was
     // updated, so it does not say so.
     const back = chunkLine(false, true, true, true);

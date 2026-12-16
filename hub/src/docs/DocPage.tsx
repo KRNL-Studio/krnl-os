@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { DocEditor as Editor } from '@/lib/lazyPages';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import {
@@ -59,8 +60,6 @@ import type { DocEditorHandle, OutlineItem } from './DocEditor';
 import { composing } from '@/lib/keys';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { Hint } from '@/components/Hint';
-
-const Editor = lazy(() => import('./DocEditor').then((m) => ({ default: m.DocEditor })));
 
 const PANEL_KEY = 'atlas.docPanel';
 /** The page panel's last state on this device. Storage can be blocked, so every access is guarded. */

@@ -59,9 +59,9 @@ vi.mock('../src/agents/AgentsPage', () => {
   throw new TypeError('Failed to fetch dynamically imported module: /assets/AgentsPage-abc.js');
 });
 
-test('a prefetch that fails is dropped: it reaches no handler that would arm a reload', async () => {
+test('a failed prefetch reaches no handler that would arm a reload', async () => {
   // Offline, or just after a deploy, a pointer passing over a link failed its prefetch, and the failure armed a full
-  // reload that could throw away what someone was typing. Opening the page asks again, and that failure is heard.
+  // reload that could throw away what someone was typing. Only opening the page should surface the failure.
   const unhandled = vi.fn();
   process.on('unhandledRejection', unhandled);
   try {

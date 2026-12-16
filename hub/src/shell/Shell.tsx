@@ -95,7 +95,7 @@ import { homeLabel, OtherHomeItems, useHomeChoices } from '@/homes/HomeSwitcher'
 import { useLocality } from './locality';
 import { useTitleBar, useWindowGround } from './desktopWindow';
 import { LostPage, notFoundLine } from './NotFound';
-import { OfflineBar } from './OfflineBar';
+import { OfflineBar, useOnline } from './OfflineBar';
 import { NotAnsweringBar } from './NotAnsweringBar';
 import { routeTrail } from './routeTrail';
 
@@ -146,6 +146,7 @@ export function Shell() {
 /* The palette and the dialogs live here, not in the sidebar: on a phone the
    sidebar is not mounted until it is opened, and ⌘K has to work regardless. */
 function ShellFrame({ data }: { data: WorkspaceData }) {
+  const online = useOnline();
   const navigate = useNavigate();
   const workspaceId = data.workspace._id;
   const local = useLocality() === 'local';
@@ -205,8 +206,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
           {/* The skip link's target. It takes focus from the link only, so it draws no ring of its own. */}
           <SidebarInset id={MAIN_ID} tabIndex={-1} className="min-w-0 outline-none">
             <PhoneDragStrip />
-            <OfflineBar />
-            <NotAnsweringBar />
+            {online ? <NotAnsweringBar /> : <OfflineBar />}
             <ClosingBanner />
             <PanelBarsEnd />
             <AppPagesAvailableProvider workspaceId={data.workspace._id}>

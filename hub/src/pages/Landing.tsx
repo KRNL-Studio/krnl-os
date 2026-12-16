@@ -1,5 +1,6 @@
-import { lazy, useEffect, useState } from 'react';
+import { Component, lazy, useEffect, useState } from 'react';
 import { ArrowRight, History, KeyRound, ShieldCheck, Smartphone, Terminal as TerminalIcon, Users, Zap } from 'lucide-react';
+import { ChunkFailure } from '@/shell/ChunkFailure';
 import { Logo } from '@/shell/Logo';
 import { LegalLinks } from '@/shell/LegalLinks';
 import { cn } from '@/lib/utils';
@@ -13,6 +14,18 @@ import './landing/landing.css';
 const Rooms = lazy(() => import('./landing/Rooms').then((m) => ({ default: m.Rooms })));
 const Terminal = lazy(() => import('./landing/Terminal').then((m) => ({ default: m.Terminal })));
 
+class DemoBoundary extends Component<{ children: React.ReactNode }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    return this.state.failed ? <ChunkFailure /> : this.props.children;
+  }
+}
+
 /** What a signed-out visitor sees at the site's root. Always light. */
 export function Landing() {
   return (
@@ -22,7 +35,9 @@ export function Landing() {
         <Hero />
         <Section id="rooms" kicker="every tab has a room" title={<>Chat, issues, docs and boards, <span className="l-serif">together</span></>} sub="A workspace is your team’s room. Each project is a room inside it, with everything the work needs.">
           <Near minHeight={520}>
-            <Rooms />
+            <DemoBoundary>
+              <Rooms />
+            </DemoBoundary>
           </Near>
         </Section>
         <Section id="agents" tint kicker="agents on your machines" title={<>Agents join as <span className="l-serif">teammates</span></>} sub="A small runner on each machine starts Claude Code or Codex when someone asks in KRNL OS. The work happens where your code already lives.">
@@ -146,7 +161,9 @@ function Agents() {
     <>
       <Reveal className="mx-auto max-w-3xl">
         <Near minHeight={280}>
-          <Terminal />
+          <DemoBoundary>
+            <Terminal />
+          </DemoBoundary>
         </Near>
       </Reveal>
       <ul className="mx-auto mt-4 grid max-w-5xl gap-2.5 sm:mt-8 sm:grid-cols-2 sm:gap-3 lg:grid-cols-4">

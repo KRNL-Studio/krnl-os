@@ -1,52 +1,53 @@
 import { api } from '../../convex/_generated/api';
 import { isIdOf } from './ids';
+import * as pages from './lazyPages';
 
-/** A prefetch that fails (offline, or a file gone after a deploy) is dropped: nothing asked for the page yet, and a
- *  reload for it could throw away what someone is typing. Opening the page asks again, and that failure is heard. */
-const warm = (load: Promise<unknown>) => void load.catch(() => {});
-
-/** Start loading a heavy page's code before it is opened (on hover, focus or arrival at its list). */
-let docs = false;
-let boards = false;
-
+/** Opening a doc loads these one after another, so ask for all three now. */
 export function prefetchDocs() {
-  if (docs) return;
-  docs = true;
-  // Opening a doc loads these one after another, so ask for all three now.
-  warm(import('@/docs/DocPage'));
-  warm(import('@/docs/DocEditor'));
-  warm(import('@/docs/BlockNoteRender'));
+  pages.DocPage.prefetch();
+  pages.DocEditor.prefetch();
+  pages.BlockNoteRender.prefetch();
 }
 
 export function prefetchBoards() {
-  if (boards) return;
-  boards = true;
-  warm(import('@/boards/BoardPage'));
+  pages.BoardRoute.prefetch();
 }
 
-export const prefetchFor: Record<string, ((path?: string) => void) | undefined> = { docs: prefetchDocs, boards: prefetchBoards };
+export const prefetchFor: Record<string, ((path?: string) => void) | undefined> = {
+  docs: prefetchDocs,
+  boards: prefetchBoards,
+};
 
 /** Load the page a path will open, ahead of the click. Only the one page, never the lot. */
 export function prefetchRoute(path: string) {
   // A signed-in visit to / lands on the inbox; any other path outside /w/ is a public page.
-  if (path === '/') { warm(import('@/inbox/Inbox')); return; }
+  if (path === '/') {
+    pages.Inbox.prefetch();
+    return;
+  }
   const workspace = /^\/w\/[^/]+(?:\/|$)/.exec(path);
   if (!workspace) return;
   // A page inside a project opens through the project's page, which is code of its own: warming
   // only the board under it left the project's page to load after the shell, then the board (KOB-83).
   const inProject = /^\/w\/[^/]+\/p\/[^/]+/.test(path);
-  if (inProject) warm(import('@/pages/Project'));
+  if (inProject) pages.ProjectPage.prefetch();
   // A page or board link (also inside a project) loads its editor or canvas, the slow part.
-  if (/\/databases\/[^/]+/.test(path)) { warm(import('@/databases/DatabasePage')); return; }
+  if (/\/databases\/[^/]+/.test(path)) {
+    pages.DatabasePage.prefetch();
+    return;
+  }
   if (/\/docs\/[^/]+/.test(path)) return prefetchDocs();
-  if (/\/apps\/[^/]+/.test(path)) { warm(import('@/appPages/AppPageRoute')); return; }
+  if (/\/apps\/[^/]+/.test(path)) {
+    pages.AppPageRoute.prefetch();
+    return;
+  }
   if (/\/boards\/[^/]+/.test(path)) return prefetchBoards();
   const page = path.slice(workspace[0].length).split('/')[0];
-  if (page === '' || page === 'inbox') warm(import('@/inbox/Inbox'));
-  else if (page === 'chat') warm(import('@/chat/ChatPage'));
-  else if (page === 'my-issues') warm(import('@/issues/MyIssues'));
-  else if (page === 'agents') warm(import('@/agents/AgentsPage'));
-  else if (page === 'settings') warm(import('@/pages/Settings'));
+  if (page === '' || page === 'inbox') pages.Inbox.prefetch();
+  else if (page === 'chat') pages.WorkspaceChat.prefetch();
+  else if (page === 'my-issues') pages.MyIssues.prefetch();
+  else if (page === 'agents') pages.AgentsPage.prefetch();
+  else if (page === 'settings') pages.Settings.prefetch();
 }
 
 type Prefetcher = { prefetch?: (ref: unknown, args: unknown) => void };

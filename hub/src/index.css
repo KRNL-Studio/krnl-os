@@ -608,7 +608,10 @@
     [data-highlighted],
     [cmdk-item][data-selected='true']
   ) {
-  & :is([data-slot='checkbox']:not([data-checked], [data-indeterminate], [aria-invalid='true']), [data-slot='radio-group-item']:not([aria-invalid='true'])) {
+  & :is([data-slot='checkbox']:not([data-checked], [data-indeterminate], [aria-invalid='true']),
+      [data-slot='row-check']:not([data-checked], [data-indeterminate], [aria-invalid='true']),
+      [data-slot='radio-group-item']:not([aria-invalid='true'])
+    ) {
     border-color: var(--subtle-foreground);
   }
   & [data-slot='switch'][data-unchecked] {

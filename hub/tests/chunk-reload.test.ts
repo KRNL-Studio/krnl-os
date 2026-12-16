@@ -35,6 +35,7 @@ function page() {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-12-01T12:00:00Z'));
   vi.resetModules();
 });
 
@@ -47,9 +48,9 @@ test('a file that failed while the home was down reloads only once the page answ
   const p = page();
   p.up = false;
   const { reloadForUpdate } = await import('../src/lib/chunkReload');
-  expect(reloadForUpdate()).toBe(true);
+  expect(reloadForUpdate()).toBeTypeOf('function');
   // A second failed file while it waits asks nothing more.
-  expect(reloadForUpdate()).toBe(true);
+  expect(reloadForUpdate()).toBeUndefined();
   await vi.advanceTimersByTimeAsync(60_000);
   expect(p.reload).not.toHaveBeenCalled();
   // It kept asking, with pauses that grew: not every second for a minute.
@@ -66,7 +67,7 @@ test('a proxy page or a server still starting (5xx) is not an answer yet', async
   const p = page();
   p.status = 502;
   const { reloadForUpdate } = await import('../src/lib/chunkReload');
-  expect(reloadForUpdate()).toBe(true);
+  expect(reloadForUpdate()).toBeTypeOf('function');
   await vi.advanceTimersByTimeAsync(30_000);
   expect(p.reload).not.toHaveBeenCalled();
   p.status = 200;
@@ -78,16 +79,20 @@ test('a proxy page or a server still starting (5xx) is not an answer yet', async
 test('after a deploy it reloads at once, and not again within the minute', async () => {
   const p = page();
   const first = await import('../src/lib/chunkReload');
-  expect(first.reloadForUpdate()).toBe(true);
+  expect(first.reloadForUpdate()).toBeTypeOf('function');
   await vi.advanceTimersByTimeAsync(0);
   expect(p.reload).toHaveBeenCalledTimes(1);
-  expect(p.overlays).toBe(1);
+  expect(p.overlays).toBe(0);
   // The reloaded page fails again: the files really are missing, so it does not reload in a loop.
   vi.resetModules();
   const again = await import('../src/lib/chunkReload');
-  expect(again.reloadForUpdate()).toBe(false);
-  await vi.advanceTimersByTimeAsync(0);
+  await vi.advanceTimersByTimeAsync(59_999);
+  expect(again.reloadForUpdate()).toBeUndefined();
   expect(p.reload).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1);
+  again.reloadForUpdate();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(p.reload).toHaveBeenCalledTimes(2);
 });
 
 test('a failed preload alone (a prefetch on hover) arms no reload, and is left to reach whoever asked', async () => {
