@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { Hash, RotateCcw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
-import type { FunctionReturnType } from 'convex/server';
+import { getFunctionName, makeFunctionReference, type FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
@@ -19,6 +19,8 @@ import { cn } from '@/lib/utils';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { ItemsBar, type Picked } from '@/components/ItemsBar';
 import { SettingsList } from '@/pages/SettingsSection';
+import { isMissingFunction } from '@/appPages/core';
+import { knownMissing, rememberMissing } from '@/appPages/missing';
 
 type Project = Omit<Doc<'projects'>, 'whatChanged' | 'whatChangedLease'>;
 type Deleting = { kind: 'project'; id: Id<'projects'> } | { kind: 'channel'; id: Id<'channels'> };
@@ -151,23 +153,68 @@ export function SettingsArchive() {
   );
 }
 
-/** How many projects are asked what they hold: an admin with more opens each project's own Archive. */
+/** How many projects are asked what they hold, one by one, on a backend without `archive:projectCounts`. */
 const ASKED = 20;
+
+/** What one project holds archived, as `archive:projectCounts` answers (krnl-api functions/archive.rs). */
+type Held = { projectId: string; pages: number; boards: number; channels: number };
+/** Only the core has it; the legacy hosted backend says it has no such function, and the page asks per project. */
+const PROJECT_COUNTS = makeFunctionReference<'query', { workspaceId: string }, Held[]>('archive:projectCounts');
+
+/**
+ * Every project's archived counts in one call, asked once as the page opens (not watched: the core walks each
+ * project's pages to count them). Undefined while asking; null where the backend has no such function, or could
+ * not answer, so the page asks each project as before.
+ */
+function useProjectCounts(workspaceId: string): Held[] | null | undefined {
+  const client = useConvex();
+  const name = getFunctionName(PROJECT_COUNTS);
+  const missing = knownMissing(client, name);
+  const [answer, setAnswer] = useState<{ client: object; workspaceId: string; value: Held[] | null }>();
+  useEffect(() => {
+    if (missing) return;
+    let live = true;
+    client.query(PROJECT_COUNTS, { workspaceId }).then(
+      (value: Held[]) => live && setAnswer({ client, workspaceId, value }),
+      (e: unknown) => {
+        if (isMissingFunction(e)) rememberMissing(client, name);
+        if (live) setAnswer({ client, workspaceId, value: null });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [client, name, workspaceId, missing]);
+  if (missing) return null;
+  return answer?.client === client && answer.workspaceId === workspaceId ? answer.value : undefined;
+}
 
 /**
  * The other archive: each project that holds archived pages, boards or channels, as a row that opens its Archive.
- * A project with none is not listed, and with none anywhere the section does not show.
+ * A project with none is not listed, and with none anywhere the section does not show. The core counts every
+ * project in one call; a backend without that asks each of the first ASKED projects.
  */
 function InEachProject() {
   const w = useWorkspace();
   const all = listedProjects(w).filter((p) => !p.project.deletingAt);
-  const projects = all.slice(0, ASKED);
-  const more = all.length > ASKED;
-  const channels = useQuery(api.channels.archived, { workspaceId: w.workspace._id });
-  if (!projects.length) return null;
+  const counts = useProjectCounts(w.workspace._id);
+  if (!all.length || counts === undefined) return null;
+  if (counts === null) return <AskEachProject all={all} />;
+  const held = new Map(counts.map((c) => [c.projectId, c]));
   return (
-    // Shown only once a row is: until then, and with nothing archived anywhere, there is nothing to say. Past the
-    // cap it always shows, so the line saying not every project was asked is never hidden.
+    <ElsewhereSection>
+      {all.map(({ project }) => {
+        const c = held.get(project._id);
+        return c && <HoldsRow key={project._id} project={project} pages={c.pages} boards={c.boards} channels={c.channels} />;
+      })}
+    </ElsewhereSection>
+  );
+}
+
+/** "In projects", which shows only once it has a row (with nothing archived anywhere there is nothing to say). Past
+ *  the cap it always shows, so the line saying not every project was asked is never hidden. */
+function ElsewhereSection({ more, children }: { more?: { asked: number; of: number }; children: React.ReactNode }) {
+  return (
     <section
       aria-label="In projects"
       data-slot="archive-elsewhere"
@@ -177,22 +224,34 @@ function InEachProject() {
         <h2 className="type-section">In projects</h2>
       </div>
       <List aria-label="Projects with archived things" density="default" columns={['16px']}>
-        {projects.map(({ project, perms }) => (
-          <ProjectHolds
-            key={project._id}
-            project={project}
-            docs={perms.docs !== 'none'}
-            boards={perms.boards !== 'none'}
-            channels={channels && channels.filter((c) => c.projectId === project._id).length}
-          />
-        ))}
+        {children}
       </List>
       {more && (
         <p className="mt-2 text-xs text-subtle-foreground">
-          {ASKED} of {all.length} projects checked. Each project has its own Archive in its settings.
+          {more.asked} of {more.of} projects checked. Each project has its own Archive in its settings.
         </p>
       )}
     </section>
+  );
+}
+
+/** A backend without `archive:projectCounts` (the legacy hosted one): each of the first ASKED projects is asked. */
+function AskEachProject({ all }: { all: ReturnType<typeof listedProjects> }) {
+  const w = useWorkspace();
+  const projects = all.slice(0, ASKED);
+  const channels = useQuery(api.channels.archived, { workspaceId: w.workspace._id });
+  return (
+    <ElsewhereSection more={all.length > ASKED ? { asked: ASKED, of: all.length } : undefined}>
+      {projects.map(({ project, perms }) => (
+        <ProjectHolds
+          key={project._id}
+          project={project}
+          docs={perms.docs !== 'none'}
+          boards={perms.boards !== 'none'}
+          channels={channels && channels.filter((c) => c.projectId === project._id).length}
+        />
+      ))}
+    </ElsewhereSection>
   );
 }
 
@@ -208,8 +267,7 @@ function ProjectHolds({
   boards: boolean;
   channels: number | undefined;
 }) {
-  const w = useWorkspace();
-  const ws = w.workspace._id;
+  const ws = useWorkspace().workspace._id;
   const client = useConvex();
   // Pages are asked once, not watched: the listing walks every page of the project to find the archived ones, and a
   // live query would walk it again on each edit anywhere in the project. Boards have an index, so they stay live.
@@ -232,9 +290,25 @@ function ProjectHolds({
   const boarded = useQuery(api.boards.archived, boards ? { workspaceId: ws, projectId: project._id } : 'skip');
   // Nothing until every answer is in, so a row never grows as counts arrive.
   if ((docs && pages === undefined) || (boards && boarded === undefined) || channels === undefined) return null;
+  return <HoldsRow project={project} pages={pages ?? 0} boards={boarded?.length ?? 0} channels={channels} />;
+}
+
+/** A project's row: what it holds archived, and the way to its Archive. Nothing when it holds none. */
+function HoldsRow({
+  project,
+  pages,
+  boards,
+  channels,
+}: {
+  project: Pick<Project, '_id' | 'name' | 'color'>;
+  pages: number;
+  boards: number;
+  channels: number;
+}) {
+  const w = useWorkspace();
   const counts = [
-    [pages ?? 0, 'page', 'pages'],
-    [boarded?.length ?? 0, 'board', 'boards'],
+    [pages, 'page', 'pages'],
+    [boards, 'board', 'boards'],
     [channels, 'channel', 'channels'],
   ] as const;
   const held = counts.filter(([n]) => n > 0).map(([n, one, many]) => `${n} ${n === 1 ? one : many}`);
@@ -244,7 +318,7 @@ function ProjectHolds({
       title={project.name}
       lead={[<CrumbMark key="m" colour={project.color} />]}
       meta={held.join(' · ')}
-      href={`/w/${ws}/p/${project._id}/settings/archive`}
+      href={`/w/${w.workspace._id}/p/${project._id}/settings/archive`}
     />
   );
 }

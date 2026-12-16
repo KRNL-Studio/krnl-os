@@ -15,10 +15,18 @@ const held = vi.hoisted(() => ({
   boards: {} as Record<string, { _id: string }[]>,
   channels: [] as { _id: string; name: string; projectId?: string }[],
 }));
-/** Pages are asked once through the client, as the page does; boards and channels are watched. */
+/** Pages are asked once through the client, as the page does; boards and channels are watched. `counts` is the
+ *  core's answer to archive:projectCounts; without it the backend is the legacy one, which has no such function. */
 const client = vi.hoisted(() => ({
   asked: [] as string[],
-  query: async (_: unknown, args: { projectId: string }) => {
+  counted: 0,
+  counts: null as null | { projectId: string; pages: number; boards: number; channels: number }[],
+  query: async (ref: unknown, args: { projectId: string }) => {
+    if (typeof ref === 'object' && ref && getFunctionName(ref as never) === 'archive:projectCounts') {
+      client.counted += 1;
+      if (!client.counts) throw new Error("Could not find public function for 'archive:projectCounts'");
+      return client.counts;
+    }
     client.asked.push(args.projectId);
     return { docs: held.docs[args.projectId] ?? [], canEdit: true };
   },
@@ -38,6 +46,7 @@ vi.mock('../src/backend/react', () => ({
 }));
 
 const { SettingsArchive } = await import('../src/pages/SettingsArchive');
+const { forgetMissing } = await import('../src/appPages/missing');
 const { ProjectArchive } = await import('../src/pages/ProjectArchive');
 
 const FULL = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
@@ -66,6 +75,9 @@ beforeEach(() => {
   held.boards = {};
   held.channels = [];
   client.asked = [];
+  client.counted = 0;
+  client.counts = null;
+  forgetMissing();
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
 });
@@ -79,6 +91,8 @@ afterEach(async () => {
 
 async function show(w: WorkspaceData, page: ReactElement) {
   await act(() => root.render(h(WorkspaceContext, { value: w }, h(MemoryRouter, null, page))));
+  // The one call's answer (or its "not here"), then what the page asks after it.
+  await act(async () => {});
   await act(async () => {});
   return host.querySelector('[data-slot="archive-elsewhere"]');
 }
@@ -138,6 +152,44 @@ describe('Settings, Archive', () => {
       '20 of 23 projects checked. Each project has its own Archive in its settings.',
     );
     expect(section?.className).not.toContain(':hidden');
+  });
+
+  test('a core counts every project in one call, past 20 too, and names only those that hold something', async () => {
+    const many = Array.from({ length: 23 }, (_, i) => project(`p${i}`, `Project ${i}`));
+    client.counts = [
+      { projectId: 'p22', pages: 2, boards: 1, channels: 0 },
+      { projectId: 'p3', pages: 0, boards: 0, channels: 1 },
+      // A project this person's sidebar does not list (archived itself, say) is not shown.
+      { projectId: 'px', pages: 1, boards: 0, channels: 0 },
+    ];
+    const section = await show(workspace(many), h(SettingsArchive));
+    expect(client.counted).toBe(1);
+    // Nothing asked project by project, and no line about projects left unchecked.
+    expect(client.asked).toEqual([]);
+    expect(section?.textContent).not.toContain('projects checked');
+    // In the sidebar's order.
+    expect(links(section)).toEqual([
+      ['Project 3', '/w/w1/p/p3/settings/archive'],
+      ['Project 22', '/w/w1/p/p22/settings/archive'],
+    ]);
+    const rows = [...(section?.querySelectorAll('[data-slot="list-row"]') ?? [])].map((r) => r.textContent);
+    expect(rows[0]).toContain('1 channel');
+    expect(rows[1]).toContain('2 pages · 1 board');
+  });
+
+  test('a backend without the one call is asked it once, then per project as before', async () => {
+    held.docs.p1 = [{ _id: 'd1' }];
+    const w = workspace([project('p1', 'Website')]);
+    await show(w, h(SettingsArchive));
+    expect(client.counted).toBe(1);
+    expect(client.asked).toEqual(['p1']);
+    await act(() => root.render(h('div')));
+    await show(w, h(SettingsArchive));
+    // Its "not here" is remembered: the next visit goes straight to the per-project way.
+    expect(client.counted).toBe(1);
+    expect(links(host.querySelector('[data-slot="archive-elsewhere"]'))).toEqual([
+      ['Website', '/w/w1/p/p1/settings/archive'],
+    ]);
   });
 
   test('says nothing about projects when there are none to look in', async () => {

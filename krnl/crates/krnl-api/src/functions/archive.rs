@@ -1,11 +1,14 @@
 //! hub/convex/archive.ts: archiving and restoring several things at once (KOB-146): pages, boards, channels
 //! and projects, from a list or an archive view. Each goes as it would alone, by its own rule; one that
 //! cannot is skipped, saying why.
+//!
+//! Only in the core: `archive:projectCounts`, what Settings > Archive says each project holds, in one call.
 
+use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppResult, Table};
-use krnl_store::{Doc, Write};
+use krnl_store::{Doc, Order, Read, Write};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::args::{args, id_arg};
 use super::boards::update_board;
@@ -15,10 +18,13 @@ use super::js::truthy;
 use super::many::each_once;
 use super::projects::{assert_may_change_project, update_project_for, ProjectPatch, Status};
 use super::{str_of, Functions, Run};
-use crate::access::{access, assert_can_at, require_member, Feature, Level, Place};
-use crate::rpc::Ctx;
+use crate::access::{
+    access, assert_can_at, in_workspace, require_member, seen_member, visible_project_ids, Feature, Level, Place,
+};
+use crate::rpc::{Ctx, Reply};
 
-pub const FUNCTIONS: Functions = &[("archive:setMany", Run::Mutation(set_many))];
+pub const FUNCTIONS: Functions =
+    &[("archive:setMany", Run::Mutation(set_many)), ("archive:projectCounts", Run::Query(project_counts))];
 
 /// What can be archived several at a time. TS: archive.ts:16 archivable
 #[derive(Clone, Debug, Deserialize)]
@@ -140,5 +146,71 @@ fn set_many(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     archive_many_for(ctx, w, &me, targets, archived)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CountsArgs {
+    workspace_id: String,
+}
+
+/// A query of this core's, by its path: the counts read through the very queries each project's Archive uses.
+fn query(path: &str) -> super::Query {
+    match super::find(path, "query") {
+        Some(Run::Query(q)) => q,
+        _ => unreachable!("{path} is a query of this core"),
+    }
+}
+
+/// Of `docs:list`'s archived pages, those its project's Archive lists: a page archived with the page it is beneath
+/// comes back with it, so only the top one counts.
+fn top_pages(listed: &Value) -> usize {
+    let docs = listed["docs"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let ids: std::collections::HashSet<&str> = docs.iter().filter_map(|d| d["_id"].as_str()).collect();
+    docs.iter().filter(|d| d["parentId"].as_str().is_none_or(|p| !ids.contains(p))).count()
+}
+
+/// `archive:projectCounts`: each project that holds archived pages, boards or channels, with how many of each, for
+/// Settings > Archive, in one call and for every project (the page used to ask three queries for each of up to 20).
+/// Each count is what that project's own Archive lists, read through the queries it uses (`docs:list` with
+/// `archived`, `boards:archived` and `channels:archived`), so the rules are theirs: a project the person cannot see
+/// is never named, nothing in a folder they may not open is counted, and channels are counted for an admin only. A
+/// project being deleted, or archived itself, is not listed, as the page lists neither. One holding nothing archived
+/// that the person may see is left out, so a project's name is never the answer to anything it hides.
+fn project_counts(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let CountsArgs { workspace_id } = args(a)?;
+    id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
+    let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else {
+        return Ok(Visible::empty().map(|_: Value| json!([])));
+    };
+    let visible = visible_project_ids(ctx, r, me.get())?;
+    let listed = |v: &Viewer, p: &Doc| {
+        in_workspace(v, p)
+            && visible.has(str_of(p, "_id"))
+            && p.get("status").and_then(Value::as_str) != Some("archived")
+            && !truthy(p.get("deletingAt"))
+    };
+    let (projects, _) = r
+        .scan(Table::Projects, &[("workspaceId", json!(workspace_id))], Order::Asc, None)?
+        .visible_page(&viewer, &listed, usize::MAX);
+    let channels = query("channels:archived")(ctx, r, json!({ "workspaceId": workspace_id }))?;
+    let mut out: Vec<Visible<Value>> = vec![];
+    for p in projects {
+        let id = str_of(p.get(), "_id").to_owned();
+        let docs = query("docs:list")(ctx, r, json!({ "workspaceId": workspace_id, "projectId": id, "archived": true }))?;
+        let boards = query("boards:archived")(ctx, r, json!({ "workspaceId": workspace_id, "projectId": id }))?;
+        let pages = top_pages(docs.get());
+        let boarded = boards.get().as_array().map_or(0, Vec::len);
+        let chats = channels.get().as_array().into_iter().flatten().filter(|c| c["projectId"] == json!(id)).count();
+        if pages + boarded + chats == 0 {
+            continue;
+        }
+        out.push(p.zip(docs).zip(boards).map(
+            |_| json!({ "projectId": id, "pages": pages, "boards": boarded, "channels": chats }),
+        ));
+    }
+    Ok(Visible::from_rows(out).flatten().zip(channels).map(|(rows, _)| Value::Array(rows)))
+}
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod counts_tests;
