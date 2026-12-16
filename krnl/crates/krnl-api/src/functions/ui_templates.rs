@@ -26,7 +26,7 @@
 //! conflict, and nothing is written. A widget still exactly as the earlier version shipped it takes the new
 //! version's markup; one a person has changed keeps theirs.
 //!
-//! A value a person set on a page (a widget's `value` binding) is kept the same way: the pages take the new
+//! A value a person set on a page (a widget binding or a card's cap) is kept the same way: the pages take the new
 //! version's specs, but a value that is no longer as the earlier version shipped it stays as the person set it.
 //!
 //! Built in: `burn-tracker@v1` (ui_templates/burn_tracker_v1.json, as first shipped), `burn-tracker@v2`
@@ -1999,54 +1999,73 @@ fn upgrade(
                "pages": view["pages"], "databases": view["databases"], "widgets": view["widgets"] }))
 }
 
-/// Every `value` binding of an embedded widget in a page spec, by the block's id and the binding's key.
-fn value_bindings(spec: &Value, out: &mut BTreeMap<(String, String), Value>) {
+/// A card and the gauge may show the same cap, but each stores its own value.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum PageValue {
+    Cap(String),
+    Binding(String, String),
+}
+
+fn page_values(spec: &Value, out: &mut BTreeMap<PageValue, Value>) {
     match spec {
         Value::Object(o) => {
-            if o.get("type").and_then(Value::as_str) == Some("embedded_widget") {
-                let block = o.get("id").and_then(Value::as_str).unwrap_or_default();
-                for (key, b) in o.get("bindings").and_then(Value::as_object).into_iter().flatten() {
-                    if b.get("kind").and_then(Value::as_str) == Some("value") {
-                        let value = b.get("value").cloned().unwrap_or(Value::Null);
-                        out.insert((block.to_owned(), key.clone()), value);
+            let block = text_of(spec, "id");
+            match text_of(spec, "type") {
+                "kpi_card" => {
+                    if let Some(cap) = o.get("capTarget") {
+                        out.insert(PageValue::Cap(block.to_owned()), cap.clone());
                     }
                 }
+                "embedded_widget" => {
+                    for (key, b) in o.get("bindings").and_then(Value::as_object).into_iter().flatten() {
+                        if b["kind"] == "value" {
+                            out.insert(PageValue::Binding(block.to_owned(), key.clone()), b["value"].clone());
+                        }
+                    }
+                }
+                _ => o.values().for_each(|v| page_values(v, out)),
             }
-            o.values().for_each(|v| value_bindings(v, out));
         }
-        Value::Array(a) => a.iter().for_each(|v| value_bindings(v, out)),
+        Value::Array(a) => a.iter().for_each(|v| page_values(v, out)),
         _ => {}
     }
 }
 
-/// An upgrade gives a page the new version's spec (`spec`), but a value a person set on it is theirs: each `value`
-/// binding the page has now (`current`) that is not as the earlier version shipped it (`shipped`) is kept. One still
-/// as shipped takes the new version's. So burn-tracker@v4 over v3 clears v3's invented cash in the bank (4200000),
-/// and a page whose person typed their own cash keeps it.
+/// Match by block id, so moving a block does not lose its values. Only an unchanged value takes the new
+/// default. In particular, v4 clears the cash that v3 invented even if the person changed just the cap.
 fn keep_set_values(spec: &mut Value, current: &Value, shipped: Option<&Value>) {
     let mut now = BTreeMap::new();
-    value_bindings(current, &mut now);
+    page_values(current, &mut now);
     let mut was = BTreeMap::new();
     if let Some(shipped) = shipped {
-        value_bindings(shipped, &mut was);
+        page_values(shipped, &mut was);
     }
     now.retain(|k, v| was.get(k) != Some(v));
     set_values(spec, &now);
 }
 
-fn set_values(spec: &mut Value, keep: &BTreeMap<(String, String), Value>) {
+fn set_values(spec: &mut Value, keep: &BTreeMap<PageValue, Value>) {
     match spec {
         Value::Object(o) => {
-            if o.get("type").and_then(Value::as_str) == Some("embedded_widget") {
-                let block = o.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
-                for (key, b) in o.get_mut("bindings").and_then(Value::as_object_mut).into_iter().flatten() {
-                    let Some(mine) = keep.get(&(block.clone(), key.clone())) else { continue };
-                    if let Some(b) = b.as_object_mut().filter(|b| b.get("kind").and_then(Value::as_str) == Some("value")) {
-                        b.insert("value".into(), mine.clone());
+            let block = o.get("id").and_then(Value::as_str).unwrap_or_default();
+            match o.get("type").and_then(Value::as_str) {
+                Some("kpi_card") => {
+                    if let Some(cap) = keep.get(&PageValue::Cap(block.to_owned())) {
+                        o.insert("capTarget".into(), cap.clone());
                     }
                 }
+                Some("embedded_widget") => {
+                    let block = block.to_owned();
+                    for (key, b) in o.get_mut("bindings").and_then(Value::as_object_mut).into_iter().flatten() {
+                        if b["kind"] == "value" {
+                            if let Some(mine) = keep.get(&PageValue::Binding(block.clone(), key.clone())) {
+                                b["value"] = mine.clone();
+                            }
+                        }
+                    }
+                }
+                _ => o.values_mut().for_each(|v| set_values(v, keep)),
             }
-            o.values_mut().for_each(|v| set_values(v, keep));
         }
         Value::Array(a) => a.iter_mut().for_each(|v| set_values(v, keep)),
         _ => {}

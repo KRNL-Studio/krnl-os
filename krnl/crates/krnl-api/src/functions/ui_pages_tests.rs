@@ -519,7 +519,7 @@ fn hub_gauge_html() -> String {
 }
 
 // v1 and v2 are byte for byte as shipped (every install's digest is the bundle's), so their gauge is still the one
-// that showed a breach in the brand orange; v3 has the hub's, which shows it in red.
+// that showed a breach in the brand orange; v3 shows it in red.
 #[test]
 fn the_built_in_burn_tracker_v1_and_v2_are_as_shipped() {
     use sha2::{Digest, Sha256};
@@ -539,7 +539,7 @@ fn the_built_in_burn_tracker_v1_and_v2_are_as_shipped() {
     assert_eq!(gauge, v2["widgets"][0]["htmlBundle"].as_str().unwrap());
     assert!(gauge.contains(".breach{color:var(--accent-500)!important}"));
     assert_ne!(gauge, hub_gauge_html());
-    assert_eq!(v3["widgets"][0]["htmlBundle"].as_str().unwrap(), hub_gauge_html());
+    assert!(v3["widgets"][0]["htmlBundle"].as_str().unwrap().contains(".breach{color:var(--danger-fg)!important}"));
     assert_eq!(t["widgets"][0]["manifest"]["slug"], "burn-runway-gauge");
     assert_eq!(t["pages"][0]["spec"]["templateKey"], "burn_tracker");
     assert_eq!(t["pages"][0]["spec"]["root"]["children"][0]["children"][0]["databaseId"], "db_burn_expenses");
@@ -1776,8 +1776,8 @@ fn property_ids(d: &Value) -> Vec<String> {
 }
 
 // P1-3: v1 is as first shipped (two databases, Item/Vendor/Service/Monthly cost), so its installs replay; v2 is the
-// three-database template, and every v1 property is in v2 under the same id and type. v3 is the hub's: v2's
-// databases and pages with the hub's gauge, and `burn-tracker` alone is v3.
+// three-database template, and every v1 property is in v2 under the same id and type. v3 keeps v2's
+// databases and pages and shows a breach in red.
 #[test]
 fn burn_tracker_v1_is_as_shipped_and_v3_is_the_hubs_three_database_template() {
     let v1 = super::ui_templates::built_in("burn-tracker@v1").unwrap();
@@ -1792,7 +1792,7 @@ fn burn_tracker_v1_is_as_shipped_and_v3_is_the_hubs_three_database_template() {
     assert_eq!(refs(&v1), [json!("db_burn_expenses"), json!("db_burn_subscriptions")]);
     assert_eq!(refs(&v2), [json!("db_burn_expenses"), json!("db_burn_subscriptions"), json!("db_burn_metered")]);
     assert_eq!(v1["databases"][0]["properties"][0]["name"], "Item");
-    assert_eq!(v3["widgets"][0]["htmlBundle"].as_str().unwrap(), hub_gauge_html());
+    assert_ne!(v3["widgets"][0]["htmlBundle"], v2["widgets"][0]["htmlBundle"]);
     for (old, new) in v1["databases"].as_array().unwrap().iter().zip(v2["databases"].as_array().unwrap()) {
         for p in old["properties"].as_array().unwrap() {
             let q = new["properties"].as_array().unwrap().iter().find(|q| q["id"] == p["id"]).expect("kept in v2");
@@ -1818,12 +1818,14 @@ fn burn_tracker_v1_is_as_shipped_and_v3_is_the_hubs_three_database_template() {
 // red. Installing v3 again is a replay, and v2 is now a conflict, as v1 is after v2.
 #[test]
 fn burn_tracker_v3_over_a_v2_or_v1_install_turns_its_gauge_red_in_place() {
+    let v3 = super::ui_templates::built_in("burn-tracker@v3").unwrap();
+    let gauge = &v3["widgets"][0]["htmlBundle"];
     for from in ["burn-tracker@v1", "burn-tracker@v2"] {
         let f = Fixture::new("ui-template-v3");
         let before = f.agent("template_install", json!({ "template": from, "project": "KOB" }));
         let widget = before["widgets"][0]["id"].clone();
         let was = f.agent("ui_widget_get", json!({ "widget": "burn-runway-gauge" }));
-        assert_ne!(was["htmlBundle"].as_str().unwrap(), hub_gauge_html());
+        assert_ne!(&was["htmlBundle"], gauge);
 
         let up = f.agent("template_install", json!({ "template": "burn-tracker@v3", "project": "KOB" }));
         assert_eq!(
@@ -1835,13 +1837,13 @@ fn burn_tracker_v3_over_a_v2_or_v1_install_turns_its_gauge_red_in_place() {
             assert_eq!(by_ref(&up, d["ref"].as_str().unwrap())["id"], d["id"]);
         }
         let now = f.agent("ui_widget_get", json!({ "widget": "burn-runway-gauge" }));
-        assert_eq!(now["htmlBundle"].as_str().unwrap(), hub_gauge_html(), "{from}");
+        assert_eq!(&now["htmlBundle"], gauge, "{from}");
         assert!(now["htmlBundle"].as_str().unwrap().contains(".breach{color:var(--danger-fg)!important}"));
         assert_eq!((&now["manifest"], &now["title"]), (&was["manifest"], &was["title"]));
         assert_eq!(now["version"].as_f64().unwrap(), was["version"].as_f64().unwrap() + 1.0);
         let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
         assert_eq!(page["template"]["id"], "burn-tracker@v3");
-        assert_eq!(page["widgets"][0]["htmlBundle"].as_str().unwrap(), hub_gauge_html());
+        assert_eq!(&page["widgets"][0]["htmlBundle"], gauge);
         assert!(page["bindings"].as_array().unwrap().iter().all(|b| b["status"] == "ok"), "{}", page["bindings"]);
 
         let again = f.agent("template_install", json!({ "template": "burn-tracker@v3", "project": "KOB" }));
@@ -1891,24 +1893,28 @@ fn page_cash(f: &Fixture) -> Value {
     found.remove(0)
 }
 
-// v4 is v3 with no invented cash in the bank and a description that quotes no cap: the same databases, widget and
-// page otherwise, and `burn-tracker` alone is v4. The hub's own copy of the template says the same.
+// v4 removes the invented cash and the quoted cap. Its gauge can show a zero balance.
+// The unversioned name and the hub both use v4.
 #[test]
 fn burn_tracker_v4_invents_no_cash_and_quotes_no_cap() {
     let v3 = super::ui_templates::built_in("burn-tracker@v3").unwrap();
     let v4 = super::ui_templates::built_in("burn-tracker@v4").unwrap();
     assert_eq!(super::ui_templates::built_in("burn-tracker").unwrap(), v4);
     assert_eq!(v4["version"], 4);
-    for k in ["key", "name", "databases", "widgets"] {
+    for k in ["key", "name", "databases"] {
         assert_eq!(v4[k], v3[k], "{k}");
     }
+    assert_eq!(v4["widgets"][0]["manifest"], v3["widgets"][0]["manifest"]);
+    assert_eq!(v4["widgets"][0]["htmlBundle"], hub_gauge_html());
     let text = v4.to_string();
     assert!(!text.contains("4200000") && !text.contains("3,00,000"), "{text}");
     let said = "Monthly spend against a hard cap you set, where it goes, and what renews next.";
     assert_eq!((&v4["description"], &v4["pages"][0]["spec"]["description"]), (&json!(said), &json!(said)));
     // Apart from those, the page is v3's.
     let (mut a, mut b) = (v3["pages"][0].to_string(), v4["pages"][0].to_string());
-    a = a.replace("{\"kind\":\"value\",\"value\":4200000}", "CASH").replace(v3["description"].as_str().unwrap(), "SAID");
+    a = a
+        .replace("{\"kind\":\"value\",\"value\":4200000}", "CASH")
+        .replace(v3["description"].as_str().unwrap(), "SAID");
     b = b.replace("{\"kind\":\"value\",\"value\":null}", "CASH").replace(said, "SAID");
     assert_eq!(a, b);
     let ts = std::fs::read_to_string(concat!(
@@ -1937,6 +1943,7 @@ fn burn_tracker_v4_over_an_earlier_install_clears_the_invented_cash() {
         assert_eq!(page_cash(&f), json!({ "kind": "value", "value": null }), "{from}");
         let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
         assert_eq!(page["template"]["id"], "burn-tracker@v4");
+        assert_eq!(page["widgets"][0]["htmlBundle"], hub_gauge_html());
         assert!(!page["spec"]["description"].as_str().unwrap().contains("3,00,000"));
         let again = f.agent("template_install", json!({ "template": "burn-tracker@v4", "project": "KOB" }));
         assert_eq!(again["installed"], json!(false));
@@ -1946,24 +1953,37 @@ fn burn_tracker_v4_over_an_earlier_install_clears_the_invented_cash() {
 // A person who typed their own cash in the bank (and their own hard cap) keeps both when v4 upgrades the page.
 #[test]
 fn burn_tracker_v4_keeps_cash_a_person_set() {
-    let f = Fixture::new("ui-template-v4-own");
-    f.agent("template_install", json!({ "template": "burn-tracker@v3", "project": "KOB" }));
-    let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
-    let mine = page["spec"]
-        .to_string()
-        .replace("{\"kind\":\"value\",\"value\":4200000}", "{\"kind\":\"value\",\"value\":1850000}")
-        .replace("{\"kind\":\"value\",\"value\":300000}", "{\"kind\":\"value\",\"value\":250000}");
-    let mine: Value = serde_json::from_str(&mine).unwrap();
-    // Today a person sets it through their agent, which reads the page and saves it with ui_page_update.
-    f.agent("ui_page_update", json!({ "page": page["id"], "expected_version": page["version"], "spec": mine }));
-    assert_eq!(page_cash(&f), json!({ "kind": "value", "value": 1850000 }));
-    let up = f.agent("template_install", json!({ "template": "burn-tracker", "project": "KOB" }));
-    assert_eq!(up["upgradedFrom"], "burn-tracker@v3");
-    assert_eq!(page_cash(&f), json!({ "kind": "value", "value": 1850000 }));
-    let now = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
-    assert!(now["spec"].to_string().contains("{\"kind\":\"value\",\"value\":250000}"));
-    // The rest of the page is v4's.
-    assert_eq!(now["spec"]["description"], "Monthly spend against a hard cap you set, where it goes, and what renews next.");
+    // Changing only the cap leaves the old cash untouched. Zero, in contrast, is a real balance.
+    for (cash, expected_cash) in [(1850000, Some(1850000)), (0, Some(0)), (4200000, None)] {
+        let f = Fixture::new("ui-template-v4-own");
+        f.agent("template_install", json!({ "template": "burn-tracker@v3", "project": "KOB" }));
+        let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+        let mut mine = page["spec"].clone();
+        let gauge = "/root/children/1/children/0/bindings";
+        let target = "/root/children/0/children/0/capTarget";
+        let bindings = mine.pointer_mut(gauge).unwrap();
+        bindings["cashInBank"]["value"] = json!(cash);
+        bindings["hardCap"]["value"] = json!(250000);
+        // The summary card stores its own target and warning threshold.
+        let card = mine.pointer_mut(target).unwrap();
+        card["value"] = json!(250000);
+        card["warnAt"] = json!(0.9);
+        let expected = card.clone();
+        // Today a person sets it through their agent, which reads the page and saves it with ui_page_update.
+        f.agent("ui_page_update", json!({ "page": page["_id"], "expected_version": page["version"], "spec": mine }));
+        assert_eq!(page_cash(&f), json!({ "kind": "value", "value": cash }));
+        let up = f.agent("template_install", json!({ "template": "burn-tracker", "project": "KOB" }));
+        assert_eq!(up["upgradedFrom"], "burn-tracker@v3");
+        assert_eq!(page_cash(&f), json!({ "kind": "value", "value": expected_cash }));
+        let now = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+        assert_eq!(now["spec"].pointer(gauge).unwrap()["hardCap"]["value"], 250000);
+        assert_eq!(now["spec"].pointer(target), Some(&expected));
+        // The rest of the page is v4's.
+        assert_eq!(
+            now["spec"]["description"],
+            "Monthly spend against a hard cap you set, where it goes, and what renews next."
+        );
+    }
 }
 
 // P1-3: burn-tracker@v2 over a burn-tracker@v1 install upgrades it in place: every database, property and page

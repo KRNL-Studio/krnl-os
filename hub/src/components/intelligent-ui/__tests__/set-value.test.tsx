@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { runInNewContext } from 'node:vm';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -6,7 +7,7 @@ import { IntelligentUiBlock } from '../IntelligentUiBlock';
 import { parseNumber } from '../blocks/SetValueRow';
 import { createStaticDataSource, setWidgetValue, type ResolveContext } from '../resolve';
 import type { EmbeddedWidgetBlock, UiBlock } from '../schema';
-import { burnTrackerSampleData, burnTrackerTemplateV1 } from '../templates/burnTracker';
+import { burnRunwayGaugeWidget, burnTrackerSampleData, burnTrackerTemplateV1 } from '../templates/burnTracker';
 
 const TODAY = '2026-11-24';
 const context: ResolveContext = { today: TODAY, locale: 'en-IN' };
@@ -151,4 +152,26 @@ test('parseNumber reads a number as a person types one', () => {
   expect(parseNumber('12abc')).toBeNull();
   expect(parseNumber('1e9')).toBeNull();
   expect(parseNumber('₹100')).toBeNull();
+});
+
+test('the gauge distinguishes zero cash and zero runway from missing data', () => {
+  // Run the built-in gauge with a single full month of expenses.
+  const [markup, script] = burnRunwayGaugeWidget.htmlBundle.split('<script>');
+  host.innerHTML = markup;
+  const expenses = {
+    columns: [
+      { type: 'date', propertyId: 'day' },
+      { type: 'number', propertyId: 'amount' },
+    ],
+    rows: [{ values: { day: '2000-01-01', amount: 100 } }],
+  };
+  const onData = (render: (reads: unknown) => void) => {
+    render({ expenses, cashInBank: { value: null } });
+    expect(host.querySelector('#f-cash')?.textContent).toBe('Not set');
+    expect(host.querySelector('#f-runway')?.textContent).toBe('Not enough data');
+    render({ expenses, cashInBank: { value: 0 } });
+    expect(host.querySelector('#f-cash')?.textContent).toBe('₹0');
+    expect(host.querySelector('#f-runway')?.textContent).toBe('0.0 months');
+  };
+  runInNewContext(script.split('</script>')[0], { document, window: { krnlWidget: { onData } } });
 });

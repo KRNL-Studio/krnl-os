@@ -134,7 +134,7 @@ const GAUGE_HTML = String.raw`<style>
     latest = r;
     var spend = r.monthSpend && typeof r.monthSpend.value === 'number' ? r.monthSpend.value : 0;
     var cap = r.hardCap && typeof r.hardCap.value === 'number' ? r.hardCap.value : 0;
-    var cash = r.cashInBank && typeof r.cashInBank.value === 'number' ? r.cashInBank.value : 0;
+    var cash = r.cashInBank && typeof r.cashInBank.value === 'number' ? r.cashInBank.value : null;
     var ratio = cap > 0 ? spend / cap : 0;
     var state = ratio >= 1 ? 'breach' : ratio >= 0.8 ? 'warn' : 'ok';
     var arc = $('g-arc');
@@ -165,10 +165,10 @@ const GAUGE_HTML = String.raw`<style>
     for (var k = 0; k < keys.length; k++) burn += months[keys[k]];
     burn = keys.length ? burn / keys.length : 0;
     $('f-burn').textContent = burn ? inr.format(burn) : 'Not enough data';
-    $('f-cash').textContent = cash ? inr.format(cash) : 'Not set';
-    var runway = burn > 0 ? cash / burn : 0;
-    $('f-runway').textContent = runway ? runway.toFixed(1) + ' months' : 'Not enough data';
-    $('f-runway').className = runway && runway < 6 ? 'breach' : runway && runway < 12 ? 'warn' : '';
+    $('f-cash').textContent = cash !== null ? inr.format(cash) : 'Not set';
+    var runway = cash !== null && burn > 0 ? cash / burn : null;
+    $('f-runway').textContent = runway !== null ? runway.toFixed(1) + ' months' : 'Not enough data';
+    $('f-runway').className = runway === null ? '' : runway < 6 ? 'breach' : runway < 12 ? 'warn' : '';
     $('g-note').textContent = state === 'breach'
       ? 'This month is over the hard cap. Pause discretionary spend.'
       : state === 'warn'
