@@ -11,7 +11,7 @@ import { cn } from '@/lib/utils';
 import { isFormCandidate } from '@/lib/members';
 import { useNoRun, useRunAvailability } from '@/agents/useRunAvailability';
 import { encodeMentions, mentionedIds, shiftMentions, type Mention } from './mentionText';
-import { alreadySent, failedChatDraft, landedChatDraft, newSendId, parseChatDraft, readChatDraft, settled, writeChatDraft, type Aside, type ChatDraft, type Mine, type Unsent } from './drafts';
+import { alreadySent, canFollowSends, failedChatDraft, holdSend, landedChatDraft, newSendId, parseChatDraft, readChatDraft, sendOver, settled, writeChatDraft, type Aside, type ChatDraft, type Mine, type Unsent } from './drafts';
 import { NO_ONE_MENTIONED } from './feed';
 import { agentDevice, agentOwnName, matchMentions, type Candidate } from './mentionPicker';
 import { agentsToConfirm, skipAgents, skippedAgents } from './confirmAgents';
@@ -83,11 +83,13 @@ export const Composer = forwardRef<
   const [question, setQuestion] = useState(kept?.question ?? false);
   const [query, setQuery] = useState<{ start: number; q: string } | null>(null);
   const [active, setActive] = useState(0);
-  // Messages set aside and shown as "Not sent". One that was on its way when its page went is shown too: nothing
-  // can tell here whether it reached the server, until the feed shows it.
-  const [unsent, setUnsent] = useState<Aside[]>(() => kept?.unsent.map(settled) ?? []);
-  // Messages another tab is sending from this draft: kept in it, not shown here.
-  const [away, setAway] = useState<Aside[]>([]);
+  // Whether this browser can tell a message still sending from one whose tab went (Web Locks, drafts.ts).
+  const [follows] = useState(canFollowSends);
+  // Messages set aside and shown as "Not sent". Without Web Locks, one that was on its way when this box opened is
+  // shown too: nothing can tell here whether it reached the server, until the feed shows it.
+  const [unsent, setUnsent] = useState<Aside[]>(() => (kept?.unsent ?? []).filter((u) => !(follows && u.sending)).map(settled));
+  // Messages another box is sending from this draft: kept in it, and shown as still sending where Web Locks can tell.
+  const [away, setAway] = useState<Aside[]>(() => (follows ? (kept?.unsent ?? []).filter((u) => u.sending) : []));
   // Agents this message would start a run of, while the person is asked. `n` makes each ask a fresh dialog.
   const [asking, setAsking] = useState<{ agents: Candidate[]; open: boolean; n: number } | null>(null);
   const mentions = useRef<Mention[]>(initial?.mentions ?? kept?.mentions ?? []);
@@ -161,13 +163,31 @@ export const Composer = forwardRef<
     return () => window.removeEventListener('storage', onStorage);
   }, [draft]);
 
-  // A message set aside that the feed shows as sent after all is let go.
+  // A message another box is sending is followed by its lock. Once that send is over the draft says how it went: gone,
+  // it landed; still there, it failed or its tab went first, so it shows as not sent.
+  const awayIds = away.map((a) => a.id).join(' ');
+  useEffect(() => {
+    if (!draft || !awayIds) return;
+    const stop = new AbortController();
+    for (const id of awayIds.split(' ')) {
+      void sendOver(id, stop.signal).then((over) => {
+        if (!over) return;
+        const left = readChatDraft(draft)?.unsent.find((u) => u.id === id);
+        setAway((list) => list.filter((u) => u.id !== id));
+        if (left) setUnsent((list) => (list.some((u) => u.id === id) ? list : [...list, settled(left)]));
+      });
+    }
+    return () => stop.abort();
+  }, [draft, awayIds]);
+
+  // A message set aside that the feed shows as sent after all is let go. Checked again whenever one is set aside, not
+  // only when the feed changes: a send whose tab went can be set aside just after the feed has shown it.
   useEffect(() => {
     if (!feed) return;
     const gone = (a: Aside) => alreadySent(a, feed.mine, (u) => encodeMentions(u.text, u.mentions).trim());
-    setUnsent((list) => (list.some(gone) ? list.filter((u) => !gone(u)) : list));
-    setAway((list) => (list.some(gone) ? list.filter((u) => !gone(u)) : list));
-  }, [feed]);
+    if (unsent.some(gone)) setUnsent((list) => list.filter((u) => !gone(u)));
+    if (away.some(gone)) setAway((list) => list.filter((u) => !gone(u)));
+  }, [feed, unsent, away]);
 
   // Sized to its text, again when "Needs reply" takes room beside it and the same text wraps onto another line.
   useLayoutEffect(() => {
@@ -250,6 +270,9 @@ export const Composer = forwardRef<
     // until the message carrying them has landed.
     const sent: Aside = { id: newSendId(), text, question, mentions: mentions.current, ...(feed ? { after: feed.newest } : {}), sending: true };
     if (body) flying.current = [...flying.current, sent];
+    // Held while the send runs, so another box can tell it is still on its way.
+    let over = () => {};
+    if (draft && body) holdSend(sent.id, new Promise<void>((resolve) => (over = resolve)));
     setText('');
     setQuestion(false);
     remember([]);
@@ -269,6 +292,7 @@ export const Composer = forwardRef<
       else setUnsent((list) => [...list, settled(sent)]);
     } finally {
       if (files.length) setSendingFiles(false);
+      over();
     }
   };
 
@@ -405,31 +429,44 @@ export const Composer = forwardRef<
           )}
         </ul>
       )}
-      {unsent.length > 0 && (
-        <ul aria-label="Messages not sent" className={cn('mx-2 mt-2 space-y-1', !onCancel && 'absolute right-0 bottom-full left-0 mb-2')}>
-          {unsent.map((s) => (
-            <li key={s.id} className="flex items-center gap-2 rounded-md bg-warning-bg px-2 py-1 text-xs text-foreground">
-              <span className="min-w-0 flex-1 truncate">Not sent: {s.text}</span>
-              <Hint label={text.trim() ? 'Clear the box to restore this message' : null}>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  disabled={!!text.trim()}
-                  onClick={() => {
-                    restore(s);
-                    setUnsent((list) => list.filter((u) => u.id !== s.id));
-                  }}
-                >
-                  Restore
-                </Button>
-              </Hint>
-              <Button type="button" size="xs" variant="ghost" onClick={() => setUnsent((list) => list.filter((u) => u.id !== s.id))}>
-                Discard
-              </Button>
-            </li>
-          ))}
-        </ul>
+      {(unsent.length > 0 || (follows && away.length > 0)) && (
+        <div className={cn('mx-2 mt-2 space-y-1', !onCancel && 'absolute right-0 bottom-full left-0 mb-2')}>
+          {follows && away.length > 0 && (
+            <ul aria-label="Messages still sending" className="space-y-1">
+              {away.map((s) => (
+                <li key={s.id} className="flex items-center gap-2 rounded-md bg-muted px-2 py-1 text-xs text-muted-foreground">
+                  <span className="min-w-0 flex-1 truncate">Still sending: {s.text}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {unsent.length > 0 && (
+            <ul aria-label="Messages not sent" className="space-y-1">
+              {unsent.map((s) => (
+                <li key={s.id} className="flex items-center gap-2 rounded-md bg-warning-bg px-2 py-1 text-xs text-foreground">
+                  <span className="min-w-0 flex-1 truncate">Not sent: {s.text}</span>
+                  <Hint label={text.trim() ? 'Clear the box to restore this message' : null}>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      disabled={!!text.trim()}
+                      onClick={() => {
+                        restore(s);
+                        setUnsent((list) => list.filter((u) => u.id !== s.id));
+                      }}
+                    >
+                      Restore
+                    </Button>
+                  </Hint>
+                  <Button type="button" size="xs" variant="ghost" onClick={() => setUnsent((list) => list.filter((u) => u.id !== s.id))}>
+                    Discard
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
       <Textarea
         variant="bare"

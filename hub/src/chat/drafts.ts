@@ -29,9 +29,13 @@ import type { Mention } from './mentionText';
  *   the same text, newer than the newest message the feed held when it was sent, is that message landed after all: it
  *   is dropped (`after`, `alreadySent`). A server receipt (the write's `opId`) would say so for certain, but both
  *   backends keep receipts for a day and a draft is kept for 30.
- * - B opens while A's message is still on its way (a slow connection): B shows it as "Not sent" until A's send lands
- *   or B's feed shows it. Restoring and sending it from B in that window would post it twice; nothing can stop that
- *   without a receipt the server keeps as long as the draft.
+ * - B opens while A's message is still on its way (a slow connection): A holds a Web Lock named after the send for as
+ *   long as it runs (`holdSend`), so B shows it as still sending and waits on that lock (`sendOver`). The browser lets
+ *   the lock go when A's send ends or A's tab goes. B then reads the draft again: the message gone means it landed;
+ *   still there means it failed or A went first, and B shows it as "Not sent". The same holds for a box that opens
+ *   again in the tab still sending. Without Web Locks, B shows it as "Not sent" at once, and restoring and sending it
+ *   from B while A's send is still running would post it twice.
+ * - A's tab goes while B follows its send: the lock is let go, and B shows the message as "Not sent".
  * - Storage is full: the old draft is removed rather than left behind, so a sent message never comes back as a draft.
  *   The box still holds what is typed while the page is open.
  */
@@ -191,6 +195,50 @@ export function clearChatDraft(key: string, storage = store()) {
     storage?.removeItem(key);
   } catch {
     // Nothing to clear.
+  }
+}
+
+/** The Web Lock a tab holds while it sends one message. The browser lets it go when the send ends or the tab goes. */
+const sendLock = (id: string) => `krnl-chat-send:${id}`;
+
+function lockManager(): LockManager | null {
+  return (typeof navigator !== 'undefined' && navigator.locks) || null;
+}
+
+/** Whether a box can tell a message another tab is still sending from one whose tab went (Web Locks). */
+export const canFollowSends = () => lockManager() !== null;
+
+const noop = () => {};
+
+/** Hold the send's lock until `over` settles. Without Web Locks it does nothing. */
+export function holdSend(id: string, over: Promise<unknown>) {
+  void lockManager()
+    ?.request(sendLock(id), () => over.then(noop, noop))
+    .catch(noop);
+}
+
+/**
+ * Wait for a send, in whichever tab runs it, to be over: it landed, it failed, or its tab went. True then; false when
+ * `signal` stops the wait or there are no Web Locks. A send no tab holds any more is over at once.
+ */
+export function sendOver(id: string, signal: AbortSignal): Promise<boolean> {
+  const locks = lockManager();
+  if (!locks) return Promise.resolve(false);
+  return locks.request(sendLock(id), { signal }, noop).then(
+    () => !signal.aborted,
+    () => false,
+  );
+}
+
+/** Forget the chat drafts kept for one home on this device: that home was signed out of on purpose. */
+export function forgetHomeChatDrafts(homeId: string, storage = store()) {
+  const prefix = homeScopedKey(PREFIX, homeId);
+  try {
+    if (!storage) return;
+    const keys = Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? '').filter((k) => k.startsWith(prefix));
+    for (const key of keys) storage.removeItem(key);
+  } catch {
+    // Storage blocked: nothing was kept.
   }
 }
 

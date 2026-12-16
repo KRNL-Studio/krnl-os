@@ -23,14 +23,50 @@ vi.mock('../src/attachments/useUploads', () => ({
 vi.mock('../src/attachments/AttachUI', () => ({ AttachButton: () => null, UploadTray: () => null }));
 
 const { Composer } = await import('../src/chat/Composer');
-const { chatDraftKey, channelDrafts, clearChatDraft, forgetChatDrafts, readChatDraft, writeChatDraft } = await import('../src/chat/drafts');
+const { chatDraftKey, channelDrafts, clearChatDraft, forgetChatDrafts, forgetHomeChatDrafts, readChatDraft, writeChatDraft } = await import('../src/chat/drafts');
 
 const DAY = 24 * 60 * 60 * 1000;
 let root: Root;
 let host: HTMLDivElement;
 
+/**
+ * Web Locks as a browser keeps them, for one page: each name is granted to one request at a time, in the order asked.
+ * `crash()` lets go of every lock held, as the browser does when the tab holding them goes.
+ */
+function fakeLocks() {
+  const tails = new Map<string, Promise<void>>();
+  let crashed = () => {};
+  let crash = new Promise<void>((resolve) => (crashed = resolve));
+  const request = (name: string, a: unknown, b?: unknown) => {
+    const opts = (typeof a === 'function' ? {} : a) as { signal?: AbortSignal };
+    const work = (typeof a === 'function' ? a : b) as (lock: { name: string }) => unknown;
+    const before = tails.get(name) ?? Promise.resolve();
+    let granted = false;
+    const result = new Promise((resolve, reject) => {
+      opts.signal?.addEventListener('abort', () => !granted && reject(new DOMException('Aborted', 'AbortError')));
+      void before.then(() => {
+        if (opts.signal?.aborted) return;
+        granted = true;
+        Promise.race([Promise.resolve(work({ name })), crash]).then(resolve, reject);
+      });
+    });
+    // The next request waits for this one to end, and for those before it even when this one was stopped.
+    tails.set(name, before.then(() => result).then(() => {}, () => {}));
+    return result;
+  };
+  return {
+    request,
+    crash: () => {
+      crashed();
+      crash = new Promise<void>((resolve) => (crashed = resolve));
+    },
+  };
+}
+
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  // Without Web Locks unless a test gives them.
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined });
   localStorage.clear();
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
@@ -257,6 +293,20 @@ describe('the chat box keeps its draft', () => {
       'krnl.home.studio:atlas.theme',
     ]);
   });
+
+  test("signing one home out forgets that home's chat drafts, and no other home's", () => {
+    const now = Date.now();
+    const d = { text: 'Half written', question: false, mentions: [], unsent: [] };
+    writeChatDraft(chatDraftKey('local', 'me1', 'c1'), d, now);
+    writeChatDraft(chatDraftKey('studio', 'me2', 'c2'), d, now);
+    writeChatDraft(chatDraftKey('studio', 'me2', 'c2', 't1'), d, now);
+    writeChatDraft(chatDraftKey('other', 'me3', 'c3'), d, now);
+    localStorage.setItem('krnl.home.studio:atlas.theme', 'dark');
+    forgetHomeChatDrafts('studio');
+    expect(Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)).sort()).toEqual(
+      [chatDraftKey('local', 'me1', 'c1'), chatDraftKey('other', 'me3', 'c3'), 'krnl.home.studio:atlas.theme'].sort(),
+    );
+  });
 });
 
 /**
@@ -282,6 +332,7 @@ describe('two tabs on one channel', () => {
       box,
       text: () => box().value,
       notSent: () => [...host.querySelectorAll('[aria-label="Messages not sent"] li')].map((li) => li.textContent),
+      stillSending: () => [...host.querySelectorAll('[aria-label="Messages still sending"] li')].map((li) => li.textContent),
       type: (value: string) =>
         act(async () => {
           Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box(), value);
@@ -400,6 +451,71 @@ describe('two tabs on one channel', () => {
     await tab.feed({ newest: 1200, mine: [{ body: 'Booked the hall', at: 1200 }, { body: 'Booked the hall', at: 900 }] });
     expect(tab.notSent()).toEqual([]);
     expect(localStorage.getItem(design)).toBeNull();
+  });
+
+  test('with Web Locks, a message another tab is sending shows as still sending, and as not sent once that tab goes', async () => {
+    const locks = fakeLocks();
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: locks });
+    const a = held();
+    const first = await openTab(a.onSend);
+    const second = await openTab();
+    await first.type('Booked the hall');
+    await tell();
+    await first.enter();
+    await tell();
+    expect(second.notSent()).toEqual([]);
+    expect(second.stillSending()).toEqual([expect.stringContaining('Still sending: Booked the hall')]);
+    // The first tab goes before its send is answered, and the server never had it.
+    await first.unmount();
+    await act(async () => locks.crash());
+    await vi.waitFor(() => expect(second.notSent()).toEqual([expect.stringContaining('Not sent: Booked the hall')]));
+    expect(second.stillSending()).toEqual([]);
+  });
+
+  test('with Web Locks, a tab that opens while another is sending shows it as still sending, until it lands', async () => {
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: fakeLocks() });
+    const a = held();
+    const first = await openTab(a.onSend);
+    await first.type('Booked the hall');
+    await first.enter();
+    const second = await openTab();
+    // Not offered to restore and send again while the first tab's send may still land.
+    expect(second.notSent()).toEqual([]);
+    expect(second.stillSending()).toEqual([expect.stringContaining('Still sending: Booked the hall')]);
+    a.sends[0].land();
+    await vi.waitFor(() => expect(second.stillSending()).toEqual([]));
+    expect(second.notSent()).toEqual([]);
+    expect(localStorage.getItem(design)).toBeNull();
+  });
+
+  test('a message set aside after the feed has shown it sent is let go at once', async () => {
+    const a = held();
+    // The feed in the second tab already shows the message, landed at 1200: its answer was lost on the way back.
+    const second = await openTab(undefined, { newest: 1200, mine: [{ body: 'Booked the hall', at: 1200 }] });
+    const first = await openTab(a.onSend, { newest: 1000, mine: [] });
+    await first.type('Booked the hall');
+    await tell();
+    await first.enter();
+    await tell();
+    await first.unmount();
+    // The first tab hears nothing back and marks it not sent; the second tab's feed has not changed since.
+    await act(async () => a.sends[0].fail());
+    await tell();
+    expect(second.notSent()).toEqual([]);
+  });
+
+  test('with Web Locks, a send whose page went shows as not sent when the box opens again', async () => {
+    const locks = fakeLocks();
+    Object.defineProperty(navigator, 'locks', { configurable: true, value: locks });
+    const a = held();
+    const tab = await openTab(a.onSend);
+    await tab.type('Booked the hall');
+    await tab.enter();
+    await tab.unmount();
+    await act(async () => locks.crash());
+    await tab.reopen();
+    await vi.waitFor(() => expect(tab.notSent()).toEqual([expect.stringContaining('Not sent: Booked the hall')]));
+    expect(tab.stillSending()).toEqual([]);
   });
 
   test('a message set aside keeps its mentions, and matches the sent body with them written in', async () => {
