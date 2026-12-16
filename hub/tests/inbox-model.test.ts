@@ -6,7 +6,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 vi.mock('../src/backend/react', () => ({ useMutation: () => vi.fn(), useQuery: () => undefined }));
 vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
 
-const { greeting, isWaiting, shortAgo } = await import('../src/inbox/actions');
+const { greeting, isWaiting, shortAgo, when } = await import('../src/inbox/actions');
 const { entryOf, rowMenu, rowsOf, stepCursor, QUICK_SNOOZE } = await import('../src/inbox/model');
 const { Greeting } = await import('../src/inbox/Inbox');
 type Item = import('../src/inbox/actions').Item;
@@ -29,6 +29,13 @@ test('shortAgo counts minutes, hours and days, then gives the date', () => {
   expect(shortAgo(now - 2 * 86_400_000, now)).toBe('2d');
   expect(shortAgo(Date.UTC(2026, 11, 3, 12) - 6 * 86_400_000, now)).toMatch(/^\d{1,2} Nov$/);
   expect(shortAgo(Date.UTC(2025, 5, 1, 12), now)).toMatch(/2025$/);
+});
+
+test('when writes a 24-hour clock and the day first, whatever the browser's locale', () => {
+  const now = new Date(2026, 11, 5, 9, 0).getTime();
+  expect(when(new Date(2026, 11, 5, 14, 5).getTime(), now)).toBe('14:05');
+  expect(when(new Date(2026, 11, 8, 9, 0).getTime(), now)).toBe('Tue, 09:00');
+  expect(when(new Date(2026, 11, 14, 18, 30).getTime(), now)).toBe('Mon 14 Dec, 18:30');
 });
 
 test('greeting follows the hour', () => {
@@ -115,6 +122,8 @@ test('the greeting band names the person, and says nothing needs them when the l
   expect(band.querySelector('[data-slot=inbox-date]')?.textContent).toBe('Tue 8 Dec');
   expect(band.querySelector('[data-slot=inbox-date]')?.className).toContain('font-mono');
   expect(band.querySelector('[data-slot=inbox-date]')?.className).not.toMatch(/accent|brand|primary/);
+  // As written, not shouted: no uppercase or tracking on a label (spec 2.8).
+  expect(band.querySelector('[data-slot=inbox-date]')?.className).not.toMatch(/uppercase|tracking-/);
   expect(band.querySelector('.type-title')?.textContent).toMatch(/^(Up late|Good (morning|afternoon|evening)), Ada$/);
   expect(band.className).toContain('h-36');
   act(() => root!.render(createElement(Greeting, { name: 'Ada Lovelace', empty: true })));

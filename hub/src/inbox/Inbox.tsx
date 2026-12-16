@@ -234,8 +234,9 @@ export function Greeting({ name, empty, now = new Date() }: { name: string; empt
     <div data-slot="inbox-greeting" data-empty={empty ? '' : undefined} className={cn('relative w-full shrink-0', empty ? 'h-50' : 'h-36')}>
       <TextureField surface="band" className="absolute inset-0" />
       <PageBody width="list" className="relative z-1 flex h-full flex-col justify-end pt-0 pb-4">
-        {/* The day in the mono label face (spec 10.12). Grey: it is not a wait. */}
-        <p data-slot="inbox-date" className="font-mono text-2xs font-medium tracking-wider text-subtle-foreground uppercase tabular-nums">
+        {/* The day in the mono label face, as written: no capitals or tracking (spec 2.8, 10.12). Grey: it is not a
+            wait. */}
+        <p data-slot="inbox-date" className="font-mono text-2xs font-medium text-subtle-foreground tabular-nums">
           {format(now, 'EEE d MMM')}
         </p>
         <p className="mt-1 type-title text-foreground">
