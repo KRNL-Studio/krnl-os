@@ -374,16 +374,7 @@ pub fn open_in_browser(url: &Url) -> bool {
     if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) {
         return false;
     }
-    let url = url.as_str();
-    #[cfg(target_os = "macos")]
-    let command = std::process::Command::new("/usr/bin/open").arg(url).status();
-    #[cfg(target_os = "linux")]
-    let command = std::process::Command::new("xdg-open").arg(url).status();
-    #[cfg(target_os = "windows")]
-    let command = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).status();
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let command: std::io::Result<std::process::ExitStatus> = Err(std::io::ErrorKind::Unsupported.into());
-    command.is_ok_and(|status| status.success())
+    crate::system_open::open_in_browser(url.as_str())
 }
 
 /// A page on the dashboard the person is sent to from Settings: the dashboard itself, or a workspace's
