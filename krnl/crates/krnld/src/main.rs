@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! krnld [serve] [--runner [--config FILE | --home URL]] [--with-parent]   run the daemon
-//! krnld pair <home URL> <code> [--device NAME] [--agent NAME=PROGRAM]... [--projects DIR]
+//! krnld pair <home URL> <code | -> [--device NAME] [--agent NAME=PROGRAM]... [--projects DIR]
 //! krnld homes [--json]                list the KRNL OS homes this machine is paired with
 //! krnld unpair <home URL>
 //! krnld rehome <old URL> <new URL>    the same home at a new port keeps its key
@@ -31,7 +31,8 @@
 //! session is running.
 //! `pair` trades the one-time code from Agents > Connect a device for a device key, through the
 //! home's `/api/pair`, and keeps the home's runner config in krnld's state folder (`homes/`, one
-//! file per home, so a machine can be paired with its own KRNL OS and a hosted one at once).
+//! file per home, so a machine can be paired with its own KRNL OS and a hosted one at once). A code
+//! given as `-` is read from stdin, so a program that runs `pair` keeps it out of the command line.
 //! `serve --runner` then runs the device runner for every home paired here, or for the one
 //! `--home` names: it claims KRNL OS runs addressed to their agents and runs each in a terminal of
 //! this krnld. `--runner --config FILE` runs it for one config of the atlas-runner's shape instead.
@@ -451,6 +452,9 @@ mod unix {
         let (Some(url), Some(code)) = (a.words.get(1), a.words.get(2)) else {
             bail!("pair needs the home's address and the code from Agents > Connect a device: krnld pair <address> <code>");
         };
+        // `-` reads the code from stdin, so a program that pairs krnld (the desktop app) never puts it
+        // in a command line, where other accounts on the computer can read it.
+        let code = if code == "-" { code_from_stdin().await? } else { code.clone() };
         let mut agents = Vec::new();
         for agent in a.flag_all("--agent") {
             let (name, program) =
@@ -459,7 +463,7 @@ mod unix {
         }
         let p = krnld::homes::Pair {
             url: url.clone(),
-            code: code.clone(),
+            code,
             device: a.flag("--device").map(String::from),
             agents,
             projects: a.flag("--projects").map(PathBuf::from),
@@ -483,6 +487,22 @@ mod unix {
             println!("Run agents for it with krnld serve --runner, or krnld service install --runner.");
         }
         Ok(())
+    }
+
+    /// The pairing code, the first line of stdin. A code is short: anything past a few hundred bytes is
+    /// not one.
+    async fn code_from_stdin() -> anyhow::Result<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        let mut line = String::new();
+        tokio::io::BufReader::new(tokio::io::stdin().take(512))
+            .read_line(&mut line)
+            .await
+            .context("could not read the pairing code from stdin")?;
+        let code = line.trim();
+        if code.is_empty() {
+            bail!("pair - reads the code from stdin, and there was none");
+        }
+        Ok(code.to_owned())
     }
 
     /// `krnld homes`: the homes paired here, and what each one's runner last said.

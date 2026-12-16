@@ -341,6 +341,34 @@ async fn pairing_again_keeps_the_folders_and_finds_a_signed_in_claude() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_code_given_as_a_dash_is_read_from_stdin() {
+    use tokio::io::AsyncWriteExt;
+    let t = Temp::new();
+    let core = Core::start(&t.0, "Local").await;
+    let agent = t.script("stand-in", STAND_IN);
+    let agent_arg = format!("agent={}", agent.display());
+    let (code, pairing) = core.code("lab").await;
+    let mut child = t
+        .krnld(&["pair", &core.url, "-", "--device", "lab", "--agent", &agent_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(format!("{code}\n").as_bytes()).await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await.unwrap().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("✓ connected to Local as lab"), "{said}");
+    let seen = core.call("query", "keys:pairing", json!({ "pairingId": pairing })).await;
+    assert_eq!(seen["state"], "connected", "{seen}");
+    // Nothing on stdin: refused, and nothing is paired again.
+    let (ok, _, err) = t.run(&["pair", &core.url, "-", "--agent", &agent_arg]).await;
+    assert!(!ok);
+    assert!(err.contains("reads the code from stdin, and there was none"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pairing_that_cannot_work_says_why_and_keeps_nothing() {
     let t = Temp::new();
     let core = Core::start(&t.0, "Local").await;

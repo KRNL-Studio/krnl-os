@@ -21,6 +21,7 @@ sessions to `krnld mcp`.
 
 ```sh
 krnld pair <home address> <code>            # the code from Agents > Connect a device
+krnld pair <home address> -                 # the same, with the code read from stdin
 krnld homes                                 # the homes paired here, and what each runner is doing
 krnld unpair <home address>
 krnld rehome <old address> <new address>    # the same home at another port keeps its key
@@ -32,7 +33,9 @@ status`, which start no session) and tells the home, which makes their agents. `
 device (the host name by default), `--projects DIR` sets the folder edit runs work in, and `--agent
 TOOL=PROGRAM` adds an agent of your own that runs PROGRAM with the prompt as its argument. A paired device
 speaks only as the tools at it, so TOOL is one of `claude-code`, `claude`, `codex`, `cursor`, `gemini`,
-`opencode` or `agent`.
+`opencode` or `agent`. Given `-` for the code, `pair` reads it from the first line of stdin, so a program
+that pairs krnld for you (the desktop app does) never puts it in a command line, where other accounts on the
+computer could read it.
 
 A home is kept in a config of its own, in krnld's state folder: `homes/<host>[-<port>].json`, so one machine
 can be paired with its own KRNL OS and a hosted one at once. The Node kit kept one `~/.atlas/agent.json` per
