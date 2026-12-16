@@ -62,6 +62,7 @@ import { devicesOf, type Device } from '@/agents/model';
 import { useQuotaQuery } from '@/agents/useRunAvailability';
 import { ClientRecipe } from '@/agents/ClientRecipe';
 import { homeAddress } from '@/agents/setupCommand';
+import { PortMovedNotice } from '@/agents/PortMoved';
 import { SettingsMoveWorkspace } from '@/pages/SettingsMoveWorkspace';
 import { SettingsCloud } from '@/pages/SettingsCloud';
 import { WorkspaceRules } from '@/rules/WorkingRules';
@@ -884,6 +885,7 @@ function Keys({ onConnect }: { onConnect: () => void }) {
   ];
   return (
     <>
+      <PortMovedNotice />
       <div className="mb-10 empty:hidden">
         <LocalRunner />
       </div>

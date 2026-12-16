@@ -27,6 +27,7 @@ import {
   type Property,
 } from '../../shared/databases';
 import { composing } from '@/lib/keys';
+import { cellHref } from './cellHref';
 import { cn } from '@/lib/utils';
 import { Hint } from '@/components/Hint';
 
@@ -438,16 +439,7 @@ function TextCell({
     !Array.isArray(value)
   )
     text = relativeDate(value.start);
-  const href =
-    typeof value === 'string'
-      ? property.type === 'url'
-        ? value
-        : property.type === 'email'
-          ? `mailto:${value}`
-          : property.type === 'phone'
-            ? `tel:${value}`
-            : undefined
-      : undefined;
+  const href = cellHref(property.type, value);
   const label = `Edit ${property.name}`;
   let body: React.ReactNode;
   // A title opens its row where a cell is given `open`. The table gives none: there the name is edited in

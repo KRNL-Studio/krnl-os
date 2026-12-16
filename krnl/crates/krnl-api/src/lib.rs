@@ -208,6 +208,8 @@ pub struct App {
     pub(crate) sockets: SocketLimits,
     /// A workspace moving in or out (moves.rs).
     pub(crate) moves: moves::Moves,
+    /// The address this core was at before its port moved, when it moved (`set_moved_from`).
+    moved_from: std::sync::OnceLock<String>,
 }
 
 /// The most realtime sockets a core holds open, and (on a hosted core) the most from one address.
@@ -324,6 +326,7 @@ impl App {
             shutdown: Default::default(),
             sockets: Default::default(),
             moves: Default::default(),
+            moved_from: Default::default(),
         };
         // A fence kept from before a restart is in force before anything else runs (hosted.rs).
         app.restore_fence();
@@ -438,6 +441,13 @@ impl App {
     /// with neither answers 503 on the MCP paths. Connections made at one address end if it changes.
     pub fn set_mcp_origin(&self, origin: &str) {
         self.mcp.serve_at(origin);
+    }
+
+    /// The desktop found the port it used last taken and now listens at a new address, so the MCP connections
+    /// and device configs made at `origin` no longer reach it. `/api/config` says so, and the UI tells the
+    /// person to reconnect their clients (M10). Set once, before serving.
+    pub fn set_moved_from(&self, origin: &str) {
+        let _ = self.moved_from.set(origin.to_owned());
     }
 
     /// Install a trusted OS verifier before sharing or serving this App. Headless Apps have none.
@@ -746,7 +756,12 @@ async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let https = app.remote_auth.is_remote()
         && headers.get("x-forwarded-proto").and_then(|h| h.to_str().ok()).is_some_and(|p| p.trim() == "https");
     let scheme = if https { "https" } else { "http" };
-    json_answer(StatusCode::OK, json!({ "realtime": { "url": format!("{scheme}://{host}"), "key": "local" } }))
+    let mut body = json!({ "realtime": { "url": format!("{scheme}://{host}"), "key": "local" } });
+    // Only a desktop core whose port moved says so (`set_moved_from`); every other answer is today's.
+    if let Some(from) = app.moved_from.get() {
+        body["movedFrom"] = json!(from);
+    }
+    json_answer(StatusCode::OK, body)
 }
 
 /// The realtime socket. A pass, not the launch token, says what it may hear, so an agent kit with a

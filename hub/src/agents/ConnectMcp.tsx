@@ -40,6 +40,7 @@ import { rowAction } from '@/lib/labels';
 import { SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
+import { PortMovedNotice } from './PortMoved';
 
 const REVIEW_ID = /^#review-mcp=([A-Za-z0-9_-]{43})$/;
 const RANK = { none: 0, view: 1, comment: 2, edit: 3 } as const;
@@ -635,6 +636,7 @@ export function McpConnectionsPage() {
         }
       />
       <PageBody width="list">
+        <PortMovedNotice />
         <McpConnections onConnect={() => setConnecting(true)} />
       </PageBody>
       {connecting && <ConnectClient onClose={() => setConnecting(false)} />}

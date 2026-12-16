@@ -37,8 +37,18 @@ use tauri::{AppHandle, Manager, State};
 
 pub const COMMANDS: &[&str] = &["local_runner_status", "local_runner_start", "local_runner_stop"];
 
-/// The service's name, beside the person's own `krnld` service if they have one.
+/// The service's name, beside the person's own `krnld` service if they have one. A launch on another
+/// profile (profile.rs) names its own, so it never replaces the person's (`service_for`).
 const SERVICE: &str = "krnld-desktop";
+
+/// The login service's name for the keychain profile `profile`.
+fn service_for(profile: &str) -> String {
+    if profile == crate::profile::DEFAULT {
+        SERVICE.to_owned()
+    } else {
+        format!("{SERVICE}-{profile}")
+    }
+}
 /// A child that stops this soon after starting counts as failing to start.
 const SHORT_LIFE: Duration = Duration::from_secs(60);
 /// After this many short lives in a row the app stops restarting it and shows the error.
@@ -105,6 +115,8 @@ pub struct LocalRunner {
     /// krnld's folder: its state, and its socket when the path is short enough.
     dir: PathBuf,
     krnld: Option<PathBuf>,
+    /// The login service's name (`service_for`).
+    service: String,
     child: Arc<(Mutex<Supervised>, Condvar)>,
 }
 
@@ -159,8 +171,8 @@ fn uid() -> u32 {
 }
 
 impl LocalRunner {
-    pub fn new(origin: &str, db: &Path) -> LocalRunner {
-        LocalRunner::with_krnld(origin, db, find_krnld())
+    pub fn new(origin: &str, db: &Path, profile: &str) -> LocalRunner {
+        LocalRunner { service: service_for(profile), ..LocalRunner::with_krnld(origin, db, find_krnld()) }
     }
 
     fn with_krnld(origin: &str, db: &Path, krnld: Option<PathBuf>) -> LocalRunner {
@@ -169,6 +181,7 @@ impl LocalRunner {
             origin: origin.to_owned(),
             dir,
             krnld,
+            service: SERVICE.to_owned(),
             child: Arc::new((Mutex::new(Supervised::default()), Condvar::new())),
         }
     }
@@ -247,7 +260,7 @@ impl LocalRunner {
     }
 
     fn service_running(&self) -> bool {
-        self.krnld(&["service", "status", "--name", SERVICE]).is_ok_and(|said| said.starts_with("running"))
+        self.krnld(&["service", "status", "--name", &self.service]).is_ok_and(|said| said.starts_with("running"))
     }
 
     pub fn status(&self) -> Status {
@@ -347,7 +360,7 @@ impl LocalRunner {
             format!("Could not copy krnld to {}: {e}", copy.display())
         })?;
         let out = Command::new(&copy)
-            .args(["service", "install", "--name", SERVICE, "--runner", "--home", self.origin(), "--force"])
+            .args(["service", "install", "--name", &self.service, "--runner", "--home", self.origin(), "--force"])
             .args(dir_args(&self.dir))
             .stdin(Stdio::null())
             .output()
@@ -368,9 +381,9 @@ impl LocalRunner {
     }
 
     fn uninstall_service(&self) {
-        if self.krnld(&["service", "status", "--name", SERVICE]).is_ok_and(|s| !s.starts_with("not installed")) {
-            if let Err(e) = self.krnld(&["service", "uninstall", "--name", SERVICE, "--force"]) {
-                tracing::warn!("could not remove the {SERVICE} service: {e}");
+        if self.krnld(&["service", "status", "--name", &self.service]).is_ok_and(|s| !s.starts_with("not installed")) {
+            if let Err(e) = self.krnld(&["service", "uninstall", "--name", &self.service, "--force"]) {
+                tracing::warn!("could not remove the {} service: {e}", self.service);
             }
         }
     }
@@ -569,8 +582,8 @@ fn capability(origin: &str) -> CapabilityBuilder {
 
 /// Keeps the runner's state, grants its commands to the main windows on this launch's loopback
 /// origin, and runs krnld again if it ran with the app last time.
-pub fn install(app: &AppHandle, origin: &str, db: &Path) -> tauri::Result<()> {
-    let runner = Arc::new(LocalRunner::new(origin, db));
+pub fn install(app: &AppHandle, origin: &str, db: &Path, profile: &str) -> tauri::Result<()> {
+    let runner = Arc::new(LocalRunner::new(origin, db, profile));
     runner.resume();
     app.manage(runner);
     app.add_capability(capability(origin))
