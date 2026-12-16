@@ -101,6 +101,13 @@ async function press(key: string, target: EventTarget = document.body, init: Key
   });
 }
 
+/** A fresh menu at another address: the router keeps its first address across renders of the same tree. */
+async function remount(path: string) {
+  await act(() => root.unmount());
+  root = createRoot(host);
+  await mount(path);
+}
+
 /** Let shell keys that wait for the pages (`afterPages`) run. */
 const settle = () => act(() => new Promise<void>((done) => setTimeout(done, 0)));
 
@@ -145,15 +152,49 @@ test('typing finds a project settings page and the Members page by their own nam
   expect(where()).toBe('/w/w1/p/p1/settings');
 });
 
-test('in a project the menu suggests its other pages and searches there until the chip is removed', async () => {
+test('in a project the menu lists every page of it and searches there until the chip is removed', async () => {
   await mount('/w/w1/p/p1/issues');
-  expect(headings()[0]).toBe('Suggestions');
-  expect(labels('Suggestions')).toEqual(['Chat', 'Knowledge', 'Boards']);
+  // Every page of the project, the tools and its settings included, except the one on screen (spec 4.2, 4.5).
+  expect(headings()).toEqual(['Launch', 'Actions', 'Go to', 'Projects']);
+  expect(labels('Launch')).toEqual(['Overview', 'Chat', 'Knowledge', 'Boards', 'Product docs', 'Releases', 'Dev mode', 'Changelog', 'Project settings']);
+  const releases = [...document.querySelectorAll('[cmdk-group]')]
+    .find((g) => g.querySelector('[cmdk-group-heading]')?.textContent === 'Launch')!
+    .querySelector<HTMLElement>('[cmdk-item][data-value="here:releases"]')!;
+  expect(releases).not.toBeNull();
   const chip = document.querySelector('[data-slot="command-chip"]');
   expect(chip?.textContent).toBe('in Launch');
   // Backspace in the empty field removes the chip, as its own button does.
   await press('Backspace', input());
   expect(document.querySelector('[data-slot="command-chip"]')).toBeNull();
+});
+
+test('on an issue the page's own suggestion comes first, and the project's Issues list is still a row away', async () => {
+  await mount('/w/w1/p/p1/issues/i1');
+  expect(headings().slice(0, 2)).toEqual(['Suggestions', 'Launch']);
+  expect(labels('Suggestions')).toEqual(['Copy link to this issue']);
+  expect(labels('Launch')).toContain('Issues');
+});
+
+test('typing reaches any page of any project, its tools included', async () => {
+  await mount();
+  await type('relaunch releases');
+  const item = [...document.querySelectorAll('[cmdk-item]')].find((i) => i.textContent?.startsWith('ReleasesWebsite relaunch'))!;
+  expect(item).toBeDefined();
+  await act(async () => (item as HTMLElement).click());
+  expect(where()).toBe('/w/w1/p/p2/releases');
+  await remount('/w/w1/inbox');
+  await type('launch overview');
+  expect(labels('Projects')).toContain('Overview');
+});
+
+test('the keyboard alone moves through the menu and opens a row', async () => {
+  await mount('/w/w1/p/p1/issues');
+  const selected = () => document.querySelector('[cmdk-item][data-selected="true"]')?.textContent;
+  expect(selected()).toBe('Overview');
+  await press('ArrowDown', input());
+  expect(selected()).toBe('Chat');
+  await press('Enter', input());
+  expect(where()).toBe('/w/w1/p/p1/chat');
 });
 
 test('a page offers its own suggestions first', async () => {
@@ -213,7 +254,10 @@ test('on a phone the field row has Cancel, which closes the menu, and a placehol
     return Object.defineProperty(list, 'matches', { value: true });
   }) as typeof window.matchMedia;
   try {
-    await mount('/w/w1/p/p1/issues');
+    // In full when nothing else shares the row with Cancel; short beside the project's chip.
+    await mount('/w/w1/inbox');
+    expect(input().placeholder).toBe('Search or type a command…');
+    await remount('/w/w1/p/p1/issues');
     expect(input().placeholder).toBe('Search…');
     const cancel = document.querySelector<HTMLButtonElement>('[data-slot="command-close"]');
     expect(cancel?.textContent).toBe('Cancel');

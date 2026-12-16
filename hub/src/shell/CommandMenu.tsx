@@ -67,13 +67,12 @@ import { useRegisteredSuggestions, type CommandSuggestion } from './commandSugge
 
 const NewIssueDialog = lazy(() => import('@/issues/NewIssue').then((m) => ({ default: m.NewIssueDialog })));
 
-/** A project's pages the menu offers when you type: the ones the sidebar lists under a project. */
-const PROJECT_PAGES = new Set(['chat', 'issues', 'docs', 'boards', 'apps']);
 /** Records of one kind shown while typing (spec 4.5). */
 const PER_GROUP = 6;
 const SUGGESTIONS = 4;
 
 type Page = 'root' | 'new-issue' | 'theme' | 'texture';
+type Listed = { key: string; label: string; icon: LucideIcon; to: string };
 type Go = { id: ShortcutId; label: string; icon: LucideIcon; to: string; keywords?: string[] };
 
 const KINDS = [
@@ -330,7 +329,8 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
   const { openShortcuts } = useShellActions();
   const local = useLocality() === 'local';
   const registered = useRegisteredSuggestions();
-  // A phone's field row also holds Cancel, so its placeholders are short enough never to be cut.
+  // A phone's field row also holds Cancel, so with a step or a chip in it too the placeholder is short enough never to
+  // be cut. Otherwise it reads in full, as on a computer.
   const phone = useIsMobile();
 
   const [page, setPage] = useState<Page>(start);
@@ -380,14 +380,18 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
   const newDoc = m.newDoc;
   const newBoard = m.newBoard;
 
-  // Suggestions: what the page offers, then the project's other pages when you are in one.
+  /** Every page of a project this person may open: Overview, the working pages, the set-up tools (spec 4.2: reached
+   *  from settings, the "⋯" menu and here) and the project's settings for those who can change them. */
+  const pagesOf = ({ project, perms }: (typeof projects)[number]): Listed[] => {
+    const root = `${base}/p/${project._id}`;
+    const listed: Listed[] = projectPages(root, perms, hasAppPages, local).filter((t) => t.show);
+    if (isAdmin(w) || perms.issues === 'edit') listed.push({ key: 'settings', label: 'Project settings', icon: Settings, to: `${root}/settings` });
+    return listed;
+  };
+
+  // Suggestions: what the page on screen offers.
   const suggestions: CommandSuggestion[] = [...registered];
   if (current) {
-    const root = `${base}/p/${current.project._id}`;
-    for (const t of projectPages(root, current.perms, hasAppPages)) {
-      if (!t.show || !PROJECT_PAGES.has(t.key) || pathname.startsWith(t.to)) continue;
-      suggestions.push({ id: `here:${t.key}`, label: t.label, meta: current.project.name, icon: t.icon, onSelect: () => navigate(t.to) });
-    }
     if (matchPath('/w/:workspaceId/p/:projectId/issues/:issueId', pathname)) {
       suggestions.unshift({
         id: 'here:copy-link',
@@ -492,6 +496,19 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
             ))}
           </CommandGroup>
         )}
+        {/* In a project, every page of it, so none is more than a menu away (spec 4.5). */}
+        {!typing && current && (
+          <CommandGroup heading={current.project.name}>
+            {pagesOf(current)
+              .filter((t) => t.to !== pathname)
+              .map((t) => (
+                <CommandItem key={t.key} value={`here:${t.key}`} keywords={[t.label]} onSelect={go(t.to)}>
+                  <t.icon />
+                  <CommandLabel>{t.label}</CommandLabel>
+                </CommandItem>
+              ))}
+          </CommandGroup>
+        )}
         <CommandGroup heading="Actions">
           {issueProjects.length > 0 && (
             <CommandItem value="New issue" keywords={['create', 'add']} onSelect={() => {
@@ -574,40 +591,22 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
         </CommandGroup>
         {projects.length > 0 && (
           <CommandGroup heading="Projects">
-            {projects.map(({ project, perms }) => {
-              const root = `${base}/p/${project._id}`;
+            {projects.map((p) => {
+              const { project } = p;
               return [
-                <CommandItem key={project._id} value={`Project ${project.name}`} onSelect={go(root)}>
+                <CommandItem key={project._id} value={`Project ${project.name}`} onSelect={go(`${base}/p/${project._id}`)}>
                   <Mark color={project.color} />
                   <CommandLabel>{project.name}</CommandLabel>
                 </CommandItem>,
-                // A project's own pages only while typing ("launch iss"), so the empty menu lists each project once.
+                // Every page of every project while typing ("launch rel"), so the empty menu lists each project once.
                 ...(typing
-                  ? projectPages(root, perms, hasAppPages)
-                      .filter((t) => t.show && PROJECT_PAGES.has(t.key))
-                      .map((t) => (
-                        <CommandItem key={`${project._id}:${t.key}`} value={`${project.name} ${t.label}`} onSelect={go(t.to)}>
-                          <t.icon />
-                          <CommandLabel>{t.label}</CommandLabel>
-                          <CommandMeta>{project.name}</CommandMeta>
-                        </CommandItem>
-                      ))
-                      // Project settings, for those who can change them (a guest who reads issues has nothing to set).
-                      .concat(
-                        isAdmin(w) || perms.issues === 'edit'
-                          ? [
-                              <CommandItem
-                                key={`${project._id}:settings`}
-                                value={`${project.name} Project settings`}
-                                onSelect={go(`${root}/settings`)}
-                              >
-                                <Settings />
-                                <CommandLabel>Project settings</CommandLabel>
-                                <CommandMeta>{project.name}</CommandMeta>
-                              </CommandItem>,
-                            ]
-                          : [],
-                      )
+                  ? pagesOf(p).map((t) => (
+                      <CommandItem key={`${project._id}:${t.key}`} value={`${project.name} ${t.label}`} onSelect={go(t.to)}>
+                        <t.icon />
+                        <CommandLabel>{t.label}</CommandLabel>
+                        <CommandMeta>{project.name}</CommandMeta>
+                      </CommandItem>
+                    ))
                   : []),
               ];
             })}
@@ -660,7 +659,7 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
       }}
     >
       <CommandInput
-        placeholder={phone ? (step ? 'Choose…' : 'Search…') : (step?.placeholder ?? 'Search or type a command…')}
+        placeholder={phone && step ? 'Choose…' : phone && scope && page === 'root' ? 'Search…' : (step?.placeholder ?? 'Search or type a command…')}
         value={q}
         onValueChange={setQ}
         onKeyDown={onKeyDown}

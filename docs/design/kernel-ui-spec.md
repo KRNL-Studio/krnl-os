@@ -757,11 +757,14 @@ with the page ("Knowledge", not "Northwind Studio / All knowledge").
   `--overlay`. Phone: full-screen sheet.
 - Input row 48: 16 px search icon text-4, 15 px input, placeholder "Search or type a command…" (never clipped,
   no close "x", Esc closes). A removable context chip "in Website relaunch" when opened from a project.
-- Empty query groups, in order: **Suggestions** (the current page's actions, max 4), **Actions** (New issue C,
+- Empty query groups, in order: **Suggestions** (the current page's actions, max 4), then, when opened from a
+  project, a group named for it with **every page of the project** the person may open (Overview, Issues, Chat,
+  Knowledge, Boards, Apps, the set-up tools of 4.2 and Project settings, less the page on screen), **Actions** (New issue C,
   New doc, New board, New project, Toggle sidebar ⌘\, Switch theme, Texture), **Go to** (Inbox G I, My issues
   G M, Chat G C, Knowledge G K, Agents G A, History G H, Settings G S), **Projects**. Typing: records (issues,
-  docs, boards, databases, channels, people when hosted) mixed with matching actions and settings, grouped by
-  kind, max 6 per group.
+  docs, boards, databases, channels, people when hosted) mixed with matching actions, settings and every page of
+  every project, grouped by kind, max 6 records per group. On a phone the placeholder is cut to "Search…" only
+  beside the project chip, and to "Choose…" in a step, where the row also holds Cancel.
 - Rows 40, radius 6, 16 px icon, label 13 text-1, context 12 text-3 (lifts to text-2 on the selected row), Kbd
   right. Selected `--fill-selected`.
 - Footer 36, `--border` top, 12 text-3: "↵ Open", "↑↓ Move", "⌘↵ Open in new window" (desktop window), "Esc Close".

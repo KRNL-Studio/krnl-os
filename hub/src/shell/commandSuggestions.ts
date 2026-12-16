@@ -5,7 +5,8 @@ import type { ShortcutId } from '@/lib/shortcuts';
 /**
  * What the page on screen offers the command menu's Suggestions group (docs/design/kernel-ui-spec.md 4.5): its own
  * actions, at most four, shown first while the query is empty. A page calls `useCommandSuggestions` with what it
- * offers; the menu adds what it knows from the route (a project's other pages) after them.
+ * offers; the menu adds what it knows from the route (Copy link on an issue). A project's pages have a group of their
+ * own after this one.
  */
 export type CommandSuggestion = {
   id: string;
