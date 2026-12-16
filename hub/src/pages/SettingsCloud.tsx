@@ -77,7 +77,7 @@ function CloudCard({
                 <TableCell className="w-32 text-muted-foreground">Home</TableCell>
                 <TableCell>
                   <span className="inline-flex items-center gap-2">
-                    {home.name} <HostBadge hostType="cloud" />
+                    {home.name} <HostBadge hostType="cloud" label={home.name} />
                   </span>
                   <span className="block font-mono text-xs text-muted-foreground">{home.endpointUrl}</span>
                 </TableCell>

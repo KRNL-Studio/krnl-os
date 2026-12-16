@@ -2,7 +2,7 @@ import { DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel } from '@/compon
 import { homesEnabled } from './connection';
 import { switchHome, useHomeList, useHomesContext } from './context';
 import { useOtherHomesWorkspaces } from './everywhere';
-import { HostBadge } from './HomeBadge';
+import { homeLabel, HostBadge } from './HomeBadge';
 
 /** The host badge for the open home's workspaces in the workspace menu, when other homes are listed beside them. */
 export function CurrentHomeBadge() {
@@ -30,8 +30,8 @@ function Others({ ctx, open }: { ctx: NonNullable<ReturnType<typeof useHomesCont
       {others.map(({ home, workspaces }) => (
         <DropdownMenuGroup key={home.id} data-home-workspaces={home.id}>
           <DropdownMenuLabel className="flex items-center gap-2">
-            <span className="truncate">{home.name}</span>
-            <HostBadge hostType={home.hostType} />
+            <span className="truncate">{homeLabel(home)}</span>
+            <HostBadge hostType={home.hostType} label={homeLabel(home)} />
           </DropdownMenuLabel>
           {workspaces.map((w) => (
             <DropdownMenuItem key={w._id} onClick={() => switchHome(ctx.registry, home.id, w._id)}>

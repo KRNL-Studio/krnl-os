@@ -13,8 +13,9 @@ import { CLOUD_DASHBOARD } from '../cloud';
 import { createHomeEnv, type HomeEnv } from '../connection';
 import { HISTORY_HOME, HomesContext, switchHome } from '../context';
 import { HomesRoot } from '../HomesRoot';
+import { BACK_TO_LOCAL, homeLabel } from '../HomeBadge';
 import { HomeSwitcher } from '../HomeSwitcher';
-import { createHomeRegistry, HOMES_KEY, type HomeRegistry } from '../registry';
+import { createHomeRegistry, HOMES_KEY, LOCAL_HOME, type HomeRegistry } from '../registry';
 import { homeScopedKey } from '../scope';
 import type { HomeVault } from '../vault';
 import { rememberDesktopPlace } from '@/lib/desktopNavigation';
@@ -164,22 +165,28 @@ describe('the sidebar switcher', () => {
       authMode: 'token',
     });
     registry.add({ name: 'KRNL Cloud', hostType: 'cloud', endpointUrl: 'https://me.krnlcloud.app', authMode: 'token' });
+    registry.add({ name: 'Berlin', hostType: 'vps', endpointUrl: 'https://berlin.example.com', authMode: 'token' });
     const client = { close: async () => {} } as unknown as ConvexReactClient;
     render(<Switcher client={client} />);
     await settle();
     const trigger = document.querySelector('[data-testid="home-switcher"]')!;
-    expect(trigger.getAttribute('aria-label')).toBe('Home: Local. Switch home');
-    expect(trigger.querySelector('[data-host="local"]')?.textContent).toBe('Local');
+    // This machine's own home goes by "This Mac" or "This computer", which says where it runs: no "Local" badge.
+    expect(trigger.getAttribute('aria-label')).toBe(`Home: ${homeLabel(LOCAL_HOME)}. Switch home`);
+    expect(trigger.textContent).toContain(homeLabel(LOCAL_HOME));
+    expect(trigger.textContent).not.toMatch(/local/i);
+    expect(trigger.querySelector('[data-host]')).toBeNull();
     expect(trigger.querySelector('[data-status="online"]')).toBeTruthy();
 
     await click(trigger);
     const items = [...document.querySelectorAll<HTMLElement>('[data-home]')];
-    expect(items.map((i) => i.querySelector('[data-host]')?.textContent)).toEqual(['Local', 'VPS', 'Cloud']);
     expect(items.map((i) => i.textContent)).toEqual([
-      expect.stringContaining('Local'),
+      expect.stringMatching(/^This (Mac|computer)/),
       expect.stringContaining('Work VPS'),
       expect.stringContaining('KRNL Cloud'),
+      expect.stringContaining('Berlin'),
     ]);
+    // A badge only where the name does not already say where the home runs.
+    expect(items.map((i) => i.querySelector('[data-host]')?.textContent ?? null)).toEqual([null, null, null, 'VPS']);
     // Remote homes were asked whether they answer, by the native side.
     expect(probes().map((p) => p.endpoint)).toEqual(
       expect.arrayContaining(['https://vps.example.com', 'https://me.krnlcloud.app']),
@@ -552,7 +559,7 @@ describe('HomesRoot', () => {
       'The workspace list could not be read.',
     );
     expect(document.querySelector('[data-testid="home-switcher"]')).toBeTruthy();
-    await click(byText('Back to Local', 'button'));
+    await click(byText(BACK_TO_LOCAL, 'button'));
     expect(registry.active().id).toBe('local');
   });
 

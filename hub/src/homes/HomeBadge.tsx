@@ -1,9 +1,30 @@
+import { isMac } from '@/lib/keys';
 import { cn } from '@/lib/utils';
 import { STATUS_LABEL, type HomeStatus } from './status';
-import { HOST_LABEL, type HostType } from './types';
+import { HOST_LABEL, isRemote, type HostType, type WorkspaceHome } from './types';
 
-/** Where a home runs, as a quiet tag: Local, VPS or Cloud. */
-export function HostBadge({ hostType, className }: { hostType: HostType; className?: string }) {
+/** The name a home goes by: this machine's own core is "This Mac" or "This computer" (spec 4.2, 6.6). */
+export function homeLabel(home: WorkspaceHome, mac = isMac): string {
+  if (isRemote(home)) return home.name;
+  return mac ? 'This Mac' : 'This computer';
+}
+
+/** The way back from another home to this machine's own. */
+export const BACK_TO_LOCAL = `Back to ${isMac ? 'this Mac' : 'this computer'}`;
+
+/** Whether a home's name already says where it runs, so a badge beside it would say it twice: "This Mac" is
+ *  local by its name, and so are "KRNL Cloud" and "Work VPS". */
+export function saysHost(label: string, hostType: HostType): boolean {
+  if (hostType === 'local') return true;
+  return new RegExp(`\\b${HOST_LABEL[hostType]}\\b`, 'i').test(label);
+}
+
+/**
+ * Where a home runs, as a quiet tag: Local, VPS or Cloud. Given the `label` it sits beside, it shows only when that
+ * name does not already say so.
+ */
+export function HostBadge({ hostType, label, className }: { hostType: HostType; label?: string; className?: string }) {
+  if (label !== undefined && saysHost(label, hostType)) return null;
   return (
     <span
       data-host={hostType}
