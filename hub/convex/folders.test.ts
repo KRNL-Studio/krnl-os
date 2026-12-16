@@ -410,7 +410,7 @@ test('filing something says nothing about it to someone who may not change it', 
   await owner.mutation(api.folders.setAccess, { folderId: closed, members: [priyaId] });
   const doc = await priya.mutation(api.docs.create, { workspaceId: ws, projectId: res, title: 'Salaries' });
   const child = await priya.mutation(api.docs.create, { workspaceId: ws, projectId: res, parentId: doc, title: 'Bands' });
-  await priya.mutation(api.folders.file, { kind: 'doc', id: doc, folderId: closed });
+  await owner.mutation(api.folders.file, { kind: 'doc', id: doc, folderId: closed });
   // Sam cannot see the page, so he hears only that there is no such page, not where it must go.
   await expect(sam.mutation(api.folders.file, { kind: 'doc', id: child, folderId: null })).rejects.toThrow(/No such doc/);
   await expect(priya.mutation(api.folders.file, { kind: 'doc', id: child, folderId: null })).rejects.toThrow(/parent page/);

@@ -1177,7 +1177,7 @@ mod tests {
         let doc = w.ok(&priya, "docs:create", json!({ "workspaceId": w.ws, "projectId": res, "title": "Salaries" }));
         let child = json!({ "workspaceId": w.ws, "projectId": res, "parentId": doc, "title": "Bands" });
         let child = w.ok(&priya, "docs:create", child);
-        w.ok(&priya, "folders:file", json!({ "kind": "doc", "id": doc, "folderId": closed }));
+        w.ok(&w.owner, "folders:file", json!({ "kind": "doc", "id": doc, "folderId": closed }));
         // Sam cannot see the page, so he hears only that there is no such page, not where it must go.
         let out = json!({ "kind": "doc", "id": child, "folderId": null });
         let said = w.refused(&sam, "folders:file", out.clone());
