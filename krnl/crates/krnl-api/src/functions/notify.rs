@@ -9,9 +9,9 @@ use krnl_store::{Doc, Order, Read, Write};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::{fields, str_of};
+use super::fields;
 use super::js::{js_slice, truthy};
-use super::session_route::{push_key_of, recorded_run, session_for, About};
+use super::session_route::{recorded_from, session_for, About, Recorded};
 use crate::access::{held_runs, sealed_run};
 use crate::rpc::Ctx;
 
@@ -76,14 +76,16 @@ pub(crate) struct Notice {
     /// The session acting. One session of an agent may name another of the same agent; nothing else reaches yourself.
     #[serde(skip)]
     pub actor_session_id: Option<String>,
-    /// The runs the actor may have written in (`acting_runs`). Never stored: `notify_routed` records one of them.
+    /// The runs the actor may have written in (`acting_runs`). Never stored: `notify_routed` records them.
     #[serde(skip)]
     pub actor_runs: ActingRuns,
-    /// The run it records the actor wrote in (session_route.rs, `recorded_run`). Kept only on an item routed to a
-    /// session, where its starters decide whether the item may be pushed (session_route.rs, `may_push`). Set there
-    /// alone: a caller leaves it out and gives `actor_runs`.
+    /// What it records of those runs (session_route.rs, `recorded_from`): one run, and everyone they answer to. Kept
+    /// only on an item routed to a session, where they decide whether the item may be pushed (session_route.rs,
+    /// `may_push`). Set there alone: a caller leaves them out and gives `actor_runs`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor_run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_run_people: Option<Vec<String>>,
 }
 
 /// Every run an item may have been written in (`acting_runs`).
@@ -101,7 +103,7 @@ impl Default for ActingRuns {
     }
 }
 
-/// Every run an item `actor` writes may have been written in, for push (session_route.rs, `recorded_run`): the run
+/// Every run an item `actor` writes may have been written in, for push (session_route.rs, `recorded_from`): the run
 /// whose token the actor is calling with, then each run someone else started that is held on the actor's device,
 /// as its process can read the device key and its runs' tokens (docs/folders.md). TS: lib/access.ts actingRuns
 pub(crate) fn acting_runs(ctx: &Ctx, r: &Read, actor: &Doc) -> AppResult<ActingRuns> {
@@ -112,6 +114,30 @@ pub(crate) fn acting_runs(ctx: &Ctx, r: &Read, actor: &Doc) -> AppResult<ActingR
     if let Some(key_id) = key_id.filter(|_| actor.get("kind") == Some(&json!("agent"))) {
         let Some(held) = held_runs(ctx, r, key_id)? else { return Ok(ActingRuns::Unreadable) };
         runs.extend(held.iter().filter(|run| sealed_id.is_none() || run.get("_id") != sealed_id.as_ref()).cloned());
+    }
+    Ok(ActingRuns::Known(runs))
+}
+
+/// The runs an item may have been written in, with the run a message the actor posted was posted in: a run's own
+/// report is posted as it ends, once it may already be let go of. TS: lib/notify.ts runsBehind
+pub(crate) fn runs_behind(
+    r: &Read,
+    runs: ActingRuns,
+    actor_id: Option<&str>,
+    message_id: Option<&str>,
+) -> AppResult<ActingRuns> {
+    let ActingRuns::Known(mut runs) = runs else { return Ok(ActingRuns::Unreadable) };
+    let posted = match message_id.filter(|m| !m.is_empty()) {
+        Some(message_id) => r.get(Table::Messages, message_id)?,
+        None => None,
+    };
+    let run_id = posted
+        .as_ref()
+        .filter(|m| actor_id.is_some() && m.get("authorId").and_then(Value::as_str) == actor_id)
+        .and_then(|m| m.get("runId").and_then(Value::as_str))
+        .filter(|id| !id.is_empty() && !runs.iter().any(|run| run.get("_id").and_then(Value::as_str) == Some(id)));
+    if let Some(run) = run_id.map(|id| r.get(Table::Runs, id)).transpose()?.flatten() {
+        runs.push(run);
     }
     Ok(ActingRuns::Known(runs))
 }
@@ -158,16 +184,20 @@ pub(crate) fn notify_routed(
         }
         _ => None,
     };
-    // An item a run wrote is pushed into a session only when everyone the run answers to may push (may_push). Of the
-    // runs it may have been written in, it records one that may not push (recorded_run). When those runs cannot all be
-    // read, it goes to no one session, so it is pushed nowhere.
-    let mut actor_run_id: Option<String> = None;
+    // An item a run may have written is pushed into a session only when everyone those runs answer to may push
+    // (may_push), so it records them (recorded_from). When the runs cannot all be read, it goes to no one session, so
+    // it is pushed nowhere.
+    let mut recorded = Recorded::default();
     if session_id.is_some() && n.actor_id.is_some() {
-        match &n.actor_runs {
+        match runs_behind(w, n.actor_runs.clone(), n.actor_id.as_deref(), n.message_id.as_deref())? {
             ActingRuns::Unreadable => session_id = None,
             ActingRuns::Known(runs) => {
-                let key = push_key_of(w, &target)?;
-                actor_run_id = recorded_run(key.as_ref(), runs).map(|run| str_of(run, "_id").to_owned());
+                let key_id = target.get("agent").and_then(|g| g.get("keyId")).and_then(Value::as_str);
+                let key = match key_id.filter(|k| !k.is_empty() && !runs.is_empty()) {
+                    Some(key_id) => w.get(Table::ApiKeys, key_id)?,
+                    None => None,
+                };
+                recorded = recorded_from(key.as_ref(), &runs);
             }
         }
     }
@@ -177,7 +207,16 @@ pub(crate) fn notify_routed(
     }
     let preview = n.preview.as_deref().filter(|p| !p.is_empty()).map(|p| js_slice(p, PREVIEW_MAX).to_string());
     let mut doc =
-        fields(serde_json::to_value(Notice { session_id, preview, actor_run_id, ..n }).map_err(anyhow::Error::from)?);
+        fields(
+            serde_json::to_value(Notice {
+                session_id,
+                preview,
+                actor_run_id: recorded.run_id,
+                actor_run_people: recorded.people,
+                ..n
+            })
+            .map_err(anyhow::Error::from)?,
+        );
     doc.insert("recipientId".into(), json!(to));
     w.insert(Table::Notifications, doc)?;
     Ok(())

@@ -67,9 +67,9 @@ export async function sessionFor(
 /** Whether a member may push into the sessions on a device key: its owner, or someone the owner turned push on for. */
 const pushesInto = (key: Doc<'apiKeys'>) => (id: Id<'members'>) => id === key.createdBy || !!key.runSettings?.push?.includes(id);
 
-/** What decides whether an item may be pushed: who acted, the run it records they wrote in (recordedRun), and for a
- *  run's own notice, that run. */
-export type PushFrom = Partial<Pick<Doc<'notifications'>, 'actorId' | 'actorRunId' | 'kind' | 'runId'>>;
+/** What decides whether an item may be pushed: who acted, what it records of the runs it may have been written in
+ *  (recordedFrom), and for a run's own notice, that run. */
+export type PushFrom = Partial<Pick<Doc<'notifications'>, 'actorId' | 'actorRunId' | 'actorRunPeople' | 'kind' | 'runId'>>;
 
 /** Whether an item's sender may push into the device owner's running sessions (KOB-15): the owner, the owner's own
  *  agents, or someone the owner turned push on for. An item a run wrote, or a run's own notice, is pushed only when
@@ -79,6 +79,10 @@ export async function mayPush(ctx: QueryCtx, key: Doc<'apiKeys'>, n: PushFrom) {
   const { actorId } = n;
   if (!actorId) return false;
   const pushes = pushesInto(key);
+  // Everyone any run it may have been written in answers to must be someone who may push. An item that records a run but no one
+  // those runs answer to waits: it is from before they were kept, or its runs answer to no one.
+  if (n.actorRunId && !n.actorRunPeople?.length) return false;
+  if (n.actorRunPeople && !n.actorRunPeople.every(pushes)) return false;
   for (const runId of [n.actorRunId, n.kind === 'run' ? n.runId : undefined]) {
     if (!runId) continue;
     const run = await ctx.db.get('runs', runId);
@@ -106,16 +110,13 @@ function runPushes(key: Doc<'apiKeys'>, run: Doc<'runs'>) {
   return people.length > 0 && people.every(pushesInto(key));
 }
 
-/** Of the runs an item may have been written in (lib/access.ts, actingRuns), the one it records for push into the
- *  sessions on `key`: one whose people may not all push, when there is one, so that the check at push time can only
- *  err towards refusing, whichever of them wrote it and whichever is let go of first. Otherwise the run whose token
- *  made the call, which comes first. */
-export function recordedRun(key: Doc<'apiKeys'> | null, runs: Doc<'runs'>[]) {
-  return (key && runs.find((r) => !runPushes(key, r))) || runs[0];
-}
-
-/** The device key whose sessions an agent's items are pushed into: the key of the device agent it is, or runs on. */
-export async function pushKeyOf(ctx: QueryCtx, agent: Doc<'members'>) {
-  const host = agent.agent?.hostId ? await ctx.db.get('members', agent.agent.hostId) : agent;
-  return host?.kind === 'agent' && host.agent?.keyId ? await ctx.db.get('apiKeys', host.agent.keyId) : null;
+/** What an item records of the runs it may have been written in (lib/notify.ts, runsBehind), for push into the
+ *  sessions on `key`: everyone any of them answers to, and one run, whose people may not all push when there is such
+ *  a run, otherwise the first. So the check at push time errs only towards refusing, whichever of them wrote it,
+ *  whichever is let go of first, and whomever the owner lets push later. */
+export function recordedFrom(key: Doc<'apiKeys'> | null, runs: Doc<'runs'>[]): PushFrom {
+  if (!runs.length) return {};
+  const run = (key && runs.find((r) => !runPushes(key, r))) || runs[0];
+  const people = new Set(runs.flatMap((r) => answersTo(r).filter((id): id is Id<'members'> => !!id)));
+  return { actorRunId: run._id, actorRunPeople: [...people] };
 }

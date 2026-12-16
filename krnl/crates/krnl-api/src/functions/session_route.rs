@@ -95,7 +95,12 @@ pub(crate) fn may_push(ctx: &Ctx, r: &Read, key: &Doc, n: &Doc) -> AppResult<boo
 pub(crate) fn may_push_item(r: &Read, key: &Doc, n: &Doc) -> AppResult<bool> {
     let text = |field: &str| n.get(field).and_then(Value::as_str);
     let own = if text("kind") == Some("run") { text("runId") } else { None };
-    may_push_from(r, key, text("actorId"), [text("actorRunId"), own])
+    let people: Option<Vec<String>> = n
+        .get("actorRunPeople")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().map(|id| id.as_str().unwrap_or_default().to_owned()).collect());
+    let recorded = Recorded { run_id: text("actorRunId").map(str::to_owned), people };
+    may_push_from(r, key, text("actorId"), &recorded, own)
 }
 
 /// Whether `id` may push into the sessions on `key`: its owner, or someone the owner turned push on for.
@@ -132,9 +137,22 @@ pub(crate) fn held_starters_may_push(ctx: &Ctx, r: &Read, key: &Doc, actor_id: O
 /// or a run's own notice, is pushed only when every person the run answers to is one of those
 /// people, as a run resumes an interactive session only for its owner (docs/folders.md). Anyone
 /// else's items wait in the inbox.
-pub(crate) fn may_push_from(r: &Read, key: &Doc, actor_id: Option<&str>, runs: [Option<&str>; 2]) -> AppResult<bool> {
+pub(crate) fn may_push_from(
+    r: &Read,
+    key: &Doc,
+    actor_id: Option<&str>,
+    recorded: &Recorded,
+    own_run: Option<&str>,
+) -> AppResult<bool> {
     let Some(actor_id) = given(actor_id) else { return Ok(false) };
-    for run_id in runs.into_iter().filter_map(given) {
+    // Everyone any run it may have been written in answers to must be someone who may push. An item that records a
+    // run but no one those runs answer to waits: it is from before they were kept, or its runs answer to no one.
+    let recorded_run = given(recorded.run_id.as_deref());
+    let people = recorded.people.as_deref().unwrap_or_default();
+    if (recorded_run.is_some() && people.is_empty()) || !people.iter().all(|id| pushes(key, id)) {
+        return Ok(false);
+    }
+    for run_id in [recorded_run, own_run].into_iter().filter_map(given) {
         let Some(run) = r.get(Table::Runs, run_id)? else { return Ok(false) };
         if !run_pushes(key, &run) {
             return Ok(false);
@@ -161,30 +179,29 @@ fn run_pushes(key: &Doc, run: &Doc) -> bool {
     !people.is_empty() && people.iter().all(|id| pushes(key, id))
 }
 
-/// Of the runs an item may have been written in (notify.rs, `acting_runs`), the one it records for push into the
-/// sessions on `key`: one whose people may not all push, when there is one, so that the check at push time can only
-/// err towards refusing, whichever of them wrote it and whichever is let go of first. Otherwise the run whose token
-/// made the call, which comes first. TS: lib/sessionRoute.ts recordedRun
-pub(crate) fn recorded_run<'a>(key: Option<&Doc>, runs: &'a [Doc]) -> Option<&'a Doc> {
-    key.and_then(|key| runs.iter().find(|run| !run_pushes(key, run))).or_else(|| runs.first())
+/// What an item records of the runs it may have been written in (notify.rs, `runs_behind`).
+#[derive(Default)]
+pub(crate) struct Recorded {
+    /// One run: whose people may not all push, when there is such a run, otherwise the first.
+    pub run_id: Option<String>,
+    /// Everyone any of the runs answers to.
+    pub people: Option<Vec<String>>,
 }
 
-/// The device key whose sessions an agent's items are pushed into: the key of the device agent it is, or runs on.
-/// TS: lib/sessionRoute.ts pushKeyOf
-pub(crate) fn push_key_of(r: &Read, agent: &Doc) -> AppResult<Option<Doc>> {
-    let host_id = given(agent.get("agent").and_then(|g| g.get("hostId")).and_then(Value::as_str));
-    let host = match host_id {
-        Some(host_id) => r.get(Table::Members, host_id)?,
-        None => Some(agent.clone()),
-    };
-    let key_id = host
-        .as_ref()
-        .filter(|h| h.get("kind") == Some(&json!("agent")))
-        .and_then(|h| given(h.get("agent").and_then(|g| g.get("keyId")).and_then(Value::as_str)).map(str::to_owned));
-    match key_id {
-        Some(key_id) => r.get(Table::ApiKeys, &key_id),
-        None => Ok(None),
+/// What an item records of the runs it may have been written in, for push into the sessions on `key`: everyone any of
+/// them answers to, and one run, whose people may not all push when there is such a run, otherwise the first. So the
+/// check at push time errs only towards refusing, whichever of them wrote it, whichever is let go of first, and
+/// whomever the owner lets push later. TS: lib/sessionRoute.ts recordedFrom
+pub(crate) fn recorded_from(key: Option<&Doc>, runs: &[Doc]) -> Recorded {
+    let Some(first) = runs.first() else { return Recorded::default() };
+    let run = key.and_then(|key| runs.iter().find(|run| !run_pushes(key, run))).unwrap_or(first);
+    let mut people: Vec<String> = Vec::new();
+    for id in runs.iter().flat_map(answers_to).filter(|id| !id.is_empty()) {
+        if !people.contains(&id) {
+            people.push(id);
+        }
     }
+    Recorded { run_id: Some(str_of(run, "_id").to_owned()), people: Some(people) }
 }
 
 /// The people a run answers to: its accountable starters, or for a run from before they were kept,
@@ -417,12 +434,18 @@ pub(crate) mod tests {
             n.as_object().unwrap().clone()
         };
         let push = |key: &Doc, n: Value| db.read(|r| may_push_item(r, key, &item(n)));
+        let rohit = x.rohit.clone();
+        let from = |run: &str, people: &[&str]| json!({ "actorRunId": run, "actorRunPeople": people });
         assert!(push(&device, json!({})), "the owner's own agent, in no run");
-        assert!(push(&device, json!({ "actorRunId": rohits })), "in a run the owner alone stands behind");
-        assert!(push(&device, json!({ "actorRunId": older })), "in a run from before starters were kept");
-        assert!(!push(&device, json!({ "actorRunId": sams })), "in a run someone else started");
-        assert!(!push(&device, json!({ "actorRunId": "gone" })), "in a run that is gone");
-        assert!(push(&key(json!([sam])), json!({ "actorRunId": sams })), "in a run of someone the owner lets push");
+        assert!(push(&device, from(&rohits, &[&rohit])), "in a run the owner alone stands behind");
+        assert!(push(&device, from(&older, &[&rohit])), "in a run from before starters were kept");
+        assert!(!push(&device, from(&sams, &[&sam, &rohit])), "in a run someone else started");
+        assert!(!push(&device, from("gone", &[&rohit])), "in a run that is gone");
+        assert!(push(&key(json!([sam])), from(&sams, &[&sam, &rohit])), "in a run of someone the owner lets push");
+        // Everyone any of the runs it may have been written in answers to, whichever run it records.
+        assert!(!push(&device, from(&rohits, &[&rohit, &sam])), "beside a run someone else started");
+        assert!(!push(&device, from(&rohits, &[])), "in runs that answer to no one");
+        assert!(!push(&device, json!({ "actorRunId": rohits })), "an item from before the people were kept");
         // A run's own notice is the run's words, whoever it names as the actor.
         assert!(!push(&device, json!({ "kind": "run", "runId": sams })), "a notice from a run someone else started");
         assert!(push(&device, json!({ "kind": "run", "runId": rohits })), "a notice from the owner's run");

@@ -16,12 +16,12 @@ use super::chat::note_reply;
 use super::doc_content::shared_workspace;
 use super::issue_bulk::BULK_MAX;
 use super::js::{js_len, js_number, js_number_text, js_space, js_trim, truthy};
-use super::notify::{acting_runs, notify, ActingRuns, Notice};
+use super::notify::{acting_runs, notify, runs_behind, ActingRuns, Notice};
 use super::people::mention_ids;
 use super::prosemirror::take_rows;
 use super::runs::{anyone, comes_before, id, order_of, summon, text, SummonArgs};
 use super::scan::take_visible;
-use super::session_route::{held_starters_may_push, may_push_from, recorded_run};
+use super::session_route::{held_starters_may_push, may_push_from, recorded_from};
 use super::sessions::RESUME_QUIET_MS;
 use super::{fields, now_ms, str_of};
 use crate::access::{
@@ -101,7 +101,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
                     a.comment.is_some() || (!s.contains_key("endedAt") && now_ms() - last_seen < RESUME_QUIET_MS);
                 if there
                     && (a.comment.is_none() || s.get("keyId") == device.key.get("_id"))
-                    && pushes_here(ctx, w, &device.key, by)?
+                    && pushes_here(ctx, w, &device.key, by, a.message_id)?
                 {
                     return Ok(false);
                 }
@@ -228,11 +228,13 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
     // never joins one either. Those get a run of their own, which waits, and a run never starts while an older one of
     // its agent is on one of its issues (stillBehind, agentApi.ts), however many runs there are.
     let queued = waiting.filter(|q| a.batch.is_none() && a.issue_id.is_none_or(|i| text(q, "issueId") == Some(i)));
+    let agent_runs = acting_runs(ctx, w, agent)?;
     let heard = |run_id: &str, preview: &str| {
         let notice = Notice {
             workspace_id: str_of(by, "workspaceId").to_owned(),
             kind: "run",
             actor_id: Some(id(agent).to_owned()),
+            actor_runs: agent_runs.clone(),
             title: format!("{} has your message", str_of(agent, "name")),
             preview: Some(preview.to_owned()),
             run_id: Some(run_id.to_owned()),
@@ -345,6 +347,7 @@ pub(crate) fn on_agent_addressed(ctx: &Ctx, w: &Write, a: Addressed) -> AppResul
         workspace_id: workspace_id.to_owned(),
         kind: "run",
         actor_id: Some(id(agent).to_owned()),
+        actor_runs: acting_runs(ctx, w, agent)?,
         title: format!("{} could not start", str_of(agent, "name")),
         preview: Some(refused.message),
         channel_id,
@@ -398,18 +401,19 @@ pub(crate) fn on_agent_given_issues(ctx: &Ctx, w: &Write, agent: &Doc, by: &Doc,
     Ok(())
 }
 
+/// Whether what `by` writes now may be pushed into the sessions on `key` (`may_push`), counted as written in any of
+/// the runs it may have been written in (session_route.rs, `recorded_from`). Not when those runs cannot be read.
+/// TS: lib/agentHooks.ts pushesHere
+fn pushes_here(ctx: &Ctx, w: &Write, key: &Doc, by: &Doc, message_id: Option<&str>) -> AppResult<bool> {
+    let runs = runs_behind(w, acting_runs(ctx, w, by)?, Some(id(by)), message_id)?;
+    let ActingRuns::Known(runs) = runs else { return Ok(false) };
+    let recorded = recorded_from(Some(key), &runs);
+    Ok(may_push_from(w, key, Some(id(by)), &recorded, None)? && held_starters_may_push(ctx, w, key, Some(id(by)))?)
+}
+
 /// Files the issues of a new batch run under it, besides its first, so the next mention of one finds it. A batch
 /// never joins another run, so a run covers at most the issues of one bulk change.
 // TS: hub/convex/lib/agentHooks.ts:212
-/// Whether what `by` writes now may be pushed into the sessions on `key` (`may_push`), counted as written in the run
-/// it would record (session_route.rs, `recorded_run`). Not when the runs it may have been written in cannot be read.
-/// TS: lib/agentHooks.ts pushesHere
-fn pushes_here(ctx: &Ctx, w: &Write, key: &Doc, by: &Doc) -> AppResult<bool> {
-    let ActingRuns::Known(runs) = acting_runs(ctx, w, by)? else { return Ok(false) };
-    let run = recorded_run(Some(key), &runs).map(|run| str_of(run, "_id"));
-    Ok(may_push_from(w, key, Some(id(by)), [run, None])? && held_starters_may_push(ctx, w, key, Some(id(by)))?)
-}
-
 fn cover(w: &Write, run_id: &str, batch: &[Doc]) -> AppResult<()> {
     let run = w.get(Table::Runs, run_id)?.expect("the run summon made exists");
     for issue in batch {
@@ -784,6 +788,7 @@ pub(crate) fn tell_left(ctx: &Ctx, w: &Write, run: &Doc) -> AppResult<()> {
         workspace_id: str_of(run, "workspaceId").to_owned(),
         kind: "run",
         actor_id: Some(id(&agent).to_owned()),
+        actor_runs: acting_runs(ctx, w, &agent)?,
         title: format!("{} has no run for {title}", str_of(&agent, "name")),
         // The way to start one first: a long list is what a preview cuts.
         preview: Some(format!("To start one, unassign {it} and assign {it} again: {}{more}", keys.join(", "))),

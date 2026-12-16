@@ -513,7 +513,11 @@ fn a_guests_comment_names_and_tells_only_the_members_their_directory_shows() {
     assert_eq!(rohits, ["@Rohit @someone @someone scope?"]);
     assert!(told(&codex).is_empty());
     // Rohit's comment naming the same agent tells it, by name.
-    w.ok(&w.owner, "boardComments:add", json!({ "boardId": board, "cardId": "c1", "body": format!("<@{codex}> scope?") }));
+    w.ok(
+        &w.owner,
+        "boardComments:add",
+        json!({ "boardId": board, "cardId": "c1", "body": format!("<@{codex}> scope?") }),
+    );
     let codexs: Vec<String> = told(&codex).iter().map(|n| str_of(n, "preview").to_owned()).collect();
     assert_eq!(codexs, ["@codex@rog scope?"]);
 }

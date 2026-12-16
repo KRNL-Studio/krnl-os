@@ -17,7 +17,7 @@ use super::agent_api::shapes::plain;
 use super::args::{args, id_arg};
 use super::board_ops::{find_card, replay_board, Node};
 use super::js::{js_len, js_number, js_slice, js_trim, truthy};
-use super::notify::{notify, Notice};
+use super::notify::{acting_runs, notify, Notice};
 use super::people::mention_ids;
 use super::prosemirror::take_rows;
 use super::{fields, now_ms, str_of, Functions, Run};
@@ -250,6 +250,7 @@ fn tell_people(ctx: &Ctx, w: &Write, me: &Doc, board: &Doc, comment: &Doc) -> Ap
             workspace_id: workspace_id.to_owned(),
             kind,
             actor_id: Some(id(me).to_owned()),
+            actor_runs: acting_runs(ctx, w, me)?,
             title: title.clone().unwrap_or_default(),
             preview: Some(plain(body, &names)),
             board_id: Some(id(board).to_owned()),

@@ -255,7 +255,7 @@ export function sealedRun(ctx: Ctx, m: Pick<Doc<'members'>, '_id'>) {
   return SEALED.get(ctx.db)?.get(m._id) ?? null;
 }
 
-/** Every run an item this member writes may have been written in, for push (lib/sessionRoute.ts, recordedRun): the
+/** Every run an item this member writes may have been written in, for push (lib/sessionRoute.ts, recordedFrom): the
  *  run whose token the member is calling with, then each run someone else started that is held on the member's
  *  device, as its process can read the device key and its runs' tokens (docs/folders.md). Null when the device
  *  holds more such runs than can be read, so which wrote it cannot be told. */
