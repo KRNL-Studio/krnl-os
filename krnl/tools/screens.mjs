@@ -47,7 +47,7 @@
 
    --out keeps a screenshot of each step there, the core's log, and contact-sheet.png (and .html),
    every screenshot on one sheet; --keep leaves the database too. It exits 1 when any step showed the
-   boundary, had a call fail, threw, had a request to the core fail (but the feature probes in PROBES)
+   boundary, had a call fail, threw, had a request to the core fail (but any feature probe in PROBES)
    or asked the stand-in app for a command it has no answer to. */
 
 import { spawn } from 'node:child_process';
@@ -135,10 +135,10 @@ export function defaultSteps(mode) {
   ];
 }
 
-/** Routes the UI asks only to learn whether this core has a feature, and hides the feature on a 404: Settings,
- *  Devices asks for a server's devices and invites (src/pages/SettingsServerDevices.tsx). Such a 404 is no
- *  failure. */
-export const PROBES = new Set(['/api/admin/devices', '/api/admin/invites']);
+/** Routes the UI may ask only to learn whether this core has a feature, where a 404 is no failure. None: no
+ *  request the UI makes in normal use may answer 404. Settings, Devices used to ask every core for a server's
+ *  devices and invites; it now asks only a core whose /api/config says it has invites. */
+export const PROBES = new Set();
 
 /** Whether a request to the core that answered `status` fails the step it came in. */
 export const failsStep = (pathname, status) => status >= 400 && !(status === 404 && PROBES.has(pathname));
