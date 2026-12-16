@@ -291,6 +291,9 @@ test('the shortcut sheet lists every shortcut, once, under its group', async () 
   expect(rows.sort()).toEqual(SHORTCUTS.map((s) => s.id).sort());
   const groups = [...document.querySelectorAll('[data-shortcut-sheet] h3')].map((h) => h.textContent);
   expect(groups).toEqual(['General', 'Navigation', 'Lists', 'Issue', 'Editor', 'Board']);
+  // E and H say what they do in the Inbox, the one list that takes them.
+  expect(document.querySelector('[data-shortcut="list.edit"]')?.textContent).toContain('Mark done');
+  expect(document.querySelector('[data-shortcut="list.hide"]')?.textContent).toContain('Snooze');
   const inbox = document.querySelector('[data-shortcut="go.inbox"]');
   expect(inbox?.textContent).toContain('Go to Inbox');
   expect(inbox?.querySelector('.sr-only')?.textContent).toBe('G then I');
