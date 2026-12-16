@@ -46,9 +46,11 @@ cmake -S "$work/osslsigncode-$version" -B "$work/build" -DCMAKE_BUILD_TYPE=Relea
   { cat "$work/configure.log" >&2; exit 1; }
 cmake --build "$work/build" --parallel "$(nproc 2> /dev/null || echo 2)" --target osslsigncode > "$work/build.log" ||
   { tail -n 40 "$work/build.log" >&2; exit 1; }
-rm -rf "$prefix/bin" "$prefix/source-sha256"
+# Only this program and its note are replaced: PREFIX may hold others.
+rm -f "$prefix/source-sha256"
 mkdir -p "$prefix/bin"
-install -m 755 "$work/build/osslsigncode" "$prefix/bin/osslsigncode"
+install -m 755 "$work/build/osslsigncode" "$prefix/bin/osslsigncode.new"
+mv -f "$prefix/bin/osslsigncode.new" "$prefix/bin/osslsigncode"
 echo "$sha256" > "$prefix/source-sha256"
 built || { echo "osslsigncode-install: the build in $prefix does not report version $version" >&2; exit 1; }
 echo "osslsigncode $version built into $prefix/bin"

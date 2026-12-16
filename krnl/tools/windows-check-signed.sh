@@ -6,7 +6,9 @@
 #
 # CERTIFICATE is the signing certificate and its chain up to the CA's root, as PEM, the signing
 # certificate first (the release's WINDOWS_CERTIFICATE). For each file, and each .exe and .dll in
-# each folder:
+# each folder (a folder with none fails):
+#   - it carries one signature: osslsigncode passes a file if any of its signatures verifies, and
+#     Windows reads the first, so a second one nested in it could hide a first that does not verify;
 #   - the signature's digest matches the file, so nothing changed after signing;
 #   - the signer is the first certificate in CERTIFICATE, by issuer and serial number;
 #   - the signature verifies, with CERTIFICATE's chain as the only trusted roots;
@@ -21,19 +23,25 @@ certificate=${1:?usage: windows-check-signed.sh CERTIFICATE FILE_OR_FOLDER...}
 shift
 [ $# -gt 0 ] || { echo "usage: windows-check-signed.sh CERTIFICATE FILE_OR_FOLDER..." >&2; exit 2; }
 tsa=${WINDOWS_TSA_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}
-# osslsigncode prints names as RFC 2253 does: the last part first, separated by commas.
-issuer=$(openssl x509 -in "$certificate" -noout -issuer -nameopt RFC2253 | sed 's/^issuer=//')
+# osslsigncode prints names as RFC 2253 does: the last part first, separated by commas, and
+# letters outside ASCII as they are.
+issuer=$(openssl x509 -in "$certificate" -noout -issuer -nameopt RFC2253,-esc_msb | sed 's/^issuer=//')
 serial=$(openssl x509 -in "$certificate" -noout -serial | sed 's/^serial=//')
 [ -n "$issuer" ] && [ -n "$serial" ] || { echo "check-signed: no certificate in $certificate" >&2; exit 2; }
 
+list=$(mktemp)
+trap 'rm -f "$list"' EXIT
 files=()
 for f in "$@"; do
   if [ -d "$f" ]; then
-    while IFS= read -r -d '' g; do files+=("$g"); done < <(find "$f" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0)
+    # "$f/" so a folder given as a link is searched too.
+    find "$f/" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0 > "$list" ||
+      { echo "check-signed: could not search all of $f" >&2; exit 1; }
+    [ -s "$list" ] || { echo "check-signed: $f holds no programs to check" >&2; exit 1; }
+    while IFS= read -r -d '' g; do files+=("$g"); done < "$list"
   else files+=("$f")
   fi
 done
-[ "${#files[@]}" -gt 0 ] || { echo "check-signed: no programs to check" >&2; exit 1; }
 
 # The first signer's line, from the "Signer's certificate:" block (not the time stamp's signer).
 signer() { # FIELD OUTPUT
@@ -45,11 +53,13 @@ for f in "${files[@]}"; do
   out=$(osslsigncode verify -in "$f" -CAfile "$certificate" -TSA-CAfile "$tsa" 2>&1) && verified=1 || verified=0
   current=$(printf '%s\n' "$out" | sed -n 's/^Current message digest *: *\([0-9A-F]*\).*/\1/p' | head -n 1)
   calculated=$(printf '%s\n' "$out" | sed -n 's/^Calculated message digest *: *\([0-9A-F]*\).*/\1/p' | head -n 1)
+  signatures=$(grep -c '^Signature Index:' <<< "$out" || true)
   by_serial=$(signer Serial "$out")
   by_issuer=$(signer Issuer "$out")
   # A file changed after signing shows the two digests differing.
   if [ -n "$current" ] && [ "$current" != "$calculated" ]; then echo "check-signed: $f was changed after it was signed" >&2; bad=1
   elif [ -z "$current" ] || [ -z "$by_serial" ]; then echo "check-signed: $f is not signed" >&2; bad=1
+  elif [ "$signatures" != 1 ]; then echo "check-signed: $f carries $signatures signatures, not one" >&2; bad=1
   elif [ "${by_serial^^}" != "${serial^^}" ] || [ "$by_issuer" != "$issuer" ]; then
     echo "check-signed: $f is signed by certificate $by_serial from $by_issuer, not $serial from $issuer" >&2; bad=1
   elif grep -q 'Timestamp is not available' <<< "$out" || ! grep -q '^Countersignatures:' <<< "$out"; then

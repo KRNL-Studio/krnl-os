@@ -16,12 +16,13 @@
 #   1. windows-sign.sh signs a program in place, by the certificate given, time-stamped, and the
 #      check passes it;
 #   2. it refuses, and leaves the program as it was, with a certificate that is not the key's, a
-#      certificate file that starts with another certificate, the wrong PIN, no PKCS#11 module or an
-#      osslsigncode older than 2.16; and a key with no PIN is not given an empty one;
+#      certificate file that starts with another certificate, the wrong PIN, a key URI that holds
+#      the PIN, no PKCS#11 module or an osslsigncode older than 2.16; and a key with no PIN is not
+#      given an empty one;
 #   3. the check refuses a program that is unsigned, signed by another certificate, signed by a
 #      certificate with the same serial number from another issuer, signed with no time stamp or
-#      with one that does not verify, or changed after signing, and in a folder looks at every .exe
-#      and .dll;
+#      with one that does not verify, changed after signing, or carrying a second signature nested
+#      in the first; in a folder it looks at every .exe and .dll, and a folder with none fails;
 #   4. an NSIS installer signed as Tauri's bundler signs one (each plugin before it is packed, the
 #      uninstaller through !uninstfinalize, the installer through !finalize) unpacks with 7-Zip into
 #      the app, the uninstaller and the plugin, and the check passes every one of them; with the
@@ -119,6 +120,8 @@ unchanged "a certificate that is not the key's" "$work/refused/a.exe" WINDOWS_CE
 unchanged "a certificate file that starts with another certificate" "$work/refused/e.exe" WINDOWS_CERTIFICATE_FILE="$work/keys/other-first.pem"
 unchanged "the wrong PIN" "$work/refused/b.exe" WINDOWS_PKCS11_PIN_FILE="$work/hsm/wrong-pin"
 unchanged "no PKCS#11 module" "$work/refused/c.exe" WINDOWS_PKCS11_MODULE="$work/missing.so"
+unchanged "a key URI that holds the PIN" "$work/refused/g.exe" \
+  WINDOWS_PKCS11_KEY='pkcs11:token=krnl-test;object=signing;type=private?pin-value=123456'
 mkdir -p "$work/old-osslsigncode"
 printf '#!/bin/sh\necho "osslsigncode 2.8, using:"\n' > "$work/old-osslsigncode/osslsigncode"
 chmod +x "$work/old-osslsigncode/osslsigncode"
@@ -169,7 +172,15 @@ refused "changed after signing" "was changed after it was signed" "$work/keys/si
 cp "$work/signed/app.exe" "$work/case/inner/app.exe"
 cp "$work/program.exe" "$work/case/inner/plugin.DLL"
 refused "a folder with one unsigned plugin" "plugin.DLL is not signed" "$work/keys/signing.pem" "$work/case/inner"
-refused "a folder with no programs" "no programs to check" "$work/keys/signing.pem" "$work/keys"
+refused "a folder with no programs" "holds no programs to check" "$work/keys/signing.pem" "$work/keys"
+refused "a signed program, and a folder with no programs" "holds no programs to check" "$work/keys/signing.pem" \
+  "$work/signed/app.exe" "$work/keys"
+# osslsigncode passes a file when any one of its signatures verifies. Here the first, by the release
+# certificate, verifies, and a second, nested by another certificate, does not.
+osslsigncode sign -nest -certs "$work/keys/other.pem" -key "$work/keys/other.key" -h sha256 \
+  -TSA-certs "$work/tsa/tsa.pem" -TSA-key "$work/tsa/tsa.key" \
+  -in "$work/signed/app.exe" -out "$work/case/nested.exe" > /dev/null
+refused "a second signature nested in the first" "carries 2 signatures, not one" "$work/keys/signing.pem" "$work/case/nested.exe"
 
 # 4. An installer signed as Tauri's bundler signs one, and what 7-Zip unpacks from it.
 installer() { # FOLDER SIGN_THE_PLUGIN: an installer with an app, a plugin and an uninstaller

@@ -30,6 +30,12 @@ timestamp=${WINDOWS_TIMESTAMP_URL:-http://timestamp.digicert.com}
 
 [ -f "$file" ] || { echo "windows-sign: no such file: $file" >&2; exit 1; }
 [ -f "$WINDOWS_PKCS11_MODULE" ] || { echo "windows-sign: no PKCS#11 module at $WINDOWS_PKCS11_MODULE" >&2; exit 1; }
+# The URI goes on osslsigncode's command line, which any process on the machine can read, so the
+# PIN must never ride in it.
+shopt -s nocasematch
+[[ "$WINDOWS_PKCS11_KEY" != *pin-value* && "$WINDOWS_PKCS11_KEY" != *pin-source* ]] ||
+  { echo "windows-sign: the key URI holds its PIN; put the PIN in WINDOWS_PKCS11_PIN_FILE" >&2; exit 1; }
+shopt -u nocasematch
 # Ubuntu 24.04's osslsigncode 2.8 crashes in the PKCS#11 engine when the certificate is not the
 # key's, where it should refuse. The release builds 2.16 (osslsigncode-install.sh), and this refuses
 # anything older.
