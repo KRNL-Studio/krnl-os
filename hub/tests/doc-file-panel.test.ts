@@ -26,7 +26,7 @@ test("the editor uses the app's panel in place of BlockNote's, always below its 
 test("the panel's file field is hidden behind a Button, and the panel reserves its room", () => {
   const panel = read('docs/FilePanel.tsx');
   expect(panel).toMatch(/<Input\s+ref=\{picker\}\s+type="file"[\s\S]*?className="hidden"[\s\S]*?tabIndex=\{-1\}/);
-  expect(panel).toMatch(/<Button variant="secondary" disabled=\{busy\}[^>]*onClick=\{\(\) => picker\.current\?\.click\(\)\}>/);
+  expect(panel).toMatch(/<Button variant="secondary" aria-disabled=\{busy\}[^>]*onClick=\{\(\) => !busy && picker\.current\?\.click\(\)\}>/);
   // While it uploads the label stays and a spinner takes the icon's place (spec 3.8).
   expect(panel).toMatch(/\{busy \? <Loader2 className="size-3\.5 animate-spin" aria-hidden \/> : <Upload aria-hidden \/>\}\s*Choose \{kind\.short\}/);
   expect(panel).toContain('{reserveRoom && <style>{roomBelow(blockId, height)}</style>}');
@@ -49,4 +49,8 @@ test("the toolbar's Replace opens the same panel, which then leaves the page's s
   const button = read('docs/FileReplaceButton.tsx');
   expect(button).toContain('<DocumentFilePanel blockId={block.id} reserveRoom={false} />');
   expect(button).not.toContain('FilePanel blockId={block.id} />');
+});
+
+test('the file removal warning makes sense in a personal home as well as a shared one', () => {
+  expect(read('attachments/useRemoveFiles.tsx')).toContain('description="This deletes the file, and it cannot be undone."');
 });

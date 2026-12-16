@@ -61,7 +61,6 @@ async function choose(panel: HTMLElement, file: File) {
   Object.defineProperty(input, 'files', { configurable: true, value: [file] });
   await act(async () => {
     input.dispatchEvent(new Event('change', { bubbles: true }));
-    await new Promise((done) => setTimeout(done, 0));
   });
 }
 
@@ -140,11 +139,25 @@ describe('the image panel from the keyboard', () => {
     const focus = vi.spyOn(editor, 'focus');
     await act(async () => {
       finish('https://files.example/chart.png');
-      await new Promise((done) => setTimeout(done, 0));
     });
     expect(editor.getBlock(image.id)?.props).toMatchObject({ url: 'https://files.example/chart.png' });
     expect(editor.getTextCursorPosition().block.id).toBe(first.id);
     expect(focus).not.toHaveBeenCalled();
+  });
+
+  test('the picker keeps a keyboard stop while it uploads and after a refusal', async () => {
+    const pending = Promise.withResolvers<string>();
+    const editor = editorWith(PAGE, () => pending.promise);
+    const panel = await open(editor.document[1].id);
+    const button = panel.querySelector<HTMLButtonElement>('button:not([role])')!;
+    button.focus();
+    await choose(panel, png());
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    expect(button.disabled).toBe(false);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    await act(async () => pending.reject(new Error('No room for this file.')));
+    expect(document.activeElement).toBe(button);
+    expect(panel.querySelector('[role=alert]')?.textContent).toBe('No room for this file.');
   });
 
   test('an image at the end of the page gets a line after it to type on', async () => {
@@ -207,4 +220,28 @@ describe('what the panel takes', () => {
     expect(fileProblem(file('a.png', 'image/png', MAX_UPLOAD_BYTES), 'image/*', 'an image')).toBe('');
     expect(fileProblem(file('a.txt', 'text/plain'), 'image/*', 'an image')).toBe('That file is not an image. Choose an image.');
   });
+});
+
+test('a second attempt after a refusal still has a working image block', async () => {
+  const upload = vi.fn().mockRejectedValueOnce(new Error('No room.')).mockResolvedValueOnce('https://files.example/chart.png');
+  const editor = editorWith(PAGE, upload);
+  const image = editor.document[1];
+  const panel = await open(image.id);
+  await choose(panel, png());
+  expect(panel.querySelector('[role=alert]')?.textContent).toBe('No room.');
+  await choose(panel, png());
+  expect(upload).toHaveBeenCalledTimes(2);
+  expect(editor.getBlock(image.id)?.props).toMatchObject({ url: 'https://files.example/chart.png' });
+});
+
+test('an old upload cannot overwrite the image chosen after closing its panel', async () => {
+  const pending = Promise.withResolvers<string>();
+  const editor = editorWith(PAGE, () => pending.promise);
+  const image = editor.document[1];
+  const panel = await open(image.id);
+  await choose(panel, png());
+  await act(async () => root.render(null));
+  editor.updateBlock(image.id, { props: { url: 'https://files.example/new.png' } });
+  await act(async () => pending.resolve('https://files.example/old.png'));
+  expect(editor.getBlock(image.id)?.props).toMatchObject({ url: 'https://files.example/new.png' });
 });

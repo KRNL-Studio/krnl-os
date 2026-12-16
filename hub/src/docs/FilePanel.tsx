@@ -92,7 +92,7 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
   const accept = editor.schema.blockSpecs[block.type]?.implementation.meta?.fileBlockAccept?.join(',') || undefined;
 
   const upload = async (file: File) => {
-    if (!editor.uploadFile) return;
+    if (busy || !editor.uploadFile) return;
     const problem = fileProblem(file, accept, kind.a);
     if (problem) {
       setFailed(problem);
@@ -101,8 +101,12 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
     setBusy(true);
     setFailed('');
     try {
-      const uploaded = await editor.uploadFile(file, blockId);
-      if (!editor.getBlock(blockId)) return;
+      // The panel shows progress. Passing the block id also replaces its button with a
+      // permanent loader in BlockNote, so a retry would try to remove the same button twice.
+      const uploaded = await editor.uploadFile(file);
+      const current = editor.getBlock(blockId);
+      if (!current || current.type !== block.type) return;
+      if ('url' in current.props && 'url' in block.props && current.props.url !== block.props.url) return;
       const update = typeof uploaded === 'string' ? { props: { name: file.name, url: uploaded } } : uploaded;
       editor.updateBlock(blockId, update as BlockUpdate);
       // Only while the panel is still open: once the person has moved on (which closes it) the caret stays theirs.
@@ -117,7 +121,7 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
   const embed = (event: FormEvent) => {
     event.preventDefault();
     const url = link.trim();
-    if (!url || !editor.getBlock(blockId)) return;
+    if (busy || !url || !editor.getBlock(blockId)) return;
     if (!WEB_LINK.test(url)) {
       setFailed('Paste a link that starts with https:// or http://.');
       return;
@@ -151,7 +155,7 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
       )}
       {tab === 'upload' ? (
         <>
-          <Button variant="secondary" disabled={busy} aria-busy={busy} onClick={() => picker.current?.click()}>
+          <Button variant="secondary" aria-disabled={busy} aria-busy={busy} onClick={() => !busy && picker.current?.click()}>
             {busy ? <Loader2 className="size-3.5 animate-spin" aria-hidden /> : <Upload aria-hidden />}
             Choose {kind.short}
           </Button>
@@ -183,7 +187,7 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
             aria-label={`${kind.noun} link`}
             className="min-w-0 flex-1"
           />
-          <Button type="submit" variant="primary" disabled={!link.trim()}>
+          <Button type="submit" variant="primary" disabled={busy || !link.trim()}>
             Add
           </Button>
         </form>
