@@ -881,6 +881,21 @@ describe('in the dialog', () => {
     expect(localStorage.getItem(`${prefix}x`)).toContain('Newer typing next door');
   });
 
+  test('Discard becomes Undo in place, so the focus stays where the keyboard left it', async () => {
+    const prefix = draftPrefix('local', 'w1', 'm1');
+    saveDraft(prefix, 'x', draft({ title: 'Kept for the keys' }));
+    await show();
+    const discard = button('Discard')!;
+    discard.focus();
+    await press('Discard');
+    // The same button, not a new one: a button taken away hands the focus back to the dialog.
+    expect(button('Undo')).toBe(discard);
+    expect(document.activeElement).toBe(discard);
+    await press('Undo');
+    expect(button('Discard')).toBe(discard);
+    expect(offer()?.textContent).toContain('Kept for the keys');
+  });
+
   test('Undo puts back the draft as Discard found it', async () => {
     const prefix = draftPrefix('local', 'w1', 'm1');
     saveDraft(prefix, 'x', draft({ title: 'Offered as this' }));

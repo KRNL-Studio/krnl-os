@@ -222,9 +222,11 @@ test('on a phone the chips have a 32 px face that reaches 44 px, and the heading
       ),
     ),
   );
-  // Every chip is a direct button of the row, so the row's phone rules reach all six.
+  // Every chip is a direct button of the row, so the row's phone rules reach them all (Folder shows only where the
+  // project has folders).
   const row = document.querySelector('[data-slot=issue-chips]')!;
-  expect([...row.children].map((c) => c.tagName)).toEqual(Array(6).fill('BUTTON'));
+  expect(row.children.length).toBeGreaterThanOrEqual(5);
+  expect([...row.children].every((c) => c.tagName === 'BUTTON')).toBe(true);
   expect(classes('[data-slot=issue-chips]')).toEqual(
     expect.arrayContaining([
       'gap-x-2',

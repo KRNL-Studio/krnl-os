@@ -261,7 +261,7 @@ export function NewIssueDialog({
     showing.current = open ? draftId : null;
   }, [open, draftId]);
 
-  // The Undo that replaces Discard takes the focus Discard had, so a keyboard reaches it where it is.
+  // Undo takes the focus, even where pressing Discard gave it none (Safari leaves a clicked button unfocused).
   useEffect(() => {
     if (band?.kind === 'undo') undoButton.current?.focus();
   }, [band]);
@@ -469,35 +469,38 @@ export function NewIssueDialog({
                   mobile ? 'h-11' : 'h-8',
                 )}
               >
-                {shownBand.kind === 'offer' ? (
-                  <>
-                    <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                  {shownBand.kind === 'offer' ? (
+                    <>
                       Unsaved issue{elsewhere(shownBand.found) ? ` in ${elsewhere(shownBand.found)}` : ''}
                       {shownBand.found.draft.sending ? `, ${PERHAPS_MADE}` : ''}:{' '}
                       <span className="text-foreground">{shownBand.found.draft.title.trim() || 'No title'}</span>
-                    </span>
-                    <Button type="button" size="xs" variant="ghost" onClick={() => void restore(shownBand.found)}>
-                      Restore
-                    </Button>
-                    <Button type="button" size="xs" variant="ghost" onClick={() => void discard(shownBand.found)}>
-                      Discard
-                    </Button>
-                  </>
-                ) : shownBand.kind === 'undo' ? (
-                  <>
-                    <span className="min-w-0 flex-1 truncate text-muted-foreground">Draft discarded</span>
-                    <Button
-                      ref={undoButton}
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => undo(shownBand.found)}
-                    >
-                      Undo
-                    </Button>
-                  </>
-                ) : (
-                  <span className="min-w-0 flex-1 truncate text-muted-foreground">{shownBand.text}</span>
+                    </>
+                  ) : shownBand.kind === 'undo' ? (
+                    'Draft discarded'
+                  ) : (
+                    shownBand.text
+                  )}
+                </span>
+                {shownBand.kind === 'offer' && (
+                  <Button type="button" size="xs" variant="ghost" onClick={() => void restore(shownBand.found)}>
+                    Restore
+                  </Button>
+                )}
+                {/* Discard becomes Undo in place, the same button, so the focus stays on it: a button taken away
+                    would hand the focus back to the dialog, and a keyboard would lose its place. */}
+                {shownBand.kind !== 'note' && (
+                  <Button
+                    ref={undoButton}
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() =>
+                      shownBand.kind === 'offer' ? void discard(shownBand.found) : undo(shownBand.found)
+                    }
+                  >
+                    {shownBand.kind === 'offer' ? 'Discard' : 'Undo'}
+                  </Button>
                 )}
               </div>
             )}
