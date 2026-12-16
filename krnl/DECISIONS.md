@@ -21,7 +21,9 @@ valid page, so each is now a refusal that says what is wrong, and nothing is wri
   answers as today's does.
 
 The agent API's fallback for an action with no implementation (`Action::Unported`) is gone: every action in
-`ACTIONS` has its own arm, and a test fails if one is added without it.
+`ACTIONS` has its own arm, and a test fails if one is added without it. `node_to_block` meeting a `bnBlock` node
+other than `blockContainer` now says "Unknown bnBlock node" rather than "Unported": none exists in the core's
+schema, and a test fails if one is added without a reading of its own.
 
 ## 16 Dec 2026 · A stored table too large to lay out is named, not half moved
 
@@ -63,9 +65,10 @@ cutover, and an archive the kit lets through must restore into the core after it
 ## 16 Dec 2026 · The core's own agent API fields and actions
 
 Written down here by the wave 2 core lead, so that each entry in `tools/side-by-side/gate/known.json` points
-at a decision. The Intelligent UI actions, `schemaHash` and `expect` are the KOB-187 work that `known.json`
-names. `schema_hash` and `dedupe_key` came with the connectors integration (commits `ad98ecedf`, `7a434cf4c`
-and `fd2730cb5`). The doorbell actions have their own entry (3 Dec). Each is additive: a caller that does not
+at a decision. `known.json` files all three calls under KOB-187, but the work came from elsewhere: `expect` and
+`dedupe_key` with the connectors integration (commits `ad98ecedf` and `7a434cf4c`), `schemaHash` and
+`schema_hash` with its sign-off review (`fd2730cb5`), and the Intelligent UI actions with Phase 2B (`907d129ab`
+and `05132a8f8`). The doorbell actions have their own entry (3 Dec). Each is additive: a caller that does not
 use it gets today's behaviour, though `db_schema` always carries the extra field.
 
 - `db_schema` answers with `schemaHash`, a hash of the database's properties. `db_rows_update` takes it back as
