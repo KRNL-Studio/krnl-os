@@ -123,9 +123,7 @@ export function DevmodePage() {
                     </p>
                   )}
                   {!local && handoff === 'app' && (
-                    <p data-slot="devmode-no-app">
-                      Connect on a site is approved in the KRNL OS app, and this KRNL OS has no app window. {NO_APP_BEFORE}
-                    </p>
+                    <p data-slot="devmode-no-app">{NO_APP_BEFORE}</p>
                   )}
                 </div>
               )}

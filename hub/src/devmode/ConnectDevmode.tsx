@@ -78,7 +78,8 @@ function SignInFirst({ search }: { search: string }) {
   );
 }
 
-type Step = 'opening' | 'waiting' | 'connected' | 'sign-in' | 'no-app' | 'lost' | 'refused' | Exclude<Outcome, { token: string }>;
+type Step =
+  'opening' | 'waiting' | 'connected' | 'sign-in' | 'no-app' | 'lost' | 'refused' | Exclude<Outcome, { token: string }>;
 
 /**
  * The popup in a browser the desktop app never signs in: the request is shown in the app's own window, and this page

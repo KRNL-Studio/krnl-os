@@ -6,6 +6,8 @@
      krnl-serve started by hand: a browser cannot sign in to it).
    A KRNL OS that says nothing (one older than the flag, or one that did not answer) is taken to sign in, as before.
    No React here: the dev mode frame (embed/frame.ts) reads it too. */
+import { isMac } from '../lib/keys';
+
 export type HandoffMode = 'window' | 'sign-in' | 'app';
 
 const MODES: readonly string[] = ['window', 'sign-in', 'app'];
@@ -26,8 +28,11 @@ export async function fetchHandoffMode(signal?: AbortSignal): Promise<HandoffMod
   }
 }
 
+/** Where the app runs, as spec 6.6 names it. */
+const here = isMac ? 'this Mac' : 'this computer';
+
 /** What to do when this KRNL OS has no window to approve Connect in, and a browser cannot sign in to it. */
-export const NO_APP_TITLE = 'Open the KRNL OS app';
-export const NO_APP_LINE = 'Open the KRNL OS app on this computer, then press Connect again.';
+export const NO_APP_TITLE = 'The KRNL OS app is not open';
+export const NO_APP_LINE = `Open the KRNL OS app on ${here}, then press Connect again.`;
 /** The same, said before anyone presses Connect. */
-export const NO_APP_BEFORE = 'Open the KRNL OS app on this computer before you press Connect.';
+export const NO_APP_BEFORE = `To connect a site, open the KRNL OS app on ${here} first.`;
