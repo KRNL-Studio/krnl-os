@@ -61,6 +61,9 @@
 //! `--public-origin` + `/auth/callback`, so the public origin is required, and the redirect URI must be
 //! listed in the WorkOS dashboard. The JWKS URL and issuer then default to the client's own
 //! (`https://api.workos.com/sso/jwks/CLIENT`, `https://api.workos.com/user_management/CLIENT`).
+//! Such a core with KRNL_WORKOS_DELETE_LOGINS=1 deletes an account's WorkOS login (with KRNL_WORKOS_API_KEY)
+//! once the account has been deleted, as the legacy app does. Set it only where the WorkOS environment serves
+//! this core alone: a WorkOS login is the person's across the whole environment (functions/account_deletion.rs).
 //!
 //! `auth rebind` gives the one person with `--email` the sign-in `--to` (`workos|<user id>`, `token|<id>`
 //! or `local`), for an account WorkOS cannot match by itself. A WorkOS sign-in no one is bound to yet is

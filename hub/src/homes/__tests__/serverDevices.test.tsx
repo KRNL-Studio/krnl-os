@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
-// Settings, Devices, on a self-hosted server: shown only where the server answers its admin routes, and gone
-// (nothing drawn) on this computer's own core, KRNL Cloud, an older server or for someone who is not its admin.
+// Settings, Devices, on a self-hosted server: the admin routes are asked for only where the server has them (a token
+// core), so no other core answers 404; and nothing is drawn for someone who is not its admin.
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -11,8 +11,14 @@ const sent: { path: string; init?: RequestInit }[] = [];
 // As the real hook's, the token reader is the same function on every render.
 const auth = { getAccessToken: () => Promise.resolve('access-token') };
 vi.mock('@/auth', () => ({ useAuth: () => auth }));
+/** The open home's client: the page's own (null), or a remote home's, which the desktop app's native side reaches. */
+const active = vi.hoisted(() => ({ client: null as null | { transport: { remote: boolean } } }));
+/** The open home, and whether the page is the desktop window. */
+const where = vi.hoisted(() => ({ home: undefined as undefined | Record<string, string>, local: false }));
+vi.mock('@/homes/context', () => ({ useHomesContext: () => (where.home ? { home: where.home } : null) }));
+vi.mock('@/shell/locality', () => ({ useLocality: () => (where.local ? 'local' : 'hosted') }));
 vi.mock('@/homes/active', () => ({
-  activeHomeClient: () => null,
+  activeHomeClient: () => active.client,
   activeHomeOrigin: () => null,
   fetchOn: (_client: unknown, path: string, init?: RequestInit) => {
     sent.push({ path, init });
@@ -93,6 +99,11 @@ beforeEach(() => {
     },
   );
   answers.clear();
+  // A page served by a token core itself: its config says it has invites.
+  answers.set('/api/config', { status: 200, body: { realtime: { url: 'x', key: 'local' }, invites: true } });
+  active.client = null;
+  where.home = undefined;
+  where.local = false;
   sent.length = 0;
   asked.length = 0;
   host = document.createElement('div');
@@ -111,6 +122,53 @@ async function show() {
     await new Promise((r) => setTimeout(r, 0));
   });
 }
+
+const paths = () => sent.map((s) => s.path);
+
+describe('where the admin routes are asked for', () => {
+  test("this computer's own core is asked nothing: it has no invites", async () => {
+    where.local = true;
+    where.home = { id: 'local', hostType: 'local', authMode: 'local' };
+    serverWithOneOfEach();
+    await show();
+    expect(paths()).toEqual([]);
+    expect(host.textContent).toBe('');
+  });
+
+  test('a core whose config names no invites (WorkOS, KRNL Cloud, the legacy backend) is asked only that', async () => {
+    answers.set('/api/config', { status: 200, body: { realtime: { url: 'x', key: 'local' } } });
+    serverWithOneOfEach();
+    await show();
+    expect(paths()).toEqual(['/api/config']);
+    expect(host.textContent).toBe('');
+  });
+
+  test('a remote server added with a token or an invite is asked at once; a KRNL Cloud home never', async () => {
+    active.client = { transport: { remote: true } };
+    where.home = { id: 'vps-1', hostType: 'vps', authMode: 'token' };
+    serverWithOneOfEach();
+    await show();
+    expect(paths().sort()).toEqual(['/api/admin/devices', '/api/admin/invites']);
+    expect(host.querySelector('[data-testid="server-devices"]')).not.toBeNull();
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    sent.length = 0;
+    where.home = { id: 'cloud-1', hostType: 'cloud', authMode: 'cloud' };
+    await show();
+    expect(paths()).toEqual([]);
+    expect(host.textContent).toBe('');
+  });
+
+  test('a server added with a token under the KRNL Cloud label is still a server: it is asked', async () => {
+    active.client = { transport: { remote: true } };
+    where.home = { id: 'cloud-2', hostType: 'cloud', authMode: 'token' };
+    serverWithOneOfEach();
+    await show();
+    expect(paths().sort()).toEqual(['/api/admin/devices', '/api/admin/invites']);
+    expect(host.querySelector('[data-testid="server-devices"]')).not.toBeNull();
+  });
+});
 
 describe('Settings, devices on this server', () => {
   test('draws nothing where the server has no invites or the caller is not its admin', async () => {
@@ -142,7 +200,8 @@ describe('Settings, devices on this server', () => {
     expect(host.querySelector('[data-testid="server-devices"]')?.textContent).toContain('KRNL OS desktop on macOS');
     expect(host.querySelector('[data-testid="server-devices"]')?.textContent).toContain('Ana (ana@example.com)');
     expect(host.querySelector('[data-testid="server-invites"]')?.textContent).toContain('Withdraw');
-    expect(new Headers(sent[0].init?.headers).get('authorization')).toBe('Bearer access-token');
+    const admin = sent.find((s) => s.path === '/api/admin/devices')!;
+    expect(new Headers(admin.init?.headers).get('authorization')).toBe('Bearer access-token');
   });
 
   test('Revoke and Withdraw ask first, send a DELETE to the right path and load the lists again', async () => {
@@ -160,6 +219,7 @@ describe('Settings, devices on this server', () => {
       sent
         .slice(1)
         .map((s) => s.path)
+        .filter((p) => p !== '/api/config')
         .sort(),
     ).toEqual(['/api/admin/devices', '/api/admin/invites']);
 
@@ -172,6 +232,7 @@ describe('Settings, devices on this server', () => {
       sent
         .slice(1)
         .map((s) => s.path)
+        .filter((p) => p !== '/api/config')
         .sort(),
     ).toEqual(['/api/admin/devices', '/api/admin/invites']);
   });
@@ -194,6 +255,8 @@ describe('Settings, devices on this server', () => {
     await settle();
     expect(posted()).toEqual([{ forSelf: true, expiresInSecs: 86_400 }]);
     expect(byText('Invite ready')).toBeTruthy();
+    // Named as the app names them: first run's Connect to a server, and the workspace menu's Add a remote home.
+    expect(byText(/^Send this link to/, 'p')?.textContent).toMatch(/Connect to a server, or Add a remote home/);
     expect((document.querySelector('#invite-link') as HTMLInputElement).value).toBe(link);
     await click(byText(/Copy/, 'button'));
     expect(copied).toEqual([link]);

@@ -91,3 +91,27 @@ describe('stored links and pictures', () => {
     expect(Safe.image('javascript:alert(1)')).toBe('');
   });
 });
+
+describe('where the board may load a script from', () => {
+  const policy = readFileSync(resolve(here, '../public/canvas/policy.js'), 'utf8');
+  const page = readFileSync(resolve(here, '../public/canvas/index.html'), 'utf8');
+  const run = (href: string) => {
+    const added: { httpEquiv: string; content: string }[] = [];
+    const meta = { httpEquiv: '', content: '' };
+    const document = { createElement: () => meta, head: { appendChild: (m: typeof meta) => added.push(m) } };
+    runInNewContext(policy, { document, location: new URL(href) }, { filename: 'policy.js' });
+    return added;
+  };
+
+  test('only from the canvas folder on its own origin, before any other script runs', () => {
+    expect(run('https://os.krnl.studio/canvas/index.html')).toEqual([
+      { httpEquiv: 'Content-Security-Policy', content: "script-src https://os.krnl.studio/canvas/; object-src 'none'; base-uri 'none'" },
+    ]);
+    // The desktop's core on a port of its own.
+    expect(run('http://127.0.0.1:43117/canvas/index.html')[0].content).toMatch(/^script-src http:\/\/127\.0\.0\.1:43117\/canvas\/;/);
+    // Opened some other way, the page keeps the site's policy alone rather than blocking every script.
+    expect(run('file:///tmp/canvas/index.html')).toEqual([]);
+    const scripts = [...page.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
+    expect(scripts[0]).toBe('policy.js');
+  });
+});

@@ -640,7 +640,9 @@ Old sizes map until wave 5: `2xs`, `xs` to `xs`; `sm` to `sm`; `md`, `default` t
 sonner, bottom right 16 px from the panel edge (phone: bottom centre, 16 px above the safe area, and above
 the composer when one is focused), 360 max, popover ground, radius 8, `--elev-float`, padding 12, 13/400
 text-1, optional 16 px icon (success text-2 check, error `--danger-fg`), one optional ghost xs action ("Undo",
-"Open"). 4 s, 8 s with an action.
+"Open"). 4 s, 8 s with an action. A toast never covers what the reader is about to press: on a computer it
+rises above a box marked `data-toast-clear` (a composer, a dialog's or sheet's footer) that it would cover,
+8 px clear of it (`shell/toastRoom.ts`).
 
 ### 3.18 Not found and the error panel
 
@@ -655,7 +657,8 @@ text-1, optional 16 px icon (success text-2 check, error `--danger-fg`), one opt
 - **Error panel** (`PanelBoundary`): header stays; line "This page could not load", a 12 mono text-3 line with
   the short code if any, ghost "Try again" and "Copy details". Raw "Server Error" never shows. Offline: "You
   are offline. Changes will sync when you reconnect." as a 32 px bar at the top of the panel, text-2 on
-  `--raised`.
+  `--raised`. In the desktop app's Local home the data is on this computer, so the bar says "You are offline.
+  Your work here is saved on this computer." instead.
 
 ---
 
@@ -953,7 +956,10 @@ the first message, the composer hint line, member avatars in the header when loc
 720 px message column left-aligned at 24; messages: Avatar md, name 13/500, time 12 text-3, body 13/20; one
 author within 5 minutes collapses. Composer: 44 px min, radius 8, card ground, send a 28 px ghost icon (ink
 when text exists). Agent replies in progress show the agent glyph line. Thread panel 400 px. Empty: "No messages
-yet". Beat: `11-chat-general-*`, `32-project-chat-*`, `59-chat-thread-*`.
+yet". Attached files: a picture is framed like a file row (radius 6, 1px `--border`, 448 max) with its name, size
+and Download under it; any other file is that row with a file icon. A sent message's files never show a "×":
+the author or an admin takes one off from the message's "⋯" ("Remove" and the file's name, or "Remove a file" and a
+list when there are several), after a ConfirmDialog. Beat: `11-chat-general-*`, `32-project-chat-*`, `59-chat-thread-*`.
 
 **My issues**. Remove: the bordered card. Restructure: grouped by status, Project filter in Filter. Target:
 `list` width, ListRow default: lead [priority, key 56 mono 12 text-3, status glyph], title, meta project mark +
@@ -976,7 +982,8 @@ when empty. Restructure: trail "Website relaunch / Issues / WR-1"; actions: "1 /
 branch (icon), Assign agent (icon), "⋯" (delete with Undo toast, move, copy link, add sub-issue, request
 review). Target: main column `read` 720 + 280 properties column with a hairline left border (below the title on
 phone); title 20/600; description 13/20 text-1; Sub-issues and Reviews render only with items; activity as 13
-text-2 lines with Avatar xs; comments as plain blocks (Avatar sm, name 13/500, time, body); composer as chat.
+text-2 lines with Avatar xs; comments as plain blocks (Avatar sm, name 13/500, time, body), their files as in chat, taken off from the
+comment's own "⋯"; the issue's own files keep a "×" beside Download; composer as chat.
 Properties: 32 px rows, label 12 text-3 (88 px), value 13 text-1 ghost trigger. A missing or malformed id
 follows 3.18. Beat: `15-issue-detail-*`, `67-issue-status-picker-*`, `49-broken-issue-link-*` (Not found).
 
@@ -1080,8 +1087,9 @@ heading 28/600 "Name your workspace", one 36 px input, primary lg "Create worksp
 `narrow`. Beat: `01-first-run-*`, `02-welcome-*`, `03-new-workspace-landing-*`.
 
 **Terms gate**. Same frame. "Before you go on" 28/600, one text-2 line with inline links Terms of Service and
-Privacy Policy, primary lg "I agree" (min 160, not full width). Hosted: "Sign out" text link. The mark sits on
-no tile. Beat: `01-first-run-*`.
+Privacy Policy, primary lg "I agree" (min 160, not full width), "Sign out" text link. The mark sits on no
+tile. Hosted and remote homes only: the desktop app's own Local home is no service and never shows it. Beat:
+`01-first-run-*`.
 
 **Sign-in and join** (hosted). Same frame. Sign-in: provider buttons secondary lg, full width of the 400 column;
 email input + primary. Join: "Join with a code", one mono InputOTP with 6 slots, primary. Beat:

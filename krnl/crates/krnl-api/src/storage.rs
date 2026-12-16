@@ -142,10 +142,59 @@ pub fn link_expiry(now: u64) -> u64 {
     (now + DOWNLOAD_TTL_MS).div_ceil(LINK_WINDOW_MS) * LINK_WINDOW_MS
 }
 
-// TS: hub/server/files.ts:23
+// TS: hub/server/files.ts (STORED_FILE_CSP)
 /// The policy every stored file is served with: an opaque origin, and nothing it may load or run. An image
 /// shown in place in an `<img>` is not affected (an image's own policy only governs it as a document).
 pub(crate) const STORED_FILE_CSP: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
+
+// TS: hub/server/files.ts (servedAs). A stored file is someone's bytes, under whatever type they gave it,
+// on the core's own origin. Only a picture, a sound or a video, which the UI shows or plays in place, is
+// sent under its own type. Every other file, whatever its type (HTML, SVG, XML, JavaScript, CSS, JSON, PDF
+// or anything unknown), is sent as plain bytes to save. So no page can load a stored file as a script or a
+// style sheet, and a browser never shows one as a page. The type the uploader gave stays in the file's
+// metadata, for the UI.
+const PICTURES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+const SENT_AS_THEMSELVES: &[&str] = &[
+    "image/avif",
+    "image/bmp",
+    "video/mp4",
+    "video/webm",
+    "video/ogg",
+    "video/quicktime",
+    "video/x-m4v",
+    "video/3gpp",
+    "video/x-matroska",
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/mp4",
+    "audio/x-m4a",
+    "audio/aac",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/wave",
+    "audio/ogg",
+    "audio/webm",
+    "audio/flac",
+    "audio/x-flac",
+    "audio/aiff",
+    "audio/x-aiff",
+];
+/// How a stored file is sent: under its own type (parameters dropped) or as bytes, and whether a browser
+/// shows it in place.
+pub(crate) fn served_as(stored: &str) -> (&'static str, bool) {
+    let bare: String = stored
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || "!#$&^_.+/-".contains(*c))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if let Some(t) = PICTURES.iter().copied().find(|t| *t == bare) {
+        return (t, true);
+    }
+    match SENT_AS_THEMSELVES.iter().copied().find(|t| *t == bare) {
+        Some(t) => (t, false),
+        None => ("application/octet-stream", false),
+    }
+}
 
 fn private_headers() -> [(HeaderName, &'static str); 3] {
     [
@@ -1105,8 +1154,7 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
         _ => (0, size.saturating_sub(1), false),
     };
     let length = if size == 0 { 0 } else { end - start + 1 };
-    let content_type = &file.authorized.content_type;
-    let inline = matches!(content_type.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp");
+    let (served_type, inline) = served_as(&file.authorized.content_type);
     let name = &file.authorized.name;
     let disposition = format!(
         "{}; filename=\"{}\"; filename*=UTF-8''{}",
@@ -1127,7 +1175,7 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
     let values = [
         (header::CACHE_CONTROL, format!("private, max-age={cache_for}")),
         (header::ACCEPT_RANGES, "bytes".into()),
-        (header::CONTENT_TYPE, content_type.clone()),
+        (header::CONTENT_TYPE, served_type.to_owned()),
         (header::CONTENT_LENGTH, length.to_string()),
         (header::CONTENT_DISPOSITION, disposition),
     ];
