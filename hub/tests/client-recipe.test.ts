@@ -80,6 +80,8 @@ test('Connect a client on this computer says what cannot reach it, and where KRN
   );
   expect(dialog.textContent).toContain('claude.ai, ChatGPT and Claude Desktop cannot reach it');
   expect(dialog.textContent).toContain('KRNL Cloud (Settings → Sharing)');
+  // The note closes the recipe that shows, so a shorter recipe's spare room falls under it rather than above it.
+  expect(dialog.querySelector('[data-chosen] > :last-child')?.getAttribute('role')).toBe('note');
 });
 
 test('every recipe takes the same cell, so the box keeps one height and the choice above it never moves', () => {

@@ -3,7 +3,7 @@ import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useAuth, type McpDecision, type McpHandoff } from '@/auth';
 import { Link, Navigate, useLocation, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { ArrowLeft, BadgeCheck, ChevronDown, Copy, Plug, Unplug, TriangleAlert } from 'lucide-react';
+import { ArrowLeft, BadgeCheck, ChevronDown, Copy, Plug, Plus, Unplug, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -623,7 +623,7 @@ export function McpConnectionsPage() {
             // A phone shows no Hints: the one action stays an icon, as everywhere, and copying the address is named
             // in the "⋯" menu rather than a second bare icon.
             <Toolbar
-              action={{ label: 'Connect a client', icon: Plug, onClick: () => setConnecting(true), haspopup: 'dialog' }}
+              action={{ label: 'Connect a client', icon: Plus, onClick: () => setConnecting(true), haspopup: 'dialog' }}
               more={[{ id: 'copy', label: 'Copy server URL', icon: Copy, onSelect: () => void copyServerUrl() }]}
             />
           ) : (
@@ -688,13 +688,18 @@ export function ConnectClient({ onClose }: { onClose: () => void }) {
             Claude Code, Codex and other assistants can then search and work in KRNL OS, with the access you allow.
           </DialogDescription>
         </DialogHeader>
-        <ClientRecipe api={api} />
-        {isLoopbackOrigin(api) && (
-          <p className="text-sm text-muted-foreground" role="note">
-            This workspace is on this computer, so claude.ai, ChatGPT and Claude Desktop cannot reach it: they connect
-            from their own servers. To use them, make a workspace on KRNL Cloud (Settings → Sharing).
-          </p>
-        )}
+        {/* The note ends each recipe, so the room a shorter recipe leaves falls under it, not between them. */}
+        <ClientRecipe
+          api={api}
+          footer={
+            isLoopbackOrigin(api) && (
+              <p className="text-sm text-muted-foreground" role="note">
+                This workspace is on this computer, so claude.ai, ChatGPT and Claude Desktop cannot reach it: they
+                connect from their own servers. To use them, make a workspace on KRNL Cloud (Settings → Sharing).
+              </p>
+            )
+          }
+        />
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>
             Close

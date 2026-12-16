@@ -28,7 +28,7 @@ const Note = ({ children }: { children: ReactNode }) => <p className="text-xs te
  * any other app. With no key the client signs in through KRNL OS in the browser, where you pick the workspace and
  * access. With `apiKey`, a workspace API key, the command carries it and nobody signs in.
  */
-export function ClientRecipe({ api, apiKey }: { api: string; apiKey?: string }) {
+export function ClientRecipe({ api, apiKey, footer }: { api: string; apiKey?: string; footer?: ReactNode }) {
   // A key is for a bot or a script as often as for Claude Code, so it opens on the address and header.
   const [client, setClient] = useState<Client>(apiKey ? 'other' : 'claude-code');
   const url = mcpServerUrl(api);
@@ -108,6 +108,7 @@ export function ClientRecipe({ api, apiKey }: { api: string; apiKey?: string }) 
             className={cn('col-start-1 row-start-1 grid min-w-0 grid-cols-1 content-start gap-3', value !== client && 'invisible')}
           >
             {recipe(value)}
+            {footer}
           </div>
         ))}
       </div>

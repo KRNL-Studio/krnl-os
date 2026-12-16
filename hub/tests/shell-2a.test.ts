@@ -10,6 +10,9 @@ import { MemoryRouter, Route, Routes } from 'react-router';
 import { ConvexError } from 'convex/values';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
+
+/** A tab's label as it shows: the phone's tabs also carry a hidden bold copy that only holds their width. */
+const shown = (t: Element) => [...t.querySelectorAll('span')].find((x) => !x.closest('[aria-hidden]') && !x.children.length)?.textContent ?? t.textContent;
 import type { Perms } from '../src/shell/access';
 
 vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation: () => async () => '', useConvex: () => ({ subscribe: () => () => {}, current: () => ({ value: undefined, error: null, loaded: false }) }) }));
@@ -288,11 +291,13 @@ describe('project tabs', () => {
     expect(row.className).toMatch(/(^|\s)h-11(\s|$)/);
     expect(row.className).toContain('overflow-x-auto');
     const tabs = [...row.querySelectorAll<HTMLAnchorElement>('a')];
-    expect(tabs.map((t) => t.textContent)).toEqual(['Overview', 'Issues', 'Chat', 'Knowledge', 'Boards']);
+    expect(tabs.map(shown)).toEqual(['Overview', 'Issues', 'Chat', 'Knowledge', 'Boards']);
     expect(tabs.map((t) => t.getAttribute('href'))).toEqual(['/w/w1/p/p1', '/w/w1/p/p1/issues', '/w/w1/p/p1/chat', '/w/w1/p/p1/docs', '/w/w1/p/p1/boards']);
     for (const t of tabs) expect(t.className).toMatch(/shrink-0/);
     for (const t of tabs) expect(t.className).toContain('whitespace-nowrap');
-    expect(tabs.filter((t) => t.getAttribute('aria-current') === 'page').map((t) => t.textContent)).toEqual(['Issues']);
+    // Each tab keeps its bold width, so marking one never pushes the tabs after it along.
+    for (const t of tabs) expect(t.querySelector('[aria-hidden].invisible.font-medium')?.textContent).toBe(shown(t));
+    expect(tabs.filter((t) => t.getAttribute('aria-current') === 'page').map(shown)).toEqual(['Issues']);
     expect(row.outerHTML).not.toMatch(/brand|primary-fill|accent/);
   });
 
@@ -341,13 +346,13 @@ describe('project tabs', () => {
     expect(slash.className).not.toContain('max-md:hidden');
     // The crumb that only says Chat stays hidden, with its slash.
     expect(crumbs[1].classList.contains('sr-only')).toBe(true);
-    expect(host.querySelector('[data-slot="project-tabs-phone"] [aria-current="page"]')?.textContent).toBe('Chat');
+    expect(shown(host.querySelector('[data-slot="project-tabs-phone"] [aria-current="page"]')!)).toBe('Chat');
   });
 
   test('the Overview has the tabs on a phone too, with Overview marked', async () => {
     await header('/w/w1/p/p1', [{ label: 'Website relaunch' }]);
     const row = host.querySelector('[data-slot="project-tabs-phone"]')!;
-    expect(row.querySelector('[aria-current="page"]')?.textContent).toBe('Overview');
+    expect(shown(row.querySelector('[aria-current="page"]')!)).toBe('Overview');
     expect(host.querySelector('h1')?.textContent).toBe('Website relaunch');
     expect(host.querySelector('[aria-label="Open navigation"]')).not.toBeNull();
   });

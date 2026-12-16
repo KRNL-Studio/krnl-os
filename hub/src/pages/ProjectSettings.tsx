@@ -311,7 +311,7 @@ function PeopleList({ label, rows }: { label: string; rows: Person[] }) {
               </span>,
             ]}
             trailing={[
-              <span key="r" data-slot="access" className="flex min-w-0 flex-col">
+              <span key="r" data-slot="access" className="flex min-w-0 flex-col items-end text-right">
                 <span className="truncate">{reach}</span>
                 {preset && (
                   <span className="truncate text-subtle-foreground">

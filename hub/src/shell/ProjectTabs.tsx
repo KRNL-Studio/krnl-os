@@ -122,7 +122,7 @@ export function PhoneProjectTabs({ tabs, current }: { tabs: ProjectTab[]; curren
         className="flex h-11 items-stretch overflow-x-auto px-2 no-scrollbar"
       >
         {tabs.map((t) => (
-          <TabLink key={t.key} tab={t} on={t.key === current} className="shrink-0 px-2 after:inset-x-2" />
+          <TabLink key={t.key} tab={t} on={t.key === current} steady className="shrink-0 px-2 after:inset-x-2" />
         ))}
       </nav>
     </div>
@@ -130,7 +130,7 @@ export function PhoneProjectTabs({ tabs, current }: { tabs: ProjectTab[]; curren
 }
 
 /** One tab: a plain link, current by the route's kind (any channel is Chat), not by its exact address. */
-function TabLink({ tab, on, className }: { tab: ProjectTab; on: boolean; className: string }) {
+function TabLink({ tab, on, className, steady }: { tab: ProjectTab; on: boolean; className: string; steady?: boolean }) {
   const warm = () => (prefetchFor[tab.key] ?? prefetchRoute)(tab.to);
   return (
     <Link
@@ -147,7 +147,17 @@ function TabLink({ tab, on, className }: { tab: ProjectTab; on: boolean; classNa
         className,
       )}
     >
-      {tab.label}
+      {steady ? (
+        // Each tab keeps the width of its bold face, so marking one never moves the tabs after it.
+        <span className="grid">
+          <span className="col-start-1 row-start-1">{tab.label}</span>
+          <span aria-hidden className="invisible col-start-1 row-start-1 font-medium">
+            {tab.label}
+          </span>
+        </span>
+      ) : (
+        tab.label
+      )}
     </Link>
   );
 }
