@@ -94,7 +94,9 @@ export async function mayPush(ctx: QueryCtx, key: Doc<'apiKeys'>, n: PushFrom) {
   // (docs/folders.md), so each of that run's starters must be someone who may push too.
   if (actorKey && !(await foreignStarters(ctx, actorKey)).every((s) => !!s && pushes(s._id))) return false;
   if (pushes(actorId)) return true;
-  return !!actorKey && !actorKey.invited && actorKey.createdBy === key.createdBy;
+  // The owner's own agents: those on a device the owner connected. A workspace API key's agent answers to whoever holds
+  // the key, not to the owner who made it (KOB-144).
+  return !!actorKey && !actorKey.invited && !actorKey.scope && actorKey.createdBy === key.createdBy;
 }
 
 /** The people a run answers to: its accountable starters, or for a run from before they were kept, the one who

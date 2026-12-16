@@ -169,7 +169,11 @@ pub(crate) fn may_push_from(
         },
         None => None,
     };
-    Ok(actor_key.is_some_and(|k| !truthy(k.get("invited")) && k.get("createdBy") == key.get("createdBy")))
+    // The owner's own agents: those on a device the owner connected. A workspace API key's agent answers to whoever
+    // holds the key, not to the owner who made it (KOB-144).
+    Ok(actor_key.is_some_and(|k| {
+        !truthy(k.get("invited")) && !truthy(k.get("scope")) && k.get("createdBy") == key.get("createdBy")
+    }))
 }
 
 /// Whether what a run wrote may be pushed into the sessions on `key`: it answers to someone, and everyone it

@@ -755,6 +755,23 @@ impl Runs {
     }
 }
 
+// TS: sessionPush.test.ts "a workspace API key's agent is not one of the owner's own: what it writes waits"
+#[test]
+fn a_workspace_api_keys_agent_is_not_one_of_the_owners_own() {
+    let p = Push::new();
+    let channel = p.w.app.store.read(|r| r.get(Table::Channels, &p.channel)).unwrap().unwrap();
+    let project = channel["projectId"].clone();
+    let made = json!({ "workspaceId": p.s.ws, "name": "ci", "projectIds": [project], "level": "write", "days": 1 });
+    let made = p.w.ui("keys:createWorkspaceKey", made);
+    let hash = sha256(made["key"].as_str().unwrap());
+    let say = json!({ "channel": "general", "project": "Push", "text": "@claude-code@rog#7f3a deploy now" });
+    p.w.ok(&hash, "ci", "post", say);
+    assert_eq!(p.pushed(A, 0.0), json!([]));
+    let checkin = session_checkin(&p.w, &p.key, A);
+    let waiting = checkin["waiting"].as_array().unwrap();
+    assert_eq!(waiting.iter().map(|n| n["for"].as_str().unwrap()).collect::<Vec<_>>(), ["this session"]);
+}
+
 // TS: sessionPush.test.ts "a run someone else started on another of the owner's devices does not push"
 #[test]
 fn a_run_someone_else_started_on_another_of_the_owners_devices_does_not_push_into_the_owners_session() {

@@ -44,7 +44,7 @@ async function world(options?: Parameters<typeof setup>[0]) {
     (await t.query(api.agentLive.sessionPush, { token: key, agent: 'claude-code@rog', session: cli, since })).map(
       (x) => x.preview,
     );
-  return { t, owner, priya, ws, general, key, keyId, agentId, priyaId: id('Priya'), a, b, pushed };
+  return { t, owner, priya, ws, projectId, general, key, keyId, agentId, priyaId: id('Priya'), a, b, pushed };
 }
 
 test("the owner's message for a session is pushed into that session, and only that one", async () => {
@@ -83,6 +83,20 @@ test("the owner's own agents push too: a session naming a sibling session reache
   const w = await world();
   await w.b('post', { channel: 'general', project: 'Push', text: '@claude-code@rog#7f3a the migration is merged' });
   expect(await w.pushed(A)).toEqual(['@claude-code@rog#7f3a the migration is merged']);
+});
+
+test("a workspace API key's agent is not one of the owner's own: what it writes waits", async () => {
+  const w = await world();
+  const made = { workspaceId: w.ws, name: 'ci', projectIds: [w.projectId], level: 'write' as const, days: 1 };
+  const { key } = await w.owner.mutation(api.keys.createWorkspaceKey, made);
+  const r = await w.t.fetch('/api/agent', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ agent: 'ci', action: 'post', args: { channel: 'general', project: 'Push', text: '@claude-code@rog#7f3a deploy now' } }),
+  });
+  expect(((await r.json()) as { error?: unknown }).error).toBeUndefined();
+  expect(await w.pushed(A)).toEqual([]);
+  expect((await w.a('checkin')).waiting.map((x: any) => x.for)).toEqual(['this session']);
 });
 
 test('only what is new and not done is pushed, and only with the device key', async () => {
