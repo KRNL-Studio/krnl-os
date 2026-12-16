@@ -347,11 +347,13 @@ async function itemOf(ctx: QueryCtx, kind: ItemKind, id: string) {
 export async function fileItem(ctx: MutationCtx, me: Doc<'members'>, kind: ItemKind, id: string, folderId: Id<'folders'> | undefined) {
   const item = await itemOf(ctx, kind, id);
   if (!item || item.workspaceId !== me.workspaceId || await activeDeletion(ctx, item._id)) fail('not_found', `No such ${kind}`);
-  // Access first, so that what is said about the item below goes only to someone who may change it.
+  // Access first, so that what is said about the item below goes only to someone who may change it. A page is where its
+  // top page or database is filed.
   const ac = access(ctx, me);
   const feature = FEATURE_OF[kind];
-  if (!(await ac.open(item.folderId))) fail('not_found', `No such ${kind}`);
-  if (!(await ac.can({ projectId: item.projectId, folderId: item.folderId }, feature, 'edit'))) fail('forbidden', `You need edit access to ${feature} here`);
+  const place = kind === 'doc' ? await ac.listPlace(item as Doc<'docs'>) : { projectId: item.projectId, folderId: item.folderId };
+  if (!(await ac.open(place.folderId))) fail('not_found', `No such ${kind}`);
+  if (!(await ac.can(place, feature, 'edit'))) fail('forbidden', `You need edit access to ${feature} here`);
   if (!item.projectId) fail('bad_request', 'Only things in a project go in its folders');
   if (kind === 'doc' && ((item as Doc<'docs'>).databaseRowId || (item as Doc<'docs'>).databaseTemplateId)) fail('bad_request', 'A row page stays in its database');
   if (kind === 'doc' && (item as Doc<'docs'>).parentId) fail('bad_request', 'A page goes wherever its parent page is; move the top page');

@@ -711,20 +711,22 @@ pub(crate) fn file_item(
     if active_deletion(w, item_id)?.is_some() {
         return Err(not_found(format!("No such {noun}")));
     }
-    // Access first, so that what is said about the item below goes only to someone who may change it.
+    // Access first, so that what is said about the item below goes only to someone who may change it. A page is where
+    // its top page or database is filed.
     let ac = access(ctx, w, me);
     let feature = kind.feature();
     let from = opt(&item, "folderId");
-    if !ac.open(from)? {
-        return Err(not_found(format!("No such {noun}")));
-    }
     let need_edit = || forbidden(format!("You need edit access to {} here", feature.name()));
     let at = |project: Option<&str>, folder: Option<&str>| Place {
         project_id: project.map(str::to_owned),
         folder_id: folder.map(str::to_owned),
         ..Place::default()
     };
-    if !ac.can(&at(opt(&item, "projectId"), from), feature, Level::Edit)? {
+    let place = if kind == ItemKind::Doc { ac.doc_place(&item, None)? } else { at(opt(&item, "projectId"), from) };
+    if !ac.open(place.folder_id.as_deref())? {
+        return Err(not_found(format!("No such {noun}")));
+    }
+    if !ac.can(&place, feature, Level::Edit)? {
         return Err(need_edit());
     }
     let Some(project_id) = opt(&item, "projectId") else {
