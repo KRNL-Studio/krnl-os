@@ -1,7 +1,7 @@
 /* Stand-in for @/auth (src/auth) in the local verification build (vite.verify.config.ts).
    The app signs in with the token "dev", which only a local server started with ATLAS_DEV_AS
    accepts (server/auth.ts); Vercel never honours it. Add ?out to a URL to see the signed-out pages. */
-import type { ReactNode } from 'react';
+import { useSyncExternalStore, type ReactNode } from 'react';
 
 const params = new URLSearchParams(window.location.search);
 const signedIn = !params.has('out');
@@ -34,7 +34,18 @@ const auth = {
   signIn: () => {},
   accept: () => {},
   signOut: () => {},
+  // The server refused the session even when fetched afresh: signed out, as src/auth's `expire` does.
+  expire: () => {
+    current = { ...auth, user: null, getAccessToken: async () => null };
+    for (const l of listeners) l();
+  },
+};
+let current = auth;
+const listeners = new Set<() => void>();
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => void listeners.delete(l);
 };
 
 // eslint-disable-next-line react-refresh/only-export-components -- stands in for a library module
-export const useAuth = () => auth;
+export const useAuth = () => useSyncExternalStore(subscribe, () => current);

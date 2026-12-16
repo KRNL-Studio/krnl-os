@@ -49,20 +49,26 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
     return (
       <div className="flex min-h-dvh flex-col bg-sidebar md:p-2">
         <main
-          role="alert"
           aria-busy={quiet}
           className="flex flex-1 flex-col items-center justify-center bg-background px-4 py-16 text-center shadow-panel md:rounded-2xl"
         >
-          {!quiet && (
-            <h1 className="type-section">
-              {chunk ? (reloading ? 'KRNL OS was updated. Reloading' : 'KRNL OS was updated') : 'KRNL OS stopped working'}
-            </h1>
-          )}
-          {!reloading && !quiet && (
-            <p className="mt-1 text-sm text-muted-foreground">
-              {chunk ? 'Reload to get the new version' : 'Try again, or reload the page'}
-            </p>
-          )}
+          {/* The words are read out as they come; the panel itself stays the page's main landmark. */}
+          <div role="alert">
+            {!quiet && (
+              <h1 className="type-section">
+                {chunk
+                  ? reloading
+                    ? 'KRNL OS was updated. Reloading'
+                    : 'KRNL OS was updated'
+                  : 'KRNL OS stopped working'}
+              </h1>
+            )}
+            {!reloading && !quiet && (
+              <p className="mt-1 text-sm text-muted-foreground">
+                {chunk ? 'Reload to get the new version' : 'Try again, or reload the page'}
+              </p>
+            )}
+          </div>
           {!reloading && !quiet && (
             <div className="mt-4 flex flex-wrap justify-center gap-1">
               {/* Without a way back, one render error would need a hard reload to clear. */}

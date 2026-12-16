@@ -18,6 +18,13 @@ export function rateLimitedText(seconds: number): string {
   return `Too many requests. Trying again in ${seconds} s.`;
 }
 
+/** What a screen reader hears of the wait, once: the time it ends, which stays true, rather than a count that does
+ *  not. */
+export function rateLimitedSpoken(at: number): string {
+  const time = new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  return `Too many requests. Trying again at ${time}.`;
+}
+
 /** The time now, read again every second while `on`. */
 function useNow(on: boolean): number {
   const [now, setNow] = useState(() => Date.now());
@@ -44,38 +51,35 @@ export function NotAnsweringBar() {
   const online = useOnline();
   const locality = useLocality();
   const now = useNow(online && retryingAt !== null);
-  if (!online) return null;
-  if (retryingAt !== null) {
-    const seconds = secondsUntil(retryingAt, now);
-    return (
-      <div role="status" data-slot="rate-limited-bar" className={BAR}>
-        <Hourglass className="size-3.5 text-faint-foreground" aria-hidden />
-        {/* The count changes every second: read out once, as it stood when the wait began. */}
-        <span aria-hidden className="tabular-nums">
-          {rateLimitedText(seconds)}
-        </span>
-        <AnnouncedOnce text={rateLimitedText(seconds)} at={retryingAt} />
-        <Button variant="ghost" size="xs" onClick={retry}>
-          Try again
-        </Button>
-      </div>
-    );
-  }
-  if (answering) return null;
+  const limited = online && retryingAt !== null;
+  const away = online && !limited && !answering;
   return (
-    <div role="status" data-slot="not-answering-bar" className={BAR}>
-      <CloudOff className="size-3.5 text-faint-foreground" aria-hidden />
-      <span>{notAnsweringText(locality)}</span>
-      <Button variant="ghost" size="xs" onClick={retry}>
-        Try again
-      </Button>
-    </div>
+    <>
+      {/* Mounted before there is anything to say, so screen readers hear the words when they come. The bars below
+          only show them. */}
+      <div role="status" className="sr-only">
+        {limited ? rateLimitedSpoken(retryingAt) : away ? notAnsweringText(locality) : ''}
+      </div>
+      {limited && (
+        <div data-slot="rate-limited-bar" className={BAR}>
+          <Hourglass className="size-3.5 text-faint-foreground" aria-hidden />
+          <span aria-hidden className="tabular-nums">
+            {rateLimitedText(secondsUntil(retryingAt, now))}
+          </span>
+          <Button variant="ghost" size="xs" onClick={retry}>
+            Try again
+          </Button>
+        </div>
+      )}
+      {away && (
+        <div data-slot="not-answering-bar" className={BAR}>
+          <CloudOff className="size-3.5 text-faint-foreground" aria-hidden />
+          <span aria-hidden>{notAnsweringText(locality)}</span>
+          <Button variant="ghost" size="xs" onClick={retry}>
+            Try again
+          </Button>
+        </div>
+      )}
+    </>
   );
-}
-
-/** For screen readers: the text as it was when `at` was set, kept until `at` changes. */
-function AnnouncedOnce({ text, at }: { text: string; at: number }) {
-  const [kept, setKept] = useState({ text, at });
-  if (kept.at !== at) setKept({ text, at });
-  return <span className="sr-only">{kept.at === at ? kept.text : text}</span>;
 }

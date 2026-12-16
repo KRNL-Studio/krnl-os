@@ -3,7 +3,7 @@ import { installChunkReload, reloadForUpdate } from '@/lib/chunkReload';
 import { watchRouteRise } from '@/lib/rise';
 import { hasSession } from '@/lib/session';
 import { Landing } from '@/pages/Landing';
-import { HomeAway, pageAnswers } from '@/shell/HomeAway';
+import { HomeAway, pageAnswers, UpdatedScreen } from '@/shell/HomeAway';
 import './index.css';
 import './mobile.css';
 
@@ -30,9 +30,11 @@ if (window.location.pathname === '/' && !hasSession()) {
     (m) => m.boot(),
     async () => {
       // The app's first file failed. After a deploy this reloads at once. When the home is not answering, the
-      // window says so (from this first script, as the app cannot load) and reloads once it answers.
-      reloadForUpdate();
+      // window says so (from this first script, as the app cannot load) and reloads once it answers. When it
+      // answers but this tab already reloaded for an update in the last minute, it offers the reload.
+      const reloading = reloadForUpdate();
       if (!(await pageAnswers())) createRoot(root).render(<HomeAway />);
+      else if (!reloading) createRoot(root).render(<UpdatedScreen />);
     },
   );
 }

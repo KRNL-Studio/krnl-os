@@ -63,7 +63,7 @@ test('a page file that fails while the home is away says it is not answering, ne
   await act(() => root.render(createElement(ErrorBoundary, null, createElement(MissingFile))));
   await flush();
   expect(reloadForUpdate).toHaveBeenCalled();
-  expect(host.querySelector('h1')?.textContent).toBe('Cannot reach the server.');
+  expect(host.querySelector('h1')?.textContent).toBe('Cannot reach the server');
   expect(text()).not.toContain('updated');
   expect(button('Try again')).toBeTruthy();
 });
@@ -72,7 +72,7 @@ test('in the desktop window the words are the app on this computer', async () =>
   (window as { __KRNL_LOCAL__?: unknown }).__KRNL_LOCAL__ = true;
   await act(() => root.render(createElement(ErrorBoundary, null, createElement(MissingFile))));
   await flush();
-  expect(host.querySelector('h1')?.textContent).toBe('KRNL OS on this computer is not running, or is still starting.');
+  expect(host.querySelector('h1')?.textContent).toBe('KRNL OS on this computer is not running, or is still starting');
 });
 
 test('while the home is asked the screen says nothing, and a home that hangs is away after five seconds', async () => {
@@ -84,7 +84,7 @@ test('while the home is asked the screen says nothing, and a home that hangs is 
   await act(() => vi.advanceTimersByTimeAsync(4_900));
   expect(text()).toBe('');
   await act(() => vi.advanceTimersByTimeAsync(200));
-  expect(host.querySelector('h1')?.textContent).toBe('Cannot reach the server.');
+  expect(host.querySelector('h1')?.textContent).toBe('Cannot reach the server');
 });
 
 test('after a deploy, with the home answering, the screen says KRNL OS was updated, as before', async () => {
@@ -115,14 +115,23 @@ test('Try again asks at once, and asks once even when pressed during an ask', as
   home.state = 'hangs';
   await act(async () => button('Try again')!.click());
   expect(home.heads).toHaveLength(before + 1);
-  expect(button('Try again')!.disabled).toBe(true);
+  // Disabled while it asks, but it keeps the focus.
+  expect(button('Try again')!.getAttribute('aria-disabled')).toBe('true');
   home.state = 'up';
   await act(async () => button('Try again')!.click());
   expect(home.heads).toHaveLength(before + 1);
-  // The hung ask gives up after five seconds, and the next comes a second later.
+  // The hung ask gives up after five seconds and says so; the next comes a second later.
   await act(() => vi.advanceTimersByTimeAsync(5_000));
-  expect(button('Try again')!.disabled).toBe(false);
+  expect(button('Try again')!.getAttribute('aria-disabled')).not.toBe('true');
+  expect(host.querySelector('[role="status"]')?.textContent).toBe('Still not answering. Trying again by itself.');
   expect(reload).not.toHaveBeenCalled();
   await act(() => vi.advanceTimersByTimeAsync(1_000));
   expect(reload).toHaveBeenCalledOnce();
+});
+
+test('the away screen takes the focus from the page it replaced, and is read out', async () => {
+  await act(() => root.render(createElement(HomeAway, { reload: vi.fn() })));
+  expect(document.activeElement?.tagName).toBe('H1');
+  expect(host.querySelector('main')?.getAttribute('role')).toBeNull();
+  expect(host.querySelector('[role="alert"] h1')).toBeTruthy();
 });
