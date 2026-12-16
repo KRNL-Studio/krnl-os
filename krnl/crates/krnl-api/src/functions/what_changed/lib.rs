@@ -131,19 +131,52 @@ pub(crate) fn bound_args(args: &Map<String, Value>, product_id: &str) -> AppResu
     Ok(bound)
 }
 
-/// The legacy writer uses the hosted-format seal in tests. R5 owns changing the release-link
-/// writer to commit into productCredentials and may then enable manual linking on native.
+/// The key a hosted-format seal uses: `WHAT_CHANGED_ENCRYPTION_KEY`, read as Buffer reads it, on a hosted
+/// core (token or WorkOS sign-in) only. That is the legacy app's own key, so a link it sealed opens on the
+/// core that replaces it, and a link made there is sealed the same way. A local core (the desktop) has
+/// none, whatever its environment holds: its links are sealed with the device's key (`local:`), and R5
+/// owns changing the release-link writer there (krnl/DECISIONS.md, 20 Nov 2026 and 16 Dec 2026).
+/// Tests give a local core the key too, as `main`'s tests do, unless they hold `LocalAsShipped`.
 pub(crate) fn key(app: &App, workspace_id: &str) -> Option<[u8; 32]> {
     let _ = workspace_id;
-    #[cfg(test)]
-    {
-        let raw = app.outbound.env("WHAT_CHANGED_ENCRYPTION_KEY").unwrap_or_default();
-        STANDARD.decode(raw).ok().and_then(|k| <[u8; 32]>::try_from(k).ok())
+    if !app.remote_auth.is_remote() && !local_key_in_tests() {
+        return None;
     }
-    #[cfg(not(test))]
-    {
-        let _ = app;
-        None
+    let raw = app.outbound.env("WHAT_CHANGED_ENCRYPTION_KEY")?;
+    crate::functions::whats_true::decode_node_base64(&raw).ok()?.try_into().ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    static AS_SHIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn local_key_in_tests() -> bool {
+    !AS_SHIPPED.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn local_key_in_tests() -> bool {
+    false
+}
+
+/// While held, on its own thread, a local core reads no key, as a build that is not a test does.
+#[cfg(test)]
+pub(crate) struct LocalAsShipped;
+
+#[cfg(test)]
+impl LocalAsShipped {
+    pub(crate) fn hold() -> LocalAsShipped {
+        AS_SHIPPED.with(|s| s.set(true));
+        LocalAsShipped
+    }
+}
+
+#[cfg(test)]
+impl Drop for LocalAsShipped {
+    fn drop(&mut self) {
+        AS_SHIPPED.with(|s| s.set(false));
     }
 }
 

@@ -262,3 +262,96 @@ fn remote_sends_one_command_and_reads_what_changeds_answer() {
     );
     assert_eq!(routes.seen().len(), before);
 }
+
+/// A credential the legacy app sealed (lib/whatChanged.ts:138-144 `seal`, run under Node with this key and
+/// project id), as a project on os.krnl.studio holds it. Test values only: the key is the base64 of
+/// "krnl-w3-cutover2-test-key-32byte".
+const LEGACY_KEY: &str = "a3JubC13My1jdXRvdmVyMi10ZXN0LWtleS0zMmJ5dGU=";
+const LEGACY_PROJECT: &str = "kh7legacyproject0000000000000000";
+const LEGACY_TOKEN: &str = "wc_test_fixture_sealed_by_node";
+const LEGACY_SEALED: &str = "ioGyAeLF/4iamh7f.HS8nIDRLOKfevCI1YSqr7w==.7B62zDieLbup2Crg/cgiNDdzkp+3QPbJva6t8r/D";
+
+/// The world's core as a hosted one: its callers are verified by `remote_auth`, here with a token file.
+fn hosted(name: &str) -> World {
+    let mut w = World::new(name);
+    let auth = crate::remote_auth::RemoteAuth::tokens(
+        &json!([{ "sha256": "00".repeat(32), "email": "host@example.com" }]).to_string(),
+        None,
+    )
+    .unwrap();
+    std::sync::Arc::get_mut(&mut w.app).expect("nothing else holds the app").install_remote_auth(auth);
+    assert_eq!(w.app.mode(), "hosted");
+    w
+}
+
+// Work package 5 (docs/cutover.md): a link sealed on os.krnl.studio opens on a hosted core with the same key, and
+// the core seals a new link with that key, not the device's. That the legacy app opens the core's seal is not run
+// here: the format is the same (`iv.tag.body`, the project id as associated data) by reading lib/whatChanged.ts.
+#[test]
+fn a_hosted_core_opens_what_the_legacy_app_sealed_with_its_key() {
+    let _shipped = LocalAsShipped::hold();
+    let w = hosted("changed-hosted-key");
+    w.app.outbound.set_env(&[("WHAT_CHANGED_ENCRYPTION_KEY", LEGACY_KEY)]);
+    assert_eq!(unseal(&w.app, &w.ws, LEGACY_SEALED, LEGACY_PROJECT).unwrap(), LEGACY_TOKEN);
+    assert!(unseal(&w.app, &w.ws, LEGACY_SEALED, "another-project").is_err());
+    let sealed = seal(&w.app, &w.ws, LEGACY_TOKEN, LEGACY_PROJECT).unwrap();
+    assert!(!sealed.starts_with("local:"));
+    assert_eq!(unseal(&w.app, &w.ws, &sealed, LEGACY_PROJECT).unwrap(), LEGACY_TOKEN);
+    // Buffer reads the key as the legacy app did: with a newline after it, as a secret pasted in often has.
+    let pasted = format!("{LEGACY_KEY}\n");
+    w.app.outbound.set_env(&[("WHAT_CHANGED_ENCRYPTION_KEY", pasted.as_str())]);
+    assert_eq!(unseal(&w.app, &w.ws, LEGACY_SEALED, LEGACY_PROJECT).unwrap(), LEGACY_TOKEN);
+    // Another key, or one that is not 32 bytes, opens nothing.
+    let refused = ("not_configured".to_owned(), "what changed? encryption is not configured on this KRNL OS".into());
+    for wrong in ["c2hvcnQ=", ""] {
+        w.app.outbound.set_env(&[("WHAT_CHANGED_ENCRYPTION_KEY", wrong)]);
+        assert_eq!(code(unseal(&w.app, &w.ws, LEGACY_SEALED, LEGACY_PROJECT).unwrap_err()), refused, "{wrong:?}");
+    }
+    let other = STANDARD.encode([9u8; 32]);
+    w.app.outbound.set_env(&[("WHAT_CHANGED_ENCRYPTION_KEY", other.as_str())]);
+    assert!(matches!(unseal(&w.app, &w.ws, LEGACY_SEALED, LEGACY_PROJECT), Err(AppError::Internal(_))));
+}
+
+// A local core (the desktop) is unchanged: it reads no such key, even when its environment has one.
+#[test]
+fn a_local_core_reads_no_what_changed_key_from_its_environment() {
+    let _shipped = LocalAsShipped::hold();
+    let w = World::new("changed-local-no-key");
+    assert_eq!(w.app.mode(), "local");
+    w.app.outbound.set_env(&[("WHAT_CHANGED_ENCRYPTION_KEY", LEGACY_KEY)]);
+    let refused = ("not_configured".to_owned(), "what changed? encryption is not configured on this KRNL OS".into());
+    assert_eq!(code(unseal(&w.app, &w.ws, LEGACY_SEALED, LEGACY_PROJECT).unwrap_err()), refused);
+    assert_eq!(code(seal(&w.app, &w.ws, LEGACY_TOKEN, LEGACY_PROJECT).unwrap_err()), refused);
+}
+
+// The whole path on a hosted core: a link holding a hosted-format credential sends its command with the
+// token it opens to.
+#[test]
+fn a_hosted_core_sends_a_linked_products_command_with_its_opened_token() {
+    use crate::outbound::Routes;
+    use krnl_core::Table;
+
+    let _shipped = LocalAsShipped::hold();
+    let w = hosted("changed-hosted-command");
+    w.app.outbound.set_env(&[("WHAT_CHANGED_ENCRYPTION_KEY", LEGACY_KEY)]);
+    let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Project" }));
+    let id = project.as_str().unwrap();
+    let credential = seal(&w.app, &w.ws, LEGACY_TOKEN, id).unwrap();
+    w.patch(
+        Table::Projects,
+        id,
+        json!({ "whatChanged": [
+            { "origin": DEFAULT_WHAT_CHANGED_ORIGIN, "productId": "legacy", "credential": credential, "name": "Legacy" }
+        ] }),
+    );
+    let calls = w.app.outbound.route(Routes::new().on(
+        &format!("POST {DEFAULT_WHAT_CHANGED_ORIGIN}/api/integration/krnl"),
+        |request| {
+            assert_eq!(request.header_value("Authorization"), Some(format!("Bearer {LEGACY_TOKEN}").as_str()));
+            Ok(Response::of_json(200, &json!({ "ok": true })))
+        },
+    ));
+    let args = json!({ "projectId": id, "productId": "legacy", "command": "workspace.get", "args": {} });
+    assert_eq!(w.ok(&w.owner, "whatChanged:command", args)["ok"], true);
+    assert_eq!(calls.seen().len(), 1);
+}
