@@ -475,9 +475,10 @@ fn insert(
     };
     let update = ydoc.write(doc, &mut mapping);
     // For example, a mark on the document root passes check_document, but the root is a Yjs
-    // fragment. Refuse a write if the stored page would differ from the accepted document.
+    // fragment. Today's backend stores ProseMirror JSON and keeps such a mark; the core cannot, so
+    // it refuses the page before anything is written (DECISIONS.md, 16 Dec 2026).
     if !reads_back(&ydoc, doc) {
-        krnl_core::unported!("storing document content that does not round-trip through Yjs");
+        return Err(not_storable());
     }
     let update = base64::engine::general_purpose::STANDARD.encode(update);
     let mut row = fields(json!({ "docId": doc_id, "workspaceId": workspace_id, "update": update, "steps": steps }));
@@ -490,6 +491,11 @@ fn insert(
     }
     w.insert(Table::DocUpdates, row)?;
     Ok(version + steps)
+}
+
+/// The refusal for a page that would not read back as it was sent.
+fn not_storable() -> AppError {
+    AppError::app("bad_request", "This page has content that cannot be saved as written")
 }
 
 /// Whether `doc` reads back unchanged once stored as Yjs data.
@@ -567,7 +573,9 @@ pub(super) mod tests {
         .unwrap();
         assert!(!round_trips(&doc));
         let result = w.app.store.write(|t| Ok(write_content(t, &page, &w.ws, None, &doc, 1)?));
-        assert!(matches!(result.unwrap_err().downcast_ref::<AppError>(), Some(AppError::Unported(_))));
+        let error = result.unwrap_err();
+        let Some(AppError::App { code, message }) = error.downcast_ref::<AppError>() else { panic!("{error}") };
+        assert_eq!((*code, message.as_str()), ("bad_request", "This page has content that cannot be saved as written"));
         assert!(w.app.store.read(|r| Ok(live_content(r, &page)?.is_none())).unwrap());
     }
 }

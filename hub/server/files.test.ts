@@ -16,7 +16,7 @@ import { ddl } from './engine/sql';
 import { createBlobs, reserveStorage } from './blobs';
 import { moduleLoaders } from './modules';
 import { dropSchema } from './testing';
-import { ATTACHMENT_CHUNK_BYTES, ATTACHMENT_MAX_BYTES, DOWNLOAD_TTL_MS, cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
+import { ATTACHMENT_CHUNK_BYTES, ATTACHMENT_MAX_BYTES, DOWNLOAD_TTL_MS, STORED_FILE_CSP, cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, servedAs, serveFile } from './files';
 
 const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
 const secret = 'private-files-test-secret';
@@ -75,16 +75,16 @@ async function request(path: string, as = 'owner', init: RequestInit = {}) {
   if (!response) throw new Error('No matching attachment route');
   return response;
 }
-async function start(bytes: Uint8Array, a: { docId?: string; sha256?: string; as?: string; name?: string } = {}) {
-  const res = await request('/api/attachments/start', a.as ?? 'owner', { method: 'POST', body: JSON.stringify({ docId: a.docId ?? docId, name: a.name ?? 'private.pdf', contentType: 'application/pdf', size: bytes.length, sha256: a.sha256 ?? hex(bytes) }) });
+async function start(bytes: Uint8Array, a: { docId?: string; sha256?: string; as?: string; name?: string; contentType?: string } = {}) {
+  const res = await request('/api/attachments/start', a.as ?? 'owner', { method: 'POST', body: JSON.stringify({ docId: a.docId ?? docId, name: a.name ?? 'private.pdf', contentType: a.contentType ?? 'application/pdf', size: bytes.length, sha256: a.sha256 ?? hex(bytes) }) });
   expect(res.status).toBe(200);
   return await res.json() as { uploadId: string; uploadKey: string; chunkBytes: number };
 }
 type Session = Awaited<ReturnType<typeof start>>;
 const chunk = (session: Session, index: number, bytes: Uint8Array, as = 'owner', key = session.uploadKey) => request(`/api/attachments/${session.uploadId}/chunk/${index}`, as, { method: 'PUT', headers: { 'x-atlas-upload-key': key }, body: bytes as BodyInit });
 const finish = (session: Session, as = 'owner', key = session.uploadKey) => request(`/api/attachments/${session.uploadId}/finish`, as, { method: 'POST', headers: { 'x-atlas-upload-key': key } });
-async function uploaded(bytes = Buffer.from('private binary attachment'), as = 'owner', target = docId) {
-  const session = await start(bytes, { as, docId: target });
+async function uploaded(bytes = Buffer.from('private binary attachment'), as = 'owner', target = docId, contentType?: string) {
+  const session = await start(bytes, { as, docId: target, contentType });
   for (let offset = 0, index = 0; offset < bytes.length; offset += session.chunkBytes, index++) expect((await chunk(session, index, bytes.subarray(offset, offset + session.chunkBytes), as)).status).toBe(200);
   const done = await finish(session, as); expect(done.status).toBe(200);
   return { session, file: await done.json() as { storageId: Id<'_storage'>; url: string; size: number; name: string; contentType: string } };
@@ -808,4 +808,68 @@ test('a legacy Markdown reference link keeps a file after detachment', async () 
   await edit(owner, ctx => ctx.db.patch('docs', otherDocId, { markdown: `[Open the file][download]\n\n[download]: atlas://file/${escapedId}` }));
   await runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: id });
   expect((await download(file.url)).status).toBe(200);
+});
+
+test('a stored file is sent under its own type only when it is a picture, a sound or a video', async () => {
+  // Each upload holds different bytes, so none is stored as another's copy.
+  let n = 0;
+  const bytes = () => Buffer.from(`<script>parent.fetch("/api/auth/token")</script>${n++}`);
+  const sent = async (contentType: string) => {
+    const { file } = await uploaded(bytes(), 'owner', docId, contentType);
+    // The uploader's type stays in the metadata, for the UI.
+    expect(file.contentType).toBe(contentType.toLowerCase());
+    const response = await download(file.url);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(response.headers.get('content-security-policy')).toBe(STORED_FILE_CSP);
+    return { type: response.headers.get('content-type'), disposition: response.headers.get('content-disposition') ?? '' };
+  };
+  for (const type of ['text/javascript', 'application/javascript', 'text/html', 'image/svg+xml', 'text/css', 'application/json',
+    'text/xml', 'application/xhtml+xml', 'application/pdf', 'text/javascript; charset=utf-8', 'Text/JavaScript', 'application/x-unknown']) {
+    const got = await sent(type);
+    expect(got.type, type).toBe('application/octet-stream');
+    expect(got.disposition, type).toMatch(/^attachment;/);
+  }
+  for (const type of ['image/png', 'image/jpeg', 'image/gif', 'image/webp']) {
+    expect(await sent(type), type).toMatchObject({ type, disposition: expect.stringMatching(/^inline;/) });
+  }
+  expect(await sent('image/png; charset=x')).toMatchObject({ type: 'image/png', disposition: expect.stringMatching(/^inline;/) });
+  for (const type of ['image/avif', 'image/bmp', 'video/mp4', 'video/webm', 'audio/mpeg', 'audio/wav']) {
+    expect(await sent(type), type).toMatchObject({ type, disposition: expect.stringMatching(/^attachment;/) });
+  }
+
+  // A type stored in another case, as an older upload may have it, is read the same way.
+  const { file } = await uploaded(bytes(), 'owner', docId, 'image/png');
+  await sql.unsafe(`update ${schema}.documents set doc = jsonb_set(doc, '{contentType}', '"IMAGE/PNG"') where tbl = '_storage' and id = $1`, [file.storageId]);
+  const mixed = await download(file.url);
+  expect(mixed.headers.get('content-type')).toBe('image/png');
+
+  // A part of a file is sent the same way.
+  const script = await uploaded(bytes(), 'owner', docId, 'text/javascript');
+  const part = await serveFile(sql, schema, pathOf(script.file.url), new Request(script.file.url, { headers: { range: 'bytes=0-7' } }), secret);
+  expect(part.status).toBe(206);
+  expect(part.headers.get('content-type')).toBe('application/octet-stream');
+}, 60_000);
+
+test('the type a stored file is sent as', () => {
+  const bytes = { type: 'application/octet-stream', inline: false };
+  for (const stored of ['text/javascript', 'text/html', 'image/svg+xml', 'text/css', 'application/ecmascript', 'text/xml',
+    'image/svg+xml; charset=utf-8', 'image/png/x', 'image/pngx', ' image/png', 'image\\png', '', null, undefined, 42]) {
+    expect(servedAs(stored), String(stored)).toEqual(bytes);
+  }
+  expect(servedAs('IMAGE/PNG')).toEqual({ type: 'image/png', inline: true });
+  expect(servedAs('image/jpeg;q=1')).toEqual({ type: 'image/jpeg', inline: true });
+  expect(servedAs('image/webp \t; x')).toEqual({ type: 'image/webp', inline: true });
+  expect(servedAs('Video/MP4; codecs="avc1"')).toEqual({ type: 'video/mp4', inline: false });
+  expect(servedAs('audio/flac')).toEqual({ type: 'audio/flac', inline: false });
+  // Every type sent as itself: pictures shown in place, sounds and videos to play.
+  for (const type of ['image/png', 'image/jpeg', 'image/gif', 'image/webp']) expect(servedAs(type)).toEqual({ type, inline: true });
+  for (const type of [
+    'image/avif', 'image/bmp', 'video/mp4', 'video/webm', 'video/ogg', 'video/quicktime', 'video/x-m4v', 'video/3gpp',
+    'video/x-matroska', 'audio/mpeg', 'audio/mp3', 'audio/mp4', 'audio/x-m4a', 'audio/aac', 'audio/wav',
+    'audio/x-wav', 'audio/wave', 'audio/ogg', 'audio/webm', 'audio/flac', 'audio/x-flac', 'audio/aiff',
+    'audio/x-aiff',
+  ]) {
+    expect(servedAs(type)).toEqual({ type, inline: false });
+  }
 });

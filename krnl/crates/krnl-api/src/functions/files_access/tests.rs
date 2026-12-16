@@ -256,7 +256,8 @@ async fn a_download_sends_the_bytes_privately_and_whole_or_in_a_range() {
     assert_eq!(got.headers[header::REFERRER_POLICY], "no-referrer");
     assert_eq!(got.headers[header::CONTENT_SECURITY_POLICY], "sandbox; default-src 'none'; frame-ancestors 'none'");
     assert_eq!(got.headers[header::ACCEPT_RANGES], "bytes");
-    assert_eq!(got.headers[header::CONTENT_TYPE], "application/pdf");
+    // A PDF is a file to save: only a picture, a sound or a video goes under its own type.
+    assert_eq!(got.headers[header::CONTENT_TYPE], "application/octet-stream");
     assert_eq!(got.headers[header::CONTENT_LENGTH], "25");
 
     let part = get(f.app(), url, Some("bytes=8-13")).await;
@@ -319,6 +320,125 @@ async fn a_stored_page_or_picture_never_runs_as_the_app() {
     let part = get(f.app(), url_of(&page), Some("bytes=0-3")).await;
     assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(part.headers[header::CONTENT_SECURITY_POLICY], storage::STORED_FILE_CSP);
+}
+
+// TS: files.test.ts (a stored file is sent under its own type only when it is a picture, a sound or a
+// video). Whatever type the uploader gave, a script or a style sheet is never sent as one.
+#[tokio::test]
+async fn a_stored_file_is_sent_under_its_own_type_only_when_it_is_a_picture_a_sound_or_a_video() {
+    let f = files("served-types");
+    let sent = |kind: &'static str| {
+        let f = &f;
+        async move {
+            let stored = f.stored(format!("<script>1</script>{kind}").as_bytes(), kind);
+            let file =
+                f.w.ok(&f.w.owner, "filesAccess:attach", json!({ "docId": f.doc, "storageId": stored, "name": "f" }));
+            // The uploader's type stays in the metadata, for the UI.
+            assert_eq!(file["contentType"], kind);
+            let got = download(f, url_of(&file)).await;
+            assert_eq!(got.status, StatusCode::OK, "{kind}");
+            assert_eq!(got.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(got.headers[header::CONTENT_SECURITY_POLICY], storage::STORED_FILE_CSP);
+            let disposition = got.headers[header::CONTENT_DISPOSITION].to_str().unwrap().to_owned();
+            (got.headers[header::CONTENT_TYPE].to_str().unwrap().to_owned(), disposition, url_of(&file).to_owned())
+        }
+    };
+    for kind in [
+        "text/javascript",
+        "application/javascript",
+        "text/html",
+        "image/svg+xml",
+        "text/css",
+        "application/json",
+        "text/xml",
+        "application/xhtml+xml",
+        "application/pdf",
+        "text/javascript; charset=utf-8",
+        "Text/JavaScript",
+        "application/x-unknown",
+    ] {
+        let (served, disposition, _) = sent(kind).await;
+        assert_eq!(served, "application/octet-stream", "{kind}");
+        assert!(disposition.starts_with("attachment;"), "{kind}: {disposition}");
+    }
+    for kind in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+        let (served, disposition, _) = sent(kind).await;
+        assert_eq!(served, kind);
+        assert!(disposition.starts_with("inline;"), "{kind}: {disposition}");
+    }
+    for (kind, served_as) in [("image/png; charset=x", "image/png"), ("IMAGE/PNG", "image/png")] {
+        let (served, disposition, _) = sent(kind).await;
+        assert_eq!(served, served_as, "{kind}");
+        assert!(disposition.starts_with("inline;"), "{kind}: {disposition}");
+    }
+    for kind in ["image/avif", "image/bmp", "video/mp4", "video/webm", "audio/mpeg", "audio/wav"] {
+        let (served, disposition, _) = sent(kind).await;
+        assert_eq!(served, kind);
+        assert!(disposition.starts_with("attachment;"), "{kind}: {disposition}");
+    }
+    // A part of a file is sent the same way.
+    let (_, _, url) = sent("text/javascript").await;
+    let part = get(f.app(), &url, Some("bytes=0-7")).await;
+    assert_eq!(part.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(part.headers[header::CONTENT_TYPE], "application/octet-stream");
+}
+
+// TS: files.test.ts (the type a stored file is sent as)
+#[test]
+fn the_type_a_stored_file_is_sent_as() {
+    let bytes = ("application/octet-stream", false);
+    for stored in [
+        "text/javascript",
+        "text/html",
+        "image/svg+xml",
+        "text/css",
+        "application/ecmascript",
+        "text/xml",
+        "image/svg+xml; charset=utf-8",
+        "image/png/x",
+        "image/pngx",
+        " image/png",
+        "image\\png",
+        "",
+    ] {
+        assert_eq!(storage::served_as(stored), bytes, "{stored}");
+    }
+    assert_eq!(storage::served_as("IMAGE/PNG"), ("image/png", true));
+    assert_eq!(storage::served_as("image/jpeg;q=1"), ("image/jpeg", true));
+    assert_eq!(storage::served_as("image/webp \t; x"), ("image/webp", true));
+    assert_eq!(storage::served_as("Video/MP4; codecs=\"avc1\""), ("video/mp4", false));
+    assert_eq!(storage::served_as("audio/flac"), ("audio/flac", false));
+    // Every type sent as itself: pictures shown in place, sounds and videos to play.
+    for kind in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+        assert_eq!(storage::served_as(kind), (kind, true));
+    }
+    for kind in [
+        "image/avif",
+        "image/bmp",
+        "video/mp4",
+        "video/webm",
+        "video/ogg",
+        "video/quicktime",
+        "video/x-m4v",
+        "video/3gpp",
+        "video/x-matroska",
+        "audio/mpeg",
+        "audio/mp3",
+        "audio/mp4",
+        "audio/x-m4a",
+        "audio/aac",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/wave",
+        "audio/ogg",
+        "audio/webm",
+        "audio/flac",
+        "audio/x-flac",
+        "audio/aiff",
+        "audio/x-aiff",
+    ] {
+        assert_eq!(storage::served_as(kind), (kind, false));
+    }
 }
 
 // TS: files-r2.test.ts:397

@@ -551,6 +551,29 @@ mod tests {
         assert_eq!(backfill_chunk(&store, false).unwrap(), Some(false));
     }
 
+    // A child process started while a copy or a backfill chunk holds its locks keeps copies of them until
+    // it runs its program. Their end must still let the other side and offline maintenance in.
+    #[cfg(unix)]
+    #[test]
+    fn finished_copies_and_chunks_let_each_other_in_while_a_child_process_holds_their_descriptors() {
+        let dir = test_dir("hosted-copy-fork-");
+        let db = dir.path().join("workspace.db");
+        let copy = snapshot::copy_lock(&db, false).unwrap();
+        let child = krnl_store::test_support::ForkedChild::start();
+        drop(copy);
+        let chunk = snapshot::try_backfill_lock(&db).unwrap();
+        let offline = snapshot::copy_lock(&db, true).map(drop);
+        drop(child);
+        assert!(chunk.is_some(), "the finished copy still held the backfill lock");
+        offline.unwrap();
+
+        let child = krnl_store::test_support::ForkedChild::start();
+        drop(chunk);
+        let next = snapshot::try_backfill_lock(&db).unwrap().map(drop);
+        drop(child);
+        assert!(next.is_some(), "the finished chunk still held the backfill lock");
+    }
+
     #[tokio::test]
     async fn backfill_retries_a_transient_sqlite_disk_full_error() {
         let shutdown = crate::shutdown::Shutdown::default();

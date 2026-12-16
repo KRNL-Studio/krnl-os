@@ -919,7 +919,7 @@ body{font:16px/1.5 system-ui,sans-serif;max-width:30rem;margin:15vh auto;padding
 @media (prefers-color-scheme:dark){body{color:#eee;background:#111}}
 </style></head>
 <body><h1>You have an invite to a KRNL OS server</h1>
-<p>Open the KRNL OS desktop app, choose <b>Add remote home</b>, and paste this page's whole address, as it is in the address bar, into the invite field.</p>
+<p>Open the KRNL OS desktop app, choose <b>Add a remote home</b> in the workspace menu (or <b>Connect to a server</b> on first run), and paste this page's whole address, as it is in the address bar, into the invite field.</p>
 <p>The invite works once, on one device, and runs out. If it has, ask for a new one.</p></body></html>"#;
     let mut res = (StatusCode::OK, html).into_response();
     let h = res.headers_mut();

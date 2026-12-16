@@ -31,7 +31,8 @@ Several sessions port modules at once, so each module owns its part of the schem
    records each migration by name and runs the ones it has not.
 
 A path the core has not ported yet stops with `unported!("module:function")`, which the UI shows as
-"not in the desktop app yet". `grep -rn 'unported!(' crates` lists what is left.
+"not in the desktop app yet". `grep -rn 'unported!(' crates` lists what is left: since 16 Dec 2026, only
+the macro's own tests.
 
 ## Run it
 

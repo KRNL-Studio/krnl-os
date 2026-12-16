@@ -4,6 +4,8 @@ compatibility_date = "2026-11-27"
 workers_dev = true
 preview_urls = false
 send_metrics = false
+# Wrangler 4.171 stopped uploading source maps unless asked. Keep stack traces readable.
+upload_source_maps = true
 
 [triggers]
 crons = ["*/2 * * * *"]

@@ -18,6 +18,7 @@ OWN = {
     "KRNL_ALLOWED_HOSTS",  # the three production hosts
     "ATLAS_PUBLIC_URL",  # the pilot derives it; production names it
     "KRNL_AUTH_MODE",  # the pilot's comes from a secret; production signs in with WorkOS
+    "KRNL_WORKOS_DELETE_LOGINS",  # production may delete WorkOS logins (owner's decision); the pilot must not
 }
 
 
@@ -37,6 +38,10 @@ class ProductionFlyConfigTests(unittest.TestCase):
         self.assertEqual(env["KRNL_ALLOWED_HOSTS"].split(","), HOSTS)
         self.assertEqual(env["ATLAS_PUBLIC_URL"], ORIGIN, "remote MCP would answer 503 or name another host")
         self.assertEqual(env["KRNL_AUTH_MODE"], "workos")
+        # Deleting an account deletes its WorkOS login only once the owner turns it on (docs/cutover.md 1.4),
+        # and never on the pilot, whose people's WorkOS logins are not its own.
+        self.assertIn(env.get("KRNL_WORKOS_DELETE_LOGINS"), (None, "1"))
+        self.assertNotIn("KRNL_WORKOS_DELETE_LOGINS", self.pilot["env"])
 
     def test_it_names_no_app_and_no_volume_of_the_pilot(self):
         # D6 decides the app, so the file names none that exists and every command passes -a.

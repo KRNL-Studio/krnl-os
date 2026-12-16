@@ -600,7 +600,7 @@ mod tests {
                 .unwrap_err();
             let sql = error.downcast_ref::<rusqlite::Error>().unwrap();
             assert!(
-                matches!(sql, rusqlite::Error::SqliteFailure(e, _) if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
+                matches!(sql, rusqlite::Error::SqliteFailure(e, _) if e.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE)
             );
             assert_eq!(binding_row(&store, token), before);
         }
