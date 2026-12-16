@@ -24,7 +24,7 @@ const dom = await vi.hoisted(async () => {
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
 vi.mock('sonner', () => ({ toast }));
 
-const { settingsTabs } = await import('../src/pages/Settings');
+const { missingTabLine, settingsTabs } = await import('../src/pages/Settings');
 const { projectSettingsTabs } = await import('../src/pages/ProjectSettings');
 const { AutosaveInput, SAVED_MS, SettingsFrame, SettingsGroup, SettingsRow } =
   await import('../src/pages/SettingsSection');
@@ -56,6 +56,18 @@ test('a local workspace has Sharing in place of members and invite codes', () =>
   expect(keys(settingsTabs(as('owner'), true))).toEqual(['general', 'sharing', 'rules', 'agents', 'archive', 'export']);
   // Hosted, there is no Sharing tab: Members does that job.
   expect(keys(settingsTabs(as('owner'), false))).not.toContain('sharing');
+});
+
+test('a tab this workspace lacks says why, and a local one names no members or invites (principle 8, 6.6)', () => {
+  for (const key of ['members', 'codes']) {
+    const line = missingTabLine(key, as('owner'), true);
+    expect(line).toBe('This workspace is just you, so it has no such settings');
+    expect(line).not.toMatch(/member|invite/i);
+  }
+  expect(missingTabLine('connectors', as('owner'), false)).toMatch(/desktop app/);
+  expect(missingTabLine('archive', as('member'), false)).toBe('Only an admin of this workspace can open these settings');
+  expect(missingTabLine('sharing', as('owner'), false)).toMatch(/^Sharing is for a workspace on one computer/);
+  expect(missingTabLine('nowhere', as('owner'), true)).toBe('This page does not exist');
 });
 
 test('a member sees no admin tabs', () => {

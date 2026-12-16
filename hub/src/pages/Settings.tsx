@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { Navigate, useNavigate, useParams } from 'react-router';
+import { useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
 import {
   Cloud,
@@ -114,6 +114,21 @@ export function settingsTabs(w: Workspace, local: boolean, connectors = false): 
     .map(({ key, label }) => ({ key, label }));
 }
 
+/** Tabs only an admin opens. */
+const ADMIN_TABS = new Set(['codes', 'agents', 'archive', 'connectors']);
+
+/**
+ * Why a Settings address shows no tab here (spec principle 8 and 3.18): a tab this workspace does not have, one this
+ * person may not open, or no tab at all. A local workspace is one person, so its line never names members or invites.
+ */
+export function missingTabLine(key: string, w: Workspace, local: boolean): string {
+  if (local && (key === 'members' || key === 'codes')) return 'This workspace is just you, so it has no such settings';
+  if (key === 'sharing') return 'Sharing is for a workspace on one computer, and this one is not';
+  if (key === 'connectors' && isAdmin(w)) return 'Connectors run only in the KRNL OS desktop app, on this computer';
+  if (ADMIN_TABS.has(key) || key === 'connectors') return 'Only an admin of this workspace can open these settings';
+  return 'This page does not exist';
+}
+
 /**
  * Settings (spec 7): the nav and one tab, centred. On a phone `/settings` is the nav as a page and each tab its own
  * page with a back arrow.
@@ -128,10 +143,12 @@ export function Settings() {
   const connectorsState = useConnectorsStatus();
   const tabs = settingsTabs(w, local, !!connectorsState.status);
   const key = tab ?? 'general';
-  const current = tabs.find((t) => t.key === key);
+  // Connectors are asked of the core as the page opens: until it answers, its address waits rather than saying no.
+  const asking = key === 'connectors' && isAdmin(w) && connectorsState.status === undefined;
+  const current = tabs.find((t) => t.key === key) ?? (asking ? { key, label: 'Connectors' } : undefined);
   const hrefOf = (k: string) => (k === 'general' && !phone ? base : `${base}/${k}`);
-  // An old address, or a tab this person may not open: General, as before.
-  if (!current) return <Navigate to={base} replace />;
+  // A tab this workspace does not have, or this person may not open: say so, never a silent jump to General.
+  if (!current) return <TabNotFound line={missingTabLine(key, w, local)} base={base} />;
   if (phone && !tab)
     return (
       <>
@@ -167,6 +184,18 @@ export function Settings() {
       </SettingsFrame>
       {!local && <InviteDialog open={dialog === 'invite'} onOpenChange={(o) => setDialog(o ? 'invite' : null)} />}
       {dialog === 'device' && <ConnectDevice onClose={() => setDialog(null)} />}
+    </>
+  );
+}
+
+/** Not found inside Settings (spec 3.18): the trail, one line saying why, and the way back to Settings. */
+function TabNotFound({ line, base }: { line: string; base: string }) {
+  return (
+    <>
+      <PageHeader trail={[{ label: 'Settings', href: base }, { label: 'Not found' }]} />
+      <div data-slot="not-found" className="relative flex-1">
+        <Empty line={line} action={{ label: 'Go to Settings', href: base }} />
+      </div>
     </>
   );
 }
