@@ -180,7 +180,7 @@ describe('the sidebar switcher', () => {
     await click(trigger);
     const items = [...document.querySelectorAll<HTMLElement>('[data-home]')];
     expect(items.map((i) => i.textContent)).toEqual([
-      expect.stringMatching(/^This (Mac|computer)/),
+      expect.stringMatching(/^(Connected)?This (Mac|computer)$/),
       expect.stringContaining('Work VPS'),
       expect.stringContaining('KRNL Cloud'),
       expect.stringContaining('Berlin'),
@@ -752,8 +752,8 @@ describe("a local workspace's Sharing tab", () => {
     // No address form while KRNL Cloud is chosen: a server added there would be labelled KRNL Cloud.
     expect(document.getElementById('home-url')).toBeNull();
     expect(byText('Add home', 'button')).toBeUndefined();
-    await click(document.getElementById('home-host')!);
-    await click(byText('VPS (self-hosted)', '[role="option"]')!);
+    await click(document.getElementById('home-host'));
+    await click(byText('VPS (self-hosted)', '[role="option"]'));
     expect(document.querySelector('[data-testid="cloud-closed"]')).toBeNull();
     await type(document.getElementById('home-name'), 'Office');
     await type(document.getElementById('home-url'), 'https://office.example.com');

@@ -107,7 +107,7 @@ test('nobody signed in is asked to accept the Terms while the switch is off, and
   expect(await show('/no-such-page')).toBe('Accept the Terms');
 });
 
-test('the desktop app never asks its one local user to accept the Terms: they are the hosted service's', async () => {
+test("the desktop app never asks its one local user to accept the Terms: they are the hosted service's", async () => {
   auth.signedIn = true;
   legal.live = true;
   const local = await show('/no-such-page', 'local');

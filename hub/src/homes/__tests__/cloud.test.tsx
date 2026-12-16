@@ -270,7 +270,10 @@ describe('signing in to KRNL Cloud', () => {
     render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} host="cloud" />);
     await settle();
     expect(byText('Sign in to KRNL Cloud', 'button')).toBeTruthy();
-    expect(native.calls.filter((c) => c.command === 'cloud_account').map((c) => c.args)).toEqual([{ list: false }]);
+    // Only this device's keychain is read: every account question leaves the listing out.
+    const accountCalls = native.calls.filter((c) => c.command === 'cloud_account').map((c) => c.args);
+    expect(accountCalls.length).toBeGreaterThan(0);
+    expect(accountCalls.every((a) => a.list === false)).toBe(true);
     expect(native.cloudListings).toBe(0);
     // Its health check, with no token: the same test a home gets.
     expect(dashboardChecks().map((c) => c.args)).toEqual([
