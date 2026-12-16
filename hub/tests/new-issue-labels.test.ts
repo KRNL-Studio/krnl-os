@@ -24,6 +24,8 @@ vi.mock('../src/backend/react', () => ({
   useConvex: () => ({ refresh: vi.fn() }),
 }));
 vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
+const screen = vi.hoisted(() => ({ mobile: false }));
+vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => screen.mobile }));
 
 const { NewIssueDialog } = await import('../src/issues/NewIssue');
 
@@ -62,6 +64,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  screen.mobile = false;
   await act(() => root.unmount());
   host.remove();
   document.body.innerHTML = '';
@@ -163,4 +166,79 @@ test('past two labels the chip shows a count, so it keeps near one width; its na
   await addLabel('launch');
   expect(labelsChip().textContent).toBe('docs, urgent +1');
   expect(labelsChip().getAttribute('aria-label')).toBe('Labels: docs, urgent, launch. Change labels');
+});
+
+test('at ten labels the field gives way to a line that says what is full', async () => {
+  for (let i = 1; i <= 10; i++) await addLabel(`l${i}`);
+  expect(labelField()).toBeNull();
+  expect(document.body.textContent).toContain('10 labels at most');
+});
+
+test("an issue's page adds labels with the same control, a small Add label that keeps its size on a phone", async () => {
+  const { LabelsChip } = await import('../src/issues/LabelsChip');
+  const onLabels = vi.fn();
+  const { useState } = await import('react');
+  function Page() {
+    const [typed, setTyped] = useState('');
+    return createElement(LabelsChip, { look: 'add', labels: ['bug'], label: typed, onLabel: setTyped, onLabels });
+  }
+  await act(async () => root.render(createElement(Page)));
+  // Named by the words it shows, so "Add label" said to voice control finds it (WCAG 2.5.3).
+  const add = [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === 'Add label')!;
+  expect(add).toBeTruthy();
+  expect(add.hasAttribute('aria-label')).toBe(false);
+  // A property value's 28 px trigger, as Status and Priority beside it.
+  expect(add.className).toContain('h-7');
+  // A button, not a bare field, so a phone's 16 px field rule never makes it grow.
+  expect(document.querySelector('input')).toBeNull();
+  await act(async () => add.click());
+  await type(labelField(), 'ui');
+  await enter(labelField());
+  expect(onLabels).toHaveBeenCalledWith(['bug', 'ui']);
+  // The page uses it in place of its own field.
+  const { readFileSync } = await import('node:fs');
+  const page = readFileSync(`${process.cwd()}/src/issues/IssueDetail.tsx`, 'utf8');
+  expect(page).toContain('<LabelsChip');
+  expect(page).not.toContain('placeholder="Add label"');
+});
+
+test('on a phone the chips have a 32 px face that reaches 44 px, and the heading clears the close', async () => {
+  const classes = (sel: string) => document.querySelector(sel)!.className.split(/\s+/);
+  // On a computer: the 24 px chips, close together, and the heading's usual room.
+  expect(classes('[data-slot=issue-chips]')).toContain('gap-1.5');
+  expect(classes('[data-slot=issue-chips]')).not.toContain('[&>button]:h-8');
+  expect(classes('[data-slot=dialog-header]')).toEqual(expect.arrayContaining(['pt-5', 'pr-12']));
+  screen.mobile = true;
+  await act(() =>
+    root.render(
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(
+          WorkspaceContext,
+          { value: workspace },
+          createElement(NewIssueDialog, { projectId: 'p1' as Id<'projects'>, open: true, onOpenChange: () => {} }),
+        ),
+      ),
+    ),
+  );
+  // Every chip is a direct button of the row, so the row's phone rules reach all six.
+  const row = document.querySelector('[data-slot=issue-chips]')!;
+  expect([...row.children].map((c) => c.tagName)).toEqual(Array(6).fill('BUTTON'));
+  expect(classes('[data-slot=issue-chips]')).toEqual(
+    expect.arrayContaining([
+      'gap-x-2',
+      'gap-y-3',
+      '[&>button]:h-8',
+      '[&>button]:min-h-0',
+      '[&>button]:after:absolute',
+      '[&>button]:after:-inset-y-1.5',
+    ]),
+  );
+  // 13 px down, on the close's line; 52 px of room on the right, over the sheet's 36 px.
+  expect(classes('[data-slot=dialog-header]')).toEqual(expect.arrayContaining(['pt-3.25', 'pr-13!']));
+  // The phone rules live with the dialog, not in mobile.css, which other screens share.
+  const { readFileSync } = await import('node:fs');
+  const css = readFileSync(`${process.cwd()}/src/mobile.css`, 'utf8');
+  expect(css).not.toMatch(/issue-chips|new-issue-header|issue-draft-offer/);
 });
