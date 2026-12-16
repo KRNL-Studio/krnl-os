@@ -3,7 +3,7 @@
 //! real GitHub account is used. The same work sent through the webhook on a hosted core must leave the same
 //! rows behind.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use krnl_core::Table;
@@ -632,7 +632,7 @@ fn no_answer_backs_off_and_the_background_pauses() {
     }
     assert_eq!(gaps, [2.0, 4.0, 4.0, 4.0], "a quiet repository is asked less often");
 
-    // In the background for long, it stops; back in front, everything is due at once.
+    // In the background for long, it waits half an hour from its last check; back in front, everything is due at once.
     let p = &f.device().poll;
     p.focus("main", false, at);
     f.asked();
@@ -865,7 +865,7 @@ fn the_app_is_in_the_background_only_when_no_window_has_focus() {
     f.asked();
     f.sweep(t0 + 20.0 * MINUTES);
     assert!(!f.asked().is_empty(), "polling stopped with a window in front");
-    // The last window goes to the background: then it stops.
+    // The last window goes to the background: then it slows down, and checked a minute ago, it waits.
     p.focus("settings", false, t0 + 21.0 * MINUTES);
     f.sweep(t0 + 40.0 * MINUTES);
     assert!(f.asked().is_empty());
@@ -892,15 +892,53 @@ fn in_the_background_it_checks_every_half_hour_and_catches_up_when_a_window_is_b
     let next = f.sweep(t0 + 35.0 * MINUTES);
     assert!(!f.asked().is_empty(), "the background check did not run");
     assert_eq!(next, t0 + 65.0 * MINUTES);
-    f.sweep(t0 + 40.0 * MINUTES);
+    f.sweep(t0 + 36.0 * MINUTES);
     assert!(f.asked().is_empty());
-    assert_eq!(p.status(&f.ctx(), &f.project, t0 + 40.0 * MINUTES).unwrap()["pause"]["reason"], "background");
-    // A window back in front: everything is due at once, and the usual pace is back.
-    p.focus("main-1", true, t0 + 41.0 * MINUTES);
-    let next = f.sweep(t0 + 41.0 * MINUTES);
+    assert_eq!(p.status(&f.ctx(), &f.project, t0 + 36.0 * MINUTES).unwrap()["pause"]["reason"], "background");
+    // A window back in front: everything is due at once, even what was read a minute ago (it would not be due
+    // for two more minutes), and the usual pace is back.
+    p.focus("main-1", true, t0 + 36.5 * MINUTES);
+    let next = f.sweep(t0 + 36.5 * MINUTES);
     assert!(!f.asked().is_empty(), "it did not catch up");
-    assert!(next < t0 + 41.0 * MINUTES + BACKGROUND_EVERY, "{}", (next - t0) / MINUTES);
-    assert!(p.status(&f.ctx(), &f.project, t0 + 41.0 * MINUTES).unwrap()["pause"].is_null());
+    assert!(next < t0 + 36.5 * MINUTES + BACKGROUND_EVERY, "{}", (next - t0) / MINUTES);
+    assert!(p.status(&f.ctx(), &f.project, t0 + 36.5 * MINUTES).unwrap()["pause"].is_null());
+}
+
+#[test]
+fn in_the_background_each_check_reads_those_waiting_longest_so_none_is_left_out() {
+    let f = Fixture::desktop("background-fair");
+    let p = &f.device().poll;
+    let t0 = now_ms();
+    // Two more unconnected repositories than one check reads for strays.
+    f.hub().others = (0..STRAYS + 2)
+        .map(|n| {
+            json!({ "id": 700 + n, "full_name": format!("solo/s{n}"), "default_branch": "main", "private": false,
+                    "owner": { "id": OWNER, "login": "solo", "type": "User" } })
+        })
+        .collect();
+    p.focus("main-0", false, t0 - 20.0 * MINUTES);
+    let read = |f: &Fixture| -> HashSet<String> {
+        f.asked()
+            .into_iter()
+            .filter_map(|(path, _)| {
+                path.strip_prefix("/repos/solo/s").map(|rest| rest.split('/').next().unwrap().into())
+            })
+            .collect()
+    };
+    f.sweep(t0);
+    assert_eq!(read(&f).len(), STRAYS);
+    // Half an hour on, every one is due again. The two not read yet come first, whatever the list's order.
+    f.sweep(t0 + BACKGROUND_EVERY);
+    let second = read(&f);
+    assert_eq!(second.len(), STRAYS);
+    assert!(second.contains(&STRAYS.to_string()) && second.contains(&(STRAYS + 1).to_string()), "{second:?}");
+}
+
+#[test]
+fn of_those_due_the_ones_waiting_longest_go_first() {
+    let due = [(Some(5.0), "five"), (None, "new"), (Some(1.0), "one"), (Some(5.0), "five again"), (None, "new too")];
+    assert_eq!(longest_waiting(due.into_iter(), 4), ["new", "new too", "one", "five"]);
+    assert!(longest_waiting(std::iter::empty::<(Option<f64>, u8)>(), 3).is_empty());
 }
 
 #[test]

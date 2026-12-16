@@ -13,7 +13,9 @@
 //! It is polite: every list is asked for with the ETag GitHub last gave (a 304 costs no rate limit), a quiet
 //! repository is asked less often, a rate limit or `Retry-After` pauses it, GitHub not answering backs it
 //! off, and once no window has been in front for a while it slows to one check every half hour, never stopping,
-//! so nothing piles up past what a check reads, and catches up at once when a window is back.
+//! and catches up at once when a window is back. Each check reads the repositories that have waited longest
+//! first, so every one comes round however many there are. One check of a repository reads up to 150 pull
+//! requests, 100 commits and 30 releases, so only a half hour busier than that loses its oldest changes.
 //!
 //! What it remembers between polls (ETags, the pull requests and releases it has seen, the default
 //! branch's head) is kept per repository in the store's `meta` table, which never leaves this device.
@@ -334,6 +336,16 @@ fn targets(ctx: &ActionCtx) -> AppResult<Vec<Target>> {
     })
 }
 
+/// At most `most` of `due`, those that have waited longest first: one never read before any other, then the
+/// earliest due, and the list's own order between equals. A sweep that took them in list order would read the
+/// same first ones each time while in the background, where every one is due at each sweep, and never the rest.
+fn longest_waiting<T>(due: impl Iterator<Item = (Option<f64>, T)>, most: usize) -> Vec<T> {
+    let mut due: Vec<(Option<f64>, T)> = due.collect();
+    // A stable sort: equals keep the list's order.
+    due.sort_by(|(a, _), (b, _)| a.unwrap_or(f64::NEG_INFINITY).total_cmp(&b.unwrap_or(f64::NEG_INFINITY)));
+    due.into_iter().take(most).map(|(_, t)| t).collect()
+}
+
 /// One pass over the repositories that are due. Answers when the next pass is due.
 pub(crate) fn sweep(app: &App, now: f64) -> f64 {
     let Some(device) = app.github_device.as_ref() else { return now + 60.0 * MINUTE };
@@ -345,7 +357,7 @@ pub(crate) fn sweep(app: &App, now: f64) -> f64 {
             Some(_) => rt.paused = None,
             None => {}
         }
-        // Nobody is looking: a check every half hour keeps what GitHub has from piling up past what one reads.
+        // Nobody is looking: a check every half hour, so what GitHub has never piles up for long.
         if let Some(at) = rt.swept_at.filter(|&at| rt.background(now) && now - at < BACKGROUND_EVERY) {
             return at + BACKGROUND_EVERY;
         }
@@ -366,7 +378,8 @@ pub(crate) fn sweep(app: &App, now: f64) -> f64 {
     }
     let due: Vec<&Target> = {
         let rt = poll.runtime();
-        connected.iter().filter(|t| rt.next.get(&t.key).is_none_or(|&at| at <= now)).take(PER_SWEEP).collect()
+        let due = connected.iter().map(|t| (rt.next.get(&t.key).copied(), t));
+        longest_waiting(due.filter(|(at, _)| at.is_none_or(|at| at <= now)), PER_SWEEP)
     };
     let mut stopped = false;
     for t in due {
@@ -507,7 +520,7 @@ fn strays(ctx: &ActionCtx, device: &Device, connected: &[Target], now: f64) {
             sources.push(t);
         }
     }
-    let mut asked = 0;
+    let mut due: Vec<(Option<f64>, Target)> = Vec::new();
     for source in sources {
         let id = source.installation as i64;
         let listed = poll.runtime().reaches.get(&id).filter(|(at, _)| now - at < STRAY_LIST_EVERY).cloned();
@@ -544,29 +557,31 @@ fn strays(ctx: &ActionCtx, device: &Device, connected: &[Target], now: f64) {
             if connected_keys.contains(key.as_str()) || !safe_name(&r.full_name) {
                 continue;
             }
-            let due_key = format!("stray:{key}");
-            if poll.runtime().next.get(&due_key).is_some_and(|&at| at > now) {
+            let at = poll.runtime().next.get(&format!("stray:{key}")).copied();
+            if at.is_some_and(|at| at > now) {
                 continue;
             }
-            if asked >= STRAYS {
-                return;
-            }
-            asked += 1;
-            let t = Target {
-                key: key.clone(),
-                installation: source.installation,
-                repo_id: r.id,
-                full_name: r.full_name.clone(),
-                default_branch: r.default_branch.clone(),
-                private: r.private,
-                projects: source.projects.clone(),
-                connected_at: now,
-                stray: true,
-            };
-            let (result, limits) = poll_repo(ctx, device, &t, now);
-            if !record(poll, &format!("stray:{key}"), &due_key, result, limits, now) {
-                return;
-            }
+            due.push((
+                at,
+                Target {
+                    key,
+                    installation: source.installation,
+                    repo_id: r.id,
+                    full_name: r.full_name.clone(),
+                    default_branch: r.default_branch.clone(),
+                    private: r.private,
+                    projects: source.projects.clone(),
+                    connected_at: now,
+                    stray: true,
+                },
+            ));
+        }
+    }
+    for t in longest_waiting(due.into_iter(), STRAYS) {
+        let due_key = format!("stray:{}", t.key);
+        let (result, limits) = poll_repo(ctx, device, &t, now);
+        if !record(poll, &due_key, &due_key, result, limits, now) {
+            return;
         }
     }
 }
