@@ -30,11 +30,14 @@ import {
   type IssueDraft,
   type KeptDraft,
   type Taken,
+  CHANGED_ELSEWHERE,
+  FORGOTTEN,
   MOVED,
   MOVED_AWAY,
   NOT_RESTORED,
   OPEN_ELSEWHERE,
   PERHAPS_MADE,
+  SIGNED_OUT,
   NOT_KEPT,
   discardDraft,
   draftPrefix,
@@ -47,6 +50,7 @@ import {
   putBack,
   removeDraft,
   saveDraft,
+  signedOutSinceLoad,
   stillSending,
   takeDraft,
 } from './newIssueDraft';
@@ -116,6 +120,11 @@ export function NewIssueDialog({
   const [dismissed, setDismissed] = useState(false);
   // Storage refused the last save: what is typed here is not kept on this device.
   const [unkept, setUnkept] = useState(false);
+  // Someone signed out on purpose in another tab: nothing more is kept, and the dialog says why.
+  const [signedOut, setSignedOut] = useState(false);
+  // A Restore or Discard waiting on its lock: a second tap meanwhile is ignored, or it would find the draft gone and
+  // say it is open in another tab.
+  const pending = useRef(false);
   const [scan, setScan] = useState(0);
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -209,7 +218,12 @@ export function NewIssueDialog({
   useEffect(() => {
     if (!open || !prefix) return;
     const onStorage = (e: StorageEvent) => {
-      if (!e.key?.startsWith(prefix) || (e.storageArea && e.storageArea !== window.localStorage)) return;
+      if (e.storageArea && e.storageArea !== window.localStorage) return;
+      if (e.key === FORGOTTEN) {
+        setSignedOut(signedOutSinceLoad());
+        return;
+      }
+      if (!e.key?.startsWith(prefix)) return;
       const id = e.key.slice(prefix.length);
       if (id === draftId) {
         if (e.newValue === MOVED) letGo();
@@ -246,6 +260,11 @@ export function NewIssueDialog({
   // even when the news of it has not come yet.
   useEffect(() => {
     if (!open || !touched || !prefix || busy) return;
+    // Signed out on purpose in another tab, which forgot every draft: none is written back (the coordinator's ruling).
+    if (signedOutSinceLoad()) {
+      setSignedOut(true);
+      return;
+    }
     if (movedAway(prefix, draftId)) {
       letGo();
       return;
@@ -280,7 +299,11 @@ export function NewIssueDialog({
   const fit = (d: IssueDraft): IssueDraft => {
     // Back into its own project when it may still be filed there; otherwise here, without the folder and parent of a
     // project it can no longer reach.
-    const there = w?.projects.find((p) => p.project._id === d.projectId && atLeast(p.perms.issues, 'edit'));
+    // An archived project is no place to file it: the issue would land out of sight.
+    const there = w?.projects.find(
+      (p) =>
+        p.project._id === d.projectId && p.project.status !== 'archived' && atLeast(p.perms.issues, 'edit'),
+    );
     // A folder since deleted or hidden is dropped too: the issue would be refused. Someone who has since left is
     // dropped once the people are known (above).
     const folderThere = w?.folders.some((f) => f._id === d.folderId && f.projectId === d.projectId);
@@ -295,14 +318,17 @@ export function NewIssueDialog({
   };
 
   const restore = async (found: KeptDraft) => {
-    if (!prefix) return;
+    if (!prefix || pending.current) return;
     // Moved into this opening's entry, unless another tab has it open or restored it first (newIssueDraft.ts).
     let taken: Taken;
+    pending.current = true;
     try {
       taken = await takeDraft(prefix, found.id, draftId, fit);
     } catch {
       setBand({ kind: 'note', text: NOT_RESTORED });
       return;
+    } finally {
+      pending.current = false;
     }
     if (taken === 'elsewhere') {
       setBand({ kind: 'note', text: OPEN_ELSEWHERE });
@@ -331,12 +357,15 @@ export function NewIssueDialog({
   // Discard follows Restore's rule: not while another tab has the draft open, and not once it has moved. Undo puts back
   // what was removed, as it was then.
   const discard = async (found: KeptDraft) => {
-    if (!prefix) return;
+    if (!prefix || pending.current) return;
     let gone: IssueDraft | 'elsewhere';
+    pending.current = true;
     try {
       gone = await discardDraft(prefix, found.id);
     } catch {
       gone = 'elsewhere';
+    } finally {
+      pending.current = false;
     }
     setBand(
       gone === 'elsewhere'
@@ -347,7 +376,9 @@ export function NewIssueDialog({
   // Put back only where nothing was written since (a tab without Web Locks still writing it): never over newer typing.
   const undo = (found: KeptDraft) => {
     if (!prefix) return;
-    setBand(putBack(prefix, found.id, found.draft) ? { kind: 'offer', found } : { kind: 'note', text: OPEN_ELSEWHERE });
+    setBand(
+      putBack(prefix, found.id, found.draft) ? { kind: 'offer', found } : { kind: 'note', text: CHANGED_ELSEWHERE },
+    );
   };
 
   const titleOver = title.trim().length - TITLE_MAX;
@@ -378,7 +409,7 @@ export function NewIssueDialog({
     // While it is sent the entry is marked and held, so a close, a reopen or another tab cannot restore it and make it
     // again; a tab that goes away mid-send leaves it offered with a note (newIssueDraft.ts).
     const copy = formDraft();
-    const done = prefix ? markSending(prefix, sent, copy) : () => {};
+    const done = prefix && !signedOutSinceLoad() ? markSending(prefix, sent, copy) : () => {};
     try {
       const r = await createIssue({
         projectId: project,
@@ -575,9 +606,9 @@ export function NewIssueDialog({
             </p>
           )}
           {/* Said as it happens: the typing is still here, but a reload or a closed tab would lose it. */}
-          {unkept && (
+          {(unkept || signedOut) && (
             <p role="status" data-slot="issue-draft-unkept" className="px-5 pb-3 text-xs text-muted-foreground">
-              {NOT_KEPT}
+              {signedOut ? SIGNED_OUT : NOT_KEPT}
             </p>
           )}
           {who?.kind === 'agent' && (

@@ -19,6 +19,10 @@ import {
   MOVED_AWAY,
   NOT_RESTORED,
   OPEN_ELSEWHERE,
+  CHANGED_ELSEWHERE,
+  FORGOTTEN,
+  SIGNED_OUT,
+  signedOutSinceLoad,
   PERHAPS_MADE,
   NOT_KEPT,
   discardDraft,
@@ -102,6 +106,7 @@ const workspaceOf = (workspaceId: string, memberId: string) =>
     projects: [
       { project: { _id: 'p1', name: 'Launch', color: '#4f46e5' }, perms: FULL },
       { project: { _id: 'p2', name: 'Ops', color: '#4f46e5' }, perms: FULL },
+      { project: { _id: 'p5', name: 'Old plans', color: '#4f46e5', status: 'archived' }, perms: FULL },
     ],
     channels: [],
     folders: [{ _id: 'f1', projectId: 'p1', name: 'Venues', order: 0 }],
@@ -221,7 +226,7 @@ const offers = () => [...document.querySelectorAll('[data-slot=issue-draft-offer
 const button = (name: string) =>
   [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === name);
 const kept = () =>
-  Object.keys(localStorage).filter((k) => k.includes('issueDraft') && localStorage.getItem(k) !== MOVED);
+  Object.keys(localStorage).filter((k) => k.includes('issueDraft.') && localStorage.getItem(k) !== MOVED);
 const createButton = () =>
   [...document.querySelectorAll<HTMLButtonElement>('button[type=submit]')].find((b) =>
     b.textContent?.startsWith('Create issue'),
@@ -500,6 +505,72 @@ describe('in the dialog', () => {
     expect(sent.folderId).toBeUndefined();
     expect(sent.parentId).toBeUndefined();
     expect(sent.assigneeId).toBeUndefined();
+  });
+
+  test('a draft from a project archived since goes into the project the dialog was opened in', async () => {
+    localStorage.setItem(
+      `${draftPrefix('local', 'w1', 'm1')}old`,
+      JSON.stringify(draft({ projectId: 'p5', parent: { _id: 'i8', key: 'OLD-8' } })),
+    );
+    await show();
+    await press('Restore');
+    expect(document.querySelector('[data-slot=dialog-title]')?.textContent).toBe('New issue');
+    await createIt();
+    expect(backend.create.mock.calls[0][0]).toMatchObject({ projectId: 'p1', title: 'Book the venue' });
+    expect(backend.create.mock.calls[0][0].parentId).toBeUndefined();
+  });
+
+  test('a double tap on Discard discards once and offers Undo, never "open in another tab"', async () => {
+    const prefix = draftPrefix('local', 'w1', 'm1');
+    saveDraft(prefix, 'x', draft({ title: 'Tapped twice' }));
+    await show();
+    const discard = button('Discard')!;
+    // Both taps land before the first has its lock.
+    await act(async () => {
+      discard.click();
+      discard.click();
+    });
+    await act(async () => {});
+    expect(offer()?.textContent).toContain('Draft discarded');
+    expect(button('Undo')).toBeTruthy();
+    await press('Undo');
+    expect(offer()?.textContent).toContain('Tapped twice');
+  });
+
+  test('a double tap on Restore restores once', async () => {
+    const prefix = draftPrefix('local', 'w1', 'm1');
+    saveDraft(prefix, 'x', draft({ title: 'Restored once' }));
+    await show();
+    const restore = button('Restore')!;
+    await act(async () => {
+      restore.click();
+      restore.click();
+    });
+    await act(async () => {});
+    expect(titleField().value).toBe('Restored once');
+    expect(document.body.textContent).not.toContain(OPEN_ELSEWHERE);
+  });
+
+  test('after a deliberate sign-out in another tab, New issue open here writes nothing back, and says why', async () => {
+    await show();
+    await type(titleField(), 'Typed before the sign-out');
+    expect(kept()).toHaveLength(1);
+    // Another tab signs out: every draft goes, and the time is marked after this page was loaded.
+    forgetIssueDrafts(localStorage, performance.timeOrigin + 1);
+    await storageEvent(FORGOTTEN, String(performance.timeOrigin + 1));
+    expect(document.querySelector('[data-slot=issue-draft-unkept]')?.textContent).toBe(SIGNED_OUT);
+    await type(titleField(), 'Typed after the sign-out');
+    expect(kept()).toHaveLength(0);
+    expect(titleField().value).toBe('Typed after the sign-out');
+  });
+
+  test('a page loaded after a sign-out keeps its drafts as before', async () => {
+    forgetIssueDrafts(localStorage, performance.timeOrigin - 1);
+    expect(signedOutSinceLoad()).toBe(false);
+    await show();
+    await type(titleField(), 'Signed in again since');
+    expect(kept()).toHaveLength(1);
+    expect(document.body.textContent).not.toContain(SIGNED_OUT);
   });
 
   test('a parent deleted since the draft was kept is dropped, in the heading and the create call', async () => {
@@ -882,7 +953,7 @@ describe('in the dialog', () => {
     // A tab without Web Locks, still writing it, saves it again.
     saveDraft(prefix, 'x', draft({ title: 'Newer typing next door' }));
     await press('Undo');
-    expect(offer()?.textContent).toBe(OPEN_ELSEWHERE);
+    expect(offer()?.textContent).toBe(CHANGED_ELSEWHERE);
     expect(localStorage.getItem(`${prefix}x`)).toContain('Newer typing next door');
   });
 
@@ -1195,8 +1266,14 @@ describe('the store', () => {
     saveDraft(draftPrefix('h2', 'w1', 'm1'), 'b', draft());
     localStorage.setItem('atlas.issues.view', 'board');
     localStorage.setItem('krnl.home.h2:atlas.docDraft.d1', 'kept');
-    forgetIssueDrafts();
-    expect(Object.keys(localStorage).sort()).toEqual(['atlas.issues.view', 'krnl.home.h2:atlas.docDraft.d1']);
+    forgetIssueDrafts(localStorage, 1234);
+    expect(Object.keys(localStorage).sort()).toEqual([
+      'atlas.issueDraftsForgotten',
+      'atlas.issues.view',
+      'krnl.home.h2:atlas.docDraft.d1',
+    ]);
+    // Only the time of it is left behind.
+    expect(localStorage.getItem('atlas.issueDraftsForgotten')).toBe('1234');
   });
 
   test('without Web Locks nothing is held and every draft is offered', async () => {

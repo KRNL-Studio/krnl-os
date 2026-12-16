@@ -63,10 +63,12 @@ export const DRAFTS_KEPT = 10;
 export const MOVED = '{"moved":true}';
 
 /** What the dialog says when a draft is in another tab already, was taken from it by another, or cannot be kept. */
-export const OPEN_ELSEWHERE = 'This draft is open in another tab';
-export const MOVED_AWAY = 'This draft moved to another tab';
-export const NOT_RESTORED = 'This draft could not be restored';
-export const PERHAPS_MADE = 'may already be created';
+export const OPEN_ELSEWHERE = 'This draft is open in another tab. Finish it there.';
+export const CHANGED_ELSEWHERE = 'This draft changed in another tab. Open it there.';
+export const MOVED_AWAY = 'This draft moved to another tab. Finish it there.';
+export const NOT_RESTORED = 'This draft could not be restored. Try again, or start a new one.';
+export const PERHAPS_MADE = 'perhaps already created. Check the list first';
+export const SIGNED_OUT = 'You signed out in another tab, so this draft is no longer saved.';
 /** Said when this browser refuses to store the draft, its storage full or blocked: a reload would lose what is typed. */
 export const NOT_KEPT = 'This browser is not saving this draft. Create the issue before you leave or reload.';
 
@@ -357,8 +359,14 @@ export function putBack(prefix: string, id: string, draft: IssueDraft, storage =
   return saveDraft(prefix, id, draft, storage);
 }
 
-/** Every issue draft kept in this browser, for every home, workspace and person: what signing out forgets. */
-export function forgetIssueDrafts(storage = store()) {
+/** When drafts were last forgotten by a deliberate sign-out, in any tab. It holds a time and nothing typed. */
+export const FORGOTTEN = 'atlas.issueDraftsForgotten';
+
+/**
+ * Every issue draft kept in this browser, for every home, workspace and person: what signing out forgets. It leaves
+ * the time it did so at FORGOTTEN, so a tab loaded before it, with New issue still open, keeps nothing more.
+ */
+export function forgetIssueDrafts(storage = store(), at = Date.now()) {
   if (!storage) return;
   try {
     const keys: string[] = [];
@@ -368,8 +376,18 @@ export function forgetIssueDrafts(storage = store()) {
       if (k && (k.startsWith(PREFIX) || (k.startsWith('krnl.home.') && k.includes(`:${PREFIX}`)))) keys.push(k);
     }
     for (const k of keys) storage.removeItem(k);
+    storage.setItem(FORGOTTEN, String(at));
   } catch {
     // Storage blocked: nothing kept.
+  }
+}
+
+/** Whether someone signed out on purpose, in this browser, after this page was loaded: then it keeps no draft. */
+export function signedOutSinceLoad(storage = store(), loaded = performance.timeOrigin) {
+  try {
+    return Number(storage?.getItem(FORGOTTEN) ?? 0) > loaded;
+  } catch {
+    return false;
   }
 }
 

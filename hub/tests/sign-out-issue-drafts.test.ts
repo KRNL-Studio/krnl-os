@@ -34,7 +34,8 @@ test('signing out removes every kept issue draft and leaves the rest', async () 
   await act(async () => root.render(createElement(AuthProvider, null, createElement(Probe))));
   await act(async () => auth!.signOut());
 
-  expect(Object.keys(localStorage)).toEqual(['atlas.issues.view']);
+  // What is left: the view setting, and the time of the sign-out, which holds nothing typed.
+  expect(Object.keys(localStorage).sort()).toEqual(['atlas.issueDraftsForgotten', 'atlas.issues.view']);
   expect(assign).toHaveBeenCalledWith('/');
   await act(() => root.unmount());
 });
