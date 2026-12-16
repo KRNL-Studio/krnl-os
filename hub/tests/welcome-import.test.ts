@@ -8,11 +8,13 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { ImportReport } from '../src/export/importer';
 
+// The core: it answers attachments:limits, so it can take an import. One client, as the app has one per home: a new
+// one each render would ask again on every render.
+const client = vi.hoisted(() => ({ query: () => Promise.resolve({ maxBytes: 1, filesAtOnce: 1 }) }));
 vi.mock('../src/backend/react', () => ({
   useQuery: () => undefined,
   useMutation: () => vi.fn(),
-  // The core: it answers attachments:limits, so it can take an import.
-  useConvex: () => ({ query: () => Promise.resolve({ maxBytes: 1, filesAtOnce: 1 }) }),
+  useConvex: () => client,
 }));
 vi.mock('../src/auth', () => ({ useAuth: () => ({ getAccessToken: async () => 't', user: null }) }));
 vi.mock('../src/components/texture/TextureField', () => ({ TextureField: () => null }));
