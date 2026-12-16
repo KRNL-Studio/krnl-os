@@ -18,6 +18,11 @@
 //!   remembers the address it paired krnld with, and when the core has moved, it moves the
 //!   pairing too (`krnld rehome`) and installs the service again, so no krnld goes on sending the
 //!   key to whatever listens on the old port.
+//! - krnld reaches this core only through the core's own Unix socket, never its TCP port, which any
+//!   account may take while the app is closed (core_socket.rs). Pairing gives krnld the socket's path
+//!   (`--core-socket`); a pairing an older app made, or one whose socket moved with the data, gets it
+//!   on the next launch (`krnld pin-core`), and a login service is installed again, so the krnld it
+//!   runs is one that knows the socket.
 //! - The pairing is with one workspace of this core, and the app remembers which, so another
 //!   workspace's Agents page says where krnld runs agents rather than showing its state as its own.
 //! - What the runner is doing comes from krnld itself (`krnld homes --json`, which reads the status
@@ -118,6 +123,9 @@ pub struct LocalRunner {
     krnld: Option<PathBuf>,
     /// The login service's name (`service_for`).
     service: String,
+    /// The core's socket, which krnld reaches it through (core_socket.rs). None off Unix, or when the
+    /// app could not make it.
+    core_socket: Option<PathBuf>,
     child: Arc<(Mutex<Supervised>, Condvar)>,
 }
 
@@ -158,7 +166,7 @@ pub fn dir_args(dir: &Path) -> Vec<String> {
 }
 
 #[cfg(unix)]
-fn uid() -> u32 {
+pub(crate) fn uid() -> u32 {
     extern "C" {
         fn getuid() -> u32;
     }
@@ -167,13 +175,17 @@ fn uid() -> u32 {
 }
 
 #[cfg(not(unix))]
-fn uid() -> u32 {
+pub(crate) fn uid() -> u32 {
     0
 }
 
 impl LocalRunner {
-    pub fn new(origin: &str, db: &Path, profile: &str) -> LocalRunner {
-        LocalRunner { service: service_for(profile), ..LocalRunner::with_krnld(origin, db, find_krnld()) }
+    pub fn new(origin: &str, db: &Path, profile: &str, core_socket: Option<&Path>) -> LocalRunner {
+        LocalRunner {
+            service: service_for(profile),
+            core_socket: core_socket.map(Path::to_owned),
+            ..LocalRunner::with_krnld(origin, db, find_krnld())
+        }
     }
 
     fn with_krnld(origin: &str, db: &Path, krnld: Option<PathBuf>) -> LocalRunner {
@@ -183,6 +195,7 @@ impl LocalRunner {
             dir,
             krnld,
             service: SERVICE.to_owned(),
+            core_socket: None,
             child: Arc::new((Mutex::new(Supervised::default()), Condvar::new())),
         }
     }
@@ -275,6 +288,21 @@ impl LocalRunner {
         Ok(())
     }
 
+    /// krnld is paired with this core, but not through its socket at the path the app has now: a
+    /// pairing an older app made over TCP, or one whose socket moved with the data. It is given the
+    /// socket, and from then on never reaches this core any other way. Says whether it changed.
+    fn pin_core(&self) -> Result<bool, String> {
+        let (Some(socket), Some(home)) = (&self.core_socket, self.home()) else {
+            return Ok(false);
+        };
+        let socket = socket.to_string_lossy();
+        if home["coreSocket"].as_str() == Some(socket.as_ref()) {
+            return Ok(false);
+        }
+        self.krnld(&["pin-core", self.origin(), &socket])?;
+        Ok(true)
+    }
+
     fn service_running(&self) -> bool {
         self.krnld(&["service", "status", "--name", &self.service]).is_ok_and(|said| said.starts_with("running"))
     }
@@ -344,8 +372,15 @@ impl LocalRunner {
         }
         if paired.is_none() {
             let code = code.filter(|c| !c.trim().is_empty()).ok_or("Pairing needs a code from this KRNL OS.")?;
-            self.krnld_fed(&["pair", self.origin(), "-"], Some(code.trim()))?;
+            let socket = self.core_socket.as_ref().map(|s| s.to_string_lossy().into_owned());
+            let mut args = vec!["pair", self.origin(), "-"];
+            if let Some(socket) = &socket {
+                args.extend(["--core-socket", socket]);
+            }
+            self.krnld_fed(&args, Some(code.trim()))?;
             choice.workspace_id = workspace_id.map(String::from);
+        } else {
+            self.pin_core()?;
         }
         choice.origin = Some(self.origin().to_owned());
         self.stop_child();
@@ -404,12 +439,23 @@ impl LocalRunner {
         }
     }
 
-    /// When the app starts: follows the core to a new port, then runs krnld again if the person
-    /// had it running with the app.
+    /// When the app starts: follows the core to a new port and gives krnld the core's socket, then
+    /// runs krnld again if the person had it running with the app.
     pub fn resume(&self) {
         if self.krnld.is_some() {
             if let Err(e) = self.follow_port() {
                 tracing::warn!("could not move krnld's pairing to {}: {e}", self.origin());
+            }
+            // A service still runs the krnld it was installed with, which may not know the socket:
+            // installed again, it runs this app's.
+            match self.pin_core() {
+                Ok(true) if self.choice().enabled && self.choice().keep_running => {
+                    if let Err(e) = self.install_service() {
+                        tracing::warn!("could not install the {} service again: {e}", self.service);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("could not give krnld this core's socket: {e}"),
             }
         }
         let c = self.choice();
@@ -598,8 +644,14 @@ fn capability(origin: &str) -> CapabilityBuilder {
 
 /// Keeps the runner's state, grants its commands to the main windows on this launch's loopback
 /// origin, and runs krnld again if it ran with the app last time.
-pub fn install(app: &AppHandle, origin: &str, db: &Path, profile: &str) -> tauri::Result<()> {
-    let runner = Arc::new(LocalRunner::new(origin, db, profile));
+pub fn install(
+    app: &AppHandle,
+    origin: &str,
+    db: &Path,
+    profile: &str,
+    core_socket: Option<&Path>,
+) -> tauri::Result<()> {
+    let runner = Arc::new(LocalRunner::new(origin, db, profile, core_socket));
     runner.resume();
     app.manage(runner);
     app.add_capability(capability(origin))
