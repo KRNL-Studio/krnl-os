@@ -1,6 +1,6 @@
 import { CloudOff } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { useHomeAnswering } from '@/backend/react';
+import { useHomeAnswering } from 'convex/react';
 import { useOnline } from './OfflineBar';
 import { useLocality } from './locality';
 
