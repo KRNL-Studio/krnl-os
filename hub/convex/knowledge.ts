@@ -1162,7 +1162,7 @@ export const importCommit = internalMutation({
     if (doc && (await settleEdits(ctx, doc._id))) doc = await ctx.db.get('docs', doc._id);
     let result: { revision: number; baseVersion: number; markdown: string; blocks: unknown[] };
     if (doc) {
-      // A colliding inaccessible source responds just like a missing document: no title/id/revision leak.
+      // A source the caller cannot see fails as a page they cannot read does, with no title, id or revision.
       doc = await editable(ctx, me, doc._id);
       const explicit = a.expectedRevision !== undefined || a.baseVersion !== undefined;
       if (doc.sourceHash === a.sourceHash) {
