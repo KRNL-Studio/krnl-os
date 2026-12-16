@@ -347,9 +347,7 @@ export function NewIssueDialog({
   // Put back only where nothing was written since (a tab without Web Locks still writing it): never over newer typing.
   const undo = (found: KeptDraft) => {
     if (!prefix) return;
-    setBand(
-      putBack(prefix, found.id, found.draft) ? { kind: 'offer', found } : { kind: 'note', text: OPEN_ELSEWHERE },
-    );
+    setBand(putBack(prefix, found.id, found.draft) ? { kind: 'offer', found } : { kind: 'note', text: OPEN_ELSEWHERE });
   };
 
   const titleOver = title.trim().length - TITLE_MAX;
@@ -495,9 +493,7 @@ export function NewIssueDialog({
                     type="button"
                     size="xs"
                     variant="ghost"
-                    onClick={() =>
-                      shownBand.kind === 'offer' ? void discard(shownBand.found) : undo(shownBand.found)
-                    }
+                    onClick={() => (shownBand.kind === 'offer' ? void discard(shownBand.found) : undo(shownBand.found))}
                   >
                     {shownBand.kind === 'offer' ? 'Discard' : 'Undo'}
                   </Button>

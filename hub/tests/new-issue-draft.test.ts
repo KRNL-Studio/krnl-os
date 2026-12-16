@@ -777,9 +777,11 @@ describe('in the dialog', () => {
     expect(createButton()?.disabled).toBe(true);
     await type(titleField(), 'The next one');
     expect(createButton()?.disabled).toBe(false);
-    expect(kept().filter((k) => k !== mine).map((k) => localStorage.getItem(k))).toEqual([
-      expect.stringContaining('The next one'),
-    ]);
+    expect(
+      kept()
+        .filter((k) => k !== mine)
+        .map((k) => localStorage.getItem(k)),
+    ).toEqual([expect.stringContaining('The next one')]);
     // It is made: its entry goes, and the dialog opened since, with its own draft, stays open.
     await act(async () => made({ id: 'i1', key: 'LAU-1' }));
     expect(localStorage.getItem(mine)).toBeNull();
@@ -818,7 +820,10 @@ describe('in the dialog', () => {
 
   test('a tab that went away while Create was sending leaves the draft offered, with a note it may be made', async () => {
     const prefix = draftPrefix('local', 'w1', 'm1');
-    localStorage.setItem(`${prefix}x`, JSON.stringify({ ...draft({ title: 'Sent as the tab closed' }), sending: true }));
+    localStorage.setItem(
+      `${prefix}x`,
+      JSON.stringify({ ...draft({ title: 'Sent as the tab closed' }), sending: true }),
+    );
     await show();
     expect(offer()?.textContent).toContain(`Unsaved issue, ${PERHAPS_MADE}: Sent as the tab closed`);
     await press('Restore');
