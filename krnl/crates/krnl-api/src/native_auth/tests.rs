@@ -413,6 +413,14 @@ async fn timed_out_or_stale_callback_cannot_publish_and_the_slot_is_released() {
     assert!(challenge.is_cancelled());
     assert!(reply.send(Ok(Authenticated::now())).is_err());
     assert_reauth(guard(&app));
+    assert!(!app.native_auth.state.lock().unwrap().pending);
+    assert_eq!(rows(&app), before);
+    // A stale answer is refused too. It is checked with the usual time limit, so a slow run cannot time out instead.
+    let (_app_dir, mut app, _) = self::app();
+    let fake = Fake::default();
+    app.install_native_verifier(fake.clone());
+    let app = Arc::new(app);
+    let before = rows(&app);
     let old = Authenticated(Some(Moment {
         monotonic: Moment::now().unwrap().monotonic.saturating_sub(Duration::from_secs(1)),
         wall: SystemTime::now() - Duration::from_secs(1),

@@ -287,8 +287,14 @@ async fn a_run_killed_by_a_signal_reports_its_node_signal_name() {
 
 #[tokio::test]
 async fn a_long_stdin_prompt_arrives_whole_in_a_private_file_that_is_removed() {
-    let r =
-        Rig::new("cat > received; touch ready; printf received; sleep 0.4", false, Options::default(), answer).await;
+    // The run waits for the test to read its prompt file: the file goes when the run ends.
+    let r = Rig::new(
+        "cat > received; touch ready; printf received; while [ ! -e go ]; do sleep .05; done",
+        false,
+        Options::default(),
+        answer,
+    )
+    .await;
     let prompt = "a long 😀 prompt with a line break\n".repeat(600);
     assert!(prompt.len() > 8192);
     let run = r.run(&prompt);
@@ -298,6 +304,7 @@ async fn a_long_stdin_prompt_arrives_whole_in_a_private_file_that_is_removed() {
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), prompt);
     assert_eq!(std::fs::read_to_string(r.code.join("received")).unwrap(), prompt);
+    std::fs::write(r.code.join("go"), "").unwrap();
     ended(started).await;
     assert!(!file.exists());
     assert_eq!(r.reports()[0]["tail"], "received");

@@ -1363,28 +1363,34 @@ async fn hosted_sockets_are_limited_must_sign_in_soon_and_close_when_the_core_st
     use std::sync::atomic::Ordering::Relaxed;
     let (_app_dir, app) = hosted_app("sockets", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
     app.sockets.per_address.store(1, Relaxed);
-    app.sockets.auth_deadline_ms.store(300, Relaxed);
     let listener = crate::bind(0).await.unwrap();
     let (port, task) = crate::serve_on_until(app.clone(), listener, std::future::pending()).unwrap();
+    // A socket opened once the one before it has given its place back.
+    let next_socket = move || async move {
+        for _ in 0..250 {
+            if let Ok(ws) = open_socket(port).await {
+                return ws;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("a closed socket's place was never given back");
+    };
 
-    // One socket from an address; a second from the same one is refused while the first is open.
-    let mut first = open_socket(port).await.unwrap();
+    // One socket from an address; a second from the same one is refused while the first is open. The first
+    // has a minute to sign in, so it is still open however long the second takes to be refused.
+    app.sockets.auth_deadline_ms.store(60_000, Relaxed);
+    let first = open_socket(port).await.unwrap();
     let refused = open_socket(port).await.unwrap_err();
     assert!(refused.to_string().contains("503"), "{refused}");
-    // A socket that sends no realtime pass is closed at the deadline, and its place given back.
-    assert_eq!(closed_with(&mut first, Duration::from_secs(5)).await, Some(1008));
     drop(first);
+    // A socket that sends no realtime pass is closed at the deadline, and its place given back.
+    app.sockets.auth_deadline_ms.store(300, Relaxed);
+    let mut late = next_socket().await;
+    assert_eq!(closed_with(&mut late, Duration::from_secs(5)).await, Some(1008));
+    drop(late);
     // The next one, given longer, is let in once the closed one's place is back.
     app.sockets.auth_deadline_ms.store(60_000, Relaxed);
-    let mut open = None;
-    for _ in 0..50 {
-        if let Ok(ws) = open_socket(port).await {
-            open = Some(ws);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let mut open = open.expect("a closed socket's place was never given back");
+    let mut open = next_socket().await;
 
     // Stopping: the open socket is told, the server stops, and nothing is left running.
     app.begin_shutdown();

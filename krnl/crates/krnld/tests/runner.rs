@@ -100,11 +100,13 @@ struct Slow {
     open: bool,
     works: Arc<AtomicUsize>,
     ended: Arc<Mutex<Vec<String>>>,
+    /// When set, a launch waits for the test to let it go before its 300 ms start.
+    hold: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Slow {
     fn new(refuse: bool, open: bool) -> Slow {
-        Slow { refuse, open, works: Arc::default(), ended: Arc::default() }
+        Slow { refuse, open, works: Arc::default(), ended: Arc::default(), hold: None }
     }
 }
 
@@ -118,8 +120,11 @@ impl Drop for Work {
 
 impl Launcher for Slow {
     fn launch(&self, _hub: Arc<Hub>, run: Run, _claim: Claim) -> Launch {
-        let (refuse, ended) = (self.refuse, self.ended.clone());
+        let (refuse, ended, hold) = (self.refuse, self.ended.clone(), self.hold.clone());
         Box::pin(async move {
+            if let Some(hold) = hold {
+                hold.notified().await;
+            }
             tokio::time::sleep(Duration::from_millis(300)).await;
             if refuse {
                 anyhow::bail!("no room");
@@ -589,15 +594,20 @@ async fn health_says_starting_then_idle_or_the_error_honestly() {
 async fn once_waits_for_a_run_it_is_still_starting() {
     let hub = one_run_and_a_lost_report().await;
     let device = Device::new(&hub.url, 1);
-    let slow = Arc::new(Slow::new(false, true));
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let slow = Arc::new(Slow { hold: Some(hold.clone()), ..Slow::new(false, true) });
     let runner = device.runner_once(slow.clone(), true);
     let looping = tokio::spawn({
         let runner = runner.clone();
         async move { runner.run_loop().await }
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // Claimed, not started yet: it holds krnld from being replaced already.
-    assert_eq!((runner.active(), slow.works.load(Ordering::SeqCst)), (0, 1));
+    // Asked for and its launch held: it holds krnld from being replaced already, though nothing has started,
+    // and once does not end while it waits.
+    let claimed = || hub.args("run_claim").len() == 1 && slow.works.load(Ordering::SeqCst) == 1;
+    eventually("the run is claimed", claimed).await;
+    assert_eq!(runner.active(), 0);
+    assert!(!looping.is_finished());
+    hold.notify_one();
     tokio::time::timeout(Duration::from_secs(10), looping).await.unwrap().unwrap().unwrap();
     assert_eq!(*slow.ended.lock().unwrap(), ["r1"]);
     assert_eq!((runner.busy(), slow.works.load(Ordering::SeqCst)), (0, 0));
