@@ -482,14 +482,15 @@ fn import_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResu
     Ok(result)
 }
 
-/// The Markdown of an exported page's blocks. A stored page can hold what today's checks of new blocks
-/// refuse, such as a table too large to lay out as a page, since the editor never runs them. Its Markdown
-/// is then made from its blocks directly, as a revision's is, so the export still holds it whole
-/// (DECISIONS.md, 16 Dec 2026). It is a read: nothing is written either way.
+/// The Markdown of an exported page's blocks. A stored page can hold a table too large to lay out as a
+/// page, since the editor never checks a table's size. Its Markdown is then made from its blocks directly,
+/// as a revision's is, so the export still holds it whole (DECISIONS.md, 16 Dec 2026). Anything else
+/// today's checks refuse fails the export as it does today, so the archive never holds a page that
+/// would stop a restore part way. It is a read: nothing is written either way.
 fn export_markdown(blocks: &Value) -> AppResult<String> {
     match blocks_node(blocks) {
         Ok(node) => document_markdown(&node),
-        Err(AppError::App { code: "bad_request", .. }) => {
+        Err(_) if krnl_docs::document::holds_oversized_table(blocks) => {
             Ok(krnl_docs::blocknote::blocks_to_markdown(blocks.as_array().map(Vec::as_slice).unwrap_or_default()))
         }
         Err(error) => Err(error),
@@ -656,10 +657,9 @@ fn write_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResul
         }
     }
     // Restoring a revision too large to lay out says what to do instead (docs.rs `revision_refusal`).
-    let refusal = |error: AppError| match (&c.historic, &c.doc) {
-        (Some(h), Some(doc)) => {
-            super::docs::revision_refusal(|| str_of(doc, "title").to_owned(), &Value::Object(h.clone()), error)
-        }
+    let input = c.historic.as_ref().map(|_| content.clone());
+    let refusal = |error: AppError| match (&input, &c.doc) {
+        (Some(input), Some(doc)) => super::docs::revision_refusal(|| str_of(doc, "title").to_owned(), input, error),
         _ => error,
     };
     let Some(doc) = &c.doc else {

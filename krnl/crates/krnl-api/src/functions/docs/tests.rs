@@ -396,9 +396,18 @@ fn a_revision_too_wide_to_lay_out_says_what_to_do_and_writes_nothing() {
     // As the editor makes a wide table: every row as wide, with a width for each column.
     let even = json!([{ "id": "t", "type": "table", "content": { "type": "tableContent",
         "columnWidths": vec![Value::Null; 1001], "rows": vec![json!({ "cells": vec![json!("x"); 1001] }); 2] } }]);
-    // A revision kept only as Markdown, with the table as a pipe table.
-    let markdown = json!(krnl_docs::blocknote::blocks_to_markdown(even.as_array().unwrap()));
-    for (revision, field, content) in [(90, "blocks", spanned), (91, "blocks", even), (92, "markdown", markdown)] {
+    // A pipe table 1,001 columns wide, as Markdown written by hand can hold one.
+    let pipe = |columns: usize| {
+        let row = |cell: &str| format!("|{}", format!(" {cell} |").repeat(columns));
+        format!("{}\n{}\n{}\n", row("a"), row("---"), row("x"))
+    };
+    // Revisions kept only as Markdown: the table in an atlas-block fence, as an export writes it, and a
+    // pipe table.
+    let fenced = json!(krnl_docs::blocknote::blocks_to_markdown(even.as_array().unwrap()));
+    assert!(fenced.as_str().unwrap().contains("atlas-block"));
+    let revisions =
+        [(90, "blocks", spanned), (91, "blocks", even), (92, "markdown", fenced), (93, "markdown", json!(pipe(1001)))];
+    for (revision, field, content) in revisions {
         w.put(Table::DocRevisions, json!({ "docId": id, "workspaceId": w.ws, "revision": revision, field: content, "createdBy": w.me, "createdAt": now_ms() }));
         assert_error(
             w.call(&w.owner, "docs:restore", json!({ "docId": id, "revision": revision, "expectedRevision": before["revision"], "baseVersion": before["baseVersion"] })),
@@ -408,6 +417,10 @@ fn a_revision_too_wide_to_lay_out_says_what_to_do_and_writes_nothing() {
         );
         assert_eq!(read(&w, &id), before);
     }
+    // A refusal from another step keeps its own words.
+    let stale = w.call(&w.owner, "docs:restore", json!({ "docId": id, "revision": 91 }));
+    assert_error(stale, "bad_request", "Replacement requires expectedRevision or baseVersion");
+    assert_eq!(read(&w, &id), before);
 }
 
 #[test]

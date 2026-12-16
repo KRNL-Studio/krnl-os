@@ -36,9 +36,10 @@ backend and in the core. A table 1,001 columns wide as the editor makes one meet
 column widths), not the core's own. What the core does with any of them now (`holds_oversized_table` measures
 them):
 
-- The agent export (`knowledge_export`) succeeds. When a stored page's blocks do not pass today's checks, its
-  Markdown is built straight from its blocks, as a revision's is, so nothing is lost and nothing is written.
-  Today's backend fails the whole export.
+- The agent export (`knowledge_export`) succeeds. When a stored page holds such a table, its Markdown is built
+  straight from its blocks, as a revision's is, so nothing is lost and nothing is written. Today's backend
+  fails the whole export. A stored page that today's checks refuse for anything else still fails it, so an
+  archive never holds a page that would stop a restore part way.
 - Restoring a page from an archive (`knowledge_restore`) refuses with "\"<title>\" has a table with more than
   1,000 columns, 1,000 rows or 10,000 cells, so it was not restored. Split the table into smaller ones where the
   archive came from, export again and restore the new archive", before the page is made or changed.
@@ -48,7 +49,7 @@ them):
   restored ...".
 - A workspace import (`workspace_import`) names the page and imports nothing: it already runs in one write.
 - Restoring an old revision of a page, from the page's history (`docs:restore`) or as an agent (`doc_restore`),
-  says "This revision of \"<title>\" has a table with more than 1,000 columns, 1,000 rows or 10,000 cells, so it
+  when the table is what refuses it (access and a stale revision keep their own refusals), says "This revision of \"<title>\" has a table with more than 1,000 columns, 1,000 rows or 10,000 cells, so it
   cannot be restored as it is. Copy what you need from it into the page instead".
 - Writing a table wider than 1,000 grid columns as blocks gets "A table is wider than 1,000 columns, spans
   counted. Split it into narrower tables". Today's checks of each block run first and keep their messages, so a

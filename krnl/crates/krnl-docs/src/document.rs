@@ -488,12 +488,14 @@ fn oversized_table(content: Option<&Value>) -> bool {
         }
         let mut width = 0;
         for cell in row {
-            let span = |name: &str| safe_integer(cell.get("props").and_then(|p| p.get(name)));
-            if span("colspan").is_some_and(|n| n > 1000) || span("rowspan").is_some_and(|n| n > 1000) {
+            let prop = |name: &str| cell.get("props").and_then(|p| p.get(name));
+            // Any number past 1,000, whole or not (1e300, say).
+            let past = |name: &str| prop(name).and_then(Value::as_f64).is_some_and(|n| n > 1000.0);
+            if past("colspan") || past("rowspan") {
                 return true;
             }
             // A span the checks refuse (0, negative, fractional) is refused for that, not for size.
-            width += span("colspan").filter(|n| *n > 1).unwrap_or(1);
+            width += safe_integer(prop("colspan")).filter(|n| *n > 1).unwrap_or(1);
         }
         if width > MAX_TABLE_COLUMNS as i64 {
             return true;
@@ -671,6 +673,12 @@ mod tests {
                 true,
             ),
             (table(vec![json!({ "cells": [spanned(500), spanned(500)] })]), false),
+            (
+                table(vec![
+                    json!({ "cells": [{ "type": "tableCell", "content": [], "props": { "colspan": 1e300 } }] }),
+                ]),
+                true,
+            ),
             // A span the checks refuse for what it is, not for its size.
             (table(vec![json!({ "cells": [spanned(0), "x"] })]), false),
             (json!([{ "type": "paragraph", "children": even_table(2, 1001) }]), true),

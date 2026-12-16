@@ -294,12 +294,17 @@ test('restore preflight refuses a table larger than the core lays out before any
   await refused({ _id: 'md', title: 'Markdown sheet', markdown: fenced(600) });
   await refused({ _id: 'pipe', title: 'Pipe sheet', markdown: `Intro\n\n${pipe(2, 1001)}\n` });
   await refused({ _id: 'pipes', title: 'Tall pipe sheet', markdown: pipe(1001, 2) });
+  // Any span number past the limit, whole or not.
+  await refused({ _id: 'huge', title: 'Huge span', blocks: [{ id: 't', type: 'table', content: { type: 'tableContent', rows: [{ cells: [{ type: 'tableCell', content: [], props: { colspan: 1e300 } }] }] } }] });
   // A dry run checks it too, with no server.
   await refused({ _id: 'even', title: 'Even sheet', blocks: even(2, 1001) }, { dryRun: true });
   // A thousand columns, spans counted, 1,000 rows and 10,000 cells all pass.
   await restoreArchive(makeArchive([fine, { _id: 'narrow', title: 'Narrow', markdown: fenced(500) }, { _id: 'edge', title: 'Edge', blocks: even(10, 1000) },
     { _id: 'long', title: 'Long', blocks: even(1000, 10) }, { _id: 'pipe', title: 'Pipe', markdown: pipe(10, 1000) }]), call);
   expect(calls.length).toBe(10);
+  // A long line that is nearly a delimiter row is no table, and is read in one pass.
+  const odd = await restoreArchive(makeArchive([{ _id: 'odd', title: 'Odd', markdown: `| a |\n|${'-'.repeat(200000)}${' '.repeat(200000)}x` }]), call, { dryRun: true });
+  expect(odd.documents).toBe(1);
 });
 
 test('restore preflight refuses missing bytes and corruption before any mutation; dry run needs no server', async () => {

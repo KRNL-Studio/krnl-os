@@ -2192,6 +2192,22 @@ fn even_table(columns: usize) -> krnl_docs::pm::model::Node {
     krnl_docs::document::parse_document(&doc.to_string()).unwrap()
 }
 
+/// Only a table too large to lay out is let through: a stored page today's checks refuse for anything
+/// else still fails the export, as it does today, so no archive holds a page that stops a restore.
+#[test]
+fn only_a_table_too_large_to_lay_out_is_exported_past_todays_checks() {
+    let mut nested = json!([{ "type": "paragraph", "content": "deepest" }]);
+    for _ in 0..40 {
+        nested = json!([{ "type": "paragraph", "content": "level", "children": nested }]);
+    }
+    assert!(blocks_node(&nested).is_err());
+    assert!(super::export_markdown(&nested).is_err());
+    let wide = json!([{ "type": "table", "content": { "type": "tableContent", "columnWidths": vec![Value::Null; 1001],
+        "rows": vec![json!({ "cells": vec![json!("x"); 1001] }); 2] } }]);
+    assert!(blocks_node(&wide).is_err());
+    assert!(super::export_markdown(&wide).unwrap().contains("atlas-block"));
+}
+
 #[test]
 fn a_stored_table_too_wide_to_lay_out_exports_whole_and_restoring_it_writes_nothing() {
     // Wide by its spans (the core's own limit), and wide as the editor makes a table (today's checks).
@@ -2221,7 +2237,9 @@ fn stored_wide_table(name: &str, table: krnl_docs::pm::model::Node, colspan: u64
     assert_eq!(rows[1]["cells"][0]["props"]["colspan"].as_u64().unwrap_or(1), colspan, "{doc:.300}");
     let columns = |row: &Value| row["cells"].as_array().unwrap().len();
     assert!(columns(&rows[0]) as u64 * colspan > 1000 || columns(&rows[1]) as u64 * colspan > 1000);
-    assert!(!doc["markdown"].as_str().unwrap().is_empty(), "{doc:.300}");
+    // The table goes whole into an atlas-block fence.
+    let markdown = doc["markdown"].as_str().unwrap();
+    assert!(markdown.contains("atlas-block"), "{markdown:.300}");
 
     // Restoring it is refused before the page is made, so no half restored page is left behind.
     let docs = |f: &Fx| -> i64 {

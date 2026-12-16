@@ -443,10 +443,9 @@ fn write_page(w: &Write, id: &str, ws: &str, blocks: Option<&Value>, markdown: &
 /// An exported page can hold a table the core will not lay out as a page, in its blocks and in its
 /// Markdown, as the editor never checks a table's size. The import is one write, so refusing it leaves
 /// nothing behind; the refusal names the page and says what to do (DECISIONS.md, 16 Dec 2026).
-fn not_importable(title: &str, blocks: Option<&Value>, markdown: &str, error: AppError) -> AppError {
-    let oversized = blocks.is_some_and(krnl_docs::document::holds_oversized_table)
-        || super::docs_node::holds_oversized_table(&json!({ "markdown": markdown }));
-    if !oversized {
+fn not_importable(title: &str, markdown: &str, error: AppError) -> AppError {
+    // Blocks that do not read as a page give way to the Markdown (`write_page`), so its refusal is the one.
+    if !super::docs_node::refused_for_oversized_table(&json!({ "markdown": markdown }), &error) {
         return error;
     }
     let title = if title.trim().is_empty() { "Untitled" } else { title };
@@ -638,7 +637,7 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
         w.insert_fresh(t, id, created, doc)?;
         if let Some((blocks, markdown, title)) = page {
             write_page(w, id, &ws, blocks.as_ref(), &markdown)
-                .map_err(|error| not_importable(&title, blocks.as_ref(), &markdown, error))?;
+                .map_err(|error| not_importable(&title, &markdown, error))?;
         }
         *report.imported.entry(table.to_owned()).or_default() += 1;
     }

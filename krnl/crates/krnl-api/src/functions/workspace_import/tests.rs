@@ -745,10 +745,12 @@ fn a_page_with_a_table_too_wide_to_lay_out_is_named_and_nothing_comes_in() {
         "content": { "type": "tableContent", "columnWidths": [null], "rows": [{ "cells": ["first"] }, { "cells": [cell, cell] }] } }]);
     let markdown = krnl_docs::blocknote::blocks_to_markdown(spanned.as_array().unwrap());
     assert!(markdown.contains("atlas-block"), "{markdown}");
-    // As the editor makes a wide table, every row as wide: its Markdown is a pipe table.
+    // As the editor makes a wide table, every row as wide, here with its Markdown a pipe table, as Markdown
+    // written by hand can hold one.
     let even = json!([{ "id": "t", "type": "table", "props": {}, "children": [], "content": { "type": "tableContent",
         "columnWidths": vec![Value::Null; 1001], "rows": vec![json!({ "cells": vec![json!("x"); 1001] }); 2] } }]);
-    let even_markdown = krnl_docs::blocknote::blocks_to_markdown(even.as_array().unwrap());
+    let row = |cell: &str| format!("|{}", format!(" {cell} |").repeat(1001));
+    let even_markdown = format!("{}\n{}\n{}\n", row("a"), row("---"), row("x"));
     for (blocks, markdown) in [(spanned, markdown), (even, even_markdown)] {
         let ws = new_id(Table::Workspaces);
         let member = new_id(Table::Members);

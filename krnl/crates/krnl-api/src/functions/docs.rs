@@ -657,8 +657,8 @@ struct RestoreArgs {
 
 /// A revision with a table too large to lay out as a page (DECISIONS.md, 16 Dec 2026) cannot be restored
 /// as it is, and it cannot be edited to make the table smaller either. Nothing is written.
-pub(crate) fn revision_refusal(title: impl FnOnce() -> String, revision: &Value, error: AppError) -> AppError {
-    if !super::docs_node::holds_oversized_table(revision) {
+pub(crate) fn revision_refusal(title: impl FnOnce() -> String, input: &Value, error: AppError) -> AppError {
+    if !super::docs_node::refused_for_oversized_table(input, &error) {
         return error;
     }
     AppError::app(
@@ -683,11 +683,12 @@ fn restore(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
         return Err(AppError::app("not_found", "No such revision"));
     }
     let mut change = json!({ "docId": a.doc_id, "reason": format!("restore revision {}", js_number_text(a.revision)), "kind": "restore", "restoredFrom": js_number(a.revision) });
-    if truthy(snapshot.get("blocks")) {
-        change["blocks"] = snapshot["blocks"].clone();
+    let input = if truthy(snapshot.get("blocks")) {
+        json!({ "blocks": snapshot["blocks"] })
     } else {
-        change["markdown"] = snapshot["markdown"].clone();
-    }
+        json!({ "markdown": snapshot["markdown"] })
+    };
+    change.as_object_mut().unwrap().extend(input.as_object().unwrap().clone());
     if let Some(expected) = a.expected_revision {
         change["expectedRevision"] = js_number(expected);
     }
@@ -699,7 +700,7 @@ fn restore(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
             let title = ctx.query(|_, r| Ok(r.get(Table::Docs, &a.doc_id)?.map(|d| str_of(&d, "title").to_owned())));
             title.ok().flatten().unwrap_or_default()
         };
-        revision_refusal(title, &snapshot, error)
+        revision_refusal(title, &input, error)
     })
 }
 

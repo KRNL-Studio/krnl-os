@@ -44,6 +44,15 @@ pub(crate) fn holds_oversized_table(content: &Value) -> bool {
         .is_some_and(|blocks| krnl_docs::document::holds_oversized_table(&json!(blocks)))
 }
 
+/// Whether `error` is `prepare_document`'s own refusal of `input` (`{ blocks }` or `{ markdown }`) and
+/// `input` holds a table too large to lay out, so the refusal may name the page. An error from any other
+/// step (access, a stale revision, a later write) keeps its own words.
+pub(crate) fn refused_for_oversized_table(input: &Value, error: &AppError) -> bool {
+    matches!(error, AppError::App { code: "bad_request", .. })
+        && holds_oversized_table(input)
+        && prepare_document(input.clone()).err().is_some_and(|own| own.to_string() == error.to_string())
+}
+
 // TS: hub/convex/docsNode.ts:14 prepareDocument
 pub(crate) fn prepare_document(a: Value) -> AppResult<Value> {
     let a: Input = args(a)?;

@@ -277,7 +277,8 @@ export async function exportArchive(call, options = {}) {
  *  or an archive can hold one. */
 const TABLE_LIMIT = 1000, TABLE_CELLS = 10000;
 function largeTable(blocks) {
-  const span = (cell, name) => { const n = cell && typeof cell === 'object' ? cell.props?.[name] : undefined; return Number.isSafeInteger(n) ? n : undefined; };
+  const prop = (cell, name) => (cell && typeof cell === 'object' ? cell.props?.[name] : undefined);
+  const span = (cell, name) => { const n = prop(cell, name); return Number.isSafeInteger(n) ? n : undefined; };
   for (const block of Array.isArray(blocks) ? blocks : []) {
     if (block?.type === 'table') {
       const content = block.content ?? {}, rows = Array.isArray(content.rows) ? content.rows : [];
@@ -289,7 +290,8 @@ function largeTable(blocks) {
         if (list.length > TABLE_LIMIT || cells > TABLE_CELLS) return true;
         let width = 0;
         for (const cell of list) {
-          if (span(cell, 'colspan') > TABLE_LIMIT || span(cell, 'rowspan') > TABLE_LIMIT) return true;
+          // Any number past the limit, whole or not (1e300, say).
+          if (['colspan', 'rowspan'].some(name => typeof prop(cell, name) === 'number' && prop(cell, name) > TABLE_LIMIT)) return true;
           // A span the core refuses for what it is (0, negative, fractional) counts as one column here.
           width += span(cell, 'colspan') > 1 ? span(cell, 'colspan') : 1;
         }
@@ -305,7 +307,13 @@ function largeTable(blocks) {
  *  measured by its delimiter row and the rows that follow it. A fence that does not parse is left to the core. */
 function largeMarkdownTable(markdown) {
   const lines = typeof markdown === 'string' ? markdown.split('\n') : [], blocks = [];
-  const delimiter = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+  // A pipe table's delimiter row: cells of dashes, with optional colons, between pipes. Split, not one
+  // regular expression over the line, so a long line costs one pass.
+  const delimiterCells = line => {
+    if (!line.includes('-') || !line.includes('|')) return 0;
+    const cells = line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|');
+    return cells.every(cell => /^:?-+:?$/.test(cell.trim())) ? cells.length : 0;
+  };
   for (let i = 0; i < lines.length; i++) {
     const open = /^(\s*)(`{3,})atlas-block\s*$/.exec(lines[i]);
     if (open) {
@@ -314,8 +322,8 @@ function largeMarkdownTable(markdown) {
       try { blocks.push(JSON.parse(body.join('\n'))); } catch { /* the core names a broken fence itself */ }
       continue;
     }
-    if (i > 0 && lines[i - 1].includes('|') && lines[i].includes('-') && delimiter.test(lines[i])) {
-      const columns = lines[i].trim().replace(/^\|/, '').replace(/\|$/, '').split('|').length;
+    const columns = i > 0 && lines[i - 1].includes('|') ? delimiterCells(lines[i]) : 0;
+    if (columns) {
       let rows = 1;
       while (i + 1 < lines.length && lines[i + 1].trim() !== '' && lines[i + 1].includes('|')) { i++; rows++; }
       if (columns > TABLE_LIMIT || rows > TABLE_LIMIT || columns * rows > TABLE_CELLS) return true;
