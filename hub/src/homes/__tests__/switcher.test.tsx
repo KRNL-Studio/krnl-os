@@ -21,6 +21,7 @@ import type { HomeVault } from '../vault';
 import { rememberDesktopPlace } from '@/lib/desktopNavigation';
 import { asDesktopWindow, fakeNative, MemoryStorage, type FakeNative } from './fakes';
 import { LocalHomeOnly } from '../LocalHomeOnly';
+import { removeLine } from '../removeLine';
 import { STATUS_CHECKS_AT_ONCE } from '../status';
 import { useSaveGuard, type GuardedEditor } from '../../docs/saveGuard';
 import { Sharing } from '../../pages/Settings';
@@ -429,8 +430,13 @@ describe('Manage homes', () => {
     registry.setActive(vps.id);
     // Board changes queued for this home, and the Local home's own (#2).
     const queued = homeScopedKey('atlas.canvas.outbox.b1', vps.id);
-    localStorage.setItem(queued, '[]');
+    localStorage.setItem(queued, JSON.stringify([{ hid: 'h1', label: 'Move', op: '{}', inv: '{}' }]));
     localStorage.setItem('atlas.canvas.outbox.b1', '[]');
+    // A board whose queue has emptied holds nothing unsent; two pages hold typing not yet saved on the server.
+    localStorage.setItem(homeScopedKey('atlas.canvas.outbox.b2', vps.id), '[]');
+    localStorage.setItem(homeScopedKey('atlas.unsaved.d1', vps.id), '{"blocks":[],"savedAt":1}');
+    localStorage.setItem(homeScopedKey('me.atlas.native-doc-draft.v1.d2.s1', vps.id), '{}');
+    localStorage.setItem(homeScopedKey('me.atlas.native-doc-draft.v1.d1.s2', vps.id), '{}');
     render(<Switcher client={{} as ConvexReactClient} />);
     await click(document.querySelector('[data-testid="home-switcher"]'));
     await click(byText(/Manage homes/, '[role="menuitem"]'));
@@ -447,9 +453,12 @@ describe('Manage homes', () => {
     expect(registry.get(vps.id)?.name).toBe('ROG');
 
     await click([...row().querySelectorAll('button')].find((b) => b.textContent === 'Remove'));
-    // An invite works once, so the confirm promises nothing about adding it back, in one sentence.
+    // An invite works once, so the confirm promises nothing about adding it back. It says what goes with the
+    // home, and counts what is unsent.
     const said = [...document.querySelectorAll('[data-slot$="description"]')].map((d) => d.textContent ?? '').join(' ');
-    expect(said).toMatch(/Only this (Mac|computer) forgets how to reach it; the server and its workspaces stay\./);
+    expect(said).toMatch(
+      /This (Mac|computer) forgets it, along with unsent changes to 1 board and 2 pages kept only here\. The server and its workspaces stay\./,
+    );
     expect(said).not.toContain('this device');
     expect(said).not.toContain('add it again');
     await click([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Remove').slice(-1)[0]);
@@ -460,6 +469,15 @@ describe('Manage homes', () => {
     expect(registry.active().id).toBe('local');
     expect(localStorage.getItem(queued)).toBeNull();
     expect(localStorage.getItem('atlas.canvas.outbox.b1')).toBe('[]');
+  });
+
+  test('a home with nothing unsent is still said to take its drafts and unsent changes with it', () => {
+    const vps = registry.add({ name: 'Work VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    // The Local home's own drafts are not the removed home's.
+    localStorage.setItem('atlas.unsaved.d1', '{"blocks":[],"savedAt":1}');
+    expect(removeLine(vps)).toMatch(
+      /^This (Mac|computer) forgets it, along with any drafts and unsent changes kept here for it\. The server and its workspaces stay\.$/,
+    );
   });
 });
 

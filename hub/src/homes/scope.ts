@@ -31,6 +31,47 @@ export function forgetHomeData(homeId: string, storage: Storage | null = safeSto
   }
 }
 
+/** What a remote home still holds in `storage` that has not reached its server: boards with changes waiting to
+ *  be sent, and pages with typing not yet saved there. Removing the home throws these away, so its confirm counts
+ *  them. The key shapes are the ones `src/boards/outbox.ts`, `src/docs/saveState.ts` and `src/docs/nativeSync.ts`
+ *  write; each is kept only while something is unsent. */
+export function unsentHomeData(
+  homeId: string,
+  storage: Storage | null = safeStorage(),
+): { boards: number; pages: number } {
+  const boards = new Set<string>();
+  const pages = new Set<string>();
+  if (!storage || homeId === LOCAL_HOME_ID) return { boards: 0, pages: 0 };
+  try {
+    const prefix = prefixOf(homeId);
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i);
+      if (!k?.startsWith(prefix)) continue;
+      const rest = k.slice(prefix.length);
+      const board = /^atlas\.canvas\.outbox\.(.+)$/.exec(rest);
+      if (board) {
+        if (queued(storage.getItem(k))) boards.add(board[1]);
+        continue;
+      }
+      // A backup of unsaved typing, or a page's journal of edits not yet sent (behind the person's id, or not).
+      const page = /(?:^|\.)atlas\.(?:unsaved|native-doc-draft\.v1)\.([^.]+)/.exec(rest);
+      if (page) pages.add(page[1]);
+    }
+  } catch {
+    /* storage blocked */
+  }
+  return { boards: boards.size, pages: pages.size };
+}
+
+function queued(text: string | null): boolean {
+  try {
+    const value: unknown = JSON.parse(text ?? '[]');
+    return Array.isArray(value) && value.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function safeStorage(): Storage | null {
   try {
     return typeof localStorage === 'undefined' ? null : localStorage;

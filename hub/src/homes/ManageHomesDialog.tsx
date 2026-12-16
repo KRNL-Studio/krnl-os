@@ -10,12 +10,12 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
-import { isMac } from '@/lib/keys';
 import type { HomeEnv } from './connection';
 import { switchHome, useHomeList } from './context';
 import { homeLabel, HostBadge, StatusDot } from './HomeBadge';
 import type { HomeRegistry } from './registry';
 import { forgetHomeData, homeKeyPrefix } from './scope';
+import { removeLine } from './removeLine';
 import { forgetStagedExports } from '@/export/staging';
 import type { HomeStatus } from './status';
 import { AUTH_LABEL, isRemote, type WorkspaceHome } from './types';
@@ -72,7 +72,7 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
         <DialogContent size="md">
           <DialogHeader>
             <DialogTitle>Homes</DialogTitle>
-            <DialogDescription>Removing a home forgets it here. Its server and data stay.</DialogDescription>
+            <DialogDescription>Removing a home forgets it here. Its server and workspaces stay.</DialogDescription>
           </DialogHeader>
           {/* Rows straight on the dialog, no card round them (spec 1.2): a hover fill, and the actions on hover. */}
           <ul className="-mx-2 my-2 grid" aria-label="Homes">
@@ -165,7 +165,7 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
         open={!!removing}
         onOpenChange={(o) => !o && setRemoving(null)}
         title={removing ? `Remove ${removing.name}?` : 'Remove home?'}
-        description={`Only ${isMac ? 'this Mac' : 'this computer'} forgets how to reach it; the server and its workspaces stay.`}
+        description={removing ? removeLine(removing) : undefined}
         confirmLabel="Remove"
         destructive
         onConfirm={() => (removing ? remove(removing) : undefined)}
