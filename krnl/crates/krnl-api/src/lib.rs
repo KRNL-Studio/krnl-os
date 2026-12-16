@@ -750,6 +750,7 @@ async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
 /// Public: where the agent kit (atlas-live.mjs) listens for changes. Here that is this core itself, at
 /// the origin the request named (local_only has checked it), with the key the desktop UI is built
 /// with (hub/vite.desktop.config.ts). TS: hub/server/handler.ts:455-456, which answers any method.
+/// A token core also says it has invites (`invites: true`), which no other core and not legacy says.
 async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
     // A hosted core is usually behind a proxy that ends TLS.
@@ -760,6 +761,11 @@ async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     // Only a desktop core whose port moved says so (`set_moved_from`); every other answer is today's.
     if let Some(from) = app.moved_from.get() {
         body["movedFrom"] = json!(from);
+    }
+    // A token core has invites and devices for its admin (remote_auth/invites.rs). The UI asks for those
+    // routes only where this says so, so no other core is sent a request it answers with 404.
+    if app.remote_auth.mode() == remote_auth::AuthMode::Token {
+        body["invites"] = json!(true);
     }
     json_answer(StatusCode::OK, body)
 }

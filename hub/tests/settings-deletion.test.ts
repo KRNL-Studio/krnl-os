@@ -37,6 +37,7 @@ const ui = vi.hoisted(() => {
     calls: {} as Record<string, ReturnType<typeof vi.fn>>,
     preview: { email: '', blockers: [], alone: [], deletion: null },
     reauthenticate: undefined as undefined | ReturnType<typeof vi.fn>,
+    home: undefined as undefined | { id: string; hostType: string; authMode: string },
     toast: vi.fn(),
     workspace: () => workspace,
     setWorkspace: (next: Workspace) => {
@@ -57,6 +58,10 @@ vi.mock('../src/backend/react', () => ({
     getFunctionName(ref) === 'accountDeletion:preview' ? ui.preview : undefined,
 }));
 vi.mock('../src/auth/index', () => ({ useAuth: () => ({ reauthenticate: ui.reauthenticate }) }));
+vi.mock('../src/homes/context', async (original) => ({
+  ...(await original<typeof import('../src/homes/context')>()),
+  useHomesContext: () => (ui.home ? { home: ui.home } : null),
+}));
 vi.mock('../src/shell/workspace', () => ({
   // Read through useSyncExternalStore, as the app's own client does, so a schedule's write renders first.
   useWorkspace: () => ({
@@ -101,6 +106,8 @@ beforeEach(() => {
   ui.calls = {};
   ui.preview = { email: '', blockers: [], alone: [], deletion: null };
   ui.reauthenticate = undefined;
+  ui.home = undefined;
+  Reflect.deleteProperty(dom, '__KRNL_LOCAL__');
   ui.toast.mockReset();
   ui.setWorkspace({ name: 'KRNL', _id: 'ws1' });
   host = document.body.appendChild(document.createElement('div'));
@@ -394,4 +401,32 @@ test('workspace settings hide cancellation once the deadline has passed', async 
   await act(() => root.render(createElement(DeleteWorkspace)));
   expect(button('Cancel deletion')).toBeUndefined();
   expect(host.textContent).toContain('It can no longer be cancelled');
+});
+
+
+// Every page gets a home from HomesRoot, and outside the desktop window that home is called local too.
+const LOCAL_HOME = { id: 'local', hostType: 'local', authMode: 'local' };
+
+test('in a browser the delete dialog speaks of invite codes and other owners, though its home is called local', async () => {
+  ui.home = LOCAL_HOME;
+  await show(DeleteWorkspace, 'Delete workspace');
+  expect(dialog()!.textContent).toContain('device keys and invite codes stop, and any owner can cancel');
+  expect(dialog()!.textContent).not.toContain('you can cancel');
+});
+
+test('in the desktop window on this computer the delete dialog speaks to one person', async () => {
+  Reflect.set(dom, '__KRNL_LOCAL__', {});
+  ui.reauthenticate = vi.fn();
+  ui.home = LOCAL_HOME;
+  await show(DeleteWorkspace, 'Delete workspace');
+  expect(dialog()!.textContent).toContain('its device keys stop, and you can cancel');
+  expect(dialog()!.textContent).not.toContain('invite codes');
+});
+
+test('in the desktop window on a server the delete dialog speaks of invite codes and other owners', async () => {
+  Reflect.set(dom, '__KRNL_LOCAL__', {});
+  ui.reauthenticate = vi.fn();
+  ui.home = { id: 'vps-1', hostType: 'vps', authMode: 'token' };
+  await show(DeleteWorkspace, 'Delete workspace');
+  expect(dialog()!.textContent).toContain('device keys and invite codes stop, and any owner can cancel');
 });

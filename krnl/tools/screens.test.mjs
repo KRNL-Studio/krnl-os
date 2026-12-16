@@ -32,8 +32,8 @@ test('hosted mode opens Members, invite codes and the invite dialog, and no loca
   assert.ok(!hosted.some((s) => /settings\/(sharing|connectors)/.test(s)));
 });
 
-test('both modes start where a new person starts: the Terms, agreed to', () => {
-  for (const mode of ['local', 'hosted']) assert.deepEqual(defaultSteps(mode).slice(0, 3), ['see:Before you go on', 'click:button:I agree', '/welcome']);
+test('both modes start where a new person starts: the welcome screen', () => {
+  for (const mode of ['local', 'hosted']) assert.equal(defaultSteps(mode)[0], '/welcome');
 });
 
 test('both modes open Welcome, Apps, an App Page, Export, the project settings tabs and the overlays', () => {
@@ -130,19 +130,19 @@ test("the stand-in gives the token to the core's pages only", () => {
   assert.deepEqual(Object.keys(window), ['location']);
 });
 
-test('a failed request fails its step, but for the feature probes and dropped requests', () => {
+test('a failed request fails its step, but for dropped requests', () => {
   assert.equal(failsStep('/api/rpc', 500), true);
   assert.equal(failsStep('/api/native/connectors', 404), true);
-  assert.equal(failsStep('/api/admin/devices', 404), false);
-  assert.equal(failsStep('/api/admin/devices', 500), true);
-  assert.equal(failsStep('/api/admin/invites', 404), false);
+  // Settings, Devices no longer asks a core without invites for them, so their 404 is a failure too.
+  assert.equal(PROBES.size, 0);
+  assert.equal(failsStep('/api/admin/devices', 404), true);
+  assert.equal(failsStep('/api/admin/invites', 404), true);
   assert.equal(failsStep('/w/x', 200), false);
   assert.equal(aborted('net::ERR_ABORTED'), true);
   assert.equal(aborted('Load request cancelled'), true);
   assert.equal(aborted('net::ERR_CONNECTION_REFUSED'), false);
-  // The probes are what Settings, Devices asks for, and hides on a 404.
-  const devices = read('hub/src/pages/SettingsServerDevices.tsx');
-  for (const route of PROBES) assert.ok(devices.includes(route), `SettingsServerDevices.tsx never asks for ${route}`);
+  // Settings, Devices asks a core's config before its admin routes.
+  assert.ok(read('hub/src/pages/SettingsServerDevices.tsx').includes("'/api/config'"));
 });
 
 test('--all runs each mode at 1440 and 390, light and dark, each into its own folder', () => {
