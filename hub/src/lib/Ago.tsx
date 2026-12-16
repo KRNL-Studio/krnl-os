@@ -8,5 +8,7 @@ import { useMinute } from './useMinute';
  */
 export function Ago({ at }: { at: number }) {
   const now = useMinute();
-  return ago(at, now);
+  // Never ahead: an event shows only once it has happened, so a time past the shared clock's last tick (written
+  // since, or on a server whose clock runs ahead) is just now, not "in 1 minute". `ago` keeps the future for expiries.
+  return ago(at, Math.max(at, now));
 }
