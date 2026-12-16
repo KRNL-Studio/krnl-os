@@ -734,9 +734,20 @@ fn frame_pass_refusals_and_budgets() {
     let c =
         f.w.app.store.read(|r| r.first(Table::SiteConnections, &[("tokenHash", json!(sha256(&t)))])).unwrap().unwrap();
     assert!(c["lastUsedAt"].is_u64(), "{}", c["lastUsedAt"]);
-    for _ in 1..30 {
-        assert!(f.pass(&t).get("result").is_some());
-    }
+    // The other 29 of the minute's 30 are spent here rather than by asking for them, which on a slow machine
+    // takes long enough for the bucket to give one back (one every two seconds).
+    let left =
+        f.w.app
+            .store
+            .write(|w| {
+                let mut left = 0;
+                while limit(w, &DEVMODE_PASS, &f.pid, 1.0, now_ms())?.is_ok() {
+                    left += 1;
+                }
+                Ok(left)
+            })
+            .unwrap();
+    assert_eq!(left, 29);
     let p = f.pass(&t);
     assert_eq!(message(&p), "Too many passes in a minute. Wait a moment.");
     assert_eq!(p["error"]["code"], "rate_limited");
