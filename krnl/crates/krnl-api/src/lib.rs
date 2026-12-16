@@ -781,6 +781,15 @@ async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if app.remote_auth.mode() == remote_auth::AuthMode::Token {
         body["invites"] = json!(true);
     }
+    // How Connect in dev mode is approved here, so the dev mode frame and page can say it before anyone presses
+    // it (hub/src/devmode): in the app's window; by signing in, in the browser (a server); or not at all until
+    // the app is open, on a core for one person with no window, such as krnl-serve started by hand, where a
+    // browser cannot sign in (mcp_handoff/devmode.rs). The hosted web app answers "sign-in".
+    body["devmodeHandoff"] = json!(match (app.devmode_handoff.has_window(), app.remote_auth.mode()) {
+        (true, _) => "window",
+        (false, remote_auth::AuthMode::Local) => "app",
+        (false, _) => "sign-in",
+    });
     json_answer(StatusCode::OK, body)
 }
 
@@ -1555,6 +1564,13 @@ mod tests {
 
     /// One request, by hand: the status it was answered with, and the body.
     async fn send(served: &Served, method: &str, path: &str, person: &[&str]) -> (u16, String) {
+        let out = exchange(served, method, path, person).await;
+        let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
+        (out[9..12].parse().unwrap(), body)
+    }
+
+    /// The whole answer to one request, head and body.
+    async fn exchange(served: &Served, method: &str, path: &str, person: &[&str]) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let port = served.port;
         let named: String = person.iter().map(|p| format!("{PERSON}: {p}\r\n")).collect();
@@ -1568,8 +1584,7 @@ mod tests {
         s.write_all(request.as_bytes()).await.unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
-        let body = out.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
-        (out[9..12].parse().unwrap(), body)
+        out
     }
 
     /// Once serving has ended, no connection still holds the app, so the database is free to open again,
@@ -1649,6 +1664,11 @@ mod tests {
         });
         let one = json!({ "status": "error", "errorMessage": "Too many requests. Wait a moment and try again.", "code": "rate_limited" });
         assert_eq!(refused, json!({ "results": [one] }));
+        // It says how long until the next minute takes calls again, as the legacy backend does
+        // (hub/server/handler-platform.test.ts), and the client waits that long before it asks again (QH-05).
+        let head = exchange(&served, "POST", "/api/rpc", &[]).await.to_ascii_lowercase();
+        let wait = head.lines().find_map(|l| l.strip_prefix("retry-after: ")).map(|v| v.trim().parse::<u64>());
+        assert!(matches!(wait, Some(Ok(1..=60))), "{head}");
         // The realtime pass and other routes are not counted with it.
         assert_eq!(status_of(&served, "/api/realtime-token", &[]).await, 200);
     }

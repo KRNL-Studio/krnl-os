@@ -130,7 +130,8 @@ async fn config_names_this_core_as_where_live_updates_are() {
     let at = format!("http://127.0.0.1:{}", t.port);
     // Public, with no sign-in, as today's.
     let (status, body) = t.send("GET", "/api/config", None, "").await;
-    assert_eq!((status, body), (200, json!({ "realtime": { "url": at, "key": "local" } })));
+    // A core for one person with no window: dev mode's Connect waits for the app (mcp_handoff/devmode.rs).
+    assert_eq!((status, body), (200, json!({ "realtime": { "url": at, "key": "local" }, "devmodeHandoff": "app" })));
     // At the origin the request names, as the desktop UI takes `window.location.origin`.
     let (_, body) = t.send_to(&format!("localhost:{}", t.port), "GET", "/api/config", None, "").await;
     assert_eq!(body["realtime"]["url"], format!("http://localhost:{}", t.port));

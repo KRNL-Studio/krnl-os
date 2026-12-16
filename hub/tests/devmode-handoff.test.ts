@@ -289,12 +289,35 @@ describe('the popup in a browser', () => {
     expect(calls).toEqual([]);
   });
 
-  test('a core with no window signs in as before', async () => {
+  test('a server core with no window signs in as before', async () => {
     auth.mcpHandoff = {};
     frame();
-    answers.push(json(503, { error: { code: 'no_window', message: 'x' } }));
+    answers.push(json(503, { error: { code: 'no_window', message: 'x' } }), json(200, { devmodeHandoff: 'sign-in' }));
     await render(h(DevmodeSignIn), `/connect/devmode${search}`);
     await vi.waitFor(() => expect(button('Sign in')).toBeDefined());
+    expect(calls.map((c) => c.url)).toEqual(['/api/native/devmode-handoff', '/api/config']);
+  });
+
+  // F22: on krnl-serve started by hand there is no window, and a browser cannot sign in to a core for one person.
+  // The popup sent people to a sign-in that could not work; it now says to open the app.
+  test('a core for one person with no window says to open the app, not to sign in', async () => {
+    auth.mcpHandoff = {};
+    frame();
+    answers.push(json(503, { error: { code: 'no_window', message: 'x' } }), json(200, { devmodeHandoff: 'app' }));
+    await render(h(DevmodeSignIn), `/connect/devmode${search}`);
+    await vi.waitFor(() => expect(host.textContent).toContain('Open the KRNL OS app'));
+    expect(host.textContent).toContain('Open the KRNL OS app on this computer, then press Connect again.');
+    expect(button('Sign in')).toBeUndefined();
+    expect(button('Close')).toBeDefined();
+  });
+
+  test('a KRNL OS whose config names no way is taken to sign in, as before the flag', async () => {
+    const { handoffModeOf } = await import('../src/devmode/handoffMode');
+    expect(handoffModeOf({ devmodeHandoff: 'app' })).toBe('app');
+    expect(handoffModeOf({ devmodeHandoff: 'window' })).toBe('window');
+    expect(handoffModeOf({ realtime: {} })).toBe('sign-in');
+    expect(handoffModeOf({ devmodeHandoff: 'elsewhere' })).toBe('sign-in');
+    expect(handoffModeOf(null)).toBe('sign-in');
   });
 
   test('the hosted web app never asks for a hand-off', async () => {

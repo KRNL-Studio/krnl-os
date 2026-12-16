@@ -485,7 +485,13 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       return json({ pass: realtimePass(who) });
     }
     // Public: where the agent kit (atlas-live.mjs) listens for changes.
-    if (path === '/api/config') return json({ realtime: { url: process.env.SUPABASE_URL ?? null, key: process.env.SUPABASE_PUBLISHABLE_KEY ?? null } });
+    // devmodeHandoff: how dev mode's Connect is approved here. The hosted app has no app window: a browser signs in
+    // (krnl-api lib.rs `config` says the same of a server core).
+    if (path === '/api/config')
+      return json({
+        realtime: { url: process.env.SUPABASE_URL ?? null, key: process.env.SUPABASE_PUBLISHABLE_KEY ?? null },
+        devmodeHandoff: 'sign-in',
+      });
     // The HTTP routes Convex served (agent API, history, pairing), unchanged.
     const router = ((await appModules.http()) as any).default;
     const found = router.lookup(path, req.method);
