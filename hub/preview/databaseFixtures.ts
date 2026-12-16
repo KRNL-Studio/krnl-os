@@ -186,7 +186,7 @@ function view(args: Any) {
   };
 }
 
-/* An App Page on the roadmap, so the preview shows the Apps tab's cards: two figures, the open work, and a table
+/* An App Page on the roadmap, so the preview shows the Apps tab's cards: three figures, the open work, and a table
    whose filter matches nothing. */
 const appPage = {
   _id: 'ui_roadmap',
@@ -258,7 +258,8 @@ const appPageSpec = {
 };
 
 export const databaseAnswers: Record<string, (args: Any) => Any> = {
-  'databases:get': () => ({ database }),
+  // The App Page reads the database's name and the record page its rights, as `databases:open` gives them.
+  'databases:get': () => ({ database, views, memberId: 'm1', canEdit: true, canComment: true }),
   'uiPages:list': (a) => (!a?.projectId || a.projectId === 'p_atlas' ? [appPage] : []),
   'uiPages:get': (a) =>
     a?.pageId === appPage._id

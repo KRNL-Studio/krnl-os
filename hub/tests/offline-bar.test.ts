@@ -29,7 +29,8 @@ afterEach(() => {
 async function bar(where: 'local' | 'remote' | 'browser', online = false) {
   vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(online);
   if (where !== 'browser') vi.stubGlobal('__KRNL_LOCAL__', { token: 't', platform: 'linux' });
-  const home = { home: { id: where === 'local' ? 'local' : 'vps-1', hostType: where === 'local' ? 'local' : 'vps', name: 'Home' } };
+  // A browser opens the Local home too (os.krnl.studio has only that one), but without the desktop window's marker.
+  const home = { home: where === 'remote' ? { id: 'vps-1', hostType: 'vps', name: 'Home' } : { id: 'local', hostType: 'local', name: 'Home' } };
   await act(async () => root.render(h(HomesContext.Provider, { value: home as never }, h(OfflineBar))));
   return host.querySelector('[data-slot="offline-bar"]')?.textContent ?? null;
 }

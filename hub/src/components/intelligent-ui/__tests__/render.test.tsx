@@ -110,8 +110,11 @@ describe('the burn tracker page, both tiers', () => {
     const kpi = q('[data-block-id="kpi_month_spend"]')!;
     expect(kpi.className.split(' ')).toContain('p-4');
     expect(kpi.querySelector('[data-block-head]')!.className.split(' ')).not.toContain('px-4');
-    // The meta is metadata, not a machine fact: 12 text-3 in the sans face.
+    // A row count is metadata, not a machine fact: 12 text-3 in the sans face. A chart's total is a cost: mono.
     expect(head.lastElementChild?.className).not.toContain('font-mono');
+    const total = q('[data-block-id="chart_by_category"] [data-block-head]')!.lastElementChild!;
+    expect(total.textContent).toContain('₹95,200');
+    expect(total.querySelector('.font-mono')?.textContent).toBe(total.textContent);
   });
 
   test('a deleted property shows a repair card instead of crashing, and offers replacements', async () => {

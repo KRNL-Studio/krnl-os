@@ -47,12 +47,13 @@ export function DataTable({ block }: { block: DataTableBlock }) {
           <RepairBindingCard inline broken={r.warnings} onRepair={env.onRepairBinding} />
         </div>
       )}
+      {/* A flush card ends 4 px under its body, so a line in place of the table keeps 12 more: 16 below, as above. */}
       {data.columns.length === 0 ? (
-        <div className="px-4">
+        <div className="px-4 pb-3">
           <EmptyLine>No columns to show.</EmptyLine>
         </div>
       ) : data.rowCount === 0 ? (
-        <div className="px-4">
+        <div className="px-4 pb-3">
           <EmptyLine>No rows match.</EmptyLine>
         </div>
       ) : (
