@@ -41,6 +41,8 @@ const DIRECT_OK = ['src/homes/HomesRoot.tsx'];
 test('the app reaches the backend hooks through convex/react, so the preview can swap them', () => {
   const direct = sources
     .filter(({ path }) => !path.startsWith('src/backend/') && !DIRECT_OK.includes(path))
+    // A test is not in the preview's build, and may reach for the real hooks to stand them in.
+    .filter(({ path }) => !path.includes('/__tests__/') && !/\.test\.tsx?$/.test(path))
     // Any way of naming the file: '@/backend/react', '../backend/react', in either quotes.
     .filter(({ text }) => /from\s*['"][^'"]*backend\/react(?:\.tsx?)?['"]/.test(text))
     .map(({ path }) => path);
