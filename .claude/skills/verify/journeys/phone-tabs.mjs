@@ -20,6 +20,8 @@ export default async ({ page, url, state, shot }) => {
   const trail = await header.boundingBox();
   assert.equal(bar.height, 44);
   assert.equal(bar.y >= trail.y + trail.height, phone);
+  assert.equal(await header.getByRole('link', { name: 'Chat', exact: true }).count(), 0);
+  assert.match(await header.ariaSnapshot(), /listitem: Chat/);
   await shot(label + '-tabs');
 
   // Chromium has no software keyboard here. Wait for the hook to publish each new height.
@@ -76,4 +78,15 @@ export default async ({ page, url, state, shot }) => {
   await visual(null);
   await restored();
   await shot(label + '-restored');
+
+  if (phone) {
+    await page.goto(url(`${state.routes.issues}/${state.ids.issueId}`));
+    const back = header.getByRole('link', { name: 'Back to Issues' });
+    await back.waitFor();
+    for (const width of [429, 430]) {
+      await page.setViewportSize({ ...original, width });
+      assert.equal(await back.getByText('Issues').isVisible(), width === 430);
+      await shot(width + '-' + theme + '-back');
+    }
+  }
 };

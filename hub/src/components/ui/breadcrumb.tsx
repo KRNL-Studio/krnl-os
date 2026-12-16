@@ -49,8 +49,7 @@ export function CrumbFace({ crumb }: { crumb: Crumb }) {
  * h1, so a title is shown once). On a phone only a back arrow with the parent's name and the title (15/600) remain;
  * below 430 px the back arrow drops its name.
  *
- * `headless` is for pages whose heading is in the body: no h1 is made. Every crumb with `to` is a link, except the
- * last one, which is the current page.
+ * `headless` is for pages whose heading is in the body. The current page and repeated tab names are plain text.
  *
  * On a project's tab page (`tabbed`) a phone shows the project as the title and no back arrow: the tabs under the
  * header reach the project's other pages, and the sidebar's button the rest.
@@ -84,13 +83,14 @@ export function Breadcrumb({
           className="hidden h-11 min-w-11 shrink items-center gap-1 rounded-md pr-2 pl-1 text-muted-foreground max-md:flex"
         >
           <ChevronLeft className="size-5 shrink-0" aria-hidden />
-          <span className="truncate text-sm max-[429px]:hidden">{parent.label}</span>
+          <span className="truncate text-sm max-[430px]:hidden">{parent.label}</span>
         </Link>
       )}
       <ol className="flex min-w-0 items-center text-sm">
         {items.map((raw, i) => {
           const c = raw.href && !raw.to ? { ...raw, to: raw.href } : raw;
           const isLast = i === last;
+          const repeated = tabbed && i > 0 && (!isLast || typeof c.label === 'string');
           return (
             <li
               key={i}
@@ -106,8 +106,8 @@ export function Breadcrumb({
                       ? 'shrink-0 max-md:min-w-0 max-md:shrink'
                       : 'shrink-0',
                 // A phone keeps the title only: the back arrow above stands for the parents. A tab page keeps the project.
-                !isLast && !(tabbed && i === 0) && 'max-md:hidden',
-                tabbed && i > 0 && (isLast && typeof c.label !== 'string' ? 'md:hidden' : 'sr-only'),
+                !tabbed && !isLast && 'max-md:hidden',
+                tabbed && i > 0 && (repeated ? 'sr-only' : 'md:hidden'),
               )}
             >
               {i > 0 && (
@@ -125,7 +125,7 @@ export function Breadcrumb({
                 >
                   <CrumbFace crumb={c} />
                 </h1>
-              ) : c.to && !isLast ? (
+              ) : c.to && !isLast && !repeated ? (
                 <Link
                   to={c.to}
                   className={cn(

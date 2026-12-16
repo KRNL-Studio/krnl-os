@@ -200,6 +200,7 @@ describe('the trail', () => {
     expect(back.getAttribute('href')).toBe('/b');
     expect(back.getAttribute('aria-label')).toBe('Back to B');
     // Below 430 px only its chevron shows: the link still keeps the 44 px touch floor (spec 2.7).
+    expect(back.querySelector('span')?.classList.contains('max-[430px]:hidden')).toBe(true);
     expect(back.className).toContain('min-w-11');
     expect(back.className).not.toContain('min-w-0');
   });
@@ -246,6 +247,7 @@ describe('project tabs', () => {
     const crumbs = [...host.querySelectorAll('[data-slot="breadcrumb"] ol li')];
     expect(crumbs[0].className).not.toMatch(/(^|\s)md:(sr-only|hidden)/);
     expect(crumbs[1].classList.contains('sr-only')).toBe(true);
+    expect(crumbs[1].querySelector('a')).toBeNull();
     expect(crumbs[2].className).toContain('md:hidden');
     const after = host.querySelector('[data-slot="project-tabs"] + [data-slot="tab-control"]');
     expect(after?.textContent).toContain('design');
@@ -401,7 +403,9 @@ describe('project tabs', () => {
     const slash = crumbs[2].querySelector('[aria-hidden]')!;
     expect(slash.textContent).toBe('/');
     expect(slash.className).not.toContain('max-md:hidden');
-    // The crumb that only says Chat stays hidden, with its slash.
+    // The tab is the link. A screen reader still hears Chat in the trail at every width.
+    expect(crumbs[1].textContent).toContain('Chat');
+    expect(crumbs[1].className).not.toContain('max-md:hidden');
     expect(crumbs[1].classList.contains('sr-only')).toBe(true);
     expect(shown(host.querySelector('[data-slot="project-tabs-phone"] [aria-current="page"]')!)).toBe('Chat');
   });
