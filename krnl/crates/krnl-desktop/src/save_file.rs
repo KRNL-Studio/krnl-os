@@ -11,7 +11,11 @@
 //!   process and in whatever case the volume folds, the link fails and the next ` (n)` is tried. A volume
 //!   without hard links gets a `create_new` copy instead, which never replaces a file either. The staging file
 //!   always goes.
+//! - Files saved to Downloads carry the system's mark for a file that came from elsewhere
+//!   (`mark_from_elsewhere`), as a browser's downloads do.
 //! - Nothing is opened or run: the file manager only shows the file.
+//! - The Downloads folder is first read when the person saves a file, never at start (`LeftBehind`). On a Mac,
+//!   reading it makes the system ask whether KRNL OS may, and that question belongs with a save.
 //!
 //! A file the page makes itself (a board's PNG, an export) is saved the same way, from its bytes
 //! (page_file.rs).
@@ -19,8 +23,9 @@
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use tauri::ipc::CapabilityBuilder;
 use tauri::{AppHandle, Manager, State, Url};
@@ -36,14 +41,23 @@ const SUFFIX_BYTES: usize = " (9999)".len();
 const EXTENSION_BYTES: usize = 20;
 
 pub const NOT_A_CORE_FILE: &str = "The app can only save files kept on this computer.";
-pub const NO_DOWNLOADS: &str = "There is no Downloads folder to save the file in.";
+pub const NO_DOWNLOADS: &str =
+    "There is no Downloads folder to save the file in. Make one in your home folder, then try again.";
 pub const NO_ACCESS: &str = "This file is unavailable, or its link expired. Open it again.";
 pub const NOT_READ: &str = "The file could not be read. Try again.";
-pub const NOT_WRITTEN: &str = "The file could not be saved in your Downloads folder.";
-pub const NO_SPACE: &str = "There is not enough space in your Downloads folder to save the file.";
-pub const NOT_ALLOWED: &str = "KRNL OS is not allowed to save in your Downloads folder. Check its permissions.";
+pub const NOT_WRITTEN: &str = "Writing to your Downloads folder failed. Try again.";
+pub const NO_SPACE: &str = "There is not enough space in your Downloads folder. Free some space, then try again.";
+/// Each system's own place to let the app in.
+#[cfg(target_os = "macos")]
+pub const NOT_ALLOWED: &str = "KRNL OS is not allowed to save in your Downloads folder. Allow it in System Settings, Privacy and Security, Files and Folders, then try again.";
+#[cfg(target_os = "windows")]
+pub const NOT_ALLOWED: &str = "KRNL OS is not allowed to save in your Downloads folder. Allow it through Controlled folder access in Windows Security, then try again.";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const NOT_ALLOWED: &str =
+    "KRNL OS is not allowed to save in your Downloads folder. Make sure your account can write to it, then try again.";
 /// A disk that holds no file this big, such as a FAT32 drive's 4 GB, whatever space it has.
-pub const TOO_BIG_FOR_DISK: &str = "This file is too big for the disk your Downloads folder is on.";
+pub const TOO_BIG_FOR_DISK: &str =
+    "This file is too big for the disk your Downloads folder is on. Move your Downloads folder to another disk, then try again.";
 
 /// What to tell the person when writing in the Downloads folder failed with `error`.
 pub fn write_error(error: &io::Error) -> &'static str {
@@ -154,12 +168,41 @@ fn reserved(name: &str) -> bool {
     stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(digit)
 }
 
+/// A character that changes how a name reads without showing itself: the direction marks and overrides, which
+/// can make `report\u{202E}fdp.exe` show as `reportexe.pdf`, the line and paragraph separators, and every other
+/// character Unicode says to draw as nothing (Default_Ignorable_Code_Point), which can make two names look alike.
+/// The joiners U+200C and U+200D and the variation selectors (Mongolian's too) stay: some scripts and emoji need
+/// them, and they move nothing.
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' // soft hyphen
+        | '\u{034F}' // combining grapheme joiner
+        | '\u{061C}' // Arabic letter mark
+        | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' // Hangul fillers, drawn as blanks
+        | '\u{17B4}' | '\u{17B5}' // Khmer inherent vowels
+        | '\u{180E}' // Mongolian vowel separator
+        | '\u{200B}' // zero width space
+        | '\u{200E}' | '\u{200F}' // left-to-right and right-to-left marks
+        | '\u{2028}' | '\u{2029}' // line and paragraph separators
+        | '\u{202A}'..='\u{202E}' // embeddings and overrides
+        | '\u{2060}'..='\u{206F}' // word joiner, invisible operators, isolates, deprecated format characters
+        | '\u{FEFF}' // zero width no-break space
+        | '\u{FFF0}'..='\u{FFFB}' // unassigned specials and interlinear annotation
+        | '\u{1BCA0}'..='\u{1BCA3}' // shorthand format controls
+        | '\u{1D173}'..='\u{1D17A}' // musical format controls
+        | '\u{E0000}'..='\u{E00FF}' // tags
+        | '\u{E01F0}'..='\u{E0FFF}' // unassigned, to be drawn as nothing
+    )
+}
+
 /// A file name that stays inside its folder on every system: no separators or characters Windows refuses, no
-/// control characters, no leading dot (a hidden file) or trailing dot or space, not `.` or `..`, not a device
-/// name, and short enough in bytes for a ` (n)` to fit. A long name keeps its extension.
+/// control characters, no invisible or direction characters (`invisible`), no leading dot (a hidden file) or
+/// trailing dot or space, not `.` or `..`, not a device name, and short enough in bytes for a ` (n)` to fit. A
+/// long name keeps its extension.
 pub fn safe_name(name: &str) -> String {
     let cleaned: String =
         name.chars()
+            .filter(|&c| !invisible(c))
             .map(|c| {
                 if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
                     '_'
@@ -196,8 +239,11 @@ pub fn with_suffix(name: &str, n: u32) -> String {
 }
 
 /// Publish the finished `staging` file in `folder` under `name`, or its next free ` (n)`, never replacing a
-/// file. The staging file is removed once published.
+/// file. The staging file is removed once published. The file carries the mark of one from elsewhere
+/// (`mark_from_elsewhere`) before it shows under its name: a hard link shares the staging file's, and a copy is
+/// marked before its bytes go in.
 pub fn publish(staging: &Path, folder: &Path, name: &str) -> io::Result<PathBuf> {
+    mark_quietly(staging);
     for n in 1..=MAX_COPIES {
         let target = folder.join(with_suffix(name, n));
         let placed = match std::fs::hard_link(staging, &target) {
@@ -220,6 +266,7 @@ pub fn publish(staging: &Path, folder: &Path, name: &str) -> io::Result<PathBuf>
 
 fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    mark_quietly(to);
     let copied =
         std::fs::File::open(from).and_then(|mut input| io::copy(&mut input, &mut out)).and_then(|_| out.sync_all());
     if copied.is_err() {
@@ -229,7 +276,70 @@ fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
     copied
 }
 
-/// A staging file in the Downloads folder, hidden, removed when this goes whatever happened.
+/// The value of a Mac's quarantine mark at `at`: flags, the time in hex seconds, and the app that saved it. The
+/// flags are those a browser's download carries, so the system asks before such a file is run.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn quarantine_value(at: SystemTime) -> String {
+    let seconds = at.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+    format!("0081;{seconds:08x};KRNL OS;")
+}
+
+/// Mark `file` as one that came from elsewhere, as a browser marks what it downloads, so the system treats it
+/// with the same care: on a Mac the `com.apple.quarantine` attribute, which Gatekeeper reads before a program
+/// or app in it runs; on Windows the `Zone.Identifier` stream with the internet zone (3), which SmartScreen
+/// and Office read. A volume that keeps neither (FAT, some network shares) refuses, and the file is saved
+/// without it.
+#[cfg(target_os = "macos")]
+pub fn mark_from_elsewhere(file: &Path) -> io::Result<()> {
+    use std::os::raw::{c_char, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn setxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *const c_void,
+            size: usize,
+            position: u32,
+            options: c_int,
+        ) -> c_int;
+    }
+    const XATTR_NOFOLLOW: c_int = 0x0001;
+    let path = std::ffi::CString::new(file.as_os_str().as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let value = quarantine_value(SystemTime::now());
+    // SAFETY: both strings are NUL-terminated and outlive the call, and `value` is `size` bytes long. setxattr(2)
+    // only reads them, and never follows a link at `path`.
+    let done = unsafe {
+        setxattr(path.as_ptr(), c"com.apple.quarantine".as_ptr(), value.as_ptr().cast(), value.len(), 0, XATTR_NOFOLLOW)
+    };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn mark_from_elsewhere(file: &Path) -> io::Result<()> {
+    let mut stream = file.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+
+/// Linux has no such mark that desktops agree on.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn mark_from_elsewhere(_file: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+fn mark_quietly(file: &Path) {
+    if let Err(error) = mark_from_elsewhere(file) {
+        tracing::debug!(%error, "could not mark a saved file as one from elsewhere");
+    }
+}
+
+/// A staging file in the Downloads folder, hidden by its leading dot on a Mac and Linux, removed when this goes
+/// whatever happened. Windows shows it: its hidden attribute would go with the file's hard link when it is
+/// published.
 pub struct Staging(pub PathBuf);
 
 impl Staging {
@@ -256,7 +366,7 @@ impl Drop for Staging {
     }
 }
 
-/// How long a staging file goes untouched before a later start of the app takes it for one left behind.
+/// How long a staging file goes untouched before a later launch's first save takes it for one left behind.
 /// Another copy of the app (another profile) may be saving into the same folder, so only an old one goes.
 pub const STALE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -268,9 +378,10 @@ pub fn is_staging(name: &str) -> bool {
 }
 
 /// Remove the staging files a crash or a forced quit left in `folder`: ours by name, untouched for `STALE`
-/// by `now`. A save the page makes can be 4 GB (page_file.rs), so one left behind matters.
-pub fn sweep_staging(folder: &Path, now: std::time::SystemTime) {
-    let Ok(entries) = std::fs::read_dir(folder) else { return };
+/// by `now`. A save the page makes can be 4 GB (page_file.rs), so one left behind matters. Answers whether
+/// the folder could be read.
+pub fn sweep_staging(folder: &Path, now: std::time::SystemTime) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else { return false };
     for entry in entries.flatten() {
         let name = entry.file_name();
         if !name.to_str().is_some_and(is_staging) {
@@ -286,17 +397,50 @@ pub fn sweep_staging(folder: &Path, now: std::time::SystemTime) {
             }
         }
     }
+    true
 }
 
-/// Save the file `link` names into `downloads`, and say where, or why not in words for the person.
+/// Looks for the staging files a crash or a forced quit left in the Downloads folder, once a launch, when the
+/// first file is saved: never at start, because reading the folder can make the system ask the person whether
+/// KRNL OS may, and that question belongs with a save they asked for.
+#[derive(Default)]
+pub struct LeftBehind {
+    swept: AtomicBool,
+}
+
+impl LeftBehind {
+    /// Sweep `folder` (`sweep_staging`) if no save of this launch has yet. Answers whether this one tried. A
+    /// folder that could not be read (the person had not yet allowed it) is tried again at the next save.
+    pub fn sweep(&self, folder: &Path, now: SystemTime) -> bool {
+        if self.swept.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if !sweep_staging(folder, now) {
+            self.swept.store(false, Ordering::Release);
+        }
+        true
+    }
+
+    /// Whether a save of this launch has swept the folder.
+    #[cfg(test)]
+    pub fn swept(&self) -> bool {
+        self.swept.load(Ordering::Acquire)
+    }
+}
+
+/// Save the file `link` names into `downloads`, and say where, or why not in words for the person. The first save
+/// of a launch sweeps the folder (`LeftBehind`).
 pub async fn save(
     origin: &str,
     http: &reqwest::Client,
+    left: &Arc<LeftBehind>,
     downloads: Option<PathBuf>,
     link: &str,
 ) -> Result<PathBuf, String> {
     let url = Url::parse(link).ok().filter(|url| is_core_file(origin, url)).ok_or(NOT_A_CORE_FILE)?;
     let folder = downloads.filter(|d| d.is_absolute() && d.is_dir()).ok_or(NO_DOWNLOADS)?;
+    let (sweeper, swept) = (left.clone(), folder.clone());
+    let _ = tokio::task::spawn_blocking(move || sweeper.sweep(&swept, SystemTime::now())).await;
     let mut answer = http.get(url).send().await.map_err(|_| NOT_READ)?;
     let status = answer.status();
     if status != reqwest::StatusCode::OK {
@@ -333,14 +477,16 @@ pub async fn save(
     })
 }
 
-/// The command's state: the core's origin and a client that never follows a redirect or uses a proxy.
+/// The command's state: the core's origin, a client that never follows a redirect or uses a proxy, and the sweep
+/// it shares with the page's saves (page_file.rs).
 pub struct FileSaver {
     origin: String,
-    http: reqwest::Client,
+    pub(crate) http: reqwest::Client,
+    pub(crate) left: Arc<LeftBehind>,
 }
 
 impl FileSaver {
-    pub fn new(origin: &str) -> Self {
+    pub fn new(origin: &str, left: Arc<LeftBehind>) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .user_agent(concat!("krnl-desktop/", env!("CARGO_PKG_VERSION")))
@@ -349,14 +495,14 @@ impl FileSaver {
             .connect_timeout(Duration::from_secs(10))
             .build()
             .expect("the HTTP client builds with fixed settings");
-        FileSaver { origin: origin.to_owned(), http }
+        FileSaver { origin: origin.to_owned(), http, left }
     }
 }
 
 /// Save a core file to Downloads and show it. Answers the name it was saved under.
 #[tauri::command]
 pub async fn save_core_file(app: AppHandle, saver: State<'_, FileSaver>, link: String) -> Result<String, String> {
-    let file = save(&saver.origin, &saver.http, downloads(&app), &link).await?;
+    let file = save(&saver.origin, &saver.http, &saver.left, downloads(&app), &link).await?;
     reveal(&file);
     Ok(file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
 }
@@ -369,9 +515,10 @@ fn capability(origin: &str) -> CapabilityBuilder {
         .permission("allow-save-core-file")
 }
 
-/// Keep the saver, and grant its command to the main windows on this launch's loopback origin only.
-pub fn install(app: &AppHandle, origin: &str) -> tauri::Result<()> {
-    app.manage(FileSaver::new(origin));
+/// Keep the saver, and grant its command to the main windows on this launch's loopback origin only. Nothing here
+/// reads the Downloads folder: the first save does (`LeftBehind`).
+pub fn install(app: &AppHandle, origin: &str, left: Arc<LeftBehind>) -> tauri::Result<()> {
+    app.manage(FileSaver::new(origin, left));
     app.add_capability(capability(origin))
 }
 
@@ -397,4 +544,4 @@ pub fn reveal(file: &Path) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

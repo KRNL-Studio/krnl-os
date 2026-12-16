@@ -53,6 +53,7 @@ fn main() {
         "save_page_file_write",
         "save_page_file_finish",
         "save_page_file_cancel",
+        "save_page_file_show",
         "local_runner_status",
         "local_runner_start",
         "local_runner_stop",
