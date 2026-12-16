@@ -78,68 +78,129 @@ export function placeImages(markdown: string, addresses: Map<string, string>): s
   });
 }
 
-/** The Markdown with every image still waiting for its upload left out, for the first import of the page. */
-export function withoutPendingImages(markdown: string): string {
-  return markdown.replace(/!\[(?:[^\]\\\n]|\\.)*\]\(atlas-import-image-\d+(?:[ \t]+"(?:[^"\\\n]|\\.)*")?\)/g, '');
+/**
+ * The Markdown with every image still waiting for its upload written as a note naming it, for the first write of a
+ * new page: if the images never arrive, the page says what is missing.
+ */
+export function withPendingNotes(markdown: string): string {
+  return markdown.replace(
+    /!\[((?:[^\]\\\n]|\\.)*)\]\(atlas-import-image-\d+(?:[ \t]+"((?:[^"\\\n]|\\.)*)")?\)/g,
+    (_, alt: string, title: string | undefined) => {
+      const name = (title ?? '').replace(/\\(.)/g, '$1').trim() || alt.replace(/\\(.)/g, '$1').trim() || 'an image';
+      return `*Image not included: ${name.replace(/[\\`*_~[\]#!<>|]/g, '\\$&')}*`;
+    },
+  );
 }
+
+/** The most images one import uploads: each is a request of its own, and a file of thousands would never finish. */
+export const MAX_IMPORT_IMAGES = 200;
+/** Both servers refuse an import of more than 900,000 characters (`importValid` in each). */
+export const MAX_IMPORT_CHARACTERS = 900_000;
+/**
+ * The core reads at most 2 MiB of a call's body (axum's default limit behind `/api/rpc`), less than Vercel's 4.5 MB,
+ * so the text an import sends stays under it with room for the rest of the call.
+ */
+export const MAX_IMPORT_BYTES = 2 * 1024 * 1024 - 64 * 1024;
+export const TOO_MUCH_TEXT = 'This file has too much text to import.';
+export const tooManyImages = (count: number) =>
+  `This file has ${count} images. Import takes up to ${MAX_IMPORT_IMAGES} at a time.`;
+
+/** Whether `content` (Markdown, or blocks as JSON) is more than either server takes in one import. */
+export function tooMuchText(content: string) {
+  return (
+    content.length > MAX_IMPORT_CHARACTERS || new TextEncoder().encode(JSON.stringify(content)).length > MAX_IMPORT_BYTES
+  );
+}
+
+/** The address an uploaded image gets, as long as one can be: what the text of an import is measured with. */
+const LONGEST_ADDRESS = `atlas://file/${'x'.repeat(40)}`;
 
 type Imported<Id> = { docId: Id; changed: boolean; revision: number; baseVersion: number };
 type ImportArgs = { markdown: string; sourceHash: string; expectedRevision?: number; baseVersion?: number };
 
+/** A page already imported from this file, as `knowledge.exportPage` describes it. */
+export type ImportedPage<Id> = {
+  doc: { _id: Id; sourceHash?: string; sourceRevision?: number; sourceBaseVersion?: number };
+  revision: number;
+  baseVersion: number;
+};
+
+/**
+ * What importing Markdown whose images travel inside it came to:
+ * - `result`: the page written or found unchanged; with `failed`, written but its images are not in it yet.
+ * - `existing`: a page imported from this file before has changed since, so the person must look at it first.
+ */
+export type ImageImport<Id> = { result: Imported<Id>; failed?: unknown } | { existing: Id };
+
 /**
  * Imports Markdown whose images travel inside it. The images become the page's own files, so the page needs an id
- * before they can be uploaded:
+ * before they can be uploaded. Nothing is written until it is known what this file already is here:
  *
- * - Replacing a page imported before: its id is known, so the images go up first and the page is written once.
- * - Otherwise the file is first offered to a page already imported from it, without writing anything new: with
- *   versions given, the server never makes a page, and a page made from this very file and left alone since
- *   answers "unchanged". A page that changed since comes back as a conflict, as any import's would.
- * - Only when no page has this source is one made: without its images, under a hash of its own (`<hash>:images`).
- *   The images go up and the page is written again with them in place, under the file's real hash.
+ * - Replacing a page imported before (`existing`): its id is known, so the images go up first and the page is
+ *   written once.
+ * - Otherwise `find` reads the page imported from this file, if there is one, without writing anything (no import
+ *   call can ask that: the core saves a separate draft when an import collides with a changed page).
+ *   - Unchanged since this very file: nothing to do.
+ *   - Made by an earlier import of this file whose images never arrived, and untouched since: they are added now.
+ *   - Changed since: `existing`, for the person to review.
+ * - With no such page one is made, its images as notes, under a hash of its own (`<hash>:images`), so a page left
+ *   that way is never taken for the finished import. The images go up and the page is written again with them in
+ *   place, under the file's real hash.
  *
- * `failed` says the new page was made but its images are not in it yet. Without images it is one plain import.
+ * Refused before anything is sent: more than `MAX_IMPORT_IMAGES` images, or more text than a server takes.
  */
 export async function importWithImages<Id>(
   steps: {
     importDocument: (args: ImportArgs) => Promise<Imported<Id>>;
     upload: (docId: Id, file: File) => Promise<string>;
-    /** Whether an import failed because no page has this source: the answer to an import with versions. */
-    missing: (error: unknown) => boolean;
+    /** The page imported from this file before, read without writing, or undefined when there is none. */
+    find: () => Promise<ImportedPage<Id> | undefined>;
   },
   file: { markdown: string; sourceHash: string },
   existing?: { docId: Id; expectedRevision: number; baseVersion: number },
-): Promise<{ result: Imported<Id>; failed?: unknown }> {
+): Promise<ImageImport<Id>> {
   const versions = existing ? { expectedRevision: existing.expectedRevision, baseVersion: existing.baseVersion } : {};
   const inline = takeInlineImages(file.markdown);
+  if (inline.images.length > MAX_IMPORT_IMAGES) throw new Error(tooManyImages(inline.images.length));
+  const longest = new Map(inline.images.map((image) => [image.marker, LONGEST_ADDRESS]));
+  if (tooMuchText(placeImages(inline.markdown, longest))) throw new Error(TOO_MUCH_TEXT);
   if (!inline.images.length) return { result: await steps.importDocument({ ...file, ...versions }) };
   const uploadAll = async (docId: Id) => {
     const addresses = new Map<string, string>();
     for (const image of inline.images) addresses.set(image.marker, await steps.upload(docId, image.file));
     return placeImages(inline.markdown, addresses);
   };
-  if (existing) {
-    const markdown = await uploadAll(existing.docId);
-    return { result: await steps.importDocument({ markdown, sourceHash: file.sourceHash, ...versions }) };
-  }
-  const bare = withoutPendingImages(inline.markdown);
-  try {
-    // Revision 0 is never a page an import made, so this writes nothing: it answers "unchanged", or fails.
-    return {
-      result: await steps.importDocument({ markdown: bare, sourceHash: file.sourceHash, expectedRevision: 0, baseVersion: 0 }),
-    };
-  } catch (error) {
-    if (!steps.missing(error)) throw error;
-  }
-  const first = await steps.importDocument({ markdown: bare, sourceHash: `${file.sourceHash}:images` });
-  try {
-    const markdown = await uploadAll(first.docId);
-    const result = await steps.importDocument({
+  const complete = async (docId: Id, page: { revision: number; baseVersion: number }) => {
+    const markdown = await uploadAll(docId);
+    return steps.importDocument({
       markdown,
       sourceHash: file.sourceHash,
-      expectedRevision: first.revision,
-      baseVersion: first.baseVersion,
+      expectedRevision: page.revision,
+      baseVersion: page.baseVersion,
     });
-    return { result };
+  };
+  if (existing)
+    return {
+      result: await complete(existing.docId, { revision: existing.expectedRevision, baseVersion: existing.baseVersion }),
+    };
+  const found = await steps.find();
+  if (found) {
+    const id = found.doc._id;
+    const here = { docId: id, changed: false, revision: found.revision, baseVersion: found.baseVersion };
+    if (alreadyImported(found, file.sourceHash)) return { result: here };
+    if (!alreadyImported(found, `${file.sourceHash}:images`)) return { existing: id };
+    try {
+      return { result: await complete(id, found) };
+    } catch (failed) {
+      return { result: here, failed };
+    }
+  }
+  const first = await steps.importDocument({
+    markdown: withPendingNotes(inline.markdown),
+    sourceHash: `${file.sourceHash}:images`,
+  });
+  try {
+    return { result: await complete(first.docId, first) };
   } catch (failed) {
     return { result: first, failed };
   }
@@ -147,7 +208,6 @@ export async function importWithImages<Id>(
 
 /**
  * Whether the page an import collided with is this very file, untouched since: then there is nothing to replace.
- * A file with images is first sent under its own hash, which the server reads as a different file.
  */
 export function alreadyImported(
   latest: {

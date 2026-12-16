@@ -4,17 +4,37 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { fileId } from '@/knowledge/attachments';
-import { readableMarkdown, type ExportBlock } from './markdownExport';
+import { readableMarkdown, type ExportBlock, type LossKind, type Losses } from './markdownExport';
 
-/** An image's bytes as a `data:` address: read through the same signed link the page shows it with. */
-export async function imageAsData(url: string, resolve: (storageId: Id<'_storage'>) => Promise<string | undefined>) {
+/** What the server says of a stored file: where to read it, and how big it is. */
+export type StoredFile = { url: string; size: number; contentType: string };
+
+/** How many characters `bytes` of a file take as a `data:` address. */
+export const dataLength = (bytes: number, contentType: string) =>
+  `data:${contentType};base64,`.length + Math.ceil(bytes / 3) * 4;
+
+/**
+ * An image's bytes as a `data:` address: read through the same signed link the page shows it with. An image that
+ * would take more than `room` characters is never read: its stored size says so first, and if the server sends
+ * more than that the read stops before the body is taken. A phone tab would not survive reading 150 MB to drop it.
+ */
+export async function imageAsData(
+  url: string,
+  room: number,
+  resolve: (storageId: Id<'_storage'>) => Promise<StoredFile | undefined>,
+) {
   const storageId = fileId(url);
-  const link = storageId ? await resolve(storageId) : undefined;
-  if (!link) return undefined;
-  const response = await fetch(new URL(link, location.href));
-  if (!response.ok) return undefined;
+  const stored = storageId ? await resolve(storageId) : undefined;
+  if (!stored || !stored.contentType.startsWith('image/')) return undefined;
+  if (dataLength(stored.size, stored.contentType) > room) return undefined;
+  const response = await fetch(new URL(stored.url, location.href));
+  const sent = Number(response.headers.get('content-length') ?? Number.NaN);
+  if (!response.ok || (Number.isFinite(sent) && dataLength(sent, stored.contentType) > room)) {
+    await response.body?.cancel().catch(() => undefined);
+    return undefined;
+  }
   const blob = await response.blob();
-  if (!blob.type.startsWith('image/')) return undefined;
+  if (!blob.type.startsWith('image/') || dataLength(blob.size, blob.type) > room) return undefined;
   return new Promise<string | undefined>((done) => {
     const reader = new FileReader();
     reader.onload = () => done(typeof reader.result === 'string' ? reader.result : undefined);
@@ -23,15 +43,37 @@ export async function imageAsData(url: string, resolve: (storageId: Id<'_storage
   });
 }
 
-/** What the warning says when images of the page are not in the Markdown. */
-export function leftOutMessage(left: number, copied = false) {
-  if (copied)
-    return left === 1
-      ? 'The copy leaves out one image. Download Markdown puts it in.'
-      : `The copy leaves out ${left} images. Download Markdown puts them in.`;
-  return left === 1
-    ? 'One image could not be put in the Markdown. Its name is there instead.'
-    : `${left} images could not be put in the Markdown. Their names are there instead.`;
+/** How each kind of loss is named, and whether it reads as more than one. Kinds of formatting come first, then
+ *  the things left out, counted. */
+const NAMES: Record<LossKind, (n: number) => [string, boolean]> = {
+  colours: () => ['colours', true],
+  underline: () => ['underline', false],
+  alignment: () => ['alignment', false],
+  toggles: () => ['toggles', true],
+  mergedCells: () => ['merged cells', true],
+  headerColumn: () => ['a header column', false],
+  columnWidths: () => ['column widths', true],
+  lineBreaks: () => ['some line breaks', true],
+  formatting: () => ['some bold, italic or strikethrough', false],
+  images: (n) => (n === 1 ? ['one image', false] : [`${n} images`, true]),
+  files: (n) => (n === 1 ? ['one file', false] : [`${n} files`, true]),
+  views: (n) => (n === 1 ? ['a database view', false] : [`${n} database views`, true]),
+  apps: (n) => (n === 1 ? ['an app page', false] : [`${n} app pages`, true]),
+  blocks: (n) => (n === 1 ? ['a block', false] : [`${n} blocks`, true]),
+};
+
+/**
+ * The one warning an export gives when the Markdown leaves something out, naming each kind once: "Some formatting
+ * does not fit in Markdown: colours and 2 files were left out." Undefined when nothing was.
+ */
+export function lossMessage(losses: Losses, copied = false) {
+  const named = (Object.keys(NAMES) as LossKind[]).filter((kind) => losses[kind]).map((kind) => NAMES[kind](losses[kind]!));
+  if (!named.length) return undefined;
+  const words = named.map(([word]) => word);
+  const list = words.length === 1 ? words[0] : `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}`;
+  const verb = named.length > 1 || named[0][1] ? 'were' : 'was';
+  const after = copied && losses.images ? ' Download Markdown puts the images in.' : '';
+  return `Some formatting does not fit in Markdown: ${list} ${verb} left out.${after}`;
 }
 
 /**
@@ -47,13 +89,14 @@ export function useReadableExport<T extends { markdown: string; blocks: unknown[
     async ({ images = true, ...args }: { docId: Id<'docs'>; images?: boolean }): Promise<T> => {
       const exported = await exportPage(args);
       const resolve = async (storageId: Id<'_storage'>) =>
-        (await backend.query(api.filesAccess.read, { storageId }))?.url ?? undefined;
-      const { markdown, left } = await readableMarkdown(exported.blocks as ExportBlock[], {
+        (await backend.query(api.filesAccess.read, { storageId })) ?? undefined;
+      const { markdown, losses } = await readableMarkdown(exported.blocks as ExportBlock[], {
         origin: location.origin,
         own: (url) => fileId(url) !== undefined,
-        image: images ? (url) => imageAsData(url, resolve) : undefined,
+        image: images ? (url, room) => imageAsData(url, room, resolve) : undefined,
       });
-      if (left) toast.warning(leftOutMessage(left, !images));
+      const warning = lossMessage(losses, !images);
+      if (warning) toast.warning(warning);
       return { ...exported, markdown };
     },
     [backend, exportPage],

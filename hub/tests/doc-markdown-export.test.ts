@@ -8,9 +8,13 @@ import { readableMarkdown, relativePageLink, type ExportBlock } from '../src/doc
 import {
   alreadyImported,
   importWithImages,
+  MAX_IMPORT_IMAGES,
   placeImages,
   takeInlineImages,
-  withoutPendingImages,
+  TOO_MUCH_TEXT,
+  tooManyImages,
+  tooMuchText,
+  withPendingNotes,
 } from '../src/knowledge/importImages';
 
 const ORIGIN = 'http://127.0.0.1:47000';
@@ -76,7 +80,7 @@ const image = async (url: string) => (url === 'atlas://file/kg2038kx88qftw1xnys9
 
 describe('readable Markdown', () => {
   test('the page from the finding: no atlas-block, a table, the image inside, a link from the root', async () => {
-    const { markdown, left } = await readableMarkdown(page, { origin: ORIGIN, image });
+    const { markdown, losses } = await readableMarkdown(page, { origin: ORIGIN, image });
     expect(markdown).not.toContain('atlas-block');
     expect(markdown).not.toContain('atlas://');
     expect(markdown).not.toContain('127.0.0.1');
@@ -94,7 +98,7 @@ describe('readable Markdown', () => {
         '',
       ].join('\n'),
     );
-    expect(left).toBe(0);
+    expect(losses).toEqual({});
   });
 
   test('the stored form of the same page is the lossless fence a person cannot read', () => {
@@ -103,13 +107,13 @@ describe('readable Markdown', () => {
   });
 
   test('an image whose bytes cannot be read is named, and counted for the warning', async () => {
-    const { markdown, left } = await readableMarkdown(page, { origin: ORIGIN, image: async () => undefined });
+    const { markdown, losses } = await readableMarkdown(page, { origin: ORIGIN, image: async () => undefined });
     expect(markdown).toContain('*Image not included: banner.png*');
-    expect(left).toBe(1);
+    expect(losses).toEqual({ images: 1 });
   });
 
   test('a web image keeps its address; a file other than an image is named, not inlined', async () => {
-    const { markdown, left } = await readableMarkdown(
+    const { markdown, losses } = await readableMarkdown(
       [
         { type: 'image', props: { url: 'https://example.com/a.png', caption: 'The mark', name: 'a.png' } },
         { type: 'file', props: { url: 'atlas://file/abc', name: 'budget.xlsx' } },
@@ -122,8 +126,8 @@ describe('readable Markdown', () => {
       '*File not included: budget.xlsx*',
       '[plan.pdf](https://example.com/plan.pdf)\n',
     ]);
-    // Only the page's own images count for the warning: other files are named in the text by design.
-    expect(left).toBe(0);
+    // A web image keeps its address, so nothing is lost; each file is left out and counted.
+    expect(losses).toEqual({ files: 2 });
   });
 
   test("a signed address of the page's own file is never written out, only its bytes", async () => {
@@ -140,21 +144,45 @@ describe('readable Markdown', () => {
     expect(inlined.markdown).toContain('*File not included: budget.xlsx*');
     const unread = await readableMarkdown(blocks, { origin: ORIGIN, own });
     expect(unread.markdown).not.toContain('secret-token');
-    expect(unread.left).toBe(1);
+    expect(unread.losses.images).toBe(1);
   });
 
-  test('images past the size budget are named instead, later ones first', async () => {
+  test('images past the size budget are named instead, later ones first, and never read', async () => {
     const blocks: ExportBlock[] = [
       { type: 'image', props: { url: 'atlas://file/one', name: 'one.png' } },
       { type: 'image', props: { url: 'atlas://file/two', name: 'two.png' } },
+      { type: 'image', props: { url: 'atlas://file/three', name: 'three.png' } },
     ];
-    const { markdown, left } = await readableMarkdown(blocks, { origin: ORIGIN, image: async () => PNG, budget: PNG.length });
-    expect(markdown).toBe(`![](${PNG} "one.png")\n\n*Image not included: two.png*\n`);
-    expect(left).toBe(1);
+    const read = vi.fn(async () => PNG);
+    const { markdown, losses } = await readableMarkdown(blocks, { origin: ORIGIN, image: read, budget: PNG.length });
+    expect(markdown).toBe(
+      `![](${PNG} "one.png")\n\n*Image not included: two.png*\n\n*Image not included: three.png*\n`,
+    );
+    expect(losses).toEqual({ images: 2 });
+    // Each read is told the room left; once there is none, nothing more is read at all.
+    expect(read.mock.calls).toEqual([['atlas://file/one', PNG.length]]);
+  });
+
+  test('an image too large for the room left is named, and the next one that fits still goes in', async () => {
+    const big = `data:image/png;base64,${'A'.repeat(PNG.length * 2)}`;
+    const image = vi.fn(async (url: string, room: number) => {
+      const data = url.endsWith('big') ? big : PNG;
+      return data.length <= room ? data : undefined;
+    });
+    const { markdown, losses } = await readableMarkdown(
+      [
+        { type: 'image', props: { url: 'atlas://file/big', name: 'big.png' } },
+        { type: 'image', props: { url: 'atlas://file/small', name: 'small.png' } },
+      ],
+      { origin: ORIGIN, image, budget: PNG.length + 10 },
+    );
+    expect(markdown).toBe(`*Image not included: big.png*\n\n![](${PNG} "small.png")\n`);
+    expect(losses).toEqual({ images: 1 });
+    expect(image.mock.calls.map((call) => call[1])).toEqual([PNG.length + 10, PNG.length + 10]);
   });
 
   test("a database view links to the database from the root; a live app page is named", async () => {
-    const { markdown } = await readableMarkdown(
+    const { markdown, losses } = await readableMarkdown(
       [
         { type: 'databaseView', props: { databaseName: 'Venues', viewName: 'Table', url: '/w/ws1/p/p1/databases/db1?view=v1' } },
         { type: 'appPage', props: { pageId: 'ap1' } },
@@ -162,6 +190,7 @@ describe('readable Markdown', () => {
       { origin: ORIGIN },
     );
     expect(markdown).toBe('[Venues · Table](/w/ws1/p/p1/databases/db1?view=v1)\n\n*Not included: an app page*\n');
+    expect(losses).toEqual({ views: 1, apps: 1 });
   });
 
   test('headings, lists, checks, quotes, code and styles read as Markdown', async () => {
@@ -202,6 +231,9 @@ describe('readable Markdown', () => {
         '```',
         '',
         '**bold** and `code` and ~~gone~~',
+        '',
+        // An empty paragraph between blocks is a gap the writer left: it stays.
+        '&nbsp;',
         '',
         '---',
         '',
@@ -275,7 +307,7 @@ describe('readable Markdown', () => {
       { origin: ORIGIN },
     );
     expect(markdown).toBe(
-      ['see https://example.com&ast; now', '', '&#32;&#32;&#32;&#32;indented, not code', '', '0. zero', '1. one', ''].join('\n'),
+      ['see <https://example.com>\\* now', '', '&#32;&#32;&#32;&#32;indented, not code', '', '0. zero', '1. one', ''].join('\n'),
     );
     const back = markdownToBlocks(markdown);
     expect(back[0].content).toContainEqual(expect.objectContaining({ type: 'link', href: 'https://example.com' }));
@@ -291,6 +323,233 @@ describe('readable Markdown', () => {
   });
 });
 
+/* ---- What Import reads back is what the page said ---------------------------------------------------------- */
+
+type Styles = Record<string, boolean>;
+type Node = { type: string; text?: string; styles?: Styles; content?: unknown };
+const B = { bold: true };
+const I = { italic: true };
+const S = { strike: true };
+/** A paragraph of runs: a string is plain text, a pair is text with marks. */
+const para = (...runs: (string | [string, Styles])[]): ExportBlock => ({
+  type: 'paragraph',
+  content: runs.map((run) => (typeof run === 'string' ? text(run) : text(run[0], run[1]))),
+});
+const MARK_NAMES = ['bold', 'italic', 'strike', 'code'];
+/** Each character of inline content with the marks on it. */
+function chars(content: unknown): { ch: string; marks: string }[] {
+  const out: { ch: string; marks: string }[] = [];
+  for (const node of (Array.isArray(content) ? content : []) as Node[]) {
+    if (node.type === 'text')
+      for (const ch of Array.from(node.text ?? '')) out.push({ ch, marks: MARK_NAMES.filter((m) => node.styles?.[m]).join('+') });
+    else if (node.type === 'link') out.push(...chars(node.content));
+  }
+  return out;
+}
+const plain = (content: unknown) => chars(content).map((c) => c.ch).join('');
+/** The marks on each letter and digit: spaces and punctuation may move outside a mark, a word may not. */
+const wordMarks = (content: unknown) => chars(content).filter((c) => /[\p{L}\p{N}]/u.test(c.ch)).map((c) => `${c.ch}:${c.marks}`);
+async function readBack(blocks: ExportBlock[]) {
+  const out = await readableMarkdown(blocks, { origin: ORIGIN });
+  return { ...out, blocks: markdownToBlocks(out.markdown) };
+}
+/** One paragraph out and one paragraph back, with the same text, and the same marks on its words unless one was
+ *  counted as dropped. */
+async function sameParagraph(block: ExportBlock) {
+  const { markdown, losses, blocks } = await readBack([block]);
+  const why = `${JSON.stringify(block.content)} written as ${JSON.stringify(markdown)}`;
+  expect(blocks.map((b) => b.type), why).toEqual(['paragraph']);
+  expect(plain(blocks[0].content), why).toBe(plain(block.content));
+  if (!losses.formatting) expect(wordMarks(blocks[0].content), why).toEqual(wordMarks(block.content));
+  else
+    for (const [i, mark] of wordMarks(blocks[0].content).entries())
+      for (const m of mark.split(':')[1].split('+').filter(Boolean)) expect(wordMarks(block.content)[i], why).toContain(m);
+  return markdown;
+}
+
+describe('Import reads back what the page said', () => {
+  test('a line Markdown would read as the start of a block stays text, alone or after a line break', async () => {
+    const lines = [
+      '=', '==', '--', '---', '- - -', '-', '+', '*', '1.', '1)', '12. item', '1986. A good year', '- item', '+ item',
+      '* item', '# title', '#', '> quote', '>', ':-:', '| a |', '```', '~~~', '    four spaces', '\ttab', '<div>',
+      '[x]: /y', '***', '___', '+++', '= = =', '-1', '+1', '2026.',
+    ];
+    for (const line of lines) {
+      await sameParagraph(para(line));
+      await sameParagraph(para(`Total\n${line}`));
+    }
+  });
+
+  test('an empty line inside a paragraph keeps the paragraph whole', async () => {
+    await sameParagraph(para('First\n\nThird'));
+    await sameParagraph(para('a\n\n\nb'));
+    await sameParagraph(para('\nstarts on a new line'));
+    const { markdown } = await readBack([para('First\n\nThird')]);
+    expect(markdown).toBe('First\\\n\\\nThird\n');
+  });
+
+  test('a mark beside punctuation, in any script, is moved so Markdown reads it', async () => {
+    const cases: [ExportBlock, string][] = [
+      [para(['Note:', B], 'Remember'), '**Note**:Remember'],
+      [para(['「重要」', B], 'です'), '**「重要**」です'],
+      [para('これは', ['「重要」', B], 'です'), 'これは「**重要**」です'],
+      [para(['bold ', B], 'after'), '**bold** after'],
+      [para('before', [' bold', B]), 'before **bold**'],
+      [para('x', ['(y)', B], 'z'), 'x(**y**)z'],
+      [para('x', ['€5', B]), 'x€**5**'],
+      [para(['¡Hola!', I], 'amigo'), '*¡Hola*\\!amigo'],
+      [para('a', ['b', B], 'c'), 'a**b**c'],
+    ];
+    for (const [block, expected] of cases) expect(await sameParagraph(block)).toBe(`${expected}\n`);
+  });
+
+  test('marks that nest, overlap or sit side by side come back on the same words', async () => {
+    const blocks = [
+      para(['a ', B], ['b', { bold: true, italic: true }], [' c', I]),
+      para(['all three', { bold: true, italic: true, strike: true }]),
+      para(['a', B], ['b', I]),
+      para(['a', I], ['b', B]),
+      para(['a', I], ['b', { bold: true, italic: true }]),
+      para(['a', { bold: true, italic: true }], ['b', B], ['c', I]),
+      para(['struck', S], ['bold', B], ['both', { strike: true, bold: true }]),
+      para('Done', ['!', B], 'yes'),
+      para(['*', B], 'x'),
+      para(['x', B], ['*', I]),
+      para(['中文', B], '，', ['テスト', I], '。'),
+      para(['Привет,', B], 'мир'),
+      para(['مرحبا،', B], 'عالم'),
+    ];
+    for (const block of blocks) await sameParagraph(block);
+  });
+
+  test('marks over generated runs of words, spaces and punctuation always read back', async () => {
+    // A fixed seed, so a failure names an input that fails again.
+    let seed = 42;
+    const next = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed % n;
+    };
+    const pieces = ['a', 'bc', ' ', '!', '.', ',', ':', '(', ')', '"', "'", '「', '」', '中', 'é', '-', '_', '*', '~', '#', '1', '$', '€'];
+    const marks: Styles[] = [{}, B, I, S, { bold: true, italic: true }, { bold: true, strike: true }];
+    let tried = 0;
+    while (tried < 600) {
+      const runs: [string, Styles][] = Array.from({ length: 2 + next(3) }, () => [
+        Array.from({ length: 1 + next(3) }, () => pieces[next(pieces.length)]).join(''),
+        marks[next(marks.length)],
+      ]);
+      const whole = runs.map(([t]) => t).join('');
+      // Spaces at a paragraph's end show nothing and Markdown drops them; they are not what this is about.
+      if (/\s$/.test(whole) || /^\s/.test(whole)) continue;
+      tried++;
+      await sameParagraph(para(...runs));
+    }
+  });
+
+  test('every ASCII punctuation character, alone, doubled, at a line start or end, comes back as written', async () => {
+    const punctuation = Array.from('!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~');
+    expect(punctuation).toHaveLength(32);
+    for (const c of punctuation) {
+      const texts = [
+        c, c + c, c + c + c, `${c} x`, `x ${c}`, `x${c}`, `${c}x`, `${c}x${c}`, `x${c}y`, `Total\n${c}`,
+        `Total\n${c}${c}${c}`, `Total\n${c} x`, `1${c} x`, `12${c}`, `${c}1. x`, `a ${c} b ${c} c`, `${c}${c} x ${c}${c}`,
+        `see https://example.com${c} now`, `see www.example.com${c} now`, `https://example.com/a${c}`, `&amp${c}`, `\\${c}`,
+      ];
+      for (const t of texts) await sameParagraph(para(t));
+      // Beside a mark's edge, on either side.
+      for (const runs of [[[`${c}x`, B], 'y'], ['y', [`x${c}`, B]], [[c, B], 'x'], ['x', [c, I]], [[`x${c}`, I], 'y']] as [string, Styles][][])
+        await sameParagraph(para(...runs));
+    }
+  });
+});
+
+describe('what Markdown cannot say is counted', () => {
+  test('a merged cell takes the first place it covers, so the cells after it stay in their columns', async () => {
+    const merged = (value: string, colspan: number, rowspan: number) => ({ ...cell(value), props: { ...cell(value).props, colspan, rowspan } });
+    const { markdown, losses } = await readableMarkdown(
+      [
+        {
+          type: 'table',
+          content: {
+            type: 'tableContent',
+            rows: [
+              { cells: [merged('A', 2, 1), cell('C')] },
+              { cells: [merged('D', 1, 2), cell('E'), cell('F')] },
+              { cells: [cell('G'), cell('H')] },
+            ],
+          },
+        },
+      ],
+      { origin: ORIGIN },
+    );
+    expect(markdown).toBe(['| A |   | C |', '| --- | --- | --- |', '| D | E | F |', '|   | G | H |', ''].join('\n'));
+    expect(losses).toEqual({ mergedCells: 2 });
+  });
+
+  test("a header column, column widths, a cell's colour and alignment that differs down a column are counted", async () => {
+    const coloured = { ...cell('b', 'right'), props: { ...cell('b', 'right').props, backgroundColor: 'red' } };
+    const { markdown, losses } = await readableMarkdown(
+      [
+        {
+          type: 'table',
+          content: {
+            type: 'tableContent',
+            headerCols: 1,
+            columnWidths: [120, null],
+            rows: [{ cells: [cell('a', 'center'), coloured] }, { cells: [cell('c', 'left'), cell('d', 'right')] }],
+          },
+        },
+      ],
+      { origin: ORIGIN },
+    );
+    expect(markdown).toBe(['| a | b |', '| :---: | ---: |', '| c | d |', ''].join('\n'));
+    expect(losses).toEqual({ headerColumn: 1, columnWidths: 1, alignment: 1, colours: 1 });
+  });
+
+  test('colours, underline, alignment, toggles and line breaks in a heading are counted, each kind once per place', async () => {
+    const { losses } = await readableMarkdown(
+      [
+        { type: 'paragraph', props: { textColor: 'red' }, content: [text('red')] },
+        { type: 'paragraph', props: { textAlignment: 'center' }, content: [text('centred')] },
+        { type: 'paragraph', content: [text('under', { underline: true }), text('hi', { backgroundColor: 'yellow' } as never)] },
+        { type: 'toggleListItem', content: [text('toggle')] },
+        { type: 'heading', props: { level: 2, isToggleable: true }, content: [text('a\nb')] },
+        { type: 'paragraph', content: [text('code\nspan', { code: true })] },
+      ],
+      { origin: ORIGIN },
+    );
+    expect(losses).toEqual({ colours: 2, alignment: 1, underline: 1, toggles: 2, lineBreaks: 2 });
+  });
+
+  test('a word that loses its mark is counted; a space or punctuation moved outside one is not', async () => {
+    expect((await readableMarkdown([para('x', ['y', S])], { origin: ORIGIN })).losses).toEqual({});
+    expect((await readableMarkdown([para(['Note:', B], 'Remember')], { origin: ORIGIN })).losses).toEqual({});
+    // Code is one piece: bold ending on its backtick, with a letter after, cannot be read, so the bold goes.
+    const lost = await readableMarkdown([para(['code', { code: true, bold: true }], 'x')], { origin: ORIGIN });
+    expect(lost).toEqual({ markdown: '`code`x\n', losses: { formatting: 1 } });
+  });
+
+  test('an empty paragraph between blocks stays as a gap; the empty ones at the end are the room to type', async () => {
+    const empty: ExportBlock = { type: 'paragraph', content: [] };
+    const { markdown } = await readableMarkdown([para('a'), empty, para('b'), empty, empty], { origin: ORIGIN });
+    expect(markdown).toBe('a\n\n&nbsp;\n\nb\n');
+    expect(markdownToBlocks(markdown).map((b) => plain(b.content))).toEqual(['a', ' ', 'b']);
+  });
+
+  test('a numbered list restarted part way keeps its new first number', async () => {
+    const n = (value: string, start?: number): ExportBlock => ({ type: 'numberedListItem', props: start === undefined ? {} : { start }, content: [text(value)] });
+    const { markdown } = await readableMarkdown([n('one'), n('two'), n('five', 5), n('six'), n('ten', 10)], { origin: ORIGIN });
+    expect(markdown).toBe(['1. one', '2. two', '', '5) five', '6) six', '', '10. ten', ''].join('\n'));
+    const back = markdownToBlocks(markdown);
+    expect(back.map((b) => [b.type, plain(b.content), b.props?.start])).toEqual([
+      ['numberedListItem', 'one', undefined],
+      ['numberedListItem', 'two', undefined],
+      ['numberedListItem', 'five', 5],
+      ['numberedListItem', 'six', undefined],
+      ['numberedListItem', 'ten', 10],
+    ]);
+  });
+});
+
 describe('Import reads an export back', () => {
   test('the same blocks come back, the page link is still a page link, and the image becomes a file again', async () => {
     const { markdown } = await readableMarkdown(page, { origin: ORIGIN, image });
@@ -298,7 +557,9 @@ describe('Import reads an export back', () => {
     expect(taken.images).toHaveLength(1);
     expect(taken.images[0].file.name).toBe('banner.png');
     expect(taken.images[0].file.type).toBe('image/png');
-    expect(withoutPendingImages(taken.markdown)).not.toContain('![');
+    const noted = withPendingNotes(taken.markdown);
+    expect(noted).not.toContain('![');
+    expect(noted).toContain('*Image not included: banner.png*');
     const placed = placeImages(taken.markdown, new Map([[taken.images[0].marker, 'atlas://file/newfile1']]));
     const back = markdownToBlocks(placed);
     expect(back.map((b) => b.type)).toEqual(['heading', 'paragraph', 'image', 'table']);
@@ -359,33 +620,27 @@ describe('Import reads an export back', () => {
 describe('importing a file that carries images', () => {
   const withImage = `# Plan\n\n![](${PNG} "banner.png")\n\nEnd.\n`;
   const answer = (docId: string, revision: number) => ({ docId, changed: true, revision, baseVersion: revision * 10 });
+  /** The page an earlier import of this file left, as the library reads it. */
+  const found = (sourceHash: string, revision: number, at = revision) => ({
+    doc: { _id: 'd1', sourceHash, sourceRevision: at, sourceBaseVersion: at * 10 },
+    revision,
+    baseVersion: revision * 10,
+  });
+  const nothing = async () => undefined;
 
-  const noSource = new Error('The source no longer exists');
-  const missing = (error: unknown) => error === noSource;
-
-  test('a new page is made without its images, then written again with them under the real hash', async () => {
-    const importDocument = vi
-      .fn()
-      .mockRejectedValueOnce(noSource)
-      .mockResolvedValueOnce(answer('d1', 1))
-      .mockResolvedValueOnce(answer('d1', 2));
+  test('a new page is made with a note for each image, under a hash of its own, then written with them', async () => {
+    const importDocument = vi.fn().mockResolvedValueOnce(answer('d1', 1)).mockResolvedValueOnce(answer('d1', 2));
     const upload = vi.fn().mockResolvedValue('atlas://file/f1');
-    const { result, failed } = await importWithImages(
-      { importDocument, upload, missing },
-      { markdown: withImage, sourceHash: 'h' },
-    );
-    expect(failed).toBeUndefined();
-    expect(result).toEqual(answer('d1', 2));
-    // First the file is offered to a page already imported from it; with versions given nothing new is made.
+    const done = await importWithImages({ importDocument, upload, find: nothing }, { markdown: withImage, sourceHash: 'h' });
+    expect(done).toEqual({ result: answer('d1', 2) });
+    // No write to ask whether the page exists: the first write makes it, and says what is still to come.
+    expect(importDocument).toHaveBeenCalledTimes(2);
     expect(importDocument.mock.calls[0][0]).toEqual({
-      markdown: '# Plan\n\n\n\nEnd.\n',
-      sourceHash: 'h',
-      expectedRevision: 0,
-      baseVersion: 0,
+      markdown: '# Plan\n\n*Image not included: banner.png*\n\nEnd.\n',
+      sourceHash: 'h:images',
     });
-    expect(importDocument.mock.calls[1][0]).toEqual({ markdown: '# Plan\n\n\n\nEnd.\n', sourceHash: 'h:images' });
     expect(upload).toHaveBeenCalledWith('d1', expect.objectContaining({ name: 'banner.png' }));
-    expect(importDocument.mock.calls[2][0]).toEqual({
+    expect(importDocument.mock.calls[1][0]).toEqual({
       markdown: '# Plan\n\n![](atlas://file/f1 "banner.png")\n\nEnd.\n',
       sourceHash: 'h',
       expectedRevision: 1,
@@ -393,35 +648,69 @@ describe('importing a file that carries images', () => {
     });
   });
 
-  test('the same file again, untouched since, is unchanged: nothing is made, uploaded or written', async () => {
-    const unchanged = { ...answer('d1', 2), changed: false };
-    const importDocument = vi.fn().mockResolvedValueOnce(unchanged);
+  test('the same file again, untouched since, writes nothing and uploads nothing', async () => {
+    const importDocument = vi.fn();
     const upload = vi.fn();
-    const { result } = await importWithImages({ importDocument, upload, missing }, { markdown: withImage, sourceHash: 'h' });
-    expect(result).toBe(unchanged);
-    expect(importDocument).toHaveBeenCalledTimes(1);
+    const done = await importWithImages(
+      { importDocument, upload, find: async () => found('h', 2) },
+      { markdown: withImage, sourceHash: 'h' },
+    );
+    expect(done).toEqual({ result: { docId: 'd1', changed: false, revision: 2, baseVersion: 20 } });
+    expect(importDocument).not.toHaveBeenCalled();
     expect(upload).not.toHaveBeenCalled();
   });
 
-  test('a page from this source that changed since is a conflict, and nothing is made', async () => {
-    const changed = new Error('conflict on d1');
-    const importDocument = vi.fn().mockRejectedValueOnce(changed);
+  test('a page from this file that changed since writes nothing: the person is shown it first', async () => {
+    const importDocument = vi.fn();
     const upload = vi.fn();
-    await expect(
-      importWithImages({ importDocument, upload, missing }, { markdown: withImage, sourceHash: 'h' }),
-    ).rejects.toBe(changed);
-    expect(importDocument).toHaveBeenCalledTimes(1);
+    for (const page of [found('h', 3, 2), found('older', 2)]) {
+      const done = await importWithImages({ importDocument, upload, find: async () => page }, { markdown: withImage, sourceHash: 'h' });
+      expect(done).toEqual({ existing: 'd1' });
+    }
+    expect(importDocument).not.toHaveBeenCalled();
     expect(upload).not.toHaveBeenCalled();
   });
 
-  test('replacing a page uploads to it first and writes it once', async () => {
+  test('a page an earlier import left without its images is finished, not made again', async () => {
+    const importDocument = vi.fn().mockResolvedValue(answer('d1', 2));
+    const upload = vi.fn().mockResolvedValue('atlas://file/f1');
+    const done = await importWithImages(
+      { importDocument, upload, find: async () => found('h:images', 1) },
+      { markdown: withImage, sourceHash: 'h' },
+    );
+    expect(done).toEqual({ result: answer('d1', 2) });
+    expect(upload).toHaveBeenCalledWith('d1', expect.any(File));
+    expect(importDocument).toHaveBeenCalledTimes(1);
+    expect(importDocument.mock.calls[0][0]).toEqual({
+      markdown: '# Plan\n\n![](atlas://file/f1 "banner.png")\n\nEnd.\n',
+      sourceHash: 'h',
+      expectedRevision: 1,
+      baseVersion: 10,
+    });
+  });
+
+  test('a page an earlier import left that someone has edited since is shown, not finished over their edit', async () => {
+    const importDocument = vi.fn();
+    const upload = vi.fn();
+    const done = await importWithImages(
+      { importDocument, upload, find: async () => found('h:images', 2, 1) },
+      { markdown: withImage, sourceHash: 'h' },
+    );
+    expect(done).toEqual({ existing: 'd1' });
+    expect(importDocument).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  test('replacing a page uploads to it first and writes it once, without looking it up again', async () => {
     const importDocument = vi.fn().mockResolvedValue(answer('d9', 5));
     const upload = vi.fn().mockResolvedValue('atlas://file/f2');
+    const find = vi.fn();
     await importWithImages(
-      { importDocument, upload, missing },
+      { importDocument, upload, find },
       { markdown: withImage, sourceHash: 'h' },
       { docId: 'd9', expectedRevision: 4, baseVersion: 40 },
     );
+    expect(find).not.toHaveBeenCalled();
     expect(upload).toHaveBeenCalledWith('d9', expect.any(File));
     expect(importDocument).toHaveBeenCalledTimes(1);
     expect(importDocument.mock.calls[0][0]).toEqual({
@@ -432,24 +721,67 @@ describe('importing a file that carries images', () => {
     });
   });
 
-  test('when an upload fails the new page is kept and the failure is reported', async () => {
-    const importDocument = vi.fn().mockRejectedValueOnce(noSource).mockResolvedValue(answer('d1', 1));
+  test('when an upload fails the new page keeps its notes and the failure is reported', async () => {
+    const importDocument = vi.fn().mockResolvedValue(answer('d1', 1));
     const upload = vi.fn().mockRejectedValue(new Error('offline'));
-    const { result, failed } = await importWithImages(
-      { importDocument, upload, missing },
-      { markdown: withImage, sourceHash: 'h' },
-    );
-    expect(result.docId).toBe('d1');
-    expect(failed).toEqual(new Error('offline'));
-    expect(importDocument).toHaveBeenCalledTimes(2);
+    const done = await importWithImages({ importDocument, upload, find: nothing }, { markdown: withImage, sourceHash: 'h' });
+    expect(done).toEqual({ result: answer('d1', 1), failed: new Error('offline') });
+    expect(importDocument).toHaveBeenCalledTimes(1);
+    expect(importDocument.mock.calls[0][0].markdown).toContain('*Image not included: banner.png*');
   });
 
   test('a file without images is one plain import', async () => {
     const importDocument = vi.fn().mockResolvedValue(answer('d1', 1));
     const upload = vi.fn();
-    await importWithImages({ importDocument, upload, missing }, { markdown: '# Plan\n', sourceHash: 'h' });
+    const find = vi.fn();
+    await importWithImages({ importDocument, upload, find }, { markdown: '# Plan\n', sourceHash: 'h' });
     expect(importDocument).toHaveBeenCalledWith({ markdown: '# Plan\n', sourceHash: 'h' });
     expect(upload).not.toHaveBeenCalled();
+    expect(find).not.toHaveBeenCalled();
+  });
+
+  test(`more than ${MAX_IMPORT_IMAGES} images are refused before anything is read or sent`, async () => {
+    const many = (n: number) => Array.from({ length: n }, (_, i) => `![](${PNG} "i${i}.png")`).join('\n\n');
+    const importDocument = vi.fn();
+    const upload = vi.fn();
+    const find = vi.fn();
+    await expect(
+      importWithImages({ importDocument, upload, find }, { markdown: many(MAX_IMPORT_IMAGES + 1), sourceHash: 'h' }),
+    ).rejects.toThrow(tooManyImages(MAX_IMPORT_IMAGES + 1));
+    expect(tooManyImages(201)).toBe('This file has 201 images. Import takes up to 200 at a time.');
+    expect([importDocument, upload, find].map((f) => f.mock.calls.length)).toEqual([0, 0, 0]);
+    // Exactly the limit goes ahead.
+    const done = await importWithImages(
+      { importDocument, upload, find: async () => found('h', 1) },
+      { markdown: many(MAX_IMPORT_IMAGES), sourceHash: 'h' },
+    );
+    expect(done).toMatchObject({ result: { changed: false } });
+  });
+
+  test('more text than a server takes is refused before anything is read or sent', async () => {
+    expect(tooMuchText('a'.repeat(900_000))).toBe(false);
+    expect(tooMuchText('a'.repeat(900_001))).toBe(true);
+    // Under the character limit, over what the core reads in one call (2 MiB) once sent as UTF-8.
+    expect(tooMuchText('中'.repeat(700_000))).toBe(true);
+    const importDocument = vi.fn();
+    const upload = vi.fn();
+    const find = vi.fn();
+    for (const markdown of [`# Long\n\n${'a'.repeat(900_001)}`, `# Long\n\n${'中'.repeat(700_000)}\n\n![](${PNG})`]) {
+      await expect(importWithImages({ importDocument, upload, find }, { markdown, sourceHash: 'h' })).rejects.toThrow(
+        TOO_MUCH_TEXT,
+      );
+    }
+    expect([importDocument, upload, find].map((f) => f.mock.calls.length)).toEqual([0, 0, 0]);
+  });
+
+  test('an image is measured as the address it will get, so one large image does not make the text too long', async () => {
+    const big = `![](data:image/png;base64,${'A'.repeat(1_200_000)} "big.png")`;
+    const importDocument = vi.fn();
+    const done = await importWithImages(
+      { importDocument, upload: vi.fn(), find: async () => found('h', 1) },
+      { markdown: `# Big\n\n${big}\n`, sourceHash: 'h' },
+    );
+    expect(done).toMatchObject({ result: { changed: false } });
   });
 
   test('the same file again, untouched since, is up to date rather than a conflict', () => {
@@ -458,8 +790,15 @@ describe('importing a file that carries images', () => {
     expect(alreadyImported(latest, 'other')).toBe(false);
     expect(alreadyImported({ ...latest, revision: 3 }, 'h')).toBe(false);
     expect(alreadyImported({ ...latest, baseVersion: 21 }, 'h')).toBe(false);
-    const source = readFileSync(new URL('../src/knowledge/ImportDocument.tsx', import.meta.url), 'utf8');
-    expect(source).toMatch(/if \(alreadyImported\(current, file\.sourceHash\)\)/);
+  });
+
+  test('a note for a pending image names it, escaped, and falls back to its caption', () => {
+    expect(withPendingNotes('![](atlas-import-image-1 "a_b*.png")')).toBe('*Image not included: a\\_b\\*.png*');
+    expect(withPendingNotes('![The mark](atlas-import-image-2)')).toBe('*Image not included: The mark*');
+    expect(withPendingNotes('![](atlas-import-image-3)')).toBe('*Image not included: an image*');
+    expect(markdownToBlocks(withPendingNotes('![](atlas-import-image-1 "a_b*.png")'))[0].content).toEqual([
+      text('Image not included: a_b*.png', { italic: true }),
+    ]);
   });
 });
 

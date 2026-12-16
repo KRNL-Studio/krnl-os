@@ -29,6 +29,16 @@ export function conflictDocId(error: unknown): Id<'docs'> | undefined {
   return typeof data.docId === 'string' ? (data.docId as Id<'docs'>) : undefined;
 }
 
+/**
+ * The separate draft the core saved when an import collided with a page that changed (shared workspaces keep the
+ * file's text that way rather than lose it), or undefined when none was saved.
+ */
+export function separateDraftId(error: unknown): Id<'docs'> | undefined {
+  if (!isConflict(error) || !(error instanceof ConvexError)) return undefined;
+  const data = error.data as { conflictDocId?: unknown };
+  return typeof data.conflictDocId === 'string' ? (data.conflictDocId as Id<'docs'>) : undefined;
+}
+
 type ImportedDocument = {
   title: string;
   markdown?: string;
