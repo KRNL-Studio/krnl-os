@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { api } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
 
@@ -73,10 +73,16 @@ test('dead codes all fail the same way', async () => {
 test('guessing codes is rate limited', async () => {
   const { t } = await world();
   const x = await signIn(t, 'Guesser');
-  for (let i = 0; i < 10; i++) {
-    expect(await x.mutation(api.rooms.enter, { code: `AAAA-AAA${i}` })).toMatchObject({ ok: false, error: expect.stringMatching(/does not open/) });
+  // Ten guesses a minute, one back every six seconds: hold the clock still while they are used up.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    for (let i = 0; i < 10; i++) {
+      expect(await x.mutation(api.rooms.enter, { code: `AAAA-AAA${i}` })).toMatchObject({ ok: false, error: expect.stringMatching(/does not open/) });
+    }
+    expect(await x.mutation(api.rooms.enter, { code: 'AAAA-AAAB' })).toMatchObject({ ok: false, error: expect.stringMatching(/Too many tries/) });
+  } finally {
+    vi.useRealTimers();
   }
-  expect(await x.mutation(api.rooms.enter, { code: 'AAAA-AAAB' })).toMatchObject({ ok: false, error: expect.stringMatching(/Too many tries/) });
 });
 
 test('admins can narrow access and remove people; the last owner stays', async () => {

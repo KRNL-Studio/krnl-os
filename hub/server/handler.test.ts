@@ -390,21 +390,30 @@ test('pairing rejects oversized JSON and unmatched surrogate escapes on either b
   expect(valid.status).toBe(403);
 });
 
+// An address gets twenty pairing tries, and one back every three seconds: the two tests below hold Date
+// still while they use them up, so a slow run is not handed one back part way.
 test('pairing attempts are limited per address, so a flood from one address leaves others alone', async () => {
-  for (let i = 0; i < 20; i++) expect((await pair('198.51.100.9')).status).toBe(403);
-  expect(await message(await pair('198.51.100.9'))).toBe('Too many tries; wait a minute');
-  expect(await message(await pair('203.0.113.20'))).toMatch(/expired/);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    for (let i = 0; i < 20; i++) expect((await pair('198.51.100.9')).status).toBe(403);
+    expect(await message(await pair('198.51.100.9'))).toBe('Too many tries; wait a minute');
+    expect(await message(await pair('203.0.113.20'))).toMatch(/expired/);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test('on Vercel the forwarded address keys the limit, not the platform socket', async () => {
   const previous = process.env.VERCEL;
   process.env.VERCEL = '1';
+  vi.useFakeTimers({ toFake: ['Date'] });
   try {
     const forwarded = (address: string) => pair('10.0.0.1', { 'x-vercel-forwarded-for': address });
     for (let i = 0; i < 20; i++) expect((await forwarded('198.51.100.30')).status).toBe(403);
     expect(await message(await forwarded('198.51.100.30'))).toBe('Too many tries; wait a minute');
     expect(await message(await forwarded('198.51.100.31'))).toMatch(/expired/);
   } finally {
+    vi.useRealTimers();
     if (previous === undefined) delete process.env.VERCEL;
     else process.env.VERCEL = previous;
   }
