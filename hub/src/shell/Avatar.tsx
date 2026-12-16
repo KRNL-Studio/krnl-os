@@ -12,6 +12,19 @@ export function avatarPx(size: AvatarSize): number {
 }
 
 /**
+ * The letters an avatar shows: two initials, or one in the 16 px avatar, where two 10 px capitals ("MW") ran past
+ * the circle's edge.
+ */
+export function initialsOf(name: string, size: AvatarSize): string {
+  return name
+    .split(/[\s@._-]+/)
+    .filter(Boolean)
+    .slice(0, size === 'xs' ? 1 : 2)
+    .map((w) => w[0].toUpperCase())
+    .join('');
+}
+
+/**
  * A person's picture or initials. Initials sit on the person's identity tint (src/lib/identity.ts).
  * People are round, agents are squares with a 4 px radius: the shape says which.
  */
@@ -32,12 +45,7 @@ export function Avatar({
   if (url && !agent) {
     return <img data-slot="avatar" src={url} alt="" className={cn('shrink-0 rounded-full object-cover', className)} style={{ width: px, height: px }} />;
   }
-  const initials = name
-    .split(/[\s@._-]+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((w) => w[0].toUpperCase())
-    .join('');
+  const initials = initialsOf(name, size);
   const style = { width: px, height: px, '--h': hueOf(name) } as CSSProperties;
   return (
     <span

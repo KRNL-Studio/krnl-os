@@ -635,7 +635,7 @@ until wave 5.
 ### 3.16 Avatar
 
 Sizes `xs` 16, `sm` 20, `md` 24, `lg` 32. Full radius, `.id-tint`, initials 10/600 (xs, sm) or 12/600 (md,
-lg). Presence ring per 2.5. Agent avatars: `--radius-xs` square. Stack: -4 px overlap, max 3 then "+n".
+lg). `xs` shows one initial: two 10 px capitals run past a 16 px circle. Presence ring per 2.5. Agent avatars: `--radius-xs` square. Stack: -4 px overlap, max 3 then "+n".
 Old sizes map until wave 5: `2xs`, `xs` to `xs`; `sm` to `sm`; `md`, `default` to `md`; `lg`, `xl`, `2xl` to
 `lg`.
 
