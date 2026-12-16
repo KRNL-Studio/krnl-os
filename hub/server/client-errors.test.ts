@@ -3,7 +3,7 @@
 // local test database, like handler-platform.test.ts.
 import { readFileSync } from 'node:fs';
 import postgres from 'postgres';
-import { afterAll, afterEach, beforeAll, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, test, vi } from 'vitest';
 import { ddl } from './engine/sql';
 import { dropSchema } from './testing';
 
@@ -12,6 +12,7 @@ const SCHEMA = `atlas_errors_${process.pid}_${Math.random().toString(36).slice(2
 let handle: typeof import('./handler').handle;
 let reportServerError: typeof import('./clientErrors').reportServerError;
 let SERVER_REPORTS_PER_MINUTE: number;
+let CLIENT_ERRORS_PER_MINUTE: number;
 let sql: postgres.Sql<Record<string, never>>;
 const later: Promise<unknown>[] = [];
 
@@ -25,10 +26,11 @@ beforeAll(async () => {
   process.env.ATLAS_REALTIME = 'off';
   process.env.WORKOS_CLIENT_ID = 'client_test';
   handle = (await import('./handler')).handle;
-  ({ reportServerError, SERVER_REPORTS_PER_MINUTE } = await import('./clientErrors'));
+  ({ reportServerError, SERVER_REPORTS_PER_MINUTE, CLIENT_ERRORS_PER_MINUTE } = await import('./clientErrors'));
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await Promise.allSettled(later.splice(0));
   await sql.unsafe(`delete from ${SCHEMA}.documents where tbl = 'clientErrors'`);
   await sql.unsafe(`delete from ${SCHEMA}.rpc_calls`);
@@ -39,6 +41,16 @@ afterAll(async () => {
   await dropSchema(sql, SCHEMA);
   await sql.end();
 });
+
+// The report limit counts in one-minute windows of the wall clock (server/rpcLimit.ts), so a test that
+// counts to it pins Date first. Only Date: timers and the Postgres client run as usual. Unpinned, a minute
+// that ended between the first report and the last started the count again.
+const MINUTE = 60_000;
+const pinDate = (at: number) => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(at);
+};
+const thisMinute = () => Math.floor(Date.now() / MINUTE) * MINUTE;
 
 const saved = async () => {
   await Promise.allSettled(later.splice(0));
@@ -85,12 +97,30 @@ test('a malformed or oversized report is refused and nothing is kept', async () 
 });
 
 test('reports are limited per caller, and one caller cannot use up another’s', async () => {
+  pinDate(thisMinute() + MINUTE / 2);
   for (let i = 0; i < 10; i++) expect((await post({ message: `Boom ${'x'.repeat(i)}`, route: '/' })).status).toBe(204);
   const refused = await post({ message: 'Boom again', route: '/' });
   expect(refused.status).toBe(429);
   expect(Number(refused.headers.get('retry-after'))).toBeGreaterThan(0);
   expect((await post({ message: 'From elsewhere', route: '/' }, '198.51.100.9')).status).toBe(204);
   expect(await saved()).toHaveLength(11);
+});
+
+test('the limit is per minute of the clock: a new minute gives a new allowance', async () => {
+  const next = thisMinute() + MINUTE;
+  pinDate(next - 1);
+  for (let i = 0; i < CLIENT_ERRORS_PER_MINUTE; i++)
+    expect((await post({ message: `Late ${'x'.repeat(i)}`, route: '/' })).status).toBe(204);
+  const refused = await post({ message: 'One too many', route: '/' });
+  expect(refused.status).toBe(429);
+  // The minute ends one millisecond later: the caller is told to wait the shortest time there is.
+  expect(refused.headers.get('retry-after')).toBe('1');
+  vi.setSystemTime(next);
+  expect((await post({ message: 'A new minute', route: '/' })).status).toBe(204);
+  const messages = (await saved()).map((row) => row.message);
+  expect(messages).toHaveLength(CLIENT_ERRORS_PER_MINUTE + 1);
+  expect(messages).toContain('A new minute');
+  expect(messages).not.toContain('One too many');
 });
 
 test('a report does not use up the caller’s allowance for the app itself', async () => {
