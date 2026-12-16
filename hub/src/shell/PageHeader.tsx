@@ -60,9 +60,8 @@ function RoutedHeader(props: PageHeaderProps) {
 
 function HeaderView({ trail, title, headless, actions, chips, tabs }: PageHeaderProps & { tabs?: ReturnType<typeof useProjectTabs> }) {
   const items: Crumb[] = trail?.length ? trail : [{ label: title }];
-  // With the tabs, the crumbs after the project's name only say which tab this is, so from 768 px the tab says it
-  // instead: they stay for a screen reader and on a phone. A last crumb that is a control (a channel switcher) is
-  // drawn after the tabs, so the tabs never move sideways from one tab page to the next.
+  // A tab names its page. Keep the matching crumb for screen readers. The channel switcher follows the
+  // project name on a phone and the tabs from 768 px, so the tabs stay in place when the page changes.
   const tabbed = !!tabs && items.length > 1;
   const control = tabbed && typeof items[items.length - 1].label !== 'string' ? items[items.length - 1] : undefined;
   const sidebar = useOptionalSidebar();
