@@ -44,6 +44,15 @@ describe('an image is read only when it fits the room left', () => {
     expect(blob).not.toHaveBeenCalled();
   });
 
+  test('with no size from the store nor the server, nothing is read', async () => {
+    const cancel = vi.fn(async () => undefined);
+    const blob = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, headers: new Headers(), body: { cancel }, blob })));
+    expect(await imageAsData(URL_OF, 10_000, async () => ({ ...stored(0), size: null }))).toBeUndefined();
+    expect(cancel).toHaveBeenCalled();
+    expect(blob).not.toHaveBeenCalled();
+  });
+
   test('an image that fits comes back as a data address', async () => {
     vi.stubGlobal(
       'fetch',

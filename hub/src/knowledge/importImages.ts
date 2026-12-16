@@ -105,11 +105,13 @@ export const TOO_MUCH_TEXT = 'This file has too much text to import.';
 export const tooManyImages = (count: number) =>
   `This file has ${count} images. Import takes up to ${MAX_IMPORT_IMAGES} at a time.`;
 
-/** Whether `content` (Markdown, or blocks as JSON) is more than either server takes in one import. */
-export function tooMuchText(content: string) {
-  return (
-    content.length > MAX_IMPORT_CHARACTERS || new TextEncoder().encode(JSON.stringify(content)).length > MAX_IMPORT_BYTES
-  );
+/**
+ * Whether `content` is more than either server takes in one import: Markdown, or blocks as JSON (the servers count
+ * the characters of `JSON.stringify(blocks)`). `sent` is how it travels in the call: Markdown as a JSON string, blocks
+ * as they are.
+ */
+export function tooMuchText(content: string, sent = JSON.stringify(content)) {
+  return content.length > MAX_IMPORT_CHARACTERS || new TextEncoder().encode(sent).length > MAX_IMPORT_BYTES;
 }
 
 /** The address an uploaded image gets, as long as one can be: what the text of an import is measured with. */
@@ -139,7 +141,8 @@ export type ImageImport<Id> = { result: Imported<Id>; failed?: unknown } | { exi
  * - Replacing a page imported before (`existing`): its id is known, so the images go up first and the page is
  *   written once.
  * - Otherwise `find` reads the page imported from this file, if there is one, without writing anything (no import
- *   call can ask that: the core saves a separate draft when an import collides with a changed page).
+ *   call can ask that: the core saves a separate draft when an import collides with a changed page). When it could
+ *   not read far enough to know, the first write goes under the file's own hash instead (see below).
  *   - Unchanged since this very file: nothing to do.
  *   - Made by an earlier import of this file whose images never arrived, and untouched since: they are added now.
  *   - Changed since: `existing`, for the person to review.
@@ -153,8 +156,11 @@ export async function importWithImages<Id>(
   steps: {
     importDocument: (args: ImportArgs) => Promise<Imported<Id>>;
     upload: (docId: Id, file: File) => Promise<string>;
-    /** The page imported from this file before, read without writing, or undefined when there is none. */
-    find: () => Promise<ImportedPage<Id> | undefined>;
+    /**
+     * The page imported from this file before, read without writing; undefined when there is none, and 'unknown' when
+     * the library was too large to read to the end.
+     */
+    find: () => Promise<ImportedPage<Id> | undefined | 'unknown'>;
   },
   file: { markdown: string; sourceHash: string },
   existing?: { docId: Id; expectedRevision: number; baseVersion: number },
@@ -184,6 +190,18 @@ export async function importWithImages<Id>(
       result: await complete(existing.docId, { revision: existing.expectedRevision, baseVersion: existing.baseVersion }),
     };
   const found = await steps.find();
+  if (found === 'unknown') {
+    // A page from this file may be there unread, so the first write goes under the file's own hash: an unchanged page
+    // then takes nothing, and a changed one is a conflict like any import's. A page left without its images this way
+    // is taken for the finished import, which is the price of not knowing.
+    const first = await steps.importDocument({ markdown: withPendingNotes(inline.markdown), sourceHash: file.sourceHash });
+    if (!first.changed) return { result: first };
+    try {
+      return { result: await complete(first.docId, first) };
+    } catch (failed) {
+      return { result: first, failed };
+    }
+  }
   if (found) {
     const id = found.doc._id;
     const here = { docId: id, changed: false, revision: found.revision, baseVersion: found.baseVersion };

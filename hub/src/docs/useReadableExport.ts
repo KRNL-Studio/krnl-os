@@ -7,7 +7,7 @@ import { fileId } from '@/knowledge/attachments';
 import { readableMarkdown, type ExportBlock, type LossKind, type Losses } from './markdownExport';
 
 /** What the server says of a stored file: where to read it, and how big it is. */
-export type StoredFile = { url: string; size: number; contentType: string };
+export type StoredFile = { url: string; size: number | null; contentType: string };
 
 /** How many characters `bytes` of a file take as a `data:` address. */
 export const dataLength = (bytes: number, contentType: string) =>
@@ -26,10 +26,14 @@ export async function imageAsData(
   const storageId = fileId(url);
   const stored = storageId ? await resolve(storageId) : undefined;
   if (!stored || !stored.contentType.startsWith('image/')) return undefined;
-  if (dataLength(stored.size, stored.contentType) > room) return undefined;
+  const size = stored.size;
+  const known = typeof size === 'number' && Number.isFinite(size);
+  if (typeof size === 'number' && known && dataLength(size, stored.contentType) > room) return undefined;
   const response = await fetch(new URL(stored.url, location.href));
   const sent = Number(response.headers.get('content-length') ?? Number.NaN);
-  if (!response.ok || (Number.isFinite(sent) && dataLength(sent, stored.contentType) > room)) {
+  // With no size from either the store or the server, the read could be any length: it is not started.
+  const tooBig = Number.isFinite(sent) ? dataLength(sent, stored.contentType) > room : !known;
+  if (!response.ok || tooBig) {
     await response.body?.cancel().catch(() => undefined);
     return undefined;
   }

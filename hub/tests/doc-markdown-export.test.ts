@@ -163,6 +163,33 @@ describe('readable Markdown', () => {
     expect(read.mock.calls).toEqual([['atlas://file/one', PNG.length]]);
   });
 
+  test('no more images go in than Import takes from one file, so the download can be imported again', async () => {
+    const blocks: ExportBlock[] = Array.from({ length: 201 }, (_, i) => ({ type: 'image', props: { url: `atlas://file/i${i}`, name: `i${i}.png` } }));
+    const read = vi.fn(async () => PNG);
+    const { markdown, losses } = await readableMarkdown(blocks, { origin: ORIGIN, image: read });
+    expect(read).toHaveBeenCalledTimes(200);
+    expect(losses).toEqual({ images: 1 });
+    expect(markdown).toContain('*Image not included: i200.png*');
+    expect(takeInlineImages(markdown).images).toHaveLength(MAX_IMPORT_IMAGES);
+  });
+
+  test('inline SVG, which Import keeps as text, has a budget of its own', async () => {
+    const svg = `data:image/svg+xml;base64,${'A'.repeat(200_000)}`;
+    const { markdown, losses } = await readableMarkdown(
+      [
+        { type: 'image', props: { url: 'atlas://file/a', name: 'a.svg' } },
+        { type: 'image', props: { url: 'atlas://file/b', name: 'b.svg' } },
+        { type: 'image', props: { url: 'atlas://file/c', name: 'c.png' } },
+      ],
+      { origin: ORIGIN, image: async (url) => (url.endsWith('c') ? PNG : svg) },
+    );
+    expect(markdown).toContain(`![](${svg} "a.svg")`);
+    expect(markdown).toContain('*Image not included: b.svg*');
+    expect(markdown).toContain(`![](${PNG} "c.png")`);
+    expect(losses).toEqual({ images: 1 });
+    expect(tooMuchText(placeImages(takeInlineImages(markdown).markdown, new Map()))).toBe(false);
+  });
+
   test('an image too large for the room left is named, and the next one that fits still goes in', async () => {
     const big = `data:image/png;base64,${'A'.repeat(PNG.length * 2)}`;
     const image = vi.fn(async (url: string, room: number) => {
@@ -701,6 +728,27 @@ describe('importing a file that carries images', () => {
     expect(upload).not.toHaveBeenCalled();
   });
 
+  test('a library too large to read to the end: the first write goes under the file\'s own hash', async () => {
+    // An unchanged page from this file, unread: the import takes nothing, and nothing is uploaded.
+    const unchanged = { ...answer('d1', 2), changed: false };
+    const importDocument = vi.fn().mockResolvedValueOnce(unchanged);
+    const upload = vi.fn();
+    const done = await importWithImages(
+      { importDocument, upload, find: async () => 'unknown' as const },
+      { markdown: withImage, sourceHash: 'h' },
+    );
+    expect(done).toEqual({ result: unchanged });
+    expect(importDocument.mock.calls[0][0]).toEqual({ markdown: '# Plan\n\n*Image not included: banner.png*\n\nEnd.\n', sourceHash: 'h' });
+    expect(upload).not.toHaveBeenCalled();
+    // No such page: it is made, then its images are added.
+    const make = vi.fn().mockResolvedValueOnce(answer('d2', 1)).mockResolvedValueOnce(answer('d2', 2));
+    const up = vi.fn().mockResolvedValue('atlas://file/f1');
+    expect(await importWithImages({ importDocument: make, upload: up, find: async () => 'unknown' as const }, { markdown: withImage, sourceHash: 'h' })).toEqual({
+      result: answer('d2', 2),
+    });
+    expect(make.mock.calls[1][0]).toMatchObject({ sourceHash: 'h', expectedRevision: 1, baseVersion: 10 });
+  });
+
   test('replacing a page uploads to it first and writes it once, without looking it up again', async () => {
     const importDocument = vi.fn().mockResolvedValue(answer('d9', 5));
     const upload = vi.fn().mockResolvedValue('atlas://file/f2');
@@ -763,6 +811,11 @@ describe('importing a file that carries images', () => {
     expect(tooMuchText('a'.repeat(900_001))).toBe(true);
     // Under the character limit, over what the core reads in one call (2 MiB) once sent as UTF-8.
     expect(tooMuchText('中'.repeat(700_000))).toBe(true);
+    // Blocks travel as they are, and the servers count the characters of their JSON.
+    const blocks = JSON.stringify([{ type: 'paragraph', content: [{ type: 'text', text: '"'.repeat(440_000) }] }]);
+    expect(blocks.length).toBeLessThan(900_000);
+    expect(tooMuchText(blocks, blocks)).toBe(false);
+    expect(tooMuchText(`${blocks}${'x'.repeat(900_000 - blocks.length + 1)}`, blocks)).toBe(true);
     const importDocument = vi.fn();
     const upload = vi.fn();
     const find = vi.fn();

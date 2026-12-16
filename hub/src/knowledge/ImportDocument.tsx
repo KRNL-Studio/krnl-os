@@ -17,7 +17,7 @@ import {
 } from '@/components/ui/dialog';
 import { errorText } from '@/lib/errors';
 import { useAuth } from '@/auth';
-import { conflictDocId, documentUrl, parseImportedDocument, readableError, separateDraftId } from './document';
+import { conflictDocId, documentUrl, isConflict, parseImportedDocument, readableError, separateDraftId } from './document';
 import { uploadDocumentAttachment } from './attachments';
 import { alreadyImported, importWithImages, TOO_MUCH_TEXT, tooMuchText, type ImportedPage } from './importImages';
 
@@ -72,9 +72,10 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
   /**
    * The page imported from `sourceId` before, read from the library without writing anything, or undefined. An import
    * matches a source anywhere in the workspace, so the whole workspace is read, at most `LOOKUP_PAGES` pages of it:
-   * past that, or for an archived page, the import goes ahead and a collision is reported as any import's is.
+   * past that the answer is 'unknown' (see importWithImages), and an archived page is not found, so the import
+   * collides with it as any import does.
    */
-  const findImported = async (sourceId: string): Promise<ImportedPage<Id<'docs'>> | undefined> => {
+  const findImported = async (sourceId: string): Promise<ImportedPage<Id<'docs'>> | undefined | 'unknown'> => {
     let cursor: string | null = null;
     for (let read = 0; read < LOOKUP_PAGES; read++) {
       const listed = (await backend.query(api.knowledge.page, {
@@ -86,7 +87,7 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
       if (listed.isDone) return undefined;
       cursor = listed.continueCursor;
     }
-    return undefined;
+    return 'unknown';
   };
 
   /** A page from this source that changed since: unless it is this very file, show it before replacing it. */
@@ -129,7 +130,8 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
         void navigate(documentUrl({ _id: docId, workspaceId, projectId: version?.doc.projectId ?? projectId }));
       };
       const { markdown, sourceHash, ...rest } = place;
-      if (markdown === undefined && tooMuchText(JSON.stringify(place.blocks ?? []))) throw new Error(TOO_MUCH_TEXT);
+      const blocks = JSON.stringify(place.blocks ?? []);
+      if (markdown === undefined && tooMuchText(blocks, blocks)) throw new Error(TOO_MUCH_TEXT);
       const done =
         markdown === undefined
           ? { result: await importDocument({ ...place, ...(version ? versionsOf(version) : {}) }), failed: undefined }
@@ -151,7 +153,15 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
       const { result, failed } = done;
       setPending(null);
       setLatest(null);
-      if (failed) {
+      const saved = separateDraftId(failed);
+      if (saved) {
+        // Someone changed the new page while its images went up: the core kept the finished file as a draft.
+        toast.error('The page changed while its images were added, so the file with its images was saved as a separate draft.', {
+          action: { label: 'Open the draft', onClick: () => open(saved) },
+        });
+      } else if (isConflict(failed)) {
+        toast.error('The page changed while its images were added. Import the file again to add them.');
+      } else if (failed) {
         // Importing the same file again finishes the page; a copy has a source of its own, so it cannot be.
         const next = copy ? 'Add them to the copy by hand.' : 'Import the file again to add them.';
         toast.error(`The page was imported without its images. ${readableError(failed, errorText)} ${next}`);
@@ -240,7 +250,8 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
               onClick={() => {
                 setPending(null);
                 setDraft(null);
-                void navigate(documentUrl({ _id: draft, workspaceId, projectId }));
+                // The core keeps the draft in the import's project, or the existing page's when the import names none.
+                void navigate(documentUrl({ _id: draft, workspaceId, projectId: projectId ?? latest?.doc.projectId }));
               }}
             >
               Open the separate draft

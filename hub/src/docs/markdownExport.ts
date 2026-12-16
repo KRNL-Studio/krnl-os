@@ -87,6 +87,13 @@ export type ReadableMarkdown = { markdown: string; losses: Losses };
 
 /** Import takes Markdown files up to 25 MB, so a download stays under it with room for the text. */
 export const IMAGE_BUDGET = 20 * 1024 * 1024;
+/** Import uploads at most this many images from one file (importImages.ts), so a download carries no more. */
+export const MAX_IMAGES = 200;
+/**
+ * Import makes each image a file of the page, except an SVG, which stays in the text (it could carry script), and
+ * the text an import sends is capped at 900,000 characters. SVGs share this much of that, so the file comes back.
+ */
+export const SVG_BUDGET = 300_000;
 
 const MEDIA = new Set(['image', 'video', 'audio', 'file']);
 const LISTS = new Set(['bulletListItem', 'numberedListItem', 'checkListItem', 'toggleListItem']);
@@ -629,10 +636,17 @@ export async function readableMarkdown(blocks: ExportBlock[], options: MarkdownO
   const own = (url: string) => ownFile(url, options.own);
   const files: Files = { own, inside: new Map() };
   let room = options.budget ?? IMAGE_BUDGET;
+  let svgRoom = SVG_BUDGET;
+  let count = 0;
   for (const url of imageUrls(blocks, own)) {
-    const data = room > 0 ? await options.image?.(url, room).catch(() => undefined) : undefined;
-    const fits = data !== undefined && data.length <= room;
-    if (fits) room -= data.length;
+    const data = room > 0 && count < MAX_IMAGES ? await options.image?.(url, room).catch(() => undefined) : undefined;
+    const svg = data?.startsWith('data:image/svg') ?? false;
+    const fits = data !== undefined && data.length <= room && (!svg || data.length <= svgRoom);
+    if (fits) {
+      room -= data.length;
+      if (svg) svgRoom -= data.length;
+      else count++;
+    }
     files.inside.set(url, fits ? data : undefined);
   }
   const ctx: Context = { origin: options.origin, files, losses: {} };
