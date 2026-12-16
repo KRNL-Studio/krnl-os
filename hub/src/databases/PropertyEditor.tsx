@@ -1,8 +1,8 @@
 import { FormulaEditor } from './FormulaEditor';
-import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
-import { ArrowLeft, ChevronRight, GripVertical, Pencil, Plus, Search, Trash2, Type, X } from 'lucide-react';
+import { AlertCircle, ArrowLeft, ChevronRight, GripVertical, Pencil, Plus, Search, Trash2, Type, X } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
@@ -21,6 +21,7 @@ import { typeLabel, typeMeta } from './propertyTypes';
 import { OptionSelect } from '@/components/OptionSelect';
 import { propertyTypes, rollupOperations, resultType, type Property, type PropertyType } from '../../shared/databases';
 import { Hint } from '@/components/Hint';
+import { canSave, freeName, nameProblem } from './propertyChecks';
 
 const pickable = propertyTypes.filter((t) => t !== 'title');
 /** "Sum", "Percent empty": a setting's name as a menu shows it. */
@@ -158,6 +159,8 @@ export function PropertyEditor({
   };
   const options = settings.options ?? [];
   const status = draft?.type === 'status';
+  const badName = draft ? nameProblem(draft, properties) : undefined;
+  const nameErrorId = useId();
   // Saved in the order they came, which is the order of the board's columns: grouping them is only how the editor
   // lists a status's options, so opening the editor and saving changes no column's place.
   const setOptions = (next: Option[]) => setSettings({ options: next });
@@ -199,7 +202,7 @@ export function PropertyEditor({
     else
       setDraft({
         id: `p_${crypto.randomUUID().replace(/-/g, '')}`,
-        name: typeLabel(type),
+        name: freeName(typeLabel(type), properties),
         type,
         settings: fresh,
       });
@@ -208,7 +211,7 @@ export function PropertyEditor({
   };
   const beginNew = () => {
     setIsNew(true);
-    setDraft({ id: `p_${crypto.randomUUID().replace(/-/g, '')}`, name: 'New property', type: 'text' });
+    setDraft({ id: `p_${crypto.randomUUID().replace(/-/g, '')}`, name: freeName('New property', properties), type: 'text' });
     setQuery('');
     setView({ step: 'type' });
   };
@@ -497,9 +500,18 @@ export function PropertyEditor({
                   <Input
                     className="max-md:min-h-11"
                     aria-label="Property name"
+                    maxLength={100}
+                    aria-invalid={!!badName}
+                    aria-describedby={badName ? nameErrorId : undefined}
                     value={draft.name}
                     onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                   />
+                  {badName && (
+                    <span id={nameErrorId} role="alert" className="flex items-start gap-1.5 text-sm text-danger-fg">
+                      <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+                      <span className="min-w-0 break-words">{badName}</span>
+                    </span>
+                  )}
                 </label>
                 {draft.type === 'relation' && (
                   <label className="block space-y-1.5">
@@ -747,9 +759,7 @@ export function PropertyEditor({
                     <Button
                       className="max-md:min-h-11"
                       onClick={() => void save()}
-                      disabled={
-                        !draft.name.trim() || (draft.type === 'formula' && !settings.formula?.expression.trim())
-                      }
+                      disabled={!canSave(draft, properties)}
                     >
                       {isNew ? 'Add property' : 'Save property'}
                     </Button>

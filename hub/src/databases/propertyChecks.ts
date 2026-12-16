@@ -1,0 +1,48 @@
+import { formulaDependencies, parseFormula } from '../../shared/databaseFormula';
+import type { Property } from '../../shared/databases';
+
+/**
+ * The editor's copy of the checks the server makes when a property is saved (validateProperties in
+ * convex/lib/databaseValues.ts and database_values.rs in krnl-api), so a property the server would
+ * refuse cannot be added and the reason shows at the field.
+ */
+
+/** `base`, or `base 2`, `base 3` and on: the first name no other property has. Case is ignored, as the server ignores it. */
+export function freeName(base: string, properties: Property[]) {
+  const taken = new Set(properties.map((p) => p.name.toLowerCase()));
+  let name = base;
+  for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${base} ${n}`;
+  return name;
+}
+
+/** Why the draft's name cannot be saved, or undefined when it can. */
+export function nameProblem(draft: Property, properties: Property[]) {
+  if (!draft.name.trim()) return 'Give the property a name.';
+  const other = properties.find((p) => p.id !== draft.id && p.name.toLowerCase() === draft.name.toLowerCase());
+  if (other) return `Another property is called “${other.name}”. Choose a different name.`;
+  return undefined;
+}
+
+/** Why a formula cannot be saved: it does not parse, or it names a property the database does not have. */
+export function formulaProblem(draft: Property, properties: Property[]) {
+  const formula = draft.settings?.formula;
+  if (!formula?.expression.trim()) return undefined;
+  try {
+    const names = formulaDependencies(parseFormula(formula.expression)).properties;
+    const all = [...properties.filter((p) => p.id !== draft.id), draft];
+    const missing = names.find((name) => !all.some((q) => q.name === name || q.id === formula.bindings?.[name]));
+    return missing === undefined ? undefined : `No property is called “${missing}”.`;
+  } catch (e) {
+    return e instanceof Error ? e.message : 'Invalid formula';
+  }
+}
+
+/** Whether the editor's Add or Save button can send the draft: every field the server requires is filled and valid. */
+export function canSave(draft: Property, properties: Property[]) {
+  const s = draft.settings;
+  if (nameProblem(draft, properties)) return false;
+  if (draft.type === 'formula') return !!s?.formula?.expression.trim() && !formulaProblem(draft, properties);
+  if (draft.type === 'relation') return !!s?.relation?.databaseId;
+  if (draft.type === 'rollup') return properties.some((p) => p.id === s?.rollup?.relationId && p.type === 'relation');
+  return true;
+}
