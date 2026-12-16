@@ -1,0 +1,100 @@
+// @vitest-environment happy-dom
+// First run with an import (kernel-ui-spec 7, Welcome and first run): once an export has come in, the screen says
+// so and opens it, and no longer asks for a name. The first screen offers no MCP connections and no real
+// company's name as its example.
+import { act, createElement as h } from 'react';
+import { createRoot } from 'react-dom/client';
+import { MemoryRouter } from 'react-router';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import type { ImportReport } from '../src/export/importer';
+
+vi.mock('../src/backend/react', () => ({
+  useQuery: () => undefined,
+  useMutation: () => vi.fn(),
+  // The core: it answers attachments:limits, so it can take an import.
+  useConvex: () => ({ query: () => Promise.resolve({ maxBytes: 1, filesAtOnce: 1 }) }),
+}));
+vi.mock('../src/auth', () => ({ useAuth: () => ({ getAccessToken: async () => 't', user: null }) }));
+vi.mock('../src/components/texture/TextureField', () => ({ TextureField: () => null }));
+
+const { importWorkspaceExport } = vi.hoisted(() => {
+  const report: ImportReport = {
+    workspaceId: 'w9',
+    name: 'Northwind',
+    imported: { projects: 2, issues: 14 },
+    files: 0,
+    formerMembers: 3,
+    leftOut: [{ table: 'apiKeys', rows: 2, why: 'Keys are made again on each device.' }],
+  };
+  return { importWorkspaceExport: vi.fn(async () => report) };
+});
+vi.mock('../src/export/importer', async (original) => ({
+  ...(await original<typeof import('../src/export/importer')>()),
+  importWorkspaceExport,
+}));
+
+const { Welcome } = await import('../src/pages/Welcome');
+const { HomesContext } = await import('../src/homes/context');
+const { welcomeHold } = await import('../src/export/importer');
+
+let root: ReturnType<typeof createRoot>;
+let host: HTMLDivElement;
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+});
+afterEach(async () => {
+  await act(() => root.unmount());
+  document.body.innerHTML = '';
+  welcomeHold.set(false);
+  vi.unstubAllGlobals();
+});
+
+async function render(where: 'local' | 'hosted') {
+  if (where === 'local') vi.stubGlobal('__KRNL_LOCAL__', { token: 't', platform: 'linux' });
+  const home = { home: { id: where === 'local' ? 'local' : 'vps-1', hostType: where === 'local' ? 'local' : 'vps', name: 'Home' } };
+  await act(() => root.render(h(HomesContext.Provider, { value: home as never }, h(MemoryRouter, null, h(Welcome)))));
+  // The import is offered once the server has answered.
+  await act(async () => {});
+}
+const text = () => document.body.textContent ?? '';
+const button = (name: string) => [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === name);
+
+describe('first run', () => {
+  test('offers no MCP connections and no real company as the example name', async () => {
+    await render('hosted');
+    expect(text()).not.toContain('MCP');
+    expect(document.querySelector<HTMLInputElement>('#ws-name')?.placeholder).not.toMatch(/KRNL/);
+  });
+
+  test('the import is a quiet link that opens a dialog, not a disclosure', async () => {
+    await render('hosted');
+    expect(document.querySelector('details')).toBeNull();
+    await act(async () => button('Import a workspace export')!.click());
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Choose export ZIP');
+  });
+
+  for (const where of ['local', 'hosted'] as const) {
+    test(`after an import (${where}) the screen says the workspace is ready and opens it, not "Name your workspace"`, async () => {
+      await render(where);
+      await act(async () => button('Import a workspace export')!.click());
+      const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+      Object.defineProperty(input, 'files', { value: [new File(['zip'], 'northwind.zip')] });
+      await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
+      await act(async () => {});
+
+      expect(importWorkspaceExport).toHaveBeenCalled();
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(document.querySelector('h1')?.textContent).toBe('Northwind is ready');
+      expect(text()).not.toContain('Name your workspace');
+      expect(button('Create workspace')).toBeUndefined();
+      const open = [...document.querySelectorAll('a')].find((a) => a.textContent === 'Open Northwind');
+      expect(open?.getAttribute('href')).toBe('/w/w9/inbox');
+      expect(text()).toContain('2 projects and 14 issues came in.');
+      // A local workspace has one person: no member or invite words for the people who came in.
+      if (where === 'local') expect(text()).not.toMatch(/member|invite/i);
+      else expect(text()).toContain('Invite them again');
+    });
+  }
+});
