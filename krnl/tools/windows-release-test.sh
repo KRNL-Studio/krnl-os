@@ -1,76 +1,46 @@
 #!/usr/bin/env bash
 # The Windows release's test: signing (windows-sign.sh), the check that a release's installer and
-# every program in it are signed and time-stamped, and the Windows installer's place in the release
-# (release-assets.mjs and app.json).
+# every program in it are signed and time-stamped (windows-check-signed.sh), and the Windows
+# installer's place in the release (release-assets.mjs and app.json).
 #
 #   krnl/tools/windows-release-test.sh DIR
-#   krnl/tools/windows-release-test.sh --check-signed SERIAL FILE_OR_FOLDER...
 #
-# The first form is the test. DIR is a folder the test makes its own subfolder in; nothing else in
-# DIR is touched. It runs on Linux, with no network and no real certificate: a SoftHSM token holds
-# a throwaway key, as a cloud HSM or USB token would hold the real one, a certificate made for it
-# stands in for the CA's, and osslsigncode's built-in time-stamping authority, with another
-# throwaway key, stands in for the CA's time-stamping service. NSIS makes a small Windows program
-# to sign. It needs osslsigncode 2.16 or later (osslsigncode-install.sh), softhsm2,
-# libengine-pkcs11-openssl, nsis, openssl and Node. It checks:
+# DIR is a folder the test makes its own subfolder in; nothing else in DIR is touched. It runs on
+# Linux with no real certificate: a SoftHSM token holds a throwaway key, as a cloud HSM or USB token
+# would hold the real one, a certificate made for it stands in for the CA's, and osslsigncode's
+# built-in time-stamping authority, with another throwaway key, stands in for the CA's time-stamping
+# service. NSIS makes the Windows programs it signs. Its one download is the pinned Tauri CLI, which
+# signs the update package as the release does. It needs osslsigncode 2.16 or later
+# (osslsigncode-install.sh), softhsm2, libengine-pkcs11-openssl, nsis, 7-Zip, openssl and Node. It
+# checks:
 #   1. windows-sign.sh signs a program in place, by the certificate given, time-stamped, and the
-#      check below passes it;
-#   2. with a certificate that is not the key's, the wrong PIN, no PKCS#11 module or an osslsigncode
-#      older than 2.16, it fails and leaves the program as it was;
-#   3. the check refuses a program that is unsigned, signed by another certificate, signed with no
-#      time stamp, or changed after signing, and in a folder looks at every .exe and .dll;
-#   4. release-assets.mjs lays the installer out as krnl-os_X_x64-setup.exe with its signature, and
+#      check passes it;
+#   2. it refuses, and leaves the program as it was, with a certificate that is not the key's, a
+#      certificate file that starts with another certificate, the wrong PIN, no PKCS#11 module or an
+#      osslsigncode older than 2.16; and a key with no PIN is not given an empty one;
+#   3. the check refuses a program that is unsigned, signed by another certificate, signed by a
+#      certificate with the same serial number from another issuer, signed with no time stamp or
+#      with one that does not verify, or changed after signing, and in a folder looks at every .exe
+#      and .dll;
+#   4. an NSIS installer signed as Tauri's bundler signs one (each plugin before it is packed, the
+#      uninstaller through !uninstfinalize, the installer through !finalize) unpacks with 7-Zip into
+#      the app, the uninstaller and the plugin, and the check passes every one of them; with the
+#      plugin left unsigned, it refuses;
+#   5. release-assets.mjs lays the installer out as krnl-os_X_x64-setup.exe with its signature, and
 #      app.json names it for windows-x86_64 and windows-x86_64-nsis; two installers are refused.
-#
-# The second form is that check, run by the release workflow on the installer and on what 7-Zip
-# unpacks from it: each file, and each .exe and .dll in each folder, carries an Authenticode
-# signature whose digest matches the file, made by the certificate with this serial number, and a
-# time stamp. Who issued the certificate is not checked here (Windows checks that, in open-windows).
 set -euo pipefail
-
-check_signed() { # SERIAL FILE_OR_FOLDER...
-  local serial=${1^^} files=() f out signer bad=0
-  shift
-  for f in "$@"; do
-    if [ -d "$f" ]; then
-      while IFS= read -r -d '' g; do files+=("$g"); done < <(find "$f" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0)
-    else files+=("$f")
-    fi
-  done
-  [ "${#files[@]}" -gt 0 ] || { echo "check-signed: no programs to check" >&2; return 1; }
-  for f in "${files[@]}"; do
-    # verify fails when it cannot reach the CA's root, which is not what is checked here.
-    out=$(osslsigncode verify -in "$f" 2>&1 || true)
-    signer=$(printf '%s\n' "$out" | sed -n '/^Signer.s certificate:/,/Serial/ s/^[[:space:]]*Serial : \([0-9A-Fa-f]*\).*/\1/p' | head -n 1)
-    current=$(printf '%s\n' "$out" | sed -n 's/^Current message digest *: *\([0-9A-F]*\).*/\1/p' | head -n 1)
-    calculated=$(printf '%s\n' "$out" | sed -n 's/^Calculated message digest *: *\([0-9A-F]*\).*/\1/p' | head -n 1)
-    # A file changed after signing shows the two digests differing, and no signer.
-    if [ -n "$current" ] && [ "$current" != "$calculated" ]; then echo "check-signed: $f was changed after it was signed" >&2; bad=1
-    elif [ -z "$current" ] || [ -z "$signer" ]; then echo "check-signed: $f is not signed" >&2; bad=1
-    elif [ "${signer^^}" != "$serial" ]; then echo "check-signed: $f is signed by certificate $signer, not $serial" >&2; bad=1
-    elif grep -q 'Timestamp is not available' <<< "$out"; then echo "check-signed: $f has no time stamp" >&2; bad=1
-    else echo "check-signed: $f signed and time-stamped"
-    fi
-  done
-  return "$bad"
-}
-
-if [ "${1:-}" = --check-signed ]; then
-  [ $# -ge 3 ] || { echo "usage: windows-release-test.sh --check-signed SERIAL FILE_OR_FOLDER..." >&2; exit 2; }
-  shift
-  check_signed "$@"
-  exit
-fi
 
 [ $# -eq 1 ] || { echo "usage: windows-release-test.sh DIR" >&2; exit 2; }
 dir=$(mkdir -p "$1" && cd "$1" && pwd)
 tools=$(cd "$(dirname "$0")" && pwd)
 version=0.4.2
-for cmd in osslsigncode softhsm2-util makensis openssl node npx sha256sum; do
+for cmd in osslsigncode softhsm2-util makensis 7z openssl node npx sha256sum; do
   command -v "$cmd" > /dev/null || { echo "windows-release-test: $cmd is not installed" >&2; exit 1; }
 done
 module=$(find /usr/lib /usr/local/lib -name libsofthsm2.so -print -quit 2> /dev/null || true)
 [ -n "$module" ] || { echo "windows-release-test: SoftHSM's PKCS#11 module is not installed" >&2; exit 1; }
+plugin=$(find /usr/share/nsis -path '*/x86-unicode/System.dll' -print -quit 2> /dev/null || true)
+[ -n "$plugin" ] || { echo "windows-release-test: NSIS's System plugin is not installed" >&2; exit 1; }
 
 failures=0
 pass() { echo "ok    $1"; }
@@ -108,23 +78,26 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/tsa/tsa
 openssl req -x509 -new -days 2 -key "$work/tsa/tsa.key" -subj '/CN=KRNL OS test time stamps (throwaway)' \
   -addext 'keyUsage=critical,digitalSignature' -addext 'extendedKeyUsage=critical,timeStamping' -out "$work/tsa/tsa.pem" 2> /dev/null
 serial=$(openssl x509 -in "$work/keys/signing.pem" -noout -serial | sed 's/^serial=//')
-other_serial=$(openssl x509 -in "$work/keys/other.pem" -noout -serial | sed 's/^serial=//')
+# A certificate from another issuer that happens to have the same serial number.
+openssl req -x509 -new -days 2 -key "$work/keys/other.key" -set_serial "0x$serial" -subj '/CN=Someone else' \
+  -addext 'keyUsage=critical,digitalSignature' -addext 'extendedKeyUsage=codeSigning' -out "$work/keys/same-serial.pem" 2> /dev/null
+cat "$work/keys/other.pem" "$work/keys/signing.pem" > "$work/keys/other-first.pem"
 
 # A small Windows program, as NSIS makes the installer.
 printf 'OutFile "%s"\nRequestExecutionLevel user\nSection\nSectionEnd\n' "$work/program.exe" > "$work/program.nsi"
 makensis -V1 "$work/program.nsi" > /dev/null
 
-sign() { # FILE [VAR=VALUE...]: windows-sign.sh as the release workflow runs it, but for the test's token
-  env WINDOWS_PKCS11_MODULE="$module" WINDOWS_PKCS11_KEY='pkcs11:token=krnl-test;object=signing;type=private' \
-    WINDOWS_CERTIFICATE_FILE="$work/keys/signing.pem" WINDOWS_PKCS11_PIN_FILE="$work/hsm/pin" \
-    KRNL_WINDOWS_SIGN_TEST_TSA="$work/tsa" "${@:2}" bash "$tools/windows-sign.sh" "$1"
-}
-checked() { bash "$0" --check-signed "$@"; }
+# windows-sign.sh as the release workflow runs it, but for the test's token and time stamps.
+signing=(WINDOWS_PKCS11_MODULE="$module" WINDOWS_PKCS11_KEY='pkcs11:token=krnl-test;object=signing;type=private'
+  WINDOWS_CERTIFICATE_FILE="$work/keys/signing.pem" WINDOWS_PKCS11_PIN_FILE="$work/hsm/pin"
+  KRNL_WINDOWS_SIGN_TEST_TSA="$work/tsa" WINDOWS_TSA_CA_FILE="$work/tsa/tsa.pem")
+sign() { env "${signing[@]}" "${@:2}" bash "$tools/windows-sign.sh" "$1"; } # FILE [VAR=VALUE...]
+checked() { env WINDOWS_TSA_CA_FILE="$work/tsa/tsa.pem" bash "$tools/windows-check-signed.sh" "$@"; } # CERTIFICATE FILE...
 
 # 1. Signed in place, by the certificate given, and time-stamped.
 mkdir -p "$work/signed"
 cp "$work/program.exe" "$work/signed/app.exe"
-if sign "$work/signed/app.exe" > "$work/sign.txt" 2>&1 && checked "$serial" "$work/signed/app.exe" > "$work/check.txt" 2>&1 &&
+if sign "$work/signed/app.exe" > "$work/sign.txt" 2>&1 && checked "$work/keys/signing.pem" "$work/signed/app.exe" > "$work/check.txt" 2>&1 &&
   [ -z "$(find "$work/signed" -name '*.signing.*')" ]; then
   pass "a program is signed in place, by the certificate given, and time-stamped"
 else cat "$work/sign.txt" "$work/check.txt" >&2; fail "a program is signed"
@@ -143,15 +116,29 @@ unchanged() { # WHAT FILE [VAR=VALUE...]
 }
 mkdir -p "$work/refused"
 unchanged "a certificate that is not the key's" "$work/refused/a.exe" WINDOWS_CERTIFICATE_FILE="$work/keys/other.pem"
+unchanged "a certificate file that starts with another certificate" "$work/refused/e.exe" WINDOWS_CERTIFICATE_FILE="$work/keys/other-first.pem"
 unchanged "the wrong PIN" "$work/refused/b.exe" WINDOWS_PKCS11_PIN_FILE="$work/hsm/wrong-pin"
 unchanged "no PKCS#11 module" "$work/refused/c.exe" WINDOWS_PKCS11_MODULE="$work/missing.so"
 mkdir -p "$work/old-osslsigncode"
 printf '#!/bin/sh\necho "osslsigncode 2.8, using:"\n' > "$work/old-osslsigncode/osslsigncode"
 chmod +x "$work/old-osslsigncode/osslsigncode"
 unchanged "an osslsigncode older than 2.16" "$work/refused/d.exe" PATH="$work/old-osslsigncode:$PATH"
+# A key with no PIN: osslsigncode refuses an empty -readpass file, so none is given. This stand-in
+# osslsigncode records what it was asked and fails.
+mkdir -p "$work/recording"
+printf '#!/bin/sh\n[ "$1" = --version ] && { echo "osslsigncode 2.16, using:"; exit 0; }\necho "$@" > "%s"\nexit 1\n' \
+  "$work/recording/args" > "$work/recording/osslsigncode"
+chmod +x "$work/recording/osslsigncode"
+: > "$work/hsm/no-pin"
+cp "$work/program.exe" "$work/refused/f.exe"
+sign "$work/refused/f.exe" PATH="$work/recording:$PATH" WINDOWS_PKCS11_PIN_FILE="$work/hsm/no-pin" > /dev/null 2>&1 || true
+if grep -q -- '-pkcs11module' "$work/recording/args" 2> /dev/null && ! grep -q -- '-readpass' "$work/recording/args"; then
+  pass "a key with no PIN is signed with no -readpass"
+else fail "a key with no PIN: osslsigncode was asked $(cat "$work/recording/args" 2> /dev/null)"
+fi
 
 # 3. What the release's check refuses.
-refused() { # WHAT EXPECTED SERIAL FILE_OR_FOLDER...
+refused() { # WHAT EXPECTED CERTIFICATE FILE_OR_FOLDER...
   if checked "${@:3}" > "$work/checked.txt" 2>&1; then fail "$1: passed"
   elif grep -qF "$2" "$work/checked.txt"; then pass "$1: $(grep -F "$2" "$work/checked.txt" | head -n 1)"
   else fail "$1: said $(cat "$work/checked.txt")"
@@ -159,21 +146,69 @@ refused() { # WHAT EXPECTED SERIAL FILE_OR_FOLDER...
 }
 mkdir -p "$work/case/inner"
 cp "$work/program.exe" "$work/case/unsigned.exe"
-refused "unsigned" "is not signed" "$serial" "$work/case/unsigned.exe"
-refused "signed by another certificate" "not ${other_serial^^}" "$other_serial" "$work/signed/app.exe"
+refused "unsigned" "is not signed" "$work/keys/signing.pem" "$work/case/unsigned.exe"
+refused "signed by another certificate" "is signed by certificate" "$work/keys/other.pem" "$work/signed/app.exe"
+cp "$work/program.exe" "$work/case/same-serial.exe"
+osslsigncode sign -certs "$work/keys/same-serial.pem" -key "$work/keys/other.key" -h sha256 \
+  -TSA-certs "$work/tsa/tsa.pem" -TSA-key "$work/tsa/tsa.key" \
+  -in "$work/case/same-serial.exe" -out "$work/case/same-serial.signed.exe" > /dev/null
+refused "the same serial number from another issuer" "from CN=Someone else, not" "$work/keys/signing.pem" "$work/case/same-serial.signed.exe"
 cp "$work/program.exe" "$work/case/no-stamp.exe"
 osslsigncode sign -certs "$work/keys/other.pem" -key "$work/keys/other.key" -h sha256 \
   -in "$work/case/no-stamp.exe" -out "$work/case/no-stamp.signed.exe" > /dev/null
-refused "signed with no time stamp" "has no time stamp" "$other_serial" "$work/case/no-stamp.signed.exe"
+refused "signed with no time stamp" "has no time stamp" "$work/keys/other.pem" "$work/case/no-stamp.signed.exe"
+if env WINDOWS_TSA_CA_FILE="$work/keys/other.pem" bash "$tools/windows-check-signed.sh" "$work/keys/signing.pem" "$work/signed/app.exe" > "$work/checked.txt" 2>&1; then
+  fail "a time stamp from an authority not trusted: passed"
+elif grep -qF "has a time stamp that does not verify" "$work/checked.txt"; then pass "a time stamp from an authority not trusted: refused"
+else fail "a time stamp from an authority not trusted: said $(cat "$work/checked.txt")"
+fi
+# A byte in the middle of the program, which the signature's digest covers.
 cp "$work/signed/app.exe" "$work/case/changed.exe"
-printf 'X' | dd of="$work/case/changed.exe" bs=1 seek=40000 conv=notrunc status=none
-refused "changed after signing" "was changed after it was signed" "$serial" "$work/case/changed.exe"
+printf 'X' | dd of="$work/case/changed.exe" bs=1 seek=$(($(stat -c %s "$work/program.exe") / 2)) conv=notrunc status=none
+refused "changed after signing" "was changed after it was signed" "$work/keys/signing.pem" "$work/case/changed.exe"
 cp "$work/signed/app.exe" "$work/case/inner/app.exe"
 cp "$work/program.exe" "$work/case/inner/plugin.DLL"
-refused "a folder with one unsigned plugin" "plugin.DLL is not signed" "$serial" "$work/case/inner"
-refused "a folder with no programs" "no programs to check" "$serial" "$work/keys"
+refused "a folder with one unsigned plugin" "plugin.DLL is not signed" "$work/keys/signing.pem" "$work/case/inner"
+refused "a folder with no programs" "no programs to check" "$work/keys/signing.pem" "$work/keys"
 
-# 4. The installer in the release: laid out, signed for the version, and in app.json.
+# 4. An installer signed as Tauri's bundler signs one, and what 7-Zip unpacks from it.
+installer() { # FOLDER SIGN_THE_PLUGIN: an installer with an app, a plugin and an uninstaller
+  local d=$1
+  mkdir -p "$d/plugins"
+  cp "$plugin" "$d/plugins/System.dll"
+  cp "$work/signed/app.exe" "$d/app.exe"
+  [ "$2" = no ] || sign "$d/plugins/System.dll" > /dev/null
+  cat > "$d/setup.nsi" << NSI
+Unicode true
+!addplugindir /x86-unicode "$d/plugins"
+OutFile "$d/setup.exe"
+RequestExecutionLevel user
+InstallDir "\$LOCALAPPDATA\krnl-test"
+!uninstfinalize 'bash "$tools/windows-sign.sh" "%1"' = 0
+!finalize 'bash "$tools/windows-sign.sh" "%1"' = 0
+Section
+  SetOutPath "\$INSTDIR"
+  File "$d/app.exe"
+  System::Call 'kernel32::GetTickCount()i.r0'
+  WriteUninstaller "\$INSTDIR\uninstall.exe"
+SectionEnd
+Section Uninstall
+  Delete "\$INSTDIR\app.exe"
+SectionEnd
+NSI
+  env "${signing[@]}" makensis -V1 "$d/setup.nsi" > "$d/makensis.txt" 2>&1 &&
+    7z x -y -o"$d/unpacked" "$d/setup.exe" > /dev/null &&
+    [ -f "$d/unpacked/app.exe" ] && [ -f "$d/unpacked/uninstall.exe" ] && [ -f "$d/unpacked/\$PLUGINSDIR/System.dll" ]
+}
+if installer "$work/installer" yes && checked "$work/keys/signing.pem" "$work/installer/setup.exe" "$work/installer/unpacked" > "$work/checked.txt" 2>&1; then
+  pass "an installer, its uninstaller and its plugin are signed, and 7-Zip unpacks each"
+else cat "$work/installer/makensis.txt" "$work/checked.txt" >&2 2> /dev/null; fail "an installer is signed"
+fi
+if ! installer "$work/unsigned-plugin" no; then fail "an installer with an unsigned plugin: not made"
+else refused "an installer with an unsigned plugin" "System.dll is not signed" "$work/keys/signing.pem" "$work/unsigned-plugin/unpacked"
+fi
+
+# 5. The installer in the release: laid out, signed for the version, and in app.json.
 npx --yes "${TAURI_CLI:-@tauri-apps/cli@2.12.4}" signer generate --ci -f -p '' -w "$work/keys/pinned.key" > /dev/null
 release_sign() { npx --yes "${TAURI_CLI:-@tauri-apps/cli@2.12.4}" signer sign --private-key-path "$work/keys/pinned.key" --password '' --app-version "$version" "$1" > /dev/null; }
 mkdir -p "$work/app/nsis"
