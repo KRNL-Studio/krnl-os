@@ -132,9 +132,16 @@ test('the palette offers only the pages the sidebar offers this person', async (
   const guest: Perms = { ...NONE, chat: 'edit', issues: 'view' };
   const w = workspace({ ...NONE, chat: 'edit' }, [project('p1', 'Launch', guest)]);
   const items = await paletteFor(w);
-  // Empty, the menu lists each project once; typed, it offers the project's pages this person may open.
+  // Empty, the menu lists each project once; typed, it offers the project's pages this person may open: the
+  // Overview, the tabs and the tools they can see (spec 4.5), and never Knowledge, Boards or Releases they cannot.
   expect(items.filter((i) => i?.includes('Launch'))).toEqual(['Launch']);
-  expect((await paletteFor(w, 'launch')).filter((i) => i?.endsWith('· Launch'))).toEqual(['Issues · Launch', 'Chat · Launch']);
+  expect((await paletteFor(w, 'launch')).filter((i) => i?.endsWith('· Launch'))).toEqual([
+    'Overview · Launch',
+    'Issues · Launch',
+    'Chat · Launch',
+    'Dev mode · Launch',
+    'Changelog · Launch',
+  ]);
   expect(items).not.toContain('Knowledge');
   expect(items).not.toContain('Agents');
   expect(items).toContain('History');
