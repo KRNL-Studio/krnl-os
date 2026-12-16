@@ -11,6 +11,8 @@ import { QueryState } from '@/shell/QueryState';
 import { markColour } from '@/shell/projectColour';
 import { useWorkspace } from '@/shell/workspace';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { IssueKey } from './IssueKey';
+import { KEY_COLUMN, keyChars } from './keyColumn';
 import { DueLabel, PriorityIcon, STATUS, STATUSES, StatusIcon, isClosed, type Status } from './meta';
 
 type Row = FunctionReturnType<typeof api.issues.mine>[number];
@@ -35,8 +37,11 @@ export function groupMine(rows: Row[]): { status: Status; rows: Row[] }[] {
     .filter((g) => g.rows.length > 0);
 }
 
-const COLUMNS = ['24px', '56px', '24px'];
-const PHONE_COLUMNS = ['56px'];
+/** The key's column is as wide as the longest key (IssueKey.tsx); the skeleton keeps the 56 px it is at least. */
+const COLUMNS = ['24px', KEY_COLUMN, '24px'];
+const PHONE_COLUMNS = [KEY_COLUMN];
+const SKELETON_COLUMNS = ['24px', '56px', '24px'];
+const SKELETON_PHONE_COLUMNS = ['56px'];
 /** Wide enough for "Overdue · 12 Dec". */
 const TRAIL = ['112px'];
 
@@ -46,6 +51,7 @@ export function MyIssues() {
   const mobile = useIsMobile();
   const rows = useQuery(api.issues.mine, { workspaceId: w.workspace._id });
   const [collapsed, setCollapsed] = useState<Partial<Record<Status, boolean>>>({ done: true, canceled: true });
+  const chars = keyChars((rows ?? []).map((r) => r.key));
   return (
     <div className="flex min-h-(--shell-h) flex-col">
       <PageHeader trail={[{ label: 'My issues' }]} />
@@ -53,7 +59,12 @@ export function MyIssues() {
         data={rows}
         skeleton={
           <PageBody width="list">
-            <ListSkeleton group columns={mobile ? PHONE_COLUMNS : COLUMNS} trailingColumns={TRAIL} rows={10} />
+            <ListSkeleton
+              group
+              columns={mobile ? SKELETON_PHONE_COLUMNS : SKELETON_COLUMNS}
+              trailingColumns={TRAIL}
+              rows={10}
+            />
           </PageBody>
         }
         empty={<Empty line="Nothing assigned to you" />}
@@ -80,10 +91,10 @@ export function MyIssues() {
                         title={r.issue.title}
                         lead={
                           mobile
-                            ? [<span className="font-mono text-xs text-subtle-foreground">{r.key}</span>]
+                            ? [<IssueKey k={r.key} chars={chars} />]
                             : [
                                 <PriorityIcon priority={r.issue.priority} />,
-                                <span className="font-mono text-xs text-subtle-foreground">{r.key}</span>,
+                                <IssueKey k={r.key} chars={chars} />,
                                 <StatusIcon status={r.issue.status} />,
                               ]
                         }
@@ -96,9 +107,15 @@ export function MyIssues() {
                             </span>
                           )
                         }
-                        trailing={[
-                          r.issue.dueDate ? <DueLabel date={r.issue.dueDate} status={r.issue.status} /> : null,
-                        ]}
+                        trailing={
+                          // A phone row with no due date keeps no empty 112 px for one: the title has the room, as
+                          // in the issues list. On a computer the column stays, so the rows' ends line up.
+                          r.issue.dueDate
+                            ? [<DueLabel date={r.issue.dueDate} status={r.issue.status} />]
+                            : mobile
+                              ? undefined
+                              : [null]
+                        }
                       />
                     ))),
               ])}

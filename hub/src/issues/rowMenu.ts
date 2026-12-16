@@ -1,5 +1,6 @@
 import { CircleDashed, GitBranch, Link2, SignalHigh, Trash2, UserRound, UserRoundX } from 'lucide-react';
 import type { MenuItemSpec } from '@/components/ui/context-menu';
+import type { ShortcutId } from '@/lib/shortcuts';
 import { PRIORITIES, STATUS, STATUSES, priorityOf, type Status } from './meta';
 
 /** What a row's menu can do to its issue. Leave one out and its items go. */
@@ -13,6 +14,8 @@ export type IssueMenuActions = {
   copyBranch: () => void;
   /** Delete it for good, after the confirm (issues have no archive to restore from). */
   remove?: () => void;
+  /** Show the keys that do the same on the keyboard's row (S, P, I). A phone's sheet leaves them out. */
+  keys?: boolean;
 };
 
 /**
@@ -21,12 +24,14 @@ export type IssueMenuActions = {
  */
 export function issueMenu(issue: { status: Status; priority: number }, a: IssueMenuActions): MenuItemSpec[] {
   const items: MenuItemSpec[] = [];
+  const key = (id: ShortcutId) => (a.keys ? { shortcut: id } : {});
   if (a.setStatus) {
     const set = a.setStatus;
     items.push({
       id: 'status',
       label: 'Status',
       icon: CircleDashed,
+      ...key('issue.status'),
       items: STATUSES.map((s) => ({
         id: `status-${s}`,
         label: STATUS[s].label,
@@ -42,6 +47,7 @@ export function issueMenu(issue: { status: Status; priority: number }, a: IssueM
       id: 'priority',
       label: 'Priority',
       icon: SignalHigh,
+      ...key('issue.priority'),
       items: PRIORITIES.map((p) => ({
         id: `priority-${p.value}`,
         label: p.label,
@@ -50,7 +56,14 @@ export function issueMenu(issue: { status: Status; priority: number }, a: IssueM
       })),
     });
   }
-  if (a.assignMe) items.push({ id: 'assign-me', label: 'Assign to me', icon: UserRound, onSelect: a.assignMe });
+  if (a.assignMe)
+    items.push({
+      id: 'assign-me',
+      label: 'Assign to me',
+      icon: UserRound,
+      ...key('issue.assignMe'),
+      onSelect: a.assignMe,
+    });
   if (a.unassign) items.push({ id: 'unassign', label: 'Unassign', icon: UserRoundX, onSelect: a.unassign });
   if (items.length) items.push({ separator: true });
   items.push(
