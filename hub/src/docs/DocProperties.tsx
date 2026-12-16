@@ -223,7 +223,12 @@ export function DocProperties({
             </Field>
           )}
           <Field label="Tags">
-            <TagsEditor doc={doc} canEdit={canEdit} onSave={(tags) => save({ tags }, 'Tags saved')} busy={busy} />
+            <TagsEditor
+              doc={doc}
+              canEdit={canEdit}
+              onSave={(tags, expectedMetadataVersion) => save({ tags, expectedMetadataVersion }, 'Tags saved')}
+              busy={busy}
+            />
           </Field>
           {reviewDue !== undefined && (
             <Field label="Review by">
@@ -279,10 +284,12 @@ function TagsEditor({
   doc: Doc<'docs'>;
   canEdit: boolean;
   busy: boolean;
-  onSave: (tags: string[]) => Promise<void>;
+  onSave: (tags: string[], version: number) => Promise<void>;
 }) {
   const tags = doc.tags ?? [];
-  const [open, setOpen] = useState(false);
+  // A live update can change the page while this draft is open.
+  const [original, setOriginal] = useState<{ tags: string[]; version: number }>();
+  const open = original !== undefined;
   const [draft, setDraft] = useState('');
   // The workspace's tags come from its pages; read only while the editor is open.
   const pages = useQuery(
@@ -295,9 +302,9 @@ function TagsEditor({
     ...new Set<string>((pages?.page ?? []).flatMap((page: { tags?: string[] }) => page.tags ?? [])),
   ].filter((tag) => !chosen.includes(tag) && tag.toLowerCase().includes(typed));
   const commit = async () => {
-    const next = tagsIn(draft);
-    setOpen(false);
-    if (next.join('\u0000') !== tags.join('\u0000')) await onSave(next);
+    setOriginal(undefined);
+    if (!original || draft === original.tags.join(', ')) return;
+    if (chosen.join('\u0000') !== original.tags.join('\u0000')) await onSave(chosen, original.version);
   };
   const list = (
     <span className="flex min-w-0 items-center gap-1 overflow-hidden">
@@ -317,9 +324,10 @@ function TagsEditor({
     <Popover
       open={open}
       onOpenChange={(next) => {
-        if (next) setDraft(tags.join(', '));
-        else void commit();
-        setOpen(next);
+        if (next) {
+          setOriginal({ tags, version: doc.metadataVersion ?? 0 });
+          setDraft(tags.join(', '));
+        } else void commit();
       }}
     >
       <PopoverTrigger render={<Button variant="ghost" size="sm" className={triggerClass} disabled={busy} />}>
