@@ -264,6 +264,45 @@ describe('the sidebar', () => {
     ]);
   });
 
+  test('a phone has no keyboard, so no menu shows shortcut keys there; a computer does', async () => {
+    const { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuShortcut, DropdownMenuTrigger } = await import(
+      '../src/components/ui/dropdown-menu'
+    );
+    const { MenuItems } = await import('../src/components/ui/context-menu');
+    const { ShortcutKeys } = await import('../src/components/Hint');
+    // A short menu stays a popup on a phone, so its rows are the computer's rows: one from data, one written by hand.
+    const items = [{ id: 'shortcuts', label: 'Keyboard shortcuts', shortcut: 'shortcuts.open' as const, onSelect: () => {} }];
+    const menu = () =>
+      render(
+        h(
+          DropdownMenu,
+          { open: true },
+          h(DropdownMenuTrigger, null, 'More'),
+          h(
+            DropdownMenuContent,
+            null,
+            h(MenuItems, { items }),
+            h(DropdownMenuItem, null, 'Help', h(DropdownMenuShortcut, null, h(ShortcutKeys, { id: 'shortcuts.open' }))),
+          ),
+        ),
+      );
+    const keys = () => document.querySelectorAll('[data-slot="dropdown-menu-content"] [data-slot="kbd"]').length;
+    await menu();
+    expect(keys()).toBeGreaterThanOrEqual(2);
+    await act(() => root.unmount());
+    root = createRoot(host);
+    const real = window.matchMedia;
+    window.matchMedia = ((q: string) => Object.defineProperty(real.call(window, q), 'matches', { value: true })) as typeof window.matchMedia;
+    try {
+      await menu();
+      const rows = [...document.querySelectorAll('[data-slot="dropdown-menu-content"] [role="menuitem"]')];
+      expect(rows.map((r) => r.textContent?.trim())).toEqual(['Keyboard shortcuts', 'Help']);
+      expect(keys()).toBe(0);
+    } finally {
+      window.matchMedia = real;
+    }
+  });
+
   test('a menu sheet opened inside another sheet still dims what is behind it', async () => {
     // Base UI draws no backdrop for a dialog inside another; the account sheet opens from the phone's sidebar sheet.
     const { Sheet, SheetContent, SheetTitle } = await import('../src/components/ui/sheet');

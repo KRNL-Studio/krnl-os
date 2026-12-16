@@ -7,6 +7,7 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
+  DropdownMenuShortcut,
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
@@ -115,9 +116,9 @@ function ItemBody({ item }: { item: MenuItem }) {
       {Icon && <Icon aria-hidden className={cn(item.danger && 'text-danger-fg')} />}
       <span className="min-w-0 flex-1 truncate">{item.label}</span>
       {item.shortcut && (
-        <span className="ml-4 flex shrink-0">
+        <DropdownMenuShortcut className="ml-4 flex shrink-0">
           <ShortcutKeys id={item.shortcut} />
-        </span>
+        </DropdownMenuShortcut>
       )}
       {item.checked && <Check aria-hidden className="ml-2 size-3.5 text-foreground" />}
     </>
