@@ -21,8 +21,9 @@ export function saysHost(label: string, hostType: HostType): boolean {
 }
 
 /**
- * Where a home runs, as a quiet tag: Local, VPS or Cloud. Given the `label` it sits beside, it shows only when that
- * name does not already say so.
+ * Where a home runs, as a quiet tag: Local, VPS or Cloud, in sentence case and the sans face (spec 2.8: no uppercase
+ * labels, mono only for machine facts). Given the `label` it sits beside, it shows only when that name does not
+ * already say so.
  */
 export function HostBadge({ hostType, label, className }: { hostType: HostType; label?: string; className?: string }) {
   if (label !== undefined && saysHost(label, hostType)) return null;
@@ -30,7 +31,7 @@ export function HostBadge({ hostType, label, className }: { hostType: HostType; 
     <span
       data-host={hostType}
       className={cn(
-        'inline-flex h-5 shrink-0 items-center rounded-xs border border-border px-1 font-mono text-2xs leading-none text-muted-foreground uppercase',
+        'inline-flex h-5 shrink-0 items-center rounded-xs border border-border px-1 text-2xs leading-none text-muted-foreground',
         className,
       )}
     >

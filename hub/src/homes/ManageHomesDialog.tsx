@@ -123,7 +123,8 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
                             <span className="font-mono">{home.endpointUrl}</span> · {AUTH_LABEL[home.authMode]}
                           </>
                         ) : (
-                          'This device'
+                          // Not a second name for it: what sets it apart from the homes below.
+                          'Works without a network'
                         )}
                       </div>
                     </>
@@ -163,7 +164,7 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
         open={!!removing}
         onOpenChange={(o) => !o && setRemoving(null)}
         title={removing ? `Remove ${removing.name}?` : 'Remove home?'}
-        description="This forgets its address and token on this device. The server and its workspaces stay, and you can add it again."
+        description="Only this device forgets how to reach it; the server and its workspaces stay."
         confirmLabel="Remove"
         destructive
         onConfirm={() => (removing ? remove(removing) : undefined)}

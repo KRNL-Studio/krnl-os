@@ -433,7 +433,9 @@ describe('Manage homes', () => {
     await click(document.querySelector('[data-testid="home-switcher"]'));
     await click(byText(/Manage homes/, '[role="menuitem"]'));
     const local = document.querySelector('li[data-home="local"]')!;
-    expect(local.textContent).toContain('This device');
+    // This computer's home goes by one name: no "This device" or "Local" beside "This Mac".
+    expect(local.textContent).toContain(homeLabel(LOCAL_HOME));
+    expect(local.textContent).not.toMatch(/This device|Local/);
     expect([...local.querySelectorAll('button')].map((b) => b.textContent)).not.toContain('Remove');
 
     const row = () => document.querySelector(`li[data-home="${vps.id}"]`)!;
@@ -443,6 +445,10 @@ describe('Manage homes', () => {
     expect(registry.get(vps.id)?.name).toBe('ROG');
 
     await click([...row().querySelectorAll('button')].find((b) => b.textContent === 'Remove'));
+    // An invite works once, so the confirm promises nothing about adding it back, in one sentence.
+    const said = [...document.querySelectorAll('[data-slot$="description"]')].map((d) => d.textContent ?? '').join(' ');
+    expect(said).toContain('Only this device forgets how to reach it; the server and its workspaces stay.');
+    expect(said).not.toContain('add it again');
     await click([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Remove').slice(-1)[0]);
     await settle();
     expect(forgotten).toEqual([vps.authRef]);
