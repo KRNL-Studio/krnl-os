@@ -60,5 +60,25 @@ describe("the board's keys on the page around the board", () => {
     expect(handler).toContain('bindingFor(');
     expect(handler).toContain('!bound.mod');
     expect(handler).toContain('Present.on');
+    expect(handler).toContain('leaveText();');
+  });
+
+  test('a card being written in stops being written in when the page hands the keyboard back', () => {
+    const at = app.indexOf('function leaveText() {');
+    const leaveText = runInNewContext(`${app.slice(at, app.indexOf('\n}\n', at) + 2)}\nleaveText`, { document }) as () => void;
+    const card = document.createElement('div');
+    card.contentEditable = 'true';
+    document.body.appendChild(card);
+    card.focus();
+    let blurred = 0;
+    card.addEventListener('blur', () => blurred++);
+    leaveText();
+    expect(blurred).toBe(1);
+    expect(document.activeElement).not.toBe(card);
+    card.remove();
+    // The name field's Enter sends the message after giving the frame the keyboard.
+    const page = readFileSync(resolve(here, '../src/boards/BoardPage.tsx'), 'utf8');
+    expect(page).toMatch(/frame\.current\?\.focus\(\);\s*push\('leaveText', true\);/);
+    expect(app).toContain("Bridge.on('leaveText', leaveText);");
   });
 });

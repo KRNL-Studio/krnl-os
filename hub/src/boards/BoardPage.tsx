@@ -737,6 +737,7 @@ function BoardPage() {
                     // Saved, and the keyboard goes back to the board.
                     e.currentTarget.blur();
                     frame.current?.focus();
+                    push('leaveText', true);
                   }}
                   className="board-name -ml-1.5 h-7 w-auto max-w-80 min-w-12 truncate border-transparent bg-transparent px-1.5 text-sm font-medium field-sizing-content hover:border-border-strong read-only:hover:border-transparent"
                 />

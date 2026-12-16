@@ -4778,6 +4778,12 @@ function writeEdit(p, opts = {}) {
   return true;
 }
 
+/** Stop writing in a card or field on the board: its blur saves what was written (commitEdit). */
+function leaveText() {
+  const a = document.activeElement;
+  if (a && (a.isContentEditable || a.matches?.('input, textarea'))) a.blur();
+}
+
 /* The caret has left, or is about to. Settle the text and let the board redraw.
  *
  * Typing has already written the value, so most of the time there is nothing left
@@ -6383,9 +6389,14 @@ async function boot() {
      just been left, say). It does what it does here (boardKeys.ts in the hub). */
   Bridge.on('key', (k) => {
     if (!onBoard() || Present.on || !k || typeof k.key !== 'string') return;
+    leaveText();
     const bound = bindingFor({ key: k.key, code: String(k.code ?? ''), shiftKey: !!k.shiftKey, metaKey: false, ctrlKey: false, altKey: false });
     if (bound && !bound.mod) runCommand(bound.cmd);
   });
+  /* The page has just handed the keyboard back to the board (its name field was left with Enter). Focusing the
+     frame puts the caret back in a card that was being written in, so the writing ends here, and the next key is
+     one of the board's. */
+  Bridge.on('leaveText', leaveText);
   Bridge.on('template', (tpl) => MENU.insertTemplate(tpl));
   Bridge.on('readonly', setReadonly);
   Bridge.on('people', (list) => {
