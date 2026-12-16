@@ -73,7 +73,9 @@ To remove the runner, stop it first and run these commands from the same directo
 
 Windows is not part of v0.1.0. It stays off until the repository variable `KRNL_WINDOWS_RELEASE` is `true`. While it is off, no Windows job runs and a release holds the Linux and Mac packages only. Once it is on, a tag or a rehearsal also builds an NSIS installer, `krnl-os_x64-setup.exe`. Installed Windows apps update themselves from it, as Linux and Mac apps do: the sign job signs it with the release key and app.json offers it under `windows-x86_64`. The update asks first, then closes KRNL OS, installs and opens it again.
 
-Windows never holds Linux and the Mac back. If any Windows job fails, the run shows it as failed, and the release still publishes Linux and the Mac, without a Windows installer. Installed Windows apps then stay on the version they have until a later release has Windows in it again.
+Windows never holds Linux and the Mac back. If any Windows job fails, the run shows it as failed, and the release still publishes Linux and the Mac, without a Windows installer, with a warning in the publish job. Installed Windows apps then stay on the version they have until a later release has Windows in it again, and the stable link `releases/latest/download/krnl-os_x64-setup.exe` stops working until then. To bring Windows back, fix it and tag a new version: re-running the failed jobs would retry publish, which never replaces a published release.
+
+An update on Windows closes every KRNL OS window of that Windows user, so a second profile open beside the one that agreed closes too.
 
 The app is compiled on GitHub's hosted Windows (`windows-2025`). The installer is packed and signed on a krnl-2404 runner, which never runs the app's build. A second hosted Windows job checks Windows trusts every signature and that it is KRNL Studio's certificate, installs silently, keeps the app open for 20 seconds, runs the installer again over the open app as the updater does, and uninstalls. Hosted Windows needs the owner's OK under AGENTS.md before the variable is set, and this account's hosted runners must be working: a hosted job that cannot start keeps the release waiting until GitHub gives up on it. Pull requests only run the free Linux test, `krnl/tools/windows-release-test.sh`.
 
@@ -100,8 +102,13 @@ To switch it on:
    - **open (windows)** passes: the signatures, the install, 20 seconds open, the install over the open app, and the uninstall.
    - **windows (result)** passes, so the installer would be in a release.
 
-   A tag with Windows on and no certificate fails its Windows jobs and publishes without Windows. A rehearsal without the certificate makes an unsigned installer and says so.
-5. Once a rehearsal passes, try the update on a real Windows 10 or 11 PC before the first tag with Windows in it: install the rehearsal's installer, then point the app at a test release with a higher version (as `krnl/tools/update-test.sh` does on Linux), and check that it asks, closes, installs, opens the new version, and that an uninstall afterwards leaves no `KRNL OS` folder under `%LOCALAPPDATA%` and no entry in **Settings → Apps**. No CI job tests a Windows update from one version to the next.
+   A tag with Windows on and no certificate fails its Windows jobs and publishes without Windows. A rehearsal without the certificate makes an unsigned installer and says so. Rehearse from `main`: a run from another branch cannot enter `windows-signing`, so with Windows on its Windows jobs fail.
+5. Once a rehearsal passes, try its installer on a real Windows 10 or 11 PC before the first tag with Windows in it. Fetch it with `restore_staged` ([Check the rehearsal](#check-the-rehearsal); its log line ends `-windows-packages (ghcr.io/...)`). On the PC:
+   - Run the installer. Windows must name KRNL Studio as the publisher, and KRNL OS must open.
+   - With KRNL OS open, run the installer as the updater does, in PowerShell: `& '.\KRNL OS_<version>_x64-setup.exe' /P /UPDATE /R`. It must close KRNL OS, install, and open it again.
+   - Uninstall it in **Settings → Apps**. No `KRNL OS` folder may be left under `%LOCALAPPDATA%`, and no entry in the list. The data in `%APPDATA%\studio.krnl.os` is kept.
+
+   A rehearsal's app looks for updates on the real release channel, so the update itself (the question, the download and the check of its signature) can only be tried from one release with Windows in it to the next. Try it on a real PC once there are two. No CI job tests a Windows update from one version to the next.
 
 To check the key works before spending a run, sign any Windows program inside a krnl-2404 machine with the same values, as the job does:
 
@@ -129,7 +136,7 @@ From the frozen source checkout, use Bash with ORAS 1.3.2, Python 3 and OpenSSL.
 
 ```bash
 gh run view "$desktop_run" --repo "$source_repo" --log |
-  grep -E -- '-(mac-packages-signed|linux-packages|update-test-mac|update-live-mac) \(ghcr.io/'
+  grep -E -- '-(mac-packages-signed|linux-packages|update-test-mac|update-live-mac|windows-packages) \(ghcr.io/'
 
 restore_staged() {
   local ref=$1 dest=$2 scratch token actor result=0
@@ -147,10 +154,12 @@ restore_staged() {
   return "$result"
 }
 
-# Set the three *_ref variables to the corresponding digest references from the log.
+# Set the *_ref variables to the corresponding digest references from the log.
 restore_staged "$mac_signed_ref" "$test_dir/mac"
 restore_staged "$linux_packages_ref" "$test_dir/linux"
 restore_staged "$mac_update_ref" "$test_dir/update-test-mac"
+# Only with Windows switched on:
+restore_staged "$windows_packages_ref" "$test_dir/windows"
 ```
 
 The transfer script authenticates to GHCR, checks the manifest and the `files.tar` payload against their SHA-256 digests, and extracts the verified files into the requested folder. Run the Mac fixture on a disposable test Mac or VM with a clean login keychain before the first launch of the signed app.

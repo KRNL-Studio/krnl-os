@@ -22,9 +22,12 @@
 //! ends this process at once, so nothing after `install` runs on Windows: the hand-over is logged
 //! first. The connectors sidecar stops by itself once this process has gone (its input closes), and
 //! there is no krnld beside the app on Windows, so nothing the app started holds the install folder.
+//! The installer closes every KRNL OS window of this Windows user, so another profile open beside
+//! this one closes too, without having been asked.
 //!
-//! Every outcome goes to the log as an `update:` line, which the release workflow's update test
-//! waits for (krnl/tools/smoke.mjs --expect).
+//! Every outcome goes to the log as an `update:` line on stderr, which the release workflow's update
+//! test waits for (krnl/tools/smoke.mjs --expect). A Windows release build has no console, so there
+//! these lines go nowhere.
 
 use std::time::Duration;
 
