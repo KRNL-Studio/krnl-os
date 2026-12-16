@@ -197,8 +197,9 @@ struct Header {
     digested: bool,
     millis: u64,
     /// The export's own time (`exportedAt`), in milliseconds, by the exporting computer's clock. The
-    /// export reads its rows after it takes this time, so a row dated later came from a clock that ran
-    /// ahead (or from a hosted server's clock a little ahead of the exporting computer's).
+    /// export takes it once its transaction has found every row it carries, so a row dated later came
+    /// from a clock that ran ahead (or from a hosted server's clock a little ahead of the exporting
+    /// computer's).
     exported: f64,
 }
 
@@ -494,8 +495,7 @@ impl<'a, 'c> Run<'a, 'c> {
             }
             "issues" if open_queue_job(&doc) => {
                 let job = doc.remove("workQueue").expect("an open job");
-                let at = created.min(self.header.as_ref().expect("checked in take").exported);
-                self.keep(&id, QUEUE_JOBS, at, &Map::from_iter([("workQueue".to_owned(), job)]))?;
+                self.keep(&id, QUEUE_JOBS, created, &Map::from_iter([("workQueue".to_owned(), job)]))?;
                 self.queue_jobs += 1;
             }
             // When the hosted app's next round of clock formulas is due. The export carries the time but
@@ -505,8 +505,7 @@ impl<'a, 'c> Run<'a, 'c> {
             // hub/convex/lib/databaseComputed.ts:405 scheduleTimeRefresh).
             "databases" => {
                 doc.remove("timeRefreshAt");
-                let at = created.min(self.header.as_ref().expect("checked in take").exported);
-                self.keep(&id, TIME_REFRESH, at, &Map::new())?;
+                self.keep(&id, TIME_REFRESH, created, &Map::new())?;
             }
             "_storage" => {
                 let size = doc.get("size").and_then(Value::as_u64);
@@ -883,7 +882,8 @@ impl<'a, 'c> Run<'a, 'c> {
             match self.future[i].doc.take() {
                 Some(doc) => {
                     self.seq = first_clock;
-                    self.land(place, &table, &id, created, doc, person_here)?;
+                    self.land(place, &table, &id, created, doc, person_here)
+                        .with_context(|| format!("{table} {id}, dated after the export"))?;
                 }
                 None => {
                     self.w
