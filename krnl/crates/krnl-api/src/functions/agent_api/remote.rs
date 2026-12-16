@@ -118,7 +118,6 @@ pub(crate) fn remote_read(
     let me = remote_member(r, token_hash, action, &args, false, resource)?;
     match action_of(action) {
         Some(Action::Read(f) | Action::ReadThatWrites(f, _)) => f(ctx, r, &me, &args),
-        Some(Action::Unported(what)) => Err(AppError::Unported(what)),
         // Every remote read is a read action; a write here would be a mistake in the lists above.
         Some(Action::Write(_)) | None => {
             Err(AppError::Internal(anyhow::anyhow!("{action} is listed as a remote read")))
@@ -141,7 +140,6 @@ pub(crate) fn remote_call(
         Some(Action::Read(f)) => f(ctx, w, &me, &args),
         // No run or session speaks through a person's connection.
         Some(Action::Write(f) | Action::ReadThatWrites(_, f)) => f(ctx, w, &me, &args, &Verified::default()),
-        Some(Action::Unported(what)) => Err(AppError::Unported(what)),
         None => Err(AppError::Internal(anyhow::anyhow!("{action} is listed as a remote write"))),
     }
 }

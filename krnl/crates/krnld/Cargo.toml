@@ -25,9 +25,10 @@ libc = "0.2"
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 
 # SSH to other machines: russh on ring (no C build tools beyond a compiler), and what OpenSSH's
-# hashed known_hosts lines need, at the versions russh itself uses.
+# hashed known_hosts lines need, at the versions russh itself uses. russh 0.65.4 or later takes rsa 0.10.0,
+# which fixes RUSTSEC-2023-0071.
 [target.'cfg(unix)'.dependencies]
-russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa"] }
 hmac = "0.13"
 sha1 = "0.11"
 data-encoding = "2.3"

@@ -48,7 +48,7 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
       blockId={block.id}
       kind="embedded_widget"
       title={block.title ?? definition.manifest.name}
-      meta={`${definition.manifest.slug} ${definition.manifest.version}`}
+      meta={<span className="font-mono">{`${definition.manifest.slug} ${definition.manifest.version}`}</span>}
       className="gap-2 overflow-hidden"
     >
       <SandboxedWidget

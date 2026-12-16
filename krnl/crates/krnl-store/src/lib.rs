@@ -464,15 +464,38 @@ pub const ALREADY_OPEN: &str = "is already open in another KRNL OS window or pro
 /// app tells the person by these words, so they change only together with it.
 pub const WRITTEN_BY_NEWER: &str = "this database was written by a newer KRNL OS";
 
+/// A file held for the advisory lock taken on it (`File::lock`, `try_lock` or their shared forms),
+/// which is unlocked before the file closes.
+///
+/// A close alone is not enough. A child process started from any thread holds a copy of every
+/// descriptor from its fork until it runs its program, and such a lock belongs to the open file, not
+/// to the descriptor: it would stay with the child's copy, and the next open here would be refused
+/// as "already open". An unlock through any copy releases it for all of them.
+pub struct LockedFile(std::fs::File);
+
+impl LockedFile {
+    /// Keep `file`, which the caller has just locked.
+    pub fn new(file: std::fs::File) -> Self {
+        LockedFile(file)
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // A failed unlock leaves the release to the close, as before.
+        self.0.unlock().ok();
+    }
+}
+
 /// Hold the resolved name through swaps and first creation, then hold the actual database file
 /// against hard-link aliases. Take the name lock before making a key on first launch.
 pub struct DbLock {
     path: PathBuf,
     requested: PathBuf,
     identity: Vec<db_identity::IdentityLock>,
-    // Held only for its lock, which the OS releases when the file closes.
-    _file: std::fs::File,
-    _alias: Option<std::fs::File>,
+    // Held only for their locks.
+    _file: LockedFile,
+    _alias: Option<LockedFile>,
 }
 
 impl DbLock {
@@ -493,7 +516,7 @@ impl DbLock {
         Ok(lock)
     }
 
-    fn take_file(db: &Path) -> Result<std::fs::File> {
+    fn take_file(db: &Path) -> Result<LockedFile> {
         let name = database_sidecar(db, ".krnl-lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -502,7 +525,7 @@ impl DbLock {
             .open(&name)
             .with_context(|| format!("opening {}", name.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(LockedFile::new(file)),
             Err(std::fs::TryLockError::WouldBlock) => {
                 bail!("{} {ALREADY_OPEN}", db.display())
             }
@@ -1226,6 +1249,39 @@ pub(crate) fn temp_db(name: &str) -> (test_support::TempDir, PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A child process started while the store is open keeps copies of its lock files until it runs its
+    // program. Closing the store must release the locks all the same, or the next open is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_store_opens_again_while_a_child_process_holds_its_descriptors() {
+        let (_dir, path) = temp_db("lock-fork");
+        let store = Store::open(&path, &[3u8; 32]).unwrap();
+        let child = test_support::ForkedChild::start();
+        drop(store);
+        let again = Store::open(&path, &[3u8; 32]).map(drop);
+        let lock = DbLock::take(&path).map(drop);
+        drop(child);
+        again.unwrap();
+        lock.unwrap();
+    }
+
+    // The same through a link to the database, which takes a second name lock (`DbLock::take`).
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_taken_through_a_link_is_released_while_a_child_process_holds_its_descriptors() {
+        let (dir, path) = temp_db("lock-fork-link");
+        drop(Store::open(&path, &[3u8; 32]).unwrap());
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let lock = DbLock::take(&link).unwrap();
+        assert!(lock._alias.is_some());
+        let child = test_support::ForkedChild::start();
+        drop(lock);
+        let again = DbLock::take(&link).map(drop);
+        drop(child);
+        again.unwrap();
+    }
 
     #[test]
     fn a_derived_secret_belongs_to_the_key_and_the_label() {

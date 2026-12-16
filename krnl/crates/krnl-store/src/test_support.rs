@@ -23,6 +23,59 @@ pub unsafe fn disable_sqlite_memory_accounting() {
     assert_eq!(status, SQLITE_OK, "configure SQLite allocation statistics before initialisation");
 }
 
+/// A child process stopped between its fork and its program, holding the copy of every descriptor that
+/// this process had open at the fork. Any child started from another thread is in that state for a
+/// moment, which a busy machine can stretch. Dropping it lets the child run `true` and waits for it.
+#[cfg(unix)]
+pub struct ForkedChild {
+    go: Option<std::io::PipeWriter>,
+    spawner: Option<std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>>>,
+}
+
+#[cfg(unix)]
+impl ForkedChild {
+    pub fn start() -> ForkedChild {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::process::CommandExt as _;
+
+        let (mut forked, forked_tx) = std::io::pipe().expect("make a pipe");
+        let (go_rx, go) = std::io::pipe().expect("make a pipe");
+        let go_fd = go.as_raw_fd();
+        let mut command = std::process::Command::new("true");
+        // SAFETY: the child only closes a descriptor, writes one byte and reads one: plain system calls
+        // that are safe between a fork and an exec. `go_fd` is the child's own copy of `go`.
+        unsafe {
+            command.pre_exec(move || {
+                // Its own copy of the write end goes, so the read ends if this process dies first.
+                drop(OwnedFd::from_raw_fd(go_fd));
+                (&forked_tx).write_all(&[1])?;
+                (&go_rx).read_exact(&mut [0])
+            });
+        }
+        // `status` returns only once the child has run its program, so it waits on its own thread.
+        let spawner = std::thread::spawn(move || command.status());
+        forked.read_exact(&mut [0]).expect("the child forks");
+        ForkedChild { go: Some(go), spawner: Some(spawner) }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ForkedChild {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        if let Some(go) = self.go.take() {
+            (&go).write_all(&[1]).ok();
+        }
+        if let Some(spawner) = self.spawner.take() {
+            let status = spawner.join().expect("the spawning thread");
+            if !std::thread::panicking() {
+                assert!(status.expect("run the child").success());
+            }
+        }
+    }
+}
+
 /// Create a test directory that is removed on drop. Set KRNL_KEEP_TEST_DIRS=1 to inspect it afterwards.
 pub fn test_dir(prefix: &str) -> TempDir {
     test_dir_in(prefix, &std::env::temp_dir())

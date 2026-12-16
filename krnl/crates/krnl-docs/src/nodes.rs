@@ -240,7 +240,7 @@ fn occupancy_grid(rows: &[Vec<Value>]) -> PmResult<(Grid, Vec<Vec<usize>>)> {
         width = width.max(w);
     }
     if width as u64 > crate::document::MAX_TABLE_COLUMNS {
-        return fail("Invalid table cell span");
+        return fail(crate::document::TABLE_TOO_WIDE);
     }
     let mut grid: Vec<Vec<Option<(usize, usize)>>> = vec![vec![None; width]; height];
     let mut starts: Vec<Vec<usize>> = rows.iter().map(|cells| Vec::with_capacity(cells.len())).collect();
@@ -679,8 +679,10 @@ pub fn node_to_block(node: &Node) -> PmResult<Value> {
     if !t.in_group("bnBlock") {
         return fail(format!("Node should be a bnBlock, but is instead: {}", t.name));
     }
+    // blockContainer is the only bnBlock in today's schema (pinned by a test below). A new one, such as
+    // a column, needs its own reading here before the schema may carry it.
     if t.name != "blockContainer" {
-        return fail(format!("Unported bnBlock node {}", t.name));
+        return fail(format!("Unknown bnBlock node {}", t.name));
     }
     // TS: getBlockInfoFromPos.ts getBlockInfoWithManualOffset: the last content and the last group.
     let mut block_content = None;
@@ -735,4 +737,18 @@ pub fn node_to_block(node: &Node) -> PmResult<Value> {
     }
     block.insert("children".into(), Value::Array(children));
     Ok(Value::Object(block))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::pm::schema::schema;
+
+    /// `node_to_block` reads only `blockContainer`. If the schema gains another bnBlock (multi-column
+    /// blocks, say), this fails so that node gets a reading of its own rather than a refusal at run time.
+    #[test]
+    fn block_container_is_the_only_bn_block() {
+        let groups: Vec<&str> =
+            schema().nodes.iter().filter(|t| t.in_group("bnBlock")).map(|t| t.name.as_str()).collect();
+        assert_eq!(groups, ["blockContainer"]);
+    }
 }
