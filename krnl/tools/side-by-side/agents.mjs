@@ -17,6 +17,8 @@ export default [
   // A person is not a device agent, and a name may not mention.
   m('agents:createAgent', (s) => ({ workspaceId: s.ws, name: 'Scout', hostId: s.me })),
   m('agents:createAgent', (s) => ({ workspaceId: s.ws, name: ' @scout ', hostId: s.me })),
+  // Nor may it start with "-", which a device's command line would read as an option.
+  m('agents:createAgent', (s) => ({ workspaceId: s.ws, name: ' --scout', hostId: s.me })),
   m('agents:createAgent', (s) => ({ workspaceId: s.ws, name: s.name, hostId: s.me })),
   // A person is not an agent, nor a named one, nor a device.
   m('agents:archiveAgent', (s) => ({ memberId: s.me })),

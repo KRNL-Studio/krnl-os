@@ -327,6 +327,19 @@ fn put_instructions(agent: &mut Map<String, Value>, instructions: &str, me: &Doc
     }
 }
 
+/// Refusals of createAgent, worded as hub/convex/agents.ts words them.
+const AGENT_NAME_DASH: &str = "An agent's name cannot start with \"-\"";
+const ADD_TO_OTHERS_DEVICE: &str = "Only an owner or an admin can add an agent to a device someone else connected";
+
+/// Who connected a device, while its key works. A revoked key is nobody's device. TS: agents.ts keyOwner
+fn key_owner(r: &Read, key_id: &str) -> AppResult<Option<String>> {
+    if key_id.is_empty() {
+        return Ok(None);
+    }
+    let key = r.get(Table::ApiKeys, key_id)?.filter(|k| !truthy(k.get("revoked")));
+    Ok(key.map(|k| str_of(&k, "createdBy").to_owned()))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateArgs {
@@ -351,6 +364,10 @@ fn create_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     if clean.is_empty() || clean.contains(['<', '>', '@', '\n']) {
         return Err(fail("bad_request", "Give the agent a name without \"@\""));
     }
+    // The name can reach a command line on the device it runs on, where a leading "-" would read as an option.
+    if clean.starts_with('-') {
+        return Err(fail("bad_request", AGENT_NAME_DASH));
+    }
     // TS: `.withIndex('by_workspaceId_and_name', ...).first()`, the first made of that name.
     let taken = w.first(Table::Members, &[("workspaceId", json!(workspace_id)), ("name", json!(clean))])?;
     if let Some(taken) = taken.filter(|t| !truthy(t.get("removed"))) {
@@ -365,6 +382,10 @@ fn create_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(fail("conflict", format!("There is already a member called {clean}")));
     }
     let host = host_for(w, &workspace_id, &host_id)?;
+    // An agent runs on its device with that device's owner's sign-ins, so only they, or an owner or admin, put one there.
+    if !is_admin(&me) && key_owner(w, agent_text(&host, "keyId"))?.as_deref() != Some(id(&me)) {
+        return Err(fail("forbidden", ADD_TO_OTHERS_DEVICE));
+    }
     let mut agent = Map::new();
     agent.insert("runtime".into(), json!("local"));
     if let Some(instructions) = &instructions {
@@ -415,14 +436,8 @@ fn assert_may_change(r: &Read, me: &Doc, agent: &Doc, host: Option<&Doc>) -> App
     if is_admin(me) {
         return Ok(());
     }
-    let key_owner = |key_id: &str| -> AppResult<Option<String>> {
-        if key_id.is_empty() {
-            return Ok(None);
-        }
-        Ok(r.get(Table::ApiKeys, key_id)?.map(|k| str_of(&k, "createdBy").to_owned()))
-    };
     let mine = |owner: Option<String>| owner.as_deref() == Some(id(me));
-    if agent_text(agent, "createdBy") != id(me) && !mine(key_owner(agent_text(agent, "keyId"))?) {
+    if agent_text(agent, "createdBy") != id(me) && !mine(key_owner(r, agent_text(agent, "keyId"))?) {
         return Err(fail(
             "forbidden",
             format!("Only an owner, an admin or whoever made {} can change it", str_of(agent, "name")),
@@ -430,7 +445,7 @@ fn assert_may_change(r: &Read, me: &Doc, agent: &Doc, host: Option<&Doc>) -> App
     }
     if let Some(host) = host {
         let key_id = agent_text(host, "keyId");
-        if key_id != agent_text(agent, "keyId") && !mine(key_owner(key_id)?) {
+        if key_id != agent_text(agent, "keyId") && !mine(key_owner(r, key_id)?) {
             return Err(fail(
                 "forbidden",
                 "Only an owner or an admin can move an agent onto a device someone else connected",
