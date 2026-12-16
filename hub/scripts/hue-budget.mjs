@@ -56,7 +56,8 @@ export function oklch(r, g, b) {
  * leaves out inside the element's box: 'families' (its hues are not a family), 'orange' (its pixels are not counted as
  * orange) or 'print' (only the faint amber of the signature print, so any real colour drawn over it still counts).
  * Nothing else is left out, so a colour anywhere else counts. `grow` widens a box by that many CSS px, for what an
- * element draws outside itself. Danger red needs no entry: it is its own hue family, and a pixel nearer the danger
+ * element draws outside itself. `own` keeps an entry to the element's own pixels: whatever the page draws over its box
+ * (a panel, a legend, a control) counts as it would anywhere else. Danger red needs no entry: it is its own hue family, and a pixel nearer the danger
  * hue than the brand's is not orange (`isOrange`). tests/ui-contracts.test.ts holds this list as it is: a new entry
  * needs its spec section, there and here.
  */
@@ -101,9 +102,10 @@ export const ALLOWED = [
   {
     kind: 'chart',
     selector: '[data-chart]',
+    own: true,
     out: ['families', 'orange'],
     spec: '2.4 (6), 2.5',
-    why: 'A chart is user content and may use the room and chart colours: the history map draws in them.',
+    why: 'A chart is user content and may use the room and chart colours: the history map draws in them. The map fills its page, so only its own pixels are left out, not the panels and controls that sit over it.',
   },
   {
     kind: 'provider',
@@ -196,8 +198,9 @@ export function analyse(image, boxes = { dpr: 1, exclude: [] }) {
 
 /**
  * The boxes `ALLOWED` names on a page, in CSS px, as the page shows them: an element that is not shown gives none, and
- * a box is cut to what its scrolling or clipping ancestors let show, so nothing outside them is left out. It runs in
- * the page, so it uses nothing from this module.
+ * a box is cut to what its scrolling or clipping ancestors let show, so nothing outside them is left out. An `own`
+ * entry is cut again by every element that draws over its box, so it leaves out only its own pixels. It runs in the
+ * page, so it uses nothing from this module.
  */
 export function boxesIn(allowed, doc = document) {
   const view = doc.defaultView;
@@ -210,26 +213,82 @@ export function boxesIn(allowed, doc = document) {
     return true;
   };
   const clips = (value) => Boolean(value) && value !== 'visible';
+  // What an element shows of its box, or nothing.
+  const boxOf = (el, grow = 0) => {
+    const r = el.getBoundingClientRect();
+    let left = r.left - grow;
+    let top = r.top - grow;
+    let right = r.right + grow;
+    let bottom = r.bottom + grow;
+    for (let a = el.parentElement; a && a !== doc.documentElement; a = a.parentElement) {
+      const style = view.getComputedStyle(a);
+      if (!clips(style.overflowX) && !clips(style.overflowY)) continue;
+      const c = a.getBoundingClientRect();
+      left = Math.max(left, c.left);
+      top = Math.max(top, c.top);
+      right = Math.min(right, c.right);
+      bottom = Math.min(bottom, c.bottom);
+    }
+    return right - left > 0 && bottom - top > 0 ? { left, top, right, bottom } : null;
+  };
+  // Whether an element draws anything of its own: a picture, a ground, an edge, a shadow or text. A bare wrapper does
+  // not, so a see-through layer over a chart does not bring the chart back into the count; what it holds does.
+  const clear = (colour) => !colour || colour === 'transparent' || /[,/]\s*0(\.0+)?\s*\)$/.test(colour);
+  const paints = (el) => {
+    if (/^(img|svg|canvas|video|input|textarea|select|iframe)$/i.test(el.localName)) return true;
+    const style = view.getComputedStyle(el);
+    if (!clear(style.backgroundColor)) return true;
+    if (style.backgroundImage && style.backgroundImage !== 'none') return true;
+    if (style.boxShadow && style.boxShadow !== 'none') return true;
+    for (const side of ['Top', 'Right', 'Bottom', 'Left']) {
+      const edge = style[`border${side}Style`];
+      if (parseFloat(style[`border${side}Width`]) > 0 && edge && edge !== 'none' && edge !== 'hidden' && !clear(style[`border${side}Color`])) return true;
+    }
+    for (const node of el.childNodes) if (node.nodeType === 3 && node.nodeValue.trim()) return true;
+    return false;
+  };
+  // Every element that draws, with its box widened to whole px so no edge of it falls inside a box it cuts. Read once,
+  // and only when an `own` element is on the page.
+  let drawn = null;
+  const drawing = () => {
+    if (drawn) return drawn;
+    drawn = [];
+    for (const el of doc.body.querySelectorAll('*')) {
+      const svg = el.closest('svg');
+      if ((svg && svg !== el) || !shown(el) || !paints(el)) continue;
+      const b = boxOf(el);
+      if (b) drawn.push({ el, left: Math.floor(b.left), top: Math.floor(b.top), right: Math.ceil(b.right), bottom: Math.ceil(b.bottom) });
+    }
+    return drawn;
+  };
+  // A box less another: up to four boxes, none of them overlapping.
+  const less = (p, k) => {
+    if (k.left >= p.right || k.right <= p.left || k.top >= p.bottom || k.bottom <= p.top) return [p];
+    const top = Math.max(p.top, k.top);
+    const bottom = Math.min(p.bottom, k.bottom);
+    return [
+      { left: p.left, top: p.top, right: p.right, bottom: top },
+      { left: p.left, top: bottom, right: p.right, bottom: p.bottom },
+      { left: p.left, top, right: Math.min(p.right, k.left), bottom },
+      { left: Math.max(p.left, k.right), top, right: p.right, bottom },
+    ].filter((b) => b.right - b.left > 0 && b.bottom - b.top > 0);
+  };
   const exclude = [];
-  for (const { kind, selector, grow = 0, out } of allowed) {
+  for (const { kind, selector, grow = 0, own = false, out } of allowed) {
     for (const el of doc.querySelectorAll(selector)) {
       if (!shown(el)) continue;
-      const r = el.getBoundingClientRect();
-      let left = r.left - grow;
-      let top = r.top - grow;
-      let right = r.right + grow;
-      let bottom = r.bottom + grow;
-      for (let a = el.parentElement; a && a !== doc.documentElement; a = a.parentElement) {
-        const style = view.getComputedStyle(a);
-        if (!clips(style.overflowX) && !clips(style.overflowY)) continue;
-        const c = a.getBoundingClientRect();
-        left = Math.max(left, c.left);
-        top = Math.max(top, c.top);
-        right = Math.min(right, c.right);
-        bottom = Math.min(bottom, c.bottom);
+      const box = boxOf(el, grow);
+      if (!box) continue;
+      let pieces = [box];
+      if (own) {
+        // Not the element, nothing inside it, and nothing it sits inside: those are the element or its own ground.
+        for (const over of drawing()) {
+          if (over.el === el || el.contains(over.el) || over.el.contains(el)) continue;
+          pieces = pieces.flatMap((p) => less(p, over));
+          if (!pieces.length) break;
+        }
       }
-      if (right - left <= 0 || bottom - top <= 0) continue;
-      exclude.push({ kind, x: left, y: top, w: right - left, h: bottom - top, out });
+      for (const p of pieces) exclude.push({ kind, x: p.left, y: p.top, w: p.right - p.left, h: p.bottom - p.top, out });
     }
   }
   return { dpr: view.devicePixelRatio || 1, exclude };
@@ -237,7 +296,7 @@ export function boxesIn(allowed, doc = document) {
 
 /** The boxes a screenshot leaves out (`ALLOWED`), read from the page. */
 export async function collectBoxes(page) {
-  return page.evaluate(boxesIn, ALLOWED.map(({ kind, selector, grow, out }) => ({ kind, selector, grow, out })));
+  return page.evaluate(boxesIn, ALLOWED.map(({ kind, selector, grow, own, out }) => ({ kind, selector, grow, own, out })));
 }
 
 /** Write the sidecar for a screenshot just taken at `pngPath`. */

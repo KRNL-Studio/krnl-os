@@ -959,7 +959,8 @@ author within 5 minutes collapses. Composer: 44 px min, radius 8, card ground, s
 when text exists). Agent replies in progress show the agent glyph line. Thread panel 400 px. Empty: "No messages
 yet". Attached files: a picture is framed like a file row (radius 6, 1px `--border`, 448 max) with its name, size
 and Download under it; any other file is that row with a file icon. A sent message's files never show a "×":
-the author or an admin takes one off from the message's "⋯" ("Remove a file"), after a ConfirmDialog. Beat: `11-chat-general-*`, `32-project-chat-*`, `59-chat-thread-*`.
+the author or an admin takes one off from the message's "⋯" ("Remove" and the file's name, or "Remove a file" and a
+list when there are several), after a ConfirmDialog. Beat: `11-chat-general-*`, `32-project-chat-*`, `59-chat-thread-*`.
 
 **My issues**. Remove: the bordered card. Restructure: grouped by status, Project filter in Filter. Target:
 `list` width, ListRow default: lead [priority, key 56 mono 12 text-3, status glyph], title, meta project mark +
