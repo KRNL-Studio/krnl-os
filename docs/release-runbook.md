@@ -37,7 +37,7 @@ node --input-type=module -e 'import { manifestFor } from "./hub/scripts/kit-sign
 curl -fsSL https://os.krnl.studio/agent/kit.json | jq -r .version
 ```
 
-Expect the token name, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. With Windows switched on, also expect the secrets `WINDOWS_CERTIFICATE`, `WINDOWS_PKCS11_KEY` and `WINDOWS_PKCS11_PIN`, and the variables `KRNL_WINDOWS_RELEASE` and `WINDOWS_PKCS11_MODULE` ([Windows](#windows)). Restore or renew any missing or expired item in the owner console. Check that **Enable Device Flow** is still ticked in KRNL OS's OAuth App settings. Keep these build inputs fixed from rehearsal through publication.
+Expect the token name, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. With Windows switched on, also expect the repository variable `KRNL_WINDOWS_RELEASE`, and in the environment `windows-signing` the secrets `WINDOWS_CERTIFICATE`, `WINDOWS_PKCS11_KEY` and `WINDOWS_PKCS11_PIN` and the variable `WINDOWS_PKCS11_MODULE` ([Windows](#windows)). Restore or renew any missing or expired item in the owner console. Check that **Enable Device Flow** is still ticked in KRNL OS's OAuth App settings. Keep these build inputs fixed from rehearsal through publication.
 
 The health commit must match the chosen hosted deployment. The kit signature and all file hashes must pass. Compare the two kit versions when deploying the same checkout. The kit version is a content hash and the web version is a Git commit. The GitHub releases and their manifests carry the desktop and krnld version. If the web rollout needs a new deploy, use `npm run deploy` in `hub/` with the owner's approved credentials as described in [Go live](go-live.md), then repeat the checks. If the hosted kit stays on an earlier deploy by design, record its SHA and kit hash.
 
@@ -71,29 +71,42 @@ To remove the runner, stop it first and run these commands from the same directo
 
 ### Windows
 
-Windows is off until the repository variable `KRNL_WINDOWS_RELEASE` is `true`. While it is off, no Windows job runs and a release holds the Linux and Mac packages only. Once it is on, a tag or a rehearsal also builds an NSIS installer, `krnl-os_x64-setup.exe`. Installed Windows apps update themselves from it, as Linux and Mac apps do: the sign job signs it with the release key and app.json offers it under `windows-x86_64`. The update closes KRNL OS, installs and opens it again.
+Windows is not part of v0.1.0. It stays off until the repository variable `KRNL_WINDOWS_RELEASE` is `true`. While it is off, no Windows job runs and a release holds the Linux and Mac packages only. Once it is on, a tag or a rehearsal also builds an NSIS installer, `krnl-os_x64-setup.exe`. Installed Windows apps update themselves from it, as Linux and Mac apps do: the sign job signs it with the release key and app.json offers it under `windows-x86_64`. The update asks first, then closes KRNL OS, installs and opens it again.
 
-The app is compiled on GitHub's hosted Windows (`windows-2025`). The installer is packed and signed on a krnl-2404 runner, which never runs the app's build. A second hosted Windows job installs it silently, checks Windows trusts every signature, keeps the app open for 20 seconds and uninstalls it. Hosted Windows minutes are billed on this private repository, so each run with Windows on costs money. Pull requests only run the free Linux test, `krnl/tools/windows-release-test.sh`.
+Windows never holds Linux and the Mac back. If any Windows job fails, the run shows it as failed, and the release still publishes Linux and the Mac, without a Windows installer. Installed Windows apps then stay on the version they have until a later release has Windows in it again.
+
+The app is compiled on GitHub's hosted Windows (`windows-2025`). The installer is packed and signed on a krnl-2404 runner, which never runs the app's build. A second hosted Windows job checks Windows trusts every signature and that it is KRNL Studio's certificate, installs silently, keeps the app open for 20 seconds, runs the installer again over the open app as the updater does, and uninstalls. Hosted Windows needs the owner's OK under AGENTS.md before the variable is set, and this account's hosted runners must be working: a hosted job that cannot start keeps the release waiting until GitHub gives up on it. Pull requests only run the free Linux test, `krnl/tools/windows-release-test.sh`.
+
+Signing uses osslsigncode 2.16, built from its source release by `krnl/tools/osslsigncode-install.sh`, which checks the source's SHA-256 first. Ubuntu 24.04's own osslsigncode (2.8) crashes in the PKCS#11 engine when the certificate does not match the key. To move to a newer osslsigncode, change the version and the SHA-256 in that script together, and check the SHA-256 against the release's signed `SHA256SUMS.txt`.
 
 To switch it on:
 
-1. Buy an OV or EV code signing certificate in KRNL Studio's name from a CA such as DigiCert, Sectigo or SSL.com. CAs only issue these on a hardware key, either a USB token or a cloud HSM. The workflow reaches the key through a PKCS#11 module, so either works:
-   - **Cloud HSM** (no hardware to keep plugged in): for example a Google Cloud KMS key at HSM protection level, with the CA issuing the certificate against that key's attestation. Install Google's PKCS#11 library (`libkmsp11`) and its config on the krnl-2404 runners.
-   - **USB token**: plug it into the machine that runs the krnl-2404 runners and install the token maker's PKCS#11 module there. Only one machine can hold it. If krnl-2404 runs on more than one machine, give that one its own runner label and pin the `windows-installer` job to it.
+1. Buy an OV or EV code signing certificate in KRNL Studio's name from a CA such as DigiCert, Sectigo or SSL.com. CAs only issue these on a hardware key, either a USB token or a cloud HSM. The workflow reaches the key through a PKCS#11 module.
+
+   krnl-2404 jobs run in a disposable virtual machine made fresh for each job from the runner's image (`.github/ci/runner/`). The module must be inside that machine, and whatever unlocks the key must reach it only through the job's secrets, never be stored in the image, because pull request jobs run on the same runners.
+   - **Cloud HSM** (no hardware to keep plugged in), for example a Google Cloud KMS key at HSM protection level, with the CA issuing the certificate against that key's attestation. Bake Google's PKCS#11 library (`libkmsp11`) into the krnl-2404 image (`bake-guest.sh`). Its configuration and the service account's credentials have to come from secrets at signing time; the signing step does not write those yet, so add that step when the HSM is chosen.
+   - **USB token**: the disposable machines cannot see a token plugged into the host. It needs a runner of its own with the token passed through, which is a new runner and needs the owner's OK under AGENTS.md.
 
    Azure Trusted Signing and other services that sign through their own tool, not PKCS#11, would need a different signing step.
-2. Add these repository **secrets**:
-   - `WINDOWS_CERTIFICATE`: the certificate and its chain up to the CA's root, as PEM.
+2. Create the environment `windows-signing` (**Settings → Environments**). Under **Deployment branches and tags**, allow only `main` and tags matching `app-v*`, so no other branch's run can reach the key. Add these environment **secrets**:
+   - `WINDOWS_CERTIFICATE`: the signing certificate first, then its chain up to and including the CA's root, as PEM. Each program is checked against this chain.
    - `WINDOWS_PKCS11_KEY`: the key's PKCS#11 URI, such as `pkcs11:token=krnl;object=signing;type=private`.
-   - `WINDOWS_PKCS11_PIN`: the key's PIN or password. Leave it empty if the HSM has none.
-3. Add these repository **variables**:
-   - `WINDOWS_PKCS11_MODULE`: the module's full path on the krnl-2404 runners.
-   - `WINDOWS_TIMESTAMP_URL` (optional): the CA's RFC 3161 time-stamping address. Unset uses DigiCert's.
-4. Set `KRNL_WINDOWS_RELEASE` to `true` and run a rehearsal (**Run workflow → main**). Check that **sign and pack (windows)** reports every program signed and time-stamped, and that **open (windows)** passes. A tag with Windows on fails without the certificate. A rehearsal without it makes an unsigned installer and says so.
+   - `WINDOWS_PKCS11_PIN`: the key's PIN or password. Leave it empty if the key has none.
+3. Add these environment **variables**:
+   - `WINDOWS_PKCS11_MODULE`: the module's full path inside the krnl-2404 machines.
+   - `WINDOWS_TIMESTAMP_URL` (optional): the CA's RFC 3161 time-stamping address. Unset uses DigiCert's. Its root must be in Ubuntu's CA certificates, as DigiCert's is.
+4. Set the repository variable `KRNL_WINDOWS_RELEASE` to `true` and run a rehearsal (**Run workflow → main**). Check:
+   - **sign and pack (windows)** reports every program signed and time-stamped: the installer, `krnl-desktop.exe`, `uninstall.exe` and five NSIS plugins.
+   - **open (windows)** passes: the signatures, the install, 20 seconds open, the install over the open app, and the uninstall.
+   - **windows (result)** passes, so the installer would be in a release.
 
-To check the key works before spending a run, sign any Windows program on the runner with the same values, as the job does:
+   A tag with Windows on and no certificate fails its Windows jobs and publishes without Windows. A rehearsal without the certificate makes an unsigned installer and says so.
+5. Once a rehearsal passes, try the update on a real Windows 10 or 11 PC before the first tag with Windows in it: install the rehearsal's installer, then point the app at a test release with a higher version (as `krnl/tools/update-test.sh` does on Linux), and check that it asks, closes, installs, opens the new version, and that an uninstall afterwards leaves no `KRNL OS` folder under `%LOCALAPPDATA%` and no entry in **Settings → Apps**. No CI job tests a Windows update from one version to the next.
+
+To check the key works before spending a run, sign any Windows program inside a krnl-2404 machine with the same values, as the job does:
 
 ```sh
+krnl/tools/osslsigncode-install.sh "$HOME/osslsigncode" && export PATH="$HOME/osslsigncode/bin:$PATH"
 WINDOWS_PKCS11_MODULE=/path/to/module.so WINDOWS_PKCS11_KEY='pkcs11:...' \
   WINDOWS_CERTIFICATE_FILE=chain.pem WINDOWS_PKCS11_PIN_FILE=pin.txt \
   krnl/tools/windows-sign.sh some-program.exe

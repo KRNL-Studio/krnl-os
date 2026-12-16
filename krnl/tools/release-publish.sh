@@ -167,10 +167,13 @@ if [ "$latest" = true ]; then
   latest_tag=$(curl -q -fsL "https://api.github.com/$repo/releases/latest" | jq -er .tag_name) ||
     fail "could not read the public latest release"
   [ "$latest_tag" = "$tag" ] || fail "the public latest release is $latest_tag, expected $tag"
-  for suffix in universal.dmg amd64.deb amd64.AppImage; do
+  suffixes=(universal.dmg amd64.deb amd64.AppImage)
+  # A release with Windows in it has its installer under a stable name too (krnl-release.yml).
+  [ ! -e "$dir/krnl-os_${version}_x64-setup.exe" ] || suffixes+=(x64-setup.exe)
+  for suffix in "${suffixes[@]}"; do
     public "$releases_url/latest/download/krnl-os_$suffix" "$dir/krnl-os_${version}_$suffix"
   done
-  echo "all three latest downloads match $tag's installers by SHA-256"
+  echo "the latest downloads (${suffixes[*]}) match $tag's installers by SHA-256"
 fi
 
 # 4. Replace the file in one commit. The old SHA is a precondition so a stale publisher cannot
