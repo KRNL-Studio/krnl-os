@@ -563,9 +563,10 @@ impl Drop for Core {
     }
 }
 
-/// Open a fixed GitHub destination in the system browser.
+/// Open a fixed GitHub destination in the system browser. Signing in waits for the answer, off the UI thread,
+/// so it can say when the browser did not open.
 fn open_github_browser(url: &str) -> bool {
-    system_open::open_in_browser(url)
+    system_open::open_in_browser_and_wait(url)
 }
 
 /// Everything from the shell being ready to the windows being open.

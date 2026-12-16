@@ -368,13 +368,14 @@ impl Cloud {
     }
 }
 
-/// Open `url` in the system browser: an https address, or http on this machine's loopback.
+/// Open `url` in the system browser: an https address, or http on this machine's loopback. Waits for the
+/// opener's answer, so signing in can say when the browser did not open.
 pub fn open_in_browser(url: &Url) -> bool {
     let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
     if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) {
         return false;
     }
-    crate::system_open::open_in_browser(url.as_str())
+    crate::system_open::open_in_browser_and_wait(url.as_str())
 }
 
 /// A page on the dashboard the person is sent to from Settings: the dashboard itself, or a workspace's
