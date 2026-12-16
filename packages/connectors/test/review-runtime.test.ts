@@ -173,7 +173,7 @@ describe('#3 durable webhook spool with its own worker', () => {
     const { sidecar } = await openSidecar({ dataDir: tmp.dir, krnl, clock: new ManualClock(T0), connectors, sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))) });
     sidecar.state.spoolEvent('v', 'e1', spend(10), new Date(T0));
     sidecar.startEventWorker();
-    for (let i = 0; i < 100 && sidecar.state.eventCounts().processed === 0; i++) await new Promise((r) => setTimeout(r, 5));
+    await expect.poll(() => sidecar.state.eventCounts().processed, { timeout: 4_000 }).toBe(1);
     expect(sidecar.state.eventCounts()).toMatchObject({ processed: 1, pending: 0 });
     await sidecar.close();
   });
@@ -319,6 +319,9 @@ describe('#8 aborting and settling work', () => {
 
   it('aborts running work on close, and close waits for it', async () => {
     let sawAbort = false;
+    // Closed once the run is in sync: a fixed wait raced the run's start-up under load, and close aborted
+    // the start-up instead of the work.
+    const syncing = deferred();
     const c = defineConnector<{}>({
       id: 'hang',
       secrets: [],
@@ -328,18 +331,20 @@ describe('#8 aborting and settling work', () => {
         s: {
           every: '1h',
           sync: (ctx) =>
-            new Promise((_, reject) =>
+            new Promise((_, reject) => {
               ctx.signal.addEventListener('abort', () => {
                 sawAbort = true;
                 reject(new Error('aborted'));
-              }),
-            ),
+              });
+              syncing.resolve();
+            }),
         },
       },
     });
     const { sidecar } = await openSidecar({ dataDir: tmp.dir, krnl, clock: new ManualClock(T0), connectors: { hang: {} }, registry: custom(c) });
     const run = sidecar.runStream('hang', 's');
-    await new Promise((r) => setTimeout(r, 10));
+    // A run that ends without reaching sync fails the test below rather than hanging it.
+    await Promise.race([syncing.promise, run]);
     await sidecar.close();
     expect(sawAbort).toBe(true);
     expect((await run).ok).toBe(false);
