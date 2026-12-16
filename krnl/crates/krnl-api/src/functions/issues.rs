@@ -28,7 +28,7 @@ use super::agent_hooks::{on_agent_addressed, on_agent_given_issues, Addressed};
 use super::args::{args, id_arg, nullable, optional};
 use super::duplicates::{likeliest, words_of};
 use super::js::{js_len, js_number, js_number_text, js_slice, js_space, js_trim, truthy};
-use super::notify::{notify, notify_routed, Notice};
+use super::notify::{acting_run, notify, notify_routed, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
 use super::reviews::{assert_no_blocking_findings, review_rules_of};
@@ -1688,6 +1688,7 @@ fn tell_assignee(ctx: &Ctx, w: &Write, me: &Doc, issue: &Doc, key: &str, assigne
         workspace_id: str_of(issue, "workspaceId").to_owned(),
         kind: "assigned",
         actor_id: Some(me_id.to_owned()),
+        actor_run_id: acting_run(ctx, w, me)?,
         title: format!("{key} {}", str_of(issue, "title")),
         preview: Some(format!("{} assigned this to {whom}", str_of(me, "name"))),
         issue_id: Some(str_of(issue, "_id").to_owned()),
@@ -1800,6 +1801,7 @@ pub(crate) fn tell_all(ctx: &Ctx, w: &Write, me: &Doc, told: &Told, runs: bool) 
             workspace_id: str_of(me, "workspaceId").to_owned(),
             kind: "assigned",
             actor_id: Some(me_id.to_owned()),
+            actor_run_id: acting_run(ctx, w, me)?,
             title: format!("{} issues", given.len()),
             preview: Some(format!("{me_name} assigned {whom} {}", keys_text(given.iter().map(|t| t.key.as_str())))),
             issue_ids: Some(named(given.iter().map(|t| &t.issue))),
@@ -1842,6 +1844,7 @@ pub(crate) fn tell_all(ctx: &Ctx, w: &Write, me: &Doc, told: &Told, runs: bool) 
             workspace_id: str_of(me, "workspaceId").to_owned(),
             kind: "comment",
             actor_id: Some(me_id.to_owned()),
+            actor_run_id: acting_run(ctx, w, me)?,
             ..notice
         };
         notify(w, &viewer_for(me), creator_id, notice)?;
@@ -2166,6 +2169,7 @@ pub(crate) fn update_issue_told(
             workspace_id: str_of(&issue, "workspaceId").to_owned(),
             kind: "comment",
             actor_id: Some(me_id.to_owned()),
+            actor_run_id: acting_run(ctx, w, me)?,
             title: format!("{key} {}", str_of(&updated, "title")),
             preview: Some(format!("{} marked it done", str_of(me, "name"))),
             issue_id: Some(issue_id.to_owned()),
@@ -2765,10 +2769,12 @@ pub(crate) fn comment_on(ctx: &Ctx, w: &Write, me: &Doc, issue_id: &str, body: &
     }
     let preview = plain(text, &names);
     let viewer = viewer_for(me);
+    let actor_run_id = acting_run(ctx, w, me)?;
     let notice = |kind: &'static str| Notice {
         workspace_id: workspace_id.to_owned(),
         kind,
         actor_id: Some(str_of(me, "_id").to_owned()),
+        actor_run_id: actor_run_id.clone(),
         title: format!("{key} {}", str_of(&issue, "title")),
         preview: Some(preview.clone()),
         issue_id: Some(issue_id.to_owned()),
