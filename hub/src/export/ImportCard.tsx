@@ -103,6 +103,12 @@ export function ImportCard({
 export function ReportNotes({ report }: { report: ImportReport }) {
   const local = useLocality() === 'local';
   const people = report.formerMembers === 1 ? 'One person or agent' : `${report.formerMembers} people and agents`;
+  // The core's reasons for invite codes and permissions talk of inviting people, which a local workspace never does.
+  const shownLeftOut = local
+    ? report.leftOut
+        .filter((l) => l.table !== 'roomCodes')
+        .map((l) => (l.table === 'grants' ? { ...l, why: 'What others were allowed to do stays behind.' } : l))
+    : report.leftOut;
   return (
     <>
       {report.formerMembers > 0 && (
@@ -118,11 +124,11 @@ export function ReportNotes({ report }: { report: ImportReport }) {
           in text point to something that did not come in, so they lead nowhere.
         </p>
       )}
-      {report.leftOut.length > 0 && (
+      {shownLeftOut.length > 0 && (
         <div className="text-base text-muted-foreground">
           <p>Left out:</p>
           <ul className="mt-1 list-disc space-y-1 pl-5">
-            {report.leftOut.map((l) => (
+            {shownLeftOut.map((l) => (
               <li key={l.table}>
                 {leftOutLabel(l.table)} ({l.rows.toLocaleString()}): {l.why}
               </li>

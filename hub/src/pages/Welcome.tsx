@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useMutation } from 'convex/react';
 import { Link, useNavigate } from 'react-router';
 import { api } from '../../convex/_generated/api';
@@ -33,7 +33,7 @@ export function Welcome() {
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [imported, setImported] = useState<ImportReport | null>(null);
+  const imported = useSyncExternalStore(welcomeHold.subscribe, welcomeHold.report);
 
   useEffect(() => {
     const pending = takePendingCode();
@@ -89,7 +89,7 @@ export function Welcome() {
           submit this one through React's tree. .auth-links: on a phone each link keeps a 44 px target (mobile.css). */}
       <p className="auth-links mt-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-1">
         <WelcomeHomes />
-        {canImport && <ImportLink onImported={setImported} />}
+        {canImport && <ImportLink onImported={welcomeHold.land} />}
         {!local && (
           <Link to="/join" className={authLinkClass}>
             Have an invite code?
@@ -103,6 +103,9 @@ export function Welcome() {
 /** After an import on first run: what came in, and the way into it. It takes the question's place, so the screen
  *  never asks for a name once the workspace exists. */
 function Imported({ report }: { report: ImportReport }) {
+  // The import's dialog closed and its link is gone, so focus would fall to the page: it goes to the way in.
+  const open = useRef<HTMLAnchorElement>(null);
+  useEffect(() => open.current?.focus(), []);
   return (
     <AuthFrame className="text-center">
       <AuthHeading title={`${report.name} is ready`}>{summary(report)}</AuthHeading>
@@ -110,7 +113,7 @@ function Imported({ report }: { report: ImportReport }) {
         <Button
           size="lg"
           className="w-full"
-          render={<Link to={`/w/${report.workspaceId}/inbox`} onClick={() => welcomeHold.set(false)} />}
+          render={<Link ref={open} to={`/w/${report.workspaceId}/inbox`} onClick={() => welcomeHold.set(false)} />}
         >
           Open {report.name}
         </Button>

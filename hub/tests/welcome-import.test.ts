@@ -19,16 +19,25 @@ vi.mock('../src/backend/react', () => ({
 vi.mock('../src/auth', () => ({ useAuth: () => ({ getAccessToken: async () => 't', user: null }) }));
 vi.mock('../src/components/texture/TextureField', () => ({ TextureField: () => null }));
 
-const { importWorkspaceExport } = vi.hoisted(() => {
+const { importWorkspaceExport, report } = vi.hoisted(() => {
   const report: ImportReport = {
     workspaceId: 'w9',
     name: 'Northwind',
     imported: { projects: 2, issues: 14 },
     files: 0,
     formerMembers: 3,
-    leftOut: [{ table: 'apiKeys', rows: 2, why: 'Keys are made again on each device.' }],
+    // The core's own reasons (workspace_import.rs LEFT_OUT): two of them talk of inviting people.
+    leftOut: [
+      { table: 'apiKeys', rows: 2, why: 'Keys are made again on each device.' },
+      { table: 'roomCodes', rows: 2, why: 'Invite codes are not carried over. Make new ones to invite people.' },
+      {
+        table: 'grants',
+        rows: 5,
+        why: 'People come in as former members, so their permissions stay behind. Invite them again.',
+      },
+    ],
   };
-  return { importWorkspaceExport: vi.fn(async () => report) };
+  return { importWorkspaceExport: vi.fn(async () => report), report };
 });
 vi.mock('../src/export/importer', async (original) => ({
   ...(await original<typeof import('../src/export/importer')>()),
@@ -55,7 +64,9 @@ afterEach(async () => {
 
 async function render(where: 'local' | 'hosted') {
   if (where === 'local') vi.stubGlobal('__KRNL_LOCAL__', { token: 't', platform: 'linux' });
-  const home = { home: { id: where === 'local' ? 'local' : 'vps-1', hostType: where === 'local' ? 'local' : 'vps', name: 'Home' } };
+  const home = {
+    home: { id: where === 'local' ? 'local' : 'vps-1', hostType: where === 'local' ? 'local' : 'vps', name: 'Home' },
+  };
   await act(() => root.render(h(HomesContext.Provider, { value: home as never }, h(MemoryRouter, null, h(Welcome)))));
   // The import is offered once the server has answered.
   await act(async () => {});
@@ -97,6 +108,58 @@ describe('first run', () => {
       // A local workspace has one person: no member or invite words for the people who came in.
       if (where === 'local') expect(text()).not.toMatch(/member|invite/i);
       else expect(text()).toContain('Invite them again');
+      // The way in takes focus: the dialog's link that had it is gone.
+      expect(document.activeElement).toBe(open);
     });
   }
+
+  async function importIt() {
+    await act(async () => button('Import a workspace export')!.click());
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    Object.defineProperty(input, 'files', { value: [new File(['zip'], 'northwind.zip')] });
+    await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
+    await act(async () => {});
+  }
+
+  test('the screen holds what landed even if it mounts again, and lets go once the workspace is opened', async () => {
+    await render('hosted');
+    await importIt();
+    expect(welcomeHold.get()).toBe(true);
+    // Home shows its skeleton for a moment while the new workspace loads, then this screen again.
+    await act(() => root.render(h('div')));
+    await act(() =>
+      root.render(
+        h(
+          HomesContext.Provider,
+          { value: { home: { id: 'vps-1', hostType: 'vps', name: 'Home' } } as never },
+          h(MemoryRouter, null, h(Welcome)),
+        ),
+      ),
+    );
+    expect(document.querySelector('h1')?.textContent).toBe('Northwind is ready');
+    expect(text()).not.toContain('Name your workspace');
+    await act(async () => [...document.querySelectorAll('a')].find((a) => a.textContent === 'Open Northwind')!.click());
+    expect(welcomeHold.get()).toBe(false);
+    expect(welcomeHold.report()).toBeNull();
+  });
+
+  test('a failed import lets go of the screen and keeps the question', async () => {
+    importWorkspaceExport.mockRejectedValueOnce(new Error('That file is not a workspace export.'));
+    await render('hosted');
+    await importIt();
+    expect(welcomeHold.get()).toBe(false);
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('That file is not a workspace export.');
+  });
+
+  test('Escape does not close the dialog while the import runs', async () => {
+    let finish: (r: ImportReport) => void = () => {};
+    importWorkspaceExport.mockImplementationOnce(() => new Promise<ImportReport>((resolve) => (finish = resolve)));
+    await render('hosted');
+    await importIt();
+    await act(async () =>
+      document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+    );
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Importing northwind.zip');
+    await act(async () => finish(report));
+  });
 });

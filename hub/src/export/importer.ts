@@ -27,12 +27,22 @@ export type ImportReport = {
 };
 
 let holding = false;
+let landed: ImportReport | null = null;
 const holders = new Set<() => void>();
 /** Keeps the welcome screen open while an import started there runs and its report is read. */
 export const welcomeHold = {
   get: () => holding,
+  /** Letting go of the screen forgets what landed too. */
   set: (value: boolean) => {
     holding = value;
+    if (!value) landed = null;
+    holders.forEach((l) => l());
+  },
+  /** The report of the import that landed while held: kept here, not in the screen, so a screen that mounts again
+   *  (Home shows its skeleton for a moment while the new workspace loads) still shows it instead of the question. */
+  report: () => landed,
+  land: (report: ImportReport) => {
+    landed = report;
     holders.forEach((l) => l());
   },
   subscribe: (listener: () => void) => {
