@@ -23,16 +23,25 @@ const JOINED = Date.UTC(2026, 11, 14, 10, 30);
 const NOW = JOINED + 60 * 60_000;
 
 function workspace(
-  over: { joined?: number; role?: string; projects?: number; id?: string; maker?: string } = {},
+  over: {
+    joined?: number;
+    role?: string;
+    projects?: number;
+    id?: string;
+    maker?: string;
+    kind?: string;
+    made?: number;
+    channels?: { _id: string; name: string; projectId?: string }[];
+  } = {},
 ): WorkspaceData {
   const names = ['Website relaunch', 'Mobile', 'Launch', 'Billing'];
   return {
-    workspace: { _id: 'w1', _creationTime: MADE, name: 'Northwind', color: '#888888', createdBy: over.maker ?? 'u1' },
+    workspace: { _id: 'w1', _creationTime: over.made ?? MADE, name: 'Northwind', color: '#888888', createdBy: over.maker ?? 'u1' },
     me: {
       _id: over.id ?? 'm7',
       userId: 'u7',
       _creationTime: over.joined ?? JOINED,
-      kind: 'human',
+      kind: over.kind ?? 'human',
       role: over.role ?? 'member',
       name: 'Sam Ito',
     },
@@ -40,7 +49,7 @@ function workspace(
     projects: names
       .slice(0, over.projects ?? 4)
       .map((name, i) => ({ project: { _id: `p${i}`, name, color: '#b45309' }, perms: {} })),
-    channels: [{ _id: 'c1', name: 'general' }],
+    channels: over.channels ?? [{ _id: 'c1', name: 'general' }],
     folders: [],
   } as unknown as WorkspaceData;
 }
@@ -61,7 +70,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function show(w: WorkspaceData, where: 'hosted' | 'local' = 'hosted') {
+async function show(w: WorkspaceData, where: 'hosted' | 'local' = 'hosted', hidden = false) {
   if (where === 'local') vi.stubGlobal('__KRNL_LOCAL__', { token: 't', platform: 'macos' });
   const home = {
     home: { id: where === 'local' ? 'local' : 'vps-1', hostType: where === 'local' ? 'local' : 'vps', name: 'Home' },
@@ -71,7 +80,7 @@ async function show(w: WorkspaceData, where: 'hosted' | 'local' = 'hosted') {
       h(
         HomesContext.Provider,
         { value: home as never },
-        h(WorkspaceContext, { value: w }, h(MemoryRouter, null, h(WelcomeJoiner, { now: NOW }))),
+        h(WorkspaceContext, { value: w }, h(MemoryRouter, null, h(WelcomeJoiner, { now: NOW, hidden }))),
       ),
     ),
   );
@@ -129,4 +138,40 @@ test('a dismissal holds when the Inbox stays mounted while the workspace changes
   // Another workspace, where this person is a different member and new too.
   expect(await show(workspace({ id: 'm8' }))).toContain('Welcome to Northwind');
   expect(await show(workspace())).toBe('');
+});
+
+test('an agent that joins gets none', async () => {
+  expect(await show(workspace({ kind: 'agent' }))).toBe('');
+});
+
+test('joining within the first minute of the workspace counts as making it; a moment later is joining', async () => {
+  // isNewJoiner reads the times only, so the boundary is exact.
+  expect(await show(workspace({ made: JOINED - 60_000 }))).toBe('');
+  expect(await show(workspace({ made: JOINED - 60_001 }))).toContain('Welcome to Northwind');
+});
+
+test('Say hello names #general, not the first channel outside a project', async () => {
+  await show(
+    workspace({
+      channels: [
+        { _id: 'c0', name: 'random' },
+        { _id: 'cp', name: 'website', projectId: 'p0' },
+        { _id: 'c1', name: 'general' },
+      ],
+    }),
+  );
+  expect(links().at(-1)).toEqual(['Say hello in #general', '/w/w1/chat/c1']);
+});
+
+test('the Inbox switching to Done and back keeps the welcome for the visit', async () => {
+  expect(await show(workspace())).toContain('Welcome to Northwind');
+  expect(await show(workspace(), 'hosted', true)).toBe('');
+  expect(await show(workspace())).toContain('Welcome to Northwind');
+});
+
+test('a visit that opens on another view has not seen it', async () => {
+  expect(await show(workspace(), 'hosted', true)).toBe('');
+  await act(() => root.unmount());
+  root = createRoot(host);
+  expect(await show(workspace())).toContain('Welcome to Northwind');
 });

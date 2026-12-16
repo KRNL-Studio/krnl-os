@@ -201,7 +201,8 @@ export function Inbox() {
           )
         )}
         {openEmpty && !w.projects.length && !older.length && <GetStarted />}
-        {tab === 'open' && !loading && <WelcomeJoiner />}
+        {/* Mounted on every view, so switching to Done and back keeps the welcome for the visit. */}
+        <WelcomeJoiner hidden={tab !== 'open' || loading} />
       </PageBody>
       {picked.length > 0 && (
         // Straight in the panel, after the body: the dock is sticky at the foot of a long list and, on a short one,

@@ -54,7 +54,7 @@ function systemAuthError(e: unknown): Problem {
       return {
         reauth: true,
         tone: 'help',
-        text: 'Nothing was deleted. Linux cannot confirm it is you for this copy of KRNL OS yet. The .deb sets that up; for an AppImage, an administrator sets it up once.',
+        text: 'Nothing was deleted. This computer is not set up to confirm it is you for KRNL OS. The .deb sets that up; for an AppImage, an administrator sets it up once.',
         link: { label: 'How to set it up', href: LINUX_AUTH_HELP },
       };
     }
@@ -357,7 +357,7 @@ function TypedConfirm({
             </p>
           )}
           {error?.tone === 'help' && (
-            <p id={`${id}-error`} role="status" className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">
+            <p id={`${id}-error`} role="status" className="rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">
               {error.text}{' '}
               {error.link && (
                 <a href={error.link.href} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">

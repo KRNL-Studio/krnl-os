@@ -310,6 +310,10 @@ test.each([
   expect(alert()).toBeNull();
   expect(note()?.textContent).toContain('Nothing was deleted.');
   expect(note()?.textContent).toContain(c.guidance);
+  // The plain thing, not "this copy of KRNL OS"; and the size of the dialog's other notes.
+  expect(note()?.textContent).not.toMatch(/copy of/i);
+  expect(note()?.className).toContain('text-xs');
+  expect(note()?.className).not.toContain('text-base');
   const link = note()?.querySelector('a');
   expect([link?.textContent, link?.getAttribute('href')]).toEqual(c.link);
   // Guidance, not a mistake in what was typed: the field is not marked invalid, and it points at the note.

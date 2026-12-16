@@ -88,11 +88,8 @@ function RuntimeNotice({
   if (!bundled) {
     return (
       <Card className="mb-4 p-4 text-base" role="status">
-        <p className="font-medium">Connectors are not part of this copy of KRNL OS</p>
-        <p className="mt-1 text-muted-foreground">
-          It was built without them, so none can be set up here. The KRNL OS desktop release has them: install it to
-          use connectors.
-        </p>
+        <p className="font-medium">Connectors are not available here</p>
+        <p className="mt-1 text-muted-foreground">The KRNL OS desktop release has them: install it to use connectors.</p>
       </Card>
     );
   }

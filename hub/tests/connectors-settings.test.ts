@@ -192,7 +192,8 @@ test('a copy built without the runtime says so once, and no row offers a Set up 
   core(() => Response.json(none));
   await rendered(async (host) => {
     const notice = host.querySelector('[role="status"]')!;
-    expect(notice.textContent).toContain('Connectors are not part of this copy of KRNL OS');
+    expect(notice.textContent).toContain('Connectors are not available here');
+    expect(notice.textContent).not.toMatch(/copy of/i);
     expect(notice.textContent).toContain('install it to use connectors');
     expect(host.querySelectorAll('button')).toHaveLength(0);
     expect(host.querySelectorAll('[role="switch"]')).toHaveLength(0);

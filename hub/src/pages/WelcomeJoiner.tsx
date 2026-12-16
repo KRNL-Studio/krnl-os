@@ -34,7 +34,7 @@ function markSeen(memberId: string) {
   }
 }
 
-/** Whether `w.me` joined someone else's workspace in the last week. */
+/** Whether `w.me` joined someone else's workspace within the last JOINER_WINDOW_MS (48 hours). */
 export function isNewJoiner(w: WorkspaceData, now: number): boolean {
   const joined = w.me._creationTime;
   const made = w.workspace._creationTime;
@@ -49,9 +49,10 @@ export function isNewJoiner(w: WorkspaceData, now: number): boolean {
  * #general, in the Get started card's shape (spec 7: three 32 px rows in one card, no orange). It shows on their
  * first visit to the Inbox and stays for that visit: once they dismiss it, leave or reload, it does not come back.
  * Never in a local workspace, which nobody joins, nor for whoever made the workspace, nor when it has no projects
- * yet (Get started covers that).
+ * yet (Get started covers that). `hidden`: the Inbox shows another view (Done, Snoozed) or is loading. The welcome
+ * stays mounted then, so coming back to Open in the same visit shows it again.
  */
-export function WelcomeJoiner({ now = Date.now() }: { now?: number }) {
+export function WelcomeJoiner({ now = Date.now(), hidden = false }: { now?: number; hidden?: boolean }) {
   const w = useWorkspace();
   const local = useLocality() === 'local';
   const memberId = w.me._id;
@@ -61,14 +62,17 @@ export function WelcomeJoiner({ now = Date.now() }: { now?: number }) {
   const known = first && first.memberId === memberId ? first : { memberId, seen: seen(memberId) };
   if (known !== first) setFirst(known);
   const shown = !local && !known.seen && w.projects.length > 0 && isNewJoiner(w, now);
-  // Marked as soon as it shows, so a reload or a closed tab does not bring it back; this visit keeps it.
+  // Marked as soon as it shows, so a reload or a closed tab does not bring it back; this visit keeps it. Not while
+  // hidden: a visit that never shows it has not seen it.
   useEffect(() => {
-    if (shown) markSeen(memberId);
-  }, [shown, memberId]);
-  if (!shown) return null;
+    if (shown && !hidden) markSeen(memberId);
+  }, [shown, hidden, memberId]);
+  if (!shown || hidden) return null;
   const done = () => setFirst({ memberId, seen: true });
   const base = `/w/${w.workspace._id}`;
-  const general = w.channels.find((c) => !c.projectId);
+  // #general by its name: a workspace can have other channels outside its projects, listed before it.
+  const outside = w.channels.filter((c) => !c.projectId);
+  const general = outside.find((c) => c.name === 'general') ?? outside[0];
   const projects = w.projects.slice(0, SHOWN);
   return (
     <PageSection
