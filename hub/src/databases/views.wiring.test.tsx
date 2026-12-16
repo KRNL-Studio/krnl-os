@@ -144,7 +144,8 @@ const AT = 7110;
 function scroller() {
   const element = host.querySelector<HTMLElement>('.db-timeline-scroll')!;
   return async (left: number) => {
-    Object.defineProperty(element, 'scrollLeft', { value: left, configurable: true });
+    // Writable, as a real scroller's is: the chip's glide sets scrollLeft from a timer once the test has moved on.
+    Object.defineProperty(element, 'scrollLeft', { value: left, writable: true, configurable: true });
     await act(async () => element.dispatchEvent(new Event('scroll')));
   };
 }
