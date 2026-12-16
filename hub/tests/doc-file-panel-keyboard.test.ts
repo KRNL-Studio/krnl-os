@@ -76,6 +76,23 @@ describe('the image panel from the keyboard', () => {
     expect(document.activeElement?.textContent).toBe('Upload');
   });
 
+  test('Tab stays among its controls: past the last it comes back to the first, and Shift+Tab goes round the other way', async () => {
+    const editor = editorWith(PAGE, async () => 'https://files.example/chart.png');
+    const panel = await open(editor.document[1].id);
+    const choose = [...panel.querySelectorAll('button')].find((b) => b.textContent?.includes('Choose image'))!;
+    const tab = (shiftKey = false) =>
+      act(async () => {
+        document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true }));
+      });
+    const first = document.activeElement;
+    expect(first?.textContent).toBe('Upload');
+    choose.focus();
+    await tab();
+    expect(document.activeElement).toBe(first);
+    await tab(true);
+    expect(document.activeElement).toBe(choose);
+  });
+
   test('once the image is in, the caret is at the start of the next block and the editor has the focus', async () => {
     const upload = vi.fn(async () => 'https://files.example/chart.png');
     const editor = editorWith(PAGE, upload);

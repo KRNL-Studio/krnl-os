@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { filenameFromURL } from '@blocknote/core';
 import { useBlockNoteEditor, type FilePanelProps } from '@blocknote/react';
 import { ConvexError } from 'convex/values';
@@ -12,6 +12,13 @@ import { fileProblem, roomBelow, WEB_LINK } from './filePanelRoom';
 import { caretAfter } from './startBody';
 
 type BlockUpdate = Parameters<DocumentEditor['updateBlock']>[1];
+
+/** The panel's Tab stops, in order: its controls that take the focus (a tab group's chosen tab only). */
+function stops(panel: HTMLElement | null) {
+  return [...(panel?.querySelectorAll<HTMLElement>('button, input, [tabindex]') ?? [])].filter(
+    (el) => el.tabIndex >= 0 && !el.hasAttribute('disabled') && !(el instanceof HTMLInputElement && el.type === 'file'),
+  );
+}
 
 /** What the panel calls each kind of file block. */
 const KIND: Record<string, { a: string; noun: string; short: string }> = {
@@ -27,7 +34,8 @@ const KIND: Record<string, { a: string; noun: string; short: string }> = {
  * it move down while it is open, so it never covers them.
  *
  * From the keyboard: the panel takes the focus as it opens (Tab inside the editor would indent instead), Tab moves
- * between its controls, and Escape closes it and gives the editor the focus back (BlockNote's FilePanelController).
+ * between its controls and stays among them (the panel is drawn at the end of the page, so leaving it would land at
+ * the top), and Escape closes it and gives the editor the focus back (BlockNote's FilePanelController).
  * Once the block has its file the caret goes on past it and the editor has the focus again.
  */
 export function DocumentFilePanel({ blockId, reserveRoom = true }: FilePanelProps & { reserveRoom?: boolean }) {
@@ -60,10 +68,18 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
   }, [present]);
 
   useEffect(() => {
-    box.current
-      ?.querySelector<HTMLElement>('button:not(:disabled), input:not([type="file"]):not(:disabled)')
-      ?.focus({ preventScroll: true });
+    stops(box.current)[0]?.focus({ preventScroll: true });
   }, [present]);
+
+  /** Tab past the last control comes back to the first, and Shift+Tab past the first goes to the last. */
+  const keepFocus = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Tab') return;
+    const all = stops(box.current);
+    const edge = event.shiftKey ? all[0] : all[all.length - 1];
+    if (!all.length || document.activeElement !== edge) return;
+    event.preventDefault();
+    (event.shiftKey ? all[all.length - 1] : all[0]).focus();
+  };
 
   if (!block) return null;
   const kind = KIND[block.type] ?? KIND.file;
@@ -107,6 +123,7 @@ function Panel({ blockId, reserveRoom }: { blockId: string; reserveRoom: boolean
   return (
     <div
       ref={box}
+      onKeyDown={keepFocus}
       data-slot="file-panel"
       className="flex w-80 max-w-full flex-col gap-3 rounded-lg bg-popover p-3 text-popover-foreground shadow-float"
     >
