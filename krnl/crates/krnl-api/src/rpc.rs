@@ -617,8 +617,8 @@ mod tests {
         assert_eq!(users(&app).unwrap(), before);
     }
 
-    /// F25: a batch's calls run at most `CALLS_AT_ONCE` at a time, so none opens a store connection of its own,
-    /// and the answers keep the calls' order, a panic answering for its own call only.
+    /// F25: a batch's calls run at most `CALLS_AT_ONCE` at a time, so one request on its own needs no more store
+    /// connections than the store keeps, and the answers keep the calls' order, a panic answering for its own call.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_batch_runs_its_calls_a_few_at_a_time_and_answers_them_in_order() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -641,9 +641,13 @@ mod tests {
         }));
         // Every call waits at the gate until the first turn is all in, so a batch that ran each call on a task of
         // its own would have more than a turn's worth waiting there.
-        while in_flight.load(SeqCst) < CALLS_AT_ONCE {
-            tokio::task::yield_now().await;
-        }
+        let first_turn = async {
+            while in_flight.load(SeqCst) < CALLS_AT_ONCE {
+                tokio::task::yield_now().await;
+            }
+        };
+        // Fails rather than hangs if fewer than a turn's worth ever start.
+        tokio::time::timeout(std::time::Duration::from_secs(30), first_turn).await.expect("a whole turn starts");
         let (open, turn) = &*gate;
         *open.lock().unwrap() = true;
         turn.notify_all();
