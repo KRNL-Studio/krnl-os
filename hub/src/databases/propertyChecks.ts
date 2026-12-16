@@ -53,3 +53,11 @@ export function canSave(draft: Property, properties: Property[]) {
   if (draft.type === 'rollup') return properties.some((p) => p.id === s?.rollup?.relationId && p.type === 'relation');
   return true;
 }
+
+/** What the draft still needs chosen before it can be saved, said under the field that chooses it. */
+export function missingChoice(draft: Property, properties: Property[]) {
+  if (draft.type === 'relation' && !draft.settings?.relation?.databaseId) return 'Choose a database';
+  if (draft.type === 'rollup' && !properties.some((p) => p.id === draft.settings?.rollup?.relationId && p.type === 'relation'))
+    return 'Choose a relation';
+  return undefined;
+}

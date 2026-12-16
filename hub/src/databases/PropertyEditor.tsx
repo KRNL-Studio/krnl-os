@@ -32,7 +32,7 @@ import { typeLabel, typeMeta } from './propertyTypes';
 import { OptionSelect } from '@/components/OptionSelect';
 import { propertyTypes, rollupOperations, resultType, type Property, type PropertyType } from '../../shared/databases';
 import { Hint } from '@/components/Hint';
-import { canSave, freeName, nameProblem } from './propertyChecks';
+import { canSave, freeName, missingChoice, nameProblem } from './propertyChecks';
 
 const pickable = propertyTypes.filter((t) => t !== 'title');
 /** "Sum", "Percent empty": a setting's name as a menu shows it. */
@@ -172,6 +172,14 @@ export function PropertyEditor({
   const status = draft?.type === 'status';
   const badName = draft ? nameProblem(draft, properties) : undefined;
   const nameErrorId = useId();
+  // Add stays off until the draft's database or relation is chosen; the line under that field says so.
+  const choice = draft ? missingChoice(draft, properties) : undefined;
+  const choiceId = useId();
+  const choiceLine = choice && (
+    <span id={choiceId} className="block text-sm text-muted-foreground">
+      {choice}
+    </span>
+  );
   // Saved in the order they came, which is the order of the board's columns: grouping them is only how the editor
   // lists a status's options, so opening the editor and saving changes no column's place.
   const setOptions = (next: Option[]) => setSettings({ options: next });
@@ -533,6 +541,7 @@ export function PropertyEditor({
                     <span className="text-sm font-medium">Database</span>
                     <OptionSelect
                       aria-label="Relation database"
+                      aria-describedby={choice ? choiceId : undefined}
                       className="w-full max-md:min-h-11"
                       size="default"
                       value={settings.relation?.databaseId ?? ''}
@@ -542,6 +551,7 @@ export function PropertyEditor({
                         ...(targets ?? []).map((t: { id: string; name: string }) => ({ value: t.id, label: t.name })),
                       ]}
                     />
+                    {choiceLine}
                   </label>
                 )}
                 {draft.type === 'formula' && (
@@ -558,6 +568,7 @@ export function PropertyEditor({
                       <span className="text-sm font-medium">Relation</span>
                       <OptionSelect
                         aria-label="Rollup relation"
+                        aria-describedby={choice ? choiceId : undefined}
                         className="w-full max-md:min-h-11"
                         size="default"
                         value={settings.rollup?.relationId ?? ''}
@@ -573,6 +584,7 @@ export function PropertyEditor({
                             .map((p) => ({ value: p.id, label: p.name })),
                         ]}
                       />
+                      {choiceLine}
                     </label>
                     <label className="block space-y-1.5">
                       <span className="text-sm font-medium">Calculate</span>

@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import type { Property } from '../../shared/databases';
-import { canSave, formulaProblem, freeName, nameProblem } from './propertyChecks';
+import { canSave, formulaProblem, freeName, missingChoice, nameProblem } from './propertyChecks';
 
 const properties: Property[] = [
   { id: 'title', name: 'Name', type: 'title' },
@@ -69,4 +69,20 @@ test('Add is allowed only once the server would accept the property', () => {
     ),
   ).toBe(true);
   expect(canSave({ id: 'x', name: 'Points', type: 'text' }, properties)).toBe(false);
+});
+
+test('a relation or rollup with nothing chosen says what to choose', () => {
+  expect(missingChoice({ id: 'r', name: 'Link', type: 'relation' }, properties)).toBe('Choose a database');
+  expect(
+    missingChoice({ id: 'r', name: 'Link', type: 'relation', settings: { relation: { databaseId: 'db2' } } }, properties),
+  ).toBeUndefined();
+  const rollup = (relationId: string): Property => ({
+    id: 'u',
+    name: 'Count',
+    type: 'rollup',
+    settings: { rollup: { relationId, operation: 'count' } },
+  });
+  expect(missingChoice(rollup(''), properties)).toBe('Choose a relation');
+  expect(missingChoice(rollup('p_link'), properties)).toBeUndefined();
+  expect(missingChoice({ id: 't', name: 'Notes', type: 'text' }, properties)).toBeUndefined();
 });

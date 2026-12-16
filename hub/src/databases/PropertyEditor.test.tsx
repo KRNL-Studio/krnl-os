@@ -196,7 +196,11 @@ test('a formula that does not parse cannot be added', async () => {
   expect(button('Add property')?.disabled).toBe(true);
 });
 
-test('a relation cannot be added until a database is chosen', async () => {
+test('a relation cannot be added until a database is chosen, and the field says so', async () => {
   await newProperty('Relation');
   expect(button('Add property')?.disabled).toBe(true);
+  // The reason sits under the field and is read with it, so Add being off is not a silent dead end.
+  const field = document.querySelector('[aria-label="Relation database"]');
+  const line = document.getElementById(field?.getAttribute('aria-describedby') ?? '');
+  expect(line?.textContent).toBe('Choose a database');
 });
