@@ -194,8 +194,16 @@ function usePaginatedQueryImpl(ref: any, args: any, options: { initialNumItems: 
 export function useHomeAnswering(): { answering: boolean; retryingAt: number | null; retry: () => void } {
   const client = useConvex();
   const subscribe = useCallback((cb: () => void) => client.onAnswering(cb), [client]);
-  const answering = useSyncExternalStore(subscribe, () => client.isAnswering, () => true);
-  const retryingAt = useSyncExternalStore(subscribe, () => client.retryingAt, () => null);
+  const answering = useSyncExternalStore(
+    subscribe,
+    () => client.isAnswering,
+    () => true,
+  );
+  const retryingAt = useSyncExternalStore(
+    subscribe,
+    () => client.retryingAt,
+    () => null,
+  );
   const retry = useCallback(() => client.retryNow(), [client]);
   return { answering, retryingAt, retry };
 }

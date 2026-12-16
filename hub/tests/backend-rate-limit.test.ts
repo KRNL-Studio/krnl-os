@@ -18,7 +18,8 @@ const TOO_MANY = 'Too many requests. Wait a moment and try again.';
 
 type Answer = { status: number; headers?: Record<string, string>; result?: (call: { path: string }) => unknown };
 
-/** A server that answers with what `answer` says for each request, and keeps every request and call it was sent. */
+/** A server that answers with what `answer` says for each request (status 0: the connection fails), and keeps every
+ *  request and call it was sent. */
 function server(answer: (n: number, calls: { path: string; kind: string }[]) => Answer) {
   const seen = { requests: [] as { at: number; calls: string[]; token: string | null }[] };
   const transport: HomeTransport = {
@@ -29,14 +30,25 @@ function server(answer: (n: number, calls: { path: string; kind: string }[]) => 
     fetch: async (_path, init) => {
       const { calls } = JSON.parse(String(init?.body)) as { calls: { path: string; kind: string }[] };
       const auth = new Headers(init?.headers).get('authorization');
-      seen.requests.push({ at: Date.now(), calls: calls.map((c) => c.path), token: auth?.replace(/^Bearer /, '') ?? null });
+      seen.requests.push({
+        at: Date.now(),
+        calls: calls.map((c) => c.path),
+        token: auth?.replace(/^Bearer /, '') ?? null,
+      });
       const a = answer(seen.requests.length, calls);
+      if (a.status === 0) throw new TypeError('Failed to fetch');
       if (a.status === 429) {
         const results = calls.map(() => ({ status: 'error', errorMessage: TOO_MANY, code: 'rate_limited' }));
         return Response.json({ results }, { status: 429, headers: a.headers });
       }
-      if (a.status === 401) return Response.json({ status: 'error', errorMessage: 'Unauthenticated', code: 'unauthenticated' }, { status: 401 });
-      return Response.json({ results: calls.map((c) => ({ status: 'success', value: a.result?.(c) ?? { path: c.path } })) });
+      if (a.status === 401)
+        return Response.json(
+          { status: 'error', errorMessage: 'Unauthenticated', code: 'unauthenticated' },
+          { status: 401 },
+        );
+      return Response.json({
+        results: calls.map((c) => ({ status: 'success', value: a.result?.(c) ?? { path: c.path } })),
+      });
     },
   };
   const client = new ConvexReactClient('', { transport });
@@ -62,7 +74,9 @@ afterEach(async () => {
 const QUERIES = Array.from({ length: 20 }, (_, i) => `q:${i}`);
 
 test('a refusal for too many requests holds every call until the server’s wait is over, then asks once', async () => {
-  const { client, seen, calls } = server((n) => (n === 1 ? { status: 429, headers: { 'retry-after': '40' } } : { status: 200 }));
+  const { client, seen, calls } = server((n) =>
+    n === 1 ? { status: 429, headers: { 'retry-after': '40' } } : { status: 200 },
+  );
   for (const q of QUERIES) client.subscribe(q, {}, () => {});
   await vi.advanceTimersByTimeAsync(10);
   expect(seen.requests).toHaveLength(1);
@@ -84,7 +98,9 @@ test('a refusal for too many requests holds every call until the server’s wait
 });
 
 test('a page refused for a whole minute sends its queries twice, not once a second', async () => {
-  const { client, calls } = server((n) => (n === 1 ? { status: 429, headers: { 'retry-after': '60' } } : { status: 200 }));
+  const { client, calls } = server((n) =>
+    n === 1 ? { status: 429, headers: { 'retry-after': '60' } } : { status: 200 },
+  );
   for (const q of QUERIES) client.subscribe(q, {}, () => {});
   // A refresh asked for meanwhile (a change heard on realtime, the tab coming back) is held back too.
   await vi.advanceTimersByTimeAsync(5_000);
@@ -97,7 +113,9 @@ test('a page refused for a whole minute sends its queries twice, not once a seco
 
 test('pages refused together come back spread over a quarter of the wait, at most three seconds', async () => {
   vi.mocked(Math.random).mockReturnValue(0.5);
-  const { client, seen } = server((n) => (n === 1 ? { status: 429, headers: { 'retry-after': '40' } } : { status: 200 }));
+  const { client, seen } = server((n) =>
+    n === 1 ? { status: 429, headers: { 'retry-after': '40' } } : { status: 200 },
+  );
   client.subscribe('q:0', {}, () => {});
   await vi.advanceTimersByTimeAsync(10);
   expect(client.retryingAt).toBe(START + 40_000 + 1_500);
@@ -115,7 +133,11 @@ test('pages refused together come back spread over a quarter of the wait, at mos
 
 test('a refusal again after the wait waits again, as long as the server now says', async () => {
   const { client, seen } = server((n) =>
-    n === 1 ? { status: 429, headers: { 'retry-after': '10' } } : n === 2 ? { status: 429, headers: { 'retry-after': '25' } } : { status: 200 },
+    n === 1
+      ? { status: 429, headers: { 'retry-after': '10' } }
+      : n === 2
+        ? { status: 429, headers: { 'retry-after': '25' } }
+        : { status: 200 },
   );
   client.subscribe('q:0', {}, () => {});
   await vi.advanceTimersByTimeAsync(10_010);
@@ -131,7 +153,9 @@ test('a refusal again after the wait waits again, as long as the server now says
 });
 
 test('Try again asks at once, during the wait', async () => {
-  const { client, seen } = server((n) => (n === 1 ? { status: 429, headers: { 'retry-after': '40' } } : { status: 200 }));
+  const { client, seen } = server((n) =>
+    n === 1 ? { status: 429, headers: { 'retry-after': '40' } } : { status: 200 },
+  );
   client.subscribe('q:0', {}, () => {});
   await vi.advanceTimersByTimeAsync(5_000);
   client.retryNow();
@@ -145,7 +169,9 @@ test('Try again asks at once, during the wait', async () => {
 });
 
 test('a write during the wait is refused here with the server’s words, and never sent', async () => {
-  const { client, seen } = server((n) => (n === 1 ? { status: 429, headers: { 'retry-after': '40' } } : { status: 200 }));
+  const { client, seen } = server((n) =>
+    n === 1 ? { status: 429, headers: { 'retry-after': '40' } } : { status: 200 },
+  );
   client.subscribe('q:0', {}, () => {});
   await vi.advanceTimersByTimeAsync(10);
   await expect(client.mutation('issues:create', { title: 'x' })).rejects.toThrow(TOO_MANY);
@@ -245,4 +271,38 @@ test('a request lost on the way is sent again with the token held, not a fresh o
   await vi.advanceTimersByTimeAsync(2_000);
   expect(client.current('users:me', {})).toMatchObject({ loaded: true });
   expect(asked).not.toContain(true);
+});
+
+test('a sign-in token that cannot be fetched afresh is tried again later, not taken for a sign-in that ended', async () => {
+  // The held token is refused and the sign-in service is away, so no fresh token comes: the page neither stalls
+  // nor signs out, and loads once a token comes again.
+  let away = true;
+  const { client, seen } = server(() => (seen.requests.at(-1)?.token === 'fresh' ? { status: 200 } : { status: 401 }));
+  const refused = vi.fn();
+  client.setAuth(async ({ forceRefreshToken }) => (forceRefreshToken ? (away ? null : 'fresh') : 'held'), undefined, refused);
+  client.subscribe('users:me', {}, () => {});
+  await vi.advanceTimersByTimeAsync(10);
+  expect(seen.requests.map((r) => r.token)).toEqual(['held', null]);
+  expect(refused).not.toHaveBeenCalled();
+  away = false;
+  await vi.advanceTimersByTimeAsync(1_100);
+  expect(seen.requests.map((r) => r.token)).toEqual(['held', null, 'held', 'fresh']);
+  expect(client.current('users:me', {})).toMatchObject({ loaded: true, error: null });
+});
+
+test('a request waiting to try again when the limit begins is held back, not sent', async () => {
+  // A query's connection fails and it waits 300 ms to try again; meanwhile a write is refused for too many requests.
+  const { client, seen } = server((n) =>
+    n === 1 ? { status: 0 } : n === 2 ? { status: 429, headers: { 'retry-after': '30' } } : { status: 200 },
+  );
+  client.subscribe('q:1', {}, () => {});
+  await vi.advanceTimersByTimeAsync(1);
+  expect(seen.requests).toHaveLength(1);
+  await expect(client.mutation('issues:create' as never, {} as never)).rejects.toThrow(TOO_MANY);
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(seen.requests).toHaveLength(2);
+  // Once the wait is over the query is asked for, once.
+  await vi.advanceTimersByTimeAsync(10_100);
+  expect(seen.requests).toHaveLength(3);
+  expect(client.current('q:1', {})).toMatchObject({ loaded: true });
 });

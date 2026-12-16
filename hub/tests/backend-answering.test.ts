@@ -16,7 +16,18 @@ vi.mock('@supabase/realtime-js', () => ({
  *  `hang`, it takes a query and answers only when `release` is called: a slow query, or with `probeHangs` too, a
  *  server behind a network that drops packets. The probe asks for `/api/config`. */
 function home() {
-  const state = { up: false, requests: 0, probes: 0, refused: false, hang: false, probeHangs: false, release: () => {}, tries: [] as number[] };
+  const state = {
+    up: false,
+    requests: 0,
+    probes: 0,
+    refused: false,
+    hang: false,
+    probeHangs: false,
+    /** The database is down: the address answers, every rpc answers 503. */
+    broken: false,
+    release: () => {},
+    tries: [] as number[],
+  };
   const transport: HomeTransport = {
     homeId: 'local',
     remote: false,
@@ -28,10 +39,13 @@ function home() {
       if (path === '/api/config') {
         state.probes++;
         if (state.probeHangs)
-          await new Promise<void>((_, fail) => init?.signal?.addEventListener('abort', () => fail(new DOMException('stopped', 'AbortError'))));
+          await new Promise<void>((_, fail) =>
+            init?.signal?.addEventListener('abort', () => fail(new DOMException('stopped', 'AbortError'))),
+          );
         return Response.json({ realtime: null });
       }
       state.requests++;
+      if (state.broken) return new Response('{}', { status: 503 });
       if (state.hang)
         await new Promise<void>((answer, fail) => {
           state.release = answer;
@@ -193,4 +207,38 @@ test('a closed client stops asking', async () => {
 test('the words name the app on this computer, or the server', () => {
   expect(notAnsweringText('local')).toBe('KRNL OS on this computer is not running, or is still starting.');
   expect(notAnsweringText('hosted')).toBe('Cannot reach the server.');
+});
+
+test('a home whose address answers while its database is down keeps the bar, and asks less and less often', async () => {
+  const { client, state } = home();
+  const seen: boolean[] = [];
+  client.onAnswering(() => seen.push(client.isAnswering));
+  state.up = true;
+  state.broken = true;
+  client.subscribe('issues:list', {}, () => {});
+  await vi.advanceTimersByTimeAsync(2_200);
+  expect(client.isAnswering).toBe(false);
+  const at = state.requests;
+  await vi.advanceTimersByTimeAsync(120_000);
+  // The probe answers each time, but the bar never blinks: only an answer to the page ends it.
+  expect(seen).toEqual([false]);
+  // A probe pause grows to ten seconds, and each probe sends the page once (four tries): about 12 probes, not 30.
+  expect(state.requests - at).toBeLessThanOrEqual(14 * 4);
+  state.broken = false;
+  await vi.advanceTimersByTimeAsync(10_100);
+  expect(client.isAnswering).toBe(true);
+  expect(seen).toEqual([false, true]);
+});
+
+test('a probe that times out on a busy home says nothing when the hung request answered meanwhile', async () => {
+  const { client, state } = home();
+  state.up = true;
+  state.hang = true;
+  state.probeHangs = true;
+  client.subscribe('issues:list', {}, () => {});
+  // The hang timer goes off at 15 s and the probe is sent; the query answers before the probe gives up at 20 s.
+  await vi.advanceTimersByTimeAsync(16_000);
+  state.release();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(client.isAnswering).toBe(true);
 });

@@ -183,6 +183,8 @@ export class ConvexReactClient {
   /** While the server refuses this caller for too many requests: when the client asks again (ms since the epoch),
    *  or 0. Nothing is sent before then, since every call sent is counted, refused or not. */
   private limitedUntil = 0;
+  /** When a request was last answered (ms since the epoch). */
+  private answeredAt = 0;
   private limitTimer: ReturnType<typeof setTimeout> | null = null;
   /** Aborted by `close()`: every request this client has on its way stops with it. */
   private readonly lifetime = new AbortController();
@@ -303,7 +305,13 @@ export class ConvexReactClient {
   /** A pass for Realtime: kept until a minute before it expires, then fetched again, so
    *  someone removed from a workspace stops hearing it within the pass's lifetime. */
   /** `asked`: fetched because a join was refused, so a refusal after it says the topic is refused, not the pass. */
-  private pass: { token: string; expiresAt: number; workspaces: Set<string>; fetchedAt: number; asked: boolean } | null = null;
+  private pass: {
+    token: string;
+    expiresAt: number;
+    workspaces: Set<string>;
+    fetchedAt: number;
+    asked: boolean;
+  } | null = null;
   private passPromise: Promise<string | null> | null = null;
   /** The sign-in changed while nothing listened: the next topic joined hands Realtime a pass for the new one. */
   private renewPass = false;
@@ -356,11 +364,21 @@ export class ConvexReactClient {
       try {
         const token = await this.token(false);
         if (!token) return (this.pass = null);
-        const res = await this.transport.fetch('/api/realtime-token', { method: 'POST', headers: { authorization: `Bearer ${token}` } });
+        const res = await this.transport.fetch('/api/realtime-token', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}` },
+        });
         const pass = res.ok ? ((await res.json()) as { pass: { token: string; expiresAt: number } | null }).pass : null;
         if (!pass) return (this.pass = null);
-        const claims = JSON.parse(atob(pass.token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))) as { atlas_workspaces?: Record<string, true> };
-        this.pass = { ...pass, workspaces: new Set(Object.keys(claims.atlas_workspaces ?? {})), fetchedAt: Date.now(), asked };
+        const claims = JSON.parse(atob(pass.token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))) as {
+          atlas_workspaces?: Record<string, true>;
+        };
+        this.pass = {
+          ...pass,
+          workspaces: new Set(Object.keys(claims.atlas_workspaces ?? {})),
+          fetchedAt: Date.now(),
+          asked,
+        };
         return pass.token;
       } catch {
         return this.pass?.token ?? null;
@@ -435,6 +453,9 @@ export class ConvexReactClient {
       );
     for (let attempt = 0; ; attempt++) {
       if (this.closed) return closedNow();
+      // Over the limit since this was queued, or while it waited to try again: held back, as the server would
+      // refuse it. Nothing of it ran.
+      if (this.limitedUntil) return calls.map(heldBack);
       try {
         const token = await this.token(refused);
         if (this.closed) return closedNow();
@@ -462,7 +483,10 @@ export class ConvexReactClient {
         const limit = res.status === 429 ? await this.readLimit(res, calls.length) : null;
         if (limit) this.limit(limit.wait);
         // Any answer at all, even a refusal, means the home is there.
-        if (res.status < 500) this.answered();
+        if (res.status < 500) {
+          this.answeredAt = Date.now();
+          this.answered();
+        }
         if (limit) return limit.results;
         if (res.status === 401) {
           if (!refused) {
@@ -472,6 +496,9 @@ export class ConvexReactClient {
           // A token fetched afresh was refused too: the sign-in has ended. The page goes to Sign in rather than
           // showing these calls' errors, when the sign-in can say so.
           if (token && this.onAuthRefused) this.onAuthRefused();
+          // No token came at all: fetching it failed (the sign-in service away), which says nothing of the
+          // sign-in. A query tries again as after a lost connection.
+          else if (!token && this.onAuthRefused && resend) return failed('Could not fetch a sign-in token');
           const message = lost && !resend ? SIGNED_OUT_UNCERTAIN : 'Unauthenticated';
           return calls.map(() => ({ status: 'error', errorMessage: message, code: UNAUTHENTICATED }));
         }
@@ -504,8 +531,14 @@ export class ConvexReactClient {
   /** A 429's answer for each call, and how long it asks to wait (ms). */
   private async readLimit(res: Response, calls: number): Promise<Limit> {
     const body = (await res.json().catch(() => null)) as { results?: Result[] } | null;
-    const results = Array.isArray(body?.results) && body.results.length === calls ? body.results : Array.from({ length: calls }, heldBack);
-    const seconds = Math.min(LIMIT_MAX_S, retryAfterSeconds(res.headers.get('retry-after'), Date.now()) ?? LIMIT_WAIT_S);
+    const results =
+      Array.isArray(body?.results) && body.results.length === calls
+        ? body.results
+        : Array.from({ length: calls }, heldBack);
+    const seconds = Math.min(
+      LIMIT_MAX_S,
+      retryAfterSeconds(res.headers.get('retry-after'), Date.now()) ?? LIMIT_WAIT_S,
+    );
     const wait = Math.max(1, seconds) * 1000;
     return { results, wait: wait + Math.floor(Math.random() * Math.min(LIMIT_SPREAD_MAX_MS, wait * LIMIT_SPREAD)) };
   }
@@ -588,12 +621,17 @@ export class ConvexReactClient {
     this.probeTimer = null;
     this.setAnswering(true);
     this.passAccepted();
-    // Requests sent while it was away may never be answered: send them again now.
+    // Back again: what the page shows may have changed meanwhile, and queries waiting on a long retry
+    // pause should not keep it waiting. The realtime socket reconnects by itself.
+    this.askAgain();
+  }
+
+  /** Every query shown is asked for again now, and a request sent while the home was away, which may never be
+   *  answered, is sent again. */
+  private askAgain() {
     const stuck = this.stuck;
     this.stuck = new AbortController();
     stuck.abort();
-    // Back again: what the page shows may have changed meanwhile, and queries waiting on a long retry
-    // pause should not keep it waiting. The realtime socket reconnects by itself.
     this.refreshAll();
   }
 
@@ -601,8 +639,10 @@ export class ConvexReactClient {
    *  A query can be slow on a server that is there. */
   private hung() {
     if (this.closed || !this.answering) return;
+    const asked = Date.now();
     void this.probeHome().then((answers) => {
-      if (!answers) this.unanswered();
+      // A request answered while the probe was out says more than a probe that timed out on a busy server.
+      if (!answers && this.answeredAt < asked) this.unanswered();
     });
   }
 
@@ -629,13 +669,14 @@ export class ConvexReactClient {
     return this.probing;
   }
 
-  /** While the home does not answer, probe it now: back, every query is asked for again (answered); still away,
-   *  probe again after a pause. */
+  /** While the home does not answer, probe it now. Its address answering is not yet an answer to the page (its
+   *  database may be down), so the page is asked for again and the bar goes once a request of it is answered
+   *  (answered). Until then the probe goes on, less and less often. */
   private async probe() {
     const answers = await this.probeHome();
     if (this.closed || this.answering) return;
-    if (answers) this.answered();
-    else this.probeLater();
+    if (answers) this.askAgain();
+    this.probeLater();
   }
 
   /** While the home does not answer, probe it with growing pauses: one small request each time, however many
@@ -687,7 +728,11 @@ export class ConvexReactClient {
           e.failures = 0;
           this.setDeps(e, r.deps ?? []);
           e.loaded = true;
-        } else if (r.code === NETWORK || r.code === RATE_LIMITED || (r.code === UNAUTHENTICATED && this.onAuthRefused)) {
+        } else if (
+          r.code === NETWORK ||
+          r.code === RATE_LIMITED ||
+          (r.code === UNAUTHENTICATED && this.onAuthRefused)
+        ) {
           // The connection failed, or the server refused the request before running it, not the query. Keep what
           // was shown and try again: soon, or once the server's wait for too many requests is over, or never for a
           // sign-in that has ended, which takes the page to Sign in. Nothing is thrown into the UI: an error thrown
