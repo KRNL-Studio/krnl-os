@@ -64,6 +64,14 @@ const BACKGROUND_EVERY: f64 = 30.0 * MINUTE;
 const LATER: f64 = 15.0 * MINUTE;
 /// The longest GitHub not answering backs off for.
 const OFFLINE_MOST: f64 = 30.0 * MINUTE;
+/// The furthest ahead a repository is ever set to be due (`record`). A time further ahead than this was noted
+/// before the clock was put back, and is stale.
+const LONGEST_WAIT: f64 = if QUIET_MOST > LATER { QUIET_MOST } else { LATER };
+/// The furthest ahead a pause is taken as meant: GitHub's rate limit resets within the hour. A reset further
+/// ahead than this (this clock is behind GitHub's) is cut to it.
+const LONGEST_PAUSE: f64 = 60.0 * MINUTE;
+/// A clock put back by less than this, as a time server corrects it, leaves what was set as it was.
+const CLOCK_SLACK: f64 = 5.0 * MINUTE;
 /// Below this many requests left, the poller leaves the rest of the hour to the person.
 const LOW_REMAINING: u64 = 100;
 /// A first poll reads what happened since the repository was connected, but no more than a day back.
@@ -132,8 +140,17 @@ struct Runtime {
 }
 
 impl Runtime {
+    /// With no window in front for `BACKGROUND_PAUSE`. A window that went to the background further ahead than
+    /// `CLOCK_SLACK` went before the clock was put back, so it has been in the background a while already.
     fn background(&self, now: f64) -> bool {
-        self.blurred_at.is_some_and(|at| now - at >= BACKGROUND_PAUSE)
+        self.blurred_at.is_some_and(|at| at > now + CLOCK_SLACK || now - at >= BACKGROUND_PAUSE)
+    }
+
+    /// When the repository `key` is next due, if a poll set it. A time further ahead than any wait `record` sets
+    /// is from before the clock was put back: it counts as never set, so the repository is due now rather than
+    /// when the clock catches up.
+    fn due_at(&self, key: &str, now: f64) -> Option<f64> {
+        self.next.get(key).copied().filter(|&at| at <= now + LONGEST_WAIT + CLOCK_SLACK)
     }
 }
 
@@ -352,13 +369,16 @@ pub(crate) fn sweep(app: &App, now: f64) -> f64 {
     let poll = &device.poll;
     {
         let mut rt = poll.runtime();
+        // A pause further ahead than any pause is meant to last is from before the clock was put back.
         match rt.paused {
-            Some((_, until)) if until > now => return until,
+            Some((_, until)) if until > now && until <= now + LONGEST_PAUSE + CLOCK_SLACK => return until,
             Some(_) => rt.paused = None,
             None => {}
         }
-        // Nobody is looking: a check every half hour, so what GitHub has never piles up for long.
-        if let Some(at) = rt.swept_at.filter(|&at| rt.background(now) && now - at < BACKGROUND_EVERY) {
+        // Nobody is looking: a check every half hour, so what GitHub has never piles up for long. A last check
+        // in the future is from before the clock was put back, and does not hold this one off.
+        let recent = |at: f64| at <= now && now - at < BACKGROUND_EVERY;
+        if let Some(at) = rt.swept_at.filter(|&at| rt.background(now) && recent(at)) {
             return at + BACKGROUND_EVERY;
         }
         rt.swept_at = Some(now);
@@ -378,7 +398,7 @@ pub(crate) fn sweep(app: &App, now: f64) -> f64 {
     }
     let due: Vec<&Target> = {
         let rt = poll.runtime();
-        let due = connected.iter().map(|t| (rt.next.get(&t.key).copied(), t));
+        let due = connected.iter().map(|t| (rt.due_at(&t.key, now), t));
         longest_waiting(due.filter(|(at, _)| at.is_none_or(|at| at <= now)), PER_SWEEP)
     };
     let mut stopped = false;
@@ -397,8 +417,8 @@ pub(crate) fn sweep(app: &App, now: f64) -> f64 {
         return until;
     }
     // The first repository due, connected or read for strays. With none, look again for new connections.
-    let due = connected.iter().map(|t| rt.next.get(&t.key).copied().unwrap_or(now));
-    let strays = rt.next.iter().filter(|(k, _)| k.starts_with("stray:")).map(|(_, &at)| at);
+    let due = connected.iter().map(|t| rt.due_at(&t.key, now).unwrap_or(now));
+    let strays = rt.next.keys().filter(|k| k.starts_with("stray:")).map(|k| rt.due_at(k, now).unwrap_or(now));
     let next = due.chain(strays).reduce(f64::min).unwrap_or(now + EVERY);
     if rt.background(now) {
         next.max(now + BACKGROUND_EVERY)
@@ -437,7 +457,8 @@ fn record(poll: &Poller, key: &str, due_key: &str, result: AppResult<bool>, limi
                         .retry_after
                         .map(|s| now + s.max(1.0) * SECOND)
                         .or(limits.reset_at.filter(|&at| at > now))
-                        .unwrap_or(now + MINUTE);
+                        .unwrap_or(now + MINUTE)
+                        .min(now + LONGEST_PAUSE);
                     rt.paused = Some((Pause::RateLimited, until));
                     (false, Some(message))
                 }
@@ -466,7 +487,7 @@ fn record(poll: &Poller, key: &str, due_key: &str, result: AppResult<bool>, limi
     rt.checked.insert(key.to_owned(), Checked { at: Some(now), error });
     // A quiet hour still leaves GitHub's limit for the person: below the floor, wait for the window to reset.
     if go && limits.remaining.is_some_and(|left| left < LOW_REMAINING) {
-        let until = limits.reset_at.filter(|&at| at > now).unwrap_or(now + 15.0 * MINUTE);
+        let until = limits.reset_at.filter(|&at| at > now).unwrap_or(now + 15.0 * MINUTE).min(now + LONGEST_PAUSE);
         rt.paused = Some((Pause::RateLimited, until));
         return false;
     }
@@ -523,7 +544,9 @@ fn strays(ctx: &ActionCtx, device: &Device, connected: &[Target], now: f64) {
     let mut due: Vec<(Option<f64>, Target)> = Vec::new();
     for source in sources {
         let id = source.installation as i64;
-        let listed = poll.runtime().reaches.get(&id).filter(|(at, _)| now - at < STRAY_LIST_EVERY).cloned();
+        // A list read "in the future" is from before the clock was put back: read it again.
+        let fresh = |at: f64| at <= now && now - at < STRAY_LIST_EVERY;
+        let listed = poll.runtime().reaches.get(&id).filter(|(at, _)| fresh(*at)).cloned();
         let reached = match listed {
             Some((_, reached)) => reached,
             None => {
@@ -557,7 +580,7 @@ fn strays(ctx: &ActionCtx, device: &Device, connected: &[Target], now: f64) {
             if connected_keys.contains(key.as_str()) || !safe_name(&r.full_name) {
                 continue;
             }
-            let at = poll.runtime().next.get(&format!("stray:{key}")).copied();
+            let at = poll.runtime().due_at(&format!("stray:{key}"), now);
             if at.is_some_and(|at| at > now) {
                 continue;
             }

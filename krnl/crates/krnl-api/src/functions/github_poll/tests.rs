@@ -607,7 +607,8 @@ fn a_rate_limit_or_retry_after_pauses_until_github_says() {
     f.hub().remaining = 50;
     f.device().poll.kick();
     let next = f.sweep(t1 + 3.0 * MINUTES);
-    assert_eq!(next, 4102444800.0 * 1000.0);
+    // GitHub's reset is in 2100 here: the pause is cut to the hour GitHub's limit lasts.
+    assert_eq!(next, t1 + 63.0 * MINUTES);
     assert_eq!(f.status_of_poll()["pause"]["reason"], "rate_limited");
 }
 
@@ -932,6 +933,64 @@ fn in_the_background_each_check_reads_those_waiting_longest_so_none_is_left_out(
     let second = read(&f);
     assert_eq!(second.len(), STRAYS);
     assert!(second.contains(&STRAYS.to_string()) && second.contains(&(STRAYS + 1).to_string()), "{second:?}");
+}
+
+#[test]
+fn a_clock_put_back_never_holds_the_checks_off_until_it_catches_up() {
+    let f = Fixture::desktop("clock-back");
+    let p = &f.device().poll;
+    let t0 = now_ms();
+    let ahead = t0 + 3.0 * 24.0 * 60.0 * MINUTES;
+    // A check three days ahead, then the clock is put back to now.
+    p.focus("main-0", true, ahead - MINUTES);
+    f.sweep(ahead);
+    f.asked();
+    // In front: each repository was due two minutes after that check, days from now. It is due now instead.
+    let next = f.sweep(t0);
+    assert!(!f.asked().is_empty(), "a repository due in the future held the check off");
+    assert_eq!(next, t0 + EVERY, "the next check is from now, not from three days ahead");
+    // In the background: the last check, days ahead, does not hold the half-hourly one off either.
+    p.focus("main-0", false, t0 - 20.0 * MINUTES);
+    f.sweep(ahead);
+    f.asked();
+    f.sweep(t0);
+    assert!(!f.asked().is_empty(), "a background check in the future held this one off");
+    assert_eq!(f.sweep(t0 + MINUTES), t0 + BACKGROUND_EVERY, "and the half hour counts from now");
+    assert!(f.asked().is_empty());
+    // A pause set three days ahead (offline, backing off) is stale too.
+    f.hub().queued.push(Err(Failure::Network("offline".into())));
+    p.focus("main-0", true, ahead);
+    assert_eq!(f.sweep(ahead), ahead + MINUTES);
+    f.asked();
+    f.sweep(t0 + 2.0 * MINUTES);
+    assert!(!f.asked().is_empty(), "a pause from three days ahead held the check off");
+}
+
+#[test]
+fn a_clock_behind_githubs_or_corrected_by_a_minute_keeps_what_was_set() {
+    let f = Fixture::desktop("clock-small");
+    let t0 = now_ms();
+    // This clock is ten minutes behind GitHub's: its reset reads seventy minutes away. The pause holds, for an hour.
+    let reset = ((t0 + 70.0 * MINUTES) / 1000.0).floor() * 1000.0;
+    f.hub().queued.push(Ok(Response::new(403, r#"{"message":"API rate limit exceeded"}"#)
+        .with_header("x-ratelimit-remaining", "0")
+        .with_header("x-ratelimit-reset", &(reset / 1000.0).to_string())));
+    assert_eq!(f.sweep(t0), t0 + 60.0 * MINUTES);
+    f.asked();
+    f.device().poll.kick();
+    assert_eq!(f.sweep(t0 + MINUTES), t0 + 60.0 * MINUTES);
+    assert!(f.asked().is_empty(), "the pause was dropped and GitHub asked while it still refuses");
+    // A time server puts the clock back two minutes: the longest wait set stays.
+    let mut rt = Runtime::default();
+    rt.next.insert("solo/notes".into(), t0 + QUIET_MOST);
+    assert_eq!(rt.due_at("solo/notes", t0 - 2.0 * MINUTES), Some(t0 + QUIET_MOST));
+    assert_eq!(rt.due_at("solo/notes", t0 - 60.0 * MINUTES), None, "put back an hour, it is stale");
+    // A window that went to the background before the clock was put back a day is still in the background.
+    rt.blurred_at = Some(t0 + 24.0 * 60.0 * MINUTES);
+    assert!(rt.background(t0));
+    // Just gone, by a reading a moment apart, it is not yet.
+    rt.blurred_at = Some(t0 + SECOND);
+    assert!(!rt.background(t0));
 }
 
 #[test]
