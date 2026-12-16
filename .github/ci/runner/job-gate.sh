@@ -6,13 +6,16 @@
 # in .github/workflows and so reach this machine, its build caches and its network. Refuse it here,
 # along with every event the workflows do not use (check-runner-cost.py EVENTS).
 #
-# A runner whose krnl-ci-role file beside this one says `release` holds release secrets. It takes only
-# a push of a release tag (app-v* or krnld-v*) and a manual run on main, the refs only the owner can
-# move. A workflow file on any other branch names any label it likes, so the rule must live here.
+# Each runner's role is in the file krnl-ci-role beside this one, and a runner without one takes no job.
+# A `release` runner holds release secrets. It takes only a push of a release tag (app-v* or krnld-v*)
+# and a manual run on main, the refs only the owner can move. A workflow file on any other branch names
+# any label it likes, so the rule must live here. A `build` runner takes the jobs described below.
+#
+# The runner gives this hook a fresh environment: the job's and the workflow's `env:` do not reach it.
 #
 # The Linux guests get this file and their role from ci-runner.py and then run job-start.sh beside it.
-# On the Mac, set ACTIONS_RUNNER_HOOK_JOB_STARTED to this file in the runner's .env, and for a runner
-# that signs, write `release` to krnl-ci-role beside it (docs/release-runbook.md).
+# On the Mac, set ACTIONS_RUNNER_HOOK_JOB_STARTED to this file's full path in the runner's .env, and
+# write `build` to krnl-ci-role beside it, or `release` for a runner that signs (docs/release-runbook.md).
 set -euo pipefail
 
 repo=KRNL-Studio/krnl-os
@@ -33,10 +36,13 @@ release_tag() {
   [[ $1 =~ ^refs/tags/(app|krnld)-v[0-9A-Za-z.+-]+$ ]]
 }
 
-role=build
-if [ -e "$here/krnl-ci-role" ]; then
-  role=$(cat "$here/krnl-ci-role")
-fi
+# The role file is found beside this file, so this file must be named by its full path.
+case "$0" in
+  /*) ;;
+  *) refuse "this hook must be set by its full path" ;;
+esac
+[ -f "$here/krnl-ci-role" ] || refuse "this runner has no krnl-ci-role file beside its gate"
+role=$(cat "$here/krnl-ci-role") || refuse "cannot read this runner's role"
 case "$role" in
   build | release) ;;
   *) refuse "this runner's role is unknown" ;;
@@ -89,10 +95,13 @@ if [ "$role" = release ]; then
       ;;
     *) refuse_release "refusing the $GITHUB_EVENT_NAME event" ;;
   esac
-elif [ -e "$here/krnl-ci-role" ] && [ "$GITHUB_EVENT_NAME" = push ] && release_tag "$ref"; then
-  # A Linux build guest building a release tag: set the shared build cache aside first, so the release
-  # is built only from what this job fetches itself.
-  sudo -n "$here/drop-cache.sh" || refuse "cannot set the build cache aside for a release tag's build"
+elif [ -e "$here/drop-cache.sh" ] && {
+  { [ "$GITHUB_EVENT_NAME" = push ] && release_tag "$ref"; } ||
+    { [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$ref" = refs/heads/main ]; }
+}; then
+  # A Linux build guest building for a release, or for a manual run on main whose packages may be
+  # signed: set the shared build cache aside first, so it is built only from what this job fetches.
+  sudo -n "$here/drop-cache.sh" || refuse "cannot set the build cache aside for a release's build"
 fi
 
 next="$here/job-start.sh"

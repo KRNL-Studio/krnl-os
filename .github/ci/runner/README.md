@@ -5,15 +5,21 @@ user units: `krnl-ci.target` starts `krnl-ci-vm@<guest>.service` for each guest 
 
 | Guest | Image | Labels | Takes | Build cache |
 |---|---|---|---|---|
-| `2204`, `2404`, `2604` | Ubuntu 22.04, 24.04, 26.04 | `krnl-<release>`, `krnl-linux` | what `job-gate.sh` admits: pushes, schedules, manual runs, the repository's own pull requests | yes, except for a release tag's build |
+| `2204`, `2404`, `2604` | Ubuntu 22.04, 24.04, 26.04 | `krnl-<release>`, `krnl-linux` | what `job-gate.sh` admits: pushes, schedules, manual runs, the repository's own pull requests | yes, except for a release tag's build and a manual run on main |
 | `release` | Ubuntu 24.04 | `krnl-release` | only a push of an `app-v*` or `krnld-v*` tag and a manual run on main | none |
 
 Each guest runs one job on a fresh overlay of its image, then powers off, and its service starts the next.
 Before a guest boots, the host asks GitHub for a runner registration that works for that one job (a
 just-in-time runner configuration) and puts it in the guest's seed. GitHub removes the runner when its job
 ends. The host removes it itself when the guest stops without a job, and removes any it left offline the
-next time that guest starts. No registration a job could copy is any use after that job. Two guests are
-admitted to a job at once (`broker()`), the release guest included.
+next time that guest starts. A job can find its own guest's registration (it runs with sudo), but no
+registration a job could copy is any use after that job. Two guests are admitted to a job at once
+(`broker()`), the release guest included. The release guest shares the 24.04 image, so changing that image
+(`refresh 2404`, `bake 2404`) waits until both `krnl-ci-vm@2404` and `krnl-ci-vm@release` are stopped.
+
+Every step on the host that could fail (the overlay, `/dev/kvm`, `xorriso`, `job-gate.sh`) comes before the
+registration, so a guest that cannot start does not register a runner on each restart. A guest whose boot
+script fails switches itself off, and its service starts it again with a new registration.
 
 ## The host's GitHub token
 
@@ -32,16 +38,20 @@ Do this as the workstation's own user, from a checkout of the commit to install.
 1. Under **Settings → Actions → Runners**, wait until no Linux runner is busy.
 2. Save the token: `install -d -m 700 ~/.config/krnl-ci`, then `(umask 077; cat > ~/.config/krnl-ci/github-token)`,
    paste it and press Ctrl-D.
-3. Stop the runners and keep the old code:
+3. Stop the runners and keep the code that runs now, in place of any older copy:
 
    ```sh
    python3 ~/krnl-build/ci/bin/ci-runner.py stop
-   cp -a ~/krnl-build/ci/bin ~/krnl-build/ci/bin.previous
+   rm -rf ~/krnl-build/ci/bin.previous && cp -a ~/krnl-build/ci/bin ~/krnl-build/ci/bin.previous
    units=$(dirname "$(systemctl --user show -P FragmentPath krnl-ci.target)")
+   echo "$units"
    cp "$units/krnl-ci.target" ~/krnl-build/ci/krnl-ci.target.previous
    ```
 
-4. Install the new code and the target, which now starts the release guest too:
+   `echo` prints the folder of the user units, such as `/home/<user>/.config/systemd/user`. If it prints
+   `.`, or `cp` fails, systemd does not know `krnl-ci.target`: stop and find where it was installed.
+4. Install the new code and the target, which now starts the release guest too. In the same shell as
+   step 3, so `units` is still set:
 
    ```sh
    install -m 755 .github/ci/runner/ci-runner.py .github/ci/runner/job-gate.sh ~/krnl-build/ci/bin/
@@ -51,7 +61,9 @@ Do this as the workstation's own user, from a checkout of the commit to install.
    python3 ~/krnl-build/ci/bin/ci-runner.py start
    ```
 
-   `check-token` lists the repository's runners and ends with "The token can list KRNL-Studio/krnl-os's runners."
+   `check-token` lists the repository's runners, registers one with a label no workflow names, removes it,
+   and ends with "The token can list, register and remove KRNL-Studio/krnl-os's runners." A token that can
+   only read stops here with "can list runners but not register one".
 5. Watch the guests start with `journalctl --user -f -u 'krnl-ci-vm@*'`. Each of the four says
    `krnl-<guest>: registered krnl-<guest>-<time>-<hex> (runner <id>) for one job` and names its serial
    console log in `~/krnl-build/ci/logs`, where the runner says `Listening for Jobs`. Under **Settings →
@@ -60,6 +72,9 @@ Do this as the workstation's own user, from a checkout of the commit to install.
    - `no GitHub token at …`, or `… must belong to this user and be readable by no one else`: step 2.
    - `GitHub answered 403 …`, with `Administration: Read and write`: the token lacks the permission, or
      the organization has not approved it yet.
+   - `GitHub's rate limit was reached`: the guests wait and try again. It passes within the hour.
+   - `/dev/kvm is not available`, `xorriso is not installed` or `job-gate.sh is missing`: fix the host; no
+     runner is registered meanwhile.
    - `could not register a runner after 5 tries`: GitHub could not be reached. The service starts again
      after 12 seconds and keeps trying. Nothing is left registered.
 6. Check a job runs: re-run a short job on a build guest, for example the latest pull request run's
@@ -74,7 +89,8 @@ Do this as the workstation's own user, from a checkout of the commit to install.
 
 ## Rolling back
 
-1. `python3 ~/krnl-build/ci/bin/ci-runner.py stop`. Stopping removes each guest's registration.
+1. `python3 ~/krnl-build/ci/bin/ci-runner.py stop`. Stopping removes each guest's registration, unless
+   GitHub cannot be reached at that moment (step 4 covers that).
 2. Put the old code back:
 
    ```sh
@@ -84,8 +100,9 @@ Do this as the workstation's own user, from a checkout of the commit to install.
    systemctl --user daemon-reload
    ```
 
-3. Before step 7 above, the old registrations still work: `python3 ~/krnl-build/ci/bin/ci-runner.py start`.
-   After it, register again first: `rm ~/krnl-build/ci/vol/state/krnl-*.tar`, then
+3. If `krnl-2204-rog`, `krnl-2404-rog` and `krnl-2604-rog` are still listed under **Settings → Actions →
+   Runners**, the old registrations still work: `python3 ~/krnl-build/ci/bin/ci-runner.py start`. If they
+   are gone (removed in step 7, or by GitHub after 14 days offline), register again first: `rm ~/krnl-build/ci/vol/state/krnl-*.tar`, then
    `gh api -X POST repos/KRNL-Studio/krnl-os/actions/runners/registration-token --jq .token | python3 ~/krnl-build/ci/bin/ci-runner.py register`,
    then `start`.
 4. Remove any runner named `krnl-<guest>-<digits>-<hex>` still listed under **Settings → Actions → Runners**.
@@ -99,3 +116,7 @@ real guest shows that the runner takes its registration from `ACTIONS_RUNNER_INP
 and takes a job; that GitHub accepts the registration with self-update turned off; that GitHub removes
 the runner after its job; that `drop-cache.sh` unmounts the cache in a real guest; and that the release
 guest boots from the 24.04 image beside the 24.04 build guest.
+
+The runner code (actions/runner 2.338.2, `JobHookProvider.cs`) gives the job-started hook a fresh
+environment: the runner's own `GITHUB_*` and `RUNNER_*` values, not the job's or the workflow's `env:`. The
+gate relies on that. Check it again when `RUNNER_VERSION` changes.

@@ -1,11 +1,12 @@
 """ci-runner.py registers each Linux guest for one job and removes the registration once the guest is gone.
 
 GitHub and QEMU are fakes here. What only the workstation can show (a guest booting, its runner
-taking a job) is in docs/release-runbook.md's notes on installing the runner code.
+taking a job) is in runner/README.md.
 """
 
 import base64
 import contextlib
+import http.client
 import importlib.util
 import io
 import json
@@ -175,6 +176,14 @@ class RegistrationTests(Case):
                 self.assertEqual(len(self.github.calls), 1)
         self.assertEqual(self.slept, [])
 
+    def test_a_rate_limit_is_waited_out_not_taken_for_a_missing_permission(self):
+        for status in (403, 429):
+            with self.subTest(status=status):
+                self.github.failures.append(self.g["GitHubError"](status, "rate limit", limited=True))
+                runner_id, _ = self.registrar().create()
+                self.assertIn(runner_id, self.github.runners)
+        self.assertEqual(self.slept, [5, 5])
+
     def test_stopping_the_service_ends_the_tries(self):
         stopping = []
         self.github.failures.append(self.g["GitHubError"](None, "GitHub could not be reached"))
@@ -301,6 +310,49 @@ class TokenTests(Case):
             self.assertTrue(error.__suppress_context__)
 
 
+    def test_a_rate_limit_answer_is_told_apart_from_a_refusal(self):
+        def answer(status, headers):
+            def opener(request, timeout):
+                raise urllib.error.HTTPError(request.full_url, status, "x", headers, io.BytesIO(b"{}"))
+            return self.g["github_api"]("t", opener=opener)
+
+        for status, headers, limited in ((403, {"x-ratelimit-remaining": "0"}, True), (403, {"retry-after": "60"}, True),
+                                         (429, {}, True), (403, {"x-ratelimit-remaining": "4999"}, False),
+                                         (403, {}, False)):
+            with self.subTest(status=status, headers=headers):
+                with self.assertRaises(self.g["GitHubError"]) as caught:
+                    answer(status, headers)("POST", "/x", {})
+                self.assertEqual((caught.exception.status, caught.exception.limited), (status, limited))
+
+    def test_a_reply_cut_short_is_an_unreachable_github(self):
+        def opener(request, timeout):
+            raise http.client.IncompleteRead(b"{")
+
+        with self.assertRaises(self.g["GitHubError"]) as caught:
+            self.g["github_api"]("t", opener=opener)("GET", "/x")
+        self.assertIsNone(caught.exception.status)
+
+
+class CheckTokenTests(Case):
+    def test_it_lists_registers_and_removes_a_runner(self):
+        self.g["check_token"](self.github)
+        self.assertEqual([method for method, _, _ in self.github.calls], ["GET", "POST", "DELETE"])
+        self.assertEqual(self.github.calls[1][2]["labels"], ["krnl-token-check"])
+        self.assertEqual(self.github.runners, {})
+        self.assertIn("can list, register and remove", self.output.getvalue())
+
+    def test_a_token_that_can_only_read_is_refused(self):
+        original = self.github.__call__
+
+        def read_only(method, path, body=None):
+            if method != "GET":
+                raise self.g["GitHubError"](403, "GitHub answered 403")
+            return original(method, path, body)
+
+        with self.assertRaisesRegex(RuntimeError, "can list runners but not register one"):
+            self.g["check_token"](read_only)
+
+
 class FakeQemu:
     """Stands in for one QEMU process."""
 
@@ -339,6 +391,7 @@ class GuestTests(Case):
         for name in ("2404", "release"):
             (self.dir / f"vol/cache/ubuntu-{name}.img").write_bytes(b"cache")
         g["require_volume"] = lambda **options: None
+        g["ready_to_listen"] = lambda: None
         self.commands = []
         self.seeded = {}
         self.started = []
@@ -410,6 +463,26 @@ class GuestTests(Case):
         self.assertEqual(self.started, [])
         self.assertEqual(self.github.runners, {})
         self.assertEqual([path.name for path in (self.dir / "vol/staging").iterdir()], [])
+
+    def test_a_guest_this_computer_cannot_start_is_never_registered(self):
+        def not_ready():
+            raise RuntimeError("/dev/kvm is not available to this user")
+
+        self.g["ready_to_listen"] = not_ready
+        with self.assertRaisesRegex(RuntimeError, "/dev/kvm"):
+            with self.g["guest"]("2404", registrar=self.registrar()):
+                self.fail("the guest started")
+        self.assertEqual(self.github.calls, [])
+        self.assertEqual(self.started, [])
+
+    def test_a_stop_removes_the_registration_and_leaves_the_sweep_to_the_next_start(self):
+        stopping = []
+        registrar = self.registrar(stopping=lambda: bool(stopping))
+        with self.g["guest"]("2404", registrar=registrar):
+            stopping.append(True)
+            self.github.calls.clear()
+        self.assertEqual([method for method, _, _ in self.github.calls], ["DELETE"])
+        self.assertEqual(self.github.runners, {})
 
     def test_the_release_guest_boots_24_04_with_no_cache_disk(self):
         with self.g["guest"]("release", registrar=self.registrar("release")):
@@ -489,6 +562,22 @@ class BootstrapTests(unittest.TestCase):
         self.assertLess(self.bootstrap.index('case "$role" in'), start)
         self.assertIn('if [ "$role" = build ]; then\n  cache_disk ||', self.bootstrap)
         self.assertLess(self.bootstrap.index("drop-cache.sh <<'EOF'"), start)
+
+    def test_a_guest_that_cannot_start_its_runner_switches_itself_off(self):
+        lines = self.bootstrap.split("\n")
+        self.assertEqual(lines[1], "set -eu")
+        self.assertTrue(lines[4].startswith("trap '"), lines[4])
+        self.assertIn("systemctl poweroff --force --force", lines[4])
+
+    def test_the_kept_runner_log_holds_no_registration(self):
+        script = self.bootstrap.split("poweroff-after-job.sh <<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
+        self.assertNotIn("cp /opt/actions-runner/_diag", script)
+        self.assertIn("grep -iv 'jitconfig'", script)
+
+    def test_setting_the_cache_aside_checks_nothing_of_it_is_left(self):
+        script = self.bootstrap.split("drop-cache.sh <<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0]
+        self.assertIn('while mountpoint -q "$dir"; do umount "$dir"; done', script)
+        self.assertIn("findmnt -rn -S LABEL=KRNLCACHE", script)
 
     def test_the_target_starts_every_guest(self):
         wants = (RUNNER / "krnl-ci.target").read_text().split("Wants=", 1)[1].split("\n", 1)[0].split()

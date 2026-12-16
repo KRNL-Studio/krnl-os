@@ -6,6 +6,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -72,10 +73,14 @@ JOB_GATE = Path(__file__).resolve().with_name("job-gate.sh")
 NETWORK = "version: 2\nethernets:\n  ci:\n    match:\n      macaddress: '52:54:00:72:01:01'\n    dhcp4: true\n"
 BOOTSTRAP = """#!/bin/sh
 set -eu
+# A guest that cannot start its runner switches itself off, so the host registers a new one instead of
+# leaving the label with no listener. (The runner's own unit switches the guest off when it stops.)
+trap 'if [ "$?" -ne 0 ]; then echo "krnl-ci: the guest could not start its runner" >&2; systemctl poweroff --force --force; fi' EXIT
 install -d -m 700 /run/krnl-ci-seed
 mount -o ro LABEL=CIDATA /run/krnl-ci-seed
 # This guest's runner registration, made by the host for this guest alone. GitHub takes it back after
-# one job. Only the listener reads it, and removes it as it starts.
+# one job. The listener's start removes the file; the job runs as ci with sudo, so it could still find
+# the registration in the runner's own files, but by then it is good for this one job only.
 install -d -o ci -g ci -m 700 /run/krnl-ci-jit
 install -o ci -g ci -m 600 /run/krnl-ci-seed/jit-config /run/krnl-ci-jit/config
 umount /run/krnl-ci-seed
@@ -90,8 +95,8 @@ cat > /usr/local/lib/krnl-ci/listen-once <<'EOF'
 #!/bin/sh
 set -eu
 cd /opt/actions-runner
-# The runner reads its registration from this variable and removes it from its environment, so no
-# step of the job inherits it.
+# The runner reads its registration from this variable and removes it from its environment, so the
+# job's steps do not inherit it.
 ACTIONS_RUNNER_INPUT_JITCONFIG=$(cat /run/krnl-ci-jit/config)
 export ACTIONS_RUNNER_INPUT_JITCONFIG
 rm -f /run/krnl-ci-jit/config
@@ -123,7 +128,10 @@ while [ "$attempt" -lt 15 ]; do
   attempt=$((attempt + 1))
 done
 rm -f /var/cache/krnl-ci/Runner_*.log
-cp /opt/actions-runner/_diag/Runner_*.log /var/cache/krnl-ci/ 2>/dev/null
+# Kept for the next job's diagnosis, less any line about the registration, which the cache must not hold.
+for log in /opt/actions-runner/_diag/Runner_*.log; do
+  [ -f "$log" ] && grep -iv 'jitconfig' "$log" > "/var/cache/krnl-ci/${log##*/}"
+done
 sync
 exec systemctl poweroff --force --force
 EOF
@@ -144,10 +152,13 @@ cat > /usr/local/lib/krnl-ci/drop-cache.sh <<'EOF'
 #!/bin/sh
 set -eu
 for dir in /home/ci/.cargo/registry /home/ci/.cargo/git /var/cache/krnl-ci; do
-  if mountpoint -q "$dir"; then umount "$dir"; fi
+  while mountpoint -q "$dir"; do umount "$dir"; done
 done
+if findmnt -rn -S LABEL=KRNLCACHE >/dev/null; then
+  echo "krnl-ci: the build cache is still mounted" >&2
+  exit 1
+fi
 for dir in sccache npm cargo-registry cargo-git; do install -d -o ci -g ci "/var/cache/krnl-ci/$dir"; done
-! mountpoint -q /var/cache/krnl-ci
 EOF
 chmod 755 /usr/local/lib/krnl-ci/drop-cache.sh
 cat > /etc/systemd/system/krnl-ci-done.path <<'EOF'
@@ -171,7 +182,13 @@ cache_disk() {
   if [ "$(df --output=pcent /var/cache/krnl-ci | tail -1 | tr -dc 0-9)" -gt 85 ]; then
     rm -rf /var/cache/krnl-ci/npm /var/cache/krnl-ci/cargo-registry /var/cache/krnl-ci/cargo-git
   fi
-  for dir in sccache npm cargo-registry cargo-git; do install -d -o ci -g ci "/var/cache/krnl-ci/$dir" || return 1; done
+  # An earlier job owned this disk: take its entries as plain folders, never as links to elsewhere.
+  for dir in sccache npm cargo-registry cargo-git; do
+    if [ -L "/var/cache/krnl-ci/$dir" ] || { [ -e "/var/cache/krnl-ci/$dir" ] && [ ! -d "/var/cache/krnl-ci/$dir" ]; }; then
+      rm -f "/var/cache/krnl-ci/$dir"
+    fi
+    install -d -o ci -g ci "/var/cache/krnl-ci/$dir" || return 1
+  done
   install -d -o ci -g ci /home/ci/.cargo /home/ci/.cargo/registry /home/ci/.cargo/git || return 1
   mount --bind /var/cache/krnl-ci/cargo-registry /home/ci/.cargo/registry || return 1
   mount --bind /var/cache/krnl-ci/cargo-git /home/ci/.cargo/git || return 1
@@ -267,9 +284,17 @@ def seed(paths_for_guest, name, config):
 
 
 class GitHubError(RuntimeError):
-    def __init__(self, status, message):
+    def __init__(self, status, message, *, limited=False):
         super().__init__(message)
         self.status = status
+        self.limited = limited  # GitHub's rate limit, not the token's permissions
+
+
+def rate_limited(error):
+    """GitHub answers 403 or 429 when a rate limit is reached, and says so in its headers."""
+    headers = error.headers or {}
+    return error.code == 429 or error.code == 403 and (
+        headers.get("x-ratelimit-remaining") == "0" or headers.get("retry-after") is not None)
 
 
 def read_token(path=TOKEN_FILE):
@@ -305,8 +330,11 @@ def github_api(token, *, opener=urllib.request.urlopen):
             with opener(request, timeout=30) as response:
                 reply = response.read()
         except urllib.error.HTTPError as error:
+            if rate_limited(error):
+                raise GitHubError(error.code, f"GitHub's rate limit was reached for {method} {path}",
+                                  limited=True) from None
             raise GitHubError(error.code, f"GitHub answered {error.code} to {method} {path}") from None
-        except (urllib.error.URLError, OSError) as error:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             reason = getattr(error, "reason", error)
             raise GitHubError(None, f"GitHub could not be reached for {method} {path}: {reason}") from None
         try:
@@ -367,7 +395,7 @@ class Registrar:
                                  {"name": name, "runner_group_id": RUNNER_GROUP, "labels": labels,
                                   "work_folder": "_work"})
             except GitHubError as error:
-                if error.status in (401, 403, 404):
+                if error.status in (401, 403, 404) and not error.limited:
                     raise RuntimeError(
                         f"krnl-{self.name}: {error}. The token in {TOKEN_FILE} must be a fine-grained token for "
                         f"{REPO_SLUG} with the repository permission Administration: Read and write"
@@ -530,6 +558,16 @@ def qemu_argv(name, p, disk, *, listening):
     return argv
 
 
+def ready_to_listen():
+    """What a listening guest needs from this computer, checked before GitHub is asked for anything."""
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        raise RuntimeError("/dev/kvm is not available to this user")
+    if shutil.which("xorriso") is None:
+        raise RuntimeError("xorriso is not installed")
+    if not JOB_GATE.is_file():
+        raise RuntimeError(f"{JOB_GATE} is missing: install job-gate.sh beside ci-runner.py")
+
+
 @contextlib.contextmanager
 def guest(name, *, registrar=None, maintenance=False):
     """A guest from its image. With a registrar it listens for one job; without, it is a maintenance
@@ -552,14 +590,16 @@ def guest(name, *, registrar=None, maintenance=False):
         capture = None
         runner = None
         try:
-            if listening:
-                registrar.sweep()
-                runner, config = registrar.create()
+            # Every step on this computer that could fail comes before the registration, so a guest that
+            # cannot start does not spend GitHub's API on each restart.
             disk = p["base"] if maintenance else p["disk"]
             if not maintenance:
                 run("qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", p["base"], disk)
             argv = qemu_argv(name, p, disk, listening=listening)
             if listening:
+                ready_to_listen()
+                registrar.sweep()
+                runner, config = registrar.create()
                 seed(p, name, config)
                 p["jit"].unlink()
                 log = stack.enter_context(console_log(name))
@@ -580,7 +620,9 @@ def guest(name, *, registrar=None, maintenance=False):
             prune(p)
             if runner is not None:
                 registrar.remove(runner)
-                registrar.sweep()
+                # On a stop, leave the rest to the next start's sweep, within systemd's stop timeout.
+                if not registrar.stopping():
+                    registrar.sweep()
 
 
 def broker(path, ended):
@@ -700,16 +742,31 @@ def bake(image, toolchain, targets):
     print(f"krnl-{image}: baked Rust {toolchain} and sccache into the image")
 
 
-def check_token():
-    api = github_api(read_token())
+def check_token(api=None):
+    """Proves the token can do what the guests need: list runners, register one and remove it. The
+    registration made here has a label no workflow names, and is removed at once."""
+    api = api or github_api(read_token())
+    needs = (f"The token in {TOKEN_FILE} must be a fine-grained token for {REPO_SLUG} "
+             "with the repository permission Administration: Read and write")
     try:
         reply = api("GET", f"/repos/{REPO_SLUG}/actions/runners?per_page=100")
     except GitHubError as error:
-        raise RuntimeError(f"{error}. The token in {TOKEN_FILE} must be a fine-grained token for {REPO_SLUG} "
-                           "with the repository permission Administration: Read and write") from None
+        raise RuntimeError(f"{error}. {needs}") from None
     for runner in reply.get("runners", []) if isinstance(reply, dict) else []:
         print(f"{runner.get('name')}: {runner.get('status')}{' (busy)' if runner.get('busy') else ''}")
-    print(f"The token can list {REPO_SLUG}'s runners.")
+    name = f"krnl-token-check-{int(time.time())}-{os.urandom(3).hex()}"
+    try:
+        made = api("POST", f"/repos/{REPO_SLUG}/actions/runners/generate-jitconfig",
+                   {"name": name, "runner_group_id": RUNNER_GROUP, "labels": ["krnl-token-check"],
+                    "work_folder": "_work"})
+    except GitHubError as error:
+        raise RuntimeError(f"{error}. The token can list runners but not register one. {needs}") from None
+    runner_id = made.get("runner", {}).get("id") if isinstance(made, dict) else None
+    try:
+        api("DELETE", f"/repos/{REPO_SLUG}/actions/runners/{runner_id}")
+    except GitHubError as error:
+        raise RuntimeError(f"{error}. Remove the runner {name} on GitHub. {needs}") from None
+    print(f"The token can list, register and remove {REPO_SLUG}'s runners.")
 
 
 def main():
