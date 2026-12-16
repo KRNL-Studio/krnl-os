@@ -32,8 +32,8 @@ test('hosted mode opens Members, invite codes and the invite dialog, and no loca
   assert.ok(!hosted.some((s) => /settings\/(sharing|connectors)/.test(s)));
 });
 
-test('both modes start where a new person starts: the Terms, agreed to', () => {
-  for (const mode of ['local', 'hosted']) assert.deepEqual(defaultSteps(mode).slice(0, 3), ['see:Before you go on', 'click:button:I agree', '/welcome']);
+test('both modes start where a new person starts: the welcome screen', () => {
+  for (const mode of ['local', 'hosted']) assert.equal(defaultSteps(mode)[0], '/welcome');
 });
 
 test('both modes open Welcome, Apps, an App Page, Export, the project settings tabs and the overlays', () => {
