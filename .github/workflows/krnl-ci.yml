@@ -209,6 +209,9 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.version }}
           components: rustfmt, clippy
+      # The key store these crates build against links libdbus, which GitHub's image lacks.
+      - name: Install libdbus
+        run: pkg-config --exists dbus-1 || (sudo apt-get update -q && sudo apt-get install -y -q libdbus-1-dev pkg-config)
       - name: Clippy
         run: bash ../.github/ci/with-memory-report.sh cargo clippy -p krnl-identity -p krnl-sync --features krnl-identity/testkit --all-targets --locked -- -D warnings
       - name: Test
