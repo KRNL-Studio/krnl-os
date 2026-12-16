@@ -60,6 +60,14 @@ export function fieldBox(empty: DOMRect, line: DOMRect, panel: DOMRect, body: DO
 const sameBox = (a: Box | null, b: Box) =>
   !!a && a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
 
+/**
+ * How far below the top of the panel's content an element starts, scrolled or not. A full-panel Empty writes it
+ * into `--empty-at`, from which states.css puts the line at the same height in every panel (spec 3.14).
+ */
+export function offsetInPanel(el: DOMRect, panel: DOMRect, scrollTop: number): number {
+  return Math.max(0, Math.round(el.top - panel.top + scrollTop));
+}
+
 /** Measures the field's box and keeps it current as the panel or the Empty changes size. */
 function useFieldBox(on: boolean, root: RefObject<HTMLDivElement | null>, line: RefObject<HTMLParagraphElement | null>) {
   const [box, setBox] = useState<Box | null>(null);
@@ -67,15 +75,14 @@ function useFieldBox(on: boolean, root: RefObject<HTMLDivElement | null>, line: 
     const el = root.current;
     const text = line.current;
     if (!on || !el || !text) return;
-    const panel = el.closest<HTMLElement>(PANEL) ?? el.parentElement ?? el;
+    const inPanel = el.closest<HTMLElement>(PANEL);
+    const panel = inPanel ?? el.parentElement ?? el;
     const body = el.closest<HTMLElement>(BODY);
     const measure = () => {
-      const next = fieldBox(
-        el.getBoundingClientRect(),
-        text.getBoundingClientRect(),
-        panel.getBoundingClientRect(),
-        body && panel.contains(body) ? body.getBoundingClientRect() : null,
-      );
+      const own = el.getBoundingClientRect();
+      const frame = panel.getBoundingClientRect();
+      if (inPanel) el.style.setProperty('--empty-at', `${offsetInPanel(own, frame, inPanel.scrollTop)}px`);
+      const next = fieldBox(own, text.getBoundingClientRect(), frame, body && panel.contains(body) ? body.getBoundingClientRect() : null);
       setBox((prev) => (sameBox(prev, next) ? prev : next));
     };
     measure();

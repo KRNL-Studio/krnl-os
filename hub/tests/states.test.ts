@@ -7,7 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { isEmptyResult, QueryState, SKELETON_DELAY_MS, useSkeletonDelay, whenAll } from '../src/shell/QueryState';
-import { Empty, fieldBox } from '../src/components/ui/empty';
+import { Empty, fieldBox, offsetInPanel } from '../src/components/ui/empty';
 import { List, ListRow, type ListDensity, type ListLayout } from '../src/components/ui/list-row';
 import { barWidth, ListSkeleton, PageSkeleton, Skeleton } from '../src/components/ui/skeleton';
 
@@ -257,6 +257,38 @@ describe('Empty', () => {
     const field = empty.querySelector('[data-texture-field=empty]');
     expect(field).not.toBeNull();
     expect(empty.querySelector('p')!.className).toContain('z-1');
+  });
+
+  // One rule for every full panel (F49): the line sat 349 px down on My issues, 373 on Connections and 389 on
+  // Devices, because each page put the Empty under a different padding or heading.
+  test('a full-panel empty says how far down its panel it starts, so the line sits at one height everywhere', () => {
+    const tops: Record<string, number> = { 'sidebar-inset': 8, empty: 100 };
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      return { left: 0, top: tops[this.getAttribute('data-slot') ?? ''] ?? 0, width: 100, height: 20 } as DOMRect;
+    });
+    render(h('main', { 'data-slot': 'sidebar-inset' }, h(Empty, { line: 'No connections yet' })));
+    const empty = host.querySelector<HTMLElement>('[data-slot=empty]')!;
+    expect(empty.style.getPropertyValue('--empty-at')).toBe('92px');
+    vi.restoreAllMocks();
+  });
+
+  test('an empty in a section, or outside a panel, keeps its own 96 px', () => {
+    render(h('main', { 'data-slot': 'sidebar-inset' }, h(Empty, { line: 'None', texture: false })));
+    expect(host.querySelector<HTMLElement>('[data-slot=empty]')!.style.getPropertyValue('--empty-at')).toBe('');
+    render(h('div', null, h(Empty, { line: 'None' })));
+    expect(host.querySelector<HTMLElement>('[data-slot=empty]')!.style.getPropertyValue('--empty-at')).toBe('');
+  });
+
+  test('the offset counts the panel scrolled, and the CSS puts the line a header and 32vh down, never under 96 px', () => {
+    const rect = (top: number) => ({ top }) as DOMRect;
+    expect(offsetInPanel(rect(76), rect(8), 0)).toBe(68);
+    expect(offsetInPanel(rect(-24), rect(8), 200)).toBe(168);
+    expect(offsetInPanel(rect(0), rect(8), 0)).toBe(0);
+    const css = readFileSync(join(__dirname, '../src/components/ui/states.css'), 'utf8');
+    expect(css).toMatch(
+      /\.empty-panel \{\s*padding-top: max\(96px, calc\(var\(--h-44\) \+ clamp\(96px, 32vh, 320px\) - var\(--empty-at, var\(--h-44\)\)\)\);/,
+    );
+    expect(css).toMatch(/@media \(max-width: 767px\) \{\s*\.empty-panel \{ padding-top: 96px; \}/);
   });
 
   test('the field spans the panel from the page body top to the line', () => {

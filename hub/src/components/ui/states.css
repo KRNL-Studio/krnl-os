@@ -20,10 +20,14 @@
 
 /*
  * A full-panel empty state sits lower than one inside a section, so the texture has the panel body above it to
- * fill (5.2: the field stops 160 px above the line). On a phone there is no panel texture, and the line is at 96.
+ * fill (5.2: the field stops 160 px above the line). Its line sits at one height in every panel: the page header,
+ * then clamp(96px, 32vh, 320px), however far down the panel the Empty starts. Empty sets --empty-at, its distance
+ * from the panel's top, so a filter row, a padded body or a section heading above it no longer moves the line
+ * down. It stays at least 96 px below whatever is above it. On a phone there is no panel texture, and the line is
+ * 96 px below the top of its space.
  */
 .empty-panel {
-  padding-top: clamp(96px, 32vh, 320px);
+  padding-top: max(96px, calc(var(--h-44) + clamp(96px, 32vh, 320px) - var(--empty-at, var(--h-44))));
 }
 
 @media (max-width: 767px) {
