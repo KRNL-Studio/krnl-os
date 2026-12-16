@@ -18,7 +18,8 @@
 //!   from its blocks or Markdown. Attached files are stored again, counted against the workspace's
 //!   storage: those of issues, pages and boards (their media rows), and those on chat messages, each
 //!   claimed by its message again (`messageMedia`) as sending it claimed it. A file on a message that is
-//!   not in the export, or cannot be read, is taken off the message and counted in the report.
+//!   not in the export, or is larger than an attachment may be, is taken off the message and counted in
+//!   the report.
 //! - Rows keep their creation times.
 //!
 //! What stays out, and is reported: secrets and anything that lets someone or something in (device and
@@ -377,7 +378,7 @@ fn content_type_of(row: &serde_json::Map<String, Value>) -> &str {
 
 /// Why a message's file is not on it after the import.
 const MESSAGE_FILE_MISSING: &str =
-    "These files on chat messages were not in the export, or could not be read, so their messages came in without them.";
+    "These files on chat messages were not in the export, or were too large, so their messages came in without them.";
 
 fn created_of(row: &Doc) -> f64 {
     row.get("_creationTime").and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0).unwrap_or(f64::MAX)
@@ -583,20 +584,6 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
         .find(|(t, _, c)| *t == "channels" && c.get("projectId").is_none() && str_of(c, "name") == "general")
         .map(|(_, _, c)| c);
     let old_general = old_general_row.map(|c| str_of(c, "_id").to_owned());
-    // #general is the new workspace's own row, so what the export's says of it is copied over: its topic, and when
-    // its last message was sent, which orders the channel list and marks it unread.
-    if let Some(old) = old_general_row {
-        let mut patch = Doc::new();
-        if let Some(topic) = old.get("topic").filter(|t| t.is_string()) {
-            patch.insert("topic".into(), topic.clone());
-        }
-        if let Some(at) = old.get("lastMessageAt").filter(|t| t.as_f64().is_some_and(f64::is_finite)) {
-            patch.insert("lastMessageAt".into(), at.clone());
-        }
-        if !patch.is_empty() {
-            w.patch(Table::Channels, &general, patch)?;
-        }
-    }
 
     let mut map: HashMap<String, String> = HashMap::new();
     map.insert(old_ws.clone(), ws.clone());
@@ -624,6 +611,25 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
                 map.insert(id.to_owned(), new_id(Table::Members));
                 strangers.push(map[id].clone());
             }
+        }
+    }
+
+    // #general is the new workspace's own row, so what the export's says of it is copied over: its topic, with the
+    // ids in it changed as every text's are, and when its last message was sent, which orders the channel list and
+    // marks it unread.
+    if let Some(old) = old_general_row {
+        let mut patch = Doc::new();
+        if let Some(topic) = old.get("topic").filter(|t| t.is_string()) {
+            let mut topic = topic.clone();
+            if remap(&mut topic, &map, &mut report.unlinked) {
+                patch.insert("topic".into(), topic);
+            }
+        }
+        if let Some(at) = old.get("lastMessageAt").filter(|t| t.as_f64().is_some_and(f64::is_finite)) {
+            patch.insert("lastMessageAt".into(), at.clone());
+        }
+        if !patch.is_empty() {
+            w.patch(Table::Channels, &general, patch)?;
         }
     }
 
@@ -701,7 +707,13 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
                 files.retain(|f| f.get("storageId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
                 message_files_missing += (before - files.len()) as u64;
                 for f in files.iter() {
-                    let mut claim = fields(f.clone());
+                    // The file's own fields, as `attached_files` claims one: nothing else the export's object holds.
+                    let mut claim = Doc::new();
+                    for key in ["storageId", "name", "size", "contentType"] {
+                        if let Some(v) = f.get(key) {
+                            claim.insert(key.into(), v.clone());
+                        }
+                    }
                     claim.extend(fields(json!({
                         "workspaceId": ws,
                         "channelId": channel,

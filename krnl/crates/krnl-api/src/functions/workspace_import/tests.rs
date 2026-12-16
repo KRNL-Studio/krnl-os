@@ -840,7 +840,7 @@ async fn every_kind_of_file_comes_back_through_an_export_and_an_import_and_a_mis
     let ws = s.ws.clone();
     let bytes = |name: &str| format!("the bytes of {name}").into_bytes();
     // #general's topic and last message time come over too, since the new workspace has its own #general.
-    s.patch(Table::Channels, &s.general, json!({ "topic": "Daily notes" }));
+    s.patch(Table::Channels, &s.general, json!({ "topic": format!("Daily notes, see /w/{ws}/inbox") }));
 
     // Chat: one message with two files, and one whose file the export will not hold.
     let notes = attach(&s.app, "channelId", &s.general, "notes.txt", &bytes("notes.txt")).await;
@@ -1017,7 +1017,11 @@ async fn every_kind_of_file_comes_back_through_an_export_and_an_import_and_a_mis
         .into_iter()
         .find(|c| str_of(c, "name") == "general" && c.get("projectId").is_none())
         .unwrap();
-    assert_eq!(general["topic"], "Daily notes");
+    assert_eq!(
+        general["topic"],
+        format!("Daily notes, see /w/{new_ws}/inbox"),
+        "the link in it leads to the new workspace"
+    );
     assert_eq!(general["lastMessageAt"], general_before["lastMessageAt"]);
     assert!(general_before["lastMessageAt"].is_number());
 
