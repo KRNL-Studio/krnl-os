@@ -13,7 +13,7 @@ import { Label } from '@/components/ui/label';
 import { OptionSelect } from '@/components/OptionSelect';
 import { cn } from '@/lib/utils';
 import { cloudHomeOf, openable } from './cloud';
-import { CloudSignIn, useCloudAnswers } from './CloudSignIn';
+import { CloudSignIn, useCloudAnswers, useCloudCommands } from './CloudSignIn';
 import type { HomeEnv } from './connection';
 import { normalizeEndpoint } from './endpoint';
 import { deviceName, parseInvite } from './invite';
@@ -33,18 +33,17 @@ type Props = {
   onOpenChange: (open: boolean) => void;
   registry: HomeRegistry;
   env: HomeEnv;
-  /** The host the form starts on: a VPS unless the caller asks for KRNL Cloud. */
+  /** The host the form starts on: a VPS unless the caller asks for KRNL Cloud (the person chose it already). */
   host?: AddHost;
-  /** Offer the KRNL Cloud sign-in above the form (when KRNL Cloud answers). False where the page offers it already. */
-  cloud?: boolean;
   /** After the home is saved, with it, so the caller can open it. */
   onAdded?: (home: WorkspaceHome) => void;
 };
 
 /**
  * Add Remote Home: a server's core, by address, with an invite or a bearer token, the one sign-in the desktop app
- * has for a server. KRNL Cloud is offered only while its dashboard answers: its workspaces are added by signing in
- * (above the form), which keeps no token on the page, and only then is it a host type to choose.
+ * has for a server. In an app that can sign in to KRNL Cloud, it is the other host to choose. Only once it is chosen
+ * is KRNL Cloud asked anything: whether its dashboard answers. When it does, its workspaces are added by signing in
+ * (above the form), which keeps no token on the page; when it does not, the dialog says so.
  */
 export function AddHomeDialog({ open, onOpenChange, ...rest }: Props) {
   // While a home is being added it cannot be called off: its token or invite is already on its way, and closing
@@ -67,12 +66,14 @@ function AddHomeForm({
   env,
   onAdded,
   host = 'vps',
-  cloud = true,
 }: Omit<Props, 'open'> & { onAdding: (adding: boolean) => void }) {
-  const cloudAnswers = useCloudAnswers(env.bridge) === true;
+  // This device's own answer (its keychain): no request leaves it.
+  const hasCloud = useCloudCommands(env.bridge) === true;
   const [name, setName] = useState('');
   const [chosenHost, setHostType] = useState<NewHome['hostType']>(host);
-  const hostType = cloudAnswers ? chosenHost : 'vps';
+  const hostType = hasCloud ? chosenHost : 'vps';
+  // KRNL Cloud is asked whether it answers only once the person has chosen it.
+  const cloudAnswers = useCloudAnswers(env.bridge, hostType === 'cloud');
   const [endpoint, setEndpoint] = useState('');
   const [token, setToken] = useState('');
   const [urlError, setUrlError] = useState<string | null>(null);
@@ -154,11 +155,35 @@ function AddHomeForm({
       <DialogHeader>
         <DialogTitle>Add remote home</DialogTitle>
         <DialogDescription>
-          {cloudAnswers ? 'A KRNL OS server on your own VPS or on KRNL Cloud.' : 'A KRNL OS server on your own VPS.'}
+          {hasCloud ? 'A KRNL OS server on your own VPS or on KRNL Cloud.' : 'A KRNL OS server on your own VPS.'}
         </DialogDescription>
       </DialogHeader>
       <div className="my-4 grid gap-4">
-        {cloud && (
+        {hasCloud && (
+          <div className="grid gap-1.5">
+            <Label htmlFor="home-host">Host type</Label>
+            <OptionSelect
+              id="home-host"
+              value={hostType}
+              options={HOSTS}
+              onChange={(v) => {
+                setHostType(v as NewHome['hostType']);
+                forgetProbe();
+              }}
+            />
+          </div>
+        )}
+        {hostType === 'cloud' && cloudAnswers === null && (
+          <p className="text-sm text-muted-foreground" role="status" data-testid="cloud-checking">
+            Checking that KRNL Cloud is open
+          </p>
+        )}
+        {hostType === 'cloud' && cloudAnswers === false && (
+          <p className="text-sm text-muted-foreground" role="status" data-testid="cloud-closed">
+            KRNL Cloud does not answer right now. Try again later, or add your own server.
+          </p>
+        )}
+        {hostType === 'cloud' && cloudAnswers === true && (
           <CloudSignIn
             registry={registry}
             env={env}
@@ -188,20 +213,6 @@ function AddHomeForm({
             autoComplete="off"
           />
         </div>
-        {cloudAnswers && (
-          <div className="grid gap-1.5">
-            <Label htmlFor="home-host">Host type</Label>
-            <OptionSelect
-              id="home-host"
-              value={hostType}
-              options={HOSTS}
-              onChange={(v) => {
-                setHostType(v as NewHome['hostType']);
-                forgetProbe();
-              }}
-            />
-          </div>
-        )}
         <div className="grid gap-1.5">
           <Label htmlFor="home-url">Server URL</Label>
           <Input

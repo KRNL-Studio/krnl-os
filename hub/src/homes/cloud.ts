@@ -4,8 +4,9 @@
    Cloud home's requests go through the same native transport as any remote home's.
 
    An app built before these commands existed refuses them; every call here then says KRNL Cloud sign-in is
-   not available, and the page offers it nowhere. Nor does it offer the sign-in while the dashboard does not
-   answer (`cloudAnswers`): a button that can only fail is not a choice. */
+   not available, and the page offers it nowhere. Nothing here reaches KRNL Cloud until the person chooses it:
+   KRNL Cloud is one of the hosts in the add dialog, and only once it is chosen is its dashboard asked whether
+   it answers (`cloudAnswers`), so the sign-in is never a button that can only fail. */
 import { nativeError, type NativeBridge } from './native';
 import { deviceName } from './invite';
 import { testConnection } from './probe';
@@ -86,7 +87,7 @@ export function cloudAccess(bridge: NativeBridge | null): CloudAccess {
 
 /** The dashboard a release build signs in to (krnl-desktop remote_homes/cloud.rs `DEFAULT_DASHBOARD`). */
 export const CLOUD_DASHBOARD = 'https://app.krnlcloud.app';
-/** How long one answer to `cloudAnswers` is kept: every place that offers the sign-in shares it. */
+/** How long one answer to `cloudAnswers` is kept. */
 export const CLOUD_CHECK_MS = 60_000;
 
 let checked: { bridge: NativeBridge; at: number; answer: Promise<boolean>; known?: boolean } | null = null;
@@ -100,8 +101,9 @@ export function cloudAnswered(bridge: NativeBridge | null, now: number = Date.no
 /**
  * Whether KRNL Cloud can be signed in to from here now: this app has the commands, and the dashboard answers its
  * health check. The check is the connection test a home gets (`remote_home_probe` on `/healthz`, no token, one
- * deadline), sent to the dashboard this device is signed in to, or else to the release build's. The answer is
- * kept for `CLOUD_CHECK_MS`, so Welcome, Settings and the add dialog ask once between them.
+ * deadline), sent to the dashboard this device is signed in to, or else to the release build's. It goes over the
+ * network, so only a choice of KRNL Cloud asks it (useCloudAnswers). The answer is kept for `CLOUD_CHECK_MS`, so
+ * choosing KRNL Cloud again in that time asks once.
  */
 export function cloudAnswers(bridge: NativeBridge | null, now: number = Date.now()): Promise<boolean> {
   if (!bridge) return Promise.resolve(false);

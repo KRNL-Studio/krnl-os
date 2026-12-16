@@ -288,7 +288,6 @@ export function HomeGate({
                 registry={registry}
                 env={env}
                 variant="primary"
-                forCloudHome
                 onSignedIn={() => void retry()}
               />
             </div>

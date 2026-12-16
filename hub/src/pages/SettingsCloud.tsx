@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableRow } from '@/components/ui/table';
 import { cloudAccess, planLabel, statusLabel, type CloudAccount, type CloudPage } from '@/homes/cloud';
-import { CloudSignIn, useCloudAnswers } from '@/homes/CloudSignIn';
+import { CloudSignIn } from '@/homes/CloudSignIn';
 import { homesEnabled } from '@/homes/connection';
 import { useHomesContext } from '@/homes/context';
 import { HostBadge } from '@/homes/HomeBadge';
@@ -15,9 +15,10 @@ import { SettingsList } from '@/pages/SettingsSection';
  * Settings, KRNL Cloud: in the desktop app's window only.
  * - On a Cloud home: which workspace this is, its plan and state, and links to its billing on the KRNL Cloud
  *   dashboard and to this workspace's export.
- * - On this computer's home: how to have a workspace on KRNL Cloud. A move into KRNL Cloud is not open yet (a
- *   KRNL Cloud workspace's core does not take a moved workspace), so this says so and offers the dashboard. Shown
- *   only while KRNL Cloud's dashboard answers, or to a device signed in already, so it can sign out.
+ * - On this computer's home, for a device signed in to KRNL Cloud: that a move into KRNL Cloud is not open yet (a
+ *   KRNL Cloud workspace's core does not take a moved workspace), the dashboard, and Sign out. Signed out, nothing
+ *   is shown and KRNL Cloud is not asked anything: Sharing offers KRNL Cloud, and the add dialog asks it once
+ *   the person chooses it.
  * An app without KRNL Cloud sign-in shows nothing here.
  */
 export function SettingsCloud({ workspaceId }: { workspaceId: string }) {
@@ -40,7 +41,6 @@ function CloudCard({
   const [loaded, setLoaded] = useState<Loaded>(null);
   const [loads, setLoads] = useState(0);
   const cloud = cloudAccess(env.bridge);
-  const answers = useCloudAnswers(env.bridge, home.hostType === 'local');
   useEffect(() => {
     let live = true;
     cloudAccess(env.bridge)
@@ -117,7 +117,7 @@ function CloudCard({
                 </Button>
               </>
             ) : (
-              <CloudSignIn registry={registry} env={env} forCloudHome onSignedIn={() => setLoads((n) => n + 1)} />
+              <CloudSignIn registry={registry} env={env} onSignedIn={() => setLoads((n) => n + 1)} />
             )}
           </div>
         </Card>
@@ -125,7 +125,7 @@ function CloudCard({
     );
   }
 
-  if (home.hostType !== 'local' || (!account && !answers)) return null;
+  if (home.hostType !== 'local' || !account) return null;
   return (
     <SettingsList title="Move to KRNL Cloud">
       <p className="mb-3 text-xs text-subtle-foreground">KRNL Cloud runs a workspace for you, with backups and billing in one place.</p>
@@ -134,19 +134,15 @@ function CloudCard({
           Moving this computer’s workspaces into KRNL Cloud is not open yet. You can create a workspace on KRNL Cloud
           and open it here beside this one, or move this home to your own server above.
         </p>
-        {account ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-base">Signed in as {account.email}</span>
-            <Button variant="secondary" size="sm" className="ml-auto" onClick={() => open('dashboard')}>
-              Open the dashboard
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => void signOut()}>
-              Sign out
-            </Button>
-          </div>
-        ) : (
-          <CloudSignIn registry={registry} env={env} onSignedIn={() => setLoads((n) => n + 1)} />
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-base">Signed in as {account.email}</span>
+          <Button variant="secondary" size="sm" className="ml-auto" onClick={() => open('dashboard')}>
+            Open the dashboard
+          </Button>
+          <Button variant="ghost" size="sm" onClick={() => void signOut()}>
+            Sign out
+          </Button>
+        </div>
       </Card>
     </SettingsList>
   );
