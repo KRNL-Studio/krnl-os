@@ -267,10 +267,13 @@ describe('signing in to KRNL Cloud', () => {
 
   test('the sign-in shows once the dashboard this device signed in to answers, and the account is not listed', async () => {
     native.cloudAccount = ACCOUNT;
-    render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} />);
+    render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} host="cloud" />);
     await settle();
     expect(byText('Sign in to KRNL Cloud', 'button')).toBeTruthy();
-    expect(native.calls.filter((c) => c.command === 'cloud_account').map((c) => c.args)).toEqual([{ list: false }]);
+    // Only this device's keychain is read: every account question leaves the listing out.
+    const accountCalls = native.calls.filter((c) => c.command === 'cloud_account').map((c) => c.args);
+    expect(accountCalls.length).toBeGreaterThan(0);
+    expect(accountCalls.every((a) => a.list === false)).toBe(true);
     expect(native.cloudListings).toBe(0);
     // Its health check, with no token: the same test a home gets.
     expect(dashboardChecks().map((c) => c.args)).toEqual([
@@ -282,7 +285,7 @@ describe('signing in to KRNL Cloud', () => {
     native.cloudSignIn = ACCOUNT;
     const added = vi.fn();
     const open = vi.fn();
-    render(<AddHomeDialog open onOpenChange={open} registry={registry} env={env} onAdded={added} />);
+    render(<AddHomeDialog open onOpenChange={open} registry={registry} env={env} onAdded={added} host="cloud" />);
     await settle();
     await click(byText('Sign in to KRNL Cloud', 'button'));
     expect(commands()).toContain('cloud_sign_in');
@@ -293,64 +296,51 @@ describe('signing in to KRNL Cloud', () => {
   });
 
   test('a sign-in that does not finish says so and adds nothing', async () => {
-    render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} />);
+    render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} host="cloud" />);
     await settle();
     await click(byText('Sign in to KRNL Cloud', 'button'));
     expect(byText('The sign-in was cancelled.', '[role="alert"]')).toBeTruthy();
     expect(registry.list()).toHaveLength(1);
   });
 
-  test('the first-run page offers the sign-in in the desktop app, and opens the Cloud home', async () => {
+  test('first run offers KRNL Cloud behind Connect to a server, and opens the Cloud home it signs in to', async () => {
     native.cloudSignIn = ACCOUNT;
-    const client = { close: async () => {} } as unknown as ConvexReactClient;
-    render(
-      <MemoryRouter>
-        <HomesContext.Provider value={{ registry, env, home: registry.active(), client }}>
-          <Welcome />
-        </HomesContext.Provider>
-      </MemoryRouter>,
-    );
+    welcome();
     await settle();
+    expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
+    await click(byText('Connect to a server', 'button'));
+    await click(document.getElementById('home-host'));
+    await click(byText('KRNL Cloud', '[role="option"]'));
+    expect(dashboardChecks().map((c) => c.args.endpoint)).toEqual([CLOUD_DASHBOARD]);
     await click(byText('Sign in to KRNL Cloud', 'button'));
     const opened = registry.active();
     expect(opened).toMatchObject({ hostType: 'cloud', cloudWorkspace: ALPHA });
     expect((history.state as Record<string, unknown>)[HISTORY_HOME]).toBe(opened.id);
   });
 
-  test('an app built before KRNL Cloud sign-in offers none of it', async () => {
+  test('an app built before KRNL Cloud sign-in offers none of it, and asks KRNL Cloud nothing', async () => {
     native.cloudCommands = false;
     expect(await cloudAccess(native).account()).toBe('unavailable');
-    render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} />);
+    render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} host="cloud" />);
     await settle();
     expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
+    expect(document.getElementById('home-host')).toBeNull();
+    expect(dashboardChecks()).toHaveLength(0);
     // The form to add a server by address is still there.
     expect(document.querySelector('#home-url')).toBeTruthy();
   });
 });
 
-describe('KRNL Cloud is offered only while its dashboard answers', () => {
-  test("signed out, the release build's dashboard is asked, and the sign-in shows when it answers", async () => {
+describe('KRNL Cloud is asked nothing until the person chooses it', () => {
+  test('first run, Settings here and the add dialog on a server send KRNL Cloud nothing', async () => {
     welcome();
     await settle();
-    expect(dashboardChecks().map((c) => c.args.endpoint)).toEqual([CLOUD_DASHBOARD]);
-    expect(byText('Sign in to KRNL Cloud', 'button')).toBeTruthy();
-  });
-
-  test('when it does not answer, first run, the add dialog and Settings here offer none of it', async () => {
-    native.health.set(CLOUD_DASHBOARD, DOWN);
-    welcome();
-    await settle();
-    expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
     expect(document.body.textContent).not.toMatch(/KRNL Cloud/);
-    // A server is still offered.
-    expect(byText('Connect to a server', 'button')).toBeTruthy();
-    await act(async () => root.unmount());
-
-    root = createRoot(host);
-    render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} />);
-    await settle();
+    await click(byText('Connect to a server', 'button'));
+    expect(byText('Add a remote home', 'h2')).toBeTruthy();
+    // KRNL Cloud is a host to choose, but not chosen: its dashboard is not asked, and no sign-in is offered.
+    expect(document.getElementById('home-host')).toBeTruthy();
     expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
-    expect(document.querySelector('#home-url')).toBeTruthy();
     await act(async () => root.unmount());
     document.body.innerHTML = '';
 
@@ -365,8 +355,74 @@ describe('KRNL Cloud is offered only while its dashboard answers', () => {
       </MemoryRouter>,
     );
     await settle();
-    expect(document.querySelector('[data-testid="cloud-move-card"]')).toBeNull();
     expect(document.body.textContent).toBe('');
+    expect(dashboardChecks()).toHaveLength(0);
+    expect(native.cloudListings).toBe(0);
+  });
+
+  test("choosing KRNL Cloud asks the release build's dashboard, and the sign-in shows when it answers", async () => {
+    render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} host="cloud" />);
+    await settle();
+    expect(dashboardChecks().map((c) => c.args.endpoint)).toEqual([CLOUD_DASHBOARD]);
+    expect(byText('Sign in to KRNL Cloud', 'button')).toBeTruthy();
+  });
+
+  test('when it does not answer, the dialog says so, offers no sign-in and adds nothing as KRNL Cloud', async () => {
+    native.health.set(CLOUD_DASHBOARD, DOWN);
+    render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} host="cloud" />);
+    await settle();
+    expect(document.querySelector('[data-testid="cloud-closed"]')?.textContent).toMatch(/does not answer right now/);
+    expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
+    // A server added by address here would be labelled KRNL Cloud: the form waits for VPS to be chosen.
+    expect(document.querySelector('#home-url')).toBeNull();
+    expect(byText('Add home', 'button')).toBeUndefined();
+  });
+
+  test('while KRNL Cloud is asked, the dialog says it is checking, and shows no form yet', async () => {
+    native.holdProbes = true;
+    render(<AddHomeDialog open onOpenChange={() => {}} registry={registry} env={env} host="cloud" />);
+    await settle();
+    expect(document.querySelector('[data-testid="cloud-checking"]')?.textContent).toBe(
+      'Checking that KRNL Cloud is open',
+    );
+    expect(document.querySelector('#home-url')).toBeNull();
+    native.holdProbes = false;
+    await act(async () => native.held.splice(0).forEach((go) => go()));
+    await settle();
+    expect(document.querySelector('[data-testid="cloud-checking"]')).toBeNull();
+    expect(byText('Sign in to KRNL Cloud', 'button')).toBeTruthy();
+  });
+
+  test('closing the dialog while the browser is out calls the sign-in off', async () => {
+    let finish: () => void = () => {};
+    const invoke = native.invoke.bind(native);
+    native.invoke = (async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'cloud_sign_in') {
+        native.calls.push({ command, args: args ?? {} });
+        await new Promise<void>((r) => (finish = r));
+        throw new Error('The sign-in was cancelled.');
+      }
+      if (command === 'cloud_sign_in_cancel') {
+        native.calls.push({ command, args: args ?? {} });
+        finish();
+        return undefined;
+      }
+      return invoke(command, args);
+    }) as unknown as typeof native.invoke;
+    let open = true;
+    const dialog = () => (
+      <AddHomeDialog open={open} onOpenChange={(o) => (open = o)} registry={registry} env={env} host="cloud" />
+    );
+    render(dialog());
+    await settle();
+    await click(byText('Sign in to KRNL Cloud', 'button'));
+    expect(commands()).toContain('cloud_sign_in');
+    expect(commands()).not.toContain('cloud_sign_in_cancel');
+    open = false;
+    render(dialog());
+    await settle();
+    expect(commands()).toContain('cloud_sign_in_cancel');
+    expect(registry.list()).toHaveLength(1);
   });
 
   test('a device signed in already still sees its account here and can sign out, with no sign-in offered', async () => {
@@ -382,13 +438,18 @@ describe('KRNL Cloud is offered only while its dashboard answers', () => {
     );
     await settle();
     expect(document.querySelector('[data-testid="cloud-move-card"]')?.textContent).toMatch(/alice@example\.com/);
-    await click(byText('Sign out', 'button'));
+    expect(document.querySelector('[data-testid="cloud-move-card"]')?.textContent).toMatch(/not open yet/);
+    expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
+    expect(dashboardChecks()).toHaveLength(0);
+    // Only the account this device keeps is shown: KRNL Cloud is not asked for its workspaces either.
+    expect(native.cloudListings).toBe(0);
+    await click(byText('Sign out of KRNL Cloud', 'button'));
     expect(commands()).toContain('cloud_sign_out');
   });
 
-  test('a home on KRNL Cloud that needs the sign-in offers it without waiting on the dashboard', async () => {
+  test('the sign-in itself asks KRNL Cloud nothing until it is pressed', async () => {
     native.health.set(CLOUD_DASHBOARD, DOWN);
-    render(<CloudSignIn registry={registry} env={env} forCloudHome />);
+    render(<CloudSignIn registry={registry} env={env} />);
     await settle();
     expect(byText('Sign in to KRNL Cloud', 'button')).toBeTruthy();
     expect(dashboardChecks()).toHaveLength(0);
@@ -397,7 +458,7 @@ describe('KRNL Cloud is offered only while its dashboard answers', () => {
     root = createRoot(host);
     const old = fakeNative();
     old.cloudCommands = false;
-    render(<CloudSignIn registry={registry} env={createHomeEnv(old)} forCloudHome />);
+    render(<CloudSignIn registry={registry} env={createHomeEnv(old)} />);
     await settle();
     expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
   });
@@ -429,8 +490,7 @@ describe('first run in the desktop app', () => {
     welcome();
     await settle();
     await click(byText('Connect to a server', 'button'));
-    expect(byText('Add remote home', 'h2')).toBeTruthy();
-    // KRNL Cloud answers, so it is a host to choose, but its sign-in is on the page behind, not here again.
+    expect(byText('Add a remote home', 'h2')).toBeTruthy();
     expect(document.getElementById('home-host')).toBeTruthy();
     expect(document.querySelector('[role="dialog"] [data-testid="cloud-sign-in"]')).toBeNull();
     await type(document.getElementById('home-name'), 'Work VPS');
@@ -495,7 +555,7 @@ describe('Settings', () => {
     expect(whereDeleted('cloud')).toMatch(/deletes it on KRNL Cloud/);
     expect(whereDeleted('cloud')).not.toMatch(/this computer/);
     expect(whereDeleted('vps')).toMatch(/on the server this home runs on/);
-    expect(whereDeleted('local')).toMatch(/from this computer only/);
+    expect(whereDeleted('local')).toMatch(/from this (Mac|computer) only/);
   });
 
   test('Manage billing shows only for a workspace with a billing portal', async () => {
@@ -508,12 +568,11 @@ describe('Settings', () => {
     expect(byText('Open the dashboard', 'button')).toBeTruthy();
   });
 
-  test("this computer's home says a move into KRNL Cloud is not open yet, and offers the sign-in", async () => {
+  test("this computer's home shows nothing of KRNL Cloud to a device not signed in to it", async () => {
     settings();
     await settle();
-    const card = document.querySelector('[data-testid="cloud-move-card"]')!;
-    expect(card.textContent).toMatch(/not open yet/);
-    expect(byText('Sign in to KRNL Cloud', 'button')).toBeTruthy();
+    expect(document.querySelector('[data-testid="cloud-move-card"]')).toBeNull();
+    expect(dashboardChecks()).toHaveLength(0);
   });
 
   test('an app without KRNL Cloud sign-in shows no KRNL Cloud section', async () => {
@@ -561,9 +620,12 @@ describe('every home in the workspace menu', () => {
     await settle();
     const groups = [...document.querySelectorAll<HTMLElement>('[data-home-workspaces]')];
     expect(groups.map((g) => g.dataset.homeWorkspaces)).toEqual(expect.arrayContaining([vps.id, cloud.id]));
-    const ops = byText(/^OpsVPS$/, '[role="menuitem"]');
-    expect(ops?.querySelector('[data-host="vps"]')).toBeTruthy();
-    expect(byText(/^AcmeCloud$/, '[role="menuitem"]')?.querySelector('[data-host="cloud"]')).toBeTruthy();
+    // Where they run is said once, over the rows: by the home's name ("Work VPS"), or by a badge beside a name
+    // that does not say it. No row repeats it.
+    const ops = byText(/^Ops$/, '[role="menuitem"]');
+    expect(byText(/^Acme$/, '[role="menuitem"]')).toBeTruthy();
+    expect(document.querySelectorAll('[role="menuitem"] [data-host]')).toHaveLength(0);
+    expect(groups.find((g) => g.dataset.homeWorkspaces === vps.id)?.querySelector('[data-host]')).toBeNull();
     // A home that cannot answer (another Cloud home with no workspaces here) is left out.
     await click(ops);
     expect(registry.active().id).toBe(vps.id);

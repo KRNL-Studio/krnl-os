@@ -23,6 +23,7 @@ const PUBLIC_FILES = [
   path.join(HUB, 'src/pages/Join.tsx'),
   ...filesUnder(path.join(HUB, 'src/pages/landing'), (name) => /\.(tsx?|css)$/.test(name)),
   path.join(HUB, 'src/pages/Legal.tsx'),
+  path.join(HUB, 'src/pages/NotPublished.tsx'),
   ...filesUnder(path.join(HUB, 'src/pages/legal'), (name) => name.endsWith('.md')),
   ...['robots.txt', 'sitemap.xml', 'site.webmanifest'].map((name) => path.join(HUB, 'public', name)),
 ];
@@ -71,10 +72,13 @@ describe('public copy', () => {
     expect(namesTheLicenceWhenItMentionsOne('Under the PolyForm Noncommercial License 1.0.0.')).toBe(true);
   });
 
-  test('the download page says who may use the app for free', () => {
-    const download = fs.readFileSync(path.join(HUB, 'src/pages/legal/download.md'), 'utf8');
-    expect(download).toContain(`${SOURCE_LICENCE} License 1.0.0`);
-    expect(download).toMatch(/noncommercial/i);
-    expect(download).toContain('team@krnl.studio');
-  });
+  test.each(['src/pages/legal/download.md', 'src/pages/NotPublished.tsx'])(
+    'the download page says who may use the app for free (%s, the page held until the legal pages are live)',
+    (file) => {
+      const download = fs.readFileSync(path.join(HUB, file), 'utf8');
+      expect(download).toContain(`${SOURCE_LICENCE} License 1.0.0`);
+      expect(download).toMatch(/noncommercial/i);
+      expect(download).toContain('team@krnl.studio');
+    },
+  );
 });

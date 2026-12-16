@@ -520,9 +520,11 @@ export const MapCanvas = forwardRef<MapHandle, Props>(function MapCanvas(props, 
   const n = tip?.n;
   return (
     <div ref={wrap} className="absolute inset-0 overflow-hidden bg-background">
-      <canvas ref={canvas} tabIndex={0} aria-label="Map of your history. Drag or use the arrow keys to pan, scroll, pinch or press plus and minus to zoom, click a branch to focus it. Press Tab for a list of the branches." className="block size-full cursor-grab touch-none outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring" />
+      {/* The map and its minimap are charts of the person's own history, drawn in the room colours (spec 2.5), so
+          the colour budget leaves the two canvases out (data-chart). */}
+      <canvas ref={canvas} data-chart tabIndex={0} aria-label="Map of your history. Drag or use the arrow keys to pan, scroll, pinch or press plus and minus to zoom, click a branch to focus it. Press Tab for a list of the branches." className="block size-full cursor-grab touch-none outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring" />
       <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-lg bg-popover p-1 shadow-float max-sm:hidden">
-        <canvas ref={mini} aria-hidden className="pointer-events-auto block h-26 w-35 cursor-crosshair" />
+        <canvas ref={mini} data-chart aria-hidden className="pointer-events-auto block h-26 w-35 cursor-crosshair" />
       </div>
       {tip && n && (
         <div className="pointer-events-none absolute z-20 max-w-xs rounded-md bg-popover px-2 py-1 text-xs shadow-float" style={{ left: Math.min(tip.x + 14, (wrap.current?.clientWidth ?? 600) - 280), top: tip.y + 16 }}>

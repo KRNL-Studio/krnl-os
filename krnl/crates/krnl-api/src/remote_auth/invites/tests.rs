@@ -82,6 +82,15 @@ impl Core {
         app.begin_shutdown();
         let left = app.finish_shutdown(tokio::time::Instant::now() + Duration::from_secs(10)).await;
         assert!(left.is_empty(), "{left:?}");
+        // The server returns once each connection's task has said it is done, and that task lets go of
+        // its handle on the core only after. Wait for the last one to go, as krnl-serve does before it
+        // opens the database again, or the restart finds it still open.
+        let released = async {
+            while Arc::strong_count(&app) > 1 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), released).await.expect("the stopped core is still held");
         drop(app);
     }
 
@@ -120,6 +129,18 @@ impl Core {
 
 fn local() -> Identity {
     Identity { token_identifier: "local|spare".into(), name: String::new(), email: String::new() }
+}
+
+/// The UI asks for the admin routes only where `/api/config` says the core has invites: a token core does,
+/// signed in or not (agent_keys_tests.rs pins that a local core's answer has no such field).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_core_says_it_has_invites_in_its_public_config() {
+    let dir = new_dir("config");
+    let core = Core::start(&dir.0, &tokens(), Some(ADMIN)).await;
+    let (status, body) = core.call("GET", "/api/config", None, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["invites"], true);
+    core.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -425,7 +446,7 @@ async fn the_invite_page_says_what_to_do_and_holds_no_script() {
     let res = crate::storage_s3::read_whole(res, 1024 * 1024).await.unwrap();
     let page = String::from_utf8(res.body).unwrap();
     assert_eq!(res.status, 200);
-    assert!(page.contains("Add remote home") && !page.contains("<script"), "{page}");
+    assert!(page.contains("Add a remote home") && !page.contains("<script"), "{page}");
     core.stop().await;
 }
 

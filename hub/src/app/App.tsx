@@ -19,11 +19,13 @@ import { Landing } from '@/pages/Landing';
 import { useVisualViewport } from '@/hooks/use-visual-viewport';
 import { useInputModality } from '@/hooks/use-input-modality';
 import { legalShown } from '@/lib/legal';
-import { LEGAL_LIVE, LEGAL_PAGES, needsTerms } from '../../shared/legal';
+import { useLocality } from '@/shell/locality';
+import { HELD_PAGES, LEGAL_LIVE, LEGAL_PAGES, needsTerms } from '../../shared/legal';
 
 const Welcome = lazy(() => import('@/pages/Welcome').then((m) => ({ default: m.Welcome })));
 const AccountClosing = lazy(() => import('@/pages/AccountClosing').then((m) => ({ default: m.AccountClosing })));
 const LegalPage = lazy(() => import('@/pages/Legal').then((m) => ({ default: m.LegalPage })));
+const NotPublished = lazy(() => import('@/pages/NotPublished').then((m) => ({ default: m.NotPublished })));
 const TermsGate = lazy(() => import('@/pages/TermsGate').then((m) => ({ default: m.TermsGate })));
 const Join = lazy(() => import('@/pages/Join').then((m) => ({ default: m.Join })));
 const Shell = lazy(() => import('@/shell/Shell').then((m) => ({ default: m.Shell })));
@@ -61,7 +63,18 @@ const legalRoutes = legalShown
         }
       />
     ))
-  : null;
+  : // While they are off, a link to the download page or a guide reaches a page that says so, not a dead end.
+    HELD_PAGES.map((slug) => (
+      <Route
+        key={slug}
+        path={`/${slug}`}
+        element={
+          <Suspense fallback={<Loading />}>
+            <NotPublished slug={slug} />
+          </Suspense>
+        }
+      />
+    ));
 
 /** Start the shell and the page this URL opens while the user row is ensured. */
 function warmRoutes() {
@@ -126,6 +139,8 @@ function SignedIn() {
   const [ready, setReady] = useState(hasSession);
   const backend = useConvex();
   const me = useQuery(api.users.me);
+  // The Terms are the hosted service's. The desktop app's own core is no service and has no account to bind.
+  const local = useLocality() === 'local';
   useEffect(() => {
     prefetchData(backend, window.location.pathname);
     markSession(true);
@@ -152,8 +167,8 @@ function SignedIn() {
         <AccountClosing at={me.deletion.at} />
       </Suspense>
     );
-  // The Terms come first, but the pages they link to stay readable (KOB-16).
-  if (me && needsTerms(LEGAL_LIVE, me.terms) && !LEGAL_PAGES.some((p) => matchPath(`/${p.slug}`, pathname)))
+  // The Terms come first on a hosted or remote home, but the pages they link to stay readable (KOB-16).
+  if (me && !local && needsTerms(LEGAL_LIVE, me.terms) && !LEGAL_PAGES.some((p) => matchPath(`/${p.slug}`, pathname)))
     return (
       <Suspense fallback={<Loading />}>
         <TermsGate again={!!me.terms} />

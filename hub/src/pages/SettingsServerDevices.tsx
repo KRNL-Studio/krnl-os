@@ -21,15 +21,19 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { OptionSelect } from '@/components/OptionSelect';
 import { confirmAction } from '@/lib/confirm';
 import { activeHomeClient, activeHomeOrigin, fetchOn } from '@/homes/active';
+import { useHomesContext } from '@/homes/context';
+import type { WorkspaceHome } from '@/homes/types';
+import { useLocality } from '@/shell/locality';
 import { inviteLink } from '@/homes/invite';
 import { HOME_BEARER } from '@/homes/transport';
 import { SettingsList } from '@/pages/SettingsSection';
 
 /*
  * Settings, Devices, on a self-hosted server in token mode (krnl-api remote_auth/invites.rs): the devices signed in
- * with an invite, to revoke one by one, the invites not yet used, and a new invite. Only that server's admin gets
- * an answer from these routes. Anywhere else (this computer's own core, KRNL Cloud, an older server, someone who
- * is not its admin) the first request is refused and nothing here is shown.
+ * with an invite, to revoke one by one, the invites not yet used, and a new invite. Only a token server has these
+ * routes, so they are asked for only there (`hasInvites`): this computer's own core, KRNL Cloud, a WorkOS core and
+ * the legacy backend have none, and would answer 404. On a token server, only its admin gets an answer; for anyone
+ * else the first request is refused and nothing here is shown.
  */
 
 type User = { id: string; name: string; email: string; admin: boolean };
@@ -80,20 +84,39 @@ const said = (body: Record<string, unknown> | undefined, fallback: string) =>
 const who = (u: User) => (u.email && u.email !== u.name ? `${u.name} (${u.email})` : u.name);
 const ago = (ms: number) => formatDistanceToNowStrict(ms, { addSuffix: true });
 
+/**
+ * Whether the open home is a server with invites, before any admin route is asked for. A remote home in the desktop
+ * window says so itself: a server added with a token or an invite, whatever host it was labelled with (a real KRNL
+ * Cloud workspace signs in through KRNL Cloud, never with a token). This computer's own core never has them. A page
+ * served by a core itself asks it: a token core says `invites` in its public `/api/config` (krnl-api lib.rs).
+ */
+async function hasInvites(home: WorkspaceHome | undefined, local: boolean): Promise<boolean> {
+  if (local) return false;
+  const client = activeHomeClient();
+  if (client?.transport.remote) return home?.authMode === 'token';
+  const res = await fetchOn(client, '/api/config');
+  if (!res.ok) return false;
+  const config = (await res.json().catch(() => null)) as { invites?: unknown } | null;
+  return config?.invites === true;
+}
+
 export function SettingsServerDevices() {
   const call = useAdminFetch();
+  const home = useHomesContext()?.home;
+  const local = useLocality() === 'local';
   const [state, setState] = useState<{ devices: Device[]; invites: Invite[] } | null>(null);
   const [inviting, setInviting] = useState(false);
 
   const load = useCallback(async () => {
     try {
+      if (!(await hasInvites(home, local))) return setState(null);
       const [devices, invites] = await Promise.all([call('/api/admin/devices'), call('/api/admin/invites')]);
       if (!devices.ok || !invites.ok) return setState(null);
       setState({ devices: devices.body.devices as Device[], invites: invites.body.invites as Invite[] });
     } catch {
       setState(null);
     }
-  }, [call]);
+  }, [call, home, local]);
   useEffect(() => {
     void load();
   }, [load]);
@@ -268,8 +291,9 @@ function InviteForm({
         <DialogHeader>
           <DialogTitle>Invite ready</DialogTitle>
           <DialogDescription>
-            Send this link to {made.user.name}. In the KRNL OS desktop app they choose Add remote home and paste it. It
-            works once and runs out {ago(made.expiresAt)}. It is shown only now.
+            Send this link to {made.user.name}. In the KRNL OS desktop app they choose Connect to a server, or Add a
+            remote home in the workspace menu, and paste it. It works once and runs out {ago(made.expiresAt)}. It is
+            shown only now.
           </DialogDescription>
         </DialogHeader>
         <div className="my-5 flex gap-2">
