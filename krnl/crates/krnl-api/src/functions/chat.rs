@@ -24,14 +24,15 @@ use super::args::{args, id_arg, optional};
 use super::attached_files::{attach_to_message, check_files, drop_message_files, FileArg};
 use super::folders::folders_settled;
 use super::js::{js_len, js_number, js_trim, truthy};
-use super::notify::{notify, Notice};
+use super::notify::{acting_run, notify, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
 use super::purge::{purge, Options, Root, RootKind};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    access, assert_can_at, decider_for, device_for, folders_of, in_workspace, is_admin, lets, perms_at, perms_for,
-    require_member, seen_member, sees_own, unique, viewer_for, widens, Decision, Feature, Folders, Level, Perms, Place,
+    access, assert_can_at, decider_for, device_for, directory_of, folders_of, in_workspace, is_admin, lets, perms_at,
+    perms_for, require_member, seen_member, sees_own, unique, viewer_for, widens, Decision, Feature, Folders, Level,
+    Perms, Place,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -281,6 +282,7 @@ fn session_handle<'b>(body: &'b str, id: &str) -> Option<&'b str> {
 
 fn mentions_in(ctx: &Ctx, w: &Write, me: &Doc, channel: &Doc, body: &str) -> AppResult<Found> {
     let folders = folders_of(ctx, w, str_of(me, "workspaceId"))?;
+    let directory = directory_of(ctx, w, me)?;
     let mut out = Found::default();
     for raw in mention_ids(body) {
         if !is_id_of(&raw, Table::Members) {
@@ -289,6 +291,12 @@ fn mentions_in(ctx: &Ctx, w: &Write, me: &Doc, channel: &Doc, body: &str) -> App
         let Some(m) = w.get(Table::Members, &raw)? else { continue };
         if str_of(&m, "workspaceId") != str_of(me, "workspaceId") || truthy(m.get("removed")) {
             continue;
+        }
+        // Someone hidden from a guest stays an id in the text, named to no one.
+        if let Some(directory) = &directory {
+            if !directory.sees(ctx, w, &m)? {
+                continue;
+            }
         }
         out.mentions.push(str_of(&m, "_id").to_owned());
         out.names.insert(str_of(&m, "_id").to_owned(), str_of(&m, "name").to_owned());
@@ -332,6 +340,7 @@ fn where_of(r: &Read, channel: &Doc) -> AppResult<String> {
 // TS: messages.ts:196
 #[allow(clippy::too_many_arguments, reason = "keeps tellMentioned's arguments and call order")]
 fn tell_mentioned(
+    ctx: &Ctx,
     w: &Write,
     by: &Doc,
     message: &Doc,
@@ -366,6 +375,7 @@ fn tell_mentioned(
                 channel_id: Some(str_of(message, "channelId").to_owned()),
                 session_id: session.cloned(),
                 actor_session_id: message.get("sessionId").and_then(Value::as_str).map(str::to_owned),
+                actor_run_id: acting_run(ctx, w, by)?,
                 ..Notice::default()
             },
         )?;
@@ -636,7 +646,7 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
     let preview = plain(body, &found.names);
     let where_ = where_of(w, channel)?;
     let mut told = HashSet::from([me_id.to_owned()]);
-    tell_mentioned(w, me, &message, &found.hear, &where_, &preview, &mut told, &found.sessions)?;
+    tell_mentioned(ctx, w, me, &message, &found.hear, &where_, &preview, &mut told, &found.sessions)?;
     let mut nobody_told = false;
     if a.needs_reply == Some(true) && told.len() == 1 {
         let asked = askees(ctx, w, me, channel, &voices, a.run_id.as_deref())?;
@@ -654,6 +664,7 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
                     preview: Some(preview.clone()),
                     message_id: Some(id.clone()),
                     channel_id: Some(channel_id.to_owned()),
+                    actor_run_id: acting_run(ctx, w, me)?,
                     ..Notice::default()
                 },
             )?;
@@ -681,6 +692,7 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
                 preview: Some(preview.clone()),
                 message_id: Some(id.clone()),
                 channel_id: Some(channel_id.to_owned()),
+                actor_run_id: acting_run(ctx, w, me)?,
                 ..Notice::default()
             },
         )?;
@@ -800,6 +812,7 @@ pub(crate) fn edit_message(ctx: &Ctx, w: &Write, me: &Doc, m: &Doc, channel: &Do
     message.insert("body".into(), json!(clean));
     message.insert("mentions".into(), json!(found.mentions));
     tell_mentioned(
+        ctx,
         w,
         me,
         &message,
@@ -910,6 +923,7 @@ pub(crate) fn share_mention_for(
             );
         }
         tell_mentioned(
+            ctx,
             w,
             &author,
             m,

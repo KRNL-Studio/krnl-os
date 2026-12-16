@@ -4,6 +4,7 @@
 import postgres from 'postgres';
 import { createHash, createHmac } from 'node:crypto';
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { ddl } from './engine/sql';
 import { dropSchema } from './testing';
 
@@ -663,7 +664,15 @@ test('GitHub setup uses the cookie from RPC and refuses it after sign-out or acc
   for (const [key, value] of Object.entries(settings)) vi.stubEnv(key, value);
   let revoked = false;
   let githubCalls = 0;
-  const fakeAccessToken = 'eyJhbGciOiJub25lIn0.' + Buffer.from(JSON.stringify({ sid: 'dev' })).toString('base64url') + '.';
+  // Sign-out ends the WorkOS session only for a token WorkOS signed, so the fake WorkOS signs one and serves its key.
+  const workos = await generateKeyPair('RS256', { extractable: true });
+  const jwk = { ...(await exportJWK(workos.publicKey)), kid: 'workos-github', alg: 'RS256', use: 'sig' };
+  const fakeAccessToken = await new SignJWT({ sid: 'dev' })
+    .setProtectedHeader({ alg: 'RS256', kid: 'workos-github' })
+    .setIssuer('https://api.workos.com/user_management/client_test')
+    .setSubject('githubowner')
+    .setExpirationTime('5m')
+    .sign(workos.privateKey);
   vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     if (url.pathname === '/user_management/authenticate') {
@@ -671,6 +680,7 @@ test('GitHub setup uses the cookie from RPC and refuses it after sign-out or acc
       const { email } = JSON.parse(init.body);
       return Response.json({ user: { id: email.split('@')[0], email }, access_token: fakeAccessToken, refresh_token: 'refresh-test' });
     }
+    if (url.pathname === '/sso/jwks/client_test') return Response.json({ keys: [jwk] });
     if (url.pathname === '/user_management/sessions/revoke') {
       revoked = true;
       return Response.json({});
