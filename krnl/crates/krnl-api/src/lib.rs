@@ -620,7 +620,7 @@ async fn rpc(
         let calls = rpc::calls_of(body).len().max(1);
         let ip = pair::client_address(peer.as_ref().map(|p| p.0 .0));
         let caller = rpc_limit::rpc_caller(who, ip.as_deref());
-        let wait = app.rpc_limit.take(&caller, calls as u64, functions::now_ms(), app.rpc_limit.limit()).err()?;
+        let wait = app.rpc_limit.take(&caller, calls as u64, app.rpc_limit.now(), app.rpc_limit.limit()).err()?;
         let refused = json!({ "status": "error", "errorMessage": rpc_limit::TOO_MANY, "code": "rate_limited" });
         let mut answer = json_answer(StatusCode::TOO_MANY_REQUESTS, json!({ "results": vec![refused; calls] }));
         answer.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
@@ -1521,6 +1521,10 @@ mod tests {
     async fn rpc_limits_each_caller_before_running_anything() {
         let served = served("rpc-limit").await;
         served.app.rpc_limit.ceiling.set(2).unwrap();
+        // The limit counts in one-minute windows of the wall clock: pinned to the middle of one, the three
+        // requests cannot fall in two minutes and the third be let through.
+        let minute = (functions::now_ms() / 60_000.0).floor() * 60_000.0;
+        served.app.rpc_limit.pinned_now.set(minute + 30_000.0).unwrap();
         assert_eq!(status_of(&served, "/api/rpc", &[]).await, 200);
         assert_eq!(status_of(&served, "/api/rpc", &[]).await, 200);
         let (status, body) = send(&served, "POST", "/api/rpc", &[]).await;

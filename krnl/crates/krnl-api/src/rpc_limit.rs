@@ -20,6 +20,9 @@ pub(crate) const TOO_MANY: &str = "Too many requests. Wait a moment and try agai
 pub(crate) struct RpcLimit {
     callers: Mutex<Callers>,
     pub(crate) ceiling: std::sync::OnceLock<u64>,
+    /// A moment a test pins the limit's clock to, so a count cannot run into the next minute part way.
+    #[cfg(test)]
+    pub(crate) pinned_now: std::sync::OnceLock<f64>,
 }
 
 /// Each caller's window start and count, and when callers were last forgotten.
@@ -52,6 +55,17 @@ impl RpcLimit {
             let set = std::env::var("ATLAS_RPC_LIMIT").ok().and_then(|v| v.trim().parse::<f64>().ok());
             set.filter(|n| n.is_finite() && *n != 0.0).map_or(RPC_CALLS_PER_MINUTE, |n| n as u64)
         })
+    }
+
+    /// The clock the limit counts by: `Date.now()`, or in a test the moment it pinned.
+    pub(crate) fn now(&self) -> f64 {
+        #[cfg(test)]
+        {
+            if let Some(at) = self.pinned_now.get() {
+                return *at;
+            }
+        }
+        crate::functions::now_ms()
     }
 
     /// Count `calls` against the caller's window. `Err` holds the seconds to wait.
