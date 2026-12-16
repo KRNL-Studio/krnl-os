@@ -89,7 +89,14 @@ test.each([
 
 test('an imported phone column keeps the value as it was written', () => {
   const csv = readCsv('Name,Phone,Budget\nAda,+44 20 7946 0958,1200.50\n');
-  const properties = csv.headers.map((name, i) => inferredProperty(name, csv.records.map((r) => r[i]), `p${i}`, i === 0));
+  const properties = csv.headers.map((name, i) =>
+    inferredProperty(
+      name,
+      csv.records.map((r) => r[i]),
+      `p${i}`,
+      i === 0,
+    ),
+  );
   expect(properties.map((p) => p.type)).toEqual(['title', 'phone', 'number']);
   expect(csvValues(csv.records[0], properties)).toEqual({ p0: 'Ada', p1: '+44 20 7946 0958', p2: 1200.5 });
 });
@@ -103,7 +110,11 @@ test('a column named for phone numbers keeps plain digits as text', () => {
 
 test('a phone cell is stored without the spaces round it', () => {
   const csv = readCsv('Name, Phone\nAda, +44 20 7946 0958\n');
-  const phone = inferredProperty(csv.headers[1], csv.records.map((r) => r[1]), 'p1');
+  const phone = inferredProperty(
+    csv.headers[1],
+    csv.records.map((r) => r[1]),
+    'p1',
+  );
   expect(phone.type).toBe('phone');
   expect(csvValues(csv.records[0], [null, phone])).toEqual({ p1: '+44 20 7946 0958' });
 });

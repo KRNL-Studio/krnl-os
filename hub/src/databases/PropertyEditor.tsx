@@ -2,7 +2,18 @@ import { FormulaEditor } from './FormulaEditor';
 import { useEffect, useId, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
-import { AlertCircle, ArrowLeft, ChevronRight, GripVertical, Pencil, Plus, Search, Trash2, Type, X } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  ChevronRight,
+  GripVertical,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  Type,
+  X,
+} from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
