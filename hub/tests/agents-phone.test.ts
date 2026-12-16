@@ -20,6 +20,7 @@ const question = (id: string, preview: string, older = false) => ({
 const WAITING = [question('n1', '@Verify Owner Which venue do you want for the launch party?')];
 
 // A phone, one agent, and one question it put to the viewer in the Launch project.
+const viewer = vi.hoisted(() => ({ role: 'owner', agents: 'edit' }));
 const answers: Record<string, unknown> = {
   'members:list': [
     { member: { _id: 'me', name: 'Verify Owner', kind: 'human' } },
@@ -42,8 +43,8 @@ vi.mock('../src/shell/workspace', async (real) => ({
   useWorkspace: () => ({
     workspace: { _id: 'w' },
     projects: [{ project: { _id: 'p1', name: 'Launch' } }],
-    me: { _id: 'me', role: 'owner' },
-    perms: { agents: 'edit' },
+    me: { _id: 'me', role: viewer.role },
+    perms: { agents: viewer.agents },
   }),
 }));
 
@@ -59,6 +60,8 @@ afterAll(() => vi.useRealTimers());
 afterEach(() => {
   act(() => root?.unmount());
   document.body.innerHTML = '';
+  viewer.role = 'owner';
+  viewer.agents = 'edit';
   answers['inbox:list'] = WAITING;
 });
 
@@ -76,6 +79,21 @@ test('on a phone the header is one named icon and a "⋯", not four bare icons',
   const controls = [...header.querySelectorAll('button, a')];
   expect(controls.map((c) => c.getAttribute('aria-label'))).toEqual(['New agent', 'More actions']);
   for (const c of controls) expect(c.getAttribute('aria-label')).toBeTruthy();
+});
+
+test('without edit or admin access the phone header offers History alone', () => {
+  viewer.role = 'member';
+  viewer.agents = 'view';
+  const header = page().querySelector('[data-header-actions]')!;
+  expect(header.querySelector('button')).toBeNull();
+  expect(header.querySelector('a')?.textContent).toBe('History');
+});
+
+test('a view-only admin can still open the phone menu to connect a device', () => {
+  viewer.role = 'admin';
+  viewer.agents = 'view';
+  const header = page().querySelector('[data-header-actions]')!;
+  expect([...header.querySelectorAll('button')].map((button) => button.getAttribute('aria-label'))).toEqual(['More actions']);
 });
 
 test('a waiting question leads with what was asked, with who asked and where on the second line', () => {

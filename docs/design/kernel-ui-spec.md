@@ -474,8 +474,10 @@ description paragraph. A section with no items does not render (no "None yet" li
 
 **A page header shows at most four controls**. Filter comes first, then Display, the view SegmentedControl
 and one creation action. Record pages may add a "⋯" menu. On a phone a list page may use the last of its
-four places for a "⋯" menu. Agents keeps "New agent" and lists the other available actions in that menu.
-Connections keeps "Connect a client" and puts "Copy server URL" in the menu. Search is not a box on list pages.
+four places for a "⋯" menu. People with edit access to Agents get "New agent" in its header
+and "Start a run" in that menu. Only admins get "Connect a device". The menu also lists History. If
+History is the only action, show it directly. Connections keeps "Connect a client" and puts "Copy server
+URL" in the menu. Both phone menus have rows at least 44 px tall. Search is not a box on list pages.
 - **Filter** (28 px ghost, `ListFilter`, label "Filter" from 1024 px up): a Popover (not a Menu) holding the
   existing cmdk `Command`: a search field over the field list (Assignee, Folder, Status, Priority, Label,
   Pinned, Stale). Enter or click on a field opens its value page in the same popover; Backspace on an empty
@@ -717,13 +719,16 @@ with a "+" on hover (always on touch). From top:
    the header's foot. Apps lists the project's App Pages and shows only where the backend has them (the core, not
    the legacy hosted backend), to whoever can read the project's knowledge (decision 16). The tabs show on those
    pages only (any chat channel counts as Chat); an issue, a doc, an open App Page or settings keep the trail
-   alone. Crumbs that repeat a tab's name stay available to screen readers. From 768 px only the project's
-   crumb comes before the tabs, so they stay in place on every tab page. A channel's switcher follows the
-   tabs after a slash. Below 768 px the same tabs sit under the header in a 44 px row (`PhoneProjectTabs`).
+   alone. At every width a crumb that repeats a tab name is plain text for screen readers only. The tab
+   provides the link. From 768 px only the project's crumb shows before the tabs, so they stay in place
+   on every tab page. A channel's switcher follows the tabs after a slash. Below 768 px the same tabs sit
+   under the header in a 44 px row (`PhoneProjectTabs`).
    The row scrolls sideways and fades at the edge that has more tabs. The header holds the sidebar button
-   and the project's name. A channel's switcher follows the name after a slash. The row hides
-   while a field has focus and the keyboard shortens the visual viewport. It returns when the keyboard closes,
-   even if the field keeps focus. Zoom alone leaves the tabs in place. Folders, Product docs,
+   and the project's name. A channel's switcher follows the name after a slash. While a field has focus,
+   hide the row if the keyboard shortens the visual viewport below 80% of the layout height before focus.
+   Multiply the visual height by the zoom scale first. This works when both viewports shrink together and
+   keeps the tabs visible on zoom alone. Reset the baseline on rotation. The row returns when the keyboard
+   closes, even if the field keeps focus. Folders, Product docs,
    Releases, Dev mode, Changelog, Rules and Archive are not tabs. Set-up tools live in project settings > Tools,
    the project "⋯" menu and the command menu. Dropping a doc on a project row moves it out of its folder
    (`onDropRef`).
@@ -1038,11 +1043,13 @@ Beat: `21-database-table-*`, `69-database-properties-menu-*`.
 **Agents**. Remove: "Start a run is unavailable" banner, the paragraphs, the MCP block (Connections has it), the
 Devices section (Settings has it). Restructure: sections Waiting on you (gutter dot rows; Answer on the current
 row), Running (two-line: agent glyph, agent, issue, step, elapsed mono), Queue, Recent; each only with items.
-On a phone a waiting row gives the question up to two lines above the sender and place. Keep package names
-such as `@types/react` when removing the names addressed. After a quiet week a question leaves the waiting
-count. Show the number of older questions under Waiting on you, even if none still wait. The link opens
-"Older than a week" in the Inbox. With no agents, runs or questions show "No devices connected" and
-"Connect a device". Target: `list`. Beat: `22-agents-*`,
+On a phone a waiting row gives the question up to two lines above the sender and place. Remove only whole
+known names at the start. Keep uncertain handles and package names such as `@types/react`. After a quiet
+week a question leaves the waiting count. Show the number of older questions under Waiting on you, even
+if none still wait. The link opens "Older than a week" in the Inbox on each visit, including Back. A
+person can collapse it during that visit. Ticking or expanding a group here leaves current questions
+from the same source alone. With no agents, runs or questions show "No devices connected" and offer
+"Connect a device" to admins only. Target: `list`. Beat: `22-agents-*`,
 `04-empty-agents-*`, `44-settings-agents-*`.
 
 **Dev mode**. Reachable from project settings > Tools and the command menu once set up. `read` width; sites as
@@ -1113,7 +1120,8 @@ email input + primary. Join: "Join with a code", one mono InputOTP with 6 slots,
 **Connect MCP and Connections**. Remove: marketing footer; leaving the shell. Restructure: Connections
 (`/connections`, `McpConnectionsPage` in `agents/ConnectMcp.tsx`) renders inside the shell at `list` width:
 ListRows (client name, scopes text-3, last used, Revoke in the row menu), Empty "No connections yet" + "Connect
-a client". The MCP review (`/connect/mcp`, `ConnectMcp`) and `/connect/devmode` (`devmode/ConnectDevmode.tsx`)
+a client". If copying the server URL fails, show the address in a read-only field and explain how to
+copy it by hand. The MCP review (`/connect/mcp`, `ConnectMcp`) and `/connect/devmode` (`devmode/ConnectDevmode.tsx`)
 keep the first-run frame with a 400 px card: client name, what it may do as three compact rows, primary
 Allow, ghost Deny. Beat: `47-connections-*`.
 
