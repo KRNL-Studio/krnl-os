@@ -655,6 +655,21 @@ struct RestoreArgs {
     base_version: Option<f64>,
 }
 
+/// A revision with a table too wide to lay out as a page (DECISIONS.md, 16 Dec 2026) cannot be restored
+/// as it is, and it cannot be edited to make it narrower either. Nothing is written.
+pub(crate) fn wide_revision_refusal(title: &str, error: AppError) -> AppError {
+    if !krnl_docs::document::is_table_too_wide(&error) {
+        return error;
+    }
+    AppError::app(
+        "bad_request",
+        format!(
+            "This revision of \"{title}\" has a table wider than 1,000 columns, so it cannot be restored as it is. \
+             Copy what you need from it into the page instead"
+        ),
+    )
+}
+
 // TS: hub/convex/docs.ts:373 restore
 fn restore(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     let a: RestoreArgs = args(a)?;
@@ -677,7 +692,10 @@ fn restore(ctx: &ActionCtx, a: Value) -> AppResult<Value> {
     if let Some(base) = a.base_version {
         change["baseVersion"] = js_number(base);
     }
-    super::docs_node::write_document(ctx, change)
+    super::docs_node::write_document(ctx, change).map_err(|error| {
+        let title = ctx.query(|_, r| Ok(r.get(Table::Docs, &a.doc_id)?.map(|d| str_of(&d, "title").to_owned())));
+        wide_revision_refusal(&title.ok().flatten().unwrap_or_default(), error)
+    })
 }
 
 #[cfg(test)]

@@ -430,8 +430,9 @@ fn locate_block(value: &Value, position: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// The core's own limit, after today's checks have passed (so every refusal they make comes first, as
-/// today's): no table row wider than `MAX_TABLE_COLUMNS` grid columns, spans counted. The editor lays a
+/// The core's own limit, after today's checks of each block (so every refusal they make comes first, as
+/// today's) and before the page is laid out: no table row wider than `MAX_TABLE_COLUMNS` grid columns,
+/// spans counted. The editor lays a
 /// table out on a grid as wide as its widest row, so a few wide spans could otherwise ask for gigabytes.
 fn table_widths(blocks: &Value) -> AppResult<()> {
     for block in blocks.as_array().into_iter().flatten() {

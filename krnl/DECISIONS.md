@@ -40,11 +40,14 @@ hold such a table. What the core does with one now:
   `atlas-block` fences of a Markdown-only page, before it restores the first one. So an archive is never
   left part restored for this reason. The kit says "... so nothing was restored ...".
 - A workspace import (`workspace_import`) names the page and imports nothing: it already runs in one write.
-- Restoring an old revision of a page (`doc_restore`) says "This revision has a table wider than 1,000
-  columns, so it cannot be restored as it is. Copy what you need from it into the page instead".
+- Restoring an old revision of a page, from the page's history (`docs:restore`) or as an agent
+  (`doc_restore`), says "This revision of \"<title>\" has a table wider than 1,000 columns, so it cannot be
+  restored as it is. Copy what you need from it into the page instead".
 - Writing such a table as blocks gets "A table is wider than 1,000 columns, spans counted. Split it into
-  narrower tables". Today's own checks run first and keep their messages, so a single span past 1,000 still
-  gets "Invalid table cell span", as today's backend says.
+  narrower tables". Today's checks of each block run first and keep their messages, so a single span past
+  1,000 still gets "Invalid table cell span", as today's backend says. Today's later checks of the whole
+  page do not: a page with such a table and also a block the schema refuses gets the width message, where
+  today's backend names the block. Both refuse it.
 
 The page itself still opens and edits in the core. Today's backend restores such pages. The kit is served
 by whichever backend serves the hub, so a hub built from this tree refuses such an archive even against

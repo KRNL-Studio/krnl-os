@@ -386,6 +386,24 @@ fn the_first_tracked_edit_of_a_legacy_page_keeps_its_prior_content() {
 }
 
 #[test]
+fn a_revision_too_wide_to_lay_out_says_what_to_do_and_writes_nothing() {
+    let (w, id) = world("docs-restore-wide");
+    let before = read(&w, &id);
+    let cells: Vec<Value> =
+        (0..2).map(|_| json!({ "type": "tableCell", "content": [], "props": { "colspan": 600 } })).collect();
+    let blocks = json!([{ "id": "t", "type": "table",
+        "content": { "type": "tableContent", "rows": [{ "cells": ["first"] }, { "cells": cells }] } }]);
+    w.put(Table::DocRevisions, json!({ "docId": id, "workspaceId": w.ws, "revision": 90, "blocks": blocks, "createdBy": w.me, "createdAt": now_ms() }));
+    assert_error(
+        w.call(&w.owner, "docs:restore", json!({ "docId": id, "revision": 90, "expectedRevision": before["revision"], "baseVersion": before["baseVersion"] })),
+        "bad_request",
+        "This revision of \"Editing regression\" has a table wider than 1,000 columns, so it cannot be restored as it \
+         is. Copy what you need from it into the page instead",
+    );
+    assert_eq!(read(&w, &id), before);
+}
+
+#[test]
 fn restore_records_its_kind_and_protects_its_source_from_session_joining() {
     let (w, id) = world("docs-restore-source");
     let source = read(&w, &id);

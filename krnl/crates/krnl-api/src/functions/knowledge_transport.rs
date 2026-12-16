@@ -496,15 +496,6 @@ fn export_markdown(blocks: &Value) -> AppResult<String> {
     }
 }
 
-/// A revision too wide to lay out as a page cannot be restored as it is, and cannot be edited either.
-fn historic_refusal(historic: bool, error: AppError) -> AppError {
-    if !historic || !is_table_too_wide(&error) {
-        return error;
-    }
-    bad("This revision has a table wider than 1,000 columns, so it cannot be restored as it is. Copy what you \
-         need from it into the page instead")
-}
-
 // TS: hub/convex/knowledgeTransport.ts:368-392 knowledge_export.
 fn export_call(ctx: &ActionCtx, req: &Request, c: &Context) -> AppResult<Value> {
     let auth = caller(req, &c.me);
@@ -664,9 +655,13 @@ fn write_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResul
             content["markdown"] = json!(without_title_heading(markdown, title));
         }
     }
-    let historic = c.historic.is_some();
+    // Restoring a revision too wide to lay out says what to do instead (docs.rs `wide_revision_refusal`).
+    let refusal = |error: AppError| match (&c.historic, &c.doc) {
+        (Some(_), Some(doc)) => super::docs::wide_revision_refusal(str_of(doc, "title"), error),
+        _ => error,
+    };
     let Some(doc) = &c.doc else {
-        let prepared = prepare_document(content).map_err(|error| historic_refusal(historic, error))?;
+        let prepared = prepare_document(content).map_err(refusal)?;
         #[cfg(test)]
         if let Some(hook) = BEFORE_CREATE.with(|h| h.borrow_mut().take()) {
             hook(ctx);
@@ -691,7 +686,7 @@ fn write_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResul
         content["kind"] = json!("restore");
         content["restoredFrom"] = h.get("revision").cloned().unwrap_or(Value::Null);
     }
-    let wrote = write_document(ctx, content).map_err(|error| historic_refusal(historic, error))?;
+    let wrote = write_document(ctx, content).map_err(refusal)?;
     Ok(written(id, &wrote, false))
 }
 

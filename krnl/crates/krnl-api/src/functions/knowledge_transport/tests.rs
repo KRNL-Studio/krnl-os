@@ -2228,8 +2228,8 @@ fn a_stored_table_too_wide_to_lay_out_exports_whole_and_restoring_it_writes_noth
         f.call("doc_restore", json!({ "id": page["id"], "revision": 90, "expectedRevision": revision })),
         400,
         "bad_request",
-        "This revision has a table wider than 1,000 columns, so it cannot be restored as it is. Copy what you need \
-         from it into the page instead",
+        "This revision of \"Wide sheet\" has a table wider than 1,000 columns, so it cannot be restored as it is. \
+         Copy what you need from it into the page instead",
     );
     assert_eq!(f.read(&page["id"]), page_before);
     // A thousand columns, spans counted, still restores.
