@@ -83,6 +83,26 @@ test('the only owner of a workspace others are in must hand it on first; the ema
   expect((await w.rohit.query(api.accountDeletion.preview, {}))!.deletion?.at).toBe(at);
 });
 
+test('an account with no email address is deleted by typing the words shown instead', async () => {
+  const w = await world();
+  const nomail = w.t.withIdentity({
+    name: 'Sam',
+    tokenIdentifier: 'https://api.workos.com/user_management/client_test|user_01SAM',
+    subject: 'user_01SAM',
+    sessionId: 'session-sam',
+  });
+  await nomail.mutation(api.users.ensure, {});
+  expect((await nomail.query(api.accountDeletion.preview, {}))!.email).toBe('');
+  await w.t.run(async (ctx) => {
+    await ctx.db.insert('signIns', { sid: 'session-sam', at: Date.now() });
+  });
+  const ask = (confirm: string) => nomail.mutation(api.accountDeletion.schedule, { confirm });
+  await expect(ask('')).rejects.toThrow(/Type DELETE MY ACCOUNT exactly/);
+  await expect(ask('delete my account')).rejects.toThrow(/Type DELETE MY ACCOUNT exactly/);
+  const { at } = await ask(' DELETE MY ACCOUNT ');
+  expect((await nomail.query(api.accountDeletion.preview, {}))!.deletion?.at).toBe(at);
+});
+
 test('for 7 days the account reaches nothing, and cancelling brings it all back', async () => {
   const w = await world();
   await w.rohit.mutation(api.members.setRole, { memberId: w.priyaMember, role: 'owner' });
