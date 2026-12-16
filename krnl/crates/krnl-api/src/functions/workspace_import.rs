@@ -18,9 +18,10 @@
 //!   from its blocks or Markdown. Attached files are stored again, counted against the workspace's
 //!   storage: those of issues, pages and boards (their media rows), and those on chat messages, each
 //!   claimed by its message again (`messageMedia`) as sending it claimed it. What the message and its claim
-//!   say of each file (its name, size and type) is made again from the file as it was stored, as sending
-//!   makes it, never taken from the export. A file on a message that is not in the export, or is larger
-//!   than an attachment may be, is taken off the message and counted in the report (`messageFiles`).
+//!   say of each file is made again as sending makes it: its name made safe, its size from the bytes stored,
+//!   and the type it was stored with. Nothing else the export's entry holds comes in. A file on a message
+//!   that is not in the export, is larger than an attachment may be, names something that is not a file,
+//!   or is on a message already, is taken off the message and counted in the report (`messageFiles`).
 //! - Rows keep their creation times.
 //!
 //! What stays out, and is reported: secrets and anything that lets someone or something in (device and
@@ -658,6 +659,9 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
     }
     report.files = stored.len() as u64;
     let mut message_files_missing = 0;
+    // The files this import stored, by their new ids, and those a message has claimed already.
+    let imported_files: HashSet<String> = stored.iter().map(|old| map[old].clone()).collect();
+    let mut claimed_files = HashSet::new();
 
     // The rows.
     for id in &strangers {
@@ -703,19 +707,29 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
         if table == "messages" {
             let channel = str_of(&doc, "channelId").to_owned();
             let author = doc.get("authorId").and_then(Value::as_str).unwrap_or(&me).to_owned();
+            // A `files` that is not a list holds no file.
+            if doc.get("files").is_some_and(|f| !f.is_array()) {
+                doc.remove("files");
+            }
             if let Some(files) = doc.get_mut("files").and_then(Value::as_array_mut) {
                 let before = files.len();
-                // `remap` took the stored id off each file whose bytes did not come in.
-                files.retain(|f| f.get("storageId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
-                message_files_missing += (before - files.len()) as u64;
-                // Each file as sending it makes one (`attached_files::attach_to_message`): its name made safe, and
-                // its size and type from the file as stored here. Nothing else the export's object holds.
-                for f in files.iter_mut() {
-                    let storage_id = str_of(f.as_object().unwrap_or(&Doc::new()), "storageId").to_owned();
-                    let meta = w.get(Table::Storage, &storage_id)?.unwrap_or_default();
+                let mut made = Vec::new();
+                for f in files.iter() {
+                    // Only a file this import stored (`remap` took the id off one whose bytes did not come in, and
+                    // gave another row's new id to one that named a row), claimed by one message: a second claim
+                    // makes the file open from neither (files_access `attachment_for`).
+                    let storage_id = f.get("storageId").and_then(Value::as_str).unwrap_or_default();
+                    if !imported_files.contains(storage_id) || !claimed_files.insert(storage_id.to_owned()) {
+                        continue;
+                    }
+                    let Some(meta) = w.get(Table::Storage, storage_id)? else { continue };
+                    // As sending a file makes it (`attached_files::attach_to_message`): its name made safe, and its
+                    // size and type from the file as stored here. Nothing else the export's object holds.
                     let name = attachment_name(f.get("name").and_then(Value::as_str).unwrap_or_default());
-                    *f = attached_files::summary(&storage_id, &name, &meta);
+                    made.push(attached_files::summary(storage_id, &name, &meta));
                 }
+                message_files_missing += (before - made.len()) as u64;
+                *files = made;
                 for f in files.iter() {
                     let mut claim = fields(f.clone());
                     claim.extend(fields(json!({

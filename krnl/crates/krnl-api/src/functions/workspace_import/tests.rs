@@ -1065,10 +1065,11 @@ async fn what_a_message_says_of_its_files_is_made_again_from_the_stored_file() {
         json!({ "channelId": s.general, "body": "see attached", "files": [
             { "storageId": notes, "name": "notes.txt" }, { "storageId": sketch, "name": "sketch.png" }] }),
     );
+    let general = s.general.clone();
     let (zip, _) = export_zip_edited(&s, &s.owner, &s.ws, &[(&notes, &bytes), (&sketch, &bytes)], |tables| {
         for m in tables.get_mut("messages").unwrap() {
             let Some(files) = m.get_mut("files").and_then(Value::as_array_mut) else { continue };
-            for f in files {
+            for f in files.iter_mut() {
                 let o = f.as_object_mut().unwrap();
                 if o["name"] == "notes.txt" {
                     o.insert("size".into(), json!(999_999_999));
@@ -1080,6 +1081,11 @@ async fn what_a_message_says_of_its_files_is_made_again_from_the_stored_file() {
                 }
                 o.insert("href".into(), json!("https://example.com/x"));
             }
+            // A file named twice, one that names another row of the export (its channel), and one not an object.
+            let twice = files[1].clone();
+            files.push(twice);
+            files.push(json!({ "storageId": &general, "name": "channel.bin" }));
+            files.push(json!(7));
         }
     });
 
@@ -1110,4 +1116,11 @@ async fn what_a_message_says_of_its_files_is_made_again_from_the_stored_file() {
     }
     let names: Vec<&str> = carried.iter().map(|f| f["name"].as_str().unwrap()).collect();
     assert_eq!(names, [".._notes_.txt", "sketch.png"]);
+    // The type each was stored with: the export's when it is a valid one, as an upload's is, else by its name.
+    let types: Vec<&str> = carried.iter().map(|f| f["contentType"].as_str().unwrap()).collect();
+    assert_eq!(types, ["text/html; evil=1", "image/png"]);
+    // One claim for each file, so each opens; the three others are left out and said to be.
+    let mine: Vec<_> = claims.iter().filter(|c| c["messageId"] == message["_id"]).collect();
+    assert_eq!(mine.len(), 2, "{mine:?}");
+    assert_eq!(left_out_of(&report)["messageFiles"]["rows"], 3);
 }
