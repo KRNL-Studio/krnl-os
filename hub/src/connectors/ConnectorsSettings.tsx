@@ -85,9 +85,12 @@ function RuntimeNotice({
   const { node, minimumNode, bundled, download, downloadVersion } = status.runtime;
   if (!bundled) {
     return (
-      <Card className="mb-4 p-4 text-base">
-        This build of KRNL OS does not include the connectors runtime. Install the latest release of KRNL OS to use
-        connectors.
+      <Card className="mb-4 p-4 text-base" role="status">
+        <p className="font-medium">Connectors are not part of this copy of KRNL OS</p>
+        <p className="mt-1 text-muted-foreground">
+          It was built without them, so none can be set up here. The KRNL OS desktop release has them: install it to
+          use connectors.
+        </p>
       </Card>
     );
   }
@@ -406,6 +409,9 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
     }
   };
   const running = status.sidecar.state === 'running';
+  // Without the runtime nothing here can run, so the rows only list what connectors do: the notice above says, once,
+  // what is missing and how to get it, rather than each row offering a Set up that cannot work.
+  const blocked = !status.runtime.bundled;
   // The core lets only an owner set a connector up; an admin can still turn one on or off.
   const owner = w.me.role === 'owner';
   const keyEnding = keyEndingText(status.workspace?.keyEndsAt);
@@ -435,7 +441,7 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
           {keyEnding}
         </p>
       )}
-      {!owner && (
+      {!owner && !blocked && (
         <p className="mb-4 text-base text-muted-foreground">Only an owner of this workspace can set up connectors.</p>
       )}
       <Card variant="list">
@@ -447,9 +453,11 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
               <div className="min-w-0 flex-1 basis-64">
                 <div className="flex items-center gap-2">
                   <span className="text-base font-medium">{name}</span>
-                  <StatusBadge c={c} running={running} />
+                  {!blocked && <StatusBadge c={c} running={running} />}
                 </div>
-                <p className="mt-0.5 text-sm text-muted-foreground">{c.available ? NAMES[c.id]?.what : c.note}</p>
+                <p className="mt-0.5 text-sm text-muted-foreground">
+                  {c.available || blocked ? NAMES[c.id]?.what : c.note}
+                </p>
                 {c.configured && c.enabled && running && c.loaded !== false && (
                   <p className="mt-0.5 text-sm text-muted-foreground">{lastSync(c)}</p>
                 )}
@@ -459,7 +467,7 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
                   </p>
                 )}
               </div>
-              {c.available && (
+              {c.available && !blocked && (
                 <div className="flex shrink-0 items-center gap-2">
                   {c.configured && (
                     <Switch

@@ -181,6 +181,29 @@ test('the list shows each connector with its state, and the ones that need a pub
   });
 });
 
+test('a copy built without the runtime says so once, and no row offers a Set up that cannot work', async () => {
+  local();
+  const none = status({
+    runtime: { node: { state: 'missing' }, minimumNode: '22.13.0', bundled: false },
+    sidecar: { state: 'stopped' },
+    workspace: null,
+    connectors: status().connectors.map((c) => ({ ...c, configured: false, enabled: false, lastError: null, failures: 0 })),
+  });
+  core(() => Response.json(none));
+  await rendered(async (host) => {
+    const notice = host.querySelector('[role="status"]')!;
+    expect(notice.textContent).toContain('Connectors are not part of this copy of KRNL OS');
+    expect(notice.textContent).toContain('install it to use connectors');
+    expect(host.querySelectorAll('button')).toHaveLength(0);
+    expect(host.querySelectorAll('[role="switch"]')).toHaveLength(0);
+    for (const id of ['github', 'stripe', 'burn-alerts', 'webhooks', 'gmail', 'calendar']) {
+      expect(row(host, id).textContent).not.toMatch(/Not set up|Server or Cloud|Needs a public URL/);
+    }
+    expect(row(host, 'stripe').textContent).toContain("Stripe's own fees");
+    expect(host.textContent).not.toContain('Only an owner');
+  });
+});
+
 test('without Node the section says what to install, and asks again on request', async () => {
   local();
   const { sent } = core(() =>
