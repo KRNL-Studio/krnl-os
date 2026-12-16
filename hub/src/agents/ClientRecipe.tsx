@@ -1,6 +1,8 @@
 import { useState, type ReactNode } from 'react';
 import { Copyable } from '@/components/Copyable';
 import { SegmentedControl } from '@/components/ui/segmented';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { cn } from '@/lib/utils';
 import {
   claudeMcpCommand,
   codexLoginCommand,
@@ -32,18 +34,10 @@ export function ClientRecipe({ api, apiKey }: { api: string; apiKey?: string }) 
   const url = mcpServerUrl(api);
   const here = isLoopbackOrigin(api);
   const header = `Authorization: Bearer ${apiKey ?? '<key>'}`;
-  return (
-    // One column that may be narrower than its widest word: a key is one long word, and on a phone it pushed the
-    // commands and notes past the edge of the screen.
-    <div className="grid grid-cols-1 gap-3">
-      <SegmentedControl
-        aria-label="MCP client"
-        className="justify-self-start"
-        value={client}
-        onValueChange={setClient}
-        items={CLIENTS.map((c) => (c.value === 'other' && apiKey ? { ...c, label: 'Any client' } : c))}
-      />
-      {client === 'claude-code' && (
+  const mobile = useIsMobile();
+  const recipe = (which: Client) => (
+    <>
+      {which === 'claude-code' && (
         <>
           <Copyable text={claudeMcpCommand({ url, key: apiKey })} label="Claude Code command" />
           <Note>
@@ -53,7 +47,7 @@ export function ClientRecipe({ api, apiKey }: { api: string; apiKey?: string }) 
           </Note>
         </>
       )}
-      {client === 'codex' && (
+      {which === 'codex' && (
         <>
           {apiKey && <Copyable text={`export ${KEY_ENV}=${apiKey}`} label="line that sets the key for Codex" />}
           <Copyable text={codexMcpCommand({ url, key: !!apiKey })} label="Codex command" />
@@ -64,13 +58,13 @@ export function ClientRecipe({ api, apiKey }: { api: string; apiKey?: string }) 
           </Note>
         </>
       )}
-      {client !== 'other' && (
+      {which !== 'other' && (
         <Note>
           Set up this computer with the device kit? It added {MCP_NAME} already, with chat and issues too, so skip this
           there: Claude Code has it, and Codex would replace it.
         </Note>
       )}
-      {client === 'other' && (
+      {which === 'other' && (
         <>
           <Copyable text={url} label="server URL" />
           {apiKey ? (
@@ -87,6 +81,36 @@ export function ClientRecipe({ api, apiKey }: { api: string; apiKey?: string }) 
           )}
         </>
       )}
+    </>
+  );
+  return (
+    // One column that may be narrower than its widest word: a key is one long word, and on a phone it pushed the
+    // commands and notes past the edge of the screen.
+    <div className="grid grid-cols-1 gap-3">
+      {/* On a phone the choice fills the width, as every segmented control there does (spec 3.7). */}
+      <SegmentedControl
+        aria-label="MCP client"
+        className={mobile ? undefined : 'justify-self-start'}
+        block={mobile}
+        value={client}
+        onValueChange={setClient}
+        items={CLIENTS.map((c) => (c.value === 'other' && apiKey ? { ...c, label: 'Any client' } : c))}
+      />
+      {/* Every recipe lies in one cell and only the chosen one shows, so the box is as tall as the tallest and the
+          choice above it stays where it is as you switch. A hidden recipe is out of reach of the keyboard and a
+          screen reader. */}
+      <div data-slot="client-recipes" className="grid grid-cols-1">
+        {CLIENTS.map(({ value }) => (
+          <div
+            key={value}
+            data-client={value}
+            data-chosen={value === client ? '' : undefined}
+            className={cn('col-start-1 row-start-1 grid min-w-0 grid-cols-1 content-start gap-3', value !== client && 'invisible')}
+          >
+            {recipe(value)}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

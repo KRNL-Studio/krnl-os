@@ -75,3 +75,17 @@ test('Connect a client on this computer says what cannot reach it, and where KRN
   expect(dialog.textContent).toContain('claude.ai, ChatGPT and Claude Desktop cannot reach it');
   expect(dialog.textContent).toContain('KRNL Cloud (Settings → Sharing)');
 });
+
+test('every recipe takes the same cell, so the box keeps one height and the choice above it never moves', () => {
+  // The dialog grew and shrank with each client's recipe and stayed centred, so the choice jumped under the pointer.
+  show({ api: 'https://os.krnl.studio' });
+  const cell = host.querySelector('[data-slot="client-recipes"]')!;
+  const recipes = [...cell.children] as HTMLElement[];
+  expect(recipes.map((r) => r.dataset.client)).toEqual(['claude-code', 'codex', 'other']);
+  for (const r of recipes) expect(r.className).toContain('col-start-1 row-start-1');
+  const shown = () => recipes.filter((r) => !r.className.split(' ').includes('invisible')).map((r) => r.dataset.client);
+  expect(shown()).toEqual(['claude-code']);
+  pick('Codex');
+  expect(shown()).toEqual(['codex']);
+  expect([...cell.children]).toEqual(recipes);
+});
