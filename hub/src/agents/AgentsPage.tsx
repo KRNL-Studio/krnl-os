@@ -10,7 +10,7 @@ import { Empty } from '@/components/ui/empty';
 import { List, ListGroup, ListRow } from '@/components/ui/list-row';
 import { ListSkeleton } from '@/components/ui/skeleton';
 import { Hint } from '@/components/Hint';
-import { Toolbar } from '@/components/ui/toolbar';
+import { PhoneHeaderActions } from './PhoneHeaderActions';
 import { PageBody, PageHeader, PageSection } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { Avatar } from '@/shell/Avatar';
@@ -203,7 +203,10 @@ export function AgentsPage() {
   });
   const phone =
     canUse || more.length > 1 ? (
-      <Toolbar action={canUse ? { label: 'New agent', icon: Plus, onClick: () => setCreating(true), haspopup: 'dialog' } : undefined} more={more} />
+      <PhoneHeaderActions
+        action={canUse ? { label: 'New agent', icon: Plus, onClick: () => setCreating(true), haspopup: 'dialog' } : undefined}
+        more={more}
+      />
     ) : (
       history
     );

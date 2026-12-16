@@ -13,7 +13,7 @@ import { List, ListRow } from '@/components/ui/list-row';
 import { ListSkeleton, Skeleton } from '@/components/ui/skeleton';
 import { AgentGlyph } from '@/components/texture/AgentGlyph';
 import { Hint } from '@/components/Hint';
-import { Toolbar } from '@/components/ui/toolbar';
+import { PhoneHeaderActions } from './PhoneHeaderActions';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
@@ -622,7 +622,7 @@ export function McpConnectionsPage() {
           mobile ? (
             // A phone shows no Hints: the one action stays an icon, as everywhere, and copying the address is named
             // in the "⋯" menu rather than a second bare icon.
-            <Toolbar
+            <PhoneHeaderActions
               action={{ label: 'Connect a client', icon: Plus, onClick: () => setConnecting(true), haspopup: 'dialog' }}
               more={[{ id: 'copy', label: 'Copy server URL', icon: Copy, onSelect: () => void copyServerUrl() }]}
             />
