@@ -10,6 +10,7 @@ import { IssueKeyLinks } from './issueKeyLinks';
 import { fileId, useDocumentAttachments } from '@/knowledge/attachments';
 import { homeScopedKey } from '@/homes/scope';
 import { filePaste } from './filePaste';
+import { startBody } from './startBody';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { retryDelay, untilSaved, type SaveStatus } from './saveState';
@@ -41,6 +42,8 @@ export type DocEditorHandle = {
   jump: (blockId: string) => void;
   /** Puts the caret in the page body. */
   focus: () => void;
+  /** Enter in the title: the caret goes to a new first paragraph (startBody.ts). */
+  startBody: () => void;
 };
 export type OutlineItem = { id: string; level: number; text: string };
 
@@ -503,6 +506,7 @@ function EditorSurface({
       flush,
       jump: (blockId) => scrollToBlock(editor, blockId),
       focus: () => editor.focus(),
+      startBody: () => startBody(editor),
     });
     return () => onReady(null);
   }, [editor, flush, onReady]);

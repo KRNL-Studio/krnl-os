@@ -80,6 +80,7 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
   const databases: DatabaseDoc[] | undefined = useQuery(api.databases.list, { workspaceId: w.workspace._id, projectId: pid });
   const createDatabase = useMutation(api.databases.create);
   const importDocument = useAction(api.knowledge.importDocument);
+  const createDoc = useMutation(api.docs.create);
   const navigate = useNavigate();
   const tree = useFolders(projectId);
   // Rows across the workspace can sit in any project, so their folder paths come from every folder the viewer sees.
@@ -92,20 +93,26 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
   const keep = keepRow(filters, projectId ? tree : everyFolder);
   const projectNameOf = (id?: string) => w.projects.find((p) => p.project._id === id)?.project.name;
 
-  const newDoc = async (template: DocType = 'note') => {
+  /** A page: blank, made as the command menu and a folder make one (F10), or from a template's sections. */
+  const newDoc = async (template?: Exclude<DocType, 'note'>) => {
     setCreating(true);
     try {
-      const id = crypto.randomUUID();
-      const result = await importDocument({
-        workspaceId: w.workspace._id,
-        projectId: pid,
-        title: 'Untitled',
-        markdown: templates[template].markdown,
-        docType: template,
-        sourceId: `template:${id}`,
-        sourceHash: id,
-      });
-      navigate(`${documentUrl({ _id: result.docId, workspaceId: w.workspace._id, projectId })}?new=1`);
+      let docId: Id<'docs'>;
+      if (!template) docId = await createDoc({ workspaceId: w.workspace._id, projectId: pid });
+      else {
+        const id = crypto.randomUUID();
+        const result = await importDocument({
+          workspaceId: w.workspace._id,
+          projectId: pid,
+          title: 'Untitled',
+          markdown: templates[template].markdown,
+          docType: template,
+          sourceId: `template:${id}`,
+          sourceHash: id,
+        });
+        docId = result.docId;
+      }
+      navigate(`${documentUrl({ _id: docId, workspaceId: w.workspace._id, projectId })}?new=1`);
     } catch (error) {
       toast.error(errorText(error));
     } finally {
@@ -170,7 +177,7 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
       id: 'template',
       label: 'Page from a template',
       icon: Shapes,
-      items: (Object.keys(templates) as DocType[]).filter((t) => t !== 'note').map((t) => ({ id: t, label: templates[t].label, icon: FileText, onSelect: () => void newDoc(t) })),
+      items: (Object.keys(templates) as DocType[]).filter((t): t is Exclude<DocType, 'note'> => t !== 'note').map((t) => ({ id: t, label: templates[t].label, icon: FileText, onSelect: () => void newDoc(t) })),
     },
     { separator: true },
     { id: 'database', label: 'Database', icon: Database, onSelect: () => void newDatabase() },

@@ -546,7 +546,8 @@ function DocumentPage() {
                 if (e.key === 'Enter' && !composing(e)) {
                   e.preventDefault();
                   saveTitle();
-                  document.querySelector<HTMLElement>('.bn-editor')?.focus();
+                  if (editorHandle.current) editorHandle.current.startBody();
+                  else document.querySelector<HTMLElement>('.bn-editor')?.focus();
                 }
               }}
               className="type-display w-full bg-transparent px-4 leading-tight max-sm:text-2xl! font-(family-name:--doc-heading-font) placeholder:text-faint-foreground sm:px-[54px]"
