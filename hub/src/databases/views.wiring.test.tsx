@@ -183,3 +183,18 @@ test('a scroll draws the timeline again only when what it shows changes', async 
   expect(renders.timeline).toBeGreaterThan(before);
   expect(host.querySelector<HTMLElement>('[aria-label="Scroll to Alpha"]')?.dataset.side).toBe('before');
 });
+
+// A scroll that changes nothing shown leaves the drawn position a few pixels behind. A row that comes in then must
+// still be drawn where the timeline really is. Gamma's bar (one day, drawn 96 px wide) runs from 7248 to 7344 px. At
+// 7110 the dates start at 7278, so 66 px of it show and it needs no chip; at 7129 they start at 7297 and only 47 px
+// show, under the 48 a bar needs, so its chip shows at the left edge. No tick or other chip changes on the way.
+test('a row that changes after a small scroll is drawn at the real scroll position', async () => {
+  const rows = dated();
+  await render(props('timeline', { settings: { dateProperty: 'start' } }, rows, [title, start]));
+  const scroll = scroller();
+  await scroll(AT);
+  await scroll(AT + 19);
+  const gamma = row('c', 'Gamma', '2025-12-21');
+  await render(props('timeline', { settings: { dateProperty: 'start' } }, [...rows, gamma], [title, start]));
+  expect(host.querySelector<HTMLElement>('[aria-label="Scroll to Gamma"]')?.dataset.side).toBe('before');
+});

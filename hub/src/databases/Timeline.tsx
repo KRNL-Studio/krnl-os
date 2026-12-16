@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -309,6 +310,12 @@ export function Timeline(props: ViewProps) {
         return (bar && barEdge({ left: tableWidth + bar.left * scale, width: bar.width }, viewAt(left))) ?? '';
       }),
     ].join('|');
+  // A scroll moves scrollX only when what shows changes, so it can trail the real position by a few pixels. Anything
+  // else that draws the timeline (a row that changes, a drag, a zoom) then catches it up before the browser paints.
+  useLayoutEffect(() => {
+    const left = scroll.current?.scrollLeft;
+    if (left !== undefined && left !== scrollX) setScrollX(left);
+  });
   const pointerDown = (event: PointerEvent<HTMLButtonElement>, row: DatabaseRow, mode: 'move' | 'start' | 'end') => {
     if (!props.editable || event.button !== 0) return;
     event.preventDefault();

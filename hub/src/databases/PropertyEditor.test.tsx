@@ -21,8 +21,11 @@ vi.mock('convex/react', () => ({
 }));
 
 // Hosted unless a test says the workspace is the desktop's Local home.
-const place = vi.hoisted(() => ({ locality: 'hosted' as 'hosted' | 'local' }));
-vi.mock('@/shell/locality', () => ({ useLocality: () => place.locality }));
+const place = vi.hoisted((): { locality: 'hosted' | 'local' } => ({ locality: 'hosted' }));
+vi.mock('@/shell/locality', async (original) => ({
+  ...(await original<object>()),
+  useLocality: () => place.locality,
+}));
 
 let root: Root;
 let host: HTMLDivElement;

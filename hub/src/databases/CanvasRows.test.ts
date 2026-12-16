@@ -272,5 +272,8 @@ test('each row’s hairline runs to the end of the row, under the add-property c
       root.unmount();
     });
     scroll.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(document, 'fonts');
   }
 });

@@ -1,14 +1,18 @@
 // @vitest-environment happy-dom
 // A Local home has one person, so a new view's "Who sees it" (Everyone or Only me) chose between the same one
-// person. It is hidden there, and a new view is shared as by default. A hosted workspace keeps the choice.
+// person, and a shared view's changes waited to be saved "for everyone". There the choice is hidden, a new view is
+// shared as by default, and the changes are a draft until saved. A hosted workspace keeps both.
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { WorkspaceContext, type WorkspaceData } from '@/shell/workspace';
 
-const place = vi.hoisted(() => ({ locality: 'hosted' as 'hosted' | 'local', open: null as unknown }));
-vi.mock('@/shell/locality', () => ({ useLocality: () => place.locality }));
+const place = vi.hoisted((): { locality: 'hosted' | 'local'; open: unknown } => ({ locality: 'hosted', open: null }));
+vi.mock('@/shell/locality', async (original) => ({
+  ...(await original<object>()),
+  useLocality: () => place.locality,
+}));
 vi.mock('convex/react', async () => {
   const { getFunctionName } = await import('convex/server');
   return {
@@ -22,8 +26,16 @@ vi.mock('convex/react', async () => {
 // Any id is the shape of a database id here; the page's check of the shape is tested in tests/database-not-found.
 vi.mock('@/lib/ids', async (original) => ({ ...(await original<object>()), isIdOf: () => true }));
 vi.mock('@/auth', () => ({ useAuth: () => ({ getAccessToken: vi.fn() }) }));
-// The view itself is not what this checks: its bar shows the page's tabs and the Add view button, and nothing else.
-vi.mock('./ViewControls', () => ({ ViewControls: ({ lead }: { lead?: ReactNode }) => lead }));
+// The view itself is not what this checks: its bar shows the page's tabs, the Add view button and the line that
+// says how its settings are kept, and nothing else.
+vi.mock('./ViewControls', () => ({
+  ViewControls: ({ lead, description }: { lead?: ReactNode; description?: string }) => (
+    <>
+      {lead}
+      <p data-testid="settings-line">{description}</p>
+    </>
+  ),
+}));
 vi.mock('./TableGrid', () => ({ TableGrid: () => null }));
 vi.mock('./Views', () => ({ OtherViews: () => null }));
 vi.mock('./useRows', () => ({
@@ -66,13 +78,18 @@ afterEach(async () => {
 });
 
 test.each([
-  ['hosted', true],
-  ['local', false],
-] as const)('in a %s workspace, Add view offers Who sees it: %s', async (locality, offered) => {
+  ['hosted', true, 'Changes apply only to you until you save them for everyone.'],
+  ['local', false, 'Changes stay a draft until you save them.'],
+] as const)('in a %s workspace, Add view offers Who sees it: %s', async (locality, offered, settingsLine) => {
   place.locality = locality;
   const databaseId = 'db1';
   place.open = {
-    database: { _id: databaseId, workspaceId: 'w1', name: 'Leads', properties: [{ id: 'title', name: 'Name', type: 'title' }] },
+    database: {
+      _id: databaseId,
+      workspaceId: 'w1',
+      name: 'Leads',
+      properties: [{ id: 'title', name: 'Name', type: 'title' }],
+    },
     views: [{ _id: 'v1', databaseId, name: 'Table', type: 'table', config: {} }],
     canEdit: true,
     canComment: true,
@@ -88,6 +105,7 @@ test.each([
       </MemoryRouter>,
     ),
   );
+  expect(document.querySelector('[data-testid="settings-line"]')?.textContent).toBe(settingsLine);
   const add = document.querySelector<HTMLButtonElement>('button[aria-label="Add view"]');
   expect(add, 'the Add view button').toBeTruthy();
   await act(async () => add!.click());

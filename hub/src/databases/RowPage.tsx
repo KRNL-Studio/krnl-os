@@ -78,12 +78,18 @@ export type RowData = {
 };
 export function RowPage() {
   const { databaseId, rowId } = useParams();
-  // A cut-off link, or the id of something else, is Not found with no call (spec 3.18).
-  if (!isIdOf(databaseId, 'databases') || !isIdOf(rowId, 'databaseRows')) return <MissingDatabase />;
-  return <Row databaseId={databaseId as Id<'databases'>} rowId={rowId as Id<'databaseRows'>} />;
+  // A cut-off link, or the id of something else, is Not found with no call for it (spec 3.18). A bad row id under a
+  // good database id is the row's Not found, with the way back to the database.
+  if (!isIdOf(databaseId, 'databases')) return <MissingDatabase />;
+  return (
+    <Row
+      databaseId={databaseId as Id<'databases'>}
+      rowId={isIdOf(rowId, 'databaseRows') ? (rowId as Id<'databaseRows'>) : null}
+    />
+  );
 }
 
-function Row({ databaseId, rowId }: { databaseId: Id<'databases'>; rowId: Id<'databaseRows'> }) {
+function Row({ databaseId, rowId }: { databaseId: Id<'databases'>; rowId: Id<'databaseRows'> | null }) {
   const { projectId } = useParams();
   const data = useFoundQuery(api.databases.get, { databaseId }) as RowData | null | undefined;
   const w = useWorkspace();
@@ -96,6 +102,7 @@ function Row({ databaseId, rowId }: { databaseId: Id<'databases'>; rowId: Id<'da
         <PageSkeleton kind="record" />
       </>
     );
+  if (!rowId) return <MissingDatabase database={data.database} />;
   return <RowContent key={rowId} data={data} rowId={rowId} />;
 }
 

@@ -612,6 +612,8 @@ export function DatabaseView({
   const backend = useConvex();
   const undo = useMutation(api.databases.undo);
   const databaseId = data.database._id;
+  // A Local home has one person: a shared view is saved, not saved for everyone.
+  const local = useLocality() === 'local';
   const w = useWorkspace();
   const { batch: lastBatch, remember: setLastBatch, forget } = useLastDatabaseChange(databaseId, w.me._id);
   const membersData = useQuery(api.members.list, { workspaceId: data.database.workspaceId });
@@ -961,7 +963,9 @@ export function DatabaseView({
             embedded
               ? 'Settings belong to this document block.'
               : mode === 'shared'
-                ? 'Changes apply only to you until you save them for everyone.'
+                ? local
+                  ? 'Changes stay a draft until you save them.'
+                  : 'Changes apply only to you until you save them for everyone.'
                 : view.visibility === 'personal'
                   ? 'Only you see this view.'
                   : 'Everyone who can see this database sees this view.'
@@ -1042,7 +1046,7 @@ export function DatabaseView({
                   else void saveForEveryone().catch((e) => toast.error(errorText(e)));
                 }}
               >
-                Save for everyone
+                {local ? 'Save view' : 'Save for everyone'}
               </Button>
             )}
           </div>
@@ -1092,14 +1096,14 @@ export function DatabaseView({
       <ConfirmDialog
         open={confirmSave}
         onOpenChange={setConfirmSave}
-        title="Hide properties for everyone?"
+        title={local ? 'Hide properties in this view?' : 'Hide properties for everyone?'}
         description={
           <>
             {draftRemoves.length} {draftRemoves.length === 1 ? 'property' : 'properties'} will be hidden in this view
-            for everyone who can see it. The values stay in the database and you can show them again.
+            {local ? '' : ' for everyone who can see it'}. The values stay in the database and you can show them again.
           </>
         }
-        confirmLabel="Save for everyone"
+        confirmLabel={local ? 'Save view' : 'Save for everyone'}
         destructive
         onConfirm={saveForEveryone}
       />

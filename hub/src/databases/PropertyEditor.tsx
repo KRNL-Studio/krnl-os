@@ -545,7 +545,7 @@ export function PropertyEditor({
                       value={settings.relation?.databaseId ?? ''}
                       onChange={(value) => setSettings({ relation: { databaseId: value, twoWay: true } })}
                       options={[
-                        { value: '', label: 'Choose database' },
+                        { value: '', label: 'No database' },
                         ...(targets ?? []).map((t: { id: string; name: string }) => ({ value: t.id, label: t.name })),
                       ]}
                     />
@@ -576,7 +576,7 @@ export function PropertyEditor({
                           })
                         }
                         options={[
-                          { value: '', label: 'Choose relation' },
+                          { value: '', label: 'No relation' },
                           ...properties
                             .filter((p) => p.type === 'relation')
                             .map((p) => ({ value: p.id, label: p.name })),

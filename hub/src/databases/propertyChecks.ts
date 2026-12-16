@@ -61,6 +61,7 @@ export function missingChoice(draft: Property, properties: Property[]) {
     draft.type === 'rollup' &&
     !properties.some((p) => p.id === draft.settings?.rollup?.relationId && p.type === 'relation')
   )
-    return 'Choose a relation';
+    // With no relation to choose from, the list is empty: the way on is to add one.
+    return properties.some((p) => p.type === 'relation') ? 'Choose a relation' : 'Add a relation property first';
   return undefined;
 }

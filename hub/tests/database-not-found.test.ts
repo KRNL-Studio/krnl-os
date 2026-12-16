@@ -12,11 +12,12 @@ import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 import type { Perms } from '../src/shell/access';
 import { newId } from '../server/engine/ids';
 
-const answer = vi.hoisted(() => ({ error: null as unknown, values: {} as Record<string, unknown> }));
+const answer = vi.hoisted(() => ({ error: null as unknown, values: {} as Record<string, unknown>, asked: [] as string[] }));
 vi.mock('../src/backend/react', async () => {
   const { getFunctionName } = await import('convex/server');
   return {
     useQuery: (query: Parameters<typeof getFunctionName>[0], args: unknown) => {
+      if (args !== 'skip') answer.asked.push(getFunctionName(query));
       if (answer.error) throw answer.error;
       return args === 'skip' ? undefined : answer.values[getFunctionName(query)];
     },
@@ -61,6 +62,7 @@ beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   answer.error = null;
   answer.values = {};
+  answer.asked = [];
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
 });
@@ -134,34 +136,42 @@ test('a row of a database the backend does not have is Not found, not an error w
   expect(back('/w/w1/docs')).toContain('Go to Knowledge');
 });
 
-test.each([
-  ['a cut-off row id', () => [newId(10110), newId(10111).slice(0, 20)]],
-  ['a database id in place of the row', () => [newId(10110), newId(10110)]],
-  ['a row id in place of the database', () => [newId(10111), newId(10111)]],
-])('a row link with %s is Not found without a call', async (_, ids) => {
+test('a row link whose database id is not one is Not found without a call', async () => {
   answer.error = new Error('the page should not ask');
-  const [databaseId, rowId] = ids();
-  await open(databaseId, rowId);
+  await open(newId(10111), newId(10111));
   expect(document.body.textContent).toContain('This database does not exist or was deleted');
   expect(document.body.textContent).not.toContain('Go to Inbox');
+  expect(answer.asked).toEqual([]);
+});
+
+const leads = (databaseId: string) => ({
+  database: {
+    _id: databaseId,
+    workspaceId: 'w1',
+    name: 'Leads',
+    properties: [{ id: 'title', name: 'Name', type: 'title' }],
+  },
+  views: [],
+  canEdit: true,
+  canComment: true,
+});
+
+// The database is there, so the page says the row is missing, not the database, and leads back to the database.
+test.each([
+  ['a cut-off row id', () => newId(10111).slice(0, 20)],
+  ['a database id in place of the row', () => newId(10110)],
+])('a row link with %s under a live database is the row’s Not found, and the row is never asked for', async (_, rowId) => {
+  const databaseId = newId(10110);
+  answer.values = { 'databases:get': leads(databaseId) };
+  await open(databaseId, rowId());
+  expect(document.body.textContent).toContain('This row does not exist or was deleted');
+  expect(back(`/w/w1/databases/${databaseId}`)).toContain('Go to Leads');
+  expect(answer.asked).not.toContain('databases:row');
 });
 
 test('a row that was deleted from a live database is Not found, with the way back to the database', async () => {
   const databaseId = newId(10110);
-  answer.values = {
-    'databases:get': {
-      database: {
-        _id: databaseId,
-        workspaceId: 'w1',
-        name: 'Leads',
-        properties: [{ id: 'title', name: 'Name', type: 'title' }],
-      },
-      views: [],
-      canEdit: true,
-      canComment: true,
-    },
-    'databases:row': null,
-  };
+  answer.values = { 'databases:get': leads(databaseId), 'databases:row': null };
   await open(databaseId, newId(10111));
   expect(document.body.textContent).toContain('This row does not exist or was deleted');
   expect(document.body.textContent).not.toContain('Row unavailable');

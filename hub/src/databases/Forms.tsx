@@ -285,7 +285,8 @@ export function FormBuilder({
           onChange={(e) => setDailyLimit(e.target.value)}
         />
         <p id="form-daily-limit-help" className="text-sm text-muted-foreground">
-          The {reachable ? 'public link' : 'link'} stops taking answers once it has this many in a day. The count starts again every 24 hours.
+          The {reachable ? 'public link' : 'link'} stops taking answers once it has this many in a day. The count starts
+          again every 24 hours.
         </p>
       </div>
       <Button

@@ -119,9 +119,8 @@
     background: var(--border);
   }
   .db-viewbar-lead + .db-tools { height: var(--h-44); margin-left: auto; }
-  /* The fade falls on the padding, so a label that fits is never cut; one that overflows fades as it scrolls. */
   .db-viewbar-lead [role='tablist'] {
-    padding-inline-end: 16px;
+    padding-inline-end: 16px; /* The fade falls on this, so a tab that fits is never cut. */
     mask-image: linear-gradient(to right, var(--foreground) calc(100% - 16px), transparent);
   }
   .db-tools { gap: 0; }

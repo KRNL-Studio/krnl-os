@@ -87,5 +87,7 @@ test('a relation or rollup with nothing chosen says what to choose', () => {
   });
   expect(missingChoice(rollup(''), properties)).toBe('Choose a relation');
   expect(missingChoice(rollup('p_link'), properties)).toBeUndefined();
+  const noRelation = properties.filter((p) => p.type !== 'relation');
+  expect(missingChoice(rollup(''), noRelation)).toBe('Add a relation property first');
   expect(missingChoice({ id: 't', name: 'Notes', type: 'text' }, properties)).toBeUndefined();
 });
