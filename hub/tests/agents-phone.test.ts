@@ -131,3 +131,20 @@ test('on a phone Connections names its controls: Connect a client, and Copy serv
   const header = host.querySelector('[data-header-actions]')!;
   expect([...header.querySelectorAll('button, a')].map((c) => c.getAttribute('aria-label'))).toEqual(['Connect a client', 'More actions']);
 });
+
+test("a waiting question's words are found by their own slot, and its row keeps no room for a menu it never has", async () => {
+  const host = page();
+  const row = host.querySelector('[aria-label="Waiting on you"] [data-slot="list-row"]')!;
+  const title = row.querySelector('[data-slot="row-title-text"]')!;
+  expect(title.textContent).toBe('Which venue do you want for the launch party?');
+  expect(row.querySelector('[data-slot="row-menu"]')).toBeNull();
+  const { readFileSync } = await import('node:fs');
+  const css = readFileSync(new URL('../src/agents/agents.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  // The two-line rule names the slot, not the spans that happen to hold the title today.
+  expect(css).toContain("[data-waiting] [data-slot='row-title-text'] {");
+  expect(css).not.toMatch(/row-title'\]\s*>\s*span/);
+  // On a phone the spacer that stands in for a "⋯" is left off a waiting row: 44 px of nothing after its time.
+  const phone = css.slice(css.indexOf('@media (max-width: 767px)'));
+  const rule = /\.agents-page \[data-slot='list-row'\]\[data-waiting\] > div::after \{([^}]*)\}/.exec(phone);
+  expect(rule?.[1].trim()).toBe('content: none;');
+});
