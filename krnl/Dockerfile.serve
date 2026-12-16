@@ -67,6 +67,12 @@
 # read from KRNL_S3_BUCKET only when KRNL_S3_LEGACY_BUCKET names that same bucket, and only inside
 # KRNL_S3_PREFIX; without it they answer 503, and an export refuses to leave their bytes behind.
 #
+# The device kit: built with --build-arg KRNL_SIGN_KIT=1 and KRNL OS's kit key as the BuildKit secret
+# ATLAS_KIT_SIGNING_KEY, the image carries /srv/ui/agent/kit.json and kit.sig, so Connect a device works on
+# it. Without them it has no kit.json (docs/agent-api.md). Only os.krnl.studio's image is signed
+# (docs/cutover.md). ATLAS_PUBLIC_URL, for remote MCP, dev mode and what changed? links, defaults to an
+# https:// KRNL_PUBLIC_ORIGIN.
+#
 # Callers' addresses (per-address limits on sign-ins and realtime sockets): the core sees the peer that
 # connected. KRNL_TRUST_PROXY=1 (--trust-proxy) takes the last X-Forwarded-For entry (else X-Real-IP)
 # instead, and only from a loopback peer: a TLS proxy on the same machine and network namespace. With
@@ -110,6 +116,17 @@ COPY hub/package.json hub/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY hub/ ./
 RUN npm run build:desktop
+# The device kit, signed with KRNL OS's own key, for os.krnl.studio's image only (docs/cutover.md):
+#   fly deploy ... --build-arg KRNL_SIGN_KIT=1 --build-secret ATLAS_KIT_SIGNING_KEY=<the key>
+# The key is a BuildKit secret, so it is in no layer and in no running process's environment, and
+# kit-sign.mjs refuses one that is not the key atlas-kit.mjs pins. The kit is stamped with this build's
+# time, so an older image brought back serves an older kit, which devices refuse to go back to.
+# KRNL_SIGN_KIT is in the cache key, so a signed build never reuses an unsigned build's layer.
+ARG KRNL_SIGN_KIT=0
+RUN --mount=type=secret,id=ATLAS_KIT_SIGNING_KEY \
+    if [ "$KRNL_SIGN_KIT" = 1 ]; then \
+      node scripts/kit-sign.mjs --dir dist-desktop/agent --key-file /run/secrets/ATLAS_KIT_SIGNING_KEY; \
+    fi
 
 # ----- The core -----
 FROM rust:${RUST_VERSION}-bookworm AS core
