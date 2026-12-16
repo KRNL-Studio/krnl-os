@@ -37,7 +37,13 @@ const { importWorkspaceExport, report } = vi.hoisted(() => {
       },
     ],
   };
-  return { importWorkspaceExport: vi.fn(async () => report), report };
+  return {
+    importWorkspaceExport: vi.fn(
+      async (_file: File, _token: unknown, _onSent?: (sent: number, total: number) => void): Promise<ImportReport> =>
+        report,
+    ),
+    report,
+  };
 });
 vi.mock('../src/export/importer', async (original) => ({
   ...(await original<typeof import('../src/export/importer')>()),
@@ -47,6 +53,7 @@ vi.mock('../src/export/importer', async (original) => ({
 const { Welcome } = await import('../src/pages/Welcome');
 const { HomesContext } = await import('../src/homes/context');
 const { welcomeHold } = await import('../src/export/importer');
+const { STOP_WAITING_AFTER_MS } = await import('../src/export/ImportCard');
 
 let root: ReturnType<typeof createRoot>;
 let host: HTMLDivElement;
@@ -58,7 +65,8 @@ beforeEach(() => {
 afterEach(async () => {
   await act(() => root.unmount());
   document.body.innerHTML = '';
-  welcomeHold.set(false);
+  welcomeHold.release();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -161,5 +169,47 @@ describe('first run', () => {
     );
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Importing northwind.zip');
     await act(async () => finish(report));
+  });
+
+  test('while the ZIP goes up the dialog says how much has gone, then that the server is importing it', async () => {
+    let onSent: (sent: number, total: number) => void = () => {};
+    let finish: (r: ImportReport) => void = () => {};
+    importWorkspaceExport.mockImplementationOnce((_file, _token, progress) => {
+      onSent = progress!;
+      return new Promise<ImportReport>((resolve) => (finish = resolve));
+    });
+    await render('local');
+    await importIt();
+    await act(async () => onSent(30, 100));
+    expect(document.querySelector('[role="dialog"] [role="status"]')?.textContent).toBe('Sending northwind.zip: 30%');
+    await act(async () => onSent(100, 100));
+    expect(document.querySelector('[role="dialog"] [role="status"]')?.textContent).toBe(
+      'Importing northwind.zip. This can take a minute.',
+    );
+    await act(async () => finish(report));
+  });
+
+  test('a long import offers Stop waiting, which closes the dialog and gives the question back', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let finish: (r: ImportReport) => void = () => {};
+    importWorkspaceExport.mockImplementationOnce(() => new Promise<ImportReport>((resolve) => (finish = resolve)));
+    await render('local');
+    await importIt();
+    expect(welcomeHold.get()).toBe(true);
+    await act(async () => vi.advanceTimersByTime(STOP_WAITING_AFTER_MS - 1));
+    expect(button('Stop waiting')).toBeUndefined();
+    await act(async () => vi.advanceTimersByTime(1));
+    // It cannot stop the server, so it is not called Cancel, and it says what may still happen.
+    expect(button('Cancel')).toBeUndefined();
+    expect(text()).toContain('If you stop waiting, the workspace may still appear when the server finishes.');
+    vi.useRealTimers();
+    await act(async () => button('Stop waiting')!.click());
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+    expect(welcomeHold.get()).toBe(false);
+    expect(text()).toContain('Name your workspace');
+    // The server finishes after all: the screen was let go, so its report does not take the question's place.
+    await act(async () => finish(report));
+    expect(welcomeHold.report()).toBeNull();
+    expect(text()).toContain('Name your workspace');
   });
 });

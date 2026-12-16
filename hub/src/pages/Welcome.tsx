@@ -113,7 +113,7 @@ function Imported({ report }: { report: ImportReport }) {
         <Button
           size="lg"
           className="w-full"
-          render={<Link ref={open} to={`/w/${report.workspaceId}/inbox`} onClick={() => welcomeHold.set(false)} />}
+          render={<Link ref={open} to={`/w/${report.workspaceId}/inbox`} onClick={() => welcomeHold.release()} />}
         >
           Open {report.name}
         </Button>
@@ -126,8 +126,9 @@ function Imported({ report }: { report: ImportReport }) {
 }
 
 /** "Import a workspace export": a quiet link that opens the import in a dialog. The dialog stays open while the
- *  import runs, and hands the report to the screen once the workspace is made. */
-function ImportLink({ onImported }: { onImported: (report: ImportReport) => void }) {
+ *  import runs, and hands the report to the screen once the workspace is made. A long import offers Stop waiting,
+ *  which closes the dialog: the person is never held by a server that does not answer. */
+function ImportLink({ onImported }: { onImported: (ticket: number, report: ImportReport) => void }) {
   const [open, setOpen] = useState(false);
   const [running, setRunning] = useState(false);
   return (
@@ -144,9 +145,10 @@ function ImportLink({ onImported }: { onImported: (report: ImportReport) => void
           <ImportCard
             onWelcome
             onBusyChange={setRunning}
-            onImported={(report) => {
+            onStopWaiting={() => setOpen(false)}
+            onImported={(report, ticket) => {
               setOpen(false);
-              onImported(report);
+              onImported(ticket, report);
             }}
           />
         </DialogContent>

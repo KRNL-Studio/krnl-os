@@ -28,6 +28,11 @@ export function activeHomeId(): string {
 
 const apiBase = () => (import.meta.env.VITE_ATLAS_API_URL || '').replace(/\/+$/, '');
 
+/** The address of `path` on the page's own API: where a request to the Local home goes (localTransport). */
+export function pageApiUrl(path: string): string {
+  return `${apiBase()}${path}`;
+}
+
 /** A request to `client`'s home, or to the page's own API with none. On a remote home its transport sets the
  *  sign-in, whatever `init` carries, and the request is aborted if that home closes. */
 export function fetchOn(client: ConvexReactClient | null, path: string, init?: RequestInit): Promise<Response> {

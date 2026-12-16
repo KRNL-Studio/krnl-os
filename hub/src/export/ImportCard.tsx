@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { LoaderCircle, Upload } from 'lucide-react';
 import { useAuth } from '@/auth';
@@ -13,50 +13,104 @@ import { importWorkspaceExport, leftOutLabel, summary, welcomeHold, type ImportR
  * out and why, and a way into the new workspace. Used on first run (Welcome) and in Settings.
  */
 
+/** How long an import runs before the card offers to stop waiting for it. */
+export const STOP_WAITING_AFTER_MS = 30_000;
+
 /**
  * `onWelcome`: on the first-run screen, which stays open until the report has been read. There the report is the
- * screen's own (Welcome shows it in place of "Name your workspace"), so it goes to `onImported` rather than here.
- * `onBusyChange` says when an import starts and ends, so a dialog round the card can stay open while it runs.
+ * screen's own (Welcome shows it in place of "Name your workspace"), so it goes to `onImported` with the hold's
+ * ticket rather than here. `onBusyChange` says when an import starts and ends, so a dialog round the card can stay
+ * open while it runs. After STOP_WAITING_AFTER_MS the card offers "Stop waiting": the core cannot be stopped, so it
+ * only stops this card waiting for the answer, lets go of the welcome screen, and calls `onStopWaiting`.
  */
 export function ImportCard({
   onWelcome = false,
   onImported,
   onBusyChange,
+  onStopWaiting,
 }: {
   onWelcome?: boolean;
-  onImported?: (report: ImportReport) => void;
+  onImported?: (report: ImportReport, ticket: number) => void;
   onBusyChange?: (busy: boolean) => void;
+  onStopWaiting?: () => void;
 }) {
   const { getAccessToken } = useAuth();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<ImportReport | null>(null);
+  /** Percent of the ZIP sent, while it goes up; null once it has, or where the request cannot say. */
+  const [sent, setSent] = useState<number | null>(null);
+  const [slow, setSlow] = useState(false);
+  // The import this card waits for. Stop waiting moves it on, so a late answer to the one given up on is dropped.
+  const waiting = useRef(0);
+  const ticket = useRef(0);
+
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setTimeout(() => setSlow(true), STOP_WAITING_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [busy]);
 
   const run = async (file: File) => {
+    const mine = ++waiting.current;
     setBusy(file.name);
+    setSlow(false);
+    setSent(null);
     onBusyChange?.(true);
     setError(null);
     setReport(null);
-    if (onWelcome) welcomeHold.set(true);
+    const held = onWelcome ? welcomeHold.start() : 0;
+    ticket.current = held;
+    const onSent = (done: number, total: number) => {
+      if (waiting.current === mine) setSent(done < total ? Math.floor((done / total) * 100) : null);
+    };
     try {
-      const made = await importWorkspaceExport(file, getAccessToken);
-      if (onImported) onImported(made);
+      const made = await importWorkspaceExport(file, getAccessToken, onSent);
+      if (waiting.current !== mine) return;
+      if (onImported) onImported(made, held);
       else setReport(made);
     } catch (e) {
-      if (onWelcome) welcomeHold.set(false);
+      if (onWelcome) welcomeHold.release(held);
+      if (waiting.current !== mine) return;
       setError(e instanceof Error ? e.message : 'The import failed.');
     } finally {
-      setBusy(null);
-      onBusyChange?.(false);
+      if (waiting.current === mine) {
+        setBusy(null);
+        setSent(null);
+        onBusyChange?.(false);
+      }
     }
+  };
+
+  const stopWaiting = () => {
+    waiting.current++;
+    if (onWelcome) welcomeHold.release(ticket.current);
+    setBusy(null);
+    setSent(null);
+    setSlow(false);
+    onBusyChange?.(false);
+    onStopWaiting?.();
   };
 
   return (
     <div className="max-w-xl space-y-3 text-left">
       {busy ? (
-        <p className="flex items-center gap-2 text-base text-muted-foreground" role="status">
-          <LoaderCircle className="size-4 animate-spin" aria-hidden /> Importing {busy}. This can take a minute.
-        </p>
+        <>
+          <p className="flex items-center gap-2 text-base text-muted-foreground" role="status">
+            <LoaderCircle className="size-4 animate-spin" aria-hidden />
+            {sent !== null ? `Sending ${busy}: ${sent}%` : `Importing ${busy}. This can take a minute.`}
+          </p>
+          {slow && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <p className="text-xs text-subtle-foreground">
+                If you stop waiting, the workspace may still appear when the server finishes.
+              </p>
+              <Button type="button" size="sm" variant="ghost" onClick={stopWaiting}>
+                Stop waiting
+              </Button>
+            </div>
+          )}
+        </>
       ) : (
         <label className={cn(buttonVariants({ variant: 'secondary' }), 'h-9 cursor-pointer')}>
           <Upload className="size-4" aria-hidden />
@@ -88,7 +142,7 @@ export function ImportCard({
           <ReportNotes report={report} />
           <Button
             className="h-9"
-            render={<Link to={`/w/${report.workspaceId}/inbox`} onClick={() => welcomeHold.set(false)} />}
+            render={<Link to={`/w/${report.workspaceId}/inbox`} onClick={() => welcomeHold.release()} />}
           >
             Open {report.name}
           </Button>
