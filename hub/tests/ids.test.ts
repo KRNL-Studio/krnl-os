@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
 import { isIdOf, tableNumberOf } from '../src/lib/ids';
 import { newId, tableNumberOf as serverTableNumberOf } from '../server/engine/ids';
@@ -44,4 +45,14 @@ test('a mistyped or cut-off link is not an id', () => {
     expect(isIdOf(id, 'issues'), id).toBe(false);
   }
   expect(isIdOf(undefined, 'issues')).toBe(false);
+});
+
+test('a workspace id is read back to the workspaces table, the number both backends give it', () => {
+  // The Shell checks a workspace link's id before it asks (src/shell/Shell.tsx).
+  expect(isIdOf(newId(10017), 'workspaces')).toBe(true);
+  expect(isIdOf(ISSUE, 'workspaces')).toBe(false);
+  expect(isIdOf(PROJECT, 'workspaces')).toBe(false);
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+  expect(read('../server/engine/registry.ts')).toMatch(/\n\s+workspaces: 10017,/);
+  expect(read('../../krnl/crates/krnl-core/src/id.rs')).toMatch(/Workspaces = 10017 => "workspaces"/);
 });

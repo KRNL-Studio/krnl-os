@@ -17,9 +17,13 @@ vi.mock('../src/backend/react', () => ({
 vi.mock('../src/auth', () => ({ useAuth: () => ({ signOut: vi.fn(), user: null }) }));
 
 const { Shell } = await import('../src/shell/Shell');
+const { isIdOf } = await import('../src/lib/ids');
 const { ThemeProvider } = await import('../src/lib/theme');
 
-const ID = 'jd7a4b8c9e2f3g5h6k7m8n9p0q1r2s3t';
+// A workspace's id (table 10017 in both backends) that no workspace has.
+const ID = 'm570pc2nfafw9t8e6dc7v8p7xg8kc000';
+// The shape of an id, but of another table (boards): both backends refuse it with a plain "Server Error".
+const OTHER_TABLE = 'jd7a4b8c9e2f3g5h6k7m8n9p0q1r2s3t';
 const LOST = 'This workspace does not exist or was deleted';
 
 let root: ReturnType<typeof createRoot>;
@@ -50,8 +54,10 @@ const app = (path: string) =>
     ),
   );
 
-test('the id has the right shape', () => {
-  expect(ID).toMatch(/^[0-9a-hjkmnp-tv-z]{32}$/);
+test('the ids are what they say', () => {
+  expect(isIdOf(ID, 'workspaces')).toBe(true);
+  expect(OTHER_TABLE).toMatch(/^[0-9a-hjkmnp-tv-z]{32}$/);
+  expect(isIdOf(OTHER_TABLE, 'workspaces')).toBe(false);
 });
 
 test('an unknown workspace is Not found, and stays on its link', async () => {
@@ -61,9 +67,13 @@ test('an unknown workspace is Not found, and stays on its link', async () => {
   expect(host.textContent).not.toContain('Start');
 });
 
-test('a link with no workspace shape is Not found too', async () => {
-  await act(async () => root.render(app('/w/not-an-id')));
-  expect(host.textContent).toContain(LOST);
+test('a link with no workspace id is Not found too, with no call', async () => {
+  // Were the backend asked, its error would show "This page could not load".
+  answer = new Error('Server Error');
+  for (const id of ['not-an-id', OTHER_TABLE]) {
+    await act(async () => root.render(app(`/w/${id}`)));
+    expect(host.textContent, id).toContain(LOST);
+  }
 });
 
 test('a workspace that goes while open sends you back to the start', async () => {

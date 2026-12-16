@@ -82,7 +82,7 @@ import { ProjectsEmpty } from './ProjectsEmpty';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
 import { modalOpen, modifierShortcut, pageKey } from '@/lib/keys';
-import { looksLikeId } from '@/lib/ids';
+import { isIdOf } from '@/lib/ids';
 import { useTexture, type Texture } from '@/lib/texture';
 import { ShortcutSheet } from './ShortcutSheet';
 import { inboxBadge } from './inboxBadge';
@@ -102,8 +102,9 @@ const KnowledgeWebMcp = lazy(() => import('@/knowledge/KnowledgeWebMcp').then((m
 
 export function Shell() {
   const { workspaceId } = useParams();
-  // A link whose id has no workspace's shape is Not found at once, with no call (spec 3.18).
-  const wellFormed = looksLikeId(workspaceId);
+  // A link whose id is not a workspace's is Not found at once, with no call (spec 3.18): the backends answer an id of
+  // another table, or no id at all, with a plain error, which showed "This page could not load".
+  const wellFormed = isIdOf(workspaceId, 'workspaces');
   const data = useQuery(api.workspaces.get, wellFormed ? { workspaceId: workspaceId as Id<'workspaces'> } : 'skip');
   const visit = useMutation(api.workspaces.visit);
   const navigate = useNavigate();

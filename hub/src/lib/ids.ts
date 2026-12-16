@@ -17,7 +17,7 @@ export function looksLikeId(value: string | null | undefined): value is string {
 const ALPHABET = '0123456789abcdefghjkmnpqrstvwxyz';
 
 /** The numbers both backends give the tables a page reads by an id from its address. Never renumber one. */
-const TABLES = { issues: 10008 } as const;
+const TABLES = { issues: 10008, workspaces: 10017 } as const;
 
 /** The table number an id was made for, or null if it is not an id. */
 export function tableNumberOf(id: string): number | null {
