@@ -62,14 +62,16 @@ export function SetValueRow({
           {onSave && (cap ? ' You can change it.' : ' Is this your real balance?')}
         </p>
         {onSave && (
-          <>
-            <Button size="sm" variant="secondary" disabled={busy} onClick={() => commit(pending)}>{cap ? 'Confirm' : 'Keep'}</Button>
+          <div role="group" aria-label={label} className="flex shrink-0 items-center gap-2">
+            <Button size="sm" variant="secondary" disabled={busy} onClick={() => commit(pending)}>
+              {cap ? 'Confirm' : 'Keep'}
+            </Button>
             {cap ? (
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => setOpen(true)}>Change</Button>
             ) : (
               <Button size="sm" variant="ghost" disabled={busy} onClick={() => commit(null)}>Clear</Button>
             )}
-          </>
+          </div>
         )}
       </div>
     );

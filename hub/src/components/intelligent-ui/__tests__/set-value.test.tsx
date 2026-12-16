@@ -101,6 +101,8 @@ describe("a widget's unset value", () => {
       <IntelligentUiBlock spec={spec} blockId={widget.id} data={data()} context={context} onSetValue={onSetValue} />,
     ));
     expect(host.textContent).toContain('42,00,000 (unconfirmed). Is this your real balance?');
+    const choices = host.querySelector('[role="group"][aria-label="Cash in the bank in rupees"]');
+    expect([...choices?.querySelectorAll('button') ?? []].map((b) => b.textContent)).toEqual(['Keep', 'Clear']);
     await act(async () => button(choice)!.click());
     const update = { blockId: widget.id, key: 'cashInBank', value: expected };
     expect(onSetValue).toHaveBeenCalledWith(update);
