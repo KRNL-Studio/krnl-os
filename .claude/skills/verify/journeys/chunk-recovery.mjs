@@ -24,6 +24,10 @@ export default async ({ page, url, state, shot }) => {
   await page.goto(url('/'));
   await signIn.waitFor();
   await page.waitForLoadState('networkidle');
+  await page.evaluate(() => {
+    window.rejections = [];
+    window.addEventListener('unhandledrejection', (e) => window.rejections.push(String(e.reason)));
+  });
   const failed = page.waitForEvent('requestfailed', (r) => r.url().includes('/boot-'));
   await page.context().setOffline(true);
   try {
@@ -33,10 +37,16 @@ export default async ({ page, url, state, shot }) => {
     await page.context().setOffline(false);
   }
   await page.evaluate(() => fetch('/api/health'));
+  assert.deepEqual(await page.evaluate(() => window.rejections), []);
   check('Sign in hover', 0, 1);
 
-  // The demo fails again after the automatic reload. Other sections and Sign in stay usable.
-  await page.route(/\/assets\/Terminal-[^/]+\.js$/, missing);
+  // Start a new document so no failed module from the offline hover can trigger this check.
+  await page.goto(url('/'));
+  let misses = 0;
+  await page.route(/\/assets\/Terminal-[^/]+\.js$/, (route) => {
+    misses++;
+    return missing(route);
+  });
   const demos = page.getByRole('link', { name: 'Agents', exact: true }).first();
   const loaded = page.waitForEvent('load');
   await demos.click();
@@ -45,7 +55,8 @@ export default async ({ page, url, state, shot }) => {
   await failure.waitFor();
   await reload.scrollIntoViewIfNeeded();
   assert.ok(await signIn.isVisible());
-  check('Landing demo', 1, 1);
+  assert.equal(misses, 2);
+  check('Landing demo', 1, 2);
   await shot('landing-demo');
   await page.evaluate(() => sessionStorage.removeItem('atlas.chunkReload'));
 
@@ -72,7 +83,8 @@ export default async ({ page, url, state, shot }) => {
   assert.match(await page.evaluate(() => window.cssFailure), /Unable to preload CSS/);
   check('Agents hover', 0, 0);
   await agents.click();
-  await page.getByText('No devices connected', { exact: true }).waitFor();
+  const empty = page.getByText('No devices connected', { exact: true });
+  await empty.or(page.locator('.agents-page section')).first().waitFor();
   const rules = await page.evaluate(() => [...document.styleSheets].find((s) => s.href?.includes('AgentsPage-'))?.cssRules.length);
   console.log('Agents stylesheet rules', rules);
   assert.ok(rules > 0);
