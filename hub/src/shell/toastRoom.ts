@@ -8,9 +8,29 @@
 
 /** The marker on a box toasts keep clear of. */
 export const TOAST_CLEAR = '[data-toast-clear]';
-/** What toasts keep clear of on a phone: the marked boxes, and an open dialog, sheet or menu sheet, which all rise
- *  from the bottom or fill the screen there. */
-export const TOAST_CLEAR_PHONE = `${TOAST_CLEAR}, [data-slot='dialog-content'], [data-slot='sheet-content'], [data-slot='menu-sheet']`;
+/** A phone's dialog, sheet and menu sheet: each rises from the bottom or fills the screen there. */
+export const PHONE_SHEETS = "[data-slot='dialog-content'], [data-slot='sheet-content'], [data-slot='menu-sheet']";
+/** What toasts keep clear of on a phone: the marked boxes, an open dialog, sheet or menu sheet, and a list or popover
+ *  opened from one (a select's options, a date's calendar), which would otherwise sit under the toast. */
+export const TOAST_CLEAR_PHONE = `${TOAST_CLEAR}, ${PHONE_SHEETS}, [data-slot='select-content'], [data-slot='popover-content']`;
+
+/** What holds the page out of reach while it is open. */
+const MODAL = `${PHONE_SHEETS}, [data-slot='command-dialog']`;
+
+/**
+ * Whether a box is out of reach behind an open dialog or sheet (the page's composer while a dialog is up): made inert,
+ * or hidden from assistive tech while the topmost dialog or sheet does not hold it. A context menu or a list that
+ * opens hides the rest of the page from assistive tech too, but the box is still there to press once it closes, so the
+ * toasts keep clear of it then and do not start low and jump.
+ */
+export function behind(box: Element): boolean {
+  if (box.closest('[inert]')) return true;
+  if (!box.closest('[aria-hidden="true"]')) return false;
+  const layers = document.querySelectorAll(MODAL);
+  const top = layers[layers.length - 1];
+  return !!top && !top.contains(box);
+}
+
 /** The toasts' distance from the window's right and bottom edges on a computer, in CSS px: the panel's 8 px inset
  *  plus 16. */
 export const TOAST_EDGE = 24;

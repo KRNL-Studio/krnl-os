@@ -117,19 +117,53 @@ describe('AppToaster on a computer', () => {
     for (const c of ['touch-face', 'h-6!', 'bg-transparent!', 'text-xs!', 'hover:bg-fill-hover!']) expect(undo.classList.contains(c), c).toBe(true);
   });
 
+  test('toasts are in Geist, with a text-2 success check and an error icon in the danger hue', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    toast.success('Link copied');
+    toast.error('Could not save');
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(document.querySelectorAll('[data-sonner-toast]').length).toBe(2);
+    });
+    // Sonner's stylesheet gives its list the system face; the list's own style puts Geist back.
+    expect(document.querySelector<HTMLElement>('[data-sonner-toaster]')?.style.fontFamily).toBe('var(--font-sans)');
+    const icon = (type: string) => document.querySelector(`[data-sonner-toast][data-type="${type}"] [data-icon] svg`);
+    expect(icon('success')?.classList.contains('text-muted-foreground')).toBe(true);
+    expect(icon('error')?.classList.contains('text-danger-fg')).toBe(true);
+  });
+
   test('a box behind an open dialog does not lift the toasts', async () => {
     await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    const dialog = document.createElement('div');
+    dialog.setAttribute('data-slot', 'dialog-content');
     for (const hide of [['inert', ''], ['aria-hidden', 'true']]) {
       const page = document.createElement('div');
       page.setAttribute(hide[0], hide[1]);
       document.body.append(page);
       page.append(composerAt(788));
+      document.body.append(dialog);
       const id = toast(`Saved ${hide[0]}`);
       await shown(`Saved ${hide[0]}`);
       expect(lift(), hide[0]).toBe('');
       act(() => void toast.dismiss(id));
       page.remove();
     }
+  });
+
+  // A context menu hides the rest of the page from assistive tech while it is open. The composer beside it is still
+  // there, so a toast fired from its action keeps clear of it rather than starting low and jumping once it closes.
+  test('a box hidden only by an open menu still lifts the toasts', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    const page = document.createElement('div');
+    page.setAttribute('aria-hidden', 'true');
+    document.body.append(page);
+    page.append(composerAt(788));
+    const menu = document.createElement('div');
+    menu.setAttribute('data-slot', 'context-menu-content');
+    document.body.append(menu);
+    toast('Link copied');
+    await shown('Link copied');
+    expect(lift()).toBe('120px');
   });
 
   test('a box put behind a dialog while a toast shows lets the toast back down', async () => {
@@ -261,6 +295,66 @@ describe('AppToaster on a phone', () => {
     expect(style('--toast-room')).toBe('76px');
   });
 
+  // A list opened in a sheet hides the sheet from assistive tech. The sheet dropped out of what the toasts keep clear
+  // of, so a toast fell to the foot of the screen, over the options and the sheet's main button.
+  test('with a list open in a sheet, they stay above the sheet and the list', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    const hidden = boxAt({ 'aria-hidden': 'true' }, 0, 0);
+    const sheet = boxAt({ 'data-slot': 'dialog-content' }, 500, 344);
+    hidden.append(sheet);
+    const footer = boxAt({ 'data-toast-clear': '' }, 780, 64);
+    sheet.append(footer);
+    boxAt({ 'data-slot': 'select-content' }, 300, 240);
+    toast.error('Choose a project');
+    await shown('Choose a project');
+    expect(style('--toast-bottom')).toBe(`${844 - 300 + 8}px`);
+  });
+
+  // A toast made every full-height sheet shorter while it showed: an open thread sheet dropped by the toast's height
+  // and came back when it went.
+  test('a sheet already open does not move when a toast comes or goes; one opened under a toast starts below it', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    const open = boxAt({ 'data-slot': 'sheet-content' }, 0, 844);
+    const id = toast('Saved');
+    await shown('Saved');
+    expect(style('--toast-room')).toBe('76px');
+    expect(open.style.getPropertyValue('--sheet-room')).toBe('0px');
+    const later = boxAt({ 'data-slot': 'sheet-content' }, 76, 768);
+    await vi.waitFor(() => expect(later.style.getPropertyValue('--sheet-room')).toBe('76px'));
+    act(() => void toast.dismiss(id));
+    await vi.waitFor(async () => {
+      await act(async () => {});
+      expect(document.querySelector('[data-sonner-toast]')).toBeNull();
+    });
+    expect(style('--toast-room')).toBe('');
+    // Neither moves as the toast goes.
+    expect(open.style.getPropertyValue('--sheet-room')).toBe('0px');
+    expect(later.style.getPropertyValue('--sheet-room')).toBe('76px');
+  });
+
+  // iOS keeps a focused field above the keyboard by scrolling the visual viewport, not the page, and says so with
+  // the viewport's own scroll event.
+  test('a scroll of the visual viewport places them again, and stops being heard once they are gone', async () => {
+    const viewport = Object.assign(new EventTarget(), { offsetTop: 0, height: 844, width: 390 });
+    const add = vi.spyOn(viewport, 'addEventListener');
+    const remove = vi.spyOn(viewport, 'removeEventListener');
+    vi.stubGlobal('visualViewport', viewport);
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    let top = 780;
+    const composer = boxAt({ 'data-toast-clear': '' }, 0, 44);
+    composer.getBoundingClientRect = () => DOMRect.fromRect({ x: 0, y: top, width: 390, height: 44 });
+    toast('Message sent');
+    await shown('Message sent');
+    expect(style('--toast-bottom')).toBe('72px');
+    top = 480;
+    await act(async () => void viewport.dispatchEvent(new Event('scroll')));
+    await vi.waitFor(() => expect(style('--toast-bottom')).toBe(`${844 - 480 + 8}px`));
+    act(() => root.unmount());
+    expect(add.mock.calls.map((c) => c[0])).toContain('scroll');
+    expect(remove.mock.calls.map((c) => c[0])).toContain('scroll');
+    root = createRoot(host);
+  });
+
   // F53: collapsed, the toasts behind the front one showed as empty bars. The stack is open, so each one reads, and
   // the room it takes counts every toast in it.
   test('two toasts both show in full, and the room counts both', async () => {
@@ -277,9 +371,11 @@ describe('AppToaster on a phone', () => {
   });
 });
 
-test('a dialog, a sheet and a menu sheet on a phone leave the toasts their room at the top', () => {
+test('a dialog, a sheet and a menu sheet on a phone leave the toasts the room they had when it opened', () => {
   const css = readFileSync(resolve(import.meta.dirname, '../src/mobile.css'), 'utf8');
-  const rule = (slot: string) => new RegExp(`\\[data-slot='${slot}'\\] \\{[^}]*--toast-room`).test(css);
+  const rule = (slot: string) => new RegExp(`\\[data-slot='${slot}'\\] \\{[^}]*--sheet-room`).test(css);
+  // The room of the moment (--toast-room) would move a sheet that is already open.
+  expect(css).not.toMatch(/var\(--toast-room/);
   expect(rule('dialog-content')).toBe(true);
   expect(rule('sheet-content')).toBe(true);
   // The account menu is ten rows: on a short phone it reached 56 px from the top, under a toast.

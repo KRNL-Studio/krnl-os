@@ -124,8 +124,9 @@
     right: env(safe-area-inset-right);
     width: auto;
     max-width: none;
-    /* Below any toast showing (--toast-room, src/shell/AppToaster.tsx), so none covers a button in it. */
-    max-height: calc(var(--visual-h, 100dvh) - max(env(safe-area-inset-top), var(--toast-room, 0px)) - 8px);
+    /* Below any toast showing when it opened (--sheet-room, src/shell/AppToaster.tsx), so none covers a button in it.
+       It is fixed at opening: an open sheet never moves when a toast comes or goes. */
+    max-height: calc(var(--visual-h, 100dvh) - max(env(safe-area-inset-top), var(--sheet-room, 0px)) - 8px);
     /* Kept: a running animation beats every normal rule, and the dialog's enter keyframes move it 4 px. */
     transform: none !important;
     translate: none;
@@ -170,9 +171,9 @@
     overflow-y: auto;
   }
   [data-slot='sheet-content'] {
-    top: calc(var(--visual-top, 0px) + var(--toast-room, 0px));
+    top: calc(var(--visual-top, 0px) + var(--sheet-room, 0px));
     bottom: auto;
-    height: calc(var(--visual-h, 100dvh) - var(--toast-room, 0px));
+    height: calc(var(--visual-h, 100dvh) - var(--sheet-room, 0px));
     padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
     gap: 0;
     overflow: hidden;
@@ -232,8 +233,8 @@
      taller than the screen. */
   [data-slot='menu-sheet'] {
     bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh)));
-    /* Below any toast showing too (--toast-room, src/shell/AppToaster.tsx), so none covers its top rows. */
-    max-height: calc(var(--visual-h, 100dvh) - max(56px, var(--toast-room, 0px)));
+    /* Below any toast showing when it opened too (--sheet-room, src/shell/AppToaster.tsx), so none covers its top rows. */
+    max-height: calc(var(--visual-h, 100dvh) - max(56px, var(--sheet-room, 0px)));
     overflow-y: auto;
     padding: 8px max(8px, env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
   }
