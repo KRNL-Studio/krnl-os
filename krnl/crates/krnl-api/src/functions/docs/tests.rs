@@ -391,16 +391,23 @@ fn a_revision_too_wide_to_lay_out_says_what_to_do_and_writes_nothing() {
     let before = read(&w, &id);
     let cells: Vec<Value> =
         (0..2).map(|_| json!({ "type": "tableCell", "content": [], "props": { "colspan": 600 } })).collect();
-    let blocks = json!([{ "id": "t", "type": "table",
+    let spanned = json!([{ "id": "t", "type": "table",
         "content": { "type": "tableContent", "rows": [{ "cells": ["first"] }, { "cells": cells }] } }]);
-    w.put(Table::DocRevisions, json!({ "docId": id, "workspaceId": w.ws, "revision": 90, "blocks": blocks, "createdBy": w.me, "createdAt": now_ms() }));
-    assert_error(
-        w.call(&w.owner, "docs:restore", json!({ "docId": id, "revision": 90, "expectedRevision": before["revision"], "baseVersion": before["baseVersion"] })),
-        "bad_request",
-        "This revision of \"Editing regression\" has a table wider than 1,000 columns, so it cannot be restored as it \
-         is. Copy what you need from it into the page instead",
-    );
-    assert_eq!(read(&w, &id), before);
+    // As the editor makes a wide table: every row as wide, with a width for each column.
+    let even = json!([{ "id": "t", "type": "table", "content": { "type": "tableContent",
+        "columnWidths": vec![Value::Null; 1001], "rows": vec![json!({ "cells": vec![json!("x"); 1001] }); 2] } }]);
+    // A revision kept only as Markdown, with the table as a pipe table.
+    let markdown = json!(krnl_docs::blocknote::blocks_to_markdown(even.as_array().unwrap()));
+    for (revision, field, content) in [(90, "blocks", spanned), (91, "blocks", even), (92, "markdown", markdown)] {
+        w.put(Table::DocRevisions, json!({ "docId": id, "workspaceId": w.ws, "revision": revision, field: content, "createdBy": w.me, "createdAt": now_ms() }));
+        assert_error(
+            w.call(&w.owner, "docs:restore", json!({ "docId": id, "revision": revision, "expectedRevision": before["revision"], "baseVersion": before["baseVersion"] })),
+            "bad_request",
+            "This revision of \"Editing regression\" has a table with more than 1,000 columns, 1,000 rows or 10,000 \
+             cells, so it cannot be restored as it is. Copy what you need from it into the page instead",
+        );
+        assert_eq!(read(&w, &id), before);
+    }
 }
 
 #[test]

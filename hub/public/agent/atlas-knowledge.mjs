@@ -271,47 +271,67 @@ export async function exportArchive(call, options = {}) {
   const archive = makeArchive(documents, { files, source: options.source }); validateArchive(archive); return archive;
 }
 
-/** The most grid columns a table may take, spans counted, as the core lays tables out (krnl-docs
- *  MAX_TABLE_COLUMNS). An archive made before that limit, or by the legacy backend, can hold a wider one. */
-const MAX_TABLE_COLUMNS = 1000;
-function wideTable(blocks) {
+/** A table the core will not lay out as a page (krnl-docs document.rs holds_oversized_table): more than
+ *  1,000 rows, 1,000 cells in a row, 10,000 cells or 1,000 column widths, a span over 1,000, or a row
+ *  wider than 1,000 grid columns, spans counted. The editor never checks a table's size, so a stored page
+ *  or an archive can hold one. */
+const TABLE_LIMIT = 1000, TABLE_CELLS = 10000;
+function largeTable(blocks) {
+  const span = (cell, name) => { const n = cell && typeof cell === 'object' ? cell.props?.[name] : undefined; return Number.isSafeInteger(n) ? n : undefined; };
   for (const block of Array.isArray(blocks) ? blocks : []) {
-    for (const row of block?.type === 'table' && Array.isArray(block.content?.rows) ? block.content.rows : []) {
-      let width = 0;
-      for (const cell of Array.isArray(row?.cells) ? row.cells : []) {
-        const span = cell && typeof cell === 'object' ? cell.props?.colspan : undefined;
-        // One span past the limit is refused on its own, with its own message.
-        if (Number.isSafeInteger(span) && span > MAX_TABLE_COLUMNS) break;
-        width += Number.isSafeInteger(span) && span > 1 ? span : 1;
-        if (width > MAX_TABLE_COLUMNS) return true;
+    if (block?.type === 'table') {
+      const content = block.content ?? {}, rows = Array.isArray(content.rows) ? content.rows : [];
+      if ((Array.isArray(content.columnWidths) && content.columnWidths.length > TABLE_LIMIT) || rows.length > TABLE_LIMIT) return true;
+      let cells = 0;
+      for (const row of rows) {
+        const list = Array.isArray(row?.cells) ? row.cells : [];
+        cells += list.length;
+        if (list.length > TABLE_LIMIT || cells > TABLE_CELLS) return true;
+        let width = 0;
+        for (const cell of list) {
+          if (span(cell, 'colspan') > TABLE_LIMIT || span(cell, 'rowspan') > TABLE_LIMIT) return true;
+          // A span the core refuses for what it is (0, negative, fractional) counts as one column here.
+          width += span(cell, 'colspan') > 1 ? span(cell, 'colspan') : 1;
+        }
+        if (width > TABLE_LIMIT) return true;
       }
     }
-    if (wideTable(block?.children)) return true;
+    if (largeTable(block?.children)) return true;
   }
   return false;
 }
-/** The blocks a page written only as Markdown keeps in its `atlas-block` fences, where a table that
- *  standard Markdown cannot carry goes (krnl-docs blocknote.rs). A fence that does not parse is left to the core. */
-function fencedBlocks(markdown) {
-  const blocks = [], lines = typeof markdown === 'string' ? markdown.split('\n') : [];
+/** Whether a page written only as Markdown holds such a table: in an `atlas-block` fence, where a table
+ *  standard Markdown cannot carry goes (krnl-docs blocknote.rs), or as a pipe table. A pipe table is
+ *  measured by its delimiter row and the rows that follow it. A fence that does not parse is left to the core. */
+function largeMarkdownTable(markdown) {
+  const lines = typeof markdown === 'string' ? markdown.split('\n') : [], blocks = [];
+  const delimiter = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
   for (let i = 0; i < lines.length; i++) {
     const open = /^(\s*)(`{3,})atlas-block\s*$/.exec(lines[i]);
-    if (!open) continue;
-    const [, pad, fence] = open, body = [];
-    for (i++; i < lines.length && lines[i] !== pad + fence; i++) body.push(lines[i].startsWith(pad) ? lines[i].slice(pad.length) : lines[i]);
-    try { blocks.push(JSON.parse(body.join('\n'))); } catch { /* the core names a broken fence itself */ }
+    if (open) {
+      const [, pad, fence] = open, body = [];
+      for (i++; i < lines.length && lines[i] !== pad + fence; i++) body.push(lines[i].startsWith(pad) ? lines[i].slice(pad.length) : lines[i]);
+      try { blocks.push(JSON.parse(body.join('\n'))); } catch { /* the core names a broken fence itself */ }
+      continue;
+    }
+    if (i > 0 && lines[i - 1].includes('|') && lines[i].includes('-') && delimiter.test(lines[i])) {
+      const columns = lines[i].trim().replace(/^\|/, '').replace(/\|$/, '').split('|').length;
+      let rows = 1;
+      while (i + 1 < lines.length && lines[i + 1].trim() !== '' && lines[i + 1].includes('|')) { i++; rows++; }
+      if (columns > TABLE_LIMIT || rows > TABLE_LIMIT || columns * rows > TABLE_CELLS) return true;
+    }
   }
-  return blocks;
+  return largeTable(blocks);
 }
 
 export async function restoreArchive(archive, call, options = {}) {
   const documents = validateArchive(archive);
   const refs = references(documents);
+  // The core refuses such a page, so check every page before the first is written, and on a dry run.
+  const large = documents.find(d => d.blocks ? largeTable(d.blocks) : largeMarkdownTable(d.markdown));
+  if (large) throw new Error(`"${large.title || 'Untitled'}" has a table with more than 1,000 columns, 1,000 rows or 10,000 cells, so nothing was restored. Split the table into smaller ones where the archive came from, export again and restore the new archive`);
   if (options.dryRun) return { documents: documents.length, attachments: archive.files?.length || 0, coverage: archive.coverage || { attachments: 'references' } };
   if (refs.size && !archive.coverage?.managedAttachmentsComplete) throw new Error('Archive is missing attachment bytes. Export --include-files before restoring documents with attachments');
-  // The core refuses such a page, so check every page before the first is written.
-  const wide = documents.find(d => wideTable(d.blocks ?? fencedBlocks(d.markdown)));
-  if (wide) throw new Error(`"${wide.title || 'Untitled'}" has a table wider than 1,000 columns, so nothing was restored. Split the table into narrower ones where the archive came from, export again and restore the new archive`);
   const storageMap = {};
   if (archive.files?.length && !options.upload) throw new Error('Attachment restore requires the authenticated upload service');
   const pending = new Map(documents.map(d => [idOf(d), d])), restored = new Map();

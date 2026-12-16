@@ -441,10 +441,9 @@ fn table_widths(blocks: &Value) -> AppResult<()> {
             for row in rows.into_iter().flatten() {
                 let cells = row.get("cells").and_then(Value::as_array).into_iter().flatten();
                 // Checked already: each span is from 1 to 1000, and a row has at most 1000 cells.
-                let width: u64 = cells
-                    .map(|cell| cell.get("props").and_then(|p| p.get("colspan")).and_then(Value::as_u64).unwrap_or(1))
-                    .sum();
-                if width > MAX_TABLE_COLUMNS {
+                let width: i64 =
+                    cells.map(|cell| safe_integer(cell.get("props").and_then(|p| p.get("colspan"))).unwrap_or(1)).sum();
+                if width > MAX_TABLE_COLUMNS as i64 {
                     return fail(TABLE_TOO_WIDE);
                 }
             }
@@ -454,6 +453,53 @@ fn table_widths(blocks: &Value) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `blocks` hold a table the core will not lay out as a page again, nested ones included: more
+/// than 1,000 rows, more than 1,000 cells in a row, more than 10,000 cells, more than 1,000 column widths,
+/// a span over 1,000, or a row wider than `MAX_TABLE_COLUMNS` grid columns, spans counted. Today's checks
+/// (`table_content`) and the core's width limit (`table_widths`) refuse each. The editor never runs them,
+/// so a stored page, a revision or an archive can hold such a table; callers that move one use this to
+/// name the page and say what to do (DECISIONS.md, 16 Dec 2026). The device kit's preflight
+/// (hub/public/agent/atlas-knowledge.mjs `largeTable`) measures the same.
+pub fn holds_oversized_table(blocks: &Value) -> bool {
+    blocks.as_array().into_iter().flatten().any(|block| {
+        (block.get("type") == Some(&json!("table")) && oversized_table(block.get("content")))
+            || block.get("children").is_some_and(holds_oversized_table)
+    })
+}
+
+fn oversized_table(content: Option<&Value>) -> bool {
+    let limit = MAX_TABLE_COLUMNS as usize;
+    let Some(content) = content else { return false };
+    if content.get("columnWidths").and_then(Value::as_array).is_some_and(|w| w.len() > limit) {
+        return true;
+    }
+    let rows = content.get("rows").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    if rows.len() > limit {
+        return true;
+    }
+    let mut cells = 0;
+    for row in rows {
+        let row = row.get("cells").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        cells += row.len();
+        if row.len() > limit || cells > 10_000 {
+            return true;
+        }
+        let mut width = 0;
+        for cell in row {
+            let span = |name: &str| safe_integer(cell.get("props").and_then(|p| p.get(name)));
+            if span("colspan").is_some_and(|n| n > 1000) || span("rowspan").is_some_and(|n| n > 1000) {
+                return true;
+            }
+            // A span the checks refuse (0, negative, fractional) is refused for that, not for size.
+            width += span("colspan").filter(|n| *n > 1).unwrap_or(1);
+        }
+        if width > MAX_TABLE_COLUMNS as i64 {
+            return true;
+        }
+    }
+    false
 }
 
 /// TS: lib/document.ts blocksNode: blocks as a checked document.
@@ -598,6 +644,44 @@ mod tests {
         assert!(is_table_too_wide(&blocks_node(&nested).unwrap_err()));
         // A thousand columns, spans counted, is still a table.
         blocks_node(&table(vec![json!({ "cells": [spanned(998), "a", "b"] })])).unwrap();
+    }
+
+    /// A table as the editor stores one and `node_to_block` reads it back: every row `columns` cells,
+    /// and a width for each column.
+    fn even_table(rows: usize, columns: usize) -> Value {
+        let row = json!({ "cells": vec![json!("x"); columns] });
+        json!([{ "type": "table", "content": { "type": "tableContent", "columnWidths": vec![Value::Null; columns],
+            "rows": vec![row; rows] } }])
+    }
+
+    #[test]
+    fn a_table_too_large_to_lay_out_is_told_apart_from_its_blocks_whatever_refuses_it() {
+        for (blocks, too_large) in [
+            (even_table(2, 1000), false),
+            (even_table(1000, 10), false),
+            (even_table(10, 1000), false),
+            // The editor's own shape, which today's checks refuse for its column widths or its cells.
+            (even_table(2, 1001), true),
+            (even_table(1001, 1), true),
+            (even_table(11, 1000), true),
+            (table(vec![json!({ "cells": [spanned(600), spanned(600)] })]), true),
+            (table(vec![json!({ "cells": [spanned(1001)] })]), true),
+            (
+                table(vec![json!({ "cells": [{ "type": "tableCell", "content": [], "props": { "rowspan": 1001 } }] })]),
+                true,
+            ),
+            (table(vec![json!({ "cells": [spanned(500), spanned(500)] })]), false),
+            // A span the checks refuse for what it is, not for its size.
+            (table(vec![json!({ "cells": [spanned(0), "x"] })]), false),
+            (json!([{ "type": "paragraph", "children": even_table(2, 1001) }]), true),
+            (json!([{ "type": "paragraph", "content": "no table" }]), false),
+        ] {
+            assert_eq!(holds_oversized_table(&blocks), too_large, "{blocks:.200}");
+            if too_large {
+                assert!(blocks_node(&blocks).is_err());
+            }
+        }
+        blocks_node(&even_table(2, 1000)).unwrap();
     }
 
     #[test]

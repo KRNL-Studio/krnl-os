@@ -738,38 +738,44 @@ fn a_page_with_a_table_too_wide_to_lay_out_is_named_and_nothing_comes_in() {
     let w = World::new("import-wide-table");
     let before = w.ok(&w.owner, "workspaces:mine", json!({})).as_array().unwrap().len();
     let docs_before = count_all(&w, Table::Docs);
-    let ws = new_id(Table::Workspaces);
-    let member = new_id(Table::Members);
     // As a page stored before the core's width limit exports: its blocks, and its Markdown carrying the
     // table in an atlas-block fence.
     let cell = json!({ "type": "tableCell", "content": [], "props": { "colspan": 600 } });
-    let blocks = json!([{ "id": "t", "type": "table", "props": {}, "children": [],
+    let spanned = json!([{ "id": "t", "type": "table", "props": {}, "children": [],
         "content": { "type": "tableContent", "columnWidths": [null], "rows": [{ "cells": ["first"] }, { "cells": [cell, cell] }] } }]);
-    let markdown = krnl_docs::blocknote::blocks_to_markdown(blocks.as_array().unwrap());
+    let markdown = krnl_docs::blocknote::blocks_to_markdown(spanned.as_array().unwrap());
     assert!(markdown.contains("atlas-block"), "{markdown}");
-    let tables = [
-        ("tables/workspaces.json", json!([{ "_id": ws, "_creationTime": 1.0, "name": "Wide", "color": "blue" }])),
-        (
-            "tables/members.json",
-            json!([{ "_id": member, "_creationTime": 1.0, "workspaceId": ws, "kind": "human",
-                     "name": "Rohit", "role": "owner", "userId": new_id(Table::Users) }]),
-        ),
-        (
-            "tables/docs.json",
-            json!([{ "_id": new_id(Table::Docs), "_creationTime": 1.0, "workspaceId": ws, "title": "Wide sheet",
-                     "markdown": markdown, "blocks": blocks, "createdBy": member, "updatedBy": member,
-                     "updatedAt": 0, "archived": false }]),
-        ),
-    ];
-    let texts: Vec<(&str, String)> = tables.iter().map(|(n, v)| (*n, v.to_string())).collect();
-    let bytes = zip_of(&texts.iter().map(|(n, t)| (*n, t.as_str())).collect::<Vec<_>>());
-    let error = import_into(&w, &w.owner, bytes).unwrap_err();
-    let Some(AppError::App { code: "bad_request", message }) = Some(&error) else { panic!("{error}") };
-    assert_eq!(
-        message,
-        "\"Wide sheet\" has a table wider than 1,000 columns, so nothing was imported. Split the table into \
-         narrower ones, export again and import the new file"
-    );
-    assert_eq!(w.ok(&w.owner, "workspaces:mine", json!({})).as_array().unwrap().len(), before);
-    assert_eq!(count_all(&w, Table::Docs), docs_before);
+    // As the editor makes a wide table, every row as wide: its Markdown is a pipe table.
+    let even = json!([{ "id": "t", "type": "table", "props": {}, "children": [], "content": { "type": "tableContent",
+        "columnWidths": vec![Value::Null; 1001], "rows": vec![json!({ "cells": vec![json!("x"); 1001] }); 2] } }]);
+    let even_markdown = krnl_docs::blocknote::blocks_to_markdown(even.as_array().unwrap());
+    for (blocks, markdown) in [(spanned, markdown), (even, even_markdown)] {
+        let ws = new_id(Table::Workspaces);
+        let member = new_id(Table::Members);
+        let tables = [
+            ("tables/workspaces.json", json!([{ "_id": ws, "_creationTime": 1.0, "name": "Wide", "color": "blue" }])),
+            (
+                "tables/members.json",
+                json!([{ "_id": member, "_creationTime": 1.0, "workspaceId": ws, "kind": "human",
+                         "name": "Rohit", "role": "owner", "userId": new_id(Table::Users) }]),
+            ),
+            (
+                "tables/docs.json",
+                json!([{ "_id": new_id(Table::Docs), "_creationTime": 1.0, "workspaceId": ws, "title": "Wide sheet",
+                         "markdown": markdown, "blocks": blocks, "createdBy": member, "updatedBy": member,
+                         "updatedAt": 0, "archived": false }]),
+            ),
+        ];
+        let texts: Vec<(&str, String)> = tables.iter().map(|(n, v)| (*n, v.to_string())).collect();
+        let bytes = zip_of(&texts.iter().map(|(n, t)| (*n, t.as_str())).collect::<Vec<_>>());
+        let error = import_into(&w, &w.owner, bytes).unwrap_err();
+        let Some(AppError::App { code: "bad_request", message }) = Some(&error) else { panic!("{error}") };
+        assert_eq!(
+            message,
+            "\"Wide sheet\" has a table with more than 1,000 columns, 1,000 rows or 10,000 cells, so nothing was \
+             imported. Split the table into smaller ones, export again and import the new file"
+        );
+        assert_eq!(w.ok(&w.owner, "workspaces:mine", json!({})).as_array().unwrap().len(), before);
+        assert_eq!(count_all(&w, Table::Docs), docs_before);
+    }
 }

@@ -27,6 +27,23 @@ struct Input {
     blocks: Option<Vec<Value>>,
 }
 
+/// What the refusals of a stored page, revision or archive page too large to lay out call its table.
+pub(crate) const OVERSIZED_TABLE: &str = "a table with more than 1,000 columns, 1,000 rows or 10,000 cells";
+
+/// Whether a page's content (`{ blocks }` or `{ markdown }`, as `prepare_document` takes it, or a revision)
+/// holds a table the core will not lay out as a page (`krnl_docs::document::holds_oversized_table`).
+/// Markdown, where such a table is a pipe table or an `atlas-block` fence, is read as blocks first.
+pub(crate) fn holds_oversized_table(content: &Value) -> bool {
+    if let Some(blocks) = content.get("blocks").filter(|b| b.is_array()) {
+        return krnl_docs::document::holds_oversized_table(blocks);
+    }
+    content
+        .get("markdown")
+        .and_then(Value::as_str)
+        .and_then(|markdown| markdown_to_blocks(markdown).ok())
+        .is_some_and(|blocks| krnl_docs::document::holds_oversized_table(&json!(blocks)))
+}
+
 // TS: hub/convex/docsNode.ts:14 prepareDocument
 pub(crate) fn prepare_document(a: Value) -> AppResult<Value> {
     let a: Input = args(a)?;

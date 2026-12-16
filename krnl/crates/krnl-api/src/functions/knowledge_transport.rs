@@ -7,7 +7,7 @@
 use std::sync::OnceLock;
 
 use krnl_core::{AppError, AppResult, Table};
-use krnl_docs::document::{blocks_node, document_markdown, is_table_too_wide};
+use krnl_docs::document::{blocks_node, document_markdown};
 use krnl_docs::revisions::{revision_content, RevisionKind};
 use krnl_store::{Doc, Index, Read, Write};
 use regex::Regex;
@@ -482,14 +482,14 @@ fn import_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResu
     Ok(result)
 }
 
-/// The Markdown of an exported page's blocks. A page stored before the core's table width limit (or by
-/// today's backend, which has none) can hold a table the core will not lay out as a page; its Markdown
-/// is made from its blocks directly, as a revision's is, so the export still holds it whole
-/// (DECISIONS.md, 16 Dec 2026).
+/// The Markdown of an exported page's blocks. A stored page can hold what today's checks of new blocks
+/// refuse, such as a table too large to lay out as a page, since the editor never runs them. Its Markdown
+/// is then made from its blocks directly, as a revision's is, so the export still holds it whole
+/// (DECISIONS.md, 16 Dec 2026). It is a read: nothing is written either way.
 fn export_markdown(blocks: &Value) -> AppResult<String> {
     match blocks_node(blocks) {
         Ok(node) => document_markdown(&node),
-        Err(error) if is_table_too_wide(&error) => {
+        Err(AppError::App { code: "bad_request", .. }) => {
             Ok(krnl_docs::blocknote::blocks_to_markdown(blocks.as_array().map(Vec::as_slice).unwrap_or_default()))
         }
         Err(error) => Err(error),
@@ -655,9 +655,11 @@ fn write_call(ctx: &ActionCtx, req: &Request, a: &Args, c: &Context) -> AppResul
             content["markdown"] = json!(without_title_heading(markdown, title));
         }
     }
-    // Restoring a revision too wide to lay out says what to do instead (docs.rs `wide_revision_refusal`).
+    // Restoring a revision too large to lay out says what to do instead (docs.rs `revision_refusal`).
     let refusal = |error: AppError| match (&c.historic, &c.doc) {
-        (Some(_), Some(doc)) => super::docs::wide_revision_refusal(str_of(doc, "title"), error),
+        (Some(h), Some(doc)) => {
+            super::docs::revision_refusal(|| str_of(doc, "title").to_owned(), &Value::Object(h.clone()), error)
+        }
         _ => error,
     };
     let Some(doc) = &c.doc else {

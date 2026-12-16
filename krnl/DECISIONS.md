@@ -23,36 +23,42 @@ valid page, so each is now a refusal that says what is wrong, and nothing is wri
 The agent API's fallback for an action with no implementation (`Action::Unported`) is gone: every action in
 `ACTIONS` has its own arm, and a test fails if one is added without it.
 
-## 16 Dec 2026 · A stored table wider than 1,000 columns is named, not half moved
+## 16 Dec 2026 · A stored table too large to lay out is named, not half moved
 
-Decided by the wave 2 core lead while Rohit was away, for his review. Since 11 Dec the core refuses a table
-wider than 1,000 grid columns, spans counted, when it turns blocks into a page (`krnl-docs` `document.rs`).
-The limit bounds the memory of the grid a table is laid out on and the time to place each cell, so it stays.
-Today's backend has no such limit, and the editor never checked it, so a stored page or an older archive can
-hold such a table. What the core does with one now:
+Decided by the wave 2 core lead while Rohit was away, for his review. Today's checks of new blocks refuse a table
+with more than 1,000 rows, 1,000 cells in a row, 10,000 cells or 1,000 column widths, or a span over 1,000. Since
+11 Dec the core also refuses a table wider than 1,000 grid columns, spans counted (`krnl-docs` `document.rs`):
+that bounds the memory of the grid a table is laid out on and the time to place each cell, so it stays. The
+editor runs none of these checks, so a stored page, a revision or an archive can hold such a table, in today's
+backend and in the core. A table 1,001 columns wide as the editor makes one meets today's checks first (its
+column widths), not the core's own. What the core does with any of them now (`holds_oversized_table` measures
+them):
 
-- The agent export (`knowledge_export`) succeeds. It builds the page's Markdown straight from its blocks,
-  where the table goes whole into an `atlas-block` fence, so nothing is lost and nothing is written.
-- Restoring a page from an archive (`knowledge_restore`) refuses with "\"<title>\" has a table wider than
-  1,000 columns, so it was not restored. Split the table into narrower ones where the archive came from,
-  export again and restore the new archive", before the page is made or changed.
-- The device kit (`hub/public/agent/atlas-knowledge.mjs`) checks every page of an archive, blocks or the
-  `atlas-block` fences of a Markdown-only page, before it restores the first one. So an archive is never
-  left part restored for this reason. The kit says "... so nothing was restored ...".
+- The agent export (`knowledge_export`) succeeds. When a stored page's blocks do not pass today's checks, its
+  Markdown is built straight from its blocks, as a revision's is, so nothing is lost and nothing is written.
+  Today's backend fails the whole export.
+- Restoring a page from an archive (`knowledge_restore`) refuses with "\"<title>\" has a table with more than
+  1,000 columns, 1,000 rows or 10,000 cells, so it was not restored. Split the table into smaller ones where the
+  archive came from, export again and restore the new archive", before the page is made or changed.
+- The device kit (`hub/public/agent/atlas-knowledge.mjs`) measures every page of an archive the same way (its
+  blocks, or the `atlas-block` fences and pipe tables of a Markdown-only page) before it restores the first one,
+  and on a dry run. So an archive is never left part restored for this reason. The kit says "... so nothing was
+  restored ...".
 - A workspace import (`workspace_import`) names the page and imports nothing: it already runs in one write.
-- Restoring an old revision of a page, from the page's history (`docs:restore`) or as an agent
-  (`doc_restore`), says "This revision of \"<title>\" has a table wider than 1,000 columns, so it cannot be
-  restored as it is. Copy what you need from it into the page instead".
-- Writing such a table as blocks gets "A table is wider than 1,000 columns, spans counted. Split it into
-  narrower tables". Today's checks of each block run first and keep their messages, so a single span past
-  1,000 still gets "Invalid table cell span", as today's backend says. Today's later checks of the whole
-  page do not: a page with such a table and also a block the schema refuses gets the width message, where
-  today's backend names the block. Both refuse it.
+- Restoring an old revision of a page, from the page's history (`docs:restore`) or as an agent (`doc_restore`),
+  says "This revision of \"<title>\" has a table with more than 1,000 columns, 1,000 rows or 10,000 cells, so it
+  cannot be restored as it is. Copy what you need from it into the page instead".
+- Writing a table wider than 1,000 grid columns as blocks gets "A table is wider than 1,000 columns, spans
+  counted. Split it into narrower tables". Today's checks of each block run first and keep their messages, so a
+  single span past 1,000 still gets "Invalid table cell span", as today's backend says. Today's later checks of
+  the whole page do not: a page with such a table and also a block the schema refuses gets the width message,
+  where today's backend names the block. Both refuse it.
 
-The page itself still opens and edits in the core. Today's backend restores such pages. The kit is served
-by whichever backend serves the hub, so a hub built from this tree refuses such an archive even against
-today's backend. That is deliberate: os.krnl.studio serves its own deployed kit until the cutover, and an
-archive the kit lets through must restore into the core after it.
+The page itself still opens and edits in the editor. An agent's `doc_write` that appends to such a page is still
+refused by today's checks, as in today's backend. The kit is served by whichever backend serves the hub, so a hub
+built from this tree refuses such an archive even against today's backend, which would restore its pages up to
+the first such table and then stop. That is deliberate: os.krnl.studio serves its own deployed kit until the
+cutover, and an archive the kit lets through must restore into the core after it.
 
 ## 16 Dec 2026 · The core's own agent API fields and actions
 

@@ -426,7 +426,7 @@ fn prune_orphans<'p>(
 /// The editor's copy of an imported page, made from its blocks when they read as a page and from its
 /// Markdown otherwise, as the page's first version. Its revision history came in with it
 /// (`docRevisions`), so no revision is recorded: the page reads as it was exported.
-fn write_page(w: &Write, id: &str, ws: &str, blocks: Option<Value>, markdown: &str) -> AppResult<()> {
+fn write_page(w: &Write, id: &str, ws: &str, blocks: Option<&Value>, markdown: &str) -> AppResult<()> {
     let from_blocks = blocks
         .filter(|b| b.as_array().is_some_and(|b| !b.is_empty()))
         .and_then(|blocks| super::docs_node::prepare_document(json!({ "blocks": blocks })).ok());
@@ -440,20 +440,22 @@ fn write_page(w: &Write, id: &str, ws: &str, blocks: Option<Value>, markdown: &s
     Ok(())
 }
 
-/// A page exported before the core's table width limit (or by today's backend, which has none) can hold
-/// a table the core will not lay out, in its blocks and in its Markdown's `atlas-block` fence. The import
-/// is one write, so refusing it leaves nothing behind; the refusal names the page and says what to do
-/// (DECISIONS.md, 16 Dec 2026).
-fn not_importable(title: &str, error: AppError) -> AppError {
-    if !krnl_docs::document::is_table_too_wide(&error) {
+/// An exported page can hold a table the core will not lay out as a page, in its blocks and in its
+/// Markdown, as the editor never checks a table's size. The import is one write, so refusing it leaves
+/// nothing behind; the refusal names the page and says what to do (DECISIONS.md, 16 Dec 2026).
+fn not_importable(title: &str, blocks: Option<&Value>, markdown: &str, error: AppError) -> AppError {
+    let oversized = blocks.is_some_and(krnl_docs::document::holds_oversized_table)
+        || super::docs_node::holds_oversized_table(&json!({ "markdown": markdown }));
+    if !oversized {
         return error;
     }
     let title = if title.trim().is_empty() { "Untitled" } else { title };
     AppError::app(
         "bad_request",
         format!(
-            "\"{title}\" has a table wider than 1,000 columns, so nothing was imported. Split the table into \
-             narrower ones, export again and import the new file"
+            "\"{title}\" has {}, so nothing was imported. Split the table into smaller ones, export again and \
+             import the new file",
+            super::docs_node::OVERSIZED_TABLE
         ),
     )
 }
@@ -635,7 +637,8 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
         });
         w.insert_fresh(t, id, created, doc)?;
         if let Some((blocks, markdown, title)) = page {
-            write_page(w, id, &ws, blocks, &markdown).map_err(|error| not_importable(&title, error))?;
+            write_page(w, id, &ws, blocks.as_ref(), &markdown)
+                .map_err(|error| not_importable(&title, blocks.as_ref(), &markdown, error))?;
         }
         *report.imported.entry(table.to_owned()).or_default() += 1;
     }
