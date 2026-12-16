@@ -6,7 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import type { FormField } from '../../convex/databaseForms';
-import { FormBuilder } from './Forms';
+import { FormBuilder, Forms } from './Forms';
 
 vi.mock('convex/react', () => ({
   useQuery: () => [],
@@ -14,11 +14,16 @@ vi.mock('convex/react', () => ({
   useConvex: () => ({ query: async () => ({}) }),
 }));
 
+// Hosted unless a test says the workspace is the desktop's Local home.
+const place = vi.hoisted(() => ({ locality: 'hosted' as 'hosted' | 'local' }));
+vi.mock('@/shell/locality', () => ({ useLocality: () => place.locality }));
+
 let root: Root;
 let host: HTMLDivElement;
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  place.locality = 'hosted';
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
@@ -69,4 +74,15 @@ test('each hidden default is a framed field', () => {
   const frames = host.querySelectorAll('.db-form-default');
   expect(frames).toHaveLength(2);
   for (const frame of frames) expect(frame.querySelector('[aria-label^="Edit "]')).not.toBeNull();
+});
+
+// A Local home serves its forms only on this computer, so nothing there may call a link public.
+test.each([
+  ['hosted', 'Public links start off.', 'The public link stops'],
+  ['local', 'Links start off.', 'The link stops'],
+] as const)('in a %s workspace the form sheet says "%s"', (locality, intro, limit) => {
+  place.locality = locality;
+  act(() => root.render(<Forms database={database} open onOpenChange={() => {}} />));
+  expect(document.body.textContent).toContain(`Collect responses as rows. ${intro}`);
+  expect(document.body.textContent).toContain(limit);
 });

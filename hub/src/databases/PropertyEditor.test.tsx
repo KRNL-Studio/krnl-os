@@ -20,6 +20,10 @@ vi.mock('convex/react', () => ({
   useConvex: () => ({ query: async () => ({}) }),
 }));
 
+// Hosted unless a test says the workspace is the desktop's Local home.
+const place = vi.hoisted(() => ({ locality: 'hosted' as 'hosted' | 'local' }));
+vi.mock('@/shell/locality', () => ({ useLocality: () => place.locality }));
+
 let root: Root;
 let host: HTMLDivElement;
 
@@ -92,6 +96,7 @@ beforeEach(() => {
     },
   );
   update.mockClear();
+  place.locality = 'hosted';
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
@@ -203,4 +208,26 @@ test('a relation cannot be added until a database is chosen, and the field says 
   const field = document.querySelector('[aria-label="Relation database"]');
   const line = document.getElementById(field?.getAttribute('aria-describedby') ?? '');
   expect(line?.textContent).toBe('Choose a database');
+});
+
+// A Local home has one person and no members, so "a person or agent" there means you or an agent.
+test.each([
+  ['hosted', 'A person or agent in KRNL OS'],
+  ['local', 'You or an agent'],
+] as const)('in a %s workspace the Person type reads "%s"', async (locality, hint) => {
+  place.locality = locality;
+  for (const open of [false, true])
+    await act(async () => {
+      root.render(
+        <PropertyEditor
+          databaseId={'db1' as Id<'databases'>}
+          properties={properties}
+          open={open}
+          onOpenChange={() => {}}
+          startNew
+        />,
+      );
+    });
+  await settle();
+  expect(choice('Person')?.textContent).toBe(`Person${hint}`);
 });

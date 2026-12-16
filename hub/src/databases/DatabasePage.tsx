@@ -15,6 +15,7 @@ import { SegmentedControl } from '@/components/ui/segmented';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
+import { useLocality } from '@/shell/locality';
 import { isIdOf } from '@/lib/ids';
 import { MissingDatabase, useFoundQuery } from './missing';
 import { useWorkspace, type WorkspaceData } from '@/shell/workspace';
@@ -199,6 +200,8 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
   const controls = useRef<HTMLDivElement>(null);
   const deleteView = useMutation(api.databases.deleteView);
   const [visibility, setVisibility] = useState<'shared' | 'personal'>('shared');
+  // A Local home has one person, so who sees a view is not a choice there: a new view is shared, as by default.
+  const local = useLocality() === 'local';
   const [newType, setNewType] = useState<ViewType | 'form'>('table');
   const saveView = useMutation(api.databases.saveView);
   const w = useWorkspace();
@@ -289,7 +292,7 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
                   value={viewName}
                   onChange={(e) => setViewName(e.target.value)}
                 />
-                {canEdit && (
+                {canEdit && !local && (
                   <SegmentedControl
                     aria-label="Who sees it"
                     block
@@ -406,18 +409,20 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
             </div>
             {(canEdit || view.visibility === 'personal') && (
               <div className="space-y-2">
-                <p className="type-label">Duplicate as</p>
+                <p className="type-label">{local ? 'Duplicate' : 'Duplicate as'}</p>
                 <div className="flex flex-wrap items-center gap-2">
-                  <OptionSelect
-                    aria-label="Duplicate view visibility"
-                    className="w-36"
-                    value={visibility}
-                    onChange={(value) => setVisibility(value as typeof visibility)}
-                    options={[
-                      ...(canEdit ? [{ value: 'shared', label: 'Everyone' }] : []),
-                      { value: 'personal', label: 'Only me' },
-                    ]}
-                  />
+                  {!local && (
+                    <OptionSelect
+                      aria-label="Duplicate view visibility"
+                      className="w-36"
+                      value={visibility}
+                      onChange={(value) => setVisibility(value as typeof visibility)}
+                      options={[
+                        ...(canEdit ? [{ value: 'shared', label: 'Everyone' }] : []),
+                        { value: 'personal', label: 'Only me' },
+                      ]}
+                    />
+                  )}
                   <Button
                     variant="secondary"
                     onClick={async () => {

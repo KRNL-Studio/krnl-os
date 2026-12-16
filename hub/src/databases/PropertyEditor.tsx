@@ -28,7 +28,8 @@ import { errorText } from '@/lib/errors';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { cn } from '@/lib/utils';
 import { defaultStatusOptions, nextOptionColour, OPTION_COLOURS, optionColours, optionSwatch } from './presentation';
-import { typeLabel, typeMeta } from './propertyTypes';
+import { typeHint, typeLabel, typeMeta } from './propertyTypes';
+import { useLocality } from '@/shell/locality';
 import { OptionSelect } from '@/components/OptionSelect';
 import { propertyTypes, rollupOperations, resultType, type Property, type PropertyType } from '../../shared/databases';
 import { Hint } from '@/components/Hint';
@@ -53,8 +54,7 @@ const STATUS_GROUPS: { value: StatusGroup; label: string }[] = [
   { value: 'done', label: 'Done' },
 ];
 /** An option saved before groups existed, or with a group the editor does not know, is in To do, as a new one is. */
-const groupOf = (option: Option): StatusGroup =>
-  STATUS_GROUPS.find((g) => g.value === option.group)?.value ?? 'todo';
+const groupOf = (option: Option): StatusGroup => STATUS_GROUPS.find((g) => g.value === option.group)?.value ?? 'todo';
 
 type View = { step: 'list' } | { step: 'type' } | { step: 'edit' };
 
@@ -77,6 +77,7 @@ export function PropertyEditor({
   conversion?: { target: Property; batchId: string; cursor: string | null };
 }) {
   const [localOpen, setLocalOpen] = useState(false);
+  const locality = useLocality();
   const open = controlledOpen ?? localOpen;
   const setOpen = onOpenChange ?? setLocalOpen;
   const body = useRef<HTMLDivElement>(null);
@@ -255,7 +256,7 @@ export function PropertyEditor({
     return (
       !query ||
       label.includes(query.toLowerCase()) ||
-      (typeMeta[type]?.hint ?? '').toLowerCase().includes(query.toLowerCase())
+      typeHint(type, locality).toLowerCase().includes(query.toLowerCase())
     );
   });
   const optionRow = (option: Option, i: number) => {
@@ -270,10 +271,7 @@ export function PropertyEditor({
         onDrop={(e) => dropAt(e, i)}
         className={cn('flex items-center gap-1.5 p-1.5 pl-1 max-md:flex-wrap', dragging === i && 'opacity-50')}
       >
-        <span
-          className="grid size-8 shrink-0 cursor-grab place-items-center text-ink-400 max-md:size-11"
-          aria-hidden
-        >
+        <span className="grid size-8 shrink-0 cursor-grab place-items-center text-ink-400 max-md:size-11" aria-hidden>
           <GripVertical className="size-4" />
         </span>
         <ColourPicker
@@ -486,7 +484,7 @@ export function PropertyEditor({
                             </span>
                             <span className="min-w-0">
                               <span className="block text-sm font-medium">{meta.label}</span>
-                              <span className="block text-xs text-muted-foreground">{meta.hint}</span>
+                              <span className="block text-xs text-muted-foreground">{typeHint(type, locality)}</span>
                             </span>
                           </Button>
                         );

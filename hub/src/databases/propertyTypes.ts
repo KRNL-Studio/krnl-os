@@ -1,4 +1,5 @@
 import type { ComponentType } from 'react';
+import type { Locality } from '@/shell/locality';
 import {
   Binary,
   Calendar,
@@ -33,7 +34,7 @@ export const typeMeta: Partial<Record<PropertyType, TypeMeta>> = {
   status: { label: 'Status', hint: 'To do, In progress or Done', icon: CircleDashed, group: 'Basic' },
   date: { label: 'Date', hint: 'A day, with optional time', icon: Calendar, group: 'Basic' },
   checkbox: { label: 'Checkbox', hint: 'On or off', icon: SquareCheck, group: 'Basic' },
-  person: { label: 'Person', hint: 'A member or agent in KRNL', icon: UserRound, group: 'Basic' },
+  person: { label: 'Person', hint: 'A person or agent in KRNL OS', icon: UserRound, group: 'Basic' },
   url: { label: 'URL', hint: 'Web address, opens in a tab', icon: Globe, group: 'Basic' },
   email: { label: 'Email', hint: 'Address, opens a new message', icon: Mail, group: 'Basic' },
   phone: { label: 'Phone', hint: 'Number with a tel link', icon: Phone, group: 'Basic' },
@@ -47,6 +48,9 @@ export const typeMeta: Partial<Record<PropertyType, TypeMeta>> = {
   edited_by: { label: 'Last edited by', hint: 'Who changed the row last', icon: Users, group: 'Advanced' },
   unique_id: { label: 'ID', hint: 'Automatic number with a prefix', icon: Fingerprint, group: 'Advanced' },
 };
+/** The type's hint. A Local home has one person, so a Person property there names you or an agent. */
+export const typeHint = (type: PropertyType, locality: Locality) =>
+  type === 'person' && locality === 'local' ? 'You or an agent' : (typeMeta[type]?.hint ?? '');
 export const typeLabel = (type: PropertyType) => typeMeta[type]?.label ?? (type === 'title' ? 'Title' : type);
 
 /** The type's icon. It is decorative: the property's name always sits beside it. */
