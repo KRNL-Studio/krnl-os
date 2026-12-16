@@ -51,8 +51,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     /** Deletes once the count is in, then waits for the dialog to close. A project or a database asks for its name
      * first (`typed`); anything else is a plain confirm with no name to type. `opened` is false when something was
      * already done inside the question, so where the focus is now says nothing about how it opened. */
-    const confirm = async (name, picture, { opened = true, typed = false } = {}) => {
-      const button = ask.getByRole('button', { name: 'Delete forever' });
+    const confirm = async (name, picture, { opened = true, typed = false, verb = 'Delete forever' } = {}) => {
+      const button = ask.getByRole('button', { name: verb, exact: true });
       await button.waitFor();
       // Cancel comes first, not the name field or Delete forever, and keeps the focus once the count is in.
       if (opened) await focused(ask.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
@@ -63,7 +63,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       // The button fades in over 150 ms; let the picture show it as a person sees it.
       await page.waitForTimeout(300);
       if (picture) await shot(`${picture}${tag}`);
-      await ask.getByRole('button', { name: 'Delete forever' }).click();
+      await button.click();
       await ask.waitFor({ state: 'detached' });
     };
 
@@ -142,21 +142,23 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await page.waitForURL((u) => u.pathname.endsWith('/docs'));
     assert.equal(await rpc('query', 'databases:get', { databaseId }).catch(() => null), null, 'the database is still there');
 
-    /* ---- an issue, from its page, by its key */
+    /* ---- an issue, from its page, by its key. It has no archive, so the question is "Delete LAU-2?", not forever. */
     const { id: issueId, key } = await rpc('mutation', 'issues:create', { projectId, title: 'Book the hall' });
     await page.goto(url(`${base}/issues/${issueId}`));
     await settle();
     const deleteIssue = page.getByRole('button', { name: 'Delete issue' });
     await deleteIssue.click();
     // Escape is Cancel: the question closes, nothing goes, and the focus is back on what opened it.
-    await ask.getByRole('button', { name: 'Delete forever' }).waitFor();
+    await ask.getByRole('button', { name: 'Delete', exact: true }).waitFor();
+    assert.equal(await ask.locator('[data-slot=dialog-title]').innerText(), `Delete ${key}?`);
+    await shot(`delete-issue-dialog${tag}`);
     await focused(ask.getByRole('button', { name: 'Cancel' }), 'Cancel in the delete question');
     await page.keyboard.press('Escape');
     await ask.waitFor({ state: 'detached' });
     assert.notEqual(await rpc('query', 'issues:get', { issueId }).catch(() => null), null, 'Escape deleted the issue');
     await focused(deleteIssue, 'Delete issue, after Escape');
     await deleteIssue.click();
-    await confirm(key);
+    await confirm(key, undefined, { verb: 'Delete' });
     await page.waitForURL((u) => !u.pathname.endsWith(issueId));
     assert.equal(await rpc('query', 'issues:get', { issueId }).catch(() => null), null, 'the issue is still there');
 

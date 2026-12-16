@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cannotUndo, typesName } from '../src/lib/deleteForever';
+import { cannotUndo, deleteWords, inWords, typesName } from '../src/lib/deleteForever';
 
 const ARCHIVE = 'This cannot be undone. Archiving can, if you are not sure.';
 
@@ -38,5 +38,27 @@ describe('typing the name to confirm', () => {
 
   it('is not asked for an issue or another single record', () => {
     for (const kind of ['issue', 'doc', 'row', 'board', 'channel'] as const) expect(typesName(kind)).toBe(false);
+  });
+});
+
+describe('the question in words', () => {
+  it('asks to delete an issue, not to delete it forever, since it has no archive', () => {
+    expect(deleteWords('issue', 'KS-12')).toEqual({ title: 'Delete KS-12?', button: 'Delete', done: 'KS-12 is deleted' });
+    expect(deleteWords('issue', undefined).title).toBe('Delete issue');
+  });
+
+  it('says forever for everything that has an archive, and in an Archive view', () => {
+    for (const kind of ['doc', 'database', 'row', 'board', 'channel', 'project'] as const)
+      expect(deleteWords(kind, 'Plan')).toMatchObject({ title: 'Delete “Plan” forever?', button: 'Delete forever' });
+    expect(deleteWords('doc', undefined).title).toBe('Delete forever');
+    expect(deleteWords('issue', 'KS-12', true)).toMatchObject({ title: 'Delete “KS-12” forever?', button: 'Delete forever' });
+  });
+
+  it('joins a list as a sentence does', () => {
+    expect(inWords([])).toBe('');
+    expect(inWords(['1 file'])).toBe('1 file');
+    expect(inWords(['3 pages', '1 file'])).toBe('3 pages and 1 file');
+    expect(inWords(['3 pages', '2 boards', '1 file'])).toBe('3 pages, 2 boards and 1 file');
+    expect(inWords(['4 comments and changes', '2 files'])).toBe('4 comments and changes, and 2 files');
   });
 });
