@@ -370,6 +370,10 @@
 [data-slot='row-trailing'] .db-list-properties { max-width: 65cqw; }
 /* The second line of a narrow list row: each property's name, then its value, on one line. */
 .db-list-narrow .db-fields { display: flex; align-items: center; gap: 4px; }
+/* A wide list's values sit on fixed columns under a row of labels, and an empty value shows nothing, so "Empty"
+   does not run down the list. A narrow list leaves an empty value out of the second line. */
+.db-list-properties:not(.db-list-narrow) [data-empty] { visibility: hidden; }
+.db-list-narrow .db-fields:has([data-empty]) { display: none; }
 @media (min-width: 640px) {
   .db-list-properties .db-fields { display: flex; align-items: center; min-height: var(--h-24); }
 }

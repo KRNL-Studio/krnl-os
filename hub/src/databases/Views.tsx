@@ -59,6 +59,8 @@ import { cn } from '@/lib/utils';
 import { Hint } from '@/components/Hint';
 import { SegmentedControl } from '@/components/ui/segmented';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { NoGroupProperty } from './NoGroupProperty';
+import { listFieldCount } from './listFields';
 
 export type ViewProps = {
   offset?: number;
@@ -186,6 +188,10 @@ function VirtualCards(props: ViewProps) {
   const narrow = width < 640;
   // The sub-item toggle's cell only where a row has sub-items or is one, so a flat list starts at the name.
   const nested = props.type === 'list' && props.rows.some((r) => r.hasChildren || r.ancestors?.length);
+  const fields = props.properties.filter((p) => p.type !== 'title');
+  /* A wide list lays its properties on fixed 112 px columns under a row of labels, as many as fit in 65% of the
+     width (spec 3.1); the Display menu chooses which come first. A narrow list puts them all on the second line. */
+  const listFields = narrow ? fields : fields.slice(0, listFieldCount(width));
   const menuOf = useRowMenuItems(props.databaseId);
   // Atlas does not enable React Compiler; Virtual maintains its own measurements.
   // eslint-disable-next-line react-hooks/incompatible-library
@@ -256,26 +262,50 @@ function VirtualCards(props: ViewProps) {
             ))}
           </div>
         ) : (
-          <List
-            aria-label="Rows"
-            virtual
-            layout="flush"
-            density={narrow ? 'two-line' : 'default'}
-            style={{ height: virtual.getTotalSize(), position: 'relative' }}
-          >
-            {virtual.getVirtualItems().map((v) => {
-              const row = rows[v.index];
-              const properties = (
-                <div
-                  className={cn(
-                    'db-list-properties flex items-center gap-4 overflow-x-auto',
-                    narrow && 'db-list-narrow',
-                  )}
-                >
-                  {props.properties
-                    .filter((p) => p.type !== 'title')
-                    .map((p) => (
-                      <div className="db-fields max-w-48 min-w-24 text-xs" key={p.id}>
+          <>
+            {!narrow && rows.length > 0 && (
+              // The column labels: a row of the same shape, hidden from screen readers, which hear each value's name.
+              <div aria-hidden className="db-list-head">
+                <List aria-label="Columns" layout="flush" density="compact" reserve={{ menu: true }}>
+                  <ListRow
+                    disabled
+                    lead={nested ? [<span key="toggle" className="inline-flex size-6 shrink-0" />] : undefined}
+                    title={
+                      <span className="text-xs">
+                        {props.allProperties.find((p) => p.type === 'title')?.name ?? 'Name'}
+                      </span>
+                    }
+                    trailing={[
+                      <div key="labels" className="db-list-properties flex items-center gap-4 overflow-hidden">
+                        {listFields.map((p) => (
+                          <span key={p.id} className="w-28 flex-none truncate text-left">
+                            {p.name}
+                          </span>
+                        ))}
+                      </div>,
+                    ]}
+                  />
+                </List>
+              </div>
+            )}
+            <List
+              aria-label="Rows"
+              virtual
+              layout="flush"
+              density={narrow ? 'two-line' : 'default'}
+              style={{ height: virtual.getTotalSize(), position: 'relative' }}
+            >
+              {virtual.getVirtualItems().map((v) => {
+                const row = rows[v.index];
+                const properties = (
+                  <div
+                    className={cn(
+                      'db-list-properties flex items-center gap-4',
+                      narrow ? 'db-list-narrow overflow-x-auto' : 'overflow-hidden',
+                    )}
+                  >
+                    {listFields.map((p) => (
+                      <div className={cn('db-fields text-xs', narrow ? 'max-w-48' : 'w-28 flex-none')} key={p.id}>
                         <span className={narrow ? 'shrink-0 text-subtle-foreground' : 'sr-only'}>{p.name}</span>
                         <Cell
                           property={p}
@@ -290,46 +320,47 @@ function VirtualCards(props: ViewProps) {
                         />
                       </div>
                     ))}
-                </div>
-              );
-              return (
-                <ListRow
-                  key={row._id}
-                  ref={(el) => {
-                    if (!el) return;
-                    el.dataset.index = String(v.index);
-                    virtual.measureElement(el);
-                  }}
-                  style={{ position: 'absolute', top: v.start, right: 0, left: 0, opacity: row.contextOnly ? 0.5 : 1 }}
-                  lead={
-                    nested
-                      ? [
-                          <SubitemToggle
-                            key="toggle"
-                            row={row}
-                            collapsed={collapsedItems.has(row._id)}
-                            toggle={() =>
-                              setCollapsedItems((old) => {
-                                const next = new Set(old);
-                                if (next.has(row._id)) next.delete(row._id);
-                                else next.add(row._id);
-                                return next;
-                              })
-                            }
-                          />,
-                        ]
-                      : undefined
-                  }
-                  title={title(row, props)}
-                  onOpen={() => props.open(row)}
-                  secondary={narrow ? properties : undefined}
-                  trailing={narrow ? undefined : [properties]}
-                  menu={props.editable ? menuOf(row) : undefined}
-                  menuLabel="Row actions"
-                />
-              );
-            })}
-          </List>
+                  </div>
+                );
+                return (
+                  <ListRow
+                    key={row._id}
+                    ref={(el) => {
+                      if (!el) return;
+                      el.dataset.index = String(v.index);
+                      virtual.measureElement(el);
+                    }}
+                    style={{ position: 'absolute', top: v.start, right: 0, left: 0, opacity: row.contextOnly ? 0.5 : 1 }}
+                    lead={
+                      nested
+                        ? [
+                            <SubitemToggle
+                              key="toggle"
+                              row={row}
+                              collapsed={collapsedItems.has(row._id)}
+                              toggle={() =>
+                                setCollapsedItems((old) => {
+                                  const next = new Set(old);
+                                  if (next.has(row._id)) next.delete(row._id);
+                                  else next.add(row._id);
+                                  return next;
+                                })
+                              }
+                            />,
+                          ]
+                        : undefined
+                    }
+                    title={title(row, props)}
+                    onOpen={() => props.open(row)}
+                    secondary={narrow ? properties : undefined}
+                    trailing={narrow ? undefined : [properties]}
+                    menu={props.editable ? menuOf(row) : undefined}
+                    menuLabel="Row actions"
+                  />
+                );
+              })}
+            </List>
+          </>
         )}
       </div>
       {props.editable && props.add && (
@@ -541,9 +572,13 @@ function Board(props: ViewProps) {
   });
   if (!group || !['select', 'status', 'person'].includes(group.type))
     return (
-      <p className="p-6 text-base text-muted-foreground">
-        Choose a select, status or person property in Group by to make board columns.
-      </p>
+      <NoGroupProperty
+        properties={props.allProperties}
+        config={props.config}
+        editable={props.editable}
+        change={props.change}
+        addProperty={props.addProperty}
+      />
     );
   const move = (event: DragEndEvent) => {
     setActive(undefined);
