@@ -231,7 +231,7 @@ class GuestSeedTests(unittest.TestCase):
         self.assertIn("test -x /usr/local/lib/krnl-ci/job-gate.sh", bootstrap)
         # The drop-in is written before the runner starts.
         self.assertLess(bootstrap.index(hook), bootstrap.index("start krnl-actions-runner.service"))
-        self.assertIn(f'REPO = "https://github.com/{REPO}"', (RUNNER / "ci-runner.py").read_text())
+        self.assertIn(f'REPO_SLUG = "{REPO}"', (RUNNER / "ci-runner.py").read_text())
         self.assertIn(f"repo={REPO}\n", GATE.read_text())
 
 

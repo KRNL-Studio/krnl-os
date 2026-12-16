@@ -6,11 +6,10 @@ taking a job) is in docs/release-runbook.md's notes on installing the runner cod
 
 import base64
 import contextlib
+import importlib.util
 import io
 import json
-import os
 import re
-import runpy
 import shutil
 import signal
 import subprocess
@@ -24,10 +23,19 @@ RUNNER = Path(__file__).resolve().with_name("runner")
 SLUG = "KRNL-Studio/krnl-os"
 
 
+LOADED = []
+
+
 def load():
-    """A fresh copy of the module, whose globals each test may change."""
-    module = runpy.run_path(str(RUNNER / "ci-runner.py"))
-    return module["guest"].__globals__
+    """A fresh copy of the module, whose globals each test may change.
+
+    The module object is kept, since Python clears a module's globals when the module goes away.
+    """
+    spec = importlib.util.spec_from_file_location(f"ci_runner_{len(LOADED)}", RUNNER / "ci-runner.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    LOADED.append(module)
+    return vars(module)
 
 
 def b64(value):

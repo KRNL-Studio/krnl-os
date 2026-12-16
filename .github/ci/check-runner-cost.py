@@ -24,7 +24,31 @@ ENVIRONMENTS = {"TAURI_SIGNING_": "release", "KRNL_RELEASES_TOKEN": "release", "
                 "FLY_API_TOKEN": "krnl-cloud-core"}
 SECRET = re.compile(r"\bsecrets\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)", re.IGNORECASE)
 # secrets[...] and toJSON(secrets) reach a secret without naming it, so no rule above could see it.
-ANY_SECRET = re.compile(r"\bsecrets\s*(\[|\))", re.IGNORECASE)
+# Inside an expression, the secrets context only ever followed by .NAME.
+ANY_SECRET = re.compile(r"\bsecrets\b(?!\s*\.\s*[A-Za-z_])", re.IGNORECASE)
+TEMPLATE = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+
+
+def expressions(value, key=None):
+    """The expression text in a job or workflow: each ${{ }} and every whole `if:`."""
+    if isinstance(value, dict):
+        for name, item in value.items():
+            yield from expressions(item, name)
+    elif isinstance(value, list):
+        for item in value:
+            yield from expressions(item, key)
+    elif isinstance(value, str):
+        if key == "if":
+            yield value
+        else:
+            yield from TEMPLATE.findall(value)
+
+
+def names_every_secret(value):
+    """True when the secrets context is used whole: secrets[...], toJSON(secrets) or `secrets: inherit`."""
+    if isinstance(value, dict) and isinstance(value.get("secrets"), str) and value["secrets"].strip() == "inherit":
+        return True
+    return any(ANY_SECRET.search(text) for text in expressions(value))
 # GitHub-hosted Linux bills a whole minute a run while the repository is private. The CLA check skips
 # the owner's and bots' pull requests, so it runs only for outside contributors.
 HOSTED_LINUX = {"backup.yml": {"backup", "restore-check"}, "uptime.yml": {"uptime"}, "cla.yml": {"cla"}}
@@ -128,8 +152,9 @@ def check_secrets(job_id, job, runner):
     """A job that names a release secret runs where only the owner's refs reach, in its environment."""
     errors = []
     text = json.dumps(job)
-    if ANY_SECRET.search(text):
-        errors.append(f"{job_id}: name each secret as secrets.NAME, not secrets[...] or toJSON(secrets)")
+    if names_every_secret(job):
+        errors.append(f"{job_id}: name each secret as secrets.NAME, not secrets[...], toJSON(secrets) "
+                      "or `secrets: inherit`")
     names = sorted({name.upper() for name in SECRET.findall(text)})
     for name in names:
         wanted = next((env for prefix, env in ENVIRONMENTS.items() if name.startswith(prefix)), None)
@@ -220,8 +245,9 @@ def validate(filename, text):
     elif events == "schedule" or isinstance(events, list) and "schedule" in events:
         errors.append("schedule is outside the allowlist")
 
-    outside = json.dumps({key: value for key, value in workflow.items() if key != "jobs"})
-    if ANY_SECRET.search(outside) or any(
+    top = {key: value for key, value in workflow.items() if key != "jobs"}
+    outside = json.dumps(top)
+    if any(ANY_SECRET.search(text) for text in expressions(top)) or any(
             next((True for prefix in ENVIRONMENTS if name.upper().startswith(prefix)), False)
             for name in SECRET.findall(outside)):
         errors.append("a release secret is named outside a job, where every job would get it")

@@ -174,10 +174,21 @@ class ReleaseRunnerTests(unittest.TestCase):
                          ["publish: a job that names FLY_API_TOKEN needs `environment: krnl-cloud-core`"])
 
     def test_secrets_must_be_named(self):
-        for secret in ("secrets[format('TAURI_{0}', 'SIGNING_PRIVATE_KEY')]", "toJSON(secrets)", "toJson( secrets )"):
+        named = ("sign: name each secret as secrets.NAME, not secrets[...], toJSON(secrets) "
+                 "or `secrets: inherit`")
+        for secret in ("secrets[format('TAURI_{0}', 'SIGNING_PRIVATE_KEY')]", "toJSON(secrets)", "toJson( secrets )",
+                       "secrets", "SECRETS ['KRNL_RELEASES_TOKEN']"):
             with self.subTest(secret=secret):
-                self.assertIn("sign: name each secret as secrets.NAME, not secrets[...] or toJSON(secrets)",
-                              validate("krnl-release.yml", secret_job(secret=secret)))
+                self.assertIn(named, validate("krnl-release.yml", secret_job(secret=secret)))
+        condition = f"{TAG} && contains(toJSON(secrets), 'x')"
+        self.assertIn(named, validate("krnl-release.yml", secret_job(condition=condition)))
+        inherit = secret_job().replace("    steps:\n", "    secrets: inherit\n    steps:\n")
+        self.assertIn(named, validate("krnl-release.yml", inherit))
+
+    def test_plain_text_about_secrets_is_not_an_expression(self):
+        text = secret_job().replace("      - run: sign\n",
+                                    "      - run: echo \"no key (in this repository's secrets)\"\n")
+        self.assertEqual(validate("krnl-release.yml", text), [])
 
     def test_no_release_secret_outside_a_job(self):
         text = "env:\n  KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}\n" + job(GUARD)
@@ -238,7 +249,7 @@ class ForkPullRequestTests(unittest.TestCase):
             f"{GUARD} || always()",
             f"${{{{ !({SAME_REPO}) }}}}",
             f"{SAME_REPO} || github.event_name == 'pull_request'",
-            f"(github.event_name) != ('pull_request')",
+            "(github.event_name) != ('pull_request')",
             f"${{{{ '{SAME_REPO}' }}}}",  # a string, which is true
             "github.event_name != 'pull_request_target'",
             # Two templates joined make a non-empty string, which GitHub reads as true.
