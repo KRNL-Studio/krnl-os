@@ -2,19 +2,15 @@ import { useRef, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 
-/** A number as a person types one: digits with any spaces, commas or underscores between them. Null when it is not. */
+/** Accept plain digits, groups of three or Indian grouping. A decimal point always starts the fraction. */
 export function parseNumber(text: string): number | null {
-  const t = text.replace(/[\s,_]/g, '');
-  if (!/^-?\d+(\.\d+)?$/.test(t)) return null;
-  const n = Number(t);
+  const t = text.trim();
+  if (!/^-?(?:\d+|\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?: \d{3})+)(?:\.\d+)?$/.test(t)) return null;
+  const n = Number(t.replace(/[ ,]/g, ''));
   return Number.isFinite(n) ? n : null;
 }
 
-/**
- * Under a widget, one `value` read nobody has set yet, such as the cash a burn tracker cannot know. "Set" opens a
- * field in place; the page saves the number, and once it is in the page this row goes. Only for those who can
- * change the page.
- */
+/** A numeric read, either unset or waiting for the person to confirm a starting value. */
 export function SetValueRow({
   readKey,
   label,
@@ -106,7 +102,7 @@ export function SetValueRow({
           Cancel
         </Button>
       </div>
-      {wrong && <p className="text-xs text-danger-fg">Enter a number, such as 1850000.</p>}
+      {wrong && <p className="text-xs text-danger-fg">Enter {cap ? 'a positive number' : 'a number'} such as 1850000, 18,50,000 or 12.50.</p>}
     </form>
   );
 }

@@ -73,7 +73,11 @@ describe("a widget's unset value", () => {
     expect(button('Save')!.disabled).toBe(true);
 
     await act(async () => type(input, 'lots'));
-    expect(host.textContent).toContain('Enter a number, such as 1850000.');
+    expect(host.textContent).toContain('Enter a number such as 1850000, 18,50,000 or 12.50.');
+    await act(async () => type(input, '12,50'));
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    await act(async () => button('Save')!.click());
+    expect(onSetValue).not.toHaveBeenCalled();
     expect(button('Save')!.disabled).toBe(true);
 
     await act(async () => type(input, '18,50,000'));
@@ -125,6 +129,17 @@ describe("a widget's unset value", () => {
     const changed = setWidgetValue(spec, update)!;
     expect(findWidget(changed.root, widget.id)?.bindings.hardCap).toEqual({ kind: 'value', valueType: 'number', value: 220000 });
     expect(JSON.stringify(changed.root)).toContain('"capTarget":{"value":220000,"warnAt":0.8,"label":"Hard cap"}');
+  });
+
+  test('an untyped null binding never offers or accepts a numeric Set', async () => {
+    const spec = structuredClone(burnTrackerTemplateV1);
+    const widget = findWidget(spec.root, 'widget_runway')!;
+    widget.bindings.cashInBank = { kind: 'value', value: null };
+    await act(async () => root.render(
+      <IntelligentUiBlock spec={spec} blockId={widget.id} data={data()} context={context} onSetValue={vi.fn()} />,
+    ));
+    expect(button('Set')).toBeUndefined();
+    expect(setWidgetValue(spec, { blockId: widget.id, key: 'cashInBank', value: 5 })).toBeNull();
   });
 
   test('a failed save keeps the field open with the number in it', async () => {
@@ -186,6 +201,10 @@ describe('setWidgetValue', () => {
 });
 
 test('parseNumber reads a number as a person types one', () => {
+  for (const bad of ['12,50', '1,,000', '1,23,4', '1,000,00', '1 2', '1_25', '12.3,4']) {
+    expect(parseNumber(bad)).toBeNull();
+  }
+  expect(parseNumber('1,850,000.50')).toBe(1850000.5);
   expect(parseNumber('1850000')).toBe(1850000);
   expect(parseNumber('18,50,000')).toBe(1850000);
   expect(parseNumber(' 1 850 000 ')).toBe(1850000);
