@@ -16,7 +16,10 @@ function files(dir: string): string[] {
   });
 }
 
-const sources = files(join(root, 'src')).map((path) => ({ path: relative(root, path), text: readFileSync(path, 'utf8') }));
+const sources = files(join(root, 'src')).map((path) => ({
+  path: relative(root, path),
+  text: readFileSync(path, 'utf8'),
+}));
 
 test('every value the app takes from convex/react is in the preview stand-in', () => {
   const stand = readFileSync(join(root, 'preview/convex-react.tsx'), 'utf8');
@@ -26,7 +29,10 @@ test('every value the app takes from convex/react is in the preview stand-in', (
     for (const m of text.matchAll(/import\s+(type\s+)?\{([^}]*)\}\s*from\s*'convex\/react'/g)) {
       if (m[1]) continue;
       for (const part of m[2].split(',')) {
-        const name = part.trim().replace(/^type\s+/, '').split(/\s+as\s+/)[0];
+        const name = part
+          .trim()
+          .replace(/^type\s+/, '')
+          .split(/\s+as\s+/)[0];
         if (name && !part.trim().startsWith('type ') && !exported.has(name)) missing.push(`${path}: ${name}`);
       }
     }
