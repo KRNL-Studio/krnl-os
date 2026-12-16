@@ -29,20 +29,30 @@ export function useCloudAnswers(bridge: NativeBridge | null, ask: boolean): bool
 /** Whether this app can sign in to KRNL Cloud: null while it is asked. An app without the commands says no.
  *  Only this device is asked (its keychain), never KRNL Cloud. */
 export function useCloudCommands(bridge: NativeBridge | null, ask = true): boolean | null {
-  const [available, setAvailable] = useState<boolean | null>(bridge && ask ? null : false);
+  // An app keeps its commands while it runs, so the answer is kept: a dialog opened again draws its host row at
+  // once, rather than a moment after the rest of the form.
+  const [available, setAvailable] = useState<boolean | null>(() =>
+    bridge && ask ? (commandsKnown.get(bridge) ?? null) : false,
+  );
   useEffect(() => {
     if (!bridge || !ask) return;
     let live = true;
+    const keep = (has: boolean) => {
+      commandsKnown.set(bridge, has);
+      if (live) setAvailable(has);
+    };
     cloudAccess(bridge)
       .account({ list: false })
-      .then((a) => live && setAvailable(a !== 'unavailable'))
-      .catch(() => live && setAvailable(true));
+      .then((a) => keep(a !== 'unavailable'))
+      .catch(() => keep(true));
     return () => {
       live = false;
     };
   }, [bridge, ask]);
   return available;
 }
+
+const commandsKnown = new WeakMap<NativeBridge, boolean>();
 
 type Props = {
   registry: HomeRegistry;
@@ -100,20 +110,27 @@ export function useCloudSignIn({ registry, env, onSignedIn }: Pick<Props, 'regis
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const live = useRef(true);
+  const cloud = cloudAccess(env.bridge);
+  // While the browser is out, the native side waits for it. Closing what holds the sign-in (a dialog, a page)
+  // calls the wait off, so a sign-in nobody can see no longer adds homes behind the person's back.
+  const inBrowser = useRef<(() => Promise<void>) | null>(null);
   useEffect(
     () => () => {
       live.current = false;
+      void inBrowser.current?.().catch(() => {});
     },
     [],
   );
-  const cloud = cloudAccess(env.bridge);
 
   const signIn = async () => {
     setWaiting(true);
     setError(null);
     setNote(null);
+    inBrowser.current = cloud.cancel;
     try {
-      const account = await cloud.signIn();
+      const account = await cloud.signIn().finally(() => {
+        inBrowser.current = null;
+      });
       const { added, error } = await addCloudHomes(account, registry, env.vault);
       if (!live.current) return;
       if (error) setError(error);

@@ -9,7 +9,10 @@ import { CloudSignIn } from '@/homes/CloudSignIn';
 import { homesEnabled } from '@/homes/connection';
 import { useHomesContext } from '@/homes/context';
 import { HostBadge } from '@/homes/HomeBadge';
+import { isMac } from '@/lib/keys';
 import { SettingsList } from '@/pages/SettingsSection';
+
+const THIS_COMPUTER = isMac ? 'this Mac' : 'this computer';
 
 /*
  * Settings, KRNL Cloud: in the desktop app's window only.
@@ -41,16 +44,21 @@ function CloudCard({
   const [loaded, setLoaded] = useState<Loaded>(null);
   const [loads, setLoads] = useState(0);
   const cloud = cloudAccess(env.bridge);
+  // A Cloud home lists the account's workspaces, for its plan: that asks KRNL Cloud. This computer's home shows only
+  // the account this device keeps (its keychain), and a server's home shows nothing, so neither asks KRNL Cloud.
+  const onCloud = home.authMode === 'cloud' && !!home.cloudWorkspace;
+  const asks = onCloud || home.hostType === 'local';
   useEffect(() => {
+    if (!asks) return;
     let live = true;
     cloudAccess(env.bridge)
-      .account()
+      .account({ list: onCloud })
       .then((a) => live && setLoaded(a === 'unavailable' ? 'unavailable' : { account: a }))
       .catch(() => live && setLoaded({ account: null }));
     return () => {
       live = false;
     };
-  }, [env.bridge, loads]);
+  }, [env.bridge, loads, asks, onCloud]);
 
   if (loaded === null || loaded === 'unavailable') return null;
   const account = loaded.account;
@@ -65,7 +73,7 @@ function CloudCard({
     setLoads((n) => n + 1);
   };
 
-  if (home.authMode === 'cloud' && home.cloudWorkspace) {
+  if (onCloud) {
     const listed = account?.workspaces.find((w) => w.id === home.cloudWorkspace);
     return (
       <SettingsList title="KRNL Cloud">
@@ -131,16 +139,16 @@ function CloudCard({
       <p className="mb-3 text-xs text-subtle-foreground">KRNL Cloud runs a workspace for you, with backups and billing in one place.</p>
       <Card variant="padded" className="grid gap-3" data-testid="cloud-move-card">
         <p className="text-base text-muted-foreground">
-          Moving this computer’s workspaces into KRNL Cloud is not open yet. You can create a workspace on KRNL Cloud
+          Moving {THIS_COMPUTER}’s workspaces into KRNL Cloud is not open yet. You can create a workspace on KRNL Cloud
           and open it here beside this one, or move this home to your own server above.
         </p>
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-base">Signed in as {account.email}</span>
+          <span className="text-base">KRNL Cloud account: {account.email}</span>
           <Button variant="secondary" size="sm" className="ml-auto" onClick={() => open('dashboard')}>
             Open the dashboard
           </Button>
           <Button variant="ghost" size="sm" onClick={() => void signOut()}>
-            Sign out
+            Sign out of KRNL Cloud
           </Button>
         </div>
       </Card>

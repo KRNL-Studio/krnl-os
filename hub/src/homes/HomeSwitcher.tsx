@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/button';
 import { isMac } from '@/lib/keys';
 import { cn } from '@/lib/utils';
 import { AddHomeDialog, type AddHost } from './AddHomeDialog';
+import { useCloudCommands } from './CloudSignIn';
 import { homesEnabled } from './connection';
 import { switchHome, useDockSwitcher, useHomeList, useHomesContext } from './context';
 import { homeLabel, HostBadge, StatusDot } from './HomeBadge';
@@ -38,6 +39,8 @@ export function useHomeChoices(): null | {
   open: (id: string) => void;
   /** Opens Add Remote Home, with KRNL Cloud chosen when `host` says so. */
   add: (host?: AddHost) => void;
+  /** Whether this app can sign in to KRNL Cloud (its keychain says; KRNL Cloud is not asked). */
+  cloud: boolean;
   manage: () => void;
   dialogs: ReactNode;
 } {
@@ -53,6 +56,7 @@ function useChoices(ctx: Ctx | null) {
   // The host the dialog opens on, or false while it is closed.
   const [adding, setAdding] = useState<AddHost | false>(false);
   const [managing, setManaging] = useState(false);
+  const cloud = useCloudCommands(ctx?.env.bridge ?? null) === true;
   if (!ctx) return null;
   const { env, home: current } = ctx;
   return {
@@ -61,6 +65,7 @@ function useChoices(ctx: Ctx | null) {
     statuses,
     open: (id: string) => switchHome(ctx.registry, id),
     add: (host?: AddHost) => setAdding(host === 'cloud' ? 'cloud' : 'vps'),
+    cloud,
     manage: () => setManaging(true),
     dialogs: (
       <>

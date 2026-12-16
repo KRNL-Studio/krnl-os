@@ -29,8 +29,8 @@ Then, in the desktop app:
 5. **Test connection**, then **Add home**.
 
 **Host type** also offers KRNL Cloud, in an app that can sign in to it. KRNL OS asks KRNL Cloud
-nothing until you choose it there: then it checks that KRNL Cloud is open, and offers **Sign in to
-KRNL Cloud** if it is.
+nothing until you choose it there, or press **Set up KRNL Cloud** in a workspace's Sharing
+settings: then it checks that KRNL Cloud is open, and offers **Sign in to KRNL Cloud** if it is.
 
 The token is kept in your system keychain and sent only to that server. **Manage homes** in the
 same menu renames a home or removes it. Removing a home only forgets its address and token: the
@@ -80,23 +80,33 @@ export them, connect an agent or a service to them, or open them from another ho
 
 On its own, the desktop app makes one kind of request: **updates**. When it starts, and every 12
 hours after that, it asks the KRNL OS releases on GitHub (`raw.githubusercontent.com`) whether
-there is a newer version, and downloads it if there is. It sends nothing from your workspaces.
+there is a newer version. If there is, it downloads it from that release on GitHub. It sends
+nothing from your workspaces.
 
 Everything else happens only once you have set it up or asked for it:
 
 - **Homes you add.** The app talks to each server or KRNL Cloud workspace you add, and checks every
   minute or so, while the app is open, that it answers. KRNL Cloud is first asked anything when you
   choose it as a host.
-- **GitHub**, once you connect repositories: the app checks them for pull requests and builds every
-  few minutes while the app runs.
+- **KRNL Cloud, once you have signed in.** Settings on a KRNL Cloud home asks the KRNL Cloud
+  dashboard for your account's workspaces and their plans.
+- **GitHub**, once you connect repositories: every few minutes, the app asks GitHub for their pull
+  requests, commits, releases and checks, and for pull requests in other repositories your sign-in
+  reaches. It slows down, then stops, when the app has been in the background for 10 minutes.
 - **Connectors** (Gmail, Google Calendar, Stripe, GitHub billing), once you turn one on: each syncs
   with its service on its own schedule. Turning on the first one may download Node.js from
   `nodejs.org`.
 - **Agents kept running.** If the runner is set to start when you log in, it checks GitHub for its
   own updates every 6 hours.
-- **Pictures and link cards.** An image in a document, board or database that comes from a web
-  address loads from there when you open it. Pasting a link on a board fetches its preview.
+- **Pictures and link cards.** An image from a web address, anywhere in a workspace (chat, issues,
+  documents, boards, databases, release notes, a profile picture), loads from that address when it
+  is shown. Pasting a link on a board fetches its preview.
 - **Releases and Product docs**, once a project links to them: the page loads them when you open it.
-- **What you ask for**: signing in to KRNL Cloud or GitHub, importing a Google Sheet, an agent's
-  wake-up address if an agent set one, and links you open, which open in your browser.
+  With a release feed on, each pull request merged and each push GitHub reports is also sent to the
+  linked releases service, in the background.
+- **Agents' wake-up addresses.** An agent can leave an address to be woken at. When someone
+  mentions that agent or gives it an issue, the app calls it. The call carries ids and the agent's
+  name, never what was said.
+- **What you ask for**: signing in to KRNL Cloud or GitHub, importing a Google Sheet, and links you
+  open, which open in your browser.
 

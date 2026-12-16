@@ -238,7 +238,7 @@ describe('Add remote home', () => {
     render(<Switcher client={{} as ConvexReactClient} />);
     await click(document.querySelector('[data-testid="home-switcher"]'));
     await click(byText(/Add a remote home/, '[role="menuitem"]'));
-    expect(byText('Add remote home', 'h2')).toBeTruthy();
+    expect(byText('Add a remote home', 'h2')).toBeTruthy();
   }
 
   test('refuses plain http, tests the connection, and keeps the token in the keychain only', async () => {
@@ -749,6 +749,9 @@ describe("a local workspace's Sharing tab", () => {
     expect(cloudChecks()).toHaveLength(1);
     expect(document.querySelector('[data-testid="cloud-closed"]')).toBeTruthy();
     expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
+    // No address form while KRNL Cloud is chosen: a server added there would be labelled KRNL Cloud.
+    expect(document.getElementById('home-url')).toBeNull();
+    expect(byText('Add home', 'button')).toBeUndefined();
     await click(document.getElementById('home-host')!);
     await click(byText('VPS (self-hosted)', '[role="option"]')!);
     expect(document.querySelector('[data-testid="cloud-closed"]')).toBeNull();
@@ -758,6 +761,19 @@ describe("a local workspace's Sharing tab", () => {
     await click(byText('Add home', 'button'));
     await settle();
     expect(registry.list()[1]).toMatchObject({ name: 'Office', hostType: 'vps', authMode: 'token' });
+  });
+
+  test('an app that cannot sign in to KRNL Cloud does not offer to set it up', async () => {
+    native.cloudCommands = false;
+    const client = { close: async () => {} } as unknown as ConvexReactClient;
+    render(
+      <HomesContext.Provider value={{ registry, env, home: registry.active(), client }}>
+        <Sharing />
+      </HomesContext.Provider>,
+    );
+    await settle();
+    expect(document.querySelector('[data-slot="sharing-card"]')).toBeTruthy();
+    expect(byText('Set up KRNL Cloud', 'button')).toBeUndefined();
   });
 
   test('outside the desktop window there is no home to add, so no button', async () => {
