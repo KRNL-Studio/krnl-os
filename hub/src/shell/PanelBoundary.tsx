@@ -62,20 +62,21 @@ type Props = {
   online: boolean;
   answering: boolean;
 };
-type State = { error: unknown; key: string; reloading: boolean };
+/** `away`: the error came while the browser had no connection, so it says nothing of a new version. */
+type State = { error: unknown; key: string; reloading: boolean; away: boolean };
 
 class Boundary extends Component<Props, State> {
-  state: State = { error: null, key: this.props.resetKey, reloading: false };
+  state: State = { error: null, key: this.props.resetKey, reloading: false, away: false };
 
   static getDerivedStateFromError(error: unknown): Partial<State> {
     // A deploy replaced the files this tab was built against, or the home was away: reload once, as soon as this
     // page's address answers. `reloading` is false when it reloaded under a minute ago, and then it does not again.
-    return { error, reloading: isChunkError(error) && reloadForUpdate() };
+    return { error, reloading: isChunkError(error) && reloadForUpdate(), away: offline() };
   }
 
   // Going somewhere else clears the error, so one broken page never follows you around.
   static getDerivedStateFromProps(props: Props, state: State): Partial<State> | null {
-    return props.resetKey === state.key ? null : { error: null, key: props.resetKey, reloading: false };
+    return props.resetKey === state.key ? null : { error: null, key: props.resetKey, reloading: false, away: false };
   }
 
   componentDidCatch(error: unknown) {
@@ -109,7 +110,7 @@ class Boundary extends Component<Props, State> {
     }
     const chunk = isChunkError(error);
     const code = chunk ? null : errorCode(error);
-    const line = chunk ? chunkLine(this.state.reloading, this.props.online && !offline(), this.props.answering) : null;
+    const line = chunk ? chunkLine(this.state.reloading, this.props.online && !offline(), this.props.answering, this.state.away) : null;
     return (
       <>
         {this.props.header}

@@ -555,6 +555,11 @@ describe('not found and the error panel', () => {
     }
     expect(chunkLine(true, true, true).reload).toBe(false);
     expect(chunkLine(false, true, true)).toEqual({ text: 'KRNL OS was updated. Reload to get the new version', reload: true });
+    // It failed offline within a minute of a reload (so none is coming), and the connection is back: nothing was
+    // updated, so it does not say so.
+    const back = chunkLine(false, true, true, true);
+    expect(back.reload).toBe(true);
+    expect(back.text).toBe('This page did not load while you were offline. Reload to open it');
   });
 
   test('with the home not answering, the panel does not say KRNL OS was updated', async () => {
