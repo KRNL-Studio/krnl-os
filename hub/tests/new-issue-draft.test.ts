@@ -521,6 +521,8 @@ describe('in the dialog', () => {
   });
 
   test('a double tap on Discard discards once and offers Undo, never "open in another tab"', async () => {
+    // Without Web Locks both taps would run at once; with them the second waits its turn and finds the draft gone.
+    Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true });
     const prefix = draftPrefix('local', 'w1', 'm1');
     saveDraft(prefix, 'x', draft({ title: 'Tapped twice' }));
     await show();
@@ -538,6 +540,8 @@ describe('in the dialog', () => {
   });
 
   test('a double tap on Restore restores once', async () => {
+    // Without Web Locks both taps would run at once; with them the second waits its turn and finds the draft gone.
+    Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true });
     const prefix = draftPrefix('local', 'w1', 'm1');
     saveDraft(prefix, 'x', draft({ title: 'Restored once' }));
     await show();
