@@ -246,7 +246,7 @@ test('each row’s hairline runs to the end of the row, under the add-property c
           widths: [240, 160],
           trailing: 40,
           frozen: 0,
-          indexes: [0, 1],
+          indexes: [0],
           visibleColumns: [0, 1],
           offset: 0,
           end: { row: 0, column: 0 },

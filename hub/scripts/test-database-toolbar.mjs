@@ -47,14 +47,22 @@ async function openToolbar(t, width, layout = '') {
   t.after(() => page.close());
   const undo = layout.includes('&undo');
   let firstTitle = 'Row 1';
-  const row = (i) => ({ _id: `row-${i}`, _creationTime: i, order: i, values: {
-    title: i === 121 ? 'Untitled' : i === 1 ? firstTitle : `Row ${i}`,
-    ...(undo && i === 1 ? { notes: 'Already set' } : {}),
-  } });
+  const row = (i) => ({
+    _id: `row-${i}`,
+    _creationTime: i,
+    order: i,
+    values: {
+      title: i === 121 ? 'Untitled' : i === 1 ? firstTitle : `Row ${i}`,
+      ...(undo && i === 1 ? { notes: 'Already set' } : {}),
+    },
+  });
   let added = false;
-  const rows = () => table ? Array.from({ length: 100 }, (_, index) => row(index + 1))
-    : layout === 'properties' ? [{ ...row(1), values: { title: 'Row 1', venue: 'Two halls', notes: 'Bring chairs' } }]
-    : [];
+  const rows = () =>
+    table
+      ? Array.from({ length: 100 }, (_, index) => row(index + 1))
+      : layout === 'properties'
+        ? [{ ...row(1), values: { title: 'Row 1', venue: 'Two halls', notes: 'Bring chairs' } }]
+        : [];
   await page.route('**/*', async (route) => {
     const { pathname } = new URL(route.request().url());
     if (pathname === '/api/rpc') {
@@ -64,7 +72,13 @@ async function openToolbar(t, width, layout = '') {
         .calls.map(({ path: name, args }) => {
           let value = null;
           if (name === 'databases:view')
-            value = { rows: rows(), total: table ? 120 + Number(added) : 1, cursor: table && !undo ? 'more' : null, groups: [], aggregates: {} };
+            value = {
+              rows: rows(),
+              total: table ? 120 + Number(added) : 1,
+              cursor: table && !undo ? 'more' : null,
+              groups: [],
+              aggregates: {},
+            };
           if (name === 'databases:rowsAdd') {
             added = true;
             value = { batchId: 'add', ids: ['row-121'] };
@@ -149,8 +163,13 @@ for (const key of ['Enter', 'Escape']) {
     await expect(revealed).toHaveCount(1);
     let nextPage = false;
     page.on('request', (request) => {
-      if (request.url().endsWith('/api/rpc') && request.postDataJSON().calls.some(call =>
-        call.path === 'databases:view' && call.args.request.cursor === 'more')) nextPage = true;
+      if (
+        request.url().endsWith('/api/rpc') &&
+        request
+          .postDataJSON()
+          .calls.some((call) => call.path === 'databases:view' && call.args.request.cursor === 'more')
+      )
+        nextPage = true;
     });
     if (key === 'Enter') await page.keyboard.type('Named record');
     await page.keyboard.press(key);
@@ -160,7 +179,10 @@ for (const key of ['Enter', 'Escape']) {
   });
 }
 
-for (const [width, layout] of [[390, 'table'], [1100, 'table&hidden']]) {
+for (const [width, layout] of [
+  [390, 'table'],
+  [1100, 'table&hidden'],
+]) {
   test(`new row peek selects Untitled at ${width}px (${layout})`, async (t) => {
     const page = await openToolbar(t, width, layout);
     await page.getByRole('button', { name: width < 768 ? 'New row' : 'New', exact: true }).click();
@@ -181,8 +203,15 @@ test('toolbar Undo reverts a peek rename after an unchanged property edit', asyn
     await grid.focus();
     await grid.getByRole('button', { name: 'Open', exact: true }).click();
   };
-  const update = () => page.waitForResponse(response => response.url().endsWith('/api/rpc') &&
-    response.request().postDataJSON().calls.some(call => call.path === 'databases:rowsUpdate'));
+  const update = () =>
+    page.waitForResponse(
+      (response) =>
+        response.url().endsWith('/api/rpc') &&
+        response
+          .request()
+          .postDataJSON()
+          .calls.some((call) => call.path === 'databases:rowsUpdate'),
+    );
   await openFirst();
   await expect(title).toHaveValue('Row 1');
   await title.fill('Renamed in peek');
@@ -265,12 +294,16 @@ test('the document editor pastes an image with the destination attachment ID', a
     clipboardData.setData('text/html', '<img src="atlas://file/source" alt="Copied image">');
     element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
   });
-  await expect.poll(() => page.evaluate(() => {
-    let url;
-    window.documentEditor.forEachBlock((block) => {
-      if (block.type === 'image') url = block.props.url;
-      return !url;
-    });
-    return url;
-  })).toBe('atlas://file/destination');
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        let url;
+        window.documentEditor.forEachBlock((block) => {
+          if (block.type === 'image') url = block.props.url;
+          return !url;
+        });
+        return url;
+      }),
+    )
+    .toBe('atlas://file/destination');
 });

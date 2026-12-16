@@ -80,7 +80,8 @@ function phoneShaped(v: string) {
 }
 const phoneLike = (v: string) => phoneShaped(v) && (/[+ ()]/.test(v) || (v.match(/-/g)?.length ?? 0) >= 2);
 const PHONE_WORDS = ['phone', 'mobile', 'tel', 'telephone', 'whatsapp'];
-const lowerThenCapital = (a: string | undefined, b: string | undefined) => !!a && !!b && /[a-z]/.test(a) && /[A-Z]/.test(b);
+const lowerThenCapital = (a: string | undefined, b: string | undefined) =>
+  !!a && !!b && /[a-z]/.test(a) && /[A-Z]/.test(b);
 const asciiWordChar = (c: string | undefined) => !!c && /[A-Za-z0-9]/.test(c);
 /**
  * Whether a column's name says it holds phone numbers: it has the word Phone, Mobile, Tel, Telephone or
@@ -151,7 +152,13 @@ export function csvValues(
       // Exports write people by name. A name that matches no member is kept, and the write reports it.
       out[property.id] =
         property.type === 'person' && Array.isArray(value)
-          ? value.filter((v) => v.trim()).map((v) => members.find((m) => m.id === v || (m.name?.trim() && m.name.toLowerCase() === v.toLowerCase()))?.id ?? v)
+          ? value
+              .filter((v) => v.trim())
+              .map(
+                (v) =>
+                  members.find((m) => m.id === v || (m.name?.trim() && m.name.toLowerCase() === v.toLowerCase()))?.id ??
+                  v,
+              )
           : value;
     }
   return out;

@@ -170,8 +170,9 @@ for (const config of [{},{unknown:true,filters:{op:'and',filters:[leaf(),leaf('m
 
 
 // Deterministic floating-point samples exercise decimal rounding and exponent boundaries. The power of ten is read
-// from its decimal, which every machine rounds the same way: `10 ** k` is not correctly rounded for some negative k,
-// and Node on Linux and on a Mac round it differently (1e-17 came out as 9.999999999999999e-18 on Linux).
+// from its decimal, which every engine parses the same way. `10 ** k` is not always correctly rounded
+// (Node 22.23 gives 9.999999999999999e-18 for 10 ** -17, on Linux and on a Mac alike), and the cases committed from
+// another machine held other values for some of these samples.
 let seed = 0x187;
 const random = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) / 4294967296; };
 for (let i=0;i<120;i++) {

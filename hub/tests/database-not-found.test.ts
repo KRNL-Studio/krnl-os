@@ -20,7 +20,8 @@ vi.mock('../src/backend/react', async () => {
       if (answer.error) throw answer.error;
       return args === 'skip' ? undefined : answer.values[getFunctionName(query)];
     },
-    useMutation: () => vi.fn(),
+    // A row's page sets an optimistic update on its edit.
+    useMutation: () => Object.assign(vi.fn(), { withOptimisticUpdate: () => vi.fn() }),
     useAction: () => vi.fn(),
     useConvex: () => ({ query: vi.fn(), retryFailed: vi.fn() }),
   };
@@ -149,7 +150,12 @@ test('a row that was deleted from a live database is Not found, with the way bac
   const databaseId = newId(10110);
   answer.values = {
     'databases:get': {
-      database: { _id: databaseId, workspaceId: 'w1', name: 'Leads', properties: [{ id: 'title', name: 'Name', type: 'title' }] },
+      database: {
+        _id: databaseId,
+        workspaceId: 'w1',
+        name: 'Leads',
+        properties: [{ id: 'title', name: 'Name', type: 'title' }],
+      },
       views: [],
       canEdit: true,
       canComment: true,

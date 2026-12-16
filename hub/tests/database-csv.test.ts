@@ -41,10 +41,9 @@ test('spreadsheet numbers stay lenient while text from a program is read strictl
 
 test('blank person tokens never match a carried member without a name', () => {
   const person = { id: 'person', name: 'People', type: 'person' } as const;
-  expect(csvValues(['Known,  ,nameless'], [person], [
-    { id: 'nameless' },
-    { id: 'known-id', name: 'Known' },
-  ])).toEqual({ person: ['known-id', 'nameless'] });
+  expect(csvValues(['Known,  ,nameless'], [person], [{ id: 'nameless' }, { id: 'known-id', name: 'Known' }])).toEqual({
+    person: ['known-id', 'nameless'],
+  });
   expect(csvValues([' , , '], [person], [{ id: 'blank', name: '' }])).toEqual({ person: [] });
 });
 

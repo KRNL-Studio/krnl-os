@@ -255,7 +255,9 @@ export function Timeline(props: ViewProps) {
         day,
         left: tableWidth + (dayNumber(day) - dayNumber(start)) * scale,
         label:
-          zoom === 'quarter' ? `Q${Math.ceil((date.getUTCMonth() + 1) / 3)} ${date.getUTCFullYear()}` : label.format(date),
+          zoom === 'quarter'
+            ? `Q${Math.ceil((date.getUTCMonth() + 1) / 3)} ${date.getUTCFullYear()}`
+            : label.format(date),
       });
       if (zoom === 'month' || zoom === 'quarter') date.setUTCMonth(date.getUTCMonth() + (zoom === 'quarter' ? 3 : 1));
       else date.setUTCDate(date.getUTCDate() + (zoom === 'week' ? 7 : 1));
@@ -611,7 +613,9 @@ export function Timeline(props: ViewProps) {
                       aria-label={`Scroll to ${label}`}
                       onClick={(event) => {
                         // The chip goes once its bar is in view, so the bar takes the focus first.
-                        shownBarControl(event.currentTarget.closest('.db-timeline-row'))?.focus({ preventScroll: true });
+                        shownBarControl(event.currentTarget.closest('.db-timeline-row'))?.focus({
+                          preventScroll: true,
+                        });
                         glideTo(scroll.current, { left: Math.max(0, left * scale - 40) });
                       }}
                     >

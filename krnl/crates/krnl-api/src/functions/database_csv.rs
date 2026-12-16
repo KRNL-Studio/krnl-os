@@ -207,8 +207,9 @@ fn phone_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let at = |i: usize| b.get(i).copied();
     let word_byte = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-    let lower_then_capital =
-        |x: Option<u8>, y: Option<u8>| x.is_some_and(|x| x.is_ascii_lowercase()) && y.is_some_and(|y| y.is_ascii_uppercase());
+    let lower_then_capital = |x: Option<u8>, y: Option<u8>| {
+        x.is_some_and(|x| x.is_ascii_lowercase()) && y.is_some_and(|y| y.is_ascii_uppercase())
+    };
     ["phone", "mobile", "tel", "telephone", "whatsapp"].iter().any(|word| {
         lower.match_indices(word).any(|(start, _)| {
             let end = start + word.len();

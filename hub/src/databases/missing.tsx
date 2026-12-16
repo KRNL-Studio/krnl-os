@@ -45,7 +45,9 @@ export function MissingDatabase({ database }: { database?: { _id: string; name: 
           { label: 'Knowledge', to: knowledge },
           ...(database ? [{ label: database.name, to: parent }] : []),
         ]}
-        back={database ? { label: `Go to ${database.name}`, href: parent } : { label: 'Go to Knowledge', href: knowledge }}
+        back={
+          database ? { label: `Go to ${database.name}`, href: parent } : { label: 'Go to Knowledge', href: knowledge }
+        }
       />
     </div>
   );

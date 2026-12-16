@@ -74,7 +74,10 @@ test('Add is allowed only once the server would accept the property', () => {
 test('a relation or rollup with nothing chosen says what to choose', () => {
   expect(missingChoice({ id: 'r', name: 'Link', type: 'relation' }, properties)).toBe('Choose a database');
   expect(
-    missingChoice({ id: 'r', name: 'Link', type: 'relation', settings: { relation: { databaseId: 'db2' } } }, properties),
+    missingChoice(
+      { id: 'r', name: 'Link', type: 'relation', settings: { relation: { databaseId: 'db2' } } },
+      properties,
+    ),
   ).toBeUndefined();
   const rollup = (relationId: string): Property => ({
     id: 'u',

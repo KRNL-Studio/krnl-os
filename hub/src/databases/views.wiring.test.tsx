@@ -4,6 +4,7 @@
 // control of the bar that is shown. On a phone the bar's move handle is hidden, so the focus used to fall to the
 // page. A scroll draws the timeline again only when what it shows changes; it used to redraw every 8 px.
 import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -15,7 +16,12 @@ const renders = vi.hoisted(() => ({ timeline: 0 }));
 vi.mock('@tanstack/react-virtual', () => ({
   useVirtualizer: (options: { count: number; horizontal?: boolean }) => {
     if (!options.horizontal) renders.timeline++;
-    const items = Array.from({ length: options.count }, (_, index) => ({ index, key: index, size: 44, start: 40 + index * 44 }));
+    const items = Array.from({ length: options.count }, (_, index) => ({
+      index,
+      key: index,
+      size: 44,
+      start: 40 + index * 44,
+    }));
     return { getVirtualItems: () => items, containerRef: () => {}, measureElement: () => {} };
   },
 }));
@@ -50,7 +56,7 @@ beforeEach(() => {
   );
   // The real stylesheet, so a control the phone hides is hidden here too.
   style = document.head.appendChild(document.createElement('style'));
-  style.textContent = readFileSync(new URL('./databases.css', import.meta.url), 'utf8');
+  style.textContent = readFileSync(path.join(__dirname, 'databases.css'), 'utf8');
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
   renders.timeline = 0;
@@ -66,9 +72,9 @@ afterEach(async () => {
 
 /** happy-dom's viewport, which the stylesheet's media queries read. */
 const viewport = (width: number) =>
-  (window as unknown as { happyDOM: { setViewport(size: { width: number; height: number }): void } }).happyDOM.setViewport(
-    { width, height: 800 },
-  );
+  (
+    window as unknown as { happyDOM: { setViewport(size: { width: number; height: number }): void } }
+  ).happyDOM.setViewport({ width, height: 800 });
 
 const title: Property = { id: 'title', name: 'Name', type: 'title' };
 const start: Property = { id: 'start', name: 'Start', type: 'date' };
