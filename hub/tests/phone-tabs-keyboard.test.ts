@@ -3,9 +3,10 @@
 // at 390 x 844 keeps room for its messages (spec 4.2). And a text area gets the 44 px touch height an input gets,
 // except a bare one (a composer), whose framing box takes the touch.
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 
-const css = readFileSync(new URL('../src/mobile.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+const css = readFileSync(join(__dirname, '../src/mobile.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
 const PHONE = '@media (max-width: 767px), (max-height: 500px) and (pointer: coarse)';
 
 /** The selector and body of each rule, with the at-rules round it. */
