@@ -389,3 +389,43 @@ fn a_database_is_found_by_its_name_with_a_link_to_it() {
     assert_eq!(titles(&imported, "row"), ["Imported salaries", "Imported tasks"], "no archived database");
     assert!(x.search(&x.sam, "imported").iter().all(|h| h["id"] != hidden), "nor one in a folder Sam cannot open");
 }
+
+// F06: row pages and archived databases are passed over without counting towards the title budget, so a page or a
+// database older than thousands of them is still found.
+#[test]
+fn an_old_page_or_database_is_found_behind_thousands_of_row_pages_and_archived_databases() {
+    let x = atlas("search-budget");
+    let page = x.doc("🚀 Rocket notes", "", json!({}));
+    let tasks = x.w.put(
+        Table::Databases,
+        json!({ "workspaceId": x.w.ws, "projectId": x.project, "name": "Imported tasks", "properties": [],
+                "archived": false }),
+    );
+    x.w.app
+        .store
+        .write(|w| {
+            for n in 0..2001 {
+                w.insert(
+                    Table::Docs,
+                    crate::functions::fields(json!({
+                        "workspaceId": x.w.ws, "projectId": x.project, "title": format!("Row {n} 🚀"),
+                        "markdown": "", "databaseRowId": format!("r{n}"), "createdBy": x.w.me,
+                        "updatedBy": x.w.me, "updatedAt": now_ms(), "archived": false,
+                    })),
+                )?;
+                w.insert(
+                    Table::Databases,
+                    crate::functions::fields(json!({
+                        "workspaceId": x.w.ws, "projectId": x.project, "name": format!("Imported tasks {n}"),
+                        "properties": [], "archived": true,
+                    })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let rockets = x.search(&x.w.owner, "🚀");
+    assert_eq!(rockets.iter().filter(|h| h["kind"] == "doc").map(|h| &h["id"]).collect::<Vec<_>>(), [&json!(page)]);
+    let imported = x.search(&x.w.owner, "imported tasks");
+    assert_eq!(imported.iter().filter(|h| h["kind"] == "row").map(|h| &h["id"]).collect::<Vec<_>>(), [&json!(tasks)]);
+}

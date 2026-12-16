@@ -6,10 +6,11 @@
 //! Kept database rows appear after move-in puts them in the searched table. Template pages are placed by their database through
 //! `Access::list_place` (TS: hub/convex/lib/access.ts:581-586,606-612).
 //!
-//! Three things the core finds that today's backend does not (F06), none of which a query that backend answers
-//! reaches: an issue by its key (`WR-2`, `wr 2`, `WR2`), listed first; issue and page titles by emoji or other
-//! symbols, which the search indexes hold no words for; and databases by name, listed with the rows under
-//! Databases (as `row` hits that link the database, since the command menu has no kind of their own for them).
+//! Three things the core finds that today's backend does not (F06): an issue by its key (`WR-2`, `wr 2`, `WR2`),
+//! listed first; issue and page titles by emoji or other symbols, which the search indexes hold no words for; and
+//! databases by name, listed with the rows under Databases (as `row` hits that link the database, since the
+//! command menu has no kind of their own for them). So a query that names a key or a database answers more than
+//! today's backend does, and everything that backend answers keeps its place and order after the key's issue.
 //!
 //! A message's title is cut at 120 UTF-16 units. Where that splits an emoji, TS keeps half of it and this
 //! drops it, since a Rust string cannot hold half a character.
@@ -62,8 +63,11 @@ impl Projects {
     }
 }
 
-/// How many of a workspace's newest issues, pages and databases a search by title alone reads.
+/// How many of a workspace's newest issues, pages and databases a search by title alone looks at. Pages and
+/// databases that could never match (row pages, archived ones) are passed over without counting, up to
+/// `TITLE_READS` rows read in all, so a search never reads a whole large workspace.
 const TITLE_SCAN: usize = 2000;
+const TITLE_READS: usize = 4 * TITLE_SCAN;
 
 /// A `take_while` that lets the first `n` rows through.
 fn first<T>(n: usize) -> impl FnMut(&T) -> bool {
@@ -230,12 +234,12 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         |d: &Doc| -> AppResult<bool> { Ok(str_of(d, "title").to_lowercase().contains(&lower) && doc_visible(d)?) };
     let (by_title, _) = if only_symbols(text) {
         let range = Index::get(Table::Docs, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
-        ask_page(
-            r.walk_projected(&range, Order::Desc, &doc_fields)?.take_while(first(TITLE_SCAN)),
-            &viewer,
-            title_matches,
-            5,
-        )?
+        let walk = r
+            .walk_projected(&range, Order::Desc, &doc_fields)?
+            .take_while(first(TITLE_READS))
+            .filter(|d| !truthy(d.get("databaseRowId")) && !truthy(d.get("archived")))
+            .take_while(first(TITLE_SCAN));
+        ask_page(walk, &viewer, title_matches, 5)?
     } else {
         let titled =
             r.search_projected(&matching(Table::Docs, "search_title", "title", text, &workspace_id)?, &doc_fields)?;
@@ -261,6 +265,8 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let range = Index::get(Table::Databases, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
     let walk = r
         .walk_projected(&range, Order::Desc, &["workspaceId", "projectId", "folderId", "name", "archived"])?
+        .take_while(first(TITLE_READS))
+        .filter(|d| !truthy(d.get("archived")))
         .take_while(first(TITLE_SCAN));
     let (databases, _) = ask_page(
         walk,
