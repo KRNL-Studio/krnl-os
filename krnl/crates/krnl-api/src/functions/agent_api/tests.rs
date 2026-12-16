@@ -612,10 +612,8 @@ fn invalid_keys_and_unknown_actions_answer_with_their_status() {
 #[test]
 fn every_registered_agent_action_is_implemented() {
     for action in ACTIONS {
-        assert!(
-            matches!(action_of(action), Some(Action::Read(_) | Action::ReadThatWrites(_, _) | Action::Write(_))),
-            "{action} has no implementation"
-        );
+        // An entry with no arm would answer "Unknown action" while the refusal lists it as known.
+        assert!(action_of(action).is_some(), "{action} has no implementation");
     }
 }
 

@@ -841,6 +841,22 @@ fn no_login_is_deleted_unless_a_workos_core_with_its_own_client_is_told_to() {
 }
 
 // Every WorkOS login the account signs in as goes, each once, and a sign-in that is not WorkOS's is not sent.
+// Only a sign-in bound to the account names a login to delete. The row's own tokenIdentifier does not: it never
+// chooses who signs in (krnl-store/src/sign_in.rs), so a row that names someone else's login costs them nothing.
+#[test]
+fn a_login_the_user_row_names_but_no_sign_in_binds_is_left_alone() {
+    let (w, user) = hosted_world("account-workos-unbound", Host::Workos, &[(super::DELETE_LOGINS, "1")]);
+    w.patch(Table::Users, &user, json!({ "tokenIdentifier": "workos|user_01SOMEONE_ELSE" }));
+    let calls = w.app.outbound.route(
+        crate::outbound::Routes::new().on("DELETE https://api.workos.com/user_management/users/", |_| {
+            Ok(crate::outbound::Response::new(200, Vec::new()))
+        }),
+    );
+    run_due_job(&w, &user);
+    finish_jobs(&w);
+    assert_eq!(calls.keys(), [DELETE_URL]);
+}
+
 #[test]
 fn each_workos_login_of_the_account_is_deleted_once() {
     let (w, user) = hosted_world("account-workos-two", Host::Workos, &[(super::DELETE_LOGINS, "1")]);
