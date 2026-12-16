@@ -25,6 +25,7 @@ vi.mock('../src/shell/PageHeader', async () => {
 vi.mock('../src/components/texture/TextureField', () => ({ TextureField: () => null }));
 
 const { Inbox } = await import('../src/inbox/Inbox');
+const { useRegisteredSuggestions } = await import('../src/shell/commandSuggestions');
 
 const item = (id: string) => ({ n: { _id: id, kind: 'mention', title: `Title ${id}`, _creationTime: Date.now() }, source: { key: id, name: id } });
 
@@ -60,4 +61,19 @@ test('a ticked row that leaves the inbox comes back unticked after Undo', async 
   inbox.open = [item('a'), item('b')];
   await act(() => root.render(createElement(MemoryRouter, null, createElement(Inbox))));
   expect(tick()?.getAttribute('aria-checked')).toBe('false');
+});
+
+// The command menu's Suggestions on the Inbox (spec 4.5): Mark all done while there is something to mark, then the
+// other views. With no page offering any, the empty menu had no Suggestions group at all.
+test('the Inbox offers the command menu its own actions', async () => {
+  inbox.open = [item('a')];
+  let offered: readonly { label: string; onSelect: () => void }[] = [];
+  function Menu() {
+    offered = useRegisteredSuggestions();
+    return null;
+  }
+  await act(() => root.render(createElement(MemoryRouter, null, createElement(Inbox), createElement(Menu))));
+  expect(offered.map((s) => s.label)).toEqual(['Mark all done', 'Show done items']);
+  await act(async () => offered[1].onSelect());
+  expect(offered.map((s) => s.label)).toEqual(['Show open items']);
 });

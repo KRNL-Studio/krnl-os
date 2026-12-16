@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FocusEvent } from 'react';
 import { useQuery } from 'convex/react';
 import { format } from 'date-fns';
-import { Archive, ArchiveRestore, CheckCheck, Clock, FolderPlus, Hash, ListChecks, MailOpen, Undo2, UserPlus } from 'lucide-react';
+import { Archive, ArchiveRestore, CheckCheck, Clock, FolderPlus, Hash, ListChecks, Mail, MailOpen, Undo2, UserPlus } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
@@ -19,6 +19,7 @@ import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { PageBody, PageHeader, PageSection } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { useLocality } from '@/shell/locality';
+import { useCommandSuggestions, type CommandSuggestion } from '@/shell/commandSuggestions';
 import { isAdmin, useShellActions, useWorkspace } from '@/shell/workspace';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { useListKeys } from '@/lib/useKeys';
@@ -84,6 +85,26 @@ export function Inbox() {
     setCursor(-1);
     setTabState(t);
   };
+
+  // What the Inbox offers the command menu's Suggestions (spec 4.5): Mark all done when it can run, and the other
+  // views. Each runs the page's latest handler, so the list itself changes only when what it offers does.
+  const handlers = useRef({ setTab, markAll: () => setConfirming(true) });
+  useEffect(() => {
+    handlers.current = { setTab, markAll: () => setConfirming(true) };
+  });
+  const canMarkAll = tab === 'open' && current.length > 0;
+  const hasSnoozed = !!asleep?.length;
+  const suggestions = useMemo((): CommandSuggestion[] => {
+    const show = (to: Tab, label: string, icon: CommandSuggestion['icon']): CommandSuggestion[] =>
+      tab === to ? [] : [{ id: `inbox:${to}`, label, icon, onSelect: () => handlers.current.setTab(to) }];
+    return [
+      ...(canMarkAll ? [{ id: 'inbox:mark-all', label: 'Mark all done', icon: CheckCheck, onSelect: () => handlers.current.markAll() }] : []),
+      ...show('open', 'Show open items', Mail),
+      ...(hasSnoozed ? show('snoozed', 'Show snoozed items', Clock) : []),
+      ...show('done', 'Show done items', Archive),
+    ];
+  }, [tab, canMarkAll, hasSnoozed]);
+  useCommandSuggestions(suggestions);
   const tickFor = (entry: Entry): Tick => ({
     checked: checked.has(entry.key),
     onCheck: (range) => toggle(keys, keys.indexOf(entry.key), range),
