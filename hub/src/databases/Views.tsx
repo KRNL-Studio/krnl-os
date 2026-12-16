@@ -300,8 +300,8 @@ function VirtualCards(props: ViewProps) {
                 const properties = (
                   <div
                     className={cn(
-                      'db-list-properties flex items-center gap-4',
-                      narrow ? 'db-list-narrow overflow-x-auto' : 'overflow-hidden',
+                      'db-list-properties flex items-center gap-4 overflow-hidden',
+                      narrow && 'db-list-narrow',
                     )}
                   >
                     {listFields.map((p) => (

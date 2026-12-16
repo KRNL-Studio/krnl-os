@@ -258,10 +258,15 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
           ref={tabStrip}
           variant="line"
           aria-label="Database views"
-          className="max-w-full justify-start overflow-x-auto [scrollbar-width:none] group-data-horizontal/tabs:h-9"
+          className="max-w-full justify-start overflow-x-auto [scrollbar-width:none] group-data-horizontal/tabs:h-full"
         >
           {views.map((v) => (
-            <TabsTrigger key={v._id} value={v._id} className="flex-none">
+            <TabsTrigger
+              key={v._id}
+              value={v._id}
+              // The active tab's underline sits on the bar's hairline (spec 3.7), inside the strip that scrolls.
+              className="flex-none group-data-horizontal/tabs:after:bottom-0"
+            >
               {v.visibility === 'personal' && <Lock aria-label="Personal view" />}
               {v.name}
             </TabsTrigger>

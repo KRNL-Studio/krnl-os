@@ -64,8 +64,11 @@
   gap: 4px;
   flex: 1 1 auto;
   min-width: 0;
+  /* Down over the bar's hairline, so the active tab's 2 px underline covers it and is not cut off. */
+  margin-bottom: -1px;
   overflow: hidden;
 }
+.db-viewbar-lead > [data-slot='tabs'] { align-self: stretch; }
 .db-tools { display: flex; align-items: center; gap: 4px; flex: none; }
 .db-count {
   display: inline-grid;
@@ -99,8 +102,19 @@
 }
 @media (max-width: 767px) {
   .db-page-body { padding: 16px 16px 48px; }
-  /* One 44 px row that never wraps: the tabs scroll in what the tools leave. */
+  /* The tabs get a 44 px row of their own, with the hairline under them, and the tools a row under that, so a
+     tab's name is never cut to a few letters. The hairline is drawn first, so the active tab's underline covers it. */
   .db-viewbar { height: var(--h-44); gap: 4px; }
+  .db-viewbar:has(> .db-viewbar-lead) { flex-wrap: wrap; height: auto; border-bottom: 0; }
+  .db-viewbar > .db-viewbar-lead { position: relative; flex: 1 0 100%; height: var(--h-44); margin-bottom: 0; }
+  .db-viewbar > .db-viewbar-lead::before {
+    content: '';
+    position: absolute;
+    inset: auto 0 0;
+    height: 1px;
+    background: var(--border);
+  }
+  .db-viewbar-lead + .db-tools { height: var(--h-44); margin-left: auto; }
   .db-viewbar-lead [role='tablist'] { mask-image: linear-gradient(to right, var(--foreground) calc(100% - 16px), transparent); }
   .db-tools { gap: 0; }
   .db-search-field { width: 9rem; }
@@ -312,9 +326,21 @@
 .db-progress::-moz-progress-bar { background: var(--foreground); }
 .db-skeleton { min-height: 240px; }
 
-/* Phone table: rows become cards, each with its tick box. */
+/* Phone table: rows become cards 8 px apart, each with its tick box inside the card's frame, top left. The whole
+   card past the tick box is the button that opens the row. */
 .db-card-list { display: grid; gap: 8px; }
-.db-card-row { display: flex; align-items: center; gap: 8px; }
+.db-card-list > ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.db-card-row {
+  display: flex;
+  align-items: flex-start;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+.db-card-row:has(> .select-check) { padding-left: 12px; }
+.db-card-row > .select-check { margin-top: 12px; }
+.db-card-row:has(> .db-card:hover) { background: var(--fill-hover); transition-duration: 0ms; }
 .db-card {
   display: grid;
   justify-content: stretch;
@@ -329,10 +355,9 @@
   white-space: normal;
   font-weight: 400;
   color: var(--foreground);
-  border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  background: var(--card);
 }
+.db-card:hover { background: transparent; }
 .db-card-title { font-size: var(--text-md); font-weight: 600; overflow-wrap: anywhere; }
 .db-card-fields { display: grid; gap: 4px; width: 100%; margin: 0; }
 .db-card-field {
@@ -371,9 +396,13 @@
 /* The second line of a narrow list row: each property's name, then its value, on one line. */
 .db-list-narrow .db-fields { display: flex; align-items: center; gap: 4px; }
 /* A wide list's values sit on fixed columns under a row of labels, and an empty value shows nothing, so "Empty"
-   does not run down the list. A narrow list leaves an empty value out of the second line. */
+   does not run down the list. A narrow list's second line leaves empty values out and shows the first two that
+   are set, each cut with an ellipsis, never part way through a letter at the edge. */
 .db-list-properties:not(.db-list-narrow) [data-empty] { visibility: hidden; }
 .db-list-narrow .db-fields:has([data-empty]) { display: none; }
+.db-list-narrow > .db-fields:not(:has([data-empty])) ~ .db-fields:not(:has([data-empty])) ~ .db-fields { display: none; }
+.db-list-narrow > .db-fields { flex: 0 1 auto; min-width: 0; }
+.db-list-narrow > .db-fields > :last-child { min-width: 0; }
 @media (min-width: 640px) {
   .db-list-properties .db-fields { display: flex; align-items: center; min-height: var(--h-24); }
 }

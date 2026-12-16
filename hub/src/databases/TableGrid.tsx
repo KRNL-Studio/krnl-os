@@ -774,7 +774,7 @@ function CardList({
               key={row._id}
               className="db-card-row"
               data-select-row
-              style={{ paddingLeft: (row.ancestors?.length ?? 0) * 12 }}
+              style={{ marginLeft: (row.ancestors?.length ?? 0) * 12 }}
             >
               {ticks && !row.contextOnly && (
                 <SelectCheck
