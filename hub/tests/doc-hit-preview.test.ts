@@ -1,6 +1,7 @@
 // The line under a page in the [[ and @ menus, the page picker and Knowledge's search results (F11): the page's
 // text, blocks a space apart, without the title said again. The server quotes title and text together when only
-// the title matched what was typed, so "Brand guidelines Use the teal mark…" said the title twice.
+// the title matched what was typed, so "Brand guidelines Use the teal mark…" said the title twice. The title is
+// taken off once only, so a body that starts with the same words keeps them.
 import { readFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
 import { hitPreview } from '../src/knowledge/document';
@@ -12,8 +13,11 @@ test('a snippet that opens with the title shows only what follows it', () => {
   expect(hitPreview('Brand guidelines', 'brand guidelines Use the teal mark')).toBe('Use the teal mark');
 });
 
-test('a page whose first heading is its title, and a channel, do not repeat their names', () => {
-  expect(hitPreview('Launch plan', 'Launch plan Launch plan Venue and budget')).toBe('Venue and budget');
+test('the title is taken off once: a body that opens with the same words keeps them', () => {
+  // The server quotes title then text: "Plan" then "Plan for Q1". Before, both were taken off and "for Q1" was left.
+  expect(hitPreview('Plan', 'Plan Plan for Q1')).toBe('Plan for Q1');
+  expect(hitPreview('Launch plan', 'Launch plan Launch plan Venue and budget')).toBe('Launch plan Venue and budget');
+  // A channel's name has no # in its text.
   expect(hitPreview('#general', 'general Standup moved to ten')).toBe('Standup moved to ten');
 });
 
@@ -32,7 +36,6 @@ test('a page with nothing but its title has no line, and a word that only starts
 
 test('every list of pages builds its line with hitPreview', () => {
   const read = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8');
-  expect(read('docs/mention.tsx')).toContain('subtext: short(hitPreview(item.page.title, item.page.snippet)) || undefined');
-  expect(read('knowledge/PagePicker.tsx')).toContain('hitPreview(hit.title, hit.snippet)');
-  expect(read('docs/DocsPage.tsx')).toContain('secondary={hitPreview(hit.title, hit.snippet) || undefined}');
+  for (const path of ['docs/mention.tsx', 'knowledge/PagePicker.tsx', 'docs/DocsPage.tsx'])
+    expect(read(path)).toMatch(/hitPreview\((item\.page|hit)\.title, (item\.page|hit)\.snippet\)/);
 });

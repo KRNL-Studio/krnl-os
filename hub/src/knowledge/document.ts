@@ -123,23 +123,23 @@ export { readableError } from '@/lib/errors';
 
 /**
  * The line a list shows under a hit's title (F11): its search snippet on one line, without the title said again.
- * When only the title matches, the server quotes the title and the text together, so the snippet opens with the
- * title, and again when the page's first heading is its title. A channel's title has a `#` its text does not. The
- * blocks of a page come apart by a space. Empty when nothing but the title is left.
+ * When only the title matches, the server quotes the title, then the text (`knowledge.search`), so the snippet
+ * opens with the title as a block of its own. A channel's title has a `#` its text does not. The blocks of a page
+ * come apart by a space. Empty when nothing but the title is left.
+ *
+ * The title is taken off once, never twice: the server sends the snippet on one line, so a body that opens with
+ * the title's words ("Plan for Q1" on a page called "Plan") cannot be told from a first heading that repeats the
+ * title, and the body's own words are kept.
  */
 export function hitPreview(title: string, snippet: string | undefined): string {
-  let line = (snippet ?? '').replace(/\s+/g, ' ').trim();
+  const line = (snippet ?? '').replace(/\s+/g, ' ').trim();
   const name = title.replace(/\s+/g, ' ').trim();
   const names = [...new Set([name, name.replace(/^#/, '')])].filter(Boolean);
-  for (let pass = 0; pass < 2; pass++) {
-    const found = names.find((n) => {
-      const rest = line.slice(n.length);
-      return line.slice(0, n.length).toLowerCase() === n.toLowerCase() && (!rest || rest.startsWith(' '));
-    });
-    if (!found) break;
-    line = line.slice(found.length).trim();
-  }
-  return line;
+  const found = names.find((n) => {
+    const rest = line.slice(n.length);
+    return line.slice(0, n.length).toLowerCase() === n.toLowerCase() && (!rest || rest.startsWith(' '));
+  });
+  return found ? line.slice(found.length).trim() : line;
 }
 
 export type KnowledgeHit = {
