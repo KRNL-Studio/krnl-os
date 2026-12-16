@@ -20,6 +20,7 @@ mod docs;
 mod index;
 mod numbers;
 mod ops;
+mod readers;
 mod schema;
 mod search;
 pub mod sign_in;
@@ -600,7 +601,8 @@ pub struct Store {
     writer: Mutex<Connection>,
     /// Set by `close_writes`, under the writer's lock: no write starts after.
     writes_closed: std::sync::atomic::AtomicBool,
-    readers: Mutex<Vec<Connection>>,
+    /// Declared before `_lock`: the readers close before the lock is released.
+    readers: readers::Readers,
     sync_write_check: Mutex<Option<std::sync::Arc<SyncWriteCheck>>>,
     // Released after the SQLite connections close.
     _lock: DbLock,
@@ -638,8 +640,6 @@ fn configure_journal(writer: &Connection, path: &Path, mode: JournalMode) -> Res
 
 /// How a write refused after `Store::close_writes` fails.
 pub const WRITES_CLOSED: &str = "the store takes no more writes: it is stopping";
-
-const MAX_IDLE_READERS: usize = 4;
 
 #[derive(Clone, Copy)]
 enum JournalMode {
@@ -838,7 +838,7 @@ impl Store {
             last_created: Mutex::new(last_created),
             writer: Mutex::new(writer),
             writes_closed: std::sync::atomic::AtomicBool::new(false),
-            readers: Mutex::new(Vec::new()),
+            readers: readers::Readers::new(readers::count()),
             sync_write_check: Mutex::new(None),
             _lock: lock,
         })
@@ -851,6 +851,12 @@ impl Store {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// How many reads this store runs at once without waiting: the readers it keeps open. A caller with many reads
+    /// to make (a batch of calls) gains nothing from starting more at once than this.
+    pub fn readers(&self) -> usize {
+        self.readers.count()
     }
 
     /// A secret of this install's own, for `label`: HMAC-SHA256 of the label under the database key.
@@ -893,12 +899,10 @@ impl Store {
     /// fails the read with that error, whatever `f` made of the rows before it: a partial answer is
     /// never given as the whole one. TS: a failed query throws.
     pub fn read_tracked<T>(&self, f: impl FnOnce(&Read) -> Result<T>) -> Result<(T, Scopes)> {
-        let conn = match self.readers.lock().unwrap().pop() {
-            Some(c) => c,
-            None => connect_with_sync(&self.path, &self.key, self.sync_mode)?,
-        };
+        let mut lease = self.readers.take(|| connect_with_sync(&self.path, &self.key, self.sync_mode))?;
+        let conn = lease.conn();
         conn.execute_batch("begin deferred")?;
-        let read = Read::new(&conn, self.record_legacy_ops);
+        let read = Read::new(conn, self.record_legacy_ops);
         let out = f(&read);
         let reads = read.reads.into_inner();
         let out = match read.broken.into_inner() {
@@ -906,12 +910,9 @@ impl Store {
             None => out,
         };
         // A read transaction has nothing to keep, so it always ends with a rollback.
-        let ended = conn.execute_batch("rollback");
-        if ended.is_ok() {
-            let mut idle = self.readers.lock().unwrap();
-            if idle.len() < MAX_IDLE_READERS {
-                idle.push(conn);
-            }
+        // A reader whose transaction did not end is closed rather than lent again.
+        if conn.execute_batch("rollback").is_ok() {
+            lease.keep();
         }
         out.map(|v| (v, reads))
     }
@@ -935,6 +936,8 @@ impl Store {
     /// a key, say). TS: a failed query throws and the mutation rolls back.
     pub fn write_tracked<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<(T, Scopes)> {
         let conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        // A read made inside this write takes a reader at once rather than wait for one.
+        let _holding = readers::Holding::new();
         if self.writes_closed() {
             bail!(WRITES_CLOSED);
         }
@@ -1281,6 +1284,31 @@ mod tests {
         let again = DbLock::take(&link).map(drop);
         drop(child);
         again.unwrap();
+    }
+
+    /// Many reads at once share the readers the store keeps, rather than each opening a SQLCipher connection of
+    /// its own, and a read inside a write never waits for one.
+    #[test]
+    fn many_reads_at_once_open_no_more_connections_than_the_store_keeps() {
+        let (_dir, path) = temp_db("readers");
+        let store = std::sync::Arc::new(Store::open(&path, &[3u8; 32]).unwrap());
+        let start = std::sync::Arc::new(std::sync::Barrier::new(32));
+        let threads: Vec<_> = (0..32)
+            .map(|_| {
+                let (store, start) = (store.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    for _ in 0..20 {
+                        store.read(|r| Ok(r.conn.query_row("select count(*) from sqlite_master", [], |row| row.get::<_, i64>(0))?)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert!(store.readers.opened() <= store.readers() as u64, "{} opened", store.readers.opened());
+        store.write(|_| store.read(|_| Ok(()))).unwrap();
     }
 
     #[test]
