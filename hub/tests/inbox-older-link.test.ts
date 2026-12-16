@@ -3,11 +3,11 @@
 // `/inbox?older`: the Inbox opens its Older group for that link, and brings it into view.
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { MemoryRouter } from 'react-router';
+import { MemoryRouter, useNavigate } from 'react-router';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 const NOW = Date.UTC(2026, 11, 16, 9, 0);
-const inbox = vi.hoisted(() => ({ open: [] as unknown[], mutate: vi.fn() }));
+const inbox = vi.hoisted(() => ({ workspaceId: 'w1', open: [] as unknown[], mutate: vi.fn() }));
 vi.mock('../src/backend/react', () => ({
   useMutation: () => inbox.mutate,
   useQuery: (_: unknown, args: { done?: boolean }) => ('done' in args ? (args.done ? [] : inbox.open) : []),
@@ -15,7 +15,7 @@ vi.mock('../src/backend/react', () => ({
 vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => false }));
 vi.mock('../src/shell/workspace', () => ({
-  useWorkspace: () => ({ workspace: { _id: 'w1', name: 'W' }, projects: [], me: { role: 'member', name: 'Sam Lee' } }),
+  useWorkspace: () => ({ workspace: { _id: inbox.workspaceId, name: 'W' }, projects: [], me: { role: 'member', name: 'Sam Lee' } }),
   useShellActions: () => ({}),
   isAdmin: () => false,
 }));
@@ -43,6 +43,7 @@ const realScroll = Element.prototype.scrollIntoView;
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
+  inbox.workspaceId = 'w1';
   inbox.mutate.mockClear();
   scrolled.length = 0;
   Element.prototype.scrollIntoView = function (this: Element) {
@@ -97,4 +98,45 @@ test('one tick on the older group marks only its two questions done, even with t
   const done = [...host.querySelectorAll<HTMLButtonElement>('[role="toolbar"] button')].find((b) => b.textContent === 'Mark done');
   await act(() => done!.click());
   expect(inbox.mutate.mock.calls).toEqual([[{ workspaceId: 'w1', ids: ['old1', 'old2'] }]]);
+});
+
+test('Back to the Older link opens it and scrolls once per visit', async () => {
+  let navigate: ReturnType<typeof useNavigate>;
+  function Visit() {
+    navigate = useNavigate();
+    return createElement(Inbox);
+  }
+  await act(() => root.render(createElement(MemoryRouter, { initialEntries: ['/w/w1/inbox?older'] }, createElement(Visit))));
+  const toggle = () => group()!.querySelector('button')!;
+  const expanded = () => toggle().getAttribute('aria-expanded');
+  expect(expanded()).toBe('true');
+  await act(() => navigate('/w/w1/inbox'));
+  expect(expanded()).toBe('false');
+  await act(() => toggle().click());
+  expect(expanded()).toBe('true');
+  await act(() => toggle().click());
+  expect(expanded()).toBe('false');
+  await act(() => navigate(-1));
+  expect(expanded()).toBe('true');
+  expect(scrolled).toHaveLength(2);
+  expect(scrolled[1]).toBe(group());
+  await act(() => toggle().click());
+  expect(expanded()).toBe('false');
+  expect(scrolled).toHaveLength(2);
+  await act(() => navigate('/w/w1/inbox?older'));
+  expect(expanded()).toBe('true');
+  expect(scrolled).toHaveLength(3);
+});
+
+test('a manual collapse lasts for this workspace and visit only', async () => {
+  const path = '/w/w1/inbox?older';
+  await open(path);
+  await act(() => group()!.querySelector('button')!.click());
+  await open(path);
+  expect(group()?.querySelector('button')?.getAttribute('aria-expanded')).toBe('false');
+  expect(scrolled).toHaveLength(1);
+  inbox.workspaceId = 'w2';
+  await open(path);
+  expect(group()?.querySelector('button')?.getAttribute('aria-expanded')).toBe('true');
+  expect(scrolled).toHaveLength(2);
 });
