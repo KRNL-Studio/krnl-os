@@ -51,7 +51,9 @@ if node "$verify" info | node -e 'let t = ""; process.stdin.on("data", (c) => (t
   exit 1
 fi
 servers=()
+fixture=$(mktemp -d "$out/fixture.XXXXXX")
 cleanup() {
+  rm -rf "$fixture"
   for pid in ${servers[@]+"${servers[@]}"}; do kill "$pid" 2> /dev/null || true; done
   node "$verify" down > "$out/down.log" 2>&1 || echo "atlas-verify.mjs down failed: see $out/down.log" >&2
 }
@@ -61,6 +63,7 @@ step '1. the legacy app, seeded, then frozen'
 node "$verify" up > "$out/up.json"
 legacy=$(json "$out/up.json" url)
 EXPORT_SEED_OUT="$out/ids.json" node "$verify" run "$root/krnl/tools/export/seed.mjs" > "$out/seed.log"
+MOVE_FIXTURE="$fixture/keys" node "$verify" run "$here/hosted-move.mjs" > /dev/null
 export KRNL_CUTOVER_DIR="$out/work"
 rm -rf "$KRNL_CUTOVER_DIR"
 export KRNL_CUTOVER_WORKSPACE KRNL_CUTOVER_SCHEMA
@@ -157,7 +160,7 @@ stop_core
 port=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { process.stdout.write(String(s.address().port)); s.close(); })')
 start_core browser "http://127.0.0.1:$port" 127.0.0.1 "127.0.0.1:$port"
 node "$here/rehearse-core.mjs" --url "http://127.0.0.1:$port" --token-file "$core/owner-token" \
-  --export "$KRNL_CUTOVER_DIR/workspace.jsonl.gz" --out "$evidence"
+  --export "$KRNL_CUTOVER_DIR/workspace.jsonl.gz" --out "$evidence" --fixture "$fixture/keys"
 
 step '4. the rollback'
 curl -fsS -X POST -H "Authorization: Bearer $admin_token" -H 'content-type: application/json' \

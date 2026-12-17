@@ -11,7 +11,8 @@
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { gunzipSync } from 'node:zlib';
+import { readExport } from './check.mjs';
+import { checkMove } from './hosted-move.mjs';
 
 const { chromium } = createRequire(new URL('../../../hub/package.json', import.meta.url))('playwright');
 
@@ -24,11 +25,12 @@ const url = arg('--url').replace(/\/$/, '');
 const token = fs.readFileSync(arg('--token-file'), 'utf8').trim();
 const out = arg('--out');
 fs.mkdirSync(out, { recursive: true });
-const lines = gunzipSync(fs.readFileSync(arg('--export')))
-  .toString('utf8')
-  .split('\n')
-  .filter(Boolean)
-  .map((l) => JSON.parse(l));
+const archive = arg('--export');
+const { lines } = readExport(archive);
+if (process.argv.includes('--fixture')) {
+  if ((fs.statSync(archive).mode & 0o777) !== 0o600) throw new Error('export must be private');
+  await checkMove(url, token, arg('--fixture'), lines, path.dirname(archive));
+}
 const rows = (table) => lines.filter((l) => l.kind === 'row' && l.table === table);
 const workspace = rows('workspaces')[0];
 const project = rows('projects')[0];

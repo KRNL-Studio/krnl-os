@@ -17,10 +17,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const dialog = page.getByRole('dialog', { name: 'New issue' });
   await dialog.getByPlaceholder('Issue title').fill(title);
   await dialog.getByRole('button', { name: /Create issue/ }).click();
-  // The message is a toast, which slides in (src/shell/AppToaster.tsx): shoot it once it is in place.
-  const toast = page.locator('[data-sonner-toast][data-mounted="true"]', { hasText: FROZEN }).first();
-  await toast.waitFor();
-  await toast.evaluate((el) => Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished)));
+  await dialog.getByText(FROZEN).waitFor();
   await shot('frozen-write-refused');
 
   const refused = await rpc('mutation', 'workspaces:create', { name: 'During the move' }).then(

@@ -168,7 +168,7 @@ case "$step" in
     if ! (
       cd "$root/hub" \
         && node --import tsx ../krnl/tools/export/export.mts --workspace "$KRNL_CUTOVER_WORKSPACE" \
-          --out "$dir/workspace.jsonl.gz" ${remote[@]+"${remote[@]}"} \
+          --out "$dir/workspace.jsonl.gz" --hosted-move ${remote[@]+"${remote[@]}"} \
         && node --import tsx ../krnl/tools/export/export.mts --workspace "$KRNL_CUTOVER_WORKSPACE" \
           --out "$dir/inbox.jsonl.gz" --inbox ${remote[@]+"${remote[@]}"}
     ) 2>&1 | tee "$dir/export.log"; then
@@ -187,7 +187,7 @@ case "$step" in
     importer=$(bin krnl-import)
     serve=$(bin krnl-serve)
     # The key is read from KRNL_DB_KEY_HEX, so it is not in the process list.
-    "$importer" --db "$dir/krnl.db" --key-env KRNL_DB_KEY_HEX --as "$KRNL_CUTOVER_OWNER_EMAIL" \
+    "$importer" --hosted-move --db "$dir/krnl.db" --key-env KRNL_DB_KEY_HEX --as "$KRNL_CUTOVER_OWNER_EMAIL" \
       "$dir/workspace.jsonl.gz" | tee "$dir/import.txt" || fail 'krnl-import refused the export (import.txt)'
     # The key is read from KRNL_DB_KEY_HEX here.
     "$serve" inbox import --db "$dir/krnl.db" --in "$dir/inbox.jsonl.gz" | tee "$dir/inbox-import.json" \
@@ -202,7 +202,7 @@ case "$step" in
     # Rebind changes the database in place, so verify cannot run again after it: import it anew instead.
     [ ! -e "$dir/rebind.done" ] || fail 'the owner is rebound already, and verify reads as the imported owner. To check again, run import --again (it sets aside verify and rebind too), then verify and rebind'
     begin verify
-    check counts --export "$dir/workspace.jsonl.gz" --import "$dir/import.txt" \
+    check counts --hosted-move --export "$dir/workspace.jsonl.gz" --import "$dir/import.txt" \
       --inbox "$dir/inbox.jsonl.gz" --inbox-import "$dir/inbox-import.json" | tee "$dir/counts.txt" \
       || fail 'the counts do not match (counts.txt)'
     # Served from a copy, so nothing this core does (its scheduled jobs) touches the database that moves.

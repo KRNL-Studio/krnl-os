@@ -20,16 +20,19 @@ pub(super) fn snapshot() -> &'static Value {
 
 /// Each table the snapshot names: its number, and the validator of its rows less the fields an export
 /// never carries. The two system tables (`_storage`, `_scheduled_functions`) have only their number.
-fn tables() -> &'static HashMap<String, (u64, Option<Value>)> {
-    static TABLES: OnceLock<HashMap<String, (u64, Option<Value>)>> = OnceLock::new();
-    TABLES.get_or_init(|| {
+fn tables(hosted_move: bool) -> &'static HashMap<String, (u64, Option<Value>)> {
+    type Tables = OnceLock<HashMap<String, (u64, Option<Value>)>>;
+    static DESKTOP: Tables = OnceLock::new();
+    static HOSTED: Tables = OnceLock::new();
+    let cache = if hosted_move { &HOSTED } else { &DESKTOP };
+    cache.get_or_init(|| {
         let tables = snapshot()["tables"].as_object().expect("checked schema snapshot");
         let projected = tables.iter().map(|(table, info)| {
             let number = info["number"].as_u64().expect("checked schema snapshot");
             let mut descriptor = info["documentType"].clone();
             // Fixed omissions are importer policy, never exemptions supplied by header.removed.
             if let Some(fields) = descriptor.get_mut("value").and_then(Value::as_object_mut) {
-                fields.retain(|field, _| !super::never_carried(table, field));
+                fields.retain(|field, _| !super::omitted(table, field, hosted_move));
             }
             (table.clone(), (number, (!descriptor.is_null()).then_some(descriptor)))
         });
@@ -53,8 +56,14 @@ const UNDECLARED: &str = "expected no undeclared field";
 /// tables keep the importer's policy of keeping a row aside as it came. `digested` says the export's
 /// header carried a compatible digest. Without one (an older exporter), a field refused as undeclared
 /// may be one a newer hosted app added, and the refusal says so.
-pub(super) fn validate(table: &str, id: &str, doc: &Map<String, Value>, digested: bool) -> Result<()> {
-    let Some((number, descriptor)) = tables().get(table) else { return Ok(()) };
+pub(super) fn validate(
+    table: &str,
+    id: &str,
+    doc: &Map<String, Value>,
+    digested: bool,
+    hosted_move: bool,
+) -> Result<()> {
+    let Some((number, descriptor)) = tables(hosted_move).get(table) else { return Ok(()) };
     ensure!(
         table_number_of(id).map(u64::from) == Some(*number),
         "{table} {id}: envelope.id: expected an ID for {table}"

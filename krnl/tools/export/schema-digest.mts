@@ -6,6 +6,14 @@
  */
 import { createHash } from 'node:crypto';
 
+/** A hosted move keeps just these extra fields. Run tokens and the form URL stay behind. */
+export function omissions(table: string, never: readonly string[], hostedMove: boolean) {
+  if (!hostedMove) return never;
+  if (table === 'apiKeys') return never.filter((f) => f !== 'tokenHash' && f !== 'hint');
+  if (table === 'databaseForms') return never.filter((f) => f !== 'tokenHash');
+  return never;
+}
+
 /** A table's validator less the fields an export leaves out of its rows; null for a table with none. */
 export function carriedType(documentType: any, omitted: readonly string[]) {
   if (documentType === null) return null;

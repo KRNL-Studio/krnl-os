@@ -1,6 +1,6 @@
 //! Moves a workspace exported from os.krnl.studio (`krnl/tools/export`) into a KRNL OS database.
 //!
-//!   krnl-import --db PATH (--keychain PROFILE | --key-hex HEX | --key-env NAME) --as EMAIL FILE
+//!   krnl-import [--hosted-move] --db PATH (--keychain PROFILE | --key-hex HEX | --key-env NAME) --as EMAIL FILE
 //!
 //! `--key-env NAME` reads the 64 hex digits from the environment variable NAME, so the key is not in the
 //! process list (the cutover runs it so, krnl/tools/cutover/cutover.sh).
@@ -15,11 +15,14 @@ use krnl_keys::KeySource;
 use krnl_store::{DbLock, Store};
 
 const USAGE: &str =
-    "usage: krnl-import --db PATH (--keychain PROFILE | --key-hex HEX | --key-env NAME) --as EMAIL FILE";
+    "usage: krnl-import [--hosted-move] --db PATH (--keychain PROFILE | --key-hex HEX | --key-env NAME) --as EMAIL FILE";
 
 fn main() -> Result<()> {
-    let (db, source, email, file) = parse(std::env::args().skip(1), |name| std::env::var(name).ok())?;
-    let report = import_file(&db, &source, &file, &email)?;
+    let (db, source, email, file, hosted_move) = parse(std::env::args().skip(1), |name| std::env::var(name).ok())?;
+    let report = import_file(&db, &source, &file, &email, hosted_move)?;
+    if hosted_move {
+        println!("form links carried: {}", report.form_links);
+    }
     print!("{report}");
     Ok(())
 }
@@ -28,11 +31,13 @@ fn main() -> Result<()> {
 fn parse(
     mut args: impl Iterator<Item = String>,
     env: impl Fn(&str) -> Option<String>,
-) -> Result<(PathBuf, KeySource, String, PathBuf)> {
+) -> Result<(PathBuf, KeySource, String, PathBuf, bool)> {
+    let mut hosted_move = false;
     let (mut db, mut source, mut email, mut file) = (None, None, None, None);
     while let Some(arg) = args.next() {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value\n{USAGE}"));
         match arg.as_str() {
+            "--hosted-move" => hosted_move = true,
             "--db" => db = Some(PathBuf::from(value()?)),
             "--keychain" => source = Some(KeySource::Keychain { profile: value()? }),
             "--key-hex" => source = Some(KeySource::Hex(value()?)),
@@ -50,17 +55,27 @@ fn parse(
         }
     }
     let (Some(db), Some(source), Some(email), Some(file)) = (db, source, email, file) else { bail!(USAGE) };
-    Ok((db, source, email, file))
+    Ok((db, source, email, file, hosted_move))
 }
 
-fn import_file(db: &Path, source: &KeySource, file: &Path, email: &str) -> Result<krnl_import::Report> {
+fn import_file(
+    db: &Path,
+    source: &KeySource,
+    file: &Path,
+    email: &str,
+    hosted_move: bool,
+) -> Result<krnl_import::Report> {
     // As the desktop opens it: the real path for the lock, the key and the store.
     let lock = DbLock::take(db)?;
     lock.check_interrupted()?;
     let db = lock.path().to_owned();
     let key = krnl_keys::database_key_for(source, &db)?;
     let store = Store::open_locked(lock, &db, &key).with_context(|| format!("opening {}", db.display()))?;
-    krnl_import::import(&store, file, email)
+    if hosted_move {
+        krnl_import::import_hosted_move(&store, file, email)
+    } else {
+        krnl_import::import(&store, file, email)
+    }
 }
 
 #[cfg(test)]
@@ -72,7 +87,7 @@ mod tests {
     fn the_key_can_come_from_a_named_variable_and_not_the_command_line() {
         let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();
         let env = |name: &str| (name == "THE_KEY").then(|| "ab".repeat(32));
-        let (db, source, email, file) =
+        let (db, source, email, file, _) =
             parse(args(&["--db", "a.db", "--key-env", "THE_KEY", "--as", "me@example.test", "x.jsonl.gz"]), env)
                 .unwrap();
         assert_eq!(
@@ -96,7 +111,8 @@ mod tests {
         let before = std::fs::read(&db).unwrap();
         std::fs::write(krnl_store::import_sentinel(&db), b"{}").unwrap();
         let source = KeySource::Hex("01".repeat(32));
-        let error = import_file(&db, &source, &dir.path().join("missing.jsonl"), "test@example.test").err().unwrap();
+        let error =
+            import_file(&db, &source, &dir.path().join("missing.jsonl"), "test@example.test", false).err().unwrap();
         assert!(error.to_string().contains("was interrupted"), "{error:#}");
         assert_eq!(std::fs::read(&db).unwrap(), before);
     }
