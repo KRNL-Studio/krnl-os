@@ -179,6 +179,9 @@ export class ConvexReactClient {
   private probing: Promise<boolean> | null = null;
   /** Only queries that waited through a failed probe can be restarted on recovery. */
   private stuck = new Set<AbortController>();
+  /** Queries that passed the hang time while the home was already marked down. One is stuck only once a probe
+   *  fails while it waits: sent as the home came back, it may just be slow. */
+  private waiting = new Set<AbortController>();
   /** While the server refuses this caller for too many requests: when the client asks again (ms since the epoch),
    *  or 0. Nothing is sent before then, since every call sent is counted, refused or not. */
   private limitedUntil = 0;
@@ -473,7 +476,10 @@ export class ConvexReactClient {
           });
         } finally {
           if (hung) clearTimeout(hung);
-          if (query) this.stuck.delete(query);
+          if (query) {
+            this.stuck.delete(query);
+            this.waiting.delete(query);
+          }
         }
         // Over the per-caller limit: refused before anything ran, with an error for each call. Noted first, so what
         // the home answering again sets off below is held back too.
@@ -634,8 +640,10 @@ export class ConvexReactClient {
 
   private hung(query: AbortController) {
     if (this.closed) return;
+    // Already marked down: the recovery probe is running. Restarting this query on its next answer would stop a
+    // slow query sent after the home came back, every time it passed the hang time.
+    if (!this.answering) return void this.waiting.add(query);
     this.stuck.add(query);
-    if (!this.answering) return;
     const before = this.answers;
     void this.probeHome().then((answers) => {
       if (answers || this.answers !== before) this.stuck.delete(query);
@@ -674,6 +682,11 @@ export class ConvexReactClient {
     const answers = await this.probeHome();
     if (this.closed || this.answering) return;
     if (answers) this.askAgain();
+    else {
+      // The home is still away, so a query that has waited this long is not merely slow.
+      for (const query of this.waiting) this.stuck.add(query);
+      this.waiting.clear();
+    }
     this.probeLater();
   }
 
@@ -1199,6 +1212,7 @@ export class ConvexReactClient {
     this.closed = true;
     this.lifetime.abort(new HomeClosedError(CLOSED));
     this.stuck.clear();
+    this.waiting.clear();
     for (const fn of [...this.closers]) {
       try {
         fn();

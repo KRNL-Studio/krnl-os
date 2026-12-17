@@ -257,3 +257,46 @@ test('a recovery probe never interrupts a slow query sent after the outage', asy
   await vi.advanceTimersByTimeAsync(10);
   expect(client.isAnswering).toBe(true);
 });
+
+test('a query slower than the hang time, sent as the home comes back, is left to finish', async () => {
+  const { client, state } = home();
+  client.subscribe('issues:list', {}, () => {});
+  await vi.advanceTimersByTimeAsync(2_200);
+  expect(client.isAnswering).toBe(false);
+  state.up = true;
+  state.hang = true;
+  // The first probe answered sends the query again. It takes longer than the hang time, and probes go on being
+  // answered meanwhile: none of them may stop it.
+  await vi.advanceTimersByTimeAsync(45_000);
+  expect(state.probes).toBeGreaterThan(2);
+  expect(state.requests).toBe(1);
+  state.release();
+  state.hang = false;
+  await vi.advanceTimersByTimeAsync(10);
+  expect(client.isAnswering).toBe(true);
+  expect(client.current('issues:list', {})).toMatchObject({ loaded: true, error: null });
+});
+
+test('a query that hangs on a home already marked down is sent again once the home is back', async () => {
+  const { client, state } = home();
+  client.subscribe('issues:list', {}, () => {});
+  await vi.advanceTimersByTimeAsync(2_200);
+  expect(client.isAnswering).toBe(false);
+  // The address answers once, so the query goes out again. Then the network drops everything: the query and the
+  // probes both hang.
+  state.up = true;
+  state.hang = true;
+  await vi.advanceTimersByTimeAsync(4_100);
+  expect(state.requests).toBe(1);
+  state.probeHangs = true;
+  await vi.advanceTimersByTimeAsync(40_000);
+  expect(state.requests).toBe(1);
+  expect(client.isAnswering).toBe(false);
+  // Back for good: the next probe answered stops the dead request and sends the query afresh.
+  state.hang = false;
+  state.probeHangs = false;
+  await vi.advanceTimersByTimeAsync(10_100);
+  expect(state.requests).toBe(2);
+  expect(client.isAnswering).toBe(true);
+  expect(client.current('issues:list', {})).toMatchObject({ loaded: true, error: null });
+});
