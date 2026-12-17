@@ -1,4 +1,2 @@
-/** The final line ending in a Markdown file does not count towards the document limit. */
-export function markdownLength(text: string) {
-  return text.length - (text.endsWith('\r\n') ? 2 : text.endsWith('\n') ? 1 : 0);
-}
+/** Count every UTF-16 unit, including line endings, for imports and writes. */
+export const MAX_DOCUMENT_LENGTH = 900_000;

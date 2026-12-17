@@ -227,6 +227,10 @@ pub fn rich_text_with_limit(value: &JsValue, max_depth: usize) -> AppResult<Stri
                     r.flush();
                 }
                 for (key, child) in entries {
+                    // A board and its first card can both lack a type. The card starts a new line.
+                    if key == "cards" {
+                        r.flush();
+                    }
                     visit(r, child, depth + 1, max_depth, KEYS.contains(&key.as_str()))?;
                 }
                 if !inline {

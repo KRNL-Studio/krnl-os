@@ -39,9 +39,12 @@ describe('attaching files', () => {
     expect(formatSize(100 * 1024 * 1024)).toBe('100.0 MB');
   });
 
-  test('pictures a browser draws show inline; SVG and other files are rows to download', () => {
-    for (const t of ['image/png', 'image/jpeg', 'image/gif', 'image/webp']) expect(isImage(t), t).toBe(true);
-    for (const t of ['image/svg+xml', 'application/pdf', 'text/html', '']) expect(isImage(t), t).toBe(false);
+  test('pictures a browser draws show inline, an SVG among them; other files are rows to download', () => {
+    // As the server reads a type: its parameters left off, in any case.
+    for (const t of ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml', 'IMAGE/SVG+XML', 'image/svg+xml; charset=utf-8'])
+      expect(isImage(t), t).toBe(true);
+    for (const t of ['image/svg', 'application/pdf', 'text/html', 'text/xml', 'text/html; image/png', ''])
+      expect(isImage(t), t).toBe(false);
   });
 
   test('a pasted picture gets a name that says when it was pasted, and a named file keeps its own', () => {

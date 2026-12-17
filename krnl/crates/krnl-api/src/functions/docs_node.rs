@@ -53,10 +53,8 @@ pub(crate) fn refused_for_oversized_table(input: &Value, error: &AppError) -> bo
         && prepare_document(input.clone()).err().is_some_and(|own| own.to_string() == error.to_string())
 }
 
-/// Exclude one final line ending from the Markdown character limit.
-pub(super) fn markdown_len(text: &str) -> usize {
-    js_len(text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text))
-}
+/// Count every UTF-16 unit, including line endings, just as the client does.
+pub(super) const MAX_DOCUMENT_LENGTH: usize = 900_000;
 
 // TS: hub/convex/docsNode.ts:14 prepareDocument
 pub(crate) fn prepare_document(a: Value) -> AppResult<Value> {
@@ -64,7 +62,7 @@ pub(crate) fn prepare_document(a: Value) -> AppResult<Value> {
     if a.blocks.is_none() == a.markdown.is_none() {
         return Err(AppError::app("bad_request", "Provide exactly one of markdown or blocks"));
     }
-    if a.markdown.as_ref().is_some_and(|s| markdown_len(s) > 900_000) {
+    if a.markdown.as_ref().is_some_and(|s| js_len(s) > MAX_DOCUMENT_LENGTH) {
         return Err(AppError::app("bad_request", "Document is too large"));
     }
     let blocks = match a.blocks {

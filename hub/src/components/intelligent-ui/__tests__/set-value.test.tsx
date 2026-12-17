@@ -133,6 +133,15 @@ describe("a widget's unset value", () => {
     expect(JSON.stringify(changed.root)).toContain('"capTarget":{"value":220000,"warnAt":0.8,"label":"Hard cap"}');
   });
 
+  test('changing the starting cap updates the linked card after the card was given another id', () => {
+    const renamed = JSON.stringify(burnTrackerTemplateV1).split('kpi_month_spend').join('kpi_spend_renamed');
+    const spec = JSON.parse(renamed) as typeof burnTrackerTemplateV1;
+    expect(renamed).toContain('kpi_spend_renamed');
+    const changed = setWidgetValue(spec, { blockId: 'widget_runway', key: 'hardCap', value: 280000 })!;
+    expect(JSON.stringify(changed.root)).toContain('"capTarget":{"value":280000,"warnAt":0.8,"label":"Hard cap"}');
+    expect(JSON.stringify(changed.root)).not.toContain('"unconfirmed":true,"value":300000');
+  });
+
   test('an untyped null binding never offers or accepts a numeric Set', async () => {
     const spec = structuredClone(burnTrackerTemplateV1);
     const widget = findWidget(spec.root, 'widget_runway')!;

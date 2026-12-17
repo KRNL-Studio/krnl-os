@@ -14,6 +14,7 @@ use crate::access::{
 use crate::rpc::{Ctx, Reply};
 use crate::storage::{self, UploadGrant};
 use krnl_core::access::{Viewer, Visible};
+use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use rand::Rng;
@@ -149,65 +150,42 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let mut o = json!({"_id":b["_id"],"key":"","cards":0,"preview":[],"updatedBy":who.as_ref().map(|m|str_of(m,"name")).unwrap_or("someone")});
         copy(&mut o, b, &["folderId", "name", "theme", "updatedAt"]);
         if let Ok(parsed) = parse_board_snapshot(str_of(b, "board"), "Board is not valid JSON") {
-            let cards = parsed.get("cards");
-            let count = if cards.array() || matches!(cards, Node::Undefined | Node::Scalar(Value::Null)) {
-                Some(json!(cards.arr().len()))
-            } else if let Some(cards) = cards.str() {
-                Some(json!(js_len(cards)))
-            } else {
-                cards.get("length").scalar().cloned()
-            };
-            if let Some(count) = count {
-                o["cards"] = count;
-            } else {
-                o.as_object_mut().unwrap().remove("cards");
-            }
-            o["key"] = parsed.get("id").scalar().filter(|v| !v.is_null()).cloned().unwrap_or(json!(""));
-            if cards.array() {
-                let mut previews = vec![];
-                let mut valid = true;
-                for c in cards.arr().iter().take(24) {
-                    if matches!(c, Node::Scalar(Value::Null)) {
-                        valid = false;
-                        break;
-                    }
-                    let (Some(x), Some(y)) =
-                        (c.get("x").scalar().and_then(Value::as_f64), c.get("y").scalar().and_then(Value::as_f64))
-                    else {
-                        continue;
-                    };
-                    let dimension = |key, default| {
-                        let value = c.get(key).get("value");
-                        if matches!(value, Node::Undefined | Node::Scalar(Value::Null)) {
-                            return default;
-                        }
-                        let json = serde_json::from_str::<Value>(&value.json()).ok();
-                        super::agent_api::args::js_to_number(json.as_ref())
-                    };
-                    let label = c.get("components").arr().first().and_then(|component| {
-                        [component.get("text"), component.get("title")]
-                            .into_iter()
-                            .find(|v| !matches!(v, Node::Undefined | Node::Scalar(Value::Null)))
-                    });
-                    let label = match label {
-                        None => "",
-                        Some(Node::Scalar(Value::String(s))) => s,
-                        _ => {
-                            valid = false;
-                            break;
-                        }
-                    };
-                    previews.push(json!({"x":js_number(x),"y":js_number(y),"w":js_number(dimension("width",380.0).clamp(100.0,760.0)),"h":js_number(dimension("height",180.0).clamp(80.0,500.0)),"label":js_slice(label,36)}));
-                }
-                if valid {
-                    o["preview"] = json!(previews);
-                }
-            }
+            let (key, cards, preview) = board_summary(&parsed);
+            o["key"] = json!(key);
+            o["cards"] = json!(cards);
+            o["preview"] = json!(preview);
         }
         out.push(o);
     }
     out.sort_by(|a, b| b["updatedAt"].as_f64().unwrap_or(0.0).total_cmp(&a["updatedAt"].as_f64().unwrap_or(0.0)));
     Ok(me.map(|_| json!({"boards":out,"canEdit":perms.boards>=Level::Edit})))
+}
+/// What the list of boards shows of one board: its key, how many cards it holds, and up to 24 of those
+/// cards as boxes with a label. A snapshot is anyone's to write, so a value is read only when it has the
+/// type the list shows. A card that is not an object, or has no numeric place, is left out; a size that
+/// is not a number is the default; a label that is not text is empty. TS: boardSummary, hub/convex/lib/boardOps.ts.
+pub(crate) fn board_summary(board: &Node) -> (String, usize, Vec<Value>) {
+    let number = |n: &Node| n.scalar().and_then(Value::as_f64).filter(|v| v.is_finite());
+    let cards = board.get("cards").arr();
+    let mut preview = vec![];
+    for c in cards.iter().take(24).filter(|c| c.obj()) {
+        let (Some(x), Some(y)) = (number(c.get("x")), number(c.get("y"))) else { continue };
+        let size = |key, default: f64| number(c.get(key).get("value")).unwrap_or(default);
+        let label = c
+            .get("components")
+            .arr()
+            .first()
+            .and_then(|k| [k.get("text"), k.get("title")].into_iter().find_map(Node::str))
+            .unwrap_or("");
+        preview.push(json!({
+            "x": js_number(x),
+            "y": js_number(y),
+            "w": js_number(size("width", 380.0).clamp(100.0, 760.0)),
+            "h": js_number(size("height", 180.0).clamp(80.0, 500.0)),
+            "label": js_slice(label, 36),
+        }));
+    }
+    (board.get("id").str().unwrap_or("").to_owned(), cards.len(), preview)
 }
 // TS: hub/convex/boards.ts:96 (archived)
 fn archived(ctx: &Ctx, r: &Read, a: Value) -> Reply {
@@ -418,6 +396,63 @@ fn check_op_json(s: &str) -> AppResult<()> {
         return Err(bad(BAD_PLACE_OP));
     }
     Ok(())
+}
+/// Why a board or a board change in a workspace export may not come in, or None when it may. These are the
+/// checks a board and a change pass when they are written here (create_board, save_snapshot, append_ops), so an
+/// imported board opens and replays as one saved here does. The workspace import (workspace_import.rs, `import`)
+/// leaves such a row out and reports it; the changes, pictures and comments of a board left out go with it.
+pub(crate) fn imported_row_problem(table: &str, row: &Doc) -> Option<&'static str> {
+    let text = |key: &'static str| row.get(key).and_then(Value::as_str);
+    match table {
+        "boards" => {
+            // The importer checks that parents exist. Check which tables they belong to before it remaps them.
+            if row.contains_key("projectId") && !is_id_of(str_of(row, "projectId"), Table::Projects) {
+                return Some("Its project id is invalid.");
+            }
+            if row.contains_key("folderId") {
+                if !row.contains_key("projectId") {
+                    return Some("Its board has a folder but no project.");
+                }
+                if !is_id_of(str_of(row, "folderId"), Table::Folders) {
+                    return Some("Its folder id is invalid.");
+                }
+            }
+            if text("name").is_none() {
+                return Some("Its board name is not text.");
+            }
+            if !row.get("snapshotAt").is_some_and(Value::is_number) {
+                return Some("Its snapshot cursor is not a number.");
+            }
+            let Some(board) = text("board") else { return Some("Its board is not text.") };
+            if js_len(board) > MAX_BOARD {
+                return Some("Its board is too large.");
+            }
+            if assert_board_depth(board, None, "Board is not valid JSON").is_err() {
+                return Some("Its board is not valid JSON.");
+            }
+            match parse_board_snapshot(board, "Board is not valid JSON") {
+                Ok(parsed) if !matches!(parsed, Node::Scalar(Value::Null)) => {
+                    (!places_are_numbers(&parsed)).then_some("Its board has a place or size that is not a number.")
+                }
+                _ => Some("Its board is not valid JSON."),
+            }
+        }
+        "boardOps" => {
+            if !is_id_of(str_of(row, "boardId"), Table::Boards) {
+                return Some("Its change does not name a board.");
+            }
+            let (Some(op), Some(inv)) = (text("op"), text("inv")) else { return Some("Its change is not text.") };
+            if text("hid").is_none() || text("label").is_none() {
+                return Some("Its change is not text.");
+            }
+            if js_len(op) + js_len(inv) > MAX_OP {
+                return Some("Its change is too large.");
+            }
+            (check_op_json(op).is_err() || check_op_json(inv).is_err())
+                .then_some("Its change is not a board operation, or has a place that is not a number.")
+        }
+        _ => None,
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

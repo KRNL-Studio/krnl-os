@@ -824,7 +824,7 @@ test('a stored file is sent under its own type only when it is a picture, a soun
     expect(response.headers.get('content-security-policy')).toBe(STORED_FILE_CSP);
     return { type: response.headers.get('content-type'), disposition: response.headers.get('content-disposition') ?? '' };
   };
-  for (const type of ['text/javascript', 'application/javascript', 'text/html', 'image/svg+xml', 'text/css', 'application/json',
+  for (const type of ['text/javascript', 'application/javascript', 'text/html', 'text/css', 'application/json',
     'text/xml', 'application/xhtml+xml', 'application/pdf', 'text/javascript; charset=utf-8', 'Text/JavaScript', 'application/x-unknown']) {
     const got = await sent(type);
     expect(got.type, type).toBe('application/octet-stream');
@@ -836,6 +836,10 @@ test('a stored file is sent under its own type only when it is a picture, a soun
   expect(await sent('image/png; charset=x')).toMatchObject({ type: 'image/png', disposition: expect.stringMatching(/^inline;/) });
   for (const type of ['image/avif', 'image/bmp', 'video/mp4', 'video/webm', 'audio/mpeg', 'audio/wav']) {
     expect(await sent(type), type).toMatchObject({ type, disposition: expect.stringMatching(/^attachment;/) });
+  }
+  // An SVG is sent as itself, so an <img> draws it, but as an attachment: opened from its link it downloads.
+  for (const type of ['image/svg+xml', 'IMAGE/SVG+XML', 'image/svg+xml; charset=utf-8']) {
+    expect(await sent(type), type).toEqual({ type: 'image/svg+xml', disposition: expect.stringMatching(/^attachment;/) });
   }
 
   // A type stored in another case, as an older upload may have it, is read the same way.
@@ -853,8 +857,8 @@ test('a stored file is sent under its own type only when it is a picture, a soun
 
 test('the type a stored file is sent as', () => {
   const bytes = { type: 'application/octet-stream', inline: false };
-  for (const stored of ['text/javascript', 'text/html', 'image/svg+xml', 'text/css', 'application/ecmascript', 'text/xml',
-    'image/svg+xml; charset=utf-8', 'image/png/x', 'image/pngx', ' image/png', 'image\\png', '', null, undefined, 42]) {
+  for (const stored of ['text/javascript', 'text/html', 'text/css', 'application/ecmascript', 'text/xml',
+    'image/svg', 'image/svg+xml/x', 'image/svgxml', 'image/png/x', 'image/pngx', ' image/png', 'image\\png', '', null, undefined, 42]) {
     expect(servedAs(stored), String(stored)).toEqual(bytes);
   }
   expect(servedAs('IMAGE/PNG')).toEqual({ type: 'image/png', inline: true });
@@ -862,10 +866,14 @@ test('the type a stored file is sent as', () => {
   expect(servedAs('image/webp \t; x')).toEqual({ type: 'image/webp', inline: true });
   expect(servedAs('Video/MP4; codecs="avc1"')).toEqual({ type: 'video/mp4', inline: false });
   expect(servedAs('audio/flac')).toEqual({ type: 'audio/flac', inline: false });
+  // An SVG: its own type, never in place.
+  for (const stored of ['image/svg+xml', 'Image/SVG+XML', 'image/svg+xml; charset=utf-8']) {
+    expect(servedAs(stored), stored).toEqual({ type: 'image/svg+xml', inline: false });
+  }
   // Every type sent as itself: pictures shown in place, sounds and videos to play.
   for (const type of ['image/png', 'image/jpeg', 'image/gif', 'image/webp']) expect(servedAs(type)).toEqual({ type, inline: true });
   for (const type of [
-    'image/avif', 'image/bmp', 'video/mp4', 'video/webm', 'video/ogg', 'video/quicktime', 'video/x-m4v', 'video/3gpp',
+    'image/avif', 'image/bmp', 'image/svg+xml', 'video/mp4', 'video/webm', 'video/ogg', 'video/quicktime', 'video/x-m4v', 'video/3gpp',
     'video/x-matroska', 'audio/mpeg', 'audio/mp3', 'audio/mp4', 'audio/x-m4a', 'audio/aac', 'audio/wav',
     'audio/x-wav', 'audio/wave', 'audio/ogg', 'audio/webm', 'audio/flac', 'audio/x-flac', 'audio/aiff',
     'audio/x-aiff',

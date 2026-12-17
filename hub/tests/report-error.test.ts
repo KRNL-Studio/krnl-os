@@ -68,3 +68,32 @@ test('never throws, even when the report cannot be sent', async () => {
   });
   await expect(reportClientError(new Error('boom'), '/')).resolves.toBeUndefined();
 });
+
+test('a background import reports each cause once across routes in a tab', async () => {
+  const missing = 'Failed to fetch dynamically imported module: /assets/KnowledgeWebMcp-old.js';
+  for (const path of ['/w/one/chat', '/w/one/docs']) {
+    await reportClientError(new TypeError(missing), path, 'background');
+    await reportClientError(new SyntaxError('Invalid module'), path, 'background');
+  }
+  expect(calls).toHaveLength(2);
+  expect(body()).toMatchObject({ message: `TypeError: ${missing}`, route: '/w/one/chat' });
+  expect(body(1).message).toBe('SyntaxError: Invalid module');
+});
+
+test('reloading the same tab keeps the background report history without storing error text', async () => {
+  const stored = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => stored.set(key, value),
+  });
+  const report = () => reportClientError(new Error('Missing tools export'), '/w/one/chat', 'background');
+  await report();
+  resetErrorReports();
+  await report();
+  expect(calls).toHaveLength(1);
+  expect(JSON.stringify([...stored])).not.toContain('Missing tools export');
+  stored.clear();
+  resetErrorReports();
+  await report();
+  expect(calls).toHaveLength(2);
+});

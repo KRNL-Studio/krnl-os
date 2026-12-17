@@ -11,14 +11,14 @@ import { BULK_LIMIT, snoozeUntil, type SnoozeChoice } from '../../shared/inbox';
 export type Item = FunctionReturnType<typeof api.inbox.list>[number];
 type Ids = Id<'notifications'>[];
 
-/** Items in the order the server sent them, a source's items together. The server decides which items
- *  share a source (convex/inbox.ts), so the rows here and the badge count the same things. */
+/** Keep the server's order. Each question needs its own answer, even from the same source. */
 export function groupBySource(items: Item[]): Item[][] {
   const groups = new Map<string, Item[]>();
   for (const i of items) {
-    const group = groups.get(i.source.key);
+    const key = isWaiting(i) ? i.n._id : i.source.key;
+    const group = groups.get(key);
     if (group) group.push(i);
-    else groups.set(i.source.key, [i]);
+    else groups.set(key, [i]);
   }
   return [...groups.values()];
 }

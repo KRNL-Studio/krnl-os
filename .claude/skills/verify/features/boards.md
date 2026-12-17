@@ -122,8 +122,8 @@ template's name as the board's; it is laid out as drawn (`flow: false`). Board a
 template" for editors: `MENU.insertTemplate` in `app.js` renames the ids, puts it right of the cards there
 (or at the middle of the view on an empty board), applies it as one step ("Insert Retrospective") that one
 Undo takes back, and selects it. On a board laid out along its arrows (the default for a new blank board)
-the inserted decision flow is laid out with the rest, so it runs left to right. New board is not offered at
-phone width, where boards are made on a computer, but Insert template is.
+the inserted decision flow is laid out with the rest, so it runs left to right. Editors can use both
+"New board" and "Insert template" on a phone.
 
 `node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-templates.mjs`
 (and `--phone`) checks the picker, makes a project plan (six cards, six arrows), edits it and reloads, then
@@ -272,7 +272,8 @@ person takes them and records a video of the whole thing (`WALKTHROUGH_OUT`). It
 - `board-phone.mjs --phone`: the owner edits at 390 px (KOB-89). A tap selects a card, a tap on its
   text writes there, Note adds a card, and swipes and pinches move only the camera. It sends real
   touches through CDP (`Input.dispatchTouchEvent`), one or two fingers at a time. Every button on
-  the bar over a selected card is on screen (it wraps at phone width, KOB-152).
+  the bar over a selected card is on screen (it wraps at phone width, KOB-152). Tap "More to add" for
+  Quote, Code, Toggle, Link and Link to another board.
 - `board-find.mjs` (and `--phone`): Find on this board (KOB-102) on a 2,000-card board. The view
   bar's "Find on this board" button and Ctrl+F (⌘F on a Mac) open a box (`#find`, a combobox named
   "Find on this board" over a listbox of results). It searches the board's model, not the page, so

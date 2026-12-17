@@ -550,7 +550,12 @@ fn target_parts(card: &mut Node, parent: &Node) -> AppResult<Vec<String>> {
     }
     Ok(vec!["components".into()])
 }
-// TS: hub/convex/lib/boardOps.ts:324 (applyBoardOp)
+// As in the canvas and boardOps.ts, both ends of an arrow must name a card.
+fn arrow_ok(arrow: &Node) -> bool {
+    ["from", "to"].iter().all(|end| arrow.get(end).get("cardId").str().is_some())
+}
+
+// TS: hub/convex/lib/boardOps.ts (applyBoardOp)
 pub fn apply_board_op(board: &mut Node, op: &Node) -> AppResult<Option<Node>> {
     let t = op.get("type").str().unwrap_or("");
     if !BOARD_OP_TYPES.contains(&t) {
@@ -707,7 +712,7 @@ pub fn apply_board_op(board: &mut Node, op: &Node) -> AppResult<Option<Node>> {
             if !board.at(&p).array() {
                 return Ok(noop());
             }
-            if !op.get("card").obj() {
+            if op.get("card").get("id").str().is_none_or(str::is_empty) {
                 return Ok(None);
             }
             let cards = board.at_mut(&p).list_mut();
@@ -720,9 +725,12 @@ pub fn apply_board_op(board: &mut Node, op: &Node) -> AppResult<Option<Node>> {
                 let arrows = board.at_mut(&["arrows".into()]).list_mut();
                 for entry in op.get("arrows").arr() {
                     if entry.obj() && entry.get("arrow").yes() {
-                        let i = at(entry.get("index"), arrows.len(), false);
-                        arrows.insert(i, entry.get("arrow").clone());
-                    } else {
+                        let arrow = entry.get("arrow");
+                        if arrow_ok(arrow) {
+                            let i = at(entry.get("index"), arrows.len(), false);
+                            arrows.insert(i, arrow.clone());
+                        }
+                    } else if arrow_ok(entry) {
                         arrows.push(entry.clone());
                     }
                 }
@@ -757,11 +765,11 @@ pub fn apply_board_op(board: &mut Node, op: &Node) -> AppResult<Option<Node>> {
             )))
         }
         "createArrow" => {
+            if !arrow_ok(op.get("arrow")) {
+                return Ok(None);
+            }
             if !board.get("arrows").array() {
                 board.set("arrows", Node::Array(vec![]));
-            }
-            if !op.get("arrow").obj() {
-                return Ok(None);
             }
             let arrows = board.at_mut(&["arrows".into()]).list_mut();
             let i = at(op.get("index"), arrows.len(), true);

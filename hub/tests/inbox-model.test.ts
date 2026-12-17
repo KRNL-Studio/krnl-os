@@ -6,8 +6,9 @@ import { afterEach, expect, test, vi } from 'vitest';
 vi.mock('../src/backend/react', () => ({ useMutation: () => vi.fn(), useQuery: () => undefined }));
 vi.mock('../src/lib/reportError', () => ({ reportClientError: vi.fn() }));
 
-const { greeting, isWaiting, shortAgo, when } = await import('../src/inbox/actions');
+const { greeting, groupBySource, isWaiting, shortAgo, when } = await import('../src/inbox/actions');
 const { entryOf, rowMenu, rowsOf, stepCursor, QUICK_SNOOZE } = await import('../src/inbox/model');
+const { badgeFromList } = await import('../src/shell/inboxBadge');
 const { Greeting } = await import('../src/inbox/Inbox');
 type Item = import('../src/inbox/actions').Item;
 type Actions = import('../src/inbox/model').Actions;
@@ -138,4 +139,20 @@ test('the greeting band names the person, and says nothing needs them when the l
   const empty = host.querySelector('[data-slot=inbox-greeting]')!;
   expect(empty.textContent).toContain('Nothing needs you');
   expect(empty.className).toContain('h-50');
+});
+
+test('each question has a row even when the same agent asked both', () => {
+  const items = [
+    item('first', 'agent:scout:question', { kind: 'question', readAt: 1 }),
+    item('mention', 'channel'),
+    item('second', 'agent:scout:question', { kind: 'question' }),
+    item('again', 'channel'),
+  ];
+  const older = { ...item('old', 'agent:scout:question', { kind: 'question' }), older: true };
+  expect(badgeFromList([...items, older])).toEqual({
+    count: 3, waiting: true, label: '1 unread, 2 waiting on you',
+  });
+  expect(groupBySource(items).map((group) => entryOf(group).ids)).toEqual([
+    ['first'], ['mention', 'again'], ['second'],
+  ]);
 });

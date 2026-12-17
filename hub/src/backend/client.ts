@@ -104,7 +104,7 @@ const PROBE_MAX_MS = 10_000;
  *  asks (probeHome), since a query can also be slow on a server that is there. */
 const HANG_MS = 15_000;
 /** How long a probe waits for its answer. It asks for a small public answer that no limit counts. */
-const PROBE_TIMEOUT_MS = 5_000;
+export const PROBE_TIMEOUT_MS = 5_000;
 
 /** The answer for a call made to, or still waiting in, a client that was closed: it was never sent. */
 export const CLOSED = 'closed';

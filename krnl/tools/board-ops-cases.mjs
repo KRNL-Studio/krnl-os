@@ -20,6 +20,22 @@ for(const type of BOARD_OP_TYPES) {
   for(const cardId of ['missing',null,'c2']) add(fresh(),{type,cardId});
 }
 for(const type of BOARD_OP_TYPES) for(const index of [-2,1.8,'1',null])add(fresh(),{type,cardId:'c1',cmpId:'p1',index,to:index,component:{id:'p3'},card:{id:'new'},arrow:{id:'new'},frameId:'f',frame:{}});
+// The examples above have no arrow ends. Check insertion order with a complete arrow too.
+const arrow = { id: 'a2', from: { cardId: 'c2' }, to: { cardId: 'c1' } };
+for (const index of [-2, 1.8, '1', null]) add(fresh(), { type: 'createArrow', index, arrow });
+for (const card of [{}, { id: '' }, { id: 7 }]) add(fresh(), { type: 'createCard', card });
+add({ cards: [] }, { type: 'createArrow', arrow: { ...arrow, to: { cardId: 7 } } });
+// Undo can restore arrows with their original positions or as bare arrows in older history.
+add(fresh(), {
+  type: 'createCard',
+  card: { id: 'c3' },
+  arrows: [
+    { index: 0, arrow: { ...arrow, to: { cardId: 'c3' } } },
+    { index: 1, arrow: { id: 'broken' } },
+    { ...arrow, id: 'a3', from: { cardId: 'c3' } },
+    { id: 'missing', from: { cardId: 'c3' } },
+  ],
+});
 add(fresh(),{type:'notSupported'});
 add(fresh(),{type:'setBoard',patch:JSON.parse('{"__proto__":{"x":1},"z":2,"a":1}')});
 const noCardId = fresh(); delete noCardId.cards[0].id;

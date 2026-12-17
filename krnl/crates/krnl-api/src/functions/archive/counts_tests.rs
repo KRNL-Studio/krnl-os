@@ -1,9 +1,11 @@
 //! `archive:projectCounts`: Settings > Archive's one call for what each project holds, which says no more than the
 //! queries each project's own Archive makes (docs:list with archived, boards:archived, channels:archived).
 
+use krnl_core::{new_id, Table};
 use serde_json::{json, Value};
 
 use crate::functions::delete_forever::tests::Fx;
+use crate::functions::fields;
 use crate::functions::world::person;
 use crate::Identity;
 
@@ -145,9 +147,6 @@ fn every_project_is_counted_not_only_the_first_twenty() {
 
 #[test]
 fn counts_stop_at_the_display_limit_for_each_kind() {
-    use crate::functions::fields;
-    use krnl_core::Table;
-
     let x = Fx::new("archive-counts-full");
     x.w.app
         .store
@@ -177,19 +176,149 @@ fn counts_stop_at_the_display_limit_for_each_kind() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(counts(&x, &x.rohit), json!([row(&x.vale, (200, 200, 200))]));
+    let (result, reads) = measured_counts(&x, &x.rohit);
+    for field in ["pages", "boards", "channels"] {
+        assert_eq!(result[0][field], 200);
+    }
+    assert_eq!(reads.rows, [200; 3]);
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Reads {
+    rows: [usize; 3],
+    page_queries: usize,
+}
+
+// Count rows SQLite actually returned, including anything the walk fetched ahead of the caller.
+fn measured_counts(x: &Fx, who: &Identity) -> (Value, Reads) {
+    use krnl_store::rusqlite::ffi;
+    use std::cell::Cell;
+    use std::ffi::{c_int, c_uint, c_void, CStr};
+
+    thread_local! { static READS: Cell<Reads> = Cell::default(); }
+    unsafe extern "C" fn trace(event: c_uint, _: *mut c_void, stmt: *mut c_void, _: *mut c_void) -> c_int {
+        // SAFETY: SQLite passes the active statement for both trace events below.
+        let sql = unsafe { ffi::sqlite3_sql(stmt.cast()) };
+        if !sql.is_null() {
+            let sql = unsafe { CStr::from_ptr(sql) }.to_string_lossy();
+            let mut reads = READS.get();
+            if event == ffi::SQLITE_TRACE_STMT {
+                reads.page_queries += usize::from(sql.contains(" from docs"));
+            } else {
+                for (count, table) in reads.rows.iter_mut().zip([" from docs", " from boards", " from channels"]) {
+                    *count += usize::from(sql.contains(table));
+                }
+            }
+            READS.set(reads);
+        }
+        0
+    }
+
+    x.w.app
+        .store
+        .read(|r| {
+            let ctx = crate::rpc::Ctx::new(&x.w.app, who);
+            READS.set(Reads::default());
+            // SAFETY: the reader owns this connection. The callback uses only thread-local counters.
+            let conn = unsafe { r.conn().handle() };
+            let events = ffi::SQLITE_TRACE_ROW | ffi::SQLITE_TRACE_STMT;
+            let rc = unsafe { ffi::sqlite3_trace_v2(conn, events, Some(trace), std::ptr::null_mut()) };
+            assert_eq!(rc, ffi::SQLITE_OK);
+            let result = super::project_counts(&ctx, r, json!({"workspaceId": x.s.ws}));
+            unsafe { ffi::sqlite3_trace_v2(conn, 0, None, std::ptr::null_mut()) };
+            Ok((result?.into_inner(), READS.get()))
+        })
+        .unwrap()
 }
 
 #[test]
 fn counting_stops_before_reading_another_row_at_the_cap() {
-    use krnl_core::access::{Membership, Role, Viewer, Walk};
-    let member = Membership { member_id: "me".into(), role: Role::Owner };
-    let viewer = Viewer { user_id: "u".into(), memberships: [("ws".into(), member)].into() };
-    let rows = Walk::new((0..).map(|n| {
-        assert!(n < 200, "read past the cap");
-        crate::functions::fields(json!({"workspaceId":"ws"}))
-    }));
-    assert_eq!(super::visit(rows, &viewer, |_| Ok(true), |_| {}).unwrap(), 200);
+    let x = Fx::new("archive-counts-filtered");
+    let folder = x.made(&x.rohit, "folders:create", json!({ "projectId": x.vale, "name": "Private" }));
+    x.ok(&x.rohit, "folders:setAccess", json!({ "folderId": folder, "members": [] }));
+    x.w.app
+        .store
+        .write(|tx| {
+            // Put a hidden page first in either order. It must not use a place or trigger a full extra batch.
+            for i in 0..250 {
+                let mut doc = json!({
+                    "workspaceId": x.s.ws, "projectId": x.vale, "createdBy": x.s.owner,
+                    "updatedBy": x.s.owner, "updatedAt": 1, "archived": true,
+                    "title": format!("Page {i}"), "markdown": ""
+                });
+                if i == 0 || i == 249 {
+                    doc["folderId"] = json!(folder);
+                }
+                tx.insert_moved(Table::Docs, &new_id(Table::Docs), f64::from(i), fields(doc))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (result, reads) = measured_counts(&x, &x.priya);
+    assert_eq!(result[0]["pages"], 200);
+    assert_eq!(reads.rows[0], 201);
+}
+
+#[test]
+fn counting_one_archived_tree_skips_its_children() {
+    let x = Fx::new("archive-counts-tree");
+    let root = x.doc(&x.rohit, "Plan", None);
+    archive(&x, json!([{ "kind": "doc", "id": root }]));
+    x.w.app
+        .store
+        .write(|tx| {
+            for i in 0..1000 {
+                tx.insert(
+                    Table::Docs,
+                    fields(json!({
+                        "workspaceId": x.s.ws, "projectId": x.vale, "createdBy": x.s.owner,
+                        "updatedBy": x.s.owner, "updatedAt": 1, "archived": true,
+                        "title": format!("Child {i}"), "markdown": "", "parentId": root
+                    })),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (result, reads) = measured_counts(&x, &x.priya);
+    assert_eq!(result[0]["pages"], 1);
+    // One batch of children, one shared parent lookup and the root itself.
+    assert!(reads.rows[0] <= 66, "read {} pages", reads.rows[0]);
+}
+
+#[test]
+fn counts_batch_live_parents_and_respect_their_folders() {
+    let x = Fx::new("archive-counts-parents");
+    let folder = x.made(&x.rohit, "folders:create", json!({ "projectId": x.vale, "name": "Private" }));
+    x.ok(&x.rohit, "folders:setAccess", json!({ "folderId": folder, "members": [] }));
+    x.w.app
+        .store
+        .write(|tx| {
+            for i in 0..80 {
+                let mut page = json!({
+                    "workspaceId": x.s.ws, "projectId": x.vale, "createdBy": x.s.owner,
+                    "updatedBy": x.s.owner, "updatedAt": 1, "archived": false,
+                    "title": format!("Plan {i}"), "markdown": ""
+                });
+                if i % 2 == 0 {
+                    page["folderId"] = json!(folder);
+                }
+                let parent = tx.insert(Table::Docs, fields(page.clone()))?;
+                page.as_object_mut().unwrap().remove("folderId");
+                page["parentId"] = json!(parent);
+                page["archived"] = json!(true);
+                tx.insert(Table::Docs, fields(page))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (result, reads) = measured_counts(&x, &x.priya);
+    assert_eq!(result[0]["pages"], 40);
+    // Two batches, one lookup of parents per batch and at most one empty batch.
+    assert!(reads.page_queries <= 5, "{reads:?}");
+    assert_eq!(counts(&x, &x.rohit), json!([row(&x.vale, (80, 0, 0))]));
+    let items = x.ok(&x.priya, "archive:projectItems", json!({"workspaceId": x.s.ws, "projectId": x.vale}));
+    assert_eq!(items["docs"].as_array().unwrap().len(), 40);
 }
 
 #[test]

@@ -12,6 +12,10 @@
 // ---------------------------------------------------------------- constants
 
 const DEFAULT_W = 380;          // every new card starts the same width
+
+/* View only is the page's own flag (setReadonly). It is set here before anything reads it, so the name is
+   always this flag and never an element of the page. */
+window.READONLY = false;
 const MIN_ZOOM = 0.15, MAX_ZOOM = 4;   // how far a person zooms; Fit may go below the floor
 const FAR_ZOOM = 0.2;   // below this, body text is 3px tall: cards are drawn as their boxes (KOB-83)
 const MIN_W = 180, MIN_H = 60;
@@ -22,6 +26,8 @@ const FILLS = {
   white: '--note-white', butter: '--note-yellow', sage: '--note-green',
   sky: '--note-blue', blush: '--note-pink', paper: '--note-grey', ink: '--note-grey',
 };
+/** A card's colour token: one of FILLS's own names, or white. Never a name every object has (constructor). */
+const fillVar = fill => (typeof fill === 'string' && Object.hasOwn(FILLS, fill) ? FILLS[fill] : FILLS.white);
 const NOTE_COLOURS = [['white', 'White'], ['butter', 'Yellow'], ['sage', 'Green'], ['sky', 'Blue'], ['blush', 'Pink'], ['paper', 'Grey']];
 
 /* Shapes for diagrams (KOB-104). A shape is a card drawn as its outline, with its words in the middle, so it
@@ -242,7 +248,7 @@ const Atlas = {
   apply(op, { label, record = true, reflow = true, by = 'user', coalesce = null, quiet = false } = {}) {
     if (window.READONLY) { flash('View only: you cannot change this board'); return null; }
     safePlaces(op);
-    const inverse = OPS[op.type](this, op);
+    const inverse = runOp(this, op);
     if (record) {
       // Holding an arrow key, or typing, is one undo step, and one durable operation
       // carrying the latest state. The run is written when it ends (settleRun).
@@ -260,7 +266,7 @@ const Atlas = {
         return inverse;
       }
       this.settleRun();
-      const entry = { label: label || LABELS[op.type] || op.type, inverse, time: Date.now(), by, coalesce };
+      const entry = { label: label || (Object.hasOwn(LABELS, op.type) ? LABELS[op.type] : op.type), inverse, time: Date.now(), by, coalesce };
       if (op.type === 'createCard' && !op.parentId && op.card?.id) this.recentCards.set(op.card.id, Date.now());
       this.log.push(entry);
       // History lives in the file. Memory only needs enough to undo comfortably.
@@ -327,7 +333,7 @@ const Atlas = {
        still in the sentence you were writing appeared to do nothing at all. */
     pending = null;
     safePlaces(e.inverse);
-    const back = OPS[e.inverse.type](this, e.inverse);
+    const back = runOp(this, e.inverse);
     const redo = { label: e.label, inverse: back, time: Date.now() };
     this.redoStack.push(redo);
     // An undo is itself an operation in the record. Nothing is ever erased from
@@ -344,7 +350,7 @@ const Atlas = {
     if (!e) return false;
     pending = null;                       // as undo, for the same reason
     safePlaces(e.inverse);
-    const back = OPS[e.inverse.type](this, e.inverse);
+    const back = runOp(this, e.inverse);
     const again = { label: e.label, inverse: back, time: Date.now() };
     this.log.push(again);
     this.appendOwn({ t: Date.now(), by: 'user', label: 'Redo ' + e.label, op: e.inverse, inv: back }, again);
@@ -403,10 +409,11 @@ const Atlas = {
     let unreadable = 0;
     const sel = this.sel, picked = [...this.picked];
     for (const e of entries) {
-      if (!e) continue;
+      if (!e || typeof e !== 'object') continue;
       // Every entry, ours included, is now folded into the board: the cursor says so.
       if (typeof e.t === 'number' && e.t > this.cursor) this.cursor = e.t;
       if (e.op) { safeStored(e.op); safeStored(e.inv); }
+      e.label = historyLabel(e.label);
     }
     // What is unconfirmed, oldest first. An open run of typing is the newest of it.
     const run = this.run;
@@ -417,8 +424,8 @@ const Atlas = {
     const done = Rebase.fold({
       pending,
       entries,
-      valid: (op) => !!OPS[op.type],
-      apply: (op) => OPS[op.type](this, op),
+      valid: (op) => !!opFor(op?.type),
+      apply: (op) => runOp(this, op),
       // The inverse of a change that went back on is relative to the board it now sits on.
       reapplied: (item, inverse) => {
         safePlaces(inverse);
@@ -517,7 +524,7 @@ const Atlas = {
       if (!QUIET.has(cmd)) UI.toast('Open a board first');
       return;
     }
-    MENU[cmd]?.();
+    if (Object.hasOwn(MENU, cmd)) MENU[cmd]();
   },
 };
 
@@ -545,6 +552,15 @@ function unsetting(op, extra = []) {
   for (const [key, v] of Object.entries(op.patch || {})) if (v === undefined) { delete op.patch[key]; gone.add(key); }
   if (gone.size) op.unset = [...gone]; else delete op.unset;
   return op;
+}
+
+/** The change named `type`, if it is one of the canvas's own: never a name every object has (constructor). */
+const opFor = type => (typeof type === 'string' && Object.hasOwn(OPS, type) ? OPS[type] : null);
+/** Apply a change, or throw when it is not one: the callers skip it (rebase.js) or stop (replayedInverses). */
+function runOp(A, op) {
+  const run = opFor(op?.type);
+  if (!run) throw new Error('Not a board operation');
+  return run(A, op);
 }
 
 const OPS = {
@@ -582,6 +598,7 @@ const OPS = {
   addComponent(A, op) {
     const c = A.card(op.cardId);
     if (!c) return { type: 'noop' };
+    if (!plain(op.component) || !Array.isArray(c.components)) throw new Error('Not a part');
     // A toggle is a container, so a component can be added inside one.
     const parent = op.parentCmpId ? findCmp(c, op.parentCmpId)?.cmp : null;
     const list = parent ? (parent.children ||= []) : c.components;
@@ -647,6 +664,7 @@ const OPS = {
   createCard(A, op) {
     const list = op.parentId ? A.card(op.parentId)?.children : A.board.cards;
     if (!list) return { type: 'noop' };
+    if (!plain(op.card) || typeof op.card.id !== 'string' || !op.card.id) throw new Error('Not a card');
     // Where it goes, not simply last. Undoing a delete has to give back the
     // board that was there, and a board holding the same cards in a different
     // order is a different board — it draws in a different order, it saves to a
@@ -656,9 +674,10 @@ const OPS = {
     if (op.arrows?.length) {
       const arrows = A.board.arrows = A.board.arrows || [];
       for (const a of op.arrows) {
-        // History written before an arrow carried its place holds bare arrows.
-        if (a && a.arrow) arrows.splice(Math.max(0, Math.min(a.index, arrows.length)), 0, a.arrow);
-        else arrows.push(a);
+        // History written before an arrow carried its place holds bare arrows. One that does not join two
+        // cards is left out, as the server leaves it out.
+        if (a && a.arrow) { if (arrowOk(a.arrow)) arrows.splice(Math.max(0, Math.min(a.index, arrows.length)), 0, a.arrow); }
+        else if (arrowOk(a)) arrows.push(a);
       }
     }
     A.sel = { cardId: op.card.id, cmpId: null };
@@ -691,9 +710,10 @@ const OPS = {
   },
   /** Several changes as one undo step. Only this canvas sees it whole: appendOwn stores the parts. */
   batch(A, op) {
-    return { type: 'batch', ops: op.ops.map(o => OPS[o.type](A, o)).reverse() };
+    return { type: 'batch', ops: op.ops.map(o => runOp(A, o)).reverse() };
   },
   createArrow(A, op) {
+    if (!arrowOk(op.arrow)) throw new Error('Not an arrow');
     const list = A.board.arrows = A.board.arrows || [];
     // Its place, as with a card: undoing a removal has to give back the board
     // that was there, not one holding the same arrows in a different order.
@@ -756,6 +776,8 @@ function safeIds(x) {
   if (Array.isArray(x)) { for (const v of x) safeIds(v); return x; }
   if (!x || typeof x !== 'object') return x;
   for (const k of Object.keys(x)) {
+    // A key named __proto__ is not data the canvas keeps: assigned, it would set what the object inherits.
+    if (k === '__proto__') { delete x[k]; continue; }
     const v = x[k];
     if (isIdKey(k) && v != null && typeof v !== 'string') {
       x[k] = typeof v === 'number' && Number.isFinite(v) ? String(v).replace(/[^A-Za-z0-9_-]/g, '_') : '_';
@@ -797,8 +819,100 @@ function safePlaces(x) {
   return x;
 }
 
+/* Shapes. The canvas reads every card as having its chrome, its two sizes, its parts and its cards inside
+   it, every part's lists as lists of words, and every arrow as joining two cards. A board, a change or a
+   history line that says otherwise (an editor's or an agent's mistake, or a board written by hand) still
+   draws: each value arriving is given the shape the canvas reads:
+   a card or part that is not an object is left out, a missing chrome or size is the new card's, a list that
+   is not one is empty, and an arrow without two ends is left out. Values that are right are kept as they
+   are. A change whose card, part or arrow is not an object is left for OPS to refuse, as the server does. */
+const plain = v => !!v && typeof v === 'object' && !Array.isArray(v);
+const words = v => (typeof v === 'string' ? v : v == null ? '' : String(v));
+/* A card with no id gets the first of _card1, _card2… that no card in what arrived, or on the board, has. */
+let shapeCount = 0, shapeTaken = new Set();
+function freeCardId() {
+  let id;
+  do id = `_card${++shapeCount}`; while (shapeTaken.has(id));
+  shapeTaken.add(id);
+  return id;
+}
+function cardIdsIn(list, into, depth = 0) {
+  if (!Array.isArray(list) || depth > 100) return into;
+  for (const c of list) if (plain(c)) { if (typeof c.id === 'string') into.add(c.id); cardIdsIn(c.children, into, depth + 1); }
+  return into;
+}
+function shapePart(k, depth = 0) {
+  if (!plain(k) || depth > 100) return null;
+  for (const key of ['text', 'body', 'title']) if (key in k && typeof k[key] !== 'string') k[key] = words(k[key]);
+  if ('items' in k || k.kind === 'bullets' || k.kind === 'checklist') k.items = Array.isArray(k.items) ? k.items.map(words) : [];
+  if ('done' in k && !Array.isArray(k.done)) k.done = [];
+  if ('children' in k) {
+    if (Array.isArray(k.children)) k.children = k.children.map(x => shapePart(x, depth + 1)).filter(Boolean);
+    else delete k.children;
+  }
+  return k;
+}
+function shapeCard(c, depth = 0) {
+  if (!plain(c) || depth > 100) return null;
+  // A card with no id gets one from its place in what arrived, so every copy of the board names it alike.
+  if (typeof c.id !== 'string' || !c.id) c.id = freeCardId();
+  if (!plain(c.chrome)) c.chrome = { background: true, border: true, fill: 'white' };
+  // A size written as a bare number is that fixed size (safePlaces has made it a number within bound).
+  if (!plain(c.width)) c.width = typeof c.width === 'number' ? { mode: 'fixed', value: c.width } : { mode: 'fixed', value: 380 };
+  if (!plain(c.height)) c.height = typeof c.height === 'number' ? { mode: 'fixed', value: c.height } : { mode: 'hug' };
+  c.components = Array.isArray(c.components) ? c.components.map(k => shapePart(k)).filter(Boolean) : [];
+  c.children = Array.isArray(c.children) ? c.children.map(x => shapeCard(x, depth + 1)).filter(Boolean) : [];
+  return c;
+}
+const endOk = e => plain(e) && typeof e.cardId === 'string';
+/** An arrow joins two cards: an object with two ends, each naming a card. */
+const arrowOk = a => plain(a) && endOk(a.from) && endOk(a.to);
+function shapeArrow(a) {
+  if (!arrowOk(a)) return null;
+  if ('label' in a && typeof a.label !== 'string') delete a.label;
+  return a;
+}
+const shapeCards = list => (Array.isArray(list) ? list.map(c => shapeCard(c)).filter(Boolean) : []);
+const shapeArrows = list => (Array.isArray(list) ? list.map(shapeArrow).filter(Boolean) : []);
+/** A board, or the fields a setBoard change puts on one. */
+function shapeBoard(b, only = null) {
+  const has = key => (only ? key in b : true);
+  if (has('cards')) b.cards = shapeCards(b.cards);
+  if (has('arrows')) b.arrows = shapeArrows(b.arrows);
+  if (has('links')) b.links = Array.isArray(b.links) ? b.links : [];
+  if ('name' in b && typeof b.name !== 'string') b.name = words(b.name);
+  return b;
+}
+function shapeOp(op, depth = 0) {
+  if (!plain(op) || depth > 100) return op;
+  switch (op.type) {
+    case 'createCard':
+      // A card made by a change names itself: one with no id is left for OPS to refuse, as the server does.
+      if (plain(op.card) && typeof op.card.id === 'string' && op.card.id) shapeCard(op.card);
+      // An arrow the card's removal took with it comes back with it: each one, with its place, or bare.
+      if ('arrows' in op) op.arrows = Array.isArray(op.arrows)
+        ? op.arrows.filter(a => (plain(a) && 'arrow' in a ? shapeArrow(a.arrow) : shapeArrow(a))) : [];
+      break;
+    case 'addComponent': if (plain(op.component)) shapePart(op.component); break;
+    case 'createArrow': if (plain(op.arrow) && !shapeArrow(op.arrow)) op.arrow = null; break;
+    case 'patchComponent': if (plain(op.patch)) shapePart(op.patch); break;
+    case 'setBoard': if (plain(op.patch)) shapeBoard(op.patch, true); break;
+    case 'batch': if (Array.isArray(op.ops)) op.ops.forEach(o => shapeOp(o, depth + 1)); break;
+  }
+  return op;
+}
+/** A board or a change, made into the shapes the canvas reads. A change is named by one of the canvas's own
+    types and holds no list of cards; anything else is read as a board, whatever else it holds. */
+function safeShapes(x) {
+  if (!plain(x)) return x;
+  shapeCount = 0;
+  const change = typeof x.type === 'string' && !!opFor(x.type) && !('cards' in x);
+  shapeTaken = change ? cardIdsIn(Atlas.board?.cards, new Set()) : cardIdsIn(x.cards, new Set());
+  return change ? shapeOp(x) : shapeBoard(x);
+}
+
 /** Everything that arrives from disk or from another person, before it is used. */
-function safeStored(x) { return safePlaces(safeIds(x)); }
+function safeStored(x) { return safeShapes(safePlaces(safeIds(x))); }
 
 // ---------------------------------------------------------------- persistence
 //
@@ -814,6 +928,8 @@ const placesOnly = op => op.type === 'moveCard' || op.type === 'moveCards'
   || (op.type === 'batch' && op.ops.every(placesOnly));
 
 /** The group a stored change belongs to: the parts of one batch share it (appendOwn). */
+/** A history line's name as the history list shows it: text, or "Change". */
+const historyLabel = label => (typeof label === 'string' && label ? label : 'Change');
 const groupOf = hid => typeof hid === 'string' && hid.includes('~') ? hid.slice(0, hid.indexOf('~')) : null;
 
 /** Changes that were stored one by one, as undo steps: the parts of one batch
@@ -824,7 +940,7 @@ function logChanges(changes) {
   for (const c of changes) {
     const group = groupOf(c.hid);
     if (group && last?.group === group) { last.inverse.ops.unshift(c.inverse); continue; }
-    last = { label: c.label || 'Change', inverse: group ? { type: 'batch', ops: [c.inverse] } : c.inverse,
+    last = { label: historyLabel(c.label), inverse: group ? { type: 'batch', ops: [c.inverse] } : c.inverse,
              time: c.time || Date.now(), by: c.by };
     if (c.theirs) last.theirs = true;   // someone else's: Undo leaves it be
     if (group) Object.defineProperty(last, 'group', { value: group, enumerable: false });
@@ -852,13 +968,10 @@ function replayedInverses(entries, board) {
   try {
     for (let i = entries.length - 1; i >= 0; i--) {
       const inv = entries[i].inv;
-      if (!OPS[inv.type]) return null;
-      OPS[inv.type](sim, structuredClone(inv));
+      if (!opFor(inv.type)) return null;
+      runOp(sim, structuredClone(inv));
     }
-    const out = entries.map(e => {
-      if (!OPS[e.op.type]) throw new Error('unknown');
-      return OPS[e.op.type](sim, structuredClone(e.op));
-    });
+    const out = entries.map(e => runOp(sim, structuredClone(e.op)));
     return sameValue(sim.board, board) ? out : null;
   } catch {
     return null;
@@ -873,7 +986,7 @@ function historySteps(text, board) {
   // A step the tail cuts through is left out whole, or undo would take back only part of it.
   const cut = usable.length > recent.length ? groupOf(usable[usable.length - recent.length - 1].hid) : null;
   while (cut && recent.length && groupOf(recent[0].hid) === cut) recent.shift();
-  for (const e of recent) { safeStored(e.inv); if (e.op) safeStored(e.op); }
+  for (const e of recent) { safeStored(e.inv); if (e.op) safeStored(e.op); e.label = historyLabel(e.label); }
   // Nothing to replay is common (the hub sends the history after the board): a whole-board clone and compare for nothing.
   const replayed = board && recent.length > 0 && recent.every(e => e.op && typeof e.op === 'object') ? replayedInverses(recent, board) : null;
   const steps = logChanges(recent.map((e, i) =>
@@ -1848,6 +1961,24 @@ function componentHTML(k, selected, selectedId, editable = false) {
 const showsFar = (c) => allCmps(c).some(({ cmp }) => cmp.kind === 'image' || cmp.kind === 'title' || (cmp.kind === 'link' && cmp.image))
   || c.children.some(showsFar);
 
+/* Every state is designed. A card no clean-up foresaw (a value the drawing cannot read) is drawn as a
+   quiet placeholder where it stands, and every other card draws as normal. The placeholder is still the
+   card: it can be selected, moved and deleted, and its data is kept as it is. */
+function cardMarkup(c, nested = false, placed = !nested) {
+  try { return cardHTML(c, nested, placed); }
+  catch (err) {
+    console.warn('A card could not be drawn', err);
+    const style = [placed ? `left:${place(c?.x)}px` : '', placed ? `top:${place(c?.y)}px` : ''].filter(Boolean).join(';');
+    const id = typeof c?.id === 'string' ? c.id : '';
+    return `<div class="card bg bd unshown" data-c="${attrEsc(id)}" style="${attrEsc(style)}">`
+      + '<div class="unshown-note">This card could not be shown</div></div>';
+  }
+}
+/** A card's size key, or none for a card the drawing cannot read: it is measured every time. */
+function sizeKeyOf(c) {
+  try { return sizeKey(c); } catch { return null; }
+}
+
 function cardHTML(c, nested = false, placed = !nested) {
   const chrome = c.chrome.background || c.chrome.border;
   const shape = shapeOf(c);
@@ -1863,13 +1994,13 @@ function cardHTML(c, nested = false, placed = !nested) {
 
   const style = [
     placed ? `left:${place(c.x)}px` : '', placed ? `top:${place(c.y)}px` : '',
-    `--fill:var(${Object.hasOwn(FILLS, c.chrome.fill) ? FILLS[c.chrome.fill] : FILLS.white})`,
+    `--fill:var(${fillVar(c.chrome.fill)})`,
     c.width.mode === 'fixed' ? `width:${place(c.width.value)}px` : 'width:max-content;max-width:760px',
     c.height.mode === 'fixed' ? `height:${place(c.height.value)}px` : '',
   ].filter(Boolean).join(';');
 
   const selected = Atlas.sel.cardId === c.id;
-  const kids = c.children.length ? `<div class="kids">${c.children.map(k => cardHTML(k, true)).join('')}</div>` : '';
+  const kids = c.children.length ? `<div class="kids">${c.children.map(k => cardMarkup(k, true)).join('')}</div>` : '';
   const adder = `<div class="adder">
       <button data-add="text">+ Text</button>
       <button data-add="title">+ Title</button>
@@ -1889,7 +2020,7 @@ function cardHTML(c, nested = false, placed = !nested) {
   // An ellipse or a diamond is drawn behind the card's words; a rectangle is the card's own box.
   const outline = shape === 'ellipse' ? '<ellipse cx="50" cy="50" rx="49.5" ry="49.5"/>'
     : shape === 'diamond' ? '<path d="M50 .5 99.5 50 50 99.5 .5 50Z"/>' : '';
-  return `<div id="${attrEsc(c.id)}" class="${cls}" data-c="${attrEsc(c.id)}" style="${attrEsc(style)}">
+  return `<div class="${cls}" data-c="${attrEsc(c.id)}" style="${attrEsc(style)}">
     ${outline ? `<svg class="shapebg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${outline}</svg>` : ''}
     ${c.height.mode === 'fixed' ? '<div class="cbody">' : ''}${c.components.map(k =>
       componentHTML(k, selected && Atlas.sel.cmpId === k.id, selected ? Atlas.sel.cmpId : null, selected && !window.READONLY)).join('')}
@@ -1919,6 +2050,11 @@ const KEEP_MARGIN = 2600;      // and do not unmount until this far out
 const virtualising = () => Atlas.board && Atlas.board.cards.length > VIRTUALISE_ABOVE;
 const sizeCache = new Map();   // cardId -> { key, w, h }
 const mountedEls = new Map();  // cardId -> element
+
+/* A card's element is found by its data-c attribute inside #viewport. No element on the board takes its id
+   from the board, so the page's own element ids (#hint, #side) and named globals (window.READONLY) are
+   always the page's. */
+const cardElement = id => document.querySelector(`#viewport [data-c="${CSS.escape(String(id))}"]`);
 let pinned = new Set();   // cards that must stay mounted regardless of the camera
 
 /** Bump when a stylesheet change moves how big a card measures. */
@@ -1986,7 +2122,7 @@ addEventListener('pagehide', () => { clearTimeout(sizesTimer); saveSizes(); });
 const mountedHtml = new Map();
 
 function mountCard(c, vp) {
-  const html = cardHTML(c, false, false);
+  const html = cardMarkup(c, false, false);
   let el = mountedEls.get(c.id);
   if (!el || !el.isConnected || mountedHtml.get(c.id) !== html) {
     const tmp = document.createElement('div');
@@ -2057,9 +2193,9 @@ function measureAll() {
   const vp = document.getElementById('viewport');
   const todo = [];
   for (const c of Atlas.board.cards) {
-    const key = sizeKey(c);
+    const key = sizeKeyOf(c);
     const hit = sizeCache.get(c.id);
-    if (hit && hit.key === key) { c._w = hit.w; c._h = hit.h; continue; }
+    if (key && hit && hit.key === key) { c._w = hit.w; c._h = hit.h; continue; }
     todo.push({ c, key });
   }
   if (!todo.length) return;
@@ -2069,12 +2205,12 @@ function measureAll() {
   vp.appendChild(scratch);
   for (let i = 0; i < todo.length; i += 150) {
     const batch = todo.slice(i, i + 150);
-    scratch.innerHTML = batch.map(({ c }) => cardHTML(c)).join('');
+    scratch.innerHTML = batch.map(({ c }) => cardMarkup(c)).join('');
     const els = scratch.children;
     for (let j = 0; j < batch.length; j++) {
       const { c, key } = batch[j], el = els[j];
       c._w = el.offsetWidth; c._h = el.offsetHeight;
-      sizeCache.set(c.id, { key, w: c._w, h: c._h });
+      if (key) sizeCache.set(c.id, { key, w: c._w, h: c._h });
     }
   }
   scratch.remove();
@@ -2488,7 +2624,7 @@ function drawTalk() {
     if (!found.parent) { x = found.card.x + (found.card._w || 0); y = found.card.y; }
     else {
       // A card inside another is placed by its parent's layout: read where it ended up.
-      const el = document.querySelector(`#viewport [data-c="${CSS.escape(cardId)}"]`);
+      const el = cardElement(cardId);
       if (!el) continue;
       const r = el.getBoundingClientRect();
       ({ x, y } = camera.toBoard(r.right, r.top));
@@ -2535,7 +2671,7 @@ function cardBox(id) {
     const c = found.card;
     return c._w ? { x: c.x, y: c.y, w: c._w, h: c._h || 0 } : null;
   }
-  const el = document.querySelector(`#viewport [data-c="${CSS.escape(id)}"]`);
+  const el = cardElement(id);
   if (!el) return null;
   const r = el.getBoundingClientRect();
   const a = camera.toBoard(r.left, r.top), b = camera.toBoard(r.right, r.bottom);
@@ -3589,11 +3725,11 @@ function cardFramesHTML(cards) {
   const frames = framesOf();
   return `<div class="sec">
     <h3>Frames</h3>
-    ${frames.map(f => {
+    ${frames.map((f, i) => {
       const ids = new Set(memberIds(f));
       const on = cards.every(c => ids.has(c.id));
-      return `<div class="field"><label for="in-${attrEsc(f.id)}" class="wide">In ${esc(frameName(f))}</label>
-        ${switchHTML(on, `id="in-${attrEsc(f.id)}" data-framein="${attrEsc(f.id)}"`, `In ${frameName(f)}`)}</div>`;
+      return `<div class="field"><label for="in-${i}" class="wide">In ${esc(frameName(f))}</label>
+        ${switchHTML(on, `id="in-${i}" data-framein="${attrEsc(f.id)}"`, `In ${frameName(f)}`)}</div>`;
     }).join('')}
     <button class="b wide" data-act="frame">${cards.length === 1 ? 'Frame this card' : `Frame these ${cards.length} cards`}</button>
   </div>`;
@@ -3930,7 +4066,7 @@ function wireSidebar() {
     setFrameMembers(b.dataset.framein, actedOn(), b.getAttribute('aria-checked') !== 'true'));
 
   body.querySelectorAll('[data-revert]').forEach(r => r.onclick = () => Atlas.revertTo(+r.dataset.revert));
-  body.querySelectorAll('[data-act]').forEach(b => b.onclick = () => MENU[b.dataset.act]?.());
+  body.querySelectorAll('[data-act]').forEach(b => b.onclick = () => { if (Object.hasOwn(MENU, b.dataset.act)) MENU[b.dataset.act](); });
 }
 
 // ---------------------------------------------------------------- commands
@@ -4077,7 +4213,7 @@ const MENU = {
   },
   /** A shape with the caret in it, ready for its label (KOB-104). */
   addShape: (shape) => {
-    if (!SHAPE_SIZE[shape]) return;
+    if (typeof shape !== 'string' || !Object.hasOwn(SHAPE_SIZE, shape)) return;
     const [w, h] = SHAPE_SIZE[shape];
     const { x, y } = newCardPlace(w);
     const card = blankCard(x, y);
@@ -4272,8 +4408,7 @@ function editList(cardId, cmpId, change) {
 /** Put the caret in a list line, once the card has re-rendered. */
 function focusListLine(cardId, cmpId, i, atStart = false) {
   setTimeout(() => {
-    const el = document.querySelector(
-      `#${CSS.escape(cardId)} [data-k="${cmpId}"] [data-edit="items.${i}"]`);
+    const el = cardElement(cardId)?.querySelector(`[data-k="${cmpId}"] [data-edit="items.${i}"]`);
     if (!el) return;
     el.focus();
     const r = document.createRange(); r.selectNodeContents(el); r.collapse(atStart);
@@ -4346,7 +4481,7 @@ function markedHTML(k) {
   const m = k.marks;
   if (!m || m.h !== textPrint(text) || !Array.isArray(m.r)) return esc(text);
   const cuts = new Set([0, text.length]);
-  const ranges = m.r.filter(r => Array.isArray(r) && MARK_TAGS[r[2]] && r[0] >= 0 && r[1] <= text.length && r[0] < r[1]);
+  const ranges = m.r.filter(r => Array.isArray(r) && Object.hasOwn(MARK_TAGS, r[2]) && r[0] >= 0 && r[1] <= text.length && r[0] < r[1]);
   for (const [a, b] of ranges) { cuts.add(a); cuts.add(b); }
   const at = [...cuts].sort((x, y) => x - y);
   let out = '';
@@ -4402,42 +4537,40 @@ function putCaret(el, start, end = start) {
   sel.removeAllRanges(); sel.addRange(r);
 }
 
-/* The caret typeIn has promised and not yet placed.
- *
- * Chrome runs waiting input before waiting timers. Double-click an empty board
- * and type "New" at once, and the N reached the canvas before typeIn's timeout:
- * N made a second card, the rest went into that, and the first card stayed
- * empty (F36). So the first character typed places the caret itself, before any
- * shortcut sees it, and lands in the card it was meant for. */
+/* The caret typeIn could not place at once: the card was not drawn yet. The first
+ * character typed places it then, before any shortcut sees it, and lands in the
+ * card it was meant for (F36). */
 let caretDue = null;
 
-/* Put the caret in a card's first piece of writing.
+/* Put the caret at the end of a card's writing: the piece given, when it is one,
+ * or else the card's first. Says whether the card has any writing to go to.
  *
  * Making a card and being able to write in it are one intention. Needing a
- * second key between them — select the card, press ↩, then type over what the
- * card came with — is three of the steps this app was accused of having. */
-function typeIn(cardId) {
+ * second key between them (select the card, press Enter, then type over what the
+ * card came with) is three of the steps this app was accused of having.
+ *
+ * It is placed now, not after the press that asked for it. The render is done
+ * by the time this runs, and a double-click that calls this cancels its own
+ * press (ownPress in wire), so the browser does not move the focus after it. A
+ * caret left for a timeout came after keys typed at once, and those keys ran as
+ * board shortcuts. */
+function typeIn(cardId, cmpId) {
   const card = Atlas.card(cardId);
-  if (!card) return;
-  const first = allCmps(card).map(x => x.cmp).find(x => isTextKind(x.kind));
-  if (!first) return;
+  if (!card) return false;
+  const texts = allCmps(card).map(x => x.cmp).filter(x => isTextKind(x.kind));
+  const first = texts.find(x => x.id === cmpId) ?? texts[0];
+  if (!first) return false;
   Atlas.select(cardId, first.id);
-  /* The render is done by now, but maybe not the press that made the card: a
-     double-click calls typeIn inside a pointerdown, and the browser's own focus
-     handling once that handler returns would take the caret back. So after it, in a timeout rather
-     than a frame, because a window that is not drawing gets no frames and losing
-     the caret is a way to lose what is typed next. A key that arrives first
-     places it itself (caretFirst). */
   const due = { cardId, cmpId: first.id };
-  caretDue = due;
-  setTimeout(() => { if (caretDue === due) placeCaret(due); });
+  if (!placeCaret(due)) caretDue = due;
+  return true;
 }
 
 function placeCaret(due) {
   caretDue = null;
   // A card that has lost the selection since does not take the caret back.
   if (Atlas.sel.cardId !== due.cardId || Atlas.sel.cmpId !== due.cmpId) return false;
-  const el = document.querySelector(`#${CSS.escape(due.cardId)} [data-k="${due.cmpId}"] [contenteditable]`);
+  const el = cardElement(due.cardId)?.querySelector(`[data-k="${due.cmpId}"] [contenteditable]`);
   if (!el) return false;
   el.focus({ preventScroll: true });
   const r = document.createRange();
@@ -4477,12 +4610,14 @@ function newCardPlace(w) {
   return { x, y: clearY(x, y) };
 }
 
-/* The tool bar's Shape button opens a short menu of shapes above it (KOB-104). Arrow keys move through it,
-   Enter or a click adds one, and Esc or a click elsewhere closes it. */
-function openShapeMenu() {
-  const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
+/* Two buttons of the tool bar open a short menu above them: Shape, a menu of shapes (KOB-104), and More, the
+   tools a phone's tool bar has no room for. Arrow keys move through it, Enter or a click adds one, and Esc or a
+   click elsewhere closes it. */
+const shapeMenuParts = () => [document.getElementById('shapeBtn'), document.getElementById('shapeMenu')];
+const moreMenuParts = () => [document.getElementById('moreBtn'), document.getElementById('moreMenu')];
+function openToolMenu([btn, menu]) {
   if (!btn || !menu || window.READONLY) return;
-  if (!menu.hidden) { closeShapeMenu(); return; }
+  if (!menu.hidden) { closeToolMenu([btn, menu]); return; }
   const r = btn.getBoundingClientRect();
   menu.hidden = false;
   // The bar runs along the bottom, so the menu opens above its button.
@@ -4491,32 +4626,36 @@ function openShapeMenu() {
   btn.setAttribute('aria-expanded', 'true');
   menu.querySelector('[role="menuitem"]')?.focus();
 }
-function closeShapeMenu(refocus = true) {
-  const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
+function closeToolMenu([btn, menu], refocus = true) {
   if (!menu || menu.hidden) return;
   menu.hidden = true;
   btn?.setAttribute('aria-expanded', 'false');
   if (refocus) btn?.focus();
 }
-function wireShapeMenu() {
-  const btn = document.getElementById('shapeBtn'), menu = document.getElementById('shapeMenu');
+function wireToolMenu(parts, pick) {
+  const [btn, menu] = parts;
   if (!btn || !menu) return;
-  btn.onclick = () => openShapeMenu();
-  menu.querySelectorAll('[data-shape-add]').forEach(b => b.onclick = () => {
-    closeShapeMenu(false);
-    MENU.addShape(b.dataset.shapeAdd);
+  btn.onclick = () => openToolMenu(parts);
+  menu.querySelectorAll('[role="menuitem"]').forEach(b => b.onclick = () => {
+    closeToolMenu(parts, false);
+    pick(b);
   });
   menu.addEventListener('keydown', (e) => {
     const items = [...menu.querySelectorAll('[role="menuitem"]')];
     const at = items.indexOf(document.activeElement);
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeShapeMenu(); }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeToolMenu(parts); }
     else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); items[(at + 1) % items.length].focus(); }
     else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); items[(at - 1 + items.length) % items.length].focus(); }
-    else if (e.key === 'Tab') closeShapeMenu(false);
+    else if (e.key === 'Tab') closeToolMenu(parts, false);
   });
   addEventListener('pointerdown', (e) => {
-    if (!menu.hidden && !menu.contains(e.target) && !btn.contains(e.target)) closeShapeMenu(false);
+    if (!menu.hidden && !menu.contains(e.target) && !btn.contains(e.target)) closeToolMenu(parts, false);
   }, true);
+}
+const openShapeMenu = () => openToolMenu(shapeMenuParts());
+function wireToolMenus() {
+  wireToolMenu(shapeMenuParts(), b => MENU.addShape(b.dataset.shapeAdd));
+  wireToolMenu(moreMenuParts(), b => MENU.add(b.dataset.moreAdd));
 }
 
 /** A card holding one empty line, ready to be written in. */
@@ -4573,8 +4712,7 @@ function caretFromPoint(x, y) {
 
 function restoreCaret(c) {
   if (!c) return;
-  const el = document.querySelector(
-    `#${CSS.escape(c.cardId)} [data-k="${c.cmpId}"] [data-edit="${c.field}"]`);
+  const el = cardElement(c.cardId)?.querySelector(`[data-k="${c.cmpId}"] [data-edit="${c.field}"]`);
   if (!el || !el.hasAttribute('contenteditable')) return;
   // The same element still has the focus: the selection is untouched, leave it be.
   if (el === c.el && document.activeElement === el) return;
@@ -4635,6 +4773,12 @@ function writeEdit(p, opts = {}) {
     Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { [field]: text }, ...base }, o);
   }
   return true;
+}
+
+/** Stop writing in a card or field on the board: its blur saves what was written (commitEdit). */
+function leaveText() {
+  const a = document.activeElement;
+  if (a && (a.isContentEditable || a.matches?.('input, textarea'))) a.blur();
 }
 
 /* The caret has left, or is about to. Settle the text and let the board redraw.
@@ -4861,7 +5005,10 @@ function wire() {
   /* A tap is one finger that lifts without moving. It is recognised here, because the
      touch branch below returns before the mouse logic runs. */
   const taps = new Map();
+  // Keep the add row clear until the drop has found its card. Capture ends on release or cancellation.
+  stage.addEventListener('lostpointercapture', () => stage.classList.remove('connecting'));
   stage.addEventListener('pointercancel', e => {
+    typeDue = null;
     if (box) { box.el?.remove(); box = null; mode = null; }
     taps.delete(e.pointerId);
     if (fingers.delete(e.pointerId)) beginGesture();
@@ -4880,7 +5027,22 @@ function wire() {
     return n;
   };
 
+  /* A press that puts the caret somewhere itself (a double-click that makes a card,
+     or that writes in one as it lifts) is cancelled, so the browser does not move the focus to
+     where it landed, or select a word there, once the handler returns. Cancelling the
+     pointerdown does that in Chrome and Safari. The mousedown is cancelled too, for a
+     browser that still sends one. */
+  let ownPress = false;
+  addEventListener('mousedown', e => { if (ownPress) { ownPress = false; e.preventDefault(); } }, true);
+  // A browser that sends no mousedown after a cancelled pointerdown sends the pointerup: the press ends there.
+  addEventListener('pointerup', () => { ownPress = false; }, true);
+
+  // The card a double-click on it will put the caret in, once the press lifts where it began.
+  let typeDue = null;
+
   stage.addEventListener('pointerdown', e => {
+    ownPress = false;
+    typeDue = null;
     if (!onBoard()) return;
     // A frame's name is a button of its own, and the field that renames it is for typing in.
     // So is a card's comment badge.
@@ -4936,6 +5098,7 @@ function wire() {
       target = Atlas.sc;
       mode = 'connect';
       stage.setPointerCapture(e.pointerId);
+      stage.classList.add('connecting');
       return;
     }
 
@@ -4975,6 +5138,16 @@ function wire() {
         if (now.has(top)) now.delete(top); else now.add(top);
         Atlas.pick([...now]);
         return;
+      }
+      /* A double-click on a card, away from its words, is for writing in it: the caret
+         goes to the end of the piece of writing under the pointer, or of the card's first,
+         when the press lifts without having moved the card. Left selected, the card took
+         the keys typed next as its shortcuts. The press can still pick the card up and
+         drag it. It is cancelled, so the browser moves the focus nowhere in between. */
+      if (presses === 2 && !Present.on && !window.READONLY && !e.target.closest('[contenteditable], input, textarea, select')) {
+        typeDue = { cardId, cmpId: e.target.closest('[data-k]')?.dataset.k };
+        e.preventDefault();
+        ownPress = true;
       }
       // Pressing on one of several selected cards picks them all up together.
       if (Atlas.picked.has(top)) {
@@ -5035,6 +5208,8 @@ function wire() {
       const fresh = blankCard(p.x - DEFAULT_W / 2, p.y - 30);
       Atlas.apply({ type: 'createCard', parentId: null, card: fresh });
       typeIn(fresh.id);
+      e.preventDefault();
+      ownPress = true;
       mode = null;
       return;
     }
@@ -5199,6 +5374,15 @@ function wire() {
       beginGesture();
       return;
     }
+    // A double-click on a card that moved nothing puts the caret in it, as the press ends.
+    const due = typeDue;
+    typeDue = null;
+    const lifting = (mode === 'move' || mode === 'many') && !!target;
+    const writeIn = !!due && (!mode || lifting) && !(lifting && Atlas.board.cards.some(c => {
+      const p = startPositions.get(c.id);
+      return p && (c.x !== p.x || c.y !== p.y);
+    }));
+
     stage.classList.remove('panning');
     document.body.classList.remove('dragging');
     pushAxis = new Map();
@@ -5298,6 +5482,7 @@ function wire() {
     }
     mode = null; target = null;
     try { stage.releasePointerCapture(e.pointerId); } catch {}
+    if (writeIn) typeIn(due.cardId, due.cmpId);
   });
 
   stage.addEventListener('wheel', e => {
@@ -5585,7 +5770,7 @@ function wire() {
       if (!target) return;
       if (!cmp) Atlas.select(card.id, target.id);
       requestAnimationFrame(() => {
-        const el = document.querySelector(`#${CSS.escape(card.id)} [data-k="${target.id}"] [contenteditable]`);
+        const el = cardElement(card.id)?.querySelector(`[data-k="${target.id}"] [contenteditable]`);
         if (el) { el.focus(); document.getSelection()?.selectAllChildren(el); }
       });
       return;
@@ -5617,7 +5802,7 @@ function wire() {
     tab = b.dataset.tab; drawSidebar();
   };
   document.getElementById('toggleSide').onclick = () => setSidebar(!sidebarHidden());
-  document.querySelectorAll('#status [data-act]').forEach(b => b.onclick = () => MENU[b.dataset.act]?.());
+  document.querySelectorAll('#status [data-act]').forEach(b => b.onclick = () => { if (Object.hasOwn(MENU, b.dataset.act)) MENU[b.dataset.act](); });
 
   // resizable sidebar
   const grab = document.getElementById('grab'), side = document.getElementById('side');
@@ -5697,7 +5882,7 @@ async function insertImage(file, at) {
 
 function insertionTarget(px, py) {
   if (!dragCmpState) return null;
-  const cardEl = document.getElementById(dragCmpState.cardId);
+  const cardEl = cardElement(dragCmpState.cardId);
   if (!cardEl) return null;
   const card = Atlas.card(dragCmpState.cardId);
 
@@ -6184,7 +6369,7 @@ async function boot() {
   document.getElementById('keysHead').onclick = () => showKeys();
   document.getElementById('keysBtn').onclick = () => showKeys();
   document.querySelectorAll('#tools [data-tool]').forEach((b) => { b.onclick = () => MENU.add(b.dataset.tool); });
-  wireShapeMenu();
+  wireToolMenus();
   wireFind();
   labelShortcuts();
 
@@ -6198,8 +6383,20 @@ async function boot() {
     list.initial = !!initial;
     Atlas.receive(list);
   });
-  Bridge.on('media', (map) => { Object.assign(Store.media, map); pendingReflow = true; Atlas.emit(); });
-  Bridge.on('command', (cmd) => { if (MENU[cmd]) MENU[cmd](); });
+  Bridge.on('media', (map) => { Store.setMedia(map); pendingReflow = true; Atlas.emit(); });
+  Bridge.on('command', (cmd) => { if (typeof cmd === 'string' && Object.hasOwn(MENU, cmd)) MENU[cmd](); });
+  /* One of the board's keys, pressed while the keyboard was on the page around the board (its name field had
+     just been left, say). It does what it does here (boardKeys.ts in the hub). */
+  Bridge.on('key', (k) => {
+    if (!onBoard() || Present.on || !k || typeof k.key !== 'string') return;
+    leaveText();
+    const bound = bindingFor({ key: k.key, code: String(k.code ?? ''), shiftKey: !!k.shiftKey, metaKey: false, ctrlKey: false, altKey: false });
+    if (bound && !bound.mod) runCommand(bound.cmd);
+  });
+  /* The page has just handed the keyboard back to the board (its name field was left with Enter). Focusing the
+     frame puts the caret back in a card that was being written in, so the writing ends here, and the next key is
+     one of the board's. */
+  Bridge.on('leaveText', leaveText);
   Bridge.on('template', (tpl) => MENU.insertTemplate(tpl));
   Bridge.on('readonly', setReadonly);
   Bridge.on('people', (list) => {
@@ -6233,7 +6430,7 @@ async function boot() {
   Store.snapshotMeta = () => ({ at: Atlas.cursor, pending: Atlas.unconfirmed() });
 
   const hello = await Bridge.call('hello');
-  Object.assign(Store.media, hello.media || {});
+  Store.setMedia(hello.media);
   UI.lib.index = hello.boards || [];
   setReadonly(!hello.canEdit);
   if (typeof hello.dark === 'boolean') setDark(hello.dark);

@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { Doc } from '../convex/_generated/dataModel';
 import { DocProperties } from '../src/docs/DocProperties';
+import { useTagEditor } from '../src/docs/useTagEditor';
 
 const save = vi.fn();
 vi.mock('../src/backend/react', () => ({ useMutation: () => save, useQuery: () => undefined }));
@@ -11,9 +12,13 @@ vi.mock('../src/backend/react', () => ({ useMutation: () => save, useQuery: () =
 let root: ReturnType<typeof createRoot>;
 let host: HTMLDivElement;
 
+function Properties({ doc }: { doc: Doc<'docs'> }) {
+  return createElement(DocProperties, { doc, canEdit: true, tagEditor: useTagEditor(), onSettings: vi.fn() });
+}
+
 function show(tag: string, metadataVersion: number) {
   const doc = { _id: 'page', tags: [tag], metadataVersion } as Doc<'docs'>;
-  return act(() => root.render(createElement(DocProperties, { doc, canEdit: true, onSettings: vi.fn() })));
+  return act(() => root.render(createElement(Properties, { doc })));
 }
 
 const trigger = () => host.querySelector<HTMLButtonElement>('[data-slot="popover-trigger"]')!;

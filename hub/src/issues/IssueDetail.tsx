@@ -577,7 +577,13 @@ function Loaded({
 
             <IssuePins issueId={issue._id} />
 
-            <IssueReviews issueId={issue._id} issuesPath={back} recording={recording} onRecording={setRecording} />
+            <IssueReviews
+              issueId={issue._id}
+              issuesPath={back}
+              projectArchived={entry.project.status === 'archived'}
+              recording={recording}
+              onRecording={setRecording}
+            />
 
             <section className="mt-10" aria-label="Activity">
               <h2 className="mb-3 type-section">Activity</h2>
