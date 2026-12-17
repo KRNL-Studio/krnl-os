@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { checkGitHubApp, checkReleaseVersion } from './check-release-version.mjs';
@@ -55,6 +56,22 @@ test('the desktop release puts krnld beside the app, and signs it before the app
   // The .deb holds krnld in /usr/bin beside the app, so the launch check must not take whichever comes first.
   const debBin = body.split('\n').find((line) => line.includes('bin=$(dpkg -L "$name"'));
   assert.ok(debBin?.includes('$0 != "/usr/bin/krnld"'), debBin);
+});
+
+test('the Mac release signs with the fingerprint of the certificate it imported', () => {
+  // A renewed Developer ID keeps its name, so the runner's login keychain can hold another one with the same name.
+  // codesign then refuses the name as ambiguous.
+  const body = read('.github/workflows/krnl-release.yml');
+  const pick = body.split('\n').find((line) => line.includes('security find-identity -v -p codesigning "$kc"'));
+  const print = 'A1'.repeat(20);
+  const found = `  1) ${print} "Developer ID Application: Example Person (TEAM123456)"\n     1 valid identities found\n`;
+  const script = `security() { printf '%s' "$FOUND"; }\n${pick}\nprintf '%s' "$identity"`;
+  const run = (FOUND) => execFileSync('bash', ['-c', script], { env: { ...process.env, FOUND }, encoding: 'utf8' });
+  assert.equal(run(found), print);
+  assert.equal(run(`  1) ${print} "Apple Development: Example Person (TEAM123456)"\n`), '');
+  const signs = body.split('\n').filter((line) => /^\s*codesign .*--sign /.test(line));
+  assert.equal(signs.length, 3, 'krnld, the app and the .dmg');
+  for (const line of signs) assert.match(line, /--keychain "\$KC" --sign "\$IDENTITY" /);
 });
 
 test('wrong, prefixed and prerelease tag versions fail', () => {
