@@ -1,8 +1,7 @@
 //! The inbox: what needs me, newest first, each item with the source it came from. A port of
 //! hub/convex/inbox.ts, with the rules it shares with the page from hub/shared/inbox.ts.
 //!
-//! Items with the same source key are one row in the inbox and one dot in the badge. `describe`
-//! decides the source for the list and the badge both, so the two cannot disagree.
+//! Each question has its own row. Other items share a row by source key, as in the Inbox.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -23,6 +22,7 @@ use crate::App;
 pub const FUNCTIONS: Functions = &[
     ("inbox:list", Run::Query(list)),
     ("inbox:snoozed", Run::Query(snoozed)),
+    ("inbox:badgeCounts", Run::Query(badge_counts)),
     ("inbox:unreadCount", Run::Query(unread_count)),
     ("inbox:waitingCount", Run::Query(waiting_count)),
     ("inbox:markRead", Run::Mutation(mark_read)),
@@ -324,34 +324,54 @@ pub fn snoozed(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
 }
 
-/// A group counts once if any of its current items qualifies, even when the group is expanded.
-fn badge_count(ctx: &Ctx, r: &Read, a: Value, counts: impl Fn(&Doc) -> bool) -> Reply {
+#[derive(Default)]
+struct Counts {
+    unread_other: usize,
+    waiting: usize,
+    unread_questions: usize,
+}
+
+/// Use the same page as the open list. Count each question once, even after it has been read.
+fn counts(ctx: &Ctx, r: &Read, a: Value) -> AppResult<Visible<Counts>> {
     let workspace_id = workspace_args(a)?;
     let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!(0)));
+        return Ok(Visible::empty());
     };
     let now = now_ms();
     let look = Lookups::default();
     let ac = access(ctx, r, me.get());
     let rows = open_page(r, &ac, &viewer, me.get()["_id"].clone(), now)?;
     let mut sources = BTreeSet::new();
-    for n in &rows {
-        if counts(n.get()) && !is_older(n.get(), now) {
-            let item = describe(r, &look, n.get())?;
+    let mut counts = Counts::default();
+    for row in &rows {
+        let n = row.get();
+        if is_older(n, now) {
+            continue;
+        }
+        let unread = !truthy(n.get("readAt"));
+        if str_of(n, "kind") == "question" {
+            counts.waiting += 1;
+            counts.unread_questions += usize::from(unread);
+        } else if unread {
+            let item = describe(r, &look, n)?;
             sources.insert(item["source"]["key"].as_str().unwrap_or_default().to_owned());
         }
     }
-    Ok(Visible::from_rows(rows).map(|_| json!(sources.len())))
+    counts.unread_other = sources.len();
+    Ok(Visible::from_rows(rows).map(|_| counts))
 }
 
-/// How many current rows have something unread.
+/// The sidebar needs disjoint counts from one read so an unread question never counts twice.
+fn badge_counts(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    Ok(counts(ctx, r, a)?.map(|c| json!({"unreadOther": c.unread_other, "waiting": c.waiting})))
+}
+
 pub fn unread_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    badge_count(ctx, r, a, |n| !truthy(n.get("readAt")))
+    Ok(counts(ctx, r, a)?.map(|c| json!(c.unread_other + c.unread_questions)))
 }
 
-/// Questions still waiting on me, even when I have read them.
 pub fn waiting_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    badge_count(ctx, r, a, |n| str_of(n, "kind") == "question")
+    Ok(counts(ctx, r, a)?.map(|c| json!(c.waiting)))
 }
 
 // TS: hub/convex/inbox.ts:190 (noticeVisibility).

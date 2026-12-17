@@ -86,7 +86,7 @@ import { modalOpen, modifierShortcut, pageKey } from '@/lib/keys';
 import { isIdOf } from '@/lib/ids';
 import { useTexture, type Texture } from '@/lib/texture';
 import { ShortcutSheet } from './ShortcutSheet';
-import { inboxBadge } from './inboxBadge';
+import { badgeCounts, badgeFromList, inboxBadge } from './inboxBadge';
 import { useOptionalQuery } from '@/appPages/useOptionalQuery';
 import { listenForDesktopMenu, rememberDesktopPlace } from '@/lib/desktopNavigation';
 import { OtherHomesWorkspaces } from '@/homes/OtherHomesWorkspaces';
@@ -272,9 +272,12 @@ export function AppSidebar({ data }: { data: WorkspaceData }) {
   }, [pathname, setOpenMobile]);
   const base = `/w/${data.workspace._id}`;
   const { newProject: openNewProject } = useShellActions();
-  const inboxCount = useQuery(api.inbox.unreadCount, { workspaceId: data.workspace._id }) ?? 0;
-  const waiting = useOptionalQuery(api.inbox.waitingCount, { workspaceId: data.workspace._id });
-  const inbox = inboxBadge(inboxCount, waiting.status === 'ok' ? waiting.value : undefined);
+  const workspaceId = data.workspace._id;
+  const counts = useOptionalQuery(badgeCounts, { workspaceId });
+  const listed = useQuery(api.inbox.list, counts.status === 'missing' ? { workspaceId, done: false } : 'skip');
+  const inbox = counts.status === 'ok'
+    ? inboxBadge(counts.value.unreadOther, counts.value.waiting)
+    : badgeFromList(listed ?? []);
   const general = data.channels.find((c) => !c.projectId);
   const canCreateProject = data.me.role !== 'guest';
   const projects = listedProjects(data);
