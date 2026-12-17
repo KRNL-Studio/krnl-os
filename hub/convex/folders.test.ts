@@ -414,10 +414,12 @@ test('filing something says nothing about it to someone who may not change it', 
   // Sam cannot see the page, so he hears only that there is no such page, not where it must go.
   await expect(sam.mutation(api.folders.file, { kind: 'doc', id: child, folderId: null })).rejects.toThrow(/No such doc/);
   await expect(priya.mutation(api.folders.file, { kind: 'doc', id: child, folderId: null })).rejects.toThrow(/parent page/);
-  // Someone who may only read a project hears that they cannot change it, not that it is being deleted.
+  // Only someone who may still change a project hears that it is being deleted. Once it is going that is an owner or
+  // admin: everyone else has no access to it (liveProject), whatever they could do before.
   const view = { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } as const;
   await owner.mutation(api.members.setAccess, { memberId: samId, projectId: res, perms: view });
   await t.run((ctx) => ctx.db.patch('projects', res, { deletingAt: 1_700_000_000_000 }));
   await expect(sam.mutation(api.projects.update, { projectId: res, name: 'Renamed' })).rejects.toThrow(/You cannot change this project/);
-  await expect(priya.mutation(api.projects.update, { projectId: res, name: 'Renamed' })).rejects.toThrow(/being deleted for good/);
+  await expect(priya.mutation(api.projects.update, { projectId: res, name: 'Renamed' })).rejects.toThrow(/You cannot change this project/);
+  await expect(owner.mutation(api.projects.update, { projectId: res, name: 'Renamed' })).rejects.toThrow(/being deleted for good/);
 });

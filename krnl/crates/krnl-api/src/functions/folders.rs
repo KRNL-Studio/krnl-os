@@ -1188,14 +1188,17 @@ mod tests {
         assert!(said.contains("No such doc"), "{said}");
         let said = w.refused(&priya, "folders:file", out);
         assert!(said.contains("parent page"), "{said}");
-        // Someone who may only read a project hears that they cannot change it, not that it is being deleted.
+        // Only someone who may still change a project hears that it is being deleted. Once it is going that is an
+        // owner or admin: everyone else has no access to it (live_project), whatever they could do before.
         let view = json!({ "chat": "view", "issues": "view", "docs": "view", "boards": "view", "agents": "none" });
         w.ok(&w.owner, "members:setAccess", json!({ "memberId": sam_id, "projectId": res, "perms": view }));
         w.patch(Table::Projects, res.as_str().unwrap(), json!({ "deletingAt": 1_700_000_000_000_i64 }));
         let rename = json!({ "projectId": res, "name": "Renamed" });
         let said = w.refused(&sam, "projects:update", rename.clone());
         assert!(said.contains("You cannot change this project"), "{said}");
-        let said = w.refused(&priya, "projects:update", rename);
+        let said = w.refused(&priya, "projects:update", rename.clone());
+        assert!(said.contains("You cannot change this project"), "{said}");
+        let said = w.refused(&w.owner, "projects:update", rename);
         assert!(said.contains("being deleted for good"), "{said}");
     }
 
