@@ -78,12 +78,14 @@ describe('aggregations', () => {
 describe('the burn tracker on sample data', () => {
   const data = createStaticDataSource(sample());
 
-  test('this month is near the hard cap', () => {
+  test('a starting cap gives no advice until confirmed', () => {
     const r = resolveKpi(block<'kpi_card'>('kpi_month_spend'), data, ctx);
     expect(r.status).toBe('ok');
     if (r.status !== 'ok') return;
     expect(r.data.formatted).toBe('₹2,60,000');
-    expect(r.data.cap).toMatchObject({ state: 'warning', formatted: '₹3,00,000', remaining: '₹40,000 left' });
+    expect(r.data.cap).toBeUndefined();
+    const confirmed = resolveKpi({ ...block<'kpi_card'>('kpi_month_spend'), capTarget: { value: 300000 } }, data, ctx);
+    expect(confirmed.status === 'ok' && confirmed.data.cap).toMatchObject({ state: 'warning', remaining: '₹40,000 left' });
   });
 
   test('a month over the cap is a breach', () => {
@@ -264,6 +266,8 @@ describe('widget reads', () => {
     const r = resolveWidgetReads(widgetBlock.id, burnRunwayGaugeWidget.manifest, widgetBlock.bindings, createStaticDataSource(sample()), ctx);
     expect(Object.keys(r.reads).sort()).toEqual(['cashInBank', 'expenses', 'hardCap', 'monthSpend']);
     expect(r.reads.monthSpend).toMatchObject({ kind: 'aggregate', value: 260_000, formatted: '₹2,60,000' });
+    // The template invents no cash in the bank: the person adds it.
+    expect(r.reads.cashInBank).toMatchObject({ kind: 'value', value: null });
     const expenses = r.reads.expenses;
     if (expenses?.kind !== 'rows') throw new Error('expected rows');
     expect(expenses.columns.map((c) => c.propertyId)).toEqual([P.item, P.amount, P.date]);

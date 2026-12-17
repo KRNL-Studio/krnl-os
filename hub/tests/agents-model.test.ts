@@ -160,6 +160,14 @@ describe('the questions that wait on you', () => {
     expect(questionText(q('@Verify Owner, @Bea: can the slides wait?'), ['Bea', 'Verify Owner'])).toBe('can the slides wait?');
   });
 
+  test('a shorter whole name wins when the longer one ends inside a word', () => {
+    const names = ['Verify', 'Verify Owner', 'types'];
+    expect(questionText(q('@Verify Ownership is unclear, which venue?'), names)).toBe('Ownership is unclear, which venue?');
+    expect(questionText(q('@Verify Owner’s call?'), names)).toBe('Verify Owner’s call?');
+    expect(questionText(q('@Verify Owner#7f3a Which venue?'), names)).toBe('Which venue?');
+    expect(questionText(q('@Verify @types/react or the older package?'), names)).toBe('@types/react or the older package?');
+  });
+
   test('names later in the question, and names that only start the same way, stay', () => {
     expect(questionText(q('Should @Bea book it?'), ['Bea'])).toBe('Should @Bea book it?');
   });

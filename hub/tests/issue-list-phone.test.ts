@@ -95,11 +95,12 @@ const { MyIssues } = await import('../src/issues/MyIssues');
 const { WorkspaceContext } = await import('../src/shell/workspace');
 
 const perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
+const project = { _id: 'p1', name: 'Launch', key: 'LAU', color: '#4f46e5', status: 'active' };
 const workspace = {
   workspace: { _id: 'w1', name: 'Verify' },
   me: { _id: 'm1', kind: 'human', role: 'owner' },
   perms,
-  projects: [{ project: { _id: 'p1', name: 'Launch', key: 'LAU', color: '#4f46e5' }, perms }],
+  projects: [{ project, perms }],
   channels: [],
   folders: [],
 } as never;
@@ -109,6 +110,7 @@ beforeAll(() => vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true));
 beforeEach(() => {
   screen.mobile = true;
   list.rows = rows;
+  project.status = 'active';
   update.mockClear();
 });
 afterEach(() => {
@@ -279,6 +281,16 @@ describe('the Issue keys on the keyboard row', () => {
     for (let i = 0; i < 5 && !rowIn(host, title)?.hasAttribute('data-current'); i++) await press('j');
     expect(rowIn(host, title)?.hasAttribute('data-current')).toBe(true);
   };
+
+  test('an archived project keeps its issues but offers no new one in the header, groups or with C', async () => {
+    screen.mobile = false;
+    project.status = 'archived';
+    const host = await render(issuesPage());
+    expect(rowIn(host, 'Assigned issue')).toBeDefined();
+    expect(host.querySelector('[aria-label="New issue"], [data-slot=group-add]')).toBeNull();
+    await press('c');
+    expect(document.querySelector('#issue-title')).toBeNull();
+  });
 
   test("S and P open the row's status and priority menus; nothing opens before a row is chosen", async () => {
     screen.mobile = false;

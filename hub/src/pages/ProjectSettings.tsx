@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { Link, Navigate, useNavigate, useParams } from 'react-router';
+import { Link, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { ChevronRight, UserPlus } from 'lucide-react';
 import { toast } from 'sonner';
@@ -13,6 +13,7 @@ import { ListSkeleton } from '@/components/ui/skeleton';
 import { Empty } from '@/components/ui/empty';
 import { Toolbar } from '@/components/ui/toolbar';
 import { PageHeader } from '@/shell/PageHeader';
+import { NotFound } from '@/shell/NotFound';
 import { QueryState } from '@/shell/QueryState';
 import { Avatar } from '@/shell/Avatar';
 import { InviteDialog } from '@/shell/InviteDialog';
@@ -47,6 +48,13 @@ export function projectSettingsTabs({ admin, local }: { admin: boolean; local: b
     .map(({ key, label }) => ({ key, label }));
 }
 
+/** Why a project settings address shows no tab here, as the workspace's Settings says it (missingTabLine). */
+export function projectMissingTabLine(key: string, { admin, local }: { admin: boolean; local: boolean }): string {
+  if (local && key === 'members') return 'This workspace is just you, so it has no such page';
+  if (key === 'danger' && !admin) return 'Only an admin of this workspace can open these settings';
+  return 'This page does not exist';
+}
+
 /** `p/:projectId/settings/:tab?`: a project's settings as a page, laid out as the workspace's are. */
 export function ProjectSettings() {
   const { projectId, tab } = useParams();
@@ -63,8 +71,16 @@ export function ProjectSettings() {
   const key = tab ?? 'general';
   const current = tabs.find((t) => t.key === key);
   const hrefOf = (k: string) => (k === 'general' && !phone ? base : `${base}/${k}`);
-  if (!current) return <Navigate to={base} replace />;
   const home = homeCrumb(w, project._id);
+  // A tab this project does not have, or this person may not open: say so (spec 3.18), never a silent jump.
+  if (!current)
+    return (
+      <NotFound
+        parent={[home, { label: 'Settings', href: base }]}
+        back={{ label: 'Go to Settings', href: base }}
+        line={projectMissingTabLine(key, { admin, local })}
+      />
+    );
   if (phone && !tab)
     return (
       <>

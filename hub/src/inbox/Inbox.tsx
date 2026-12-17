@@ -23,6 +23,7 @@ import { useCommandSuggestions, type CommandSuggestion } from '@/shell/commandSu
 import { isAdmin, useShellActions, useWorkspace } from '@/shell/workspace';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { useListKeys } from '@/lib/useKeys';
+import { WelcomeJoiner } from '@/pages/WelcomeJoiner';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
 import { weekdayDay } from '@/lib/dates';
@@ -239,6 +240,8 @@ function InboxVisit({ w }: { w: ReturnType<typeof useWorkspace> }) {
           )
         )}
         {openEmpty && !w.projects.length && !older.length && <GetStarted />}
+        {/* Mounted on every view, so switching to Done and back keeps the welcome for the visit. */}
+        <WelcomeJoiner hidden={tab !== 'open' || loading} />
       </PageBody>
       {picked.length > 0 && (
         // Straight in the panel, after the body: the dock is sticky at the foot of a long list and, on a short one,

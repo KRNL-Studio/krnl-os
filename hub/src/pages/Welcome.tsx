@@ -1,15 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useMutation } from 'convex/react';
 import { Link, useNavigate } from 'react-router';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { errorText } from '@/lib/errors';
 import { takePendingCode } from '@/lib/pending';
 import { AuthFrame, AuthHeading, authLinkClass } from '@/shell/AuthFrame';
 import { useLocality } from '@/shell/locality';
-import { ImportCard } from '@/export/ImportCard';
-import { useCanImport } from '@/export/importer';
+import { ImportCard, ReportNotes } from '@/export/ImportCard';
+import { summary, useCanImport, welcomeHold, type ImportReport } from '@/export/importer';
 import { AddHomeDialog } from '@/homes/AddHomeDialog';
 import { homesEnabled, type HomeEnv } from '@/homes/connection';
 import { switchHome, useHomesContext } from '@/homes/context';
@@ -21,7 +22,8 @@ import { cn } from '@/lib/utils';
  * A hosted home also takes an invite code, as a quiet link under the form. A local workspace has one person, so it
  * never offers one. In the desktop app the other first choice sits under Create, as a quiet link: a workspace on a
  * server, by its address and an invite or token, or on KRNL Cloud. Nothing here asks KRNL Cloud anything: the add
- * dialog does, once KRNL Cloud is the host chosen there.
+ * dialog does, once KRNL Cloud is the host chosen there. Where the server can take one, a workspace export comes in
+ * through a dialog, and once it has, the screen says so and opens it in place of the question.
  */
 export function Welcome() {
   const create = useMutation(api.workspaces.create);
@@ -31,6 +33,7 @@ export function Welcome() {
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const imported = useSyncExternalStore(welcomeHold.subscribe, welcomeHold.report);
 
   useEffect(() => {
     const pending = takePendingCode();
@@ -51,6 +54,8 @@ export function Welcome() {
     }
   };
 
+  if (imported) return <Imported report={imported} />;
+
   return (
     <AuthFrame className="text-center">
       <AuthHeading title={<span id="ws-name-label">Name your workspace</span>} />
@@ -58,7 +63,7 @@ export function Welcome() {
         <Input
           id="ws-name"
           aria-labelledby="ws-name-label"
-          placeholder="KRNL Studio"
+          placeholder="Northwind Studio"
           value={name}
           onChange={(e) => {
             setName(e.target.value);
@@ -80,27 +85,75 @@ export function Welcome() {
           </p>
         )}
       </form>
-      {/* Outside the form: the add dialog's own form would otherwise submit this one through React's tree. */}
-      <WelcomeHomes />
-      {canImport && (
-        <details className="mt-6 text-left">
-          <summary className="cursor-default text-sm text-subtle-foreground select-none">Import a workspace export</summary>
-          <p className="mt-2 mb-3 text-sm text-subtle-foreground">Bring in a workspace from the ZIP that Settings › Export workspace made.</p>
-          <ImportCard onWelcome />
-        </details>
-      )}
-      {/* .auth-links: on a phone each link keeps a 44 px target (mobile.css). */}
-      <p className="auth-links mt-8 flex items-center justify-center gap-4">
+      {/* The other answers to the one question, as quiet links. Outside the form: a dialog's own form would otherwise
+          submit this one through React's tree. .auth-links: on a phone each link keeps a 44 px target (mobile.css). */}
+      <p className="auth-links mt-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-1">
+        <WelcomeHomes />
+        {canImport && <ImportLink onImported={welcomeHold.land} />}
         {!local && (
           <Link to="/join" className={authLinkClass}>
             Have an invite code?
           </Link>
         )}
-        <Link to="/connections" className={authLinkClass}>
-          MCP connections
-        </Link>
       </p>
     </AuthFrame>
+  );
+}
+
+/** After an import on first run: what came in, and the way into it. It takes the question's place, so the screen
+ *  never asks for a name once the workspace exists. */
+function Imported({ report }: { report: ImportReport }) {
+  // The import's dialog closed and its link is gone, so focus would fall to the page: it goes to the way in.
+  const open = useRef<HTMLAnchorElement>(null);
+  useEffect(() => open.current?.focus(), []);
+  return (
+    <AuthFrame className="text-center">
+      <AuthHeading title={`${report.name} is ready`}>{summary(report)}</AuthHeading>
+      <div className="mt-8 grid gap-3">
+        <Button
+          size="lg"
+          className="w-full"
+          render={<Link ref={open} to={`/w/${report.workspaceId}/inbox`} onClick={() => welcomeHold.release()} />}
+        >
+          Open {report.name}
+        </Button>
+      </div>
+      <div className="mt-6 space-y-2 text-left">
+        <ReportNotes report={report} />
+      </div>
+    </AuthFrame>
+  );
+}
+
+/** "Import a workspace export": a quiet link that opens the import in a dialog. The dialog stays open while the
+ *  import runs, and hands the report to the screen once the workspace is made. A long import offers Stop waiting,
+ *  which closes the dialog: the person is never held by a server that does not answer. */
+function ImportLink({ onImported }: { onImported: (ticket: number, report: ImportReport) => void }) {
+  const [open, setOpen] = useState(false);
+  const [running, setRunning] = useState(false);
+  return (
+    <>
+      <Button type="button" variant="link" size="sm" className={cn(authLinkClass, 'h-auto px-0')} onClick={() => setOpen(true)}>
+        Import a workspace export
+      </Button>
+      <Dialog open={open} onOpenChange={(next) => (next || !running) && setOpen(next)}>
+        <DialogContent size="lg" showCloseButton={!running}>
+          <DialogHeader>
+            <DialogTitle>Import a workspace export</DialogTitle>
+            <DialogDescription>Choose the ZIP that Export workspace made in Settings.</DialogDescription>
+          </DialogHeader>
+          <ImportCard
+            onWelcome
+            onBusyChange={setRunning}
+            onStopWaiting={() => setOpen(false)}
+            onImported={(report, ticket) => {
+              setOpen(false);
+              onImported(ticket, report);
+            }}
+          />
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }
 
@@ -115,15 +168,18 @@ function WelcomeHomes() {
 
 function HomeLinks({ registry, env }: { registry: HomeRegistry; env: HomeEnv }) {
   const [adding, setAdding] = useState(false);
-  const link = cn(authLinkClass, 'h-auto px-0');
   return (
-    <div className="mt-4" data-testid="welcome-homes">
-      {/* .auth-links: on a phone each link keeps a 44 px target (mobile.css). */}
-      <p className="auth-links flex items-center justify-center gap-4">
-        <Button type="button" variant="link" size="sm" className={link} onClick={() => setAdding(true)}>
-          Connect to a server
-        </Button>
-      </p>
+    <>
+      <Button
+        type="button"
+        variant="link"
+        size="sm"
+        className={cn(authLinkClass, 'h-auto px-0')}
+        data-testid="welcome-homes"
+        onClick={() => setAdding(true)}
+      >
+        Connect to a server
+      </Button>
       <AddHomeDialog
         open={adding}
         onOpenChange={setAdding}
@@ -131,6 +187,6 @@ function HomeLinks({ registry, env }: { registry: HomeRegistry; env: HomeEnv }) 
         env={env}
         onAdded={(home) => switchHome(registry, home.id)}
       />
-    </div>
+    </>
   );
 }

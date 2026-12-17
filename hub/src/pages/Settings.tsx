@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { Navigate, useNavigate, useParams } from 'react-router';
+import { useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
 import {
   Cloud,
@@ -40,6 +40,7 @@ import { MenuPopup, type MenuItemSpec } from '@/components/ui/context-menu';
 import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { SelectionDock } from '@/components/SelectionBar';
 import { PageHeader } from '@/shell/PageHeader';
+import { NotFound } from '@/shell/NotFound';
 import { QueryState } from '@/shell/QueryState';
 import { Avatar } from '@/shell/Avatar';
 import { InviteDialog } from '@/shell/InviteDialog';
@@ -114,6 +115,22 @@ export function settingsTabs(w: Workspace, local: boolean, connectors = false): 
     .map(({ key, label }) => ({ key, label }));
 }
 
+/** Tabs only an admin opens. */
+const ADMIN_TABS = new Set(['codes', 'agents', 'archive', 'connectors']);
+
+/**
+ * Why a Settings address shows no tab here (spec principle 8 and 3.18): a tab this workspace does not have, one this
+ * person may not open, or no tab at all. A local workspace is one person, so its line never names members or invites.
+ */
+export function missingTabLine(key: string, w: Workspace, local: boolean): string {
+  if (local && (key === 'members' || key === 'codes')) return 'This workspace is just you, so it has no such page';
+  if (key === 'sharing') return 'This workspace has no Sharing page';
+  // Before the admin rule: no one on a server can open Connectors, an admin included.
+  if (key === 'connectors') return "Connectors run only in the desktop app's Local home";
+  if (ADMIN_TABS.has(key) && !isAdmin(w)) return 'Only an admin of this workspace can open these settings';
+  return 'This page does not exist';
+}
+
 /**
  * Settings (spec 7): the nav and one tab, centred. On a phone `/settings` is the nav as a page and each tab its own
  * page with a back arrow.
@@ -128,10 +145,19 @@ export function Settings() {
   const connectorsState = useConnectorsStatus();
   const tabs = settingsTabs(w, local, !!connectorsState.status);
   const key = tab ?? 'general';
-  const current = tabs.find((t) => t.key === key);
+  // Connectors are asked of the core as the page opens: until it answers, its address waits rather than saying no.
+  const asking = key === 'connectors' && isAdmin(w) && connectorsState.status === undefined;
+  const current = tabs.find((t) => t.key === key) ?? (asking ? { key, label: 'Connectors' } : undefined);
   const hrefOf = (k: string) => (k === 'general' && !phone ? base : `${base}/${k}`);
-  // An old address, or a tab this person may not open: General, as before.
-  if (!current) return <Navigate to={base} replace />;
+  // A tab this workspace does not have, or this person may not open: say so, never a silent jump to General.
+  if (!current)
+    return (
+      <NotFound
+        parent={[{ label: 'Settings', href: base }]}
+        back={{ label: 'Go to Settings', href: base }}
+        line={missingTabLine(key, w, local)}
+      />
+    );
   if (phone && !tab)
     return (
       <>
@@ -160,7 +186,7 @@ export function Settings() {
         {key === 'sharing' && <Sharing />}
         {key === 'rules' && <WorkspaceRules />}
         {key === 'codes' && <Codes onNew={() => setDialog('invite')} />}
-        {key === 'agents' && <Keys onConnect={() => setDialog('device')} />}
+        {key === 'agents' && <Keys />}
         {key === 'archive' && <SettingsArchive />}
         {key === 'export' && <Exports />}
         {key === 'connectors' && <ConnectorsSettings state={connectorsState} />}
@@ -175,8 +201,9 @@ export function Settings() {
 
 /**
  * A local workspace's Sharing tab (spec 4.2): it is one person's, on this computer, so there is no one to invite.
- * The way to work with others is a KRNL Cloud home, with a workspace of its own: nothing here moves over, so the
- * copy never says it does.
+ * The way to work with others is a KRNL Cloud home, with a workspace of its own: nothing here moves into KRNL Cloud
+ * (its core has no move routes yet, `moveTargets`), so the copy never says it does. Moving the whole home to a
+ * server of one's own is in General; this card does not send people there (spec 4.2).
  */
 export function Sharing() {
   const homes = useHomeChoices();
@@ -187,7 +214,7 @@ export function Sharing() {
         <h2 className="type-section">Just you, on {where}</h2>
         <p className="mt-1 text-sm text-muted-foreground">
           This workspace lives on {where} and only you can open it. To work with other people, add a KRNL Cloud home and
-          make a workspace there. This one stays here, and nothing in it moves over.
+          make a workspace there. Nothing in this one moves to KRNL Cloud.
         </p>
         {homes?.cloud && (
           <div className="mt-4 flex items-center gap-2">
@@ -740,28 +767,42 @@ function RemoveMember({ row, onClose }: { row: Row; onClose: () => void }) {
 
 /* ---------- Invite codes ---------- */
 
+/** How often a code was used, said as a fact rather than a bare number: "Not used yet", "Used 2 of 5". */
+export function usesText(uses: number, maxUses?: number): string {
+  if (maxUses) return `Used ${uses} of ${maxUses}`;
+  if (uses === 0) return 'Not used yet';
+  return uses === 1 ? 'Used once' : `Used ${uses} times`;
+}
+
 function Codes({ onNew }: { onNew: () => void }) {
   const w = useWorkspace();
+  // On a phone the meta has no room beside the trailing facts, so it takes a line of its own.
+  const phone = useIsMobile();
   const codes = useQuery(api.rooms.listCodes, { workspaceId: w.workspace._id });
   const revoke = useMutation(api.rooms.revokeCode);
   const now = Date.now();
   return (
     <QueryState
       data={codes}
-      skeleton={<ListSkeleton density="compact" rows={4} trailingColumns={['48px', '120px']} />}
+      skeleton={<ListSkeleton density={phone ? 'two-line' : 'compact'} rows={4} trailingColumns={['96px', '120px']} />}
       empty={
         <Empty line="No invite codes yet" action={{ label: 'New code', icon: Plus, onClick: onNew }} texture={false} />
       }
     >
       {(all) => (
-        <List aria-label="Invite codes" density="compact" columns={[]} trailingColumns={['48px', '120px']}>
+        <List
+          aria-label="Invite codes"
+          density={phone ? 'two-line' : 'compact'}
+          columns={[]}
+          trailingColumns={['96px', '120px']}
+        >
           {all.map((c) => {
             const dead =
               c.revoked ||
               (c.expiresAt !== undefined && c.expiresAt < now) ||
               (c.maxUses !== undefined && c.uses >= c.maxUses);
             const place = c.projectName ?? 'Whole workspace';
-            const used = `${c.uses}${c.maxUses ? `/${c.maxUses}` : ''}`;
+            const used = usesText(c.uses, c.maxUses);
             const ends = c.revoked
               ? 'Revoked'
               : c.expiresAt
@@ -773,9 +814,13 @@ function Codes({ onNew }: { onNew: () => void }) {
               <ListRow
                 key={c._id}
                 title={<span className={dead ? 'font-mono text-subtle-foreground' : 'font-mono'}>{c.display}</span>}
-                meta={`${place} · ${describePerms(c.perms)}`}
+                // A phone shows only the first trailing column, so when the code ends goes on its second line, first:
+                // a long project name and its access are what the line cuts off, never the date.
+                {...(phone
+                  ? { secondary: `${ends} · ${place} · ${describePerms(c.perms)}` }
+                  : { meta: `${place} · ${describePerms(c.perms)}` })}
                 trailing={[
-                  <span key="u" className="tabular-nums" aria-label={`Used ${used}`}>
+                  <span key="u" className="tabular-nums">
                     {used}
                   </span>,
                   <span key="e">{ends}</span>,
@@ -813,6 +858,7 @@ function Codes({ onNew }: { onNew: () => void }) {
 
 function Exports() {
   const w = useWorkspace();
+  const local = useLocality() === 'local';
   const userId = w.me.userId;
   // Only where the server can import: never on the legacy hosted backend, which has no such route.
   const canImport = useCanImport();
@@ -839,8 +885,9 @@ function Exports() {
       {canImport && (
         <SettingsList title="Import a workspace export">
           <p className="mb-3 text-xs text-subtle-foreground">
-            Make a new workspace from a ZIP that Export workspace made, here or on another computer. You become its owner.
-            Everyone else comes in as a former member, and keys, codes, connections and other secrets stay out.
+            {local
+              ? 'Makes a new workspace from a ZIP that Export workspace made. Keys and other secrets stay out.'
+              : 'Makes a new workspace you own from an export ZIP. Others come in as former members; secrets stay out.'}
           </p>
           <div className="rounded-lg border border-border p-4">
             <ImportCard />
@@ -871,7 +918,7 @@ const ONLINE_MS = 3 * 60_000;
 type Ticks = { checked: ReadonlySet<string>; onCheck: (id: string, range: boolean) => void };
 
 /** Device keys, and for an owner workspace API keys, ticked together to revoke several at once (KOB-147). */
-function Keys({ onConnect }: { onConnect: () => void }) {
+function Keys() {
   const w = useWorkspace();
   const devices = useQuery(api.keys.list, { workspaceId: w.workspace._id });
   const owner = w.me.role === 'owner';
@@ -889,11 +936,7 @@ function Keys({ onConnect }: { onConnect: () => void }) {
       <div className="mb-10 empty:hidden">
         <LocalRunner />
       </div>
-      <DeviceKeys
-        keys={devices}
-        ticks={ticks((devices ?? []).filter((k) => !k.revoked).map((k) => k._id))}
-        onConnect={onConnect}
-      />
+      <DeviceKeys keys={devices} ticks={ticks((devices ?? []).filter((k) => !k.revoked).map((k) => k._id))} />
       {owner && (
         <WorkspaceKeys keys={scoped} ticks={ticks((scoped ?? []).filter((k) => !k.revoked).map((k) => k._id))} />
       )}
@@ -991,11 +1034,9 @@ const hintOf = (hint: string) => <span className="font-mono">…{hint}</span>;
 function DeviceKeys({
   keys,
   ticks,
-  onConnect,
 }: {
   keys: FunctionReturnType<typeof api.keys.list> | undefined;
   ticks: Ticks;
-  onConnect: () => void;
 }) {
   const w = useWorkspace();
   // Each key's runner (its kit, Update) and who may start runs on it (spec 7: devices live here, not on Agents).
@@ -1004,25 +1045,21 @@ function DeviceKeys({
   const latest = useLatestKit();
   const devices = useMemo(() => devicesOf((members ?? []).filter((m) => isAgent(m.member))), [members]);
   const [limits, setLimits] = useState<DevicePolicy | null>(null);
+  const phone = useIsMobile();
   const now = Date.now();
   return (
     <QueryState
       data={keys}
-      skeleton={<ListSkeleton density="compact" rows={3} trailingColumns={['120px']} />}
-      empty={
-        <Empty
-          line="No devices connected"
-          action={{ label: 'Connect a device', icon: MonitorSmartphone, onClick: onConnect }}
-          texture={false}
-        />
-      }
+      skeleton={<ListSkeleton density={phone ? 'two-line' : 'compact'} rows={3} trailingColumns={['120px']} />}
+      // One line: Connect a device is the header's action, so it is not offered twice.
+      empty={<Empty line="No devices connected" texture={false} />}
     >
       {(all) => (
         <SettingsList>
           {/* A revoked key can be neither ticked nor revoked again: the list keeps both slots so the rows line up. */}
           <List
             aria-label="Devices"
-            density="compact"
+            density={phone ? 'two-line' : 'compact'}
             columns={[]}
             trailingColumns={['120px']}
             reserve={{ check: true, menu: true }}
@@ -1038,6 +1075,7 @@ function DeviceKeys({
                   latest={latest}
                   now={now}
                   ticks={ticks}
+                  phone={phone}
                   onLimits={policy && !k.revoked ? () => setLimits(policy) : undefined}
                 />
               );
@@ -1058,6 +1096,7 @@ function DeviceKeyRow({
   latest,
   now,
   ticks,
+  phone,
   onLimits,
 }: {
   k: FunctionReturnType<typeof api.keys.list>[number];
@@ -1066,6 +1105,8 @@ function DeviceKeyRow({
   latest: string | null;
   now: number;
   ticks: Ticks;
+  /** On a phone the key and its facts take a second line: beside the trailing fact they were cut to "……". */
+  phone: boolean;
   onLimits?: () => void;
 }) {
   const w = useWorkspace();
@@ -1080,6 +1121,13 @@ function DeviceKeyRow({
       : k.lastUsedAt
         ? `Seen ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}`
         : 'Never used';
+  const facts = (
+    <>
+      {hintOf(k.hint)}
+      {/* What needs doing comes first: a row's line is cut off at its end. */}
+      {[...runner.facts, ...(k.agents.length ? [k.agents.join(', ')] : [])].map((f) => ` · ${f}`).join('')}
+    </>
+  );
   const menu: MenuItemSpec[] = [
     ...runner.menu,
     ...(onLimits ? [{ id: 'limits', label: 'Who can start runs', icon: ShieldCheck, onSelect: onLimits }] : []),
@@ -1088,13 +1136,7 @@ function DeviceKeyRow({
   return (
     <ListRow
       title={k.label}
-      meta={
-        <>
-          {hintOf(k.hint)}
-          {/* What needs doing comes first: a row's line is cut off at its end. */}
-          {[...runner.facts, ...(k.agents.length ? [k.agents.join(', ')] : [])].map((f) => ` · ${f}`).join('')}
-        </>
-      }
+      {...(phone ? { secondary: facts } : { meta: facts })}
       trailing={[
         <span key="u" className={online ? 'text-muted-foreground' : undefined}>
           {used}
@@ -1124,7 +1166,7 @@ function WorkspaceKeys({
   const now = Date.now();
   return (
     <SettingsList
-      title="Workspace API keys"
+      title="Keys for bots and scripts"
       action={
         <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => setMaking(true)}>
           <Plus aria-hidden /> New key
@@ -1138,7 +1180,7 @@ function WorkspaceKeys({
       >
         {(all) => (
           <List
-            aria-label="Workspace API keys"
+            aria-label="Keys for bots and scripts"
             density="compact"
             columns={[]}
             trailingColumns={['120px']}

@@ -17,9 +17,11 @@
 //! - Pages come in with their Markdown and revision history, and the editor's copy of each is made
 //!   from its blocks or Markdown. Attached files are stored again, counted against the workspace's
 //!   storage: those of issues, pages and boards (their media rows), and those on chat messages, each
-//!   claimed by its message again (`messageMedia`) as sending it claimed it. A file on a message that is
-//!   not in the export, or is larger than an attachment may be, is taken off the message and counted in
-//!   the report.
+//!   claimed by its message again (`messageMedia`) as sending it claimed it. What the message and its claim
+//!   say of each file is made again as sending makes it: its name made safe, its size from the bytes stored,
+//!   and the type it was stored with. Nothing else the export's entry holds comes in. A file on a message
+//!   that is not in the export, is larger than an attachment may be, names something that is not a file,
+//!   or is on a message already, is taken off the message and counted in the report (`messageFiles`).
 //! - Rows keep their creation times.
 //!
 //! What stays out, and is reported: secrets and anything that lets someone or something in (device and
@@ -37,6 +39,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read as _};
 use std::sync::{Arc, OnceLock};
 
+use anyhow::Context;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -46,7 +49,8 @@ use krnl_store::{Doc, Write};
 use regex::Regex;
 use serde_json::{json, Value};
 
-use super::{export_map, fields, str_of, workspaces};
+use super::files_access::attachment_name;
+use super::{attached_files, export_map, fields, str_of, workspaces};
 use crate::access::require_user;
 use crate::rpc::Ctx;
 use crate::storage::{self, ATTACHMENT_MAX_BYTES};
@@ -378,7 +382,7 @@ fn content_type_of(row: &serde_json::Map<String, Value>) -> &str {
 
 /// Why a message's file is not on it after the import.
 const MESSAGE_FILE_MISSING: &str =
-    "These files on chat messages were not in the export, or were too large, so their messages came in without them.";
+    "These files were not in the export, too large, invalid or already attached elsewhere.";
 
 fn created_of(row: &Doc) -> f64 {
     row.get("_creationTime").and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0).unwrap_or(f64::MAX)
@@ -634,7 +638,8 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
     }
 
     // The attached files, stored again: a media row's, and every file on a chat message.
-    let mut stored = HashSet::new();
+    // Media rows come before messages. A message may only claim an unclaimed file from this import.
+    let mut available = HashSet::new();
     for (table, _, row) in &rows {
         let files: Vec<&serde_json::Map<String, Value>> = if media(table) {
             vec![row]
@@ -650,11 +655,13 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
             }
             let Some(bytes) = export.file(old)? else { continue };
             let new = storage::store_imported(w, ctx.app, &ws, &me, content_type_of(file), &bytes)?;
+            report.files += 1;
+            if *table == "messages" {
+                available.insert(new.clone());
+            }
             map.insert(old.to_owned(), new);
-            stored.insert(old.to_owned());
         }
     }
-    report.files = stored.len() as u64;
     let mut message_files_missing = 0;
 
     // The rows.
@@ -701,19 +708,20 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
         if table == "messages" {
             let channel = str_of(&doc, "channelId").to_owned();
             let author = doc.get("authorId").and_then(Value::as_str).unwrap_or(&me).to_owned();
-            if let Some(files) = doc.get_mut("files").and_then(Value::as_array_mut) {
-                let before = files.len();
-                // `remap` took the stored id off each file whose bytes did not come in.
-                files.retain(|f| f.get("storageId").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
-                message_files_missing += (before - files.len()) as u64;
-                for f in files.iter() {
-                    // The file's own fields, as `attached_files` claims one: nothing else the export's object holds.
-                    let mut claim = Doc::new();
-                    for key in ["storageId", "name", "size", "contentType"] {
-                        if let Some(v) = f.get(key) {
-                            claim.insert(key.into(), v.clone());
-                        }
+            if let Some(Value::Array(files)) = doc.remove("files") {
+                let mut made = Vec::new();
+                for file in files {
+                    let storage_id = file["storageId"].as_str().unwrap_or_default();
+                    if !available.remove(storage_id) {
+                        message_files_missing += 1;
+                        continue;
                     }
+                    // Use the same summary as a newly sent message. Ignore extra fields in the export.
+                    let meta = w.get(Table::Storage, storage_id)?.context("missing imported attachment")?;
+                    let name = attachment_name(file["name"].as_str().unwrap_or_default());
+                    let summary = attached_files::summary(storage_id, &name, &meta);
+                    let mut claim = fields(summary.clone());
+                    made.push(summary);
                     claim.extend(fields(json!({
                         "workspaceId": ws,
                         "channelId": channel,
@@ -722,9 +730,9 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
                     })));
                     claims.push(claim);
                 }
-            }
-            if doc.get("files").and_then(Value::as_array).is_some_and(Vec::is_empty) {
-                doc.remove("files");
+                if !made.is_empty() {
+                    doc.insert("files".into(), Value::Array(made));
+                }
             }
         }
         let page = (table == "docs").then(|| {
@@ -741,7 +749,8 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
         *report.imported.entry(table.to_owned()).or_default() += 1;
     }
 
-    report.leave_out("messageMedia", message_files_missing, MESSAGE_FILE_MISSING);
+    // Not named after the claims' table: the report's keys that are tables count that table's rows.
+    report.leave_out("messageFiles", message_files_missing, MESSAGE_FILE_MISSING);
     let left_out: Vec<Value> = report
         .left_out
         .iter()

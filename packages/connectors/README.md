@@ -52,10 +52,10 @@ The runtime guarantees:
   nothing is written; Gmail reads the row again and decides again, at most twice in all, then skips
   it and logs it. A precondition krnl-serve refuses (`bad_request` or `forbidden`: a property it
   cannot compare) is logged as an error and skipped, never retried.
-- **The burn tracker is bound by its ids.** `burn-tracker@v3` (the sidecar's one template slug,
+- **The burn tracker is bound by its ids.** `burn-tracker@v4` (the sidecar's one template slug,
   `BURN_TRACKER_TEMPLATE`) makes Expenses, Fixed Subscriptions and Metered Infra with every column
-  the connectors write, and over a `burn-tracker@v1` or `burn-tracker@v2` workspace it upgrades it
-  in place. v3 is v2 with the gauge that shows a breach in red. Each target
+  the connectors write, and over a `burn-tracker@v1`, `v2` or `v3` workspace it upgrades it in
+  place. v3 is v2 with the gauge that shows a breach in red; v4 is v3 with no invented cash in the bank. Each target
   is bound by its database's template `ref`, and each column by the template's property id
   (`TEMPLATE_PROPERTY_IDS`), so a database or column a person renamed is still found, and read back
   under the name connectors use. A fresh install binds and syncs with no schema change. Only a
@@ -418,7 +418,7 @@ npm run check   # typecheck, tests, build
 `expect` and `conflict`, a fresh install with no schema change, one message for an alert sent
 twice) and a full end-to-end scenario (GitHub billing, a signed webhook, burn alerts and a Gmail
 receipt; three replays; a person's own columns; canary secrets) always run against the stand-in.
-It reads burn-tracker@v3 and v2 from the templates krnl-serve ships, and is never more lenient than
+It reads burn-tracker@v4, v3 and v2 from the templates krnl-serve ships, and is never more lenient than
 krnl-serve (a `dedupe_key` holds per caller and channel). Point `KRNL_SERVE_BIN` at a built
 krnl-serve to run the same cases and scenario against the real thing, on a temporary database and
 a free loopback port, and to check that no canary reached its database or its logs:
@@ -428,6 +428,6 @@ a free loopback port, and to check that no canary reached its database or its lo
 KRNL_SERVE_BIN=../../krnl/target/debug/krnl-serve npx vitest run test/live-krnl-serve.test.ts
 ```
 
-Cases marked `[target]` need a krnl-serve that ships burn-tracker@v3 (and v1 and v2 as shipped),
+Cases marked `[target]` need a krnl-serve that ships burn-tracker@v4 (and v1 to v3 as shipped),
 per-channel `dedupe_key` and a refused `expect` on an unknown property. Against an older krnl-serve,
 whose v1 already has the three databases, `KRNL_LIVE_TEMPLATE=burn-tracker@v1` runs the rest.

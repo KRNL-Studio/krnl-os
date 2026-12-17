@@ -183,6 +183,7 @@ test('a dropped connection shows no error and the query loads again when it retu
   vi.mocked(fetch).mockImplementation(async (url, init) => {
     attempts++;
     if (down) throw new TypeError('Failed to fetch');
+    if (url === '/api/config') return Response.json({ realtime: null });
     return serve(url, init);
   });
   const off = client.subscribe(query, args, () => {});
