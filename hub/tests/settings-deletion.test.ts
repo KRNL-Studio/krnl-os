@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { ConvexError } from 'convex/values';
 import { getFunctionName, type FunctionReference } from 'convex/server';
 import localProfile from '../src/pages/localProfileConfirm.txt?raw';
+import { NO_EMAIL_CONFIRM } from '../shared/deletion';
 
 // A document for React to render into.
 const dom = await vi.hoisted(async () => {
@@ -372,12 +373,20 @@ test('hosted: a reauth refusal shows the server words and Sign in again, and Ent
   expect(dialog()).toBeNull();
 });
 
-test('hosted: a profile without an email cannot be confirmed, as on main', async () => {
-  ui.calls['accountDeletion:schedule'] = vi.fn();
+test('hosted: an account without an email types the words the server asks for', async () => {
+  const schedule = vi.fn().mockResolvedValue({ at: AT });
+  ui.calls['accountDeletion:schedule'] = schedule;
   await show(DeleteAccount, 'Delete account');
-  expect(label()).toBe('Type your email address, , to confirm');
+  expect(label()).toBe(`Type ${NO_EMAIL_CONFIRM} to confirm`);
+  // The desktop's words are not the hosted ones, and the server does not fold case.
   await type(localProfile.trim());
   expect(button('Delete account')?.disabled).toBe(true);
+  await type(NO_EMAIL_CONFIRM.toLowerCase());
+  expect(button('Delete account')?.disabled).toBe(true);
+  await type(` ${NO_EMAIL_CONFIRM} `);
+  expect(button('Delete account')?.disabled).toBe(false);
+  await press('Delete account');
+  expect(schedule).toHaveBeenCalledExactlyOnceWith({ confirm: ` ${NO_EMAIL_CONFIRM} ` });
 });
 
 test('desktop: a profile without an email types the words in the shared file', async () => {

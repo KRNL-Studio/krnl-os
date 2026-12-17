@@ -22,7 +22,7 @@ import { useWorkspace } from '@/shell/workspace';
 import { CancelWorkspaceDeletion } from '@/shell/ClosingBanner';
 import { errorText } from '@/lib/errors';
 import { composing, isMac } from '@/lib/keys';
-import { deletionDay } from '../../shared/deletion';
+import { deletionDay, NO_EMAIL_CONFIRM } from '../../shared/deletion';
 import { useAuth } from '@/auth';
 import localProfile from './localProfileConfirm.txt?raw';
 import { useDeletionGrace } from '../lib/useDeletionGrace';
@@ -148,6 +148,8 @@ export function DeleteWorkspace() {
 
 export function DeleteAccount() {
   const native = !!useAuth().reauthenticate;
+  // With no email address to type: the desktop's own words, or the ones the hosted service checks.
+  const words = native ? LOCAL_CONFIRM : NO_EMAIL_CONFIRM;
   const preview = useQuery(api.accountDeletion.preview);
   const schedule = useMutation(api.accountDeletion.schedule);
   const [asking, setAsking] = useReopen('delete-account');
@@ -202,12 +204,8 @@ export function DeleteAccount() {
           </>
         }
         blocked={blockers.length > 0}
-        label={native && !email ? `Type ${LOCAL_CONFIRM} to confirm` : `Type your email address, ${email}, to confirm`}
-        matches={(typed) =>
-          native && !email
-            ? typed.trim() === LOCAL_CONFIRM
-            : !!email && typed.trim().toLowerCase() === email.toLowerCase()
-        }
+        label={email ? `Type your email address, ${email}, to confirm` : `Type ${words} to confirm`}
+        matches={(typed) => (email ? typed.trim().toLowerCase() === email.toLowerCase() : typed.trim() === words)}
         confirmLabel={native ? 'Delete local profile' : 'Delete account'}
         onConfirm={async (confirm) => {
           await schedule({ confirm });

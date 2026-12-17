@@ -722,7 +722,9 @@ pub(crate) fn file_item(
         folder_id: folder.map(str::to_owned),
         ..Place::default()
     };
-    let place = if kind == ItemKind::Doc { ac.doc_place(&item, None)? } else { at(opt(&item, "projectId"), from) };
+    // A page that cannot be placed (its row or database is archived or gone) counts as restricted, as in a list, so
+    // only an admin hears what it is. TS: folders.ts `ac.listPlace(item)`.
+    let place = if kind == ItemKind::Doc { ac.list_place(&item, None)? } else { at(opt(&item, "projectId"), from) };
     if !ac.open(place.folder_id.as_deref())? {
         return Err(not_found(format!("No such {noun}")));
     }
@@ -1195,6 +1197,23 @@ mod tests {
         assert!(said.contains("You cannot change this project"), "{said}");
         let said = w.refused(&priya, "projects:update", rename);
         assert!(said.contains("being deleted for good"), "{said}");
+    }
+
+    // TS: folders.ts `file` places a page with `listPlace`, so one that cannot be placed is restricted.
+    #[test]
+    fn filing_a_row_page_that_cannot_be_placed_says_what_it_is_only_to_an_admin() {
+        use crate::functions::world::World;
+        let w = World::new("file-unplaced-row");
+        let (sam, _) = w.join("sam");
+        let res = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "ResumeGuru" }));
+        let doc = w.ok(&w.owner, "docs:create", json!({ "workspaceId": w.ws, "projectId": res, "title": "Row" }));
+        // A row's page whose row is gone, as after the row or its database is archived.
+        w.patch(Table::Docs, doc.as_str().unwrap(), json!({ "databaseRowId": doc }));
+        let out = json!({ "kind": "doc", "id": doc, "folderId": null });
+        let said = w.refused(&sam, "folders:file", out.clone());
+        assert!(said.contains("No such doc"), "{said}");
+        let said = w.refused(&w.owner, "folders:file", out);
+        assert!(said.contains("A row page stays in its database"), "{said}");
     }
 
     /// The desktop walk (KOB-187) saw a page made in a folder missing from the sidebar until a later refresh.
