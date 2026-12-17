@@ -697,3 +697,31 @@ async fn owner_notifications_keep_the_source_fifty_row_bound_and_notify_filters(
         assert_eq!(notices(&w, id).len(), expected, "owner {n}");
     }
 }
+
+#[tokio::test]
+async fn a_failed_first_purge_retries_after_the_short_retries_run_out() {
+    let w = native_world("workspace-first-purge");
+    os_auth(&w).await;
+    ask(&w, "KRNL").unwrap();
+    let mut deletion = get(&w, Table::Workspaces, &w.ws).unwrap()["deletion"].clone();
+    deletion["at"] = json!(1);
+    let job = deletion["job"].as_str().unwrap();
+    w.patch(Table::Workspaces, &w.ws, json!({ "deletion": deletion }));
+    w.patch(Table::ScheduledFunctions, job, json!({ "scheduledTime": 1, "deletionRetries": 3 }));
+    w.app.store.write(|tx| {
+        tx.conn().execute_batch("create trigger refuse_purge before delete on workspaces begin select raise(abort, 'root failure'); end;")?;
+        Ok(())
+    }).unwrap();
+
+    crate::scheduler::run_due(&w.app, 1.0).unwrap();
+    assert_eq!(w.app.store.read(|r| r.count(Table::Deletions, &[])).unwrap(), 0);
+    let retry = get(&w, Table::ScheduledFunctions, job).unwrap();
+    assert_eq!(retry["state"]["kind"], "pending");
+    let next = retry["scheduledTime"].as_f64().unwrap();
+    assert!(next > 1.0);
+    w.app.store.write(|tx| Ok(tx.conn().execute_batch("drop trigger refuse_purge")?)).unwrap();
+    crate::scheduler::run_due(&w.app, next - 1.0).unwrap();
+    assert!(get(&w, Table::Workspaces, &w.ws).is_some());
+    crate::scheduler::run_due(&w.app, next).unwrap();
+    assert!(get(&w, Table::Workspaces, &w.ws).is_none());
+}
