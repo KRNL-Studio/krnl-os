@@ -1367,24 +1367,23 @@ async fn hosted_sockets_are_limited_must_sign_in_soon_and_close_when_the_core_st
     let listener = crate::bind(0).await.unwrap();
     let (port, task) = crate::serve_on_until(app.clone(), listener, std::future::pending()).unwrap();
 
-    // One socket from an address; a second from the same one is refused while the first is open.
-    let mut first = open_socket(port).await.unwrap();
+    // The first socket must sign in by the deadline, then give its place back.
+    let mut late = open_socket(port).await.unwrap();
+    assert_eq!(closed_with(&mut late, Duration::from_secs(5)).await, Some(1008));
+    drop(late);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !app.sockets.open.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a closed socket's place was never given back");
+
+    // Check the address limit with the socket we keep open for shutdown.
+    app.sockets.auth_deadline_ms.store(60_000, Relaxed);
+    let mut open = open_socket(port).await.unwrap();
     let refused = open_socket(port).await.unwrap_err();
     assert!(refused.to_string().contains("503"), "{refused}");
-    // A socket that sends no realtime pass is closed at the deadline, and its place given back.
-    assert_eq!(closed_with(&mut first, Duration::from_secs(5)).await, Some(1008));
-    drop(first);
-    // The next one, given longer, is let in once the closed one's place is back.
-    app.sockets.auth_deadline_ms.store(60_000, Relaxed);
-    let mut open = None;
-    for _ in 0..50 {
-        if let Ok(ws) = open_socket(port).await {
-            open = Some(ws);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let mut open = open.expect("a closed socket's place was never given back");
 
     // Stopping: the open socket is told, the server stops, and nothing is left running.
     app.begin_shutdown();

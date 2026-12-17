@@ -43,8 +43,6 @@ pub const BULK_LIMIT: usize = 200;
 pub const STALE_AFTER_MS: f64 = 7.0 * 24.0 * 60.0 * 60_000.0;
 /// The furthest ahead an item can be snoozed (shared/inbox.ts `SNOOZE_LIMIT_MS`).
 pub const SNOOZE_LIMIT_MS: f64 = 366.0 * 24.0 * 60.0 * 60_000.0;
-/// How many unread items the badge looks at.
-const PAGE: usize = 500;
 /// How many rows a listing reads while it looks for ones it can show.
 const BUDGET: usize = 2000;
 /// How long after moving items to Done they can still be moved back in one go.
@@ -272,6 +270,12 @@ fn none_listed() -> Reply {
     Ok(Visible::empty().map(|_: Value| json!([])))
 }
 
+/// Keep the list and both badge counts on the same page. Read items and older questions still take a place.
+fn open_page(r: &Read, ac: &Access, viewer: &Viewer, mine: Value, now: f64) -> AppResult<Vec<Visible<Doc>>> {
+    let range = index()?.eq("recipientId", mine).eq("doneAt", Value::Null);
+    visible(ac, viewer, r.walk(&range, Order::Desc, None)?, OPEN_LIMIT, |n| !is_snoozed(n, now))
+}
+
 /// What needs me: open items first, newest first, each with its source. Done items on request.
 /// A snoozed item is not here until its time has passed. TS: inbox.ts:128
 pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
@@ -287,8 +291,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let range = index()?.eq("recipientId", mine).gt("doneAt", 0);
         visible(&ac, &viewer, r.walk(&range, Order::Desc, None)?, 100, |_| true)?
     } else {
-        let range = index()?.eq("recipientId", mine).eq("doneAt", Value::Null);
-        visible(&ac, &viewer, r.walk(&range, Order::Desc, None)?, OPEN_LIMIT, |n| !is_snoozed(n, now))?
+        open_page(r, &ac, &viewer, mine, now)?
     };
     let mut out = Vec::with_capacity(rows.len());
     for n in rows {
@@ -321,9 +324,8 @@ pub fn snoozed(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
 }
 
-/// The number the badge shows: how many rows of the inbox have something unread. It looks only at
-/// unread items, so a long run of read ones cannot hide a new one. TS: inbox.ts:173
-pub fn unread_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+/// A group counts once if any of its current items qualifies, even when the group is expanded.
+fn badge_count(ctx: &Ctx, r: &Read, a: Value, counts: impl Fn(&Doc) -> bool) -> Reply {
     let workspace_id = workspace_args(a)?;
     let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else {
         return Ok(Visible::empty().map(|_: Value| json!(0)));
@@ -331,13 +333,10 @@ pub fn unread_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let now = now_ms();
     let look = Lookups::default();
     let ac = access(ctx, r, me.get());
-    let range = index()?.eq("recipientId", me.get()["_id"].clone()).eq("doneAt", Value::Null);
-    // The query's own `.filter`: read items never reach the page, nor use up its budget.
-    let unread = r.walk(&range, Order::Desc, None)?.filter(|n: &Doc| !n.contains_key("readAt"));
-    let rows = visible(&ac, &viewer, unread, PAGE, |n| !is_snoozed(n, now))?;
+    let rows = open_page(r, &ac, &viewer, me.get()["_id"].clone(), now)?;
     let mut sources = BTreeSet::new();
     for n in &rows {
-        if !is_older(n.get(), now) {
+        if counts(n.get()) && !is_older(n.get(), now) {
             let item = describe(r, &look, n.get())?;
             sources.insert(item["source"]["key"].as_str().unwrap_or_default().to_owned());
         }
@@ -345,20 +344,14 @@ pub fn unread_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(Visible::from_rows(rows).map(|_| json!(sources.len())))
 }
 
-/// How many questions wait on me: open, not snoozed and not moved to Older. The sidebar's Inbox count
-/// is orange while this is above nought (docs/design/kernel-ui-spec.md 2.4). TS: inbox.ts (waitingCount)
+/// How many current rows have something unread.
+pub fn unread_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    badge_count(ctx, r, a, |n| !truthy(n.get("readAt")))
+}
+
+/// Questions still waiting on me, even when I have read them.
 pub fn waiting_count(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let workspace_id = workspace_args(a)?;
-    let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else {
-        return Ok(Visible::empty().map(|_: Value| json!(0)));
-    };
-    let now = now_ms();
-    let ac = access(ctx, r, me.get());
-    let range = index()?.eq("recipientId", me.get()["_id"].clone()).eq("doneAt", Value::Null);
-    let waits = |n: &Doc| str_of(n, "kind") == "question" && !is_snoozed(n, now) && !is_older(n, now);
-    let rows = visible(&ac, &viewer, r.walk(&range, Order::Desc, None)?, PAGE, waits)?;
-    let count = rows.len();
-    Ok(Visible::from_rows(rows).map(|_| json!(count)))
+    badge_count(ctx, r, a, |n| str_of(n, "kind") == "question")
 }
 
 // TS: hub/convex/inbox.ts:190 (noticeVisibility).

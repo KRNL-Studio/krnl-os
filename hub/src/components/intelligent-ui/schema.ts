@@ -65,6 +65,7 @@ export type UiSort = { propertyId: string; direction: 'asc' | 'desc' };
 
 /** A spending cap or target that turns a KPI into a progress bar. */
 export type UiCapTarget = {
+  unconfirmed?: true;
   value: number;
   /** Share of the cap at which the bar turns to a warning, 0 to 1. Default 0.8. */
   warnAt?: number;
@@ -176,7 +177,7 @@ export type UiWidgetBinding =
       format?: UiValueFormat;
       filter?: UiFilter;
     }
-  | { kind: 'value'; value: string | number | boolean | null };
+  | { kind: 'value'; value: string | number | boolean | null; valueType?: 'number'; unconfirmed?: true };
 
 export type EmbeddedWidgetBlock = BlockBase & {
   type: 'embedded_widget';
@@ -594,7 +595,11 @@ function binding(ctx: Ctx, path: string, value: unknown) {
       filter(ctx, `${path}.filter`, value.filter);
       return;
     case 'value':
-      onlyKeys(ctx, path, value, ['kind', 'value']);
+      onlyKeys(ctx, path, value, ['kind', 'value', 'valueType', 'unconfirmed']);
+      if (value.valueType !== undefined && (value.valueType !== 'number' || !(value.value === null || typeof value.value === 'number')))
+        fail(ctx, path, 'Expected a numeric binding');
+      if (value.unconfirmed !== undefined && (value.unconfirmed !== true || value.valueType !== 'number' || typeof value.value !== 'number'))
+        fail(ctx, path, 'Expected a number to confirm');
       if (!(value.value === null || ['string', 'number', 'boolean'].includes(typeof value.value)))
         fail(ctx, `${path}.value`, 'Expected text, a number, true or false');
       if (typeof value.value === 'string') str(ctx, `${path}.value`, value.value, { required: false });
@@ -678,7 +683,8 @@ function block(ctx: Ctx, path: string, value: unknown, depth: number) {
         const p = `${path}.capTarget`;
         if (!isObject(cap)) fail(ctx, p, 'Expected a cap');
         else {
-          onlyKeys(ctx, p, cap, ['value', 'warnAt', 'label']);
+          onlyKeys(ctx, p, cap, ['value', 'warnAt', 'label', 'unconfirmed']);
+          if (cap.unconfirmed !== undefined && cap.unconfirmed !== true) fail(ctx, p, 'Expected an unconfirmed cap');
           if (typeof cap.value !== 'number' || !Number.isFinite(cap.value) || cap.value <= 0) fail(ctx, `${p}.value`, 'Expected a number above 0');
           if (cap.warnAt !== undefined && (typeof cap.warnAt !== 'number' || cap.warnAt <= 0 || cap.warnAt > 1))
             fail(ctx, `${p}.warnAt`, 'Expected a share above 0 and up to 1');

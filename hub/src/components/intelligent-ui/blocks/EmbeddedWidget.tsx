@@ -9,6 +9,7 @@ import { findWidgetDefinition, type EmbeddedWidgetBlock, type UiAction } from '.
 import { widgetDefinitionKey } from '../widgetBridge';
 import { BlockFrame } from './BlockFrame';
 import { RepairBindingCard } from './RepairBindingCard';
+import { SetValueRow } from './SetValueRow';
 
 /** A Tier 2 widget placed on a page: finds its definition, computes its declared reads, mounts the sandbox. */
 export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
@@ -32,6 +33,13 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
     [onExecuteAction, block.id, definition],
   );
   const describe = useCallback((action: UiAction) => describeAction(action, env.data, env.resolve), [env.data, env.resolve]);
+  const { onSetValue } = env;
+  // Only explicit numeric bindings can be set or confirmed here.
+  const unset = (definition?.manifest.reads ?? []).filter((read) => {
+    if (read.kind !== 'value' || !Object.prototype.hasOwnProperty.call(block.bindings, read.key)) return false;
+    const binding = block.bindings[read.key];
+    return binding.kind === 'value' && binding.valueType === 'number' && (binding.value === null || binding.unconfirmed);
+  });
 
   if (!definition || !resolved)
     return (
@@ -43,12 +51,12 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
       </Card>
     );
   if (resolved.broken.length) return <RepairBindingCard broken={resolved.broken} title={block.title ?? definition.manifest.name} onRepair={env.onRepairBinding} />;
+  // No meta: the widget's slug and version are for the sandbox and the audit trail, not for the person reading it.
   return (
     <BlockFrame
       blockId={block.id}
       kind="embedded_widget"
       title={block.title ?? definition.manifest.name}
-      meta={<span className="font-mono">{`${definition.manifest.slug} ${definition.manifest.version}`}</span>}
       className="gap-2 overflow-hidden"
     >
       <SandboxedWidget
@@ -61,6 +69,20 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
         describeAction={describe}
         sandboxSrc={env.widgetSandboxSrc}
       />
+      {unset.map((read) => {
+        const binding = block.bindings[read.key];
+        const pending = binding.kind === 'value' && typeof binding.value === 'number' ? binding.value : undefined;
+        if (!onSetValue && pending === undefined) return null;
+        return (
+          <SetValueRow
+            key={read.key}
+            readKey={read.key}
+            label={read.description ?? read.key}
+            pending={pending}
+            onSave={onSetValue && ((value) => onSetValue({ blockId: block.id, key: read.key, value }))}
+          />
+        );
+      })}
     </BlockFrame>
   );
 }

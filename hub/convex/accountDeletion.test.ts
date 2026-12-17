@@ -114,6 +114,9 @@ test('on the day: "Deleted user" in shared workspaces, their own workspace and H
     calls.push({ url, method: init.method ?? 'GET', auth: new Headers(init.headers).get('authorization') });
     return new Response(null, { status: 200 });
   });
+  // Booking the deletion also started a run of it in the background, which reads the clock: let it end first,
+  // so the sweep below is what runs the job.
+  await w.t.finishInProgressScheduledFunctions();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(at + 1);
   await w.t.withEngine(() => runDueJobs());
@@ -162,6 +165,7 @@ test('a login WorkOS will not delete yet is tried again later', async () => {
   vi.stubEnv('WORKOS_API_KEY', 'sk_test_workos');
   let tries = 0;
   vi.stubGlobal('fetch', async () => new Response(null, { status: ++tries === 1 ? 503 : 200 }));
+  await w.t.finishInProgressScheduledFunctions();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(at + 1);
   await w.t.withEngine(() => runDueJobs());

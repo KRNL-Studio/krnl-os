@@ -9,7 +9,7 @@ import { useBlockNoteSync } from '@convex-dev/prosemirror-sync/blocknote';
 import { PagePicker } from '@/knowledge/PagePicker';
 import { IssueKeyLinks } from './issueKeyLinks';
 import { fileId, useDocumentAttachments } from '@/knowledge/attachments';
-import { homeScopedKey } from '@/homes/scope';
+import { homeScopedKey, saveHomeItem } from '@/homes/scope';
 import { filePaste } from './filePaste';
 import { startBody } from './startBody';
 import { Button } from '@/components/ui/button';
@@ -276,7 +276,7 @@ function NativeDocEditor({
   const [{ editor, draft, backup }] = useState(() => {
     const storage = {
       getItem: (key: string) => window.localStorage.getItem(browserDraftKey(homeId, user, key)),
-      setItem: (key: string, value: string) => window.localStorage.setItem(browserDraftKey(homeId, user, key), value),
+      setItem: (key: string, value: string) => saveHomeItem(window.localStorage, browserDraftKey(homeId, user, key), value),
       removeItem: (key: string) => window.localStorage.removeItem(browserDraftKey(homeId, user, key)),
     };
     const backup = new ProfileDraftBackup(storage, (draft) => client.mutation(nativeSaveDraft, { id: docId, session, draft }));

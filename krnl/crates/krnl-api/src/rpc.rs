@@ -352,13 +352,10 @@ pub(crate) fn calls_of(body: &Value) -> Vec<Value> {
     body["calls"].as_array().map(|c| c.iter().take(64).cloned().collect()).unwrap_or_default()
 }
 
-/// How many of one request's calls run at once: as many as the store keeps idle readers for (krnl-store's
-/// `MAX_IDLE_READERS`). Each call past that opened a new SQLCipher connection with a cold cache, and those opens
-/// queue behind each other: a page's first batch of eleven queries took 83 ms, and 34 ms one after another (F25).
-pub(crate) const CALLS_AT_ONCE: usize = 4;
-
-/// Run a request's calls as `caller`, `CALLS_AT_ONCE` at a time, and answer them in order. `skip` answers a call
-/// without running it.
+/// Run a request's calls as `caller`, as many at a time as the store keeps readers (`Store::readers`), and answer
+/// them in order. More at once only wait for a reader: before the store kept its readers, each call past its four
+/// idle ones opened a new SQLCipher connection with a cold cache, and a page's first batch of eleven queries took
+/// 83 ms, and 34 ms one after another (F25). `skip` answers a call without running it.
 async fn run_calls(
     app: &Arc<App>,
     caller: Arc<Identity>,
@@ -373,10 +370,11 @@ async fn run_calls(
             (call, skipped)
         })
         .collect();
+    let width = app.store.readers();
     let app = app.clone();
     let run =
         move |(call, skipped): (Value, Option<Done>)| skipped.unwrap_or_else(|| run_call(&app, &caller, &call, report));
-    in_turns(jobs, CALLS_AT_ONCE, run)
+    in_turns(jobs, width, run)
         .await
         .into_iter()
         .map(|done| {
@@ -617,10 +615,11 @@ mod tests {
         assert_eq!(users(&app).unwrap(), before);
     }
 
-    /// F25: a batch's calls run at most `CALLS_AT_ONCE` at a time, so one request on its own needs no more store
+    /// F25: a batch's calls run at most `width` at a time, so one request on its own needs no more store
     /// connections than the store keeps, and the answers keep the calls' order, a panic answering for its own call.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_batch_runs_its_calls_a_few_at_a_time_and_answers_them_in_order() {
+        const CALLS_AT_ONCE: usize = 4;
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         use std::sync::{Condvar, Mutex};
         let in_flight = Arc::new(AtomicUsize::new(0));

@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { Step, Transform } from '@tiptap/pm/transform';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
@@ -51,13 +51,19 @@ test('typing stores steps at once but writes the page row once it settles, not p
   const before = await row();
   const pageWrites = () => t.notices.filter((notice) => notice.tables.includes('docs')).length;
   const writes = pageWrites();
-  for (const text of ['H', 'He', 'Hel', 'Hell', 'Hello']) expect(await type(owner, text)).toEqual({ status: 'synced' });
-  // Nothing that lists or opens pages is woken by the keystrokes.
-  expect(pageWrites()).toBe(writes);
-  expect((await row()).revision).toBe(before.revision);
-  // Every batch is stored: another editor loading the page sees it all.
-  const snapshot = await owner.query(api.prosemirror.getSteps, { id: docId, version: 1 });
-  expect(snapshot.steps.length).toBeGreaterThan(0);
+  // All five batches belong to one editing window, even on a busy database.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    for (const text of ['H', 'He', 'Hel', 'Hell', 'Hello']) expect(await type(owner, text)).toEqual({ status: 'synced' });
+    // Nothing that lists or opens pages is woken by the keystrokes.
+    expect(pageWrites()).toBe(writes);
+    expect((await row()).revision).toBe(before.revision);
+    // Every batch is stored: another editor loading the page sees it all.
+    const snapshot = await owner.query(api.prosemirror.getSteps, { id: docId, version: 1 });
+    expect(snapshot.steps.length).toBeGreaterThan(0);
+  } finally {
+    vi.useRealTimers();
+  }
   await t.finishAllScheduledFunctions(() => {});
   const after = await row();
   expect(after.markdown).toBe('Hello\n');

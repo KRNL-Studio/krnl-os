@@ -2,7 +2,7 @@
 // page (no launch token), the request is reviewed in the app and the page waits for the answer; in the app's window,
 // the answer goes back to that browser. The hosted pages are as on main. The calls themselves are in
 // native-mcp-handoff.test.ts.
-import { createElement } from 'react';
+import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { getFunctionName, type FunctionReference } from 'convex/server';
@@ -127,7 +127,6 @@ afterEach(() => {
   assign.mockRestore();
 });
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 const text = () => host.textContent ?? '';
 const button = (label: string) => [...host.querySelectorAll('button')].find((b) => b.textContent === label);
 /** What the page says, once it says it: a busy machine can take more than a moment to render. */
@@ -136,9 +135,8 @@ async function show(component: () => unknown, ready: string) {
   root.render(createElement(component as never));
   await vi.waitFor(() => expect(button(ready)).toBeDefined(), { timeout: 5000 });
 }
-async function press(label: string) {
+function press(label: string) {
   button(label)!.click();
-  await settle();
 }
 function openedInWindow(search: string | null = SEARCH) {
   ui.handoff!.inWindow = true;
@@ -155,9 +153,9 @@ test('in a browser, the desktop request is reviewed in the app and the page retu
   await show(McpSignIn, 'Review in KRNL OS');
   expect(text()).toContain('This request is reviewed in the KRNL OS app on this computer');
   expect(button('Sign in to review access')).toBeUndefined();
-  await press('Review in KRNL OS');
-  expect(ui.handoff!.start).toHaveBeenCalledExactlyOnceWith(SEARCH);
+  press('Review in KRNL OS');
   await says('Waiting for you in KRNL OS…');
+  expect(ui.handoff!.start).toHaveBeenCalledExactlyOnceWith(SEARCH);
   await vi.waitFor(() => expect(ui.handoff!.wait).toHaveBeenCalledWith('the-id', expect.anything()));
   expect(assign).not.toHaveBeenCalled();
   answer(callback('code=the-code'));
@@ -178,7 +176,7 @@ test('in a browser, an answer that has gone or goes anywhere else ends the reque
   ]) {
     ui.handoff!.wait.mockResolvedValueOnce(to);
     await show(McpSignIn, 'Review in KRNL OS');
-    await press('Review in KRNL OS');
+    press('Review in KRNL OS');
     await says('This request has ended');
     expect(text()).toContain('Start the connection again from your MCP client.');
     root.unmount();
@@ -191,20 +189,20 @@ test('in a browser, a core with no window says so and the person can try again',
   const message = 'Open this request in the KRNL OS app. This copy of KRNL OS has no window to show it in.';
   ui.handoff!.start.mockResolvedValueOnce({ message });
   await show(McpSignIn, 'Review in KRNL OS');
-  await press('Review in KRNL OS');
+  press('Review in KRNL OS');
   await says(message);
   expect(host.querySelector('[role="alert"]')?.textContent).toBe(message);
   expect(ui.handoff!.wait).not.toHaveBeenCalled();
-  await press('Review in KRNL OS');
+  press('Review in KRNL OS');
   await says('Waiting for you in KRNL OS…');
 });
 
 test('in a browser, a core that stops answering offers to start again', async () => {
   ui.handoff!.wait.mockResolvedValueOnce({ state: 'unavailable' });
   await show(McpSignIn, 'Review in KRNL OS');
-  await press('Review in KRNL OS');
+  press('Review in KRNL OS');
   await says('KRNL OS is not answering');
-  await press('Start again');
+  press('Start again');
   await says('Waiting for you in KRNL OS…');
   expect(ui.handoff!.start).toHaveBeenCalledTimes(2);
   expect(assign).not.toHaveBeenCalled();
@@ -213,7 +211,7 @@ test('in a browser, a core that stops answering offers to start again', async ()
 test('the hosted sign-in page is unchanged', async () => {
   ui.handoff = undefined;
   await show(McpSignIn, 'Sign in to review access');
-  await press('Sign in to review access');
+  await act(async () => press('Sign in to review access'));
   expect(ui.signIn).toHaveBeenCalledTimes(1);
   expect(text()).not.toContain('KRNL OS app');
   ui.search = '?client_id=nope';
@@ -227,7 +225,7 @@ test('in the app, approving a request a browser handed over sends the answer bac
   openedInWindow();
   await show(ConnectMcp, 'Allow read access');
   expect(ui.handoff!.pending).toHaveBeenCalledWith(REVIEW_ID, expect.any(AbortSignal));
-  await press('Allow read access');
+  press('Allow read access');
   await says('You can go back to 127.0.0.1.');
   expect(ui.consent).not.toHaveBeenCalled();
   expect(ui.handoff!.answer).toHaveBeenCalledExactlyOnceWith(REVIEW_ID, {
@@ -245,7 +243,7 @@ test('in the app, approving a request a browser handed over sends the answer bac
 test('in the app, cancelling a request a browser handed over tells that browser no', async () => {
   openedInWindow();
   await show(ConnectMcp, 'Deny');
-  await press('Deny');
+  press('Deny');
   await says('You can go back to 127.0.0.1.');
   expect(host.querySelector('h1')?.textContent).toBe('Not connected');
   expect(ui.consent).not.toHaveBeenCalled();
@@ -258,7 +256,7 @@ test('in the app, the person can discard a request whose registration became inv
   ui.invalidClient = true;
   await show(ConnectMcp, 'Discard this request');
   await says('This connection request is invalid');
-  await press('Discard this request');
+  press('Discard this request');
   await says('This request has ended');
   expect(ui.handoff!.answer).toHaveBeenCalledExactlyOnceWith(REVIEW_ID, { decision: 'discard' });
   expect(assign).not.toHaveBeenCalled();
@@ -268,7 +266,7 @@ test('in the app, a request that ended before the answer says so', async () => {
   openedInWindow();
   ui.handoff!.answer.mockResolvedValue('gone');
   await show(ConnectMcp, 'Allow read access');
-  await press('Allow read access');
+  press('Allow read access');
   await says('This request has ended');
   expect(button('Allow read access')).toBeUndefined();
   expect(ui.consent).not.toHaveBeenCalled();
@@ -277,14 +275,15 @@ test('in the app, a request that ended before the answer says so', async () => {
 
 test('a directly opened request in a signed-in browser and a hosted request return to the client', async () => {
   await show(ConnectMcp, 'Allow read access');
-  await press('Allow read access');
+  press('Allow read access');
   await vi.waitFor(() => expect(assign).toHaveBeenCalledExactlyOnceWith(callback('code=the-code')));
   expect(ui.handoff!.answer).not.toHaveBeenCalled();
   ui.handoff = undefined;
   root.unmount();
   root = createRoot(host);
   await show(ConnectMcp, 'Deny');
-  await press('Deny');
+  await act(async () => press('Deny'));
+  expect(assign).toHaveBeenCalledTimes(2);
   expect(assign).toHaveBeenLastCalledWith(callback('error=access_denied'));
 });
 
@@ -309,14 +308,14 @@ test('a query pasted into the app sends the person to the browser flow', async (
 });
 
 test('a stale browser wait never navigates after the connect page is left', async () => {
-  let answer!: (to: string | null) => void;
-  ui.handoff!.wait.mockImplementation(() => new Promise((resolve) => (answer = resolve)));
+  const answer = Promise.withResolvers<string | null>();
+  ui.handoff!.wait.mockReturnValue(answer.promise);
   await show(McpSignIn, 'Review in KRNL OS');
-  await press('Review in KRNL OS');
+  press('Review in KRNL OS');
   await vi.waitFor(() => expect(ui.handoff!.wait).toHaveBeenCalledTimes(1));
   root.unmount();
   root = createRoot(host);
-  answer(callback('code=the-code'));
-  await settle();
+  // Flush the page's reply handler and any work it queues after unmount.
+  await act(async () => answer.resolve(callback('code=the-code')));
   expect(assign).not.toHaveBeenCalled();
 });
