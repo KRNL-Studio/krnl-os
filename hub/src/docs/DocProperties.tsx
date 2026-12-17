@@ -149,10 +149,7 @@ export function DocProperties({
         onClick={() => setOpen((v) => !v)}
         className="-ml-2 font-normal text-subtle-foreground aria-expanded:bg-transparent aria-expanded:text-subtle-foreground hover:aria-expanded:bg-fill-hover max-sm:h-11"
       >
-        <ChevronRight
-          aria-hidden
-          className={`transition-transform duration-(--dur-fast) ${open ? 'rotate-90' : ''}`}
-        />
+        <ChevronRight aria-hidden className={`transition-transform duration-(--dur-fast) ${open ? 'rotate-90' : ''}`} />
         Properties
       </Button>
       {open && (
@@ -201,7 +198,11 @@ export function DocProperties({
                     onValueChange={(value) => chooseStatus(value as Status)}
                   >
                     {statuses.map((option) => (
-                      <DropdownMenuRadioItem key={option} value={option} disabled={!transitions[status].includes(option)}>
+                      <DropdownMenuRadioItem
+                        key={option}
+                        value={option}
+                        disabled={!transitions[status].includes(option)}
+                      >
                         <StatusBadge status={option} />
                       </DropdownMenuRadioItem>
                     ))}
@@ -330,7 +331,9 @@ function TagsEditor({
         } else void commit();
       }}
     >
-      <PopoverTrigger render={<Button variant="ghost" size="sm" className={triggerClass} disabled={busy} />}>
+      <PopoverTrigger
+        render={<Button variant="ghost" size="sm" className={triggerClass} disabled={busy} focusableWhenDisabled />}
+      >
         {list}
       </PopoverTrigger>
       <PopoverContent align="start" className="w-80 gap-3 p-3">

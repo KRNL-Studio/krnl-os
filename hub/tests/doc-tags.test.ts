@@ -49,3 +49,31 @@ test('saving an edited draft after a refresh uses the version from opening', asy
   });
   expect(save).toHaveBeenCalledExactlyOnceWith({ docId: 'page', tags: [], expectedMetadataVersion: 3 });
 });
+
+const field = () => document.querySelector<HTMLInputElement>('[placeholder="Add a tag"]')!;
+
+async function append(text: string) {
+  await act(() => {
+    const input = field();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, input.value + text);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+async function enter() {
+  await act(async () => {
+    field().focus();
+    field().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
+}
+
+test('a refused save returns keyboard focus to the tags button', async () => {
+  const pending = Promise.withResolvers<void>();
+  save.mockReturnValueOnce(pending.promise);
+  await append(', mine');
+  await show('remote', 4);
+  await enter();
+  expect(save).toHaveBeenCalledOnce();
+  await act(async () => pending.reject(new Error('The page changed')));
+  expect(document.activeElement === trigger()).toBe(true);
+});
