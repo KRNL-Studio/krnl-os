@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { IntelligentUiBlock } from '../IntelligentUiBlock';
 import { parseNumber } from '../blocks/SetValueRow';
 import { createStaticDataSource, resolveWidgetReads, setWidgetValue, type ResolveContext } from '../resolve';
-import type { EmbeddedWidgetBlock, UiBlock } from '../schema';
+import type { EmbeddedWidgetBlock, UiBlock, UiPageSpecV1 } from '../schema';
 import { burnRunwayGaugeWidget, burnTrackerSampleData, burnTrackerTemplateV1 } from '../templates/burnTracker';
 
 const TODAY = '2026-11-24';
@@ -167,6 +167,68 @@ describe("a widget's unset value", () => {
     expect(button('Set')).toBeUndefined();
   });
 
+  test('refuses numbers that cannot round-trip and explains plainly', async () => {
+    const onSetValue = vi.fn(() => Promise.resolve());
+    await act(async () =>
+      root.render(
+        <IntelligentUiBlock spec={burnTrackerTemplateV1} blockId="widget_runway" data={data()} context={context} onSetValue={onSetValue} />,
+      ),
+    );
+    await act(async () => button('Set')!.click());
+    const input = host.querySelector<HTMLInputElement>('[data-set-value] input')!;
+    await act(async () => type(input, '9007199254740993'));
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(button('Save')!.disabled).toBe(true);
+    expect(host.textContent).toContain('That number cannot be saved accurately.');
+    await act(async () => button('Save')!.click());
+    expect(onSetValue).not.toHaveBeenCalled();
+  });
+
+  test('widgets outside the burn tracker use their own label instead of money prompts', async () => {
+    const customSpec: UiPageSpecV1 = {
+      specVersion: 1,
+      id: 'page_ops',
+      title: 'Ops',
+      embeddable: { allowed: true, blockIds: ['w_ops'] },
+      widgets: [
+        {
+          id: 'widget_ops',
+          manifest: {
+            manifestVersion: 1,
+            slug: 'ops-thresholds',
+            name: 'Thresholds',
+            version: '1.0.0',
+            reads: [
+              { key: 'temperature', kind: 'value', description: 'Target temperature' },
+              { key: 'hardCap', kind: 'value', description: 'Seat limit' },
+            ],
+            allowedActions: [],
+          },
+          htmlBundle: '<p>ok</p>',
+        },
+      ],
+      root: {
+        type: 'embedded_widget',
+        id: 'w_ops',
+        widgetSlug: 'ops-thresholds',
+        bindings: {
+          temperature: { kind: 'value', valueType: 'number', value: 40, unconfirmed: true },
+          hardCap: { kind: 'value', valueType: 'number', value: 25, unconfirmed: true },
+        },
+      },
+    };
+    const onSetValue = vi.fn();
+    await act(async () =>
+      root.render(
+        <IntelligentUiBlock spec={customSpec} blockId="w_ops" data={data()} context={{ today: TODAY, locale: 'en-US' }} onSetValue={onSetValue} />,
+      ),
+    );
+    expect(host.textContent).toContain('Target temperature · 40 (unconfirmed). Is this right?');
+    expect(host.textContent).toContain('Seat limit · 25 (unconfirmed). Is this right?');
+    expect(host.textContent).not.toContain('Is this your real balance?');
+    expect(host.textContent).not.toContain('Starting cap in rupees');
+  });
+
   test('a value already set gets no row', async () => {
     const spec = setWidgetValue(burnTrackerTemplateV1, { blockId: 'widget_runway', key: 'cashInBank', value: 1850000 })!;
     await act(async () =>
@@ -215,6 +277,11 @@ test('parseNumber reads a number as a person types one', () => {
   expect(parseNumber('12abc')).toBeNull();
   expect(parseNumber('1e9')).toBeNull();
   expect(parseNumber('₹100')).toBeNull();
+  expect(parseNumber('9007199254740991')).toBe(9007199254740991);
+  expect(parseNumber('9007199254740992')).toBeNull();
+  expect(parseNumber('9007199254740993')).toBeNull();
+  expect(parseNumber('0.1234567890123456789')).toBeNull();
+  expect(parseNumber('123456.78')).toBe(123456.78);
 });
 
 test('the gauge distinguishes zero cash and zero runway from missing data', () => {
@@ -222,11 +289,18 @@ test('the gauge distinguishes zero cash and zero runway from missing data', () =
   const [markup, script] = burnRunwayGaugeWidget.htmlBundle.split('<script>');
   host.innerHTML = markup;
   const expenses = {
+    database: { id: 'db_exp' },
     columns: [
+      { type: 'title', propertyId: 'item' },
       { type: 'date', propertyId: 'day' },
       { type: 'number', propertyId: 'amount' },
     ],
     rows: [{ values: { day: '2000-01-01', amount: 100 } }],
+  };
+  const requested: unknown[] = [];
+  const requestAction = (action: unknown) => {
+    requested.push(action);
+    return Promise.resolve({ ok: true });
   };
   const onData = (render: (reads: unknown) => void) => {
     render({ expenses, cashInBank: { value: null } });
@@ -238,5 +312,28 @@ test('the gauge distinguishes zero cash and zero runway from missing data', () =
     expect(host.querySelector('#f-cash')?.textContent).toBe('₹0');
     expect(host.querySelector('#f-runway')?.textContent).toBe('0.0 months');
   };
-  runInNewContext(script.split('</script>')[0], { document, window: { krnlWidget: { onData } } });
+  runInNewContext(script.split('</script>')[0], { document, window: { krnlWidget: { onData, requestAction } } });
+
+  const itemInput = host.querySelector<HTMLInputElement>('#q-item')!;
+  const amountInput = host.querySelector<HTMLInputElement>('#q-amount')!;
+  const logButton = host.querySelector<HTMLButtonElement>('#q-go')!;
+  const msg = host.querySelector('#q-msg')!;
+
+  // Ambiguous comma decimals and numbers that cannot round-trip are refused, just like Set.
+  itemInput.value = 'Coffee';
+  for (const bad of ['12,50', '1.000,50', '9007199254740993', '-50', '0']) {
+    amountInput.value = bad;
+    logButton.click();
+    expect(requested).toEqual([]);
+    expect(msg.textContent).toContain('Enter a positive amount');
+  }
+
+  amountInput.value = '1,250';
+  logButton.click();
+  expect(requested).toHaveLength(1);
+  expect(requested[0]).toMatchObject({
+    type: 'db_row_create',
+    databaseId: 'db_exp',
+    values: { item: 'Coffee', amount: 1250 },
+  });
 });

@@ -1302,11 +1302,13 @@ describe('the store', () => {
     saveDraft(draftPrefix('h2', 'w1', 'm1'), 'b', draft());
     localStorage.setItem('atlas.issues.view', 'board');
     localStorage.setItem('krnl.home.h2:atlas.docDraft.d1', 'kept');
+    localStorage.setItem('other:atlas.issueDraft.1', 'kept');
     forgetIssueDrafts(localStorage, 1234);
     expect(Object.keys(localStorage).sort()).toEqual([
       'atlas.issueDraftsForgotten',
       'atlas.issues.view',
       'krnl.home.h2:atlas.docDraft.d1',
+      'other:atlas.issueDraft.1',
     ]);
     // Only the time of it is left behind.
     expect(localStorage.getItem('atlas.issueDraftsForgotten')).toBe('1234');
