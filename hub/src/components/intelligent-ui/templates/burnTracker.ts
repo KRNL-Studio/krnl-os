@@ -7,9 +7,10 @@
  * `burnTrackerSampleData(today)` builds matching databases with six months of expenses dated relative
  * to `today`, so previews and tests always have a current month.
  *
- * This is `burn-tracker@v3` (krnl-serve's ui_templates/burn_tracker_v3.json; `burn-tracker@v1`, the first
- * two-database layout, and v2, whose gauge showed a breach in the brand orange, stay as shipped, and v3 over
- * a v1 or v2 install upgrades it in place, keeping every id).
+ * This is `burn-tracker@v4` (krnl-serve's ui_templates/burn_tracker_v4.json; `burn-tracker@v1`, the first
+ * two-database layout, v2, whose gauge showed a breach in the brand orange, and v3, which bound an invented
+ * cash in the bank, stay as shipped, and v4 over any of them upgrades it in place, keeping every id and any
+ * cash a person set).
  * The three databases carry the columns packages/connectors writes and reads (runtime/sinks.ts): every row
  * a connector makes is keyed by `Sync key`, and `Decision`, `Owner` and `Hard cap` are people's alone. Their
  * names are the ones `resolveBindings()` binds by: Expenses, Fixed Subscriptions and Metered Infra.
@@ -63,8 +64,8 @@ export const BURN_PROPS = {
   lastSynced: 'm_last_synced',
 } as const;
 
+/** A starting cap the person changes; the description calls it one they set. */
 const HARD_CAP = 300_000;
-const CASH_IN_BANK = 4_200_000;
 
 // ---------------------------------------------------------------------------------------------------------
 // The widget
@@ -133,19 +134,19 @@ const GAUGE_HTML = String.raw`<style>
     latest = r;
     var spend = r.monthSpend && typeof r.monthSpend.value === 'number' ? r.monthSpend.value : 0;
     var cap = r.hardCap && typeof r.hardCap.value === 'number' ? r.hardCap.value : 0;
-    var cash = r.cashInBank && typeof r.cashInBank.value === 'number' ? r.cashInBank.value : 0;
+    var cash = r.cashInBank && typeof r.cashInBank.value === 'number' ? r.cashInBank.value : null;
     var ratio = cap > 0 ? spend / cap : 0;
     var state = ratio >= 1 ? 'breach' : ratio >= 0.8 ? 'warn' : 'ok';
     var arc = $('g-arc');
     arc.setAttribute('stroke-dasharray', Math.min(ratio, 1) * 100 + ' 100');
     arc.style.stroke = state === 'breach' ? 'var(--danger-fg)' : state === 'warn' ? 'var(--warning-fg)' : 'var(--ink-700)';
-    $('g-pct').textContent = Math.round(ratio * 100) + '%';
+    $('g-pct').textContent = cap > 0 ? Math.round(ratio * 100) + '%' : '?';
     $('f-spend').textContent = inr.format(spend);
     $('f-spend').className = state === 'ok' ? '' : state;
-    $('f-cap').textContent = cap ? inr.format(cap) : 'Not set';
-    $('f-left-label').textContent = spend > cap ? 'Over cap by' : 'Left this month';
-    $('f-left').textContent = inr.format(Math.abs(cap - spend));
-    $('f-left').className = spend > cap ? 'breach' : '';
+    $('f-cap').textContent = cap > 0 ? inr.format(cap) : 'Not confirmed';
+    $('f-left-label').textContent = cap > 0 && spend > cap ? 'Over cap by' : 'Left this month';
+    $('f-left').textContent = cap > 0 ? inr.format(Math.abs(cap - spend)) : 'Not enough data';
+    $('f-left').className = cap > 0 && spend > cap ? 'breach' : '';
 
     // Average of the last three full months, from the expense rows the widget was given.
     var rows = r.expenses ? r.expenses.rows : [];
@@ -164,11 +165,11 @@ const GAUGE_HTML = String.raw`<style>
     for (var k = 0; k < keys.length; k++) burn += months[keys[k]];
     burn = keys.length ? burn / keys.length : 0;
     $('f-burn').textContent = burn ? inr.format(burn) : 'Not enough data';
-    $('f-cash').textContent = cash ? inr.format(cash) : 'Not set';
-    var runway = burn > 0 ? cash / burn : 0;
-    $('f-runway').textContent = runway ? runway.toFixed(1) + ' months' : 'Not enough data';
-    $('f-runway').className = runway && runway < 6 ? 'breach' : runway && runway < 12 ? 'warn' : '';
-    $('g-note').textContent = state === 'breach'
+    $('f-cash').textContent = cash !== null ? inr.format(cash) : 'Not set';
+    var runway = cash !== null && burn > 0 ? cash / burn : null;
+    $('f-runway').textContent = runway !== null ? runway.toFixed(1) + ' months' : 'Not enough data';
+    $('f-runway').className = runway === null ? '' : runway < 6 ? 'breach' : runway < 12 ? 'warn' : '';
+    $('g-note').textContent = cap <= 0 ? 'Confirm or change the starting cap to compare spending.' : state === 'breach'
       ? 'This month is over the hard cap. Pause discretionary spend.'
       : state === 'warn'
         ? 'This month is close to the hard cap.'
@@ -227,7 +228,7 @@ export const burnTrackerTemplateV1: UiPageSpecV1 = {
   specVersion: 1,
   id: 'page_burn_tracker',
   title: 'Burn tracker',
-  description: 'Monthly spend against a hard cap of ₹3,00,000, where it goes, and what renews next.',
+  description: 'See monthly spending and renewals. You can change the starting cap.',
   templateKey: 'burn_tracker',
   locale: 'en-IN',
   embeddable: { allowed: true, blockIds: ['kpi_month_spend', 'widget_runway', 'chart_by_category', 'calendar_renewals'] },
@@ -251,7 +252,7 @@ export const burnTrackerTemplateV1: UiPageSpecV1 = {
             aggregation: 'sum',
             format: 'currency_inr',
             filter: thisMonth,
-            capTarget: { value: HARD_CAP, warnAt: 0.8, label: 'Hard cap' },
+            capTarget: { value: HARD_CAP, warnAt: 0.8, label: 'Hard cap', unconfirmed: true },
           },
           {
             type: 'kpi_card',
@@ -297,8 +298,9 @@ export const burnTrackerTemplateV1: UiPageSpecV1 = {
             height: 300,
             bindings: {
               monthSpend: { kind: 'aggregate', databaseId: BURN_DB.expenses, propertyId: P.amount, aggregation: 'sum', format: 'currency_inr', filter: thisMonth },
-              hardCap: { kind: 'value', value: HARD_CAP },
-              cashInBank: { kind: 'value', value: CASH_IN_BANK },
+              hardCap: { kind: 'value', valueType: 'number', value: HARD_CAP, unconfirmed: true },
+              // Nobody's cash is known when the page is made, so none is bound and the gauge says Not set.
+              cashInBank: { kind: 'value', valueType: 'number', value: null },
               expenses: {
                 kind: 'rows',
                 databaseId: BURN_DB.expenses,

@@ -303,7 +303,9 @@ test('visible validation errors preserve answers, link errors, hide database det
     checkbox: true,
     notes: answers.notes,
   });
-  // The limit check takes precedence over otherwise recoverable field errors, and says so.
+  // The limit check takes precedence over otherwise recoverable field errors, and says so. The address's
+  // bucket refills a turn every six seconds, so the clock is held still while it is used up.
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now());
   for (let i = 0; i < 10; i++) await post(token, { email: 'bad' }, '192.0.2.3');
   const limited = await post(token, { email: 'bad', title: 'Kept on limit' }, '192.0.2.3');
   expect(limited.status).toBe(429);
@@ -355,9 +357,17 @@ test('persistent per-IP and per-form limits refuse excess submissions visibly an
   expect(html).toContain('Too many submissions');
   expect(html).toContain('value="Lead 10"');
   expect(await count()).toBe(10);
-  for (let i = 0; i < 89; i++)
+  // The IP refusal also counts. Check each intervening attempt without saving another row.
+  for (let i = 0; i < 88; i++)
     expect(await t.withClient(`198.18.0.${i}`).mutation(internal.databaseForms.attempt, { token })).toBe('ok');
-  expect(await t.withClient('198.18.1.1').mutation(internal.databaseForms.attempt, { token })).toBe('limited');
+  const last = await post(token, { title: 'Last lead', email: 'ok@example.com' }, '198.18.0.88');
+  expect(last.status).toBe(200);
+  const excess = await post(token, { title: 'Extra lead', email: 'ok@example.com' }, '198.18.1.1');
+  expect(excess.status).toBe(429);
+  const page = await excess.text();
+  expect(page).toContain('Too many submissions');
+  expect(page).toContain('value="Extra lead"');
+  expect(await count()).toBe(11);
 });
 test('a form disabled while a submission is in flight saves nothing and says so', async () => {
   const { t, owner, databaseId, formId, publish, post, count } = await fixture();

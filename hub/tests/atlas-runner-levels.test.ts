@@ -221,7 +221,9 @@ function listedTools(level?: string) {
     { jsonrpc: '2.0', id: 1, method: 'tools/list' },
     { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'board_image', arguments: { id: 'b', path: '/etc/hostname' } } },
   ].map((m) => JSON.stringify(m)).join('\n') + '\n';
-  const r = spawnSync(process.execPath, ['-e', `const p = require('child_process').spawn(process.execPath, [${JSON.stringify(path.join(AGENT, 'atlas-mcp.mjs'))}], { stdio: ['pipe', 'inherit', 'inherit'] }); p.stdin.write(process.argv[1]); setTimeout(() => p.kill(), 1500);`, input], { env, encoding: 'utf8', timeout: 10_000 });
+  // Closing stdin asks the server to finish its queue before it exits.
+  const r = spawnSync(process.execPath, [path.join(AGENT, 'atlas-mcp.mjs')], { env, input, encoding: 'utf8', timeout: 10_000 });
+  expect(r.status, r.error?.message ?? r.stderr).toBe(0);
   const replies = r.stdout.trim().split('\n').map((l) => JSON.parse(l) as { id: number; result: { tools?: { name: string }[]; content?: { text: string }[] } });
   return { names: replies.find((x) => x.id === 1)!.result.tools!.map((t) => t.name), call: replies.find((x) => x.id === 2)!.result.content![0].text };
 }

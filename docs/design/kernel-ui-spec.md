@@ -1127,7 +1127,9 @@ renders only with content; an empty new project shows Empty "No issues yet" + "N
 **Welcome and first run**. Remove: marketing footer, grey bezel, the equal "I have a room code" button (hosted
 only, a text link "Have an invite code?"), "Sign out" when local. Restructure: chrome ground, texture, mark 32,
 heading 28/600 "Name your workspace", one 36 px input, primary lg "Create workspace" (0.45 when empty).
-`narrow`. Beat: `01-first-run-*`, `02-welcome-*`, `03-new-workspace-landing-*`.
+Under it, quiet links only: "Connect to a server" (desktop, Local home), "Import a workspace export" (where the core
+can take one) and, hosted only, "Have an invite code?". There is no "MCP connections" link: before a workspace exists
+there is nothing for a connection to reach, and Connections is in the avatar menu once one does. `narrow`. Beat: `01-first-run-*`, `02-welcome-*`, `03-new-workspace-landing-*`.
 
 **Terms gate**. Same frame. "Before you go on" 28/600, one text-2 line with inline links Terms of Service and
 Privacy Policy, primary lg "I agree" (min 160, not full width), "Sign out" text link. The mark sits on no

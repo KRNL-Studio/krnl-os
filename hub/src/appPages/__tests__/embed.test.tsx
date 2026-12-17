@@ -5,6 +5,7 @@ import { MemoryRouter } from 'react-router';
 import { getFunctionName } from 'convex/server';
 import { ConvexError } from 'convex/values';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { forgetMissing } from '../missing';
 import { WorkspaceContext, type WorkspaceData } from '@/shell/workspace';
 import { checkUiPageSpec } from '@/components/intelligent-ui';
 import { Button } from '@/components/ui/button';
@@ -77,6 +78,8 @@ const none = { pageId: '', blockId: '', widgetId: '', bindings: '{}' };
 let root: Root;
 let host: HTMLDivElement;
 beforeEach(() => {
+  // Each test is a backend of its own: what an earlier one lacked says nothing here.
+  forgetMissing();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal(
     'ResizeObserver',

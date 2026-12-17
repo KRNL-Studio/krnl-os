@@ -408,3 +408,27 @@ fn an_issues_activity_names_only_mentioned_members_of_its_workspace_the_reader_m
     assert_eq!(names(&gita), json!({ rohit.clone(): "Rohit" }));
     assert_eq!(names(&w.owner), json!({ rohit: "Rohit", olu: "Olu" }));
 }
+
+#[test]
+fn an_archived_project_refuses_new_issues_sub_issues_and_moves() {
+    let (w, project, _, _) = vale("archived-issues");
+    let other = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Launch" }));
+    let issue = json!({ "projectId": project, "title": "Book a venue" });
+    let parent = w.ok(&w.owner, "issues:create", issue.clone());
+    let incoming = w.ok(&w.owner, "issues:create", json!({ "projectId": other, "title": "Find a venue" }));
+    w.ok(&w.owner, "projects:update", json!({ "projectId": project, "status": "archived" }));
+    assert_eq!(
+        w.refused(&w.owner, "issueBulk:move", json!({ "projectId": project, "issueIds": [incoming["id"]] })),
+        "Vale is archived. Restore it to move issues into it."
+    );
+    let child = json!({ "projectId": project, "title": "Check dates", "parentId": parent["id"] });
+    for args in [issue.clone(), child] {
+        assert!(matches!(
+            w.call(&w.owner, "issues:create", args),
+            Err(krnl_core::AppError::App { code: "bad_request", message })
+                if message == "Vale is archived. Restore it to create issues in it."
+        ));
+    }
+    w.ok(&w.owner, "projects:update", json!({ "projectId": project, "status": "active" }));
+    assert_eq!(w.ok(&w.owner, "issues:create", issue)["key"], "VAL-2");
+}

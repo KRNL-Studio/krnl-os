@@ -3,7 +3,7 @@
 //! for a device key through `/api/pair`, the key is kept in a file only this account can read, and
 //! one krnld then runs agents for two homes at once.
 //!
-//! No real Claude Code or Codex is ever run. PATH holds only the system's tools and, where a test
+//! No real Claude Code or Codex is ever run. PATH holds only the test scripts and, where a test
 //! wants one, a stand-in `claude` that answers `auth status` and prints its prompt when run as an
 //! agent. HOME is the test's own folder, so nothing in the machine's `~/.atlas`, `~/.claude.json`
 //! or `~/.codex` is read.
@@ -164,7 +164,7 @@ impl Temp {
         self.0.join("krnld")
     }
 
-    /// An executable script in the test's own `bin`, which is first on krnld's PATH.
+    /// An executable script in the test's own `bin`, which is krnld's whole PATH.
     fn script(&self, name: &str, body: &str) -> PathBuf {
         let path = self.0.join("bin").join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -172,7 +172,7 @@ impl Temp {
         path
     }
 
-    /// krnld with this test's HOME and a PATH of its `bin` and the system's tools only.
+    /// krnld with this test's HOME and only its own `bin` on PATH.
     fn krnld(&self, args: &[&str]) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_krnld"));
         cmd.args(args).arg("--dir").arg(self.dir());
@@ -180,7 +180,7 @@ impl Temp {
             cmd.env_remove(name);
         }
         cmd.env("HOME", self.0.join("home"))
-            .env("PATH", format!("{}:/usr/bin:/bin", self.0.join("bin").display()))
+            .env("PATH", self.0.join("bin"))
             .env("ATLAS_RUNNER_IDLE_MS", "1500")
             .env("ATLAS_RUNNER_POLL_MS", "1500")
             .env("KRNLD_LOG", "krnld=info")
@@ -321,7 +321,7 @@ async fn pairing_again_keeps_the_folders_and_finds_a_signed_in_claude() {
     t.script(
         "claude",
         &format!(
-            "if [ \"$1\" = auth ] && [ \"$2\" = status ]; then echo '{{\"loggedIn\": true}}'; exit 0; fi\ntouch {}",
+            "if [ \"$1\" = auth ] && [ \"$2\" = status ]; then echo '{{\"loggedIn\": true}}'; exit 0; fi\n: > \"{}\"",
             mark.display()
         ),
     );

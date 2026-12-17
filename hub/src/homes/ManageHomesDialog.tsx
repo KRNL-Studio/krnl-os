@@ -14,7 +14,8 @@ import type { HomeEnv } from './connection';
 import { switchHome, useHomeList } from './context';
 import { homeLabel, HostBadge, StatusDot } from './HomeBadge';
 import type { HomeRegistry } from './registry';
-import { forgetHomeData, homeKeyPrefix } from './scope';
+import { forgetHomeData, homeKeyPrefix, markHomeRemoved } from './scope';
+import { removeLine } from './removeLine';
 import { forgetStagedExports } from '@/export/staging';
 import type { HomeStatus } from './status';
 import { AUTH_LABEL, isRemote, type WorkspaceHome } from './types';
@@ -55,14 +56,18 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
   };
 
   const remove = async (home: WorkspaceHome) => {
-    // The secret goes first: a home left in the list can be removed again, a token left in the keychain cannot be found.
-    if (home.authRef) await env.vault.forget(home);
-    if (registry.active().id === home.id) switchHome(registry, 'local');
-    registry.remove(home.id);
-    // What this device kept for it (unsent board changes, drafts, staged exports) goes too: no other home may
-    // send it, and none of it is shown again.
+    const undoMark = markHomeRemoved(home.id);
+    try {
+      // Keep the home in the list while a failed clean-up can still be retried.
+      await forgetStagedExports(homeKeyPrefix(home.id));
+      if (home.authRef) await env.vault.forget(home);
+      if (registry.active().id === home.id) switchHome(registry, 'local');
+      registry.remove(home.id);
+    } catch (error) {
+      undoMark();
+      throw error;
+    }
     forgetHomeData(home.id);
-    await forgetStagedExports(homeKeyPrefix(home.id));
   };
 
   return (
@@ -71,7 +76,7 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
         <DialogContent size="md">
           <DialogHeader>
             <DialogTitle>Homes</DialogTitle>
-            <DialogDescription>Removing a home forgets it here. Its server and data stay.</DialogDescription>
+            <DialogDescription>Removing a home forgets it here. Its server and workspaces stay.</DialogDescription>
           </DialogHeader>
           {/* Rows straight on the dialog, no card round them (spec 1.2): a hover fill, and the actions on hover. */}
           <ul className="-mx-2 my-2 grid" aria-label="Homes">
@@ -123,7 +128,8 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
                             <span className="font-mono">{home.endpointUrl}</span> · {AUTH_LABEL[home.authMode]}
                           </>
                         ) : (
-                          'This device'
+                          // Not a second name for it: what sets it apart from the homes below.
+                          'Works without a network'
                         )}
                       </div>
                     </>
@@ -163,7 +169,7 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
         open={!!removing}
         onOpenChange={(o) => !o && setRemoving(null)}
         title={removing ? `Remove ${removing.name}?` : 'Remove home?'}
-        description="This forgets its address and token on this device. The server and its workspaces stay, and you can add it again."
+        description={removing ? removeLine(removing) : undefined}
         confirmLabel="Remove"
         destructive
         onConfirm={() => (removing ? remove(removing) : undefined)}

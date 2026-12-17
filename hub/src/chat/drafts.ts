@@ -1,4 +1,4 @@
-import { homeScopedKey } from '@/homes/scope';
+import { homeScopedKey, saveHomeItem } from '@/homes/scope';
 import type { Mention } from './mentionText';
 
 /*
@@ -125,7 +125,7 @@ export function readChatDraft(key: string, now = Date.now(), storage = store()):
 export function writeChatDraft(key: string, draft: Omit<ChatDraft, 'savedAt'>, now = Date.now(), storage = store()) {
   try {
     if (!draft.text.trim() && !draft.unsent.length) storage?.removeItem(key);
-    else storage?.setItem(key, JSON.stringify({ ...draft, savedAt: now } satisfies ChatDraft));
+    else saveHomeItem(storage, key, JSON.stringify({ ...draft, savedAt: now } satisfies ChatDraft));
   } catch {
     // Full or blocked storage. An older draft left here would come back after a reload, even once it was sent, so it
     // goes (removing needs no room). The box still holds the text while the page is open.

@@ -41,8 +41,18 @@ const rpc = (calls: unknown[], headers: Record<string, string> = {}) =>
     }),
   );
 
+test('/api/config says a browser signs in to connect dev mode, as a server core does', async () => {
+  const res = await handle(new Request('https://atlas.test/api/config'));
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ devmodeHandoff: 'sign-in' });
+});
+
 test('/api/rpc limits each caller, before running anything, and other callers are unaffected', async () => {
   process.env.ATLAS_RPC_LIMIT = '5';
+  // The limit counts in one-minute windows of the wall clock (server/rpcLimit.ts). Pin Date, and only Date,
+  // to the middle of a minute, so the count cannot start again between the two requests.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.UTC(2026, 0, 1, 0, 0, 30));
   try {
     const from = (ip: string, n: number) =>
       handle(new Request('https://atlas.test/api/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ calls: Array.from({ length: n }, () => ({ kind: 'query', path: 'users:me', args: {} })) }) }), { remoteAddress: ip });
@@ -55,6 +65,7 @@ test('/api/rpc limits each caller, before running anything, and other callers ar
     // Someone else is counted on their own.
     expect((await from('198.51.100.9', 5)).status).toBe(200);
   } finally {
+    vi.useRealTimers();
     delete process.env.ATLAS_RPC_LIMIT;
   }
 });
