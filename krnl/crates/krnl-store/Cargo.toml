@@ -42,6 +42,7 @@ rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"]
 
 [dev-dependencies]
 ctor = { version = "1.0.13", default-features = false }
-rusqlite = { workspace = true, features = ["backup"] }
+rusqlite = { workspace = true, features = ["backup", "hooks"] }
+tracing-subscriber.workspace = true
 tempfile = "3"
 

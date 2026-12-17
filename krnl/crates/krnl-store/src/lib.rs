@@ -940,7 +940,7 @@ impl Store {
         }
         // Retry if the previous rollback failed.
         if !conn.is_autocommit() {
-            conn.execute_batch("rollback").ok();
+            conn.execute_batch("rollback")?;
         }
         conn.execute_batch("begin immediate")?;
         // Declared before `w`, so it drops after the undo callbacks and before the writer is released.
@@ -970,30 +970,26 @@ impl Store {
             Some(e) => Err(e),
             None => ran,
         };
-        match ran {
-            Ok(v) => {
-                let writes = w.writes.take();
-                // Only a WAL hook could fail after committing, and the store installs none.
-                conn.execute_batch("commit")?;
-                w.committed.set(true);
-                Ok((v, writes))
-            }
-            Err(e) => {
-                conn.execute_batch("rollback").ok();
-                Err(e)
-            }
-        }
+        let value = ran?;
+        let writes = w.writes.take();
+        // Only a WAL hook could fail after committing, and the store installs none.
+        conn.execute_batch("commit")?;
+        w.committed.set(true);
+        Ok((value, writes))
     }
 }
 
-/// A panic or failed commit can leave the transaction open. Release SQLite's write lock
+/// An error or panic can leave the transaction open. Release SQLite's write lock
 /// before a checkpoint or another connection needs it.
 struct RollbackOpenTransaction<'a>(&'a Connection);
 
 impl Drop for RollbackOpenTransaction<'_> {
     fn drop(&mut self) {
         if !self.0.is_autocommit() {
-            self.0.execute_batch("rollback").ok();
+            if let Err(error) = self.0.execute_batch("rollback") {
+                let sqlite_code = error.sqlite_error_code();
+                tracing::error!(?sqlite_code, "Could not roll back the write transaction");
+            }
         }
     }
 }
@@ -1623,6 +1619,71 @@ mod tests {
         assert_eq!(n, 0);
     }
 
+    // The insert succeeds. Only the commit checks the missing parent.
+    fn missing_parent(w: &Write) -> Result<()> {
+        w.conn().execute_batch(
+            "create table parent (id integer primary key);
+             create table child (id references parent(id) deferrable initially deferred);
+             insert into child values (1)",
+        )?;
+        Ok(())
+    }
+
+    fn on_rollback(store: &Store, check: impl Fn() -> rusqlite::hooks::Authorization + Send + 'static) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+        store
+            .writer
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Transaction { operation: TransactionOperation::Rollback } => check(),
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_failed_rollback_is_logged_without_replacing_the_commit_error() {
+        use std::io::{Read as _, Seek};
+
+        let (_dir, path) = temp_db("rollback-error");
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        on_rollback(&store, || rusqlite::hooks::Authorization::Deny);
+        let log = std::sync::Arc::new(tempfile::tempfile().unwrap());
+        let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false).with_writer(log.clone()).finish();
+        let error = tracing::subscriber::with_default(subscriber, || store.write(missing_parent)).unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY constraint failed"), "{error}");
+        let mut output = String::new();
+        let mut file = log.as_ref();
+        file.rewind().unwrap();
+        file.read_to_string(&mut output).unwrap();
+        assert!(output.contains("ERROR") && output.contains("roll back"), "{output}");
+    }
+
+    #[test]
+    fn a_callback_that_rolled_back_is_not_rolled_back_again() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let (_dir, path) = temp_db("manual-rollback");
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        on_rollback(&store, move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            rusqlite::hooks::Authorization::Allow
+        });
+        let result: Result<()> = store.write(|w| {
+            w.conn().execute_batch("rollback")?;
+            bail!("original error")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "original error");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn a_failed_commit_releases_the_writer_before_the_next_write() {
         let (_dir, path) = temp_db("failed-commit");
@@ -1634,15 +1695,7 @@ mod tests {
             .write(|w| {
                 let calls = undone.clone();
                 w.on_rollback(move || calls.set(calls.get() + 1));
-                // The insert succeeds. Only the commit checks the missing parent.
-                w.conn()
-                    .execute_batch(
-                        "create table parent (id integer primary key);
-                         create table child (id references parent(id) deferrable initially deferred);
-                         insert into child values (1)",
-                    )
-                    .unwrap();
-                Ok(())
+                missing_parent(w)
             })
             .unwrap_err();
         assert!(error.to_string().contains("FOREIGN KEY constraint failed"), "{error}");
