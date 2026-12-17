@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link } from 'react-router';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { past } from '@/lib/dates';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -85,7 +85,7 @@ export function RulesEditor({ workspaceId, projectId, label }: { workspaceId: Id
   if (rules === null) return <p className="text-sm text-muted-foreground">You cannot see these rules.</p>;
 
   const changed = rules.updatedAt
-    ? `Changed${rules.updatedBy ? ` by ${rules.updatedBy}` : ''} ${formatDistanceToNowStrict(rules.updatedAt, { addSuffix: true })}`
+    ? `Changed${rules.updatedBy ? ` by ${rules.updatedBy}` : ''} ${past(rules.updatedAt)}`
     : null;
 
   if (!rules.canEdit) {

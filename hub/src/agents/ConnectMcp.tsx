@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useAuth, type McpDecision, type McpHandoff } from '@/auth';
 import { Link, Navigate, useLocation, useParams } from 'react-router';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { shortAgo, stamp } from '@/lib/dates';
 import { ArrowLeft, BadgeCheck, ChevronDown, Copy, Plug, Plus, Unplug, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -601,8 +601,6 @@ function Choice({ value, label, hint }: { value: string; label: string; hint: st
   );
 }
 
-const when = (at: number) => formatDistanceToNowStrict(at, { addSuffix: true });
-
 /**
  * Connections (spec 7, Connect MCP and Connections): the MCP clients you have let in. Inside a workspace it is a page
  * of the shell at list width; reached at /connections it goes to your last workspace's, and with no workspace yet
@@ -819,7 +817,7 @@ export function McpConnections({
         <List aria-label="Connections" density="default" columns={['16px']} trailingColumns={['112px']}>
           {shown.map((c) => {
             const access = c.agent ? `As the agent ${c.agent}` : c.scope === 'write' ? 'Read and edit' : 'Read only';
-            const subject = `${c.name} in ${c.workspaceName}, connected ${new Date(c.createdAt).toLocaleString()}`;
+            const subject = `${c.name} in ${c.workspaceName}, connected ${stamp(c.createdAt)}`;
             return (
               <ListRow
                 key={c.id}
@@ -828,7 +826,7 @@ export function McpConnections({
                 lead={[<Plug key="i" className="size-4 text-faint-foreground" aria-hidden />]}
                 trailing={[
                   <span key="t" className="whitespace-nowrap">
-                    {when(c.createdAt)}
+                    {shortAgo(c.createdAt)}
                   </span>,
                 ]}
                 disabled={c.revoked}

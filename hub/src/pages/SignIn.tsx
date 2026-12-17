@@ -1,3 +1,4 @@
+import { duration } from '@/lib/dates';
 import { useEffect, useRef, useState } from 'react';
 import { Navigate, useParams, useSearchParams } from 'react-router';
 import { REGEXP_ONLY_DIGITS } from 'input-otp';
@@ -231,7 +232,7 @@ export function SignIn({ joining = false, again = false }: { joining?: boolean; 
               <ArrowLeft aria-hidden /> Different email
             </Button>
             <Button variant="ghost" size="sm" disabled={busy || wait > 0} onClick={() => void send(sentTo)}>
-              {wait > 0 ? `Send again in ${wait}s` : 'Send a new code'}
+              {wait > 0 ? `Send again in ${duration(wait, 's')}` : 'Send a new code'}
             </Button>
           </div>
         </>

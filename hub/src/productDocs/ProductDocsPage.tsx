@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAction, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
 import { useNavigate, useParams } from 'react-router';
-import { format, formatDistanceToNowStrict } from 'date-fns';
+import { dueDay, past, shortAgo, stamp } from '@/lib/dates';
 import { toast } from 'sonner';
 import { AlertTriangle, ArrowUpRight, FileCheck2, Link2Off, RotateCcw, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
@@ -249,7 +249,7 @@ function LinkedDocs({ projectId, linked }: { projectId: Id<'projects'>; linked: 
             {guard.word}
           </span>
         </Hint>
-        <span>{product?.indexedAt ? `Read ${formatDistanceToNowStrict(product.indexedAt, { addSuffix: true })}` : 'Not read yet'}</span>
+        <span>{product?.indexedAt ? `Read ${past(product.indexedAt)}` : 'Not read yet'}</span>
         {error && (
           <span role="status" className="inline-flex items-center gap-1">
             May be out of date
@@ -322,9 +322,9 @@ export function StaleRow({ record: r }: { record: StaleRecord }) {
       meta={r.issue?.key}
       trailing={[
         <span key="t">{tierLabel(r.tier)}</span>,
-        <Hint key="o" label={format(r.openedAt, 'PPpp')}>
+        <Hint key="o" label={stamp(r.openedAt)}>
           <time dateTime={new Date(r.openedAt).toISOString()} className="whitespace-nowrap">
-            {formatDistanceToNowStrict(r.openedAt, { addSuffix: true })}
+            {shortAgo(r.openedAt)}
           </time>
         </Hint>,
       ]}
@@ -364,7 +364,7 @@ function Due({ docs }: { docs: DueDoc[] }) {
                 <span key="t">{tierLabel(d.tier)}</span>,
                 <time key="d" dateTime={d.due} className={cn('whitespace-nowrap tabular-nums', late && 'text-foreground')}>
                   {late ? 'Overdue since ' : 'Due '}
-                  {format(dayOf(d.due), 'd MMM')}
+                  {dueDay(dayOf(d.due))}
                 </time>,
               ]}
               onOpen={href ? () => void window.open(href, '_blank', 'noopener,noreferrer') : undefined}

@@ -1,3 +1,4 @@
+import { duration } from '@/lib/dates';
 import { useQuery } from 'convex/react';
 import { ExternalLink } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -122,7 +123,7 @@ export function IssuePins({ issueId }: { issueId: Id<'issues'> }) {
                   <ul className="mt-2 space-y-0.5 font-mono text-xs">
                     {network.map((r, i) => (
                       <li key={i} className={r.status >= 400 || r.status === 0 ? 'text-danger-fg' : undefined}>
-                        {r.method} {r.url} → {r.status || 'failed'} · {Math.round(r.ms)} ms
+                        {r.method} {r.url} → {r.status || 'failed'} · {duration(r.ms, 'ms')}
                       </li>
                     ))}
                   </ul>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { ago, past } from '@/lib/dates';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -55,7 +55,7 @@ function keyEndingText(endsAt: number | undefined) {
 
 function lastSync(c: ConnectorState) {
   if (!c.lastSuccessAt) return 'Not synced yet';
-  return `Synced ${formatDistanceToNowStrict(new Date(c.lastSuccessAt), { addSuffix: true })}`;
+  return `Synced ${past(Date.parse(c.lastSuccessAt))}`;
 }
 
 function StatusBadge({ c, running }: { c: ConnectorState; running: boolean }) {
@@ -169,7 +169,7 @@ function SidecarLine({ status }: { status: ConnectorsStatus }) {
     const why = s.lastError ?? `The connectors process ${s.lastExit}.`;
     return (
       <p className="mb-4 text-base" role="status">
-        Connectors stopped: {why} They start again {formatDistanceToNowStrict(new Date(s.retryAt), { addSuffix: true })}
+        Connectors stopped: {why} They start again {ago(s.retryAt)}
         .
       </p>
     );

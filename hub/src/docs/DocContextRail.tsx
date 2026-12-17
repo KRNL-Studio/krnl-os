@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useQuery } from 'convex/react';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { Ago } from '@/lib/Ago';
 import { X } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
@@ -238,7 +238,7 @@ function ActivityList({ docId, createdAt }: { docId: Id<'docs'>; createdAt: numb
           </p>
           {revision.reason && <p className="text-xs break-words text-muted-foreground">{revision.reason}</p>}
           <time className="text-xs text-muted-foreground" dateTime={new Date(revision.createdAt).toISOString()}>
-            {formatDistanceToNowStrict(revision.createdAt, { addSuffix: true })}
+            <Ago at={revision.createdAt} />
           </time>
         </li>
       ))}
@@ -246,7 +246,7 @@ function ActivityList({ docId, createdAt }: { docId: Id<'docs'>; createdAt: numb
         <span aria-hidden className="absolute top-1.5 -left-4 size-2.5 rounded-full bg-faint-foreground" />
         <p className="text-sm text-muted-foreground">Page created</p>
         <time className="text-xs text-muted-foreground" dateTime={new Date(createdAt).toISOString()}>
-          {formatDistanceToNowStrict(createdAt, { addSuffix: true })}
+          <Ago at={createdAt} />
         </time>
       </li>
     </ol>

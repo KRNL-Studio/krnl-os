@@ -5,7 +5,7 @@ import { useAuth } from '@/auth';
 import { Button } from '@/components/ui/button';
 import { AuthFrame, AuthHeading, authLinkClass } from '@/shell/AuthFrame';
 import { errorText } from '@/lib/errors';
-import { deletionDay } from '../../shared/deletion';
+import { deletionDay } from '@/lib/dates';
 import { useDeletionGrace } from '../lib/useDeletionGrace';
 
 /** What an account waiting to be deleted sees on signing in: when it goes, and the way back (KOB-17). */

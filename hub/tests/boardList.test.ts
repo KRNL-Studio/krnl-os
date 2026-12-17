@@ -75,7 +75,7 @@ describe("a board card's facts", () => {
   const now = Date.UTC(2026, 11, 5, 12);
   it('counts the cards and says how long ago in one short line', () => {
     expect(boardFacts(6, now - 2 * 3_600_000, now)).toBe('6 cards · 2h');
-    expect(boardFacts(1, now - 30_000, now)).toBe('1 card · now');
+    expect(boardFacts(1, now - 30_000, now)).toBe('1 card · just now');
     expect(boardFacts(0, now - 5 * 60_000, now)).toBe('0 cards · 5m');
   });
 });

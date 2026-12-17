@@ -1,3 +1,4 @@
+import { duration } from '@/lib/dates';
 import { ArrowRight, Check } from 'lucide-react';
 import { legalShown } from '@/lib/legal';
 import { cn } from '@/lib/utils';
@@ -37,7 +38,7 @@ export function Pricing() {
         <Reveal className="mx-auto max-w-3xl text-center">
           <p className="l-kicker">simple pricing</p>
           <h2 id="pricing-title" className="l-h2 mt-2 text-[clamp(2.4rem,6vw,4.4rem)] text-balance">
-            Try it free for <span className="l-serif">{TRIAL_DAYS} days</span>
+            Try it free for <span className="l-serif">{duration(TRIAL_DAYS, 'day')}</span>
           </h2>
           <p className="l-sub mx-auto mt-4 max-w-xl text-[16px] text-balance sm:mt-5 sm:text-[18px]">
             You need a card to start. One trial per person and per team.

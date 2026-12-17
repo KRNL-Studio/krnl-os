@@ -15,7 +15,7 @@ import {
   Settings2,
   Trash2,
 } from 'lucide-react';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { Ago } from '@/lib/Ago';
 import { toast } from 'sonner';
 import '@blocknote/shadcn/style.css';
 import './blocknote.css';
@@ -23,7 +23,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { DocumentDetails } from '@/knowledge/DocumentDetails';
 import { downloadFile } from '@/knowledge/templates';
-import { fullTime } from '@/knowledge/time';
+import { stamp } from '@/lib/dates';
 import { documentUrl, markdownHeading } from '@/knowledge/document';
 
 import { Button } from '@/components/ui/button';
@@ -447,9 +447,9 @@ function DocumentPage() {
         actions={
           <>
             {/* Last edited, short, in text-3; who and when exactly are in the Hint (spec 7, Doc page). */}
-            <Hint label={`${editorName ? `Edited by ${editorName}, ` : ''}${fullTime(doc.updatedAt)}`}>
+            <Hint label={`${editorName ? `Edited by ${editorName}, ` : ''}${stamp(doc.updatedAt)}`}>
               <span className="hidden min-w-0 truncate text-xs text-subtle-foreground tabular-nums md:inline">
-                Edited {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
+                Edited <Ago at={doc.updatedAt} />
               </span>
             </Hint>
             {requestable && (

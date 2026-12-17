@@ -6,7 +6,7 @@
    (avatar, name, time, body), threads parted by a hairline, no cards and no explanations. */
 import { useMemo, useState } from 'react';
 import { useMutation } from 'convex/react';
-import { format } from 'date-fns';
+import { stamp } from '@/lib/dates';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { FunctionReturnType } from 'convex/server';
@@ -179,7 +179,7 @@ function ThreadView({
               <p className="flex items-baseline gap-2 text-sm font-medium">
                 <span className="truncate">{c.author}</span>
                 <span className="shrink-0 text-xs font-normal text-subtle-foreground tabular-nums">
-                  {format(new Date(c.at), 'd MMM, HH:mm')}
+                  {stamp(c.at)}
                 </span>
               </p>
               <Markdown body={c.body} names={names} className="text-sm leading-5 break-words" />

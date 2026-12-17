@@ -5,7 +5,7 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
 import { errorText } from '@/lib/errors';
-import { deletionDay } from '../../shared/deletion';
+import { deletionDay } from '@/lib/dates';
 import { useWorkspace } from './workspace';
 import { useDeletionGrace } from '../lib/useDeletionGrace';
 
