@@ -2292,3 +2292,16 @@ fn stored_wide_table(name: &str, table: krnl_docs::pm::model::Node, colspan: u64
     assert!(restored["documentId"].is_string());
     assert_eq!(docs(&f), before + 1);
 }
+
+#[test]
+fn doc_write_counts_the_final_newline_in_the_markdown_limit() {
+    let f = Fx::new("doc-write-limit");
+    let text = "a".repeat(900_000);
+    assert_eq!(f.create("At the limit", &text)["created"], true);
+    refusal(
+        f.call("doc_write", json!({"title": "Over", "project": f.project, "markdown": format!("{text}\n")})),
+        400,
+        "bad_request",
+        "Invalid markdown",
+    );
+}

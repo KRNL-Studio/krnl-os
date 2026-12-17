@@ -1345,11 +1345,11 @@ test('search snippets keep opening words and drop only a complete title heading'
   ]);
 });
 
-test('the import limit excludes one final Markdown newline', async () => {
+test('the import limit counts the final Markdown newline', async () => {
   const { importDoc } = await world();
   const text = 'a'.repeat(900_000);
-  await expect(importDoc('limit', { markdown: text + '\n' })).resolves.toMatchObject({ changed: true });
-  await expect(importDoc('over', { markdown: text + '\n\n' })).rejects.toThrow('900,000');
+  await expect(importDoc('limit', { markdown: text.slice(1) + '\n' })).resolves.toMatchObject({ changed: true });
+  await expect(importDoc('over', { markdown: text + '\n' })).rejects.toThrow('900,000');
 });
 
 test('search quotes the matching tag only when the body has no match', async () => {

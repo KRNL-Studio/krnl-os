@@ -717,3 +717,12 @@ test('an agent can write code inside bold, and a block that cannot be stored is 
     error: { code: 'bad_request', message: 'Invalid document block content in block 2 (paragraph): "needs `reopen`"' },
   });
 });
+
+test('doc_write counts the final newline in the Markdown limit', async () => {
+  const { call, create } = await world();
+  const markdown = 'a'.repeat(900_000);
+  expect(await create('At the limit', { markdown })).toMatchObject({ created: true });
+  const over = await call('doc_write', { title: 'Over', project: 'Knowledge', markdown: markdown + '\n' });
+  expect(over.status).toBe(400);
+  expect(over.error?.message).toBe('Invalid markdown');
+});

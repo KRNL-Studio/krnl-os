@@ -31,6 +31,8 @@
  * The escaping follows the stored form's (convex/lib/blocknote.ts), which this module cannot import from the client.
  */
 
+import { MAX_DOCUMENT_LENGTH } from '../../shared/markdownLength';
+
 type Inline = {
   type: string;
   text?: string;
@@ -702,5 +704,7 @@ export async function readableMarkdown(blocks: ExportBlock[], options: MarkdownO
   // A page that opens with a rule, a "Key: value" line and a rule would read back as front matter.
   if (lines[0] === '---') lines[0] = '***';
   const markdown = lines.join('\n');
-  return { markdown: markdown ? `${markdown}\n` : '', losses: ctx.losses };
+  // Do not turn a page at the import limit into a file one character over it.
+  const newline = markdown.length > 0 && markdown.length < MAX_DOCUMENT_LENGTH;
+  return { markdown: newline ? `${markdown}\n` : markdown, losses: ctx.losses };
 }
