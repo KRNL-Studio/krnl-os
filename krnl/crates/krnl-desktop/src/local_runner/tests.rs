@@ -1,5 +1,6 @@
 //! The app's side of running krnld, against a stand-in krnld: a shell script that answers `homes`,
-//! `pair`, `rehome`, `unpair`, `service` and `serve` as krnld does, from files in the test's
+//! `pair` (with the code as an argument or, given `-`, on stdin), `rehome`, `unpair`, `service` and
+//! `serve` as krnld does, from files in the test's
 //! folder. The real krnld's pairing and runner are tested in krnld (tests/pair.rs).
 
 use std::os::unix::fs::PermissionsExt;
@@ -30,7 +31,10 @@ case "$1" in
     done
     printf ']' ;;
   pair)
-    [ "$3" = GOODCODE ] || {{ echo "krnld: $2 did not pair this machine: That code is used or expired" >&2; exit 1; }}
+    echo "$@" > "$D/pair-argv"
+    code="$3"
+    [ "$code" = - ] && read -r code
+    [ "$code" = GOODCODE ] || {{ echo "krnld: $2 did not pair this machine: That code is used or expired" >&2; exit 1; }}
     echo "pair $2" >> "$D/calls"
     echo "$2" > "$D/homes-of/$(name "$2")" ;;
   rehome)
@@ -134,6 +138,20 @@ fn it_pairs_with_this_core_then_runs_and_stops_krnld() {
     let pid = pid_of(&r).unwrap();
     r.stop_child();
     assert!(!alive(pid), "krnld outlived the app");
+}
+
+#[test]
+fn the_pairing_code_goes_to_krnld_on_stdin_never_in_its_command_line() {
+    let dir = Scratch::new("runner-code");
+    let r = runner(dir.path());
+    let e = r.start(Some("BADCODE"), false, Some("ws1")).unwrap_err();
+    assert!(e.ends_with("That code is used or expired"), "{e}");
+    r.start(Some(" GOODCODE "), false, Some("ws1")).unwrap();
+    let argv = std::fs::read_to_string(dir.path().join("pair-argv")).unwrap();
+    assert!(argv.starts_with(&format!("pair {ORIGIN} - --dir ")), "{argv}");
+    assert!(!argv.contains("GOODCODE"), "the code was in krnld's command line: {argv}");
+    assert_eq!(calls(dir.path()), [format!("pair {ORIGIN}")]);
+    r.stop().unwrap();
 }
 
 #[test]

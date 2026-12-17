@@ -4,7 +4,8 @@
 //! - krnld ships inside the app, beside its executable (a Tauri sidecar: `tauri.krnld.conf.json`,
 //!   which the release build adds). A build without it says so, and the UI offers the device kit.
 //! - Starting asks the core for a pairing code (the UI does, through `keys:startPairing`) and runs
-//!   `krnld pair <this core> <code>`, so the key comes the way every device's key comes, through
+//!   `krnld pair <this core> -` with the code on its stdin, never in its command line, where other
+//!   accounts could read it. So the key comes the way every device's key comes, through
 //!   `/api/pair`, and is kept by krnld in a file only this account can read. Its folder is
 //!   `krnld/` beside the database, so a launch on another database (a smoke test's) has its own.
 //! - Then either the app runs `krnld serve --runner --home <this core>` as its own child, restarts
@@ -202,13 +203,28 @@ impl LocalRunner {
 
     /// `krnld <args> --dir <dir>`, its output, or what it said when it failed.
     fn krnld(&self, args: &[&str]) -> Result<String, String> {
+        self.krnld_fed(args, None)
+    }
+
+    /// `krnld`, given `input` on stdin: a secret goes there, never into its command line, where other
+    /// accounts on this computer can read it (`ps`, `/proc/<pid>/cmdline`).
+    fn krnld_fed(&self, args: &[&str], input: Option<&str>) -> Result<String, String> {
         let krnld = self.krnld.as_ref().ok_or(NO_KRNLD)?;
-        let out = Command::new(krnld)
+        let mut child = Command::new(krnld)
             .args(args)
             .args(dir_args(&self.dir))
-            .stdin(Stdio::null())
-            .output()
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("Could not run krnld: {e}"))?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            use std::io::Write;
+            // A line is far smaller than a pipe holds, so this never waits on krnld reading it. One that
+            // stopped without reading says why below.
+            let _ = stdin.write_all(format!("{input}\n").as_bytes());
+        }
+        let out = child.wait_with_output().map_err(|e| format!("Could not run krnld: {e}"))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
@@ -328,7 +344,7 @@ impl LocalRunner {
         }
         if paired.is_none() {
             let code = code.filter(|c| !c.trim().is_empty()).ok_or("Pairing needs a code from this KRNL OS.")?;
-            self.krnld(&["pair", self.origin(), code])?;
+            self.krnld_fed(&["pair", self.origin(), "-"], Some(code.trim()))?;
             choice.workspace_id = workspace_id.map(String::from);
         }
         choice.origin = Some(self.origin().to_owned());
