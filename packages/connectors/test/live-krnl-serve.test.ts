@@ -10,8 +10,8 @@
 //
 //   KRNL_SERVE_BIN=/path/to/target/debug/krnl-serve npx vitest run test/live-krnl-serve.test.ts
 //
-// The cases are written against krnl-serve's target contract: burn-tracker@v4 (three databases,
-// every connector column, stable ids; installed over v1, v2 or v3 in place), `dedupe_key` per caller and
+// The cases are written against krnl-serve's target contract: burn-tracker@v5 (three databases,
+// every connector column, stable ids; installed over v1 to v4 in place), `dedupe_key` per caller and
 // channel, and `expect` by property id that refuses a property it cannot resolve. Cases marked
 // "[target]" need the krnl-serve that ships it. KRNL_LIVE_TEMPLATE names another template slug to
 // install (a krnl-serve from before burn-tracker@v2, whose v1 has the three databases).
@@ -126,6 +126,18 @@ function contractCases(fresh: () => Promise<Backend & { close(): Promise<void> }
     expect((await install()).installed).toBe(false);
     await expect(client.call('template_install', { template: TEMPLATE, project: 'Nowhere' })).rejects.toMatchObject({ code: 'not_found', status: 404 });
     await expect(client.call('template_install', { template: 'burn-tracker@v0', project: 'Finance' })).rejects.toMatchObject({ code: 'not_found', status: 404 });
+  });
+
+  it('[target] the sidecar upgrades v4 to v5 and binds the same databases after a picker install', async () => {
+    const v4 = await client.call<Installed>('template_install', { template: 'burn-tracker@v4', project: 'Finance' });
+    const bindings = await resolveBindings(client, { project: 'Finance' });
+    for (const [target, ref] of Object.entries(TEMPLATE_REFS)) {
+      expect(bindings[target]).toBe(v4.databases.find((d) => d.ref === ref)!.id);
+    }
+    const picker = await client.call<Installed>('template_install', { template: 'burn-tracker@v5', project: 'Finance' });
+    expect(picker.installed).toBe(false);
+    expect(await resolveBindings(client, { project: 'Finance' })).toEqual(bindings);
+    await expect(client.call('template_install', { template: 'burn-tracker@v4', project: 'Finance' })).rejects.toMatchObject({ code: 'conflict' });
   });
 
   it('[target] burn-tracker@v2 over a burn-tracker@v1 workspace upgrades it in place (ids kept), and the sinks bind and write by those ids', async () => {

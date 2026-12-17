@@ -9,7 +9,7 @@
 // - by default, a burn tracker already squared with the connectors (three databases whose title
 //   is "Name", text day columns, a #burn-alerts channel), so most tests read back what was written;
 // - `fresh: true`, a workspace with nothing installed and no #burn-alerts channel. `template_install`
-//   then makes what krnl-serve's built-in templates make: burn-tracker@v4, v3 and v2 read from the
+//   then makes what krnl-serve's built-in templates make: burn-tracker@v2 to v5 read from the
 //   templates krnl-serve itself ships (Expenses, Fixed Subscriptions and Metered Infra with typed
 //   columns), burn-tracker@v1 as it first shipped (Expenses "Item" and Subscriptions "Service"
 //   only), and a later version over an earlier one in place (ids and a person's names kept).
@@ -125,10 +125,11 @@ function load(file: string): TemplateDb[] {
   if (!t.databases.some((d) => d.ref === 'db_burn_metered')) throw new Error(`mock-krnl: ${file} is not the three-database burn tracker`);
   return t.databases.map((d) => ({ ref: d.ref, id: TEMPLATE_IDS[d.ref] ?? d.ref, name: d.name, properties: d.properties.map((x) => ({ id: x.id, name: x.name, type: x.type, ...(x.settings ? { settings: x.settings } : {}) })) }));
 }
-/** burn-tracker@v2 as shipped, v3 (the same databases, with the gauge that shows a breach in red) and v4 (no invented cash). */
+/** v2 to v5 share the same database layout. */
 const BURN_TRACKER_V2 = load('burn_tracker_v2.json');
 const BURN_TRACKER_V3 = load('burn_tracker_v3.json');
 const BURN_TRACKER_V4 = load('burn_tracker_v4.json');
+const BURN_TRACKER_V5 = load('burn_tracker_v5.json');
 /** burn-tracker@v1 as it first shipped (and is restored): Expenses ("Item") and Subscriptions ("Service") only. */
 const BURN_TRACKER_V1: TemplateDb[] = [
   {
@@ -149,6 +150,7 @@ const TEMPLATES: Record<string, TemplateDb[]> = {
   'burn-tracker@v2': BURN_TRACKER_V2,
   'burn-tracker@v3': BURN_TRACKER_V3,
   'burn-tracker@v4': BURN_TRACKER_V4,
+  'burn-tracker@v5': BURN_TRACKER_V5,
 };
 
 const slug = (name: string) => `prop_${name.toLowerCase().replace(/\W+/g, '_')}`;
@@ -216,16 +218,14 @@ function sameCell(a: unknown, b: unknown): boolean {
 
 /**
  * `fresh`: a workspace with nothing installed yet, as krnl-serve makes one (else the squared-up
- * burn tracker, already installed as burn-tracker@v4).
+ * burn tracker, already installed as burn-tracker@v5).
  */
 export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boolean } = {}): Promise<MockKrnl> {
   const workspaceKey = opts.workspaceKey ?? 'wk_test_workspace_key_0001';
   const fresh = opts.fresh === true;
   let seq = 0;
-  /** Template slug → installed. */
-  const installed = new Set<string>(fresh ? [] : ['burn-tracker@v1', 'burn-tracker@v2', 'burn-tracker@v3', 'burn-tracker@v4']);
   /** Where the burn tracker's install (its page) is, and the template its record names now. */
-  let install: { project?: string; template: string } | null = fresh ? null : { project: 'Finance', template: 'burn-tracker@v4' };
+  let install: { project?: string; template: string } | null = fresh ? null : { project: 'Finance', template: 'burn-tracker@v5' };
   const databases = fresh ? new Map<string, MockDatabase>() : squaredDatabases();
   const projects = new Set<string>(['Finance']);
   const channels = new Set<string>(fresh ? ['/#general', 'Finance/#general'] : ['/#general', 'Finance/#general', 'Finance/#burn-alerts']);
@@ -328,7 +328,10 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
         const template = TEMPLATES[slug];
         if (!template) return fail(404, 'not_found', `No template ${slug}. Built in: ${Object.keys(TEMPLATES).join(', ')}`);
         if (!projectOk(a)) return fail(404, 'not_found', `No project "${String(a.project)}". The projects tool lists them.`);
-        const was = installed.has(slug);
+        const was = install?.template === slug;
+        if (install && Number(slug.split('@v')[1]) < Number(install.template.split('@v')[1])) {
+          return fail(409, 'conflict', 'A newer version of the burn tracker is already installed.');
+        }
         // krnl-serve's replay: an install one of whose databases was deleted is no longer whole.
         if (was && template.some((d) => !live().some(([, x]) => x.ref === d.ref))) {
           return fail(409, 'conflict', `The install of ${slug} at burn-tracker is no longer whole: something it made was removed or moved out of reach. Give this install a slug of its own to install it again.`);
@@ -381,7 +384,6 @@ export async function startMockKrnl(opts: { workspaceKey?: string; fresh?: boole
             });
           }
           for (const plan of plans) plan();
-          installed.add(slug);
           install = { project: (a.project as string | undefined) ?? install?.project, template: slug };
         }
         return ok({ installed: !was, template: slug, source: 'builtin', pages: [], databases: surviving(template), widgets: [] });

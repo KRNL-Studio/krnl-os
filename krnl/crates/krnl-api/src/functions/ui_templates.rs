@@ -28,10 +28,9 @@
 //!
 //! The burn tracker patches the stored spec. It keeps edits and asks before using an old sample balance.
 //!
-//! Built in: `burn-tracker@v1` (ui_templates/burn_tracker_v1.json, as first shipped), `burn-tracker@v2`
-//! (ui_templates/burn_tracker_v2.json, as shipped), `burn-tracker@v3` (ui_templates/burn_tracker_v3.json, as
-//! shipped) and `burn-tracker@v4` (ui_templates/burn_tracker_v4.json, hub/src/components/intelligent-ui/templates/
-//! burnTracker.ts as JSON; the tests check its markup is still the hub's). `burn-tracker` alone is the latest.
+//! The core keeps `burn-tracker@v1` to `burn-tracker@v4` as shipped so their digests stay the same.
+//! `burn-tracker` alone installs `burn-tracker@v5` (ui_templates/burn_tracker_v5.json). Tests check
+//! its gauge against hub/src/components/intelligent-ui/templates/burnTracker.ts.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -66,8 +65,10 @@ const BURN_TRACKER_V2: &str = include_str!("ui_templates/burn_tracker_v2.json");
 const BURN_TRACKER_V3: &str = include_str!("ui_templates/burn_tracker_v3.json");
 // v4: v3 with no invented cash in the bank (v3 bound everyone's to 4200000) and a description that quotes no cap.
 // v3 is byte for byte as shipped. Over a v1, v2 or v3 install it upgrades that install in place (`upgrade`), and a
-// page whose cash a person set keeps it (`keep_set_values`).
+// page whose cash a person set keeps it (`patch_tracker`).
 const BURN_TRACKER_V4: &str = include_str!("ui_templates/burn_tracker_v4.json");
+// v5 fixes Log expense in the gauge. The databases, page and widget manifest are unchanged.
+const BURN_TRACKER_V5: &str = include_str!("ui_templates/burn_tracker_v5.json");
 pub(crate) const MAX_DATABASES: usize = 16;
 pub(crate) const MAX_WIDGETS: usize = 16;
 pub(crate) const MAX_PAGES: usize = 8;
@@ -86,14 +87,16 @@ pub(crate) fn built_in(name: &str) -> Option<Value> {
         "burn-tracker@v1" => Some(serde_json::from_str(BURN_TRACKER_V1).expect("the built-in template")),
         "burn-tracker@v2" => Some(serde_json::from_str(BURN_TRACKER_V2).expect("the built-in template")),
         "burn-tracker@v3" => Some(serde_json::from_str(BURN_TRACKER_V3).expect("the built-in template")),
-        "burn-tracker@v4" | "burn-tracker" => {
-            Some(serde_json::from_str(BURN_TRACKER_V4).expect("the built-in template"))
+        "burn-tracker@v4" => Some(serde_json::from_str(BURN_TRACKER_V4).expect("the built-in template")),
+        "burn-tracker@v5" | "burn-tracker" => {
+            Some(serde_json::from_str(BURN_TRACKER_V5).expect("the built-in template"))
         }
         _ => None,
     }
 }
 
-pub(crate) const BUILT_IN: &[&str] = &["burn-tracker@v1", "burn-tracker@v2", "burn-tracker@v3", "burn-tracker@v4"];
+pub(crate) const BUILT_IN: &[&str] =
+    &["burn-tracker@v1", "burn-tracker@v2", "burn-tracker@v3", "burn-tracker@v4", "burn-tracker@v5"];
 
 /// Whether a key is a built-in template's, at any version: no custom bundle may use one.
 fn reserved(key: &str) -> bool {
@@ -2045,7 +2048,10 @@ fn patch_tracker(mut spec: Value, shipped: &Value, next: &Value, from: &str, to:
         &mut matches,
     );
     let [block] = matches.as_mut_slice() else { return Err(unmapped_tracker()) };
-    if to == "burn-tracker@v4" {
+    // Only v1 to v3 supplied a sample balance. Keep any confirmations already made on v4.
+    if matches!(from, "burn-tracker@v1" | "burn-tracker@v2" | "burn-tracker@v3")
+        && matches!(to, "burn-tracker@v4" | "burn-tracker@v5")
+    {
         let cash = &mut block["bindings"]["cashInBank"];
         if cash["kind"] != "value" || !(cash["value"].is_number() || cash["value"].is_null()) {
             return Err(unmapped_tracker());
@@ -2108,7 +2114,11 @@ fn refresh_markup(
         return Ok(());
     };
     let current = row.get("htmlBundle").unwrap_or(&Value::Null);
-    if current != shipped || current == next {
+    // #658 also shipped a second gauge under v4. Match its exact bytes so edits still survive.
+    const V4_LOG_EXPENSE_SHA256: &str = "4076ddaa99e3c2ad9dd0cb9ee6944558ff6bf84bd5c4b41d24412b7d5c967033";
+    let other_v4 = earlier.is_some_and(|b| b["key"] == "burn-tracker" && b["version"] == 4)
+        && current.as_str().is_some_and(|html| hex::encode(Sha256::digest(html)) == V4_LOG_EXPENSE_SHA256);
+    if current == next || (current != shipped && !other_v4) {
         return Ok(());
     }
     let text = |k: &str| row.get(k).and_then(Value::as_str).map(str::to_owned);
