@@ -336,4 +336,7 @@ test('the gauge distinguishes zero cash and zero runway from missing data', () =
     databaseId: 'db_exp',
     values: { item: 'Coffee', amount: 1250 },
   });
+  // The date goes as a date value, which is what both backends accept. A bare string is refused.
+  const { day } = (requested[0] as { values: { day: unknown } }).values;
+  expect(day).toEqual({ start: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) });
 });
