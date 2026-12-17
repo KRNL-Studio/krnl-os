@@ -10,7 +10,23 @@ export default defineConfig(({ mode, command }) => {
   // `npm run dev` serves /api too: give it the server's settings from .env.local.
   if (command === 'serve') Object.assign(process.env, loadEnv(mode, process.cwd(), ''));
   return {
-    plugins: [react(), tailwindcss(), atlasApi(), devmodeScripts(), canvasVersions(), agentKitManifest()],
+    plugins: [
+      react(), tailwindcss(), atlasApi(), devmodeScripts(), canvasVersions(), agentKitManifest(),
+      {
+        name: 'retry-failed-stylesheets',
+        apply: 'build',
+        transform(code, id) {
+          if (id !== '\0vite/preload-helper.js') return;
+          // Vite remembers both the URL and the link after a CSS error. Forget both so the next
+          // import, including a different page sharing this stylesheet, makes its own request.
+          const retry = code
+            .replace(/seen\[href\] = void 0;\s*throw err;/, 'delete seen[href]; throw err;')
+            .replace('if (e.type === "error") rej(', 'if (e.type === "error") link.remove(), rej(');
+          if (!retry.includes('delete seen[href]') || !retry.includes('link.remove()')) this.error('Check the Vite stylesheet retry');
+          return retry;
+        },
+      },
+    ],
     resolve: {
       alias: [
         { find: '@', replacement: path.resolve(import.meta.dirname, './src') },

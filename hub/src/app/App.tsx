@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from 'react';
+import { Suspense, useEffect, useState, useSyncExternalStore } from 'react';
+import { lazyPage as lazy, Shell, Inbox, ProjectPage, Settings, WorkspaceChat, MyIssues, AgentsPage, DatabasePage, BoardRoute, DocPage, AppPageRoute } from '@/lib/lazyPages';
 import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
 import { profileHint } from '@/homes/localOnly';
 import { LocalHomeOnly } from '@/homes/LocalHomeOnly';
@@ -28,22 +29,11 @@ const LegalPage = lazy(() => import('@/pages/Legal').then((m) => ({ default: m.L
 const NotPublished = lazy(() => import('@/pages/NotPublished').then((m) => ({ default: m.NotPublished })));
 const TermsGate = lazy(() => import('@/pages/TermsGate').then((m) => ({ default: m.TermsGate })));
 const Join = lazy(() => import('@/pages/Join').then((m) => ({ default: m.Join })));
-const Shell = lazy(() => import('@/shell/Shell').then((m) => ({ default: m.Shell })));
-const Inbox = lazy(() => import('@/inbox/Inbox').then((m) => ({ default: m.Inbox })));
-const ProjectPage = lazy(() => import('@/pages/Project').then((m) => ({ default: m.ProjectPage })));
-const Settings = lazy(() => import('@/pages/Settings').then((m) => ({ default: m.Settings })));
-const WorkspaceChat = lazy(() => import('@/chat/ChatPage').then((m) => ({ default: m.WorkspaceChat })));
-const MyIssues = lazy(() => import('@/issues/MyIssues').then((m) => ({ default: m.MyIssues })));
 const HistoryPage = lazy(() => import('@/history/HistoryPage').then((m) => ({ default: m.HistoryPage })));
 const HistoryMap = lazy(() => import('@/history/MapPage').then((m) => ({ default: m.MapPage })));
-const AgentsPage = lazy(() => import('@/agents/AgentsPage').then((m) => ({ default: m.AgentsPage })));
 const RowPage = lazy(() => import('@/databases/RowPage').then((m) => ({ default: m.RowPage })));
-const DatabasePage = lazy(() => import('@/databases/DatabasePage').then((m) => ({ default: m.DatabasePage })));
 const DocsPage = lazy(() => import('@/docs/DocsPage').then((m) => ({ default: m.DocsPage })));
 const BoardsPage = lazy(() => import('@/boards/BoardsPage').then((m) => ({ default: m.BoardsPage })));
-const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ default: m.BoardRoute })));
-const DocPage = lazy(() => import('@/docs/DocPage').then((m) => ({ default: m.DocPage })));
-const AppPageRoute = lazy(() => import('@/appPages/AppPageRoute').then((m) => ({ default: m.AppPageRoute })));
 const ConnectMcp = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.ConnectMcp })));
 const McpConnectionsPage = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.McpConnectionsPage })));
 const McpSignIn = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.McpSignIn })));
@@ -78,7 +68,7 @@ const legalRoutes = legalShown
 
 /** Start the shell and the page this URL opens while the user row is ensured. */
 function warmRoutes() {
-  void import('@/shell/Shell');
+  Shell.prefetch();
   prefetchRoute(window.location.pathname);
 }
 // A returning browser will sign in: load that code while WorkOS refreshes the session

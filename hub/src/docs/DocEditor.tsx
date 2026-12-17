@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { BlockNoteRender } from '@/lib/lazyPages';
 import { BlockNoteEditor, createExtension, docToBlocks } from '@blocknote/core';
 import type { Transaction } from '@tiptap/pm/state';
 import { useConvex, useMutation, useQuery } from 'convex/react';
@@ -31,8 +32,6 @@ import {
   submitNativeDraft,
   type NativeSnapshot,
 } from './nativeSync';
-
-const BlockNoteRender = lazy(() => import('./BlockNoteRender').then((m) => ({ default: m.BlockNoteRender })));
 
 /** What the page chrome can ask of the editor. */
 export type DocEditorHandle = {

@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react';
 import { cn } from '@/lib/utils';
 import { hueOf } from '@/lib/identity';
+import { initialsOf } from './initials';
 
 /** The four avatar sizes (docs/design/kernel-ui-spec.md 3.16). */
 export const AVATAR_PX = { xs: 16, sm: 20, md: 24, lg: 32 } as const;
@@ -32,12 +33,7 @@ export function Avatar({
   if (url && !agent) {
     return <img data-slot="avatar" src={url} alt="" className={cn('shrink-0 rounded-full object-cover', className)} style={{ width: px, height: px }} />;
   }
-  const initials = name
-    .split(/[\s@._-]+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((w) => w[0].toUpperCase())
-    .join('');
+  const initials = initialsOf(name, size);
   const style = { width: px, height: px, '--h': hueOf(name) } as CSSProperties;
   return (
     <span

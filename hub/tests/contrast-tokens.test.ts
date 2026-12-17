@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { coloursOf } from '../src/boards/useBoardPresence';
 import { TONE_TOKENS } from '../src/databases/presentation';
+import { markColour, markFill, oklab, PROJECT_COLOURS } from '../src/shell/projectColour';
 
 /*
  * The colour tokens in src/index.css, measured. Every text colour must reach 4.5:1 on the grounds it is
@@ -228,6 +229,96 @@ describe('people on a board', () => {
     });
     expect(new Set(colours).size).toBe(8);
     expect(failing).toEqual([]);
+  });
+});
+
+// Project marks (spec 2.5) and the edges of a box, a radio and a switch's track are graphics a person must see to use
+// the screen, so each reaches 3:1 (WCAG 1.4.11). A mark does on every ground, a hovered or selected row included; it
+// was 1.1 to 2.3:1 in dark, mixed toward the panel. An edge does on every base ground (a box's edge in --input was
+// about 1.4:1, the off track 1.5:1); on a filled row in dark it can fall to 2.5:1, which is not checked here.
+const hex = ([r, g, b]: Rgba) => `#${[r, g, b].map((c) => Math.round(c).toString(16).padStart(2, '0')).join('')}`;
+function fromOklab([L, a, b]: [number, number, number]): Rgba {
+  const [l, m, s] = [L + 0.3963377774 * a + 0.2158037573 * b, L - 0.1055613458 * a - 0.0638541728 * b, L - 0.0894841775 * a - 1.291485548 * b].map(
+    (x) => x ** 3,
+  );
+  const gamma = (c: number) => 255 * Math.min(1, Math.max(0, c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055));
+  return [
+    gamma(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+    gamma(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+    gamma(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s),
+    1,
+  ];
+}
+/** The colour `markFill` draws, worked out from the CSS it writes. */
+function markIn(theme: Theme, stored: string): Rgba {
+  const [, colour, share, toward] = /^color-mix\(in oklab, (#[0-9a-f]{6}) (\d+)%, var\(--([\w-]+)\)\)$/.exec(markFill(stored))!;
+  const p = Number(share) / 100;
+  const a = oklab(colour)!;
+  const b = oklab(hex(token(theme, toward)))!;
+  return fromOklab([0, 1, 2].map((i) => a[i] * p + b[i] * (1 - p)) as [number, number, number]);
+}
+const ROWS = BASE_GROUNDS.flatMap((g): [string, [string, number][]][] => [
+  [g, []],
+  [g, [['fill-hover', 1]]],
+  [g, [['fill-selected', 1]]],
+]);
+
+describe.each(['light', 'dark'] as const)('graphics a person must see, %s mode', (theme) => {
+  it('every project mark reaches 3:1 on every ground, hovered and selected too', () => {
+    // The picker's colours, and the legacy ones that show as another hue.
+    const stored = [...PROJECT_COLOURS, '#b45309', '#be123c', '#9f1239'];
+    const failing = stored.flatMap((c) =>
+      ROWS.flatMap(([g, tints]) => {
+        const r = contrast(markIn(theme, c), ground(theme, g, tints));
+        return r < LINE ? [`${markColour(c)} on ${g}${tints.length ? ` + ${tints[0][0]}` : ''}: ${r.toFixed(2)}`] : [];
+      }),
+    );
+    expect(failing).toEqual([]);
+  });
+
+  it("the colour picker's check, drawn on the chosen mark, reaches 3:1", () => {
+    // In text-foreground it sat on a mark mixed toward that same colour: 1.6 to 3.1:1.
+    const failing = PROJECT_COLOURS.flatMap((c) => {
+      const r = contrast(token(theme, 'background'), markIn(theme, c));
+      return r < LINE ? [`${c}: ${r.toFixed(2)}`] : [];
+    });
+    expect(failing).toEqual([]);
+    const picker = readFileSync(new URL('../src/shell/ColourPicker.tsx', import.meta.url), 'utf8');
+    expect(picker).toMatch(/<Check className="[^"]*text-background/);
+  });
+
+  it('the edge of a box or radio, and an off switch, reach 3:1 on every base ground; the off thumb on its track too', () => {
+    for (const g of BASE_GROUNDS) expect(ratio(theme, 'faint-foreground', g), g).toBeGreaterThanOrEqual(LINE);
+    expect(ratio(theme, 'card', 'faint-foreground')).toBeGreaterThanOrEqual(LINE);
+    const read = (f: string) => readFileSync(new URL(`../src/components/ui/${f}`, import.meta.url), 'utf8');
+    expect(read('checkbox.tsx')).toContain('border border-faint-foreground bg-card');
+    expect(read('radio-group.tsx')).toContain('border border-faint-foreground bg-card');
+    expect(read('switch.tsx')).toContain('data-unchecked:bg-faint-foreground');
+    expect(read('switch.tsx')).toContain('data-unchecked:bg-card');
+  });
+
+  // Spec 2.2's lift rule, for edges: on a hover, selected or pressed fill text-4 fell to 2.36:1 (dark, muted ground)
+  // and 2.77:1 (light, chrome), so a box, a radio or an off switch in a filled row lifts to text-3.
+  it('inside a filled row or a highlighted item, an edge lifts to text-3 and reaches 3:1 on every fill', () => {
+    const fills = ['fill-hover', 'fill-selected', 'fill-pressed'];
+    const below = (fg: string) =>
+      BASE_GROUNDS.flatMap((g) => fills.filter((f) => ratio(theme, fg, g, [[f, 1]]) < LINE).map((f) => `${g} + ${f}`));
+    expect(below('subtle-foreground')).toEqual([]);
+    expect(below('faint-foreground').length).toBeGreaterThan(0);
+    const css = readFileSync(new URL('../src/index.css', import.meta.url), 'utf8');
+    const found = css.match(/:is\(\s*\[data-slot='list-row'\]([^{]*)\[data-highlighted\],\s*\[cmdk-item\]\[data-selected='true'\]\s*\) \{([\s\S]*?)\n\}/);
+    const rule = found?.[2] ?? '';
+    // A row that draws its own fill around the control (a label with hover:bg-fill-hover, as a dialog's list of
+    // choices is) gets the lift too: in dark an unchecked radio on such a hovered popover row was 2.96:1.
+    expect(found?.[1] ?? '').toContain('label:hover,');
+    expect(rule).toContain("[data-slot='row-check']:not([data-checked], [data-indeterminate], [aria-invalid='true'])");
+    expect(rule).toMatch(/\[data-slot='checkbox'\]:not\(\[data-checked\][^{]*\[data-slot='radio-group-item'\][^{]*\{\s*border-color: var\(--subtle-foreground\)/);
+    expect(rule).toMatch(/\[data-slot='switch'\]\[data-unchecked\] \{\s*background-color: var\(--subtle-foreground\)/);
+    // Unlayered (at the top level, not inside an @layer block), so it wins over the controls' own classes.
+    const at = css.indexOf(rule);
+    const before = css.slice(0, at);
+    const depth = (before.match(/\{/g) ?? []).length - (before.match(/\}/g) ?? []).length;
+    expect(depth).toBe(1);
   });
 });
 

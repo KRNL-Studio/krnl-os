@@ -586,14 +586,36 @@
 /* The doc editor (BlockNote) is styled in docs/blocknote.css and docs/editor.css. */
 
 /* The work panel: full screen on a phone, one inset panel with a hairline beside the sidebar
-   from md up. Pages size themselves to it with --shell-h. */
-[data-slot='sidebar-inset'] { --shell-h: 100dvh; }
+   from md up. Pages size themselves to it with --shell-h: the panel less the bars over the page (offline, not
+   answering, a workspace being deleted), whose height src/shell/PanelBars.tsx sets as --panel-bars. */
+[data-slot='sidebar-inset'] { --shell-h: calc(100dvh - var(--panel-bars, 0px)); }
 @media (min-width: 768px) {
   [data-slot='sidebar-inset'] {
-    --shell-h: calc(100dvh - 1rem);
-    height: var(--shell-h);
+    --shell-h: calc(100dvh - 1rem - var(--panel-bars, 0px));
+    height: calc(100dvh - 1rem);
     overflow-y: auto;
     box-shadow: var(--elev-panel);
+  }
+}
+
+/* The lift rule for edges (spec 2.2): inside a filled row or a highlighted item, a control's text-4 edge (a checkbox
+   or radio's border, an off switch's track) lifts to text-3, so it keeps 3:1 on the fill. On every fill in both
+   themes text-4 falls to 2.36 at worst; text-3 keeps 3.67. Unlayered, so it wins over the controls' own classes. A row
+   that draws its own fill around a control is a label (a dialog's choice of product), so a hovered label lifts too. */
+:is(
+    [data-slot='list-row']:not([aria-disabled='true']):is(:hover, [data-current], [data-active], [aria-selected='true'], [data-menu-open], :focus-visible),
+    label:hover,
+    [data-highlighted],
+    [cmdk-item][data-selected='true']
+  ) {
+  & :is([data-slot='checkbox']:not([data-checked], [data-indeterminate], [aria-invalid='true']),
+      [data-slot='row-check']:not([data-checked], [data-indeterminate], [aria-invalid='true']),
+      [data-slot='radio-group-item']:not([aria-invalid='true'])
+    ) {
+    border-color: var(--subtle-foreground);
+  }
+  & [data-slot='switch'][data-unchecked] {
+    background-color: var(--subtle-foreground);
   }
 }
 
