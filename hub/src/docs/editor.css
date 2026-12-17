@@ -148,6 +148,8 @@
 
 /* Tables: hairline grid, a tinted header row, and tokens for every edge. */
 .document-editor [data-content-type='table'] table {
+  width: max-content;
+  min-width: 100%;
   border-collapse: separate;
   border-spacing: 0;
   font-size: var(--text-md);
@@ -201,10 +203,6 @@
   scrollbar-width: thin;
   border-radius: var(--radius-lg);
 }
-.document-editor [data-content-type='table'] table {
-  width: max-content;
-  min-width: 100%;
-}
 
 /* A block's drag handle and placeholder use the muted ink. */
 .document-editor .bn-container [data-placeholder]::before,
@@ -223,7 +221,8 @@
   scroll-margin-top: 4.5rem;
 }
 
-@media (max-width: 639px) {
+/* The phone widths of mobile.css, so its own table label never shows beside this cue. */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   .document-editor .tableWrapper {
     border: 0;
     border-radius: 0;
@@ -235,8 +234,61 @@
 
   /* More table to the right: the edge fades out to say so (BlockNoteRender sets data-more). */
   .document-editor [data-content-type='table'] .tableWrapper[data-more='true'] {
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
-    mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 3.5rem), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 3.5rem), transparent);
+  }
+
+  /* A fade alone read as a table cut short, so a round arrow sits on the faded edge while there
+     is more to see. It hangs off the block, not the scrolling box, so it stays put, and taps go
+     through it. ::after is the disc and ::before the arrow (BlockNote's own ::before on a block is
+     an empty list marker, which a table never shows). */
+  /* isolation keeps the cue's z-index inside the table's block, so a menu over the table, such
+     as the [[ link menu, is never drawn under the arrow. */
+  .document-editor .bn-block-content[data-content-type='table'] {
+    position: relative;
+    isolation: isolate;
+  }
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'])::after,
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'])::before {
+    content: '';
+    position: absolute;
+    /* Near the top on a tall table, so it shows while the first rows do. */
+    top: min(50%, 6rem);
+    right: 4px;
+    width: 24px;
+    height: 24px;
+    margin: -12px 0 0;
+    pointer-events: none;
+    /* BlockNote animates a block's ::before; the arrow and its disc appear together. */
+    transition: none;
+  }
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'])::after {
+    z-index: 1;
+    border: 1px solid var(--border);
+    border-radius: 9999px;
+    background: var(--popover);
+  }
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'])::before {
+    z-index: 2;
+    background: var(--muted-foreground);
+    -webkit-mask: no-repeat center / 14px var(--table-more-arrow);
+    mask: no-repeat center / 14px var(--table-more-arrow);
+  }
+  /* A right-to-left table goes on to the left: the fade, the arrow and its direction flip. */
+  .document-editor [data-content-type='table'] .tableWrapper[data-more='true'][data-dir='rtl'] {
+    -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 3.5rem), transparent);
+    mask-image: linear-gradient(to left, #000 calc(100% - 3.5rem), transparent);
+  }
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'][data-dir='rtl'])::after,
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'][data-dir='rtl'])::before {
+    right: auto;
+    left: 4px;
+  }
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'][data-dir='rtl'])::before {
+    transform: scaleX(-1);
+  }
+  .document-editor {
+    --table-more-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E");
   }
 }
 

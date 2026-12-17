@@ -23,7 +23,7 @@ use super::super::js::{js_number, truthy};
 use super::super::paging::PageOpts;
 use super::super::{now_ms, str_of};
 use crate::access::{in_workspace, viewer_for, Access, Feature, Level, Place, UNRESOLVED};
-use crate::functions::js::js_space;
+use crate::functions::js::{js_space, js_trim};
 use crate::rpc::Ctx;
 
 /// TS: knowledge.ts:295 searchTypes, in the order a search reads them.
@@ -206,6 +206,32 @@ pub(crate) fn doc_body(doc: &Doc) -> AppResult<String> {
     }
 }
 
+/// Keep the opening sentence even if it starts with the title. Only a whole heading can go.
+fn page_preview(doc: &Doc, title: &str, body: String) -> AppResult<String> {
+    let matches = |heading: &str| js_trim(heading).to_lowercase() == js_trim(title).to_lowercase();
+    if let Some(blocks) = doc.get("blocks").and_then(Value::as_array) {
+        let Some((first, rest)) = blocks.split_first() else { return Ok(body) };
+        if first["type"] == "heading" && matches(&blocks_text(&first["content"])?) {
+            let mut remaining = vec![first["children"].clone()];
+            remaining.extend_from_slice(rest);
+            return blocks_text(&Value::Array(remaining));
+        }
+    } else if !truthy(doc.get("blocks")) {
+        let markdown = str_of(doc, "markdown");
+        let (line, rest) = markdown.split_once('\n').unwrap_or((markdown, ""));
+        let start = line.trim_start_matches(' ');
+        let heading = start.trim_start_matches('#');
+        if line.len() - start.len() <= 3
+            && (1..=6).contains(&(start.len() - heading.len()))
+            && heading.starts_with([' ', '\t'])
+            && matches(heading)
+        {
+            return Ok(markdown_text(rest));
+        }
+    }
+    Ok(body)
+}
+
 /// `s.toLowerCase().startsWith(t.toLowerCase())` and the rest after `t.length` UTF-16 units.
 /// TS: knowledge.ts:463 withoutTitle.
 fn without_title(body: &str, title: &str) -> String {
@@ -351,7 +377,7 @@ pub(crate) fn describe(r: &Read, ac: &Access, cache: &Cache, kind: Kind, row: &D
                 id: id.to_owned(),
                 title: title.to_owned(),
                 text: text.join("\n"),
-                body: without_title(&body, title),
+                body: page_preview(row, title, body)?,
                 url: resource_url(ws, project_id, "docs", id),
                 project_id: project_id.map(str::to_owned),
                 folder_id: place.folder_id.filter(|f| f != UNRESOLVED),
@@ -640,8 +666,20 @@ pub(crate) fn search_for(ctx: &Ctx, r: &Read, me: &Doc, a: &SearchArgs) -> AppRe
         let Some(row) = r.get(h.table, &h.row_id)? else { continue };
         let Some(hit) = describe(r, &ac, &cache, h.kind, &row)? else { continue };
         let Some(row) = check(&viewer, row, &in_workspace) else { continue };
-        let quoted =
-            if words.iter().any(|w| matches_words(&hit.body, std::slice::from_ref(w))) { &hit.body } else { &hit.text };
+        let matches = |text: &str| words.iter().any(|w| matches_words(text, std::slice::from_ref(w)));
+        let quoted = match hit.kind {
+            Kind::Row | Kind::Board if !matches(&hit.body) => hit.text.as_str(),
+            Kind::Doc if !matches(&hit.body) => row
+                .get()
+                .get("tags")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .find(|tag| matches(tag))
+                .unwrap_or(&hit.body),
+            _ => &hit.body,
+        };
         let mut out = hit.shown();
         out.insert("snippet".into(), json!(snippet(quoted, &words)));
         let mut citation = Map::new();

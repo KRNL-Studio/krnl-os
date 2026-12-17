@@ -11,6 +11,7 @@ import { IssueKeyLinks } from './issueKeyLinks';
 import { fileId, useDocumentAttachments } from '@/knowledge/attachments';
 import { homeScopedKey } from '@/homes/scope';
 import { filePaste } from './filePaste';
+import { startBody } from './startBody';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { retryDelay, untilSaved, type SaveStatus } from './saveState';
@@ -40,6 +41,8 @@ export type DocEditorHandle = {
   jump: (blockId: string) => void;
   /** Puts the caret in the page body. */
   focus: () => void;
+  /** Enter in the title: the caret goes to the start of the body, and nothing is written (startBody.ts). */
+  startBody: () => void;
 };
 export type OutlineItem = { id: string; level: number; text: string };
 
@@ -486,6 +489,26 @@ function NativeDocEditor({
   );
 }
 
+// Keep this inside the same Suspense boundary as the view. Until it mounts there is
+// nowhere to put the caret if the reader has already pressed Enter in the title.
+function EditorReady({ editor, flush, onReady }: {
+  editor: DocumentEditor;
+  flush: () => Promise<void>;
+  onReady: DocEditorProps['onReady'];
+}) {
+  useEffect(() => {
+    if (!onReady) return;
+    onReady({
+      flush,
+      jump: (blockId) => scrollToBlock(editor, blockId),
+      focus: () => editor.focus(),
+      startBody: () => startBody(editor),
+    });
+    return () => onReady(null);
+  }, [editor, flush, onReady]);
+  return null;
+}
+
 function EditorSurface({
   docId, workspaceId, projectId, editable, onReady, onOutline, editor, flush, status, retry, children,
 }: DocEditorProps & {
@@ -496,15 +519,6 @@ function EditorSurface({
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  useEffect(() => {
-    if (!onReady) return;
-    onReady({
-      flush,
-      jump: (blockId) => scrollToBlock(editor, blockId),
-      focus: () => editor.focus(),
-    });
-    return () => onReady(null);
-  }, [editor, flush, onReady]);
   useEffect(() => {
     if (!onOutline) return;
     let last = '';
@@ -544,6 +558,7 @@ function EditorSurface({
           onInsertLink={() => setOpen((value) => !value)}
           linkPickerOpen={open}
         />
+        <EditorReady editor={editor} flush={flush} onReady={onReady} />
       </Suspense>
     </DatabaseBlockContext.Provider>
   );
