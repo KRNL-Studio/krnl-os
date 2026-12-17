@@ -18,10 +18,12 @@ function slice(from: string, to: string): string {
   return app.slice(a, b + to.length);
 }
 
-const sandbox: Record<string, unknown> = { URL };
+// The canvas's own change types (OPS), by which safeShapes tells a change from a board, and no board open.
+const opNames = new Set([...slice('const OPS = {', '\n};').matchAll(/^ {2}(\w+)[(:]/gm)].map((m) => m[1]));
+const sandbox: Record<string, unknown> = { URL, Atlas: { board: null }, opFor: (t: string) => (opNames.has(t) ? {} : null) };
 runInNewContext(safety, sandbox, { filename: 'safety.js' });
 runInNewContext(
-  slice('const ID_OK =', 'function safeStored(x) { return safePlaces(safeIds(x)); }') +
+  slice('const ID_OK =', 'function safeStored(x) { return safeShapes(safePlaces(safeIds(x))); }') +
     '\nglobalThis.safeStored = safeStored;',
   sandbox,
   { filename: 'app.js (safeStored)' },
@@ -83,7 +85,7 @@ describe('card places and sizes from disk or another person', () => {
         { id: 'c2', x: null },
       ],
     });
-    expect(board.cards[0]).toEqual({ id: 'c1', x: -40.5, y: 1200, width: { mode: 'fixed', value: 320 } });
+    expect(board.cards[0]).toMatchObject({ id: 'c1', x: -40.5, y: 1200, width: { mode: 'fixed', value: 320 } });
     expect(board.cards[1].x).toBeNull();
     expect(board.cards[1].y).toBeUndefined();
   });
@@ -166,13 +168,13 @@ describe("a card's measured size, the arrows' points and the canvas's own change
   });
 
   test("the canvas's own changes go through the same clean-up before they are applied and before they are sent", () => {
-    const apply = slice('  apply(op, {', 'const inverse = OPS[op.type](this, op);');
+    const apply = slice('  apply(op, {', 'const inverse = runOp(this, op);');
     expect(apply).toContain('safePlaces(op);');
     const own = slice('  appendOwn(entry, holder', 'Store.appendHistory(entry);');
     expect(own).toMatch(/safePlaces\(entry\.op\);\s*safePlaces\(entry\.inv\);/);
     // Undo and redo apply an inverse read off the board, and a rebase rewrites inverses.
-    expect(slice('  takeBack(e) {', 'const back = OPS[e.inverse.type](this, e.inverse);')).toContain('safePlaces(e.inverse);');
-    expect(slice('  redo() {', 'const back = OPS[e.inverse.type](this, e.inverse);')).toContain('safePlaces(e.inverse);');
+    expect(slice('  takeBack(e) {', 'const back = runOp(this, e.inverse);')).toContain('safePlaces(e.inverse);');
+    expect(slice('  redo() {', 'const back = runOp(this, e.inverse);')).toContain('safePlaces(e.inverse);');
     expect(slice('reapplied: (item, inverse) => {', 'if (item.hid')).toContain('safePlaces(inverse);');
     // The snapshot is kept to the same bound.
     const store = readFileSync(resolve(here, '../public/canvas/store-embed.js'), 'utf8');

@@ -29,6 +29,7 @@ import { canvasFonts } from '@/boards/canvasLook';
 import { BoardPreview } from '@/boards/BoardPreview';
 import { useTheme } from '@/lib/theme';
 import { composing } from '@/lib/keys';
+import { boardKey } from '@/boards/boardKeys';
 import type { ExportCanvas, ExportFormat, ExportWhich } from '@/boards/boardExport';
 import { BOARD_TEMPLATES } from '@/boards/templates';
 import { BoardComments } from '@/boards/BoardComments';
@@ -166,6 +167,21 @@ function BoardPage() {
   const push = useCallback((name: string, value: unknown) => {
     frame.current?.contentWindow?.postMessage({ atlas: 1, type: 'push', name, value }, location.origin);
   }, []);
+
+  // The board's own keys do the same wherever the keyboard is on this page (boardKeys.ts). Claimed before the
+  // app's single keys see them, so N adds a card here and never makes a knowledge page.
+  useEffect(() => {
+    if (!ready) return;
+    const onKey = (e: KeyboardEvent) => {
+      const key = boardKey(e);
+      if (!key) return;
+      e.preventDefault();
+      frame.current?.focus();
+      push('key', key);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [ready, push]);
 
   // Who else is here, and where their pointer and selection are (KOB-109): the canvas draws them.
   const others = useRef<BoardActivity[]>([]);
@@ -716,7 +732,13 @@ function BoardPage() {
                   readOnly={!canEdit}
                   onChange={(e) => setName(e.target.value)}
                   onBlur={rename}
-                  onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Enter' || composing(e)) return;
+                    // Saved, and the keyboard goes back to the board.
+                    e.currentTarget.blur();
+                    frame.current?.focus();
+                    push('leaveText', true);
+                  }}
                   className="board-name -ml-1.5 h-7 w-auto max-w-80 min-w-12 truncate border-transparent bg-transparent px-1.5 text-sm font-medium field-sizing-content hover:border-border-strong read-only:hover:border-transparent"
                 />
               ),

@@ -540,7 +540,7 @@ fn import(ctx: &Ctx, w: &Write, mut export: Export) -> AppResult<Value> {
         } else if media(table) && !export.files.contains_key(str_of(row, "storageId")) {
             Some("Its file is not in the export.")
         } else {
-            None
+            super::boards::imported_row_problem(table, row)
         };
         if let Some(why) = why {
             report.leave_out(table, 1, why);

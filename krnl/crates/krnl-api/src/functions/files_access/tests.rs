@@ -265,6 +265,20 @@ async fn a_download_sends_the_bytes_privately_and_whole_or_in_a_range() {
     assert_eq!(part.body, b"binary");
     assert_eq!(part.headers[header::CONTENT_RANGE], "bytes 8-13/25");
     assert_eq!(part.headers[header::CONTENT_LENGTH], "6");
+    // A part of the file is sent as privately as the whole of it.
+    for name in [
+        header::CONTENT_TYPE,
+        header::CONTENT_DISPOSITION,
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::REFERRER_POLICY,
+        header::CONTENT_SECURITY_POLICY,
+        header::ACCEPT_RANGES,
+    ] {
+        assert_eq!(part.headers.get(&name), got.headers.get(&name), "{name}");
+        assert_eq!(part.headers.get_all(&name).iter().count(), 1, "{name}");
+    }
+    // Cached by this browser only, never past the link's expiry: the age is counted when each answer is made.
+    assert!(part.headers[header::CACHE_CONTROL].to_str().unwrap().starts_with("private, max-age="));
     let tail = get(f.app(), url, Some("bytes=-10")).await;
     assert_eq!(tail.body, b"attachment");
     let past = get(f.app(), url, Some("bytes=25-")).await;
@@ -313,6 +327,10 @@ async fn a_stored_page_or_picture_never_runs_as_the_app() {
         assert!(csp.split(';').any(|d| d.trim() == "sandbox"), "{kind}: {csp}");
         assert!(csp.contains("default-src 'none'"), "{kind}: {csp}");
         assert_eq!(got.headers.get_all(header::CONTENT_SECURITY_POLICY).iter().count(), 1, "{kind}");
+        assert_eq!(got.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff", "{kind}");
+        // Only a raster picture is shown in place. A page, or an SVG opened from its link, downloads.
+        let disposition = got.headers[header::CONTENT_DISPOSITION].to_str().unwrap();
+        assert_eq!(disposition.starts_with("inline;"), kind == "image/png", "{kind}: {disposition}");
     }
     // A part of a file carries the same policy.
     let page = f.stored(b"<script>1</script>", "text/html");
@@ -347,7 +365,6 @@ async fn a_stored_file_is_sent_under_its_own_type_only_when_it_is_a_picture_a_so
         "text/javascript",
         "application/javascript",
         "text/html",
-        "image/svg+xml",
         "text/css",
         "application/json",
         "text/xml",
@@ -376,6 +393,12 @@ async fn a_stored_file_is_sent_under_its_own_type_only_when_it_is_a_picture_a_so
         assert_eq!(served, kind);
         assert!(disposition.starts_with("attachment;"), "{kind}: {disposition}");
     }
+    // An SVG is sent as itself, so an <img> draws it, but as an attachment: opened from its link it downloads.
+    for kind in ["image/svg+xml", "IMAGE/SVG+XML", "image/svg+xml; charset=utf-8"] {
+        let (served, disposition, _) = sent(kind).await;
+        assert_eq!(served, "image/svg+xml", "{kind}");
+        assert!(disposition.starts_with("attachment;"), "{kind}: {disposition}");
+    }
     // A part of a file is sent the same way.
     let (_, _, url) = sent("text/javascript").await;
     let part = get(f.app(), &url, Some("bytes=0-7")).await;
@@ -390,11 +413,12 @@ fn the_type_a_stored_file_is_sent_as() {
     for stored in [
         "text/javascript",
         "text/html",
-        "image/svg+xml",
         "text/css",
         "application/ecmascript",
         "text/xml",
-        "image/svg+xml; charset=utf-8",
+        "image/svg",
+        "image/svg+xml/x",
+        "image/svgxml",
         "image/png/x",
         "image/pngx",
         " image/png",
@@ -408,6 +432,10 @@ fn the_type_a_stored_file_is_sent_as() {
     assert_eq!(storage::served_as("image/webp \t; x"), ("image/webp", true));
     assert_eq!(storage::served_as("Video/MP4; codecs=\"avc1\""), ("video/mp4", false));
     assert_eq!(storage::served_as("audio/flac"), ("audio/flac", false));
+    // An SVG: its own type, never in place.
+    for stored in ["image/svg+xml", "Image/SVG+XML", "image/svg+xml; charset=utf-8"] {
+        assert_eq!(storage::served_as(stored), ("image/svg+xml", false), "{stored}");
+    }
     // Every type sent as itself: pictures shown in place, sounds and videos to play.
     for kind in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
         assert_eq!(storage::served_as(kind), (kind, true));
@@ -415,6 +443,7 @@ fn the_type_a_stored_file_is_sent_as() {
     for kind in [
         "image/avif",
         "image/bmp",
+        "image/svg+xml",
         "video/mp4",
         "video/webm",
         "video/ogg",
