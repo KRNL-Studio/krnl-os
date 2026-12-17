@@ -1182,10 +1182,12 @@ export async function commentOn(ctx: MutationCtx, me: Doc<'members'>, issueId: I
   const key = `${project.key}-${issue.number}`;
   const names = new Map<string, string>();
   const mentioned: Doc<'members'>[] = [];
+  const directory = await directoryOf(ctx, me);
   for (const raw of mentionIds(text)) {
     const id = ctx.db.normalizeId('members', raw);
     const m = id ? await ctx.db.get('members', id) : null;
-    if (m && m.workspaceId === issue.workspaceId) {
+    // Someone hidden from a guest stays an id in the text, named to no one and told nothing (messages.ts, mentionsIn).
+    if (m && m.workspaceId === issue.workspaceId && (!directory || (await directory(m)))) {
       names.set(m._id, m.name);
       // An archived agent keeps its name in the comment and is told nothing (KOB-3).
       if (!m.archivedAt) mentioned.push(m);

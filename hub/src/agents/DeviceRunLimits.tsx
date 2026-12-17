@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import type { FunctionReturnType } from 'convex/server';
 import { toast } from 'sonner';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { stamp } from '@/lib/dates';
 import { CircleHelp, Unlock } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -177,7 +177,7 @@ export function HeldRuns({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
               secondary={[
                 `started by ${r.startedBy}`,
                 r.status,
-                r.quiet && `runner quiet since ${formatDistanceToNowStrict(r.heardAt, { addSuffix: true })}`,
+                r.quiet && `runner quiet since ${stamp(r.heardAt)}`,
                 r.foreign && 'narrows this device',
               ]
                 .filter(Boolean)

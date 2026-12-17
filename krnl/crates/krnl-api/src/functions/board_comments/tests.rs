@@ -469,3 +469,55 @@ fn purging_a_board_takes_its_comments_and_what_quotes_them() {
     assert!(x.rows(Table::BoardComments).is_empty());
     assert!(!x.rows(Table::Notifications).iter().any(|n| n.contains_key("boardCommentId")));
 }
+
+// TS: boardComments.test.ts, "a guest's comment names and tells only the members their directory shows"
+#[test]
+fn a_guests_comment_names_and_tells_only_the_members_their_directory_shows() {
+    let x = world("board-comment-directory");
+    let w = &x.w;
+    let project = |name: &str| w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": name }));
+    let (vale, ops) = (project("Vale"), project("Ops"));
+    let plan = json!({ "id": "v", "name": "Vale plan", "theme": "paper", "links": [], "arrows": [],
+                       "cards": [card("c1", 0, "Scope")] })
+    .to_string();
+    let board = w.ok(
+        &w.owner,
+        "boards:create",
+        json!({ "workspaceId": w.ws, "projectId": vale, "name": "Vale plan", "board": plan }),
+    );
+    let guest = |letters: &str, project: &Value| {
+        let who = person(letters);
+        w.ok(&who, "users:ensure", json!({}));
+        let code = w.ok(&w.owner, "rooms:createCode", json!({ "workspaceId": w.ws, "projectId": project }));
+        w.ok(&who, "rooms:enter", json!({ "code": code["display"] }));
+        who
+    };
+    let gita = guest("gita", &vale);
+    guest("olu", &ops);
+    // An agent on Rohit's device holds a workspace-wide grant: it sees the board, and a guest of Vale does not see it.
+    let key = w.put(
+        Table::ApiKeys,
+        json!({ "workspaceId": w.ws, "createdBy": w.me, "perms": crate::access::Perms::ALL_EDIT }),
+    );
+    let codex = w.add_agent("codex@rog");
+    w.patch(Table::Members, &codex, json!({ "agent": { "keyId": key } }));
+    w.put(Table::Grants, json!({ "workspaceId": w.ws, "memberId": codex, "perms": crate::access::Perms::ALL_EDIT }));
+    let olu = x.member("Olu");
+    let told = |id: &str| {
+        x.rows(Table::Notifications).into_iter().filter(|n| str_of(n, "recipientId") == id).collect::<Vec<_>>()
+    };
+
+    let body = format!("<@{}> <@{olu}> <@{codex}> scope?", w.me);
+    w.ok(&gita, "boardComments:add", json!({ "boardId": board, "cardId": "c1", "body": body }));
+    let rohits: Vec<String> = told(&w.me).iter().map(|n| str_of(n, "preview").to_owned()).collect();
+    assert_eq!(rohits, ["@Rohit @someone @someone scope?"]);
+    assert!(told(&codex).is_empty());
+    // Rohit's comment naming the same agent tells it, by name.
+    w.ok(
+        &w.owner,
+        "boardComments:add",
+        json!({ "boardId": board, "cardId": "c1", "body": format!("<@{codex}> scope?") }),
+    );
+    let codexs: Vec<String> = told(&codex).iter().map(|n| str_of(n, "preview").to_owned()).collect();
+    assert_eq!(codexs, ["@codex@rog scope?"]);
+}

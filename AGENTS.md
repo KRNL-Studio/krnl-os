@@ -44,9 +44,11 @@ and adding one needs the coordinator's OK.
   `krnl-smoke.yml`, `repo-policy.yml` and `side-by-side.yml`, and `macos-15` and `windows-2025` for
   the Mac and Windows jobs, which run on every pull request and push to `main` they cover. Boat is
   no longer used for CI.
-- The release workflows, the cloud image build and the desktop smoke's keychain job stay on the
+- The Linux and Mac release jobs, the cloud image build and the desktop smoke's keychain job stay on the
   self-hosted runners (`[self-hosted, linux, x64, krnl-2204|2404|2604]` and `krnl-mac`), which cost
   nothing.
+- On 17 December 2026 Rohit approved `windows-2025` for `windows` and `open-windows` in
+  `krnl-release.yml`, free while the repository is public.
 - A pull request from a fork must never reach a self-hosted runner. Every self-hosted job that a
   pull request can start carries
   `if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository`

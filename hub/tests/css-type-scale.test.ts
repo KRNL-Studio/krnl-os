@@ -210,8 +210,9 @@ const HIDDEN_OK = [
   '[data-field-frame] :is(input, textarea):focus-visible',
   // A pointer user sees no ring at all; the keyboard brings it back (index.css).
   ":root[data-input-modality='pointer'] :focus-visible",
-  // The board's shape menu is a menu: its highlighted item is the fill, as Menu's are (spec 3.10).
+  // The board's shape and More menus are menus: the highlighted item is the fill, as Menu's are (spec 3.10).
   '#shapeMenu button:focus-visible',
+  '#moreMenu button:focus-visible',
   // Not a focus state: a filled row (hovered, chosen or focused) lifts the edge of an unchecked box inside it to
   // text-3, so it still shows on the fill. The row keeps its own outline (index.css).
   "& :is([data-slot='checkbox']:not([data-checked], [data-indeterminate], [aria-invalid='true'])",

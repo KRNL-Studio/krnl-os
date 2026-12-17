@@ -1,3 +1,4 @@
+import { day as formatDay, longDay, monthYear, stamp } from '@/lib/dates';
 import { lazy, Suspense, useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
 import { CalendarDays, ChevronLeft, ChevronRight } from 'lucide-react';
@@ -282,7 +283,7 @@ export function DocumentSettings({
         </div>
         {doc.reviewedAt !== undefined && (
           <p className="self-end pb-2 text-xs text-muted-foreground">
-            Reviewed {new Date(doc.reviewedAt).toLocaleDateString(undefined, { dateStyle: 'medium' })}
+            Reviewed {formatDay(doc.reviewedAt)}
           </p>
         )}
         <label className="grid min-w-0 gap-1.5 text-sm font-medium sm:col-span-2">
@@ -411,9 +412,7 @@ export function DatePicker({
   readOnly?: boolean;
 }) {
   const selected = parseDay(value);
-  const shown = selected
-    ? selected.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
-    : 'Set a date';
+  const shown = selected ? formatDay(selected) : 'Set a date';
   const [open, setOpen] = useState(false);
   const [month, setMonth] = useState(() => {
     const base = selected ?? new Date();
@@ -476,7 +475,7 @@ export function DatePicker({
             </Button>
           </Hint>
           <p className="text-sm font-medium" aria-live="polite">
-            {month.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}
+            {monthYear(month)}
           </p>
           <Hint label="Next month">
             <Button
@@ -505,18 +504,13 @@ export function DatePicker({
                 key={key}
                 variant="ghost"
                 size="icon"
-                aria-label={day.toLocaleDateString(undefined, {
-                  weekday: 'long',
-                  day: 'numeric',
-                  month: 'long',
-                  year: 'numeric',
-                })}
+                aria-label={longDay(day)}
                 aria-pressed={chosen}
                 data-today={key === today || undefined}
                 onClick={() => pick(key)}
                 className="mx-auto size-9 font-normal tabular-nums text-foreground aria-pressed:bg-foreground aria-pressed:text-background aria-pressed:hover:bg-foreground data-today:font-semibold data-today:ring-1 data-today:ring-border max-sm:size-11"
               >
-                {day.getDate()}
+                {formatDay(day, 'number')}
               </Button>
             );
           })}
@@ -594,10 +588,7 @@ export function RevisionHistory({
                     <p className="text-sm font-medium">{names[i]}</p>
                     <p className="text-xs text-muted-foreground">
                       <time dateTime={new Date(revision.createdAt).toISOString()}>
-                        {new Date(revision.createdAt).toLocaleString(undefined, {
-                          dateStyle: 'medium',
-                          timeStyle: 'short',
-                        })}
+                        {stamp(revision.createdAt)}
                       </time>
                       {revision.createdByLabel ? ` · ${revision.createdByLabel}` : ''}
                     </p>

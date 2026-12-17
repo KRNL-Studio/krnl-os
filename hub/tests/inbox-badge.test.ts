@@ -1,5 +1,5 @@
 // The sidebar's Inbox count is orange only while a question waits on the viewer (spec 2.4). Unread FYI items alone
-// give a grey count, and a backend without `inbox:waitingCount` keeps the grey count it always had.
+// give a grey count.
 import { createElement as h } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, test } from 'vitest';
@@ -11,7 +11,7 @@ test('unread FYI items alone give a grey count', () => {
 });
 
 test('a waiting question turns the count orange', () => {
-  expect(inboxBadge(3, 1)).toEqual({ count: 3, waiting: true, label: '3 unread, waiting on you' });
+  expect(inboxBadge(3, 1)).toEqual({ count: 4, waiting: true, label: '3 unread, 1 waiting on you' });
 });
 
 test('a question that is read but not answered still shows, as the waiting count', () => {
@@ -30,4 +30,8 @@ test('while loading, or on a backend without the waiting count, the count stays 
 test('the waiting badge is marked for the orange fill', () => {
   expect(renderToStaticMarkup(h(SidebarMenuBadge, { waiting: true }, '3'))).toContain('data-waiting=""');
   expect(renderToStaticMarkup(h(SidebarMenuBadge, null, '3'))).not.toContain('data-waiting=""');
+});
+
+test('an unread mention and a separate read question both count', () => {
+  expect(inboxBadge(1, 1)).toEqual({ count: 2, waiting: true, label: '1 unread, 1 waiting on you' });
 });

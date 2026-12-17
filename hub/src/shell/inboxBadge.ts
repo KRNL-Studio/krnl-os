@@ -1,20 +1,34 @@
-/**
- * The sidebar's Inbox count (docs/design/kernel-ui-spec.md 2.4 and 3.15). The number is the inbox rows with
- * something unread. It is orange while a question waits on the viewer and grey when only FYI items are unread.
- * A question that is read but not answered still waits, so with nothing unread the count shows the waiting
- * questions instead. `waiting` is undefined while it loads or on a backend that has no `inbox:waitingCount`:
- * the count is then grey, as before.
- */
+import { makeFunctionReference } from 'convex/server';
+import type { Id } from '../../convex/_generated/dataModel';
+import { groupBySource, isWaiting, type Item } from '@/inbox/actions';
+
+export const badgeCounts = makeFunctionReference<
+  'query',
+  { workspaceId: Id<'workspaces'> },
+  { unreadOther: number; waiting: number }
+>('inbox:badgeCounts');
+
+/** Count a question once whether read or unread. Only waiting questions turn the badge orange. */
 export function inboxBadge(
-  unread: number,
-  waiting: number | undefined,
+  unreadOther: number,
+  waiting = 0,
 ): { count?: number; waiting: boolean; label?: string } {
-  const waits = (waiting ?? 0) > 0;
-  const count = unread || (waits ? waiting : 0);
+  const count = unreadOther + waiting;
   if (!count) return { waiting: false };
-  return {
-    count,
-    waiting: waits,
-    label: unread ? `${count} unread${waits ? ', waiting on you' : ''}` : `${count} waiting on you`,
-  };
+  const label = [
+    unreadOther && `${unreadOther} unread`,
+    waiting && `${waiting} waiting on you`,
+  ].filter(Boolean).join(', ');
+  return { count, waiting: waiting > 0, label };
+}
+
+/** Older homes give separate counts with an unknown overlap. Count their open rows directly. */
+export function badgeFromList(items: Item[]) {
+  let unreadOther = 0;
+  let waiting = 0;
+  for (const group of groupBySource(items.filter((i) => !i.older))) {
+    if (isWaiting(group[0])) waiting++;
+    else if (group.some((i) => !i.n.readAt)) unreadOther++;
+  }
+  return inboxBadge(unreadOther, waiting);
 }

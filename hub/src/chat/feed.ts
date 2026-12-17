@@ -1,4 +1,4 @@
-import { formatDistanceStrict, isSameDay } from 'date-fns';
+import { isSameDay } from 'date-fns';
 import { mentionedIds } from './mentionText';
 import { isSending } from './sending';
 
@@ -30,11 +30,7 @@ export const NO_ONE_MENTIONED = 'No one mentioned';
 /** What a question that reached no one says on it: it mentioned nobody, or nobody it mentioned can see the channel. */
 export const unaskedLabel = (body: string) => (mentionedIds(body).length ? 'No one can answer' : NO_ONE_MENTIONED);
 
-/** "just now" for the first minute, then "3 minutes ago": never "0 seconds ago". A time a moment ahead of `now` (the
- *  shared minute clock) is now too. */
-export function repliedAgo(t: number, now: number) {
-  return now - t < 60_000 ? 'just now' : formatDistanceStrict(t, now, { addSuffix: true });
-}
+export { past as repliedAgo } from '@/lib/dates';
 
 /** The threads among the loaded messages, most recently answered first. */
 export function threadsOf<I extends { message: Msg }>(items: I[]) {

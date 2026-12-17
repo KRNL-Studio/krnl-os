@@ -1,3 +1,4 @@
+import { day } from '@/lib/dates';
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { ChevronRight, X } from 'lucide-react';
@@ -20,6 +21,7 @@ import { templates, statuses } from '@/knowledge/templates';
 import { shownStatus } from '../../shared/knowledgeStatus';
 import { composing } from '@/lib/keys';
 import { Avatar } from '@/shell/Avatar';
+import type { TagEditor } from './useTagEditor';
 
 type Status = NonNullable<Doc<'docs'>['status']>;
 type DocType = keyof typeof templates;
@@ -100,18 +102,20 @@ export function DocProperties({
   doc,
   canEdit,
   owner,
+  tagEditor,
   onSettings,
 }: {
   doc: Doc<'docs'>;
   canEdit: boolean;
   owner?: DocOwner;
+  tagEditor: TagEditor;
   /** Opens the settings sheet at a field the page cannot set inline (a successor, a review date). */
   onSettings: (field: 'successor' | 'review') => void;
 }) {
   const metadata = useMutation(api.knowledge.updateMetadata);
   const [busy, setBusy] = useState(false);
   const [now] = useState(Date.now);
-  const [open, setOpen] = useState(() => hasProperties(doc));
+  const [open, setOpen] = useState(() => !!tagEditor.original || hasProperties(doc));
   const status: Status = doc.status ?? 'draft';
   const docType: DocType = doc.docType ?? 'note';
   const save = async (patch: Partial<Parameters<typeof metadata>[0]>, message?: string) => {
@@ -224,6 +228,7 @@ export function DocProperties({
           )}
           <Field label="Tags">
             <TagsEditor
+              editor={tagEditor}
               doc={doc}
               canEdit={canEdit}
               onSave={(tags, expectedMetadataVersion) => save({ tags, expectedMetadataVersion }, 'Tags saved')}
@@ -237,10 +242,10 @@ export function DocProperties({
                 size="sm"
                 onClick={() => onSettings('review')}
                 className={`${triggerClass} ${overdue ? 'text-danger-fg' : ''}`}
-                aria-label={`Review by ${new Date(reviewDue).toLocaleDateString()}. Open settings`}
+                aria-label={`Review by ${day(reviewDue)}. Open settings`}
               >
                 {overdue ? 'Overdue, ' : ''}
-                {new Date(reviewDue).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}
+                {day(reviewDue)}
               </Button>
             </Field>
           )}
@@ -264,6 +269,7 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
  * Suggestions are the tags already used on the workspace's pages, so a tag keeps one spelling.
  */
 function TagsEditor({
+  editor,
   doc,
   canEdit,
   busy,
@@ -272,14 +278,12 @@ function TagsEditor({
   doc: Doc<'docs'>;
   canEdit: boolean;
   busy: boolean;
+  editor: TagEditor;
   onSave: (tags: string[], version: number) => Promise<void>;
 }) {
   const tags = doc.tags ?? [];
-  // A live update can change the page while this draft is open.
-  const [original, setOriginal] = useState<{ tags: string[]; version: number }>();
+  const { original, setOriginal, selected, setSelected, draft, setDraft } = editor;
   const open = original !== undefined;
-  const [selected, setSelected] = useState<string[]>([]);
-  const [draft, setDraft] = useState('');
   const select = (items: string[]) => {
     setSelected(items);
     setDraft('');

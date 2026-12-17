@@ -1,3 +1,4 @@
+import { day as formatDay, longDay, monthYear, stamp } from '@/lib/dates';
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { addDays, addMonths, endOfMonth, format, getISODay, isValid, parseISO, startOfMonth } from 'date-fns';
 import { CalendarDays, ChevronLeft, ChevronRight } from 'lucide-react';
@@ -28,7 +29,7 @@ function dateLabel(value: string): string {
   const day = dayOf(value);
   if (!day) return '';
   const time = value.length > 10 ? value.slice(11, 16) : '';
-  return `${format(day, 'd MMM yyyy')}${time ? `, ${time}` : ''}`;
+  return time ? stamp(day, time) : formatDay(day);
 }
 
 /**
@@ -181,7 +182,7 @@ export function Calendar({
           <ChevronLeft />
         </Button>
         <p className="text-sm font-medium" aria-live="polite">
-          {format(focus, 'MMMM yyyy')}
+          {monthYear(focus)}
         </p>
         <Button
           type="button"
@@ -193,7 +194,7 @@ export function Calendar({
           <ChevronRight />
         </Button>
       </div>
-      <div ref={grid} id={id} role="grid" aria-label={format(focus, 'MMMM yyyy')} onKeyDown={onKeyDown}>
+      <div ref={grid} id={id} role="grid" aria-label={monthYear(focus)} onKeyDown={onKeyDown}>
         <div role="row" className="grid grid-cols-7">
           {WEEKDAYS.map((d) => (
             <span key={d} role="columnheader" className="grid h-7 place-items-center text-2xs text-subtle-foreground">
@@ -212,7 +213,7 @@ export function Calendar({
                     type="button"
                     data-day={key}
                     tabIndex={key === focused ? 0 : -1}
-                    aria-label={format(day, 'EEEE d MMMM yyyy')}
+                    aria-label={longDay(day)}
                     aria-current={key === today ? 'date' : undefined}
                     onClick={() => onSelect(key)}
                     onFocus={() => key !== focused && setFocus(day)}
@@ -223,7 +224,7 @@ export function Calendar({
                       key === picked && 'bg-foreground text-background hover:bg-foreground',
                     )}
                   >
-                    {day.getDate()}
+                    {formatDay(day, 'number')}
                   </button>
                 </span>
               );

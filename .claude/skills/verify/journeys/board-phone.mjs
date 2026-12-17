@@ -185,6 +185,45 @@ export default async ({ page, url, state, rpc, shot }) => {
     "the view bar fits on the screen",
     bar,
   );
+  // Every tool is in reach (F39, QH-14): those across the bar are on screen, More holds the rest, and the
+  // controls are 44px targets.
+  const tools = await f.evaluate(() => {
+    const shown = [...document.querySelectorAll("#tools button")].filter((b) => b.offsetParent);
+    const off = shown
+      .filter((b) => { const r = b.getBoundingClientRect(); return r.left < 0 || r.right > innerWidth; })
+      .map((b) => b.getAttribute("aria-label"));
+    const kinds = [...document.querySelectorAll("#tools [data-tool]")].map((b) => b.dataset.tool);
+    const onBar = shown.map((b) => b.dataset.tool).filter(Boolean);
+    const small = [...shown, document.getElementById("toggleSide")]
+      .map((b) => b.getBoundingClientRect())
+      .filter((r) => r.width < 44 || r.height < 44).length;
+    return { off, kinds, onBar, small };
+  });
+  expect(!tools.off.length, "every tool on the bar is on screen", tools.off);
+  expect(!tools.small, "the tools and the inspector toggle are 44px targets", tools);
+  await f.locator("#tools").getByRole("button", { name: "More to add" }).tap();
+  const more = await f.evaluate(() =>
+    [...document.querySelectorAll("#moreMenu [data-more-add]")]
+      .filter((b) => b.offsetParent)
+      .map((b) => ({ kind: b.dataset.moreAdd, h: b.getBoundingClientRect().height, in: b.getBoundingClientRect().right <= innerWidth })),
+  );
+  expect(
+    tools.kinds.every((k) => tools.onBar.includes(k) || more.some((m) => m.kind === k)) &&
+      more.every((m) => m.h >= 44 && m.in),
+    "More holds every tool the bar has no room for, as 44px rows",
+    { tools, more },
+  );
+  await shot("board-phone-more");
+  await page.keyboard.press("Escape");
+  await f.locator("#tools").getByRole("button", { name: "More to add" }).tap();
+  const cardsBefore = await f.evaluate(() => Atlas.board.cards.length);
+  await f.locator("#moreMenu").getByRole("menuitem", { name: "Code" }).tap();
+  const added = await f
+    .waitForFunction(() => Atlas.board.cards.some((c) => c.components?.[0]?.kind === "code"), null, { timeout: 5000 })
+    .then(() => true, () => false);
+  expect(added, "a tool from More adds its card");
+  await f.evaluate(() => Atlas.undo());
+  await f.waitForFunction((n) => Atlas.board.cards.length === n, cardsBefore, { timeout: 5000 });
   await shot("board-phone-open");
 
   // Swipes on empty canvas and on a card, and a pinch: the camera moves, the cards stay.
@@ -243,6 +282,14 @@ export default async ({ page, url, state, rpc, shot }) => {
     "every button on the bar over the card is on screen",
     offScreen,
   );
+  const smallOnBar = await f.evaluate(() =>
+    [...document.querySelectorAll("#selbar button")]
+      .filter((b) => b.offsetParent)
+      .map((b) => ({ name: b.getAttribute("aria-label") || b.textContent.trim(), r: b.getBoundingClientRect() }))
+      .filter(({ r }) => r.width < 44 || r.height < 44)
+      .map(({ name, r }) => `${name} ${Math.round(r.width)}x${Math.round(r.height)}`),
+  );
+  expect(!smallOnBar.length, "every button on the bar over the card is a 44px target", smallOnBar);
   const text = f.locator('#viewport [data-c="A"] [data-edit="text"]');
   await tap(Object.values(await centre(text)));
   expect(
@@ -256,7 +303,18 @@ export default async ({ page, url, state, rpc, shot }) => {
   await page.keyboard.press("End");
   await page.keyboard.type(", then saved");
   await shot("board-phone-writing");
-  await tap(empty);
+  /* Empty canvas as it is now: the bar over the selected card (three rows of 44px targets) covers the top of the
+     window, where the swipes began. */
+  const clear = await f.evaluate(() => {
+    for (let y = innerHeight - 160; y > 40; y -= 16)
+      for (const x of [innerWidth - 24, 24]) {
+        const el = document.elementFromPoint(x, y);
+        if (el?.closest("#stage") && !el.closest("[data-c], [data-arrow], [data-frame], .adder, .dot, .rz, .grip")) return [x, y];
+      }
+    return null;
+  });
+  expect(!!clear, "there is empty canvas to tap", clear);
+  await tap([box.x + clear[0], box.y + clear[1]]);
   expect(
     await f.evaluate(
       () => !document.activeElement?.isContentEditable && !Atlas.sc,

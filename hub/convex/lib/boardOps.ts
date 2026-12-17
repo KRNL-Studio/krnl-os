@@ -30,6 +30,9 @@ function assign(target: BoardNode, patch: unknown) {
   if (patch === null || patch === undefined) return;
   for (const [key, value] of Object.entries(patch)) setField(target, key, value);
 }
+/** An arrow joins two cards: an object with two ends, each naming a card. The canvas's arrowOk is the same. */
+const arrowOk = (arrow: unknown): arrow is BoardNode =>
+  isObject(arrow) && [arrow.from, arrow.to].every((end) => isObject(end) && typeof end.cardId === 'string');
 /** The canvas's clamp for an insertion point: `null` or absent means the end. */
 const clampAt = (index: unknown, length: number) =>
   index == null ? length : Math.max(0, Math.min(index as number, length));
@@ -233,17 +236,18 @@ const APPLY: Record<string, (board: BoardNode, op: BoardNode) => BoardOp | null>
   createCard(board, op) {
     const cards = op.parentId ? cardOf(board, op.parentId)?.children : board.cards;
     if (!Array.isArray(cards)) return noop();
-    if (!isObject(op.card)) return null;
+    if (!isObject(op.card) || typeof op.card.id !== 'string' || !op.card.id) return null;
     // Where it goes, not simply last: undoing a delete gives back the board that was there.
     cards.splice(clampAt(op.index, cards.length), 0, op.card);
     if (Array.isArray(op.arrows) && op.arrows.length) {
       if (!Array.isArray(board.arrows)) board.arrows = [];
       const arrows = board.arrows as unknown[];
       for (const entry of op.arrows as unknown[]) {
-        // History written before an arrow carried its place holds bare arrows.
-        if (isObject(entry) && entry.arrow)
-          arrows.splice(Math.max(0, Math.min(entry.index as number, arrows.length)), 0, entry.arrow);
-        else arrows.push(entry);
+        // History written before an arrow carried its place holds bare arrows. One that does not join two
+        // cards is left out.
+        if (isObject(entry) && entry.arrow) {
+          if (arrowOk(entry.arrow)) arrows.splice(Math.max(0, Math.min(entry.index as number, arrows.length)), 0, entry.arrow);
+        } else if (arrowOk(entry)) arrows.push(entry);
       }
     }
     return { type: 'deleteCard', cardId: op.card.id };
@@ -269,9 +273,9 @@ const APPLY: Record<string, (board: BoardNode, op: BoardNode) => BoardOp | null>
     return { type: 'createCard', parentId: found.parent?.id ?? null, index, card: found.card, arrows: orphaned };
   },
   createArrow(board, op) {
+    if (!arrowOk(op.arrow)) return null;
     if (!Array.isArray(board.arrows)) board.arrows = [];
     const arrows = board.arrows as unknown[];
-    if (!isObject(op.arrow)) return null;
     arrows.splice(clampAt(op.index, arrows.length), 0, op.arrow);
     return { type: 'deleteArrow', arrowId: op.arrow.id };
   },
@@ -470,4 +474,45 @@ export function stringifyBoard(value: unknown, keepUndefined = false): string {
     } else out.push(JSON.stringify(v) ?? 'null');
   }
   return out.join('');
+}
+
+/** One card of a board as the list of boards draws it: a box with a label. */
+type BoardPreviewBox = { x: number; y: number; w: number; h: number; label: string };
+
+const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const text = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+/** The first `n` UTF-16 units of a label, never half a character: the core's js_slice is the same. */
+const head = (s: string, n: number) => {
+  const cut = s.slice(0, n);
+  return /[\ud800-\udbff]$/.test(cut) ? cut.slice(0, -1) : cut;
+};
+
+/**
+ * What the list of boards shows of one board: its key, how many cards it holds, and up to 24 of those cards
+ * as boxes with a label. A snapshot is anyone's to write, so a value is read only when it has the type the
+ * list shows. A card that is not an object, or has no numeric place, is left out; a size that is not a number
+ * is the default; a label that is not text is empty. The Rust core's board_summary (boards.rs) is the same.
+ */
+export function boardSummary(board: unknown): { key: string; cards: number; preview: BoardPreviewBox[] } {
+  const b = isObject(board) ? board : {};
+  const cards = list(b.cards);
+  const preview: BoardPreviewBox[] = [];
+  for (const c of cards.slice(0, 24)) {
+    if (!isObject(c) || !finite(c.x) || !finite(c.y)) continue;
+    const size = (key: string, fallback: number) => {
+      const box = c[key];
+      const v = isObject(box) ? box.value : undefined;
+      return finite(v) ? v : fallback;
+    };
+    const first = list(c.components)[0];
+    const label = isObject(first) ? (text(first.text) ?? text(first.title) ?? '') : '';
+    preview.push({
+      x: c.x,
+      y: c.y,
+      w: Math.max(100, Math.min(760, size('width', 380))),
+      h: Math.max(80, Math.min(500, size('height', 180))),
+      label: head(label, 36),
+    });
+  }
+  return { key: text(b.id) ?? '', cards: cards.length, preview };
 }

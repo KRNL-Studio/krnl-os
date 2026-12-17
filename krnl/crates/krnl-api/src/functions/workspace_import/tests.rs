@@ -95,7 +95,9 @@ fn seed() -> Source {
     );
     w.put(
         Table::BoardOps,
-        json!({ "boardId": board, "hid": "h1", "by": w.me, "label": "Add card", "op": "{}", "inv": "{}" }),
+        json!({ "boardId": board, "hid": "h1", "by": w.me, "label": "Add card",
+                "op": "{\"type\":\"createCard\",\"parentId\":null,\"card\":{\"id\":\"c1\",\"x\":0,\"y\":0}}",
+                "inv": "{\"type\":\"deleteCard\",\"cardId\":\"c1\"}" }),
     );
     w.put(
         Table::BoardComments,
@@ -1134,4 +1136,142 @@ async fn what_a_message_says_of_its_files_is_made_again_from_the_stored_file() {
     let mine: Vec<_> = claims.iter().filter(|c| c["messageId"] == message["_id"]).collect();
     assert_eq!(mine.len(), 2, "{mine:?}");
     assert_eq!(left_out_of(&report)["messageFiles"]["rows"], 4);
+}
+
+/// A board and its changes come in only as a board and changes written here would: within the size, of a depth
+/// the canvas reads, of known change types, and with every place and size a number. The rest stay out and are
+/// reported, and the changes of a board that stays out go with it.
+#[test]
+fn a_board_or_change_a_write_would_refuse_stays_out_and_is_reported() {
+    let w = World::new("import-boards");
+    let ws = w.ws.clone();
+    let good = w.ok(&w.owner, "boards:create", json!({ "workspaceId": ws, "name": "Good" }));
+    let bad = w.ok(&w.owner, "boards:create", json!({ "workspaceId": ws, "name": "Bad" }));
+    let op = |hid: &str, op: &str| json!({ "hid": hid, "label": hid, "op": op, "inv": "{\"type\":\"noop\"}" });
+    for board in [&good, &bad] {
+        let ops = json!([op("h1", r#"{"type":"moveCard","cardId":"c","x":1,"y":2}"#)]);
+        w.ok(&w.owner, "boards:appendOps", json!({ "boardId": board, "ops": ops }));
+    }
+    let (bytes, _) = export_zip_edited(&w, &w.owner, &ws, &[], |tables| {
+        for row in tables.get_mut("boards").unwrap() {
+            if row["_id"] == bad {
+                row["board"] = json!(r#"{"cards":[{"id":"c","x":"0;position:fixed;inset:0","y":0}]}"#);
+            }
+        }
+        let ops = tables.get_mut("boardOps").unwrap();
+        let template = ops.iter().find(|o| o["boardId"] == good).unwrap().clone();
+        for (hid, change) in [
+            ("h2", r#"{"type":"constructor"}"#),
+            ("h3", r#"{"type":"moveCard","cardId":"c","x":"1px","y":2}"#),
+            ("h4", "not json"),
+        ] {
+            let mut row = template.clone();
+            row["_id"] = json!(new_id(Table::BoardOps));
+            row["hid"] = json!(hid);
+            row["op"] = json!(change);
+            ops.push(row);
+        }
+    });
+    let report = import_into(&w, &w.owner, bytes).unwrap();
+    let left = left_out_of(&report);
+    assert_eq!(left["boards"]["rows"], 1, "{report}");
+    assert_eq!(left["boards"]["why"], "Its board has a place or size that is not a number.");
+    // Three bad changes on the good board, and the bad board's own change as an orphan.
+    assert_eq!(left["boardOps"]["rows"], 4, "{report}");
+    let new_ws = report["workspaceId"].as_str().unwrap();
+    let boards = rows_of(&w, new_ws, Table::Boards);
+    let names: Vec<&str> = boards.iter().map(|b| str_of(b, "name")).collect();
+    assert!(names.contains(&"Good") && !names.contains(&"Bad"), "{names:?}");
+    let good = boards.iter().find(|b| str_of(b, "name") == "Good").unwrap();
+    let kept: Vec<String> = rows_of(&w, new_ws, Table::BoardOps)
+        .iter()
+        .filter(|o| str_of(o, "boardId") == str_of(good, "_id"))
+        .map(|o| str_of(o, "hid").to_owned())
+        .collect();
+    assert_eq!(kept, ["h1"]);
+}
+
+#[test]
+fn imported_boards_and_changes_need_the_same_parents_and_field_types_as_writes() {
+    let w = World::new("import-boards");
+    let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Design" }));
+    let folder = w.ok(&w.owner, "folders:create", json!({ "projectId": project, "name": "Plans" }));
+    let board = w.ok(
+        &w.owner,
+        "boards:create",
+        json!({ "workspaceId": w.ws, "projectId": project, "folderId": folder, "name": "Roadmap", "board": r#"{"cards":[]}"# }),
+    );
+    let change = json!({
+        "hid": "step1", "label": "Create card",
+        "op": r#"{"type":"createCard","card":{"id":"c1","x":5,"y":6}}"#,
+        "inv": r#"{"type":"deleteCard","cardId":"c1"}"#
+    });
+    w.ok(&w.owner, "boards:appendOps", json!({ "boardId": board, "ops": [change] }));
+
+    for (case, boards, changes) in [
+        ("unchanged", 1, 1),
+        ("folder without a project", 0, 0),
+        ("change on a project", 1, 0),
+        ("numeric name", 0, 0),
+        ("text cursor", 0, 0),
+    ] {
+        let (bytes, _) = export_zip_edited(&w, &w.owner, &w.ws, &[], |tables| {
+            let row = &mut tables.get_mut("boards").unwrap()[0];
+            match case {
+                "unchanged" => {}
+                "folder without a project" => {
+                    row.as_object_mut().unwrap().remove("projectId");
+                }
+                "change on a project" => tables.get_mut("boardOps").unwrap()[0]["boardId"] = project.clone(),
+                "numeric name" => row["name"] = json!(7),
+                "text cursor" => row["snapshotAt"] = json!("0"),
+                _ => unreachable!(),
+            }
+        });
+        let to = World::new("imported-boards");
+        let report = import_into(&to, &to.owner, bytes).unwrap();
+        assert_eq!(count_all(&to, Table::Boards), boards, "{case}: {report}");
+        // A change pointing at a project would be invisible in a query by board.
+        assert_eq!(count_all(&to, Table::BoardOps), changes, "{case}: {report}");
+        let left = left_out_of(&report);
+        if boards == 0 {
+            assert_eq!(left["boards"]["rows"], 1, "{case}: {report}");
+        }
+        if changes == 0 {
+            assert_eq!(left["boardOps"]["rows"], 1, "{case}: {report}");
+        }
+    }
+}
+
+#[test]
+fn the_board_checks_name_what_is_wrong() {
+    use super::super::boards::imported_row_problem;
+    let row = |v: Value| v.as_object().unwrap().clone();
+    let deep = format!("{{\"cards\":[],\"x\":{}0{}}}", "[".repeat(20_001), "]".repeat(20_001));
+    for (board, want) in [
+        (json!(r#"{"id":"b","cards":[{"id":"c","x":1,"y":2}]}"#), None),
+        (json!(7), Some("Its board is not text.")),
+        (json!("{"), Some("Its board is not valid JSON.")),
+        (json!("null"), Some("Its board is not valid JSON.")),
+        (json!(deep), Some("Its board is not valid JSON.")),
+        (json!("x".repeat(super::super::board_ops::MAX_BOARD + 1)), Some("Its board is too large.")),
+        (
+            json!(r#"{"cards":[{"id":"c","width":{"mode":"fixed","value":"9"}}]}"#),
+            Some("Its board has a place or size that is not a number."),
+        ),
+    ] {
+        let board_row = row(json!({ "board": board, "name": "Map", "snapshotAt": 0 }));
+        assert_eq!(imported_row_problem("boards", &board_row), want, "{board}");
+    }
+    let board_id = new_id(Table::Boards);
+    let change = |op: Value| {
+        row(json!({ "boardId": board_id, "hid": "h", "label": "l", "op": op, "inv": r#"{"type":"noop"}"# }))
+    };
+    assert_eq!(imported_row_problem("boardOps", &change(json!(r#"{"type":"noop"}"#))), None);
+    assert!(imported_row_problem("boardOps", &change(json!(r#"{"type":"toString"}"#))).is_some());
+    assert!(imported_row_problem("boardOps", &change(json!({ "type": "noop" }))).is_some());
+    let mut bad_hid = change(json!(r#"{"type":"noop"}"#));
+    bad_hid.insert("hid".into(), json!(1));
+    assert!(imported_row_problem("boardOps", &bad_hid).is_some());
+    assert_eq!(imported_row_problem("issues", &row(json!({ "board": 7 }))), None);
 }

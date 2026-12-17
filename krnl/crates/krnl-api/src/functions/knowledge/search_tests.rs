@@ -779,3 +779,19 @@ fn snippets_drop_a_matching_raw_heading_ending_in_a_lone_carriage_return() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["snippet"], "");
 }
+
+#[test]
+fn board_search_separates_the_name_from_the_first_card() {
+    let l = library("search-board-name");
+    let w = &l.w;
+    let board = w.ok(
+        &w.owner,
+        "boards:create",
+        json!({"workspaceId": w.ws, "projectId": l.project, "name": "Marshboard",
+            "board": r#"{"name":"Marshboard","cards":[{"id":"card","components":[{"type":"text","text":"Marshcard"}]}]}"#}),
+    );
+    let hits = l.all(&l.sam.0, json!({"q": "Marshcard", "type": "board"}));
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["id"], board);
+    assert_eq!(hits[0]["snippet"], "Marshcard");
+}

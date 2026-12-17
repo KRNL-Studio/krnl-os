@@ -3,6 +3,7 @@ tests/agent-cost.test.ts
 tests/backend-transport.test.ts
 tests/backend.test.ts
 tests/boardOpsParity.test.ts
+tests/boardSummary.test.ts
 tests/branch-name.test.ts
 tests/build-commit.test.ts
 tests/canvas-versions.test.ts

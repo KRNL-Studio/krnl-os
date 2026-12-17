@@ -23,7 +23,7 @@ use crate::functions::agents::{
 use crate::functions::js::{js_number, js_slice, truthy};
 use crate::functions::keys::new_secret;
 use crate::functions::members::ASKER_LEFT;
-use crate::functions::notify::{notify, Notice};
+use crate::functions::notify::{acting_runs, notify, Notice};
 use crate::functions::run_policy::{moved_run_refusal, refuse_moved_run, run_level_of, starters_live, RunLevel};
 use crate::functions::runs::{
     anyone, fail, fail_queued, finish, get, given, id, js_slice_end, present, prompt_for, text, EXPIRED,
@@ -319,6 +319,7 @@ fn withhold(ctx: &Ctx, w: &Write, run: &Doc, agent: &Doc) -> AppResult<()> {
             workspace_id: str_of(run, "workspaceId").to_owned(),
             kind: "run",
             actor_id: Some(id(agent).to_owned()),
+            actor_runs: acting_runs(ctx, w, agent)?,
             title: format!("{} did not start", str_of(agent, "name")),
             preview: Some(WITHHELD.to_owned()),
             run_id: Some(id(run).to_owned()),

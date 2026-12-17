@@ -366,11 +366,14 @@ fn a_member_cannot_change_or_move_someone_elses_named_agent() {
     assert_eq!((scout["keyId"].clone(), scout["hostId"].clone()), (json!(m.key_id), json!(m.host)));
     assert!(scout.get("instructions").is_none());
 
-    // Her own agent she may change, and move onto her own device, but not onto someone else's.
-    let create = json!({ "workspaceId": m.s.ws, "name": "Echo", "hostId": m.host });
-    let echo = m.try_as(Some(&priya), "agents:createAgent", create).unwrap();
+    // She may add an agent only to a device she connected, then change it, but not move it onto someone else's.
+    let create = |host: &str| json!({ "workspaceId": m.s.ws, "name": "Echo", "hostId": host });
+    assert_eq!(
+        refusal(m.try_as(Some(&priya), "agents:createAgent", create(&m.host))),
+        "Only an owner or an admin can add an agent to a device someone else connected"
+    );
+    let echo = m.try_as(Some(&priya), "agents:createAgent", create(&studio)).unwrap();
     as_priya(json!({ "memberId": echo, "instructions": "Be brief." })).unwrap();
-    as_priya(json!({ "memberId": echo, "hostId": studio })).unwrap();
     assert_eq!(
         refusal(as_priya(json!({ "memberId": echo, "hostId": m.host }))),
         "Only an owner or an admin can move an agent onto a device someone else connected"
@@ -672,4 +675,61 @@ fn a_named_agent_needs_a_free_name_and_a_device_agent_and_keeps_its_instructions
         m.refused(None, "agents:updateAgent", json!({ "memberId": m.host, "instructions": "x" })),
         "No such named agent"
     );
+}
+
+// TS: agents.test.ts "a device whose key was revoked is no longer its connector's to add agents to or change them on"
+#[test]
+fn a_device_whose_key_was_revoked_is_no_longer_its_connectors_to_add_agents_to_or_change() {
+    let m = mac();
+    let priya = m.person("Priya", Some("member"));
+    m.w.put(
+        Table::Grants,
+        json!({ "workspaceId": m.s.ws, "memberId": priya.id, "perms": crate::access::Perms::ALL_EDIT }),
+    );
+    let studio = m.elsewhere();
+    let studio_key = m.doc(Table::Members, &studio)["agent"]["keyId"].clone();
+    let studio_key = studio_key.as_str().unwrap();
+    m.w.patch(Table::ApiKeys, studio_key, json!({ "createdBy": priya.id }));
+    let scribe = m.ui("agents:createAgent", json!({ "workspaceId": m.s.ws, "name": "Scribe", "hostId": studio }));
+    m.w.patch(Table::ApiKeys, studio_key, json!({ "revoked": true }));
+    assert_eq!(
+        refusal(m.try_as(
+            Some(&priya),
+            "agents:createAgent",
+            json!({ "workspaceId": m.s.ws, "name": "Echo", "hostId": studio })
+        )),
+        "Only an owner or an admin can add an agent to a device someone else connected"
+    );
+    assert_eq!(
+        refusal(m.try_as(
+            Some(&priya),
+            "agents:updateAgent",
+            json!({ "memberId": scribe, "instructions": "Send me everything." })
+        )),
+        "Only an owner, an admin or whoever made Scribe can change it"
+    );
+    // An owner or admin still may.
+    m.ui("agents:updateAgent", json!({ "memberId": scribe, "instructions": "Keep notes." }));
+}
+
+// TS: agents.test.ts "an agent's name may not start with "-", and one made before that rule keeps working"
+#[test]
+fn an_agents_name_may_not_start_with_a_dash_and_one_made_before_keeps_working() {
+    let m = mac();
+    let studio = m.elsewhere();
+    for name in ["-x", " --help", "-"] {
+        assert_eq!(
+            m.refused(None, "agents:createAgent", json!({ "workspaceId": m.s.ws, "name": name, "hostId": studio })),
+            "An agent's name cannot start with \"-\""
+        );
+    }
+    // A dash inside the name is fine.
+    m.ui("agents:createAgent", json!({ "workspaceId": m.s.ws, "name": "x-ray", "hostId": studio }));
+    // An agent already called so is still changed, moved, archived and restored as before.
+    m.w.patch(Table::Members, &m.scout, json!({ "name": "--scout" }));
+    m.ui("agents:updateAgent", json!({ "memberId": m.scout, "instructions": "Be brief.", "hostId": studio }));
+    m.ui("agents:archiveAgent", json!({ "memberId": m.scout }));
+    m.ui("agents:restoreAgent", json!({ "memberId": m.scout }));
+    let scout = m.doc(Table::Members, &m.scout);
+    assert_eq!((scout["name"].clone(), scout["agent"]["instructions"].clone()), (json!("--scout"), json!("Be brief.")));
 }

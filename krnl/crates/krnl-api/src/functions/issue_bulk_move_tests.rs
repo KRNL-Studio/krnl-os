@@ -194,6 +194,24 @@ fn anyone_but_an_admin_moves_issues_only_where_nobody_new_would_see_them() {
     assert!(m.moving(&client, json!({ "issueIds": [one], "projectId": m.ops })).is_err());
 }
 
+#[test]
+fn an_archived_destination_is_named_only_to_someone_who_could_move_issues_into_it() {
+    let m = Moves::new("move-archived-name");
+    // A client who can edit issues in Ops, and sees nothing of Vale.
+    let perms = json!({ "chat": "view", "issues": "edit", "docs": "view", "boards": "view", "agents": "none" });
+    let code = m.w.ui("rooms:createCode", json!({ "workspaceId": m.s.ws, "projectId": m.ops, "perms": perms }));
+    let client = person("client");
+    m.w.ui_as(&client, "users:ensure", json!({})).unwrap();
+    m.w.ui_as(&client, "rooms:enter", json!({ "code": code["display"] })).unwrap();
+    let one = m.file_by("Theirs", &client, &m.ops)["id"].as_str().unwrap().to_owned();
+    m.w.ui("projects:update", json!({ "projectId": m.vale, "status": "archived" }));
+    let said = m.moving(&client, json!({ "issueIds": [one], "projectId": m.vale })).unwrap_err().to_string();
+    assert!(!said.contains("Vale") && !said.contains("archived"), "{said}");
+    // Someone who could move issues there is told why they cannot.
+    let said = m.moving(&m.rohit(), json!({ "issueIds": [one], "projectId": m.vale })).unwrap_err().to_string();
+    assert!(said.contains("Vale is archived. Restore it to move issues into it."), "{said}");
+}
+
 // TS: hub/convex/issueBulk.test.ts:374
 #[test]
 fn who_may_see_a_moved_issue_is_decided_by_lasting_access_not_by_a_run_that_narrows_an_agent_for_now() {

@@ -68,12 +68,17 @@ fn stored_markdown(markdown: &str) -> Vec<Value> {
 }
 
 fn save(p: &Page, blocks: Vec<Value>) {
+    save_by(p, &p.w.me, blocks);
+}
+
+/// The page becomes these blocks, written by member `by`.
+fn save_by(p: &Page, by: &str, blocks: Vec<Value>) {
     let ctx = Ctx::new(&p.w.app, &p.w.owner);
     p.w.app
         .store
         .write(|w| {
             let doc = w.get(Table::Docs, &p.doc)?.unwrap();
-            notify_mentions(&ctx, w, &doc, doc.get("blocks"), &blocks, &p.w.me).map_err(anyhow::Error::from)?;
+            notify_mentions(&ctx, w, &doc, doc.get("blocks"), &blocks, by).map_err(anyhow::Error::from)?;
             w.patch(Table::Docs, &p.doc, fields(json!({ "blocks": blocks })))?;
             Ok(())
         })
@@ -488,4 +493,31 @@ async fn public_document_writes_cannot_persist_primitive_blocks_for_read_or_tran
     let exported = &exported["results"][0];
     assert_eq!(exported["status"], "success", "{exported}");
     assert_eq!(exported["value"]["blocks"], before.1["result"]["blocks"]);
+}
+
+// TS: hub/convex/docMentions.test.ts, "a guest's mention tells no one their directory hides"
+#[test]
+fn a_guests_mention_tells_no_one_their_directory_hides() {
+    let p = page();
+    // An agent on Rohit's device holds a workspace-wide grant: it reads the page, and a guest of Vale does not see it.
+    let key = p.w.put(Table::ApiKeys, json!({ "workspaceId": p.w.ws, "createdBy": p.w.me, "perms": Perms::ALL_EDIT }));
+    let codex = p.w.add_agent("codex@rog");
+    p.w.patch(Table::Members, &codex, json!({ "agent": { "keyId": key } }));
+    p.w.put(Table::Grants, json!({ "workspaceId": p.w.ws, "memberId": codex, "perms": Perms::ALL_EDIT }));
+    let client = p.client.clone();
+    save_by(&p, &client, vec![paragraph("a", vec![named(&codex, "codex@rog"), json!("check the venue")])]);
+    assert!(notices(&p).is_empty());
+    // A member's mention of the same agent tells it.
+    let priya = p.priya.clone();
+    save_by(
+        &p,
+        &priya,
+        vec![
+            paragraph("a", vec![named(&codex, "codex@rog"), json!("check the venue")]),
+            paragraph("b", vec![named(&codex, "codex@rog"), json!("and the menu")]),
+        ],
+    );
+    let told = notices(&p);
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0]["recipientId"], json!(codex));
 }

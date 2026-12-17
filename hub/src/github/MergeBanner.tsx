@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
 import type { FunctionReturnType } from 'convex/server';
-import { format } from 'date-fns';
+import { shortDay } from '@/lib/dates';
 import { GitMerge } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -240,7 +240,7 @@ function Proposals({ rows, canAccept, all }: { rows: Proposal[]; canAccept: bool
                 <a href={r.url} target="_blank" rel="noreferrer" className="hover:underline">
                   {r.repo}#{r.number}
                 </a>{' '}
-                merged {format(r.mergedAt, 'd MMM')}: {STATUS[r.status].label} to {STATUS[r.to].label}
+                merged {shortDay(r.mergedAt)}: {STATUS[r.status].label} to {STATUS[r.to].label}
               </p>
             </div>
             {canAccept && (

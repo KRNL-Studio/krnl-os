@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
-import { api } from './_generated/api';
+import { api, internal } from './_generated/api';
+import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
 
 async function world() {
@@ -216,4 +217,29 @@ test("an issue's activity names only the mentioned members of its workspace whom
     (await who.query(api.issues.activity, { issueId: i.id, paginationOpts: { numItems: 10, cursor: null } })).page[0].names;
   expect(await names(gita)).toEqual({ [id('Rohit')]: 'Rohit' });
   expect(await names(owner)).toEqual({ [id('Rohit')]: 'Rohit', [id('Olu')]: 'Olu' });
+});
+
+test("a guest's comment names and tells only the members their directory shows", async () => {
+  const { t, owner, ws, vale, priya } = await world();
+  const ops = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Ops' });
+  const gita = await signIn(t, 'Gita');
+  await gita.mutation(api.rooms.enter, { code: (await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: vale })).display });
+  const olu = await signIn(t, 'Olu');
+  await olu.mutation(api.rooms.enter, { code: (await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: ops })).display });
+  // An agent on the owner's device holds a workspace-wide grant: it sees Vale, and a guest of Vale does not see it.
+  const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'ROG' });
+  await t.mutation(internal.agentApi.call, { tokenHash: await sha256(key), agent: 'codex@rog', action: 'checkin', args: {} });
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
+  const told = (who: string) =>
+    t.run((ctx) => ctx.db.query('notifications').withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', id(who))).take(50));
+
+  const i = await owner.mutation(api.issues.create, { projectId: vale, title: 'Launch' });
+  await gita.mutation(api.issues.comment, { issueId: i.id, body: `<@${id('Rohit')}> <@${id('Olu')}> <@${id('codex@rog')}> ready?` });
+  expect((await owner.query(api.inbox.list, { workspaceId: ws })).map((x) => x.n.preview)).toEqual(['@Rohit @someone @someone ready?']);
+  expect(await told('Olu')).toEqual([]);
+  expect(await told('codex@rog')).toEqual([]);
+  // A member's comment naming the same agent tells it, by name.
+  await priya.mutation(api.issues.comment, { issueId: i.id, body: `<@${id('codex@rog')}> ready?` });
+  expect((await told('codex@rog')).map((n) => n.preview)).toEqual(['@codex@rog ready?']);
 });

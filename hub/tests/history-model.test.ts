@@ -68,7 +68,7 @@ test('a session row says project, source and length; the date is its trailing ce
 
 test('dates read as a list says them', () => {
   const now = new Date(2026, 11, 5, 12).getTime();
-  expect(when(now - 3 * 3_600_000, now)).toMatch(/3 hours ago/);
+  expect(when(now - 3 * 3_600_000, now)).toBe('3h');
   expect(when(new Date(2026, 10, 12).getTime(), now)).toBe('12 Nov');
   expect(when(new Date(2025, 10, 12).getTime(), now)).toBe('12 Nov 2025');
 });

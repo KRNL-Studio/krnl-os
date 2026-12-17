@@ -160,26 +160,73 @@ const Selbar = (() => {
     return x0 === Infinity ? null : { left: x0, top: y0, right: x1, bottom: y1 };
   }
 
+  /* The top of the bars at the foot of the window (the tool bar and the view bar) over the columns from x0 to x1:
+     what is drawn lower is under them. */
+  function footTop(x0, x1) {
+    let top = innerHeight;
+    for (const id of ['tools', 'status']) {
+      const el = document.getElementById(id);
+      const b = el && el.getClientRects().length ? el.getBoundingClientRect() : null;
+      if (b && b.width && b.left < x1 && x0 < b.right) top = Math.min(top, b.top);
+    }
+    return top;
+  }
+
+  // Keep the row's position out of the cached card markup. Moving it must not replace a draft input.
+  let raisedAdder = null;
+
+  /* The row that adds a part hangs below a selected card. Where it would be under the bars at the foot of the
+     window, it goes above the card instead, when there is room there: that row is how a part is added, so it is
+     never left where it cannot be pressed. Returns the row when it is above the card, for this bar to clear. */
+  function placeAdder(s) {
+    // While the board moves under it the row stays where it was: it is placed again once the board stops.
+    if (moving) return null;
+    const id = s?.cards?.length === 1 ? s.cards[0].id : null;
+    const adder = id ? cardElement(id)?.querySelector(':scope > .adder') : null;
+    const r = adder?.getBoundingClientRect();
+    let up = false;
+    if (r && r.height) {
+      const card = adder.parentElement.getBoundingClientRect();
+      const gap = 8 * camera.z;
+      // Above, it needs room for itself and for this bar over it, or the bar would fall to the foot of the window.
+      const room = card.top - gap - r.height - bar.offsetHeight - 10;
+      up = card.bottom + gap + r.height > footTop(r.left, r.right) - 8 && room >= 8;
+    }
+    const above = up ? adder : null;
+    if (raisedAdder !== above) {
+      raisedAdder?.classList.remove('up');
+      above?.classList.add('up');
+      raisedAdder = above;
+    }
+    return above;
+  }
+
   function place() {
     queued = 0;
     const s = subject();
-    const r = s && !moving ? rectOf(s) : null;
     const left = railInset() + 8;
     const right = innerWidth - (sidebarHidden() ? 8 : document.getElementById('side').offsetWidth + 8);
+    // On a short touch screen the first row can sit behind the inspector toggle, 12px from the edge.
+    const landscape = matchMedia('(pointer: coarse) and (orientation: landscape)').matches;
+    const barRight = landscape ? right - document.getElementById('toggleSide').offsetWidth - 12 : right;
+    bar.style.maxWidth = landscape ? `${barRight - left}px` : '';
+    const above = placeAdder(s);
+    const r = s && !moving ? rectOf(s) : null;
     if (!r || r.bottom < 0 || r.top > innerHeight || r.right < left || r.left > right) {
       bar.classList.remove('on');
       return;
     }
     const w = bar.offsetWidth, h = bar.offsetHeight, gap = 10;
-    let top = r.top - h - gap;
+    // Over the card, and over the row that adds a part when that is above it.
+    let top = Math.min(r.top, above ? above.getBoundingClientRect().top : r.top) - h - gap;
     if (top < 8) {
       // No room above: go below, clear of the "add a part" row a selected card shows.
       // Read off the page, so it is as tall as the zoom makes it.
-      const adder = s.cards?.length === 1 ? mountedEls.get(s.cards[0].id)?.querySelector(':scope > .adder') : null;
+      const adder = s.cards?.length === 1 ? cardElement(s.cards[0].id)?.querySelector(':scope > .adder') : null;
       const below = Math.max(r.bottom, adder ? adder.getBoundingClientRect().bottom : r.bottom);
       top = Math.min(below + gap, innerHeight - h - 8);
     }
-    const x = Math.min(Math.max((r.left + r.right) / 2 - w / 2, left), Math.max(left, right - w));
+    const x = Math.min(Math.max((r.left + r.right) / 2 - w / 2, left), Math.max(left, barRight - w));
     bar.style.transform = `translate(${Math.round(x)}px, ${Math.round(Math.max(8, top))}px)`;
     bar.classList.add('on');
   }
@@ -200,7 +247,7 @@ const Selbar = (() => {
       bar.setAttribute('aria-label', s?.arrow ? 'Arrow' : s?.cards.length > 1 ? `${s.cards.length} cards` : 'Card');
       if (focused) [...bar.querySelectorAll('button')].find(b => b.getAttribute('aria-label') === focused)?.focus();
     }
-    if (!s) { bar.classList.remove('on'); return; }
+    if (!s) { placeAdder(null); bar.classList.remove('on'); return; }
     schedule();
   }
 

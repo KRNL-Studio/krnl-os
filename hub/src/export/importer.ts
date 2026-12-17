@@ -103,7 +103,8 @@ function isReport(body: unknown): body is ImportReport {
   );
 }
 
-export const NO_ANSWER = 'The import could not reach the server. Check the connection and try again.';
+export const NO_ANSWER =
+  'The connection dropped before the server answered, so the import may still have finished. Check your workspaces before trying again.';
 
 /** How far the ZIP has gone up: bytes sent, of the whole. */
 export type Sent = (sent: number, total: number) => void;
@@ -145,7 +146,9 @@ export async function importWorkspaceExport(
   const response =
     onSent && typeof XMLHttpRequest !== 'undefined'
       ? await postWithProgress(IMPORT_PATH, headers, file, onSent)
-      : await fetchOn(client, IMPORT_PATH, { method: 'POST', headers, body: file });
+      : await fetchOn(client, IMPORT_PATH, { method: 'POST', headers, body: file }).catch(() => {
+          throw new Error(NO_ANSWER);
+        });
   if (response.status === 404 || response.status === 405) throw new Error(NOT_HERE);
   let body: unknown = null;
   try {

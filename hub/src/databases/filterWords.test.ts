@@ -42,7 +42,7 @@ test('relative dates read in days, and dates and numbers keep their own wording'
   });
   expect(chipParts({ propertyId: 'due', op: 'gte', value: { start: '2026-12-01T00:00:00Z' } }, due, members)).toEqual({
     op: 'is on or after',
-    values: ['2026-12-01'],
+    values: ['1 Dec 2026'],
   });
   expect(labelFor('gt', 'number')).toBe('is greater than');
   expect(labelFor('lte', 'number')).toBe('is at most');

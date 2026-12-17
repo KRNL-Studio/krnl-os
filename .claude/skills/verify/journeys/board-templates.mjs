@@ -6,8 +6,7 @@ import assert from 'node:assert/strict';
    the canvas and in the server's snapshot. Then Board actions' Insert template puts a retrospective and a
    decision flow beside what is there, each as one step that Undo takes back.
 
-   At phone width boards are made on a computer, so New board is not offered: a blank board is made through the
-   API and Insert template is used on it.
+   At phone width this journey starts with a blank board made through the API and uses Insert template on it.
 
    Run it with: node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-templates.mjs
    (and --phone). */

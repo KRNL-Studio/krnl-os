@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::super::agents::{authority_command, authority_digest, authority_id, authority_unavailable, local_authority};
 use super::super::args::{args, id_arg, nullable, optional};
 use super::super::docs::{create_doc, CreateDocArgs};
-use super::super::docs_node::{markdown_len, prepare_document, read_document};
+use super::super::docs_node::{prepare_document, read_document, MAX_DOCUMENT_LENGTH};
 use super::super::js::{js_len, js_number, js_trim};
 use super::super::prosemirror::{
     commit_prepared_document, initialize_document, live_document, settle_edits, take_rows, unique_row,
@@ -188,8 +188,8 @@ fn import_valid(a: &ImportArgs) -> AppResult<()> {
     if a.markdown.is_none() == a.blocks.is_none() {
         return Err(bad("Provide exactly one of markdown or blocks"));
     }
-    if a.markdown.as_deref().map_or(0, markdown_len) > 900_000
-        || a.blocks.as_ref().is_some_and(|b| stringified_len(&json!(b)) > 900_000)
+    if a.markdown.as_deref().map_or(0, js_len) > MAX_DOCUMENT_LENGTH
+        || a.blocks.as_ref().is_some_and(|b| stringified_len(&json!(b)) > MAX_DOCUMENT_LENGTH)
     {
         return Err(bad("Imported document exceeds 900,000 characters"));
     }

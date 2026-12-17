@@ -15,7 +15,7 @@ import {
   Settings2,
   Trash2,
 } from 'lucide-react';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { Ago } from '@/lib/Ago';
 import { toast } from 'sonner';
 import '@blocknote/shadcn/style.css';
 import './blocknote.css';
@@ -23,7 +23,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { DocumentDetails } from '@/knowledge/DocumentDetails';
 import { downloadFile } from '@/knowledge/templates';
-import { fullTime } from '@/knowledge/time';
+import { stamp } from '@/lib/dates';
 import { documentUrl, markdownHeading } from '@/knowledge/document';
 
 import { Button } from '@/components/ui/button';
@@ -54,6 +54,7 @@ import { errorText } from '@/lib/errors';
 import type { Crumb } from '@/components/ui/breadcrumb';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { DocProperties, type DocOwner } from './DocProperties';
+import { useTagEditor } from './useTagEditor';
 import { acknowledgeTitle, blurSavesTitle, normalizeTitle, serverTitleChange, TITLE_SAVE_MS } from './saveState';
 import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
@@ -113,6 +114,7 @@ function DocumentPage() {
   const mobile = useIsMobile();
   const [busy, setBusy] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const tagEditor = useTagEditor();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [editorGeneration, setEditorGeneration] = useState(0);
   const [outline, setOutline] = useState<OutlineItem[]>([]);
@@ -138,7 +140,11 @@ function DocumentPage() {
     handle.jump(openAt.current);
     openAt.current = null;
   }, []);
-  const back = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/docs`;
+  const back = `/w/${w.workspace._id}${entry ? `/p/${entry.project._id}` : ''}/docs`;
+  const pageLink = (target: { _id: string; workspaceId: string; projectId?: string }) =>
+    target.projectId && !w.projects.some((p) => p.project._id === target.projectId)
+      ? `/w/${target.workspaceId}/docs/${target._id}`
+      : documentUrl(target);
 
   // The title. What the field shows is the local draft; `known` is the last title the server
   // gave us. A change from elsewhere replaces the draft only while the draft is clean.
@@ -286,7 +292,9 @@ function DocumentPage() {
         />
         <div className="relative flex-1">
           <Empty
-            line="This page is archived"
+            line={canEdit && tagEditor.original
+              ? 'This page is archived. Restore it to finish editing tags'
+              : 'This page is archived'}
             action={
               canEdit ? { label: 'Restore', onClick: () => void restore() } : { label: 'Go to Knowledge', href: back }
             }
@@ -352,7 +360,7 @@ function DocumentPage() {
       await editorHandle.current?.flush();
       await update({ docId: doc._id, archived: true });
       const id = doc._id;
-      const url = documentUrl(doc);
+      const url = pageLink(doc);
       toast.success('Page archived', {
         duration: 8000,
         action: {
@@ -420,7 +428,7 @@ function DocumentPage() {
   const trail: Crumb[] = [
     ...knowledge,
     ...(folder ? [{ label: folder.name, to: `/w/${w.workspace._id}/p/${folder.projectId}/f/${folder._id}` }] : []),
-    ...(parent?.doc ? [{ label: normalizeTitle(parent.doc.title), to: documentUrl(parent.doc) }] : []),
+    ...(parent?.doc ? [{ label: normalizeTitle(parent.doc.title), to: pageLink(parent.doc) }] : []),
     { label: normalizeTitle(title || doc.title) },
   ];
   const panel = (
@@ -447,9 +455,9 @@ function DocumentPage() {
         actions={
           <>
             {/* Last edited, short, in text-3; who and when exactly are in the Hint (spec 7, Doc page). */}
-            <Hint label={`${editorName ? `Edited by ${editorName}, ` : ''}${fullTime(doc.updatedAt)}`}>
+            <Hint label={`${editorName ? `Edited by ${editorName}, ` : ''}${stamp(doc.updatedAt)}`}>
               <span className="hidden min-w-0 truncate text-xs text-subtle-foreground tabular-nums md:inline">
-                Edited {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
+                Edited <Ago at={doc.updatedAt} />
               </span>
             </Hint>
             {requestable && (
@@ -613,7 +621,13 @@ function DocumentPage() {
               </div>
             )}
             <div className="mt-3 px-4 sm:px-[54px]">
-              <DocProperties doc={doc} canEdit={canEdit} owner={owner} onSettings={() => setSettingsOpen(true)} />
+              <DocProperties
+                doc={doc}
+                canEdit={canEdit}
+                owner={owner}
+                tagEditor={tagEditor}
+                onSettings={() => setSettingsOpen(true)}
+              />
             </div>
             <div className="mt-6" onFocusCapture={warnBeforeEdit}>
               <Suspense fallback={<BodySkeleton />}>

@@ -248,3 +248,28 @@ test('an agent comments on a card, replies, resolves, reads and deletes, as a pe
   expect(await call('board_comment_delete', { comment: made.thread })).toEqual({ ok: true });
   expect((await read({ id: boardId })).threads).toEqual([]);
 });
+
+test("a guest's comment names and tells only the members their directory shows", async () => {
+  const { t, owner, ws } = await world();
+  const vale = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Vale' });
+  const ops = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Ops' });
+  const boardId = await owner.mutation(api.boards.create, { workspaceId: ws, projectId: vale, name: 'Vale plan', board: JSON.stringify({ id: 'v', name: 'Vale plan', theme: 'paper', links: [], arrows: [], cards: [card('c1', 0, 'Scope')] }) });
+  const gita = await signIn(t, 'Gita');
+  await gita.mutation(api.rooms.enter, { code: (await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: vale })).display });
+  const olu = await signIn(t, 'Olu');
+  await olu.mutation(api.rooms.enter, { code: (await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: ops })).display });
+  // An agent on the owner's device holds a workspace-wide grant: it sees the board, and a guest of Vale does not see it.
+  const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'ROG' });
+  await t.mutation(internal.agentApi.call, { tokenHash: await sha256(key), agent: 'codex@rog', action: 'checkin', args: {} });
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
+  const told = (who: string) =>
+    t.run((ctx) => ctx.db.query('notifications').withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', id(who))).take(50));
+
+  await gita.mutation(api.boardComments.add, { boardId, cardId: 'c1', body: `<@${id('Rohit')}> <@${id('Olu')}> <@${id('codex@rog')}> scope?` });
+  expect((await told('Rohit')).map((n) => n.preview)).toEqual(['@Rohit @someone @someone scope?']);
+  expect(await told('codex@rog')).toEqual([]);
+  // The owner's comment naming the same agent tells it, by name.
+  await owner.mutation(api.boardComments.add, { boardId, cardId: 'c1', body: `<@${id('codex@rog')}> scope?` });
+  expect((await told('codex@rog')).map((n) => n.preview)).toEqual(['@codex@rog scope?']);
+});

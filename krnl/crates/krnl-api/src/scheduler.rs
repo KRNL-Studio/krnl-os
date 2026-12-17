@@ -7,6 +7,7 @@
 //!
 //! - A mutation runs in a transaction of its own, which also marks the job done, so it runs once
 //!   however the app stops. A rolled-back deletion due job retries on database contention.
+//!   A workspace still awaiting its first purge also retries after the short retries run out.
 //! - An action is marked running, then runs outside any transaction, on its own thread, at most
 //!   twenty at once. One that a stop cut short may have done part of its work, so, as in Convex, it
 //!   is marked failed and never run again.
@@ -494,6 +495,25 @@ fn write_mutation_failure(app: &App, id: &str, failure: &MutationFailure) -> any
                     fields(json!({ "scheduledTime": now_ms() + delay, "deletionRetries": retries + 1 })),
                 )?;
                 return Ok(());
+            }
+            // The first purge rolled back its log too, so the deletion sweep cannot resume it.
+            // Keep trying at the sweep interval while this is still the workspace's own request.
+            if str_of(&job, "name") == "workspaceDeletion:due" {
+                if let Some(ws) = job.get("args").and_then(|args| args[0]["workspaceId"].as_str()) {
+                    let workspace = w.get(Table::Workspaces, ws)?;
+                    if workspace.as_ref().and_then(|row| row.get("deletion")).and_then(|d| d["job"].as_str())
+                        == Some(id)
+                    {
+                        w.patch(
+                            Table::ScheduledFunctions,
+                            id,
+                            fields(json!({
+                                "scheduledTime": now_ms() + PERIODIC_EVERY.as_millis() as f64
+                            })),
+                        )?;
+                        return Ok(());
+                    }
+                }
             }
             set_state(w, id, failure.state.clone())
         })

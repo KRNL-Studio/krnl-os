@@ -17,11 +17,11 @@ use super::agent_api::shapes::plain;
 use super::args::{args, id_arg};
 use super::board_ops::{find_card, replay_board, Node};
 use super::js::{js_len, js_number, js_slice, js_trim, truthy};
-use super::notify::{notify, Notice};
+use super::notify::{acting_runs, notify, Notice};
 use super::people::mention_ids;
 use super::prosemirror::take_rows;
 use super::{fields, now_ms, str_of, Functions, Run};
-use crate::access::{access, is_admin, require_member, seen_member, viewer_for, Feature, Level, Place};
+use crate::access::{access, directory_of, is_admin, require_member, seen_member, viewer_for, Feature, Level, Place};
 use crate::rpc::{Ctx, Reply};
 
 pub const FUNCTIONS: Functions = &[
@@ -195,9 +195,16 @@ fn tell_people(ctx: &Ctx, w: &Write, me: &Doc, board: &Doc, comment: &Doc) -> Ap
     let body = str_of(comment, "body");
     let mut names: HashMap<String, String> = HashMap::new();
     let mut mentioned: Vec<Doc> = Vec::new();
+    let directory = directory_of(ctx, w, me)?;
     for raw in mention_ids(body) {
         let m = if is_id_of(&raw, Table::Members) { w.get(Table::Members, &raw)? } else { None };
-        if let Some(m) = m.filter(|m| str_of(m, "workspaceId") == workspace_id) {
+        let Some(m) = m.filter(|m| str_of(m, "workspaceId") == workspace_id) else { continue };
+        // Someone hidden from a guest stays an id in the text, named to no one and told nothing (chat.rs, mentions_in).
+        let shown = match &directory {
+            Some(directory) => directory.sees(ctx, w, &m)?,
+            None => true,
+        };
+        if shown {
             names.insert(id(&m).to_owned(), str_of(&m, "name").to_owned());
             mentioned.push(m);
         }
@@ -243,6 +250,7 @@ fn tell_people(ctx: &Ctx, w: &Write, me: &Doc, board: &Doc, comment: &Doc) -> Ap
             workspace_id: workspace_id.to_owned(),
             kind,
             actor_id: Some(id(me).to_owned()),
+            actor_runs: acting_runs(ctx, w, me)?,
             title: title.clone().unwrap_or_default(),
             preview: Some(plain(body, &names)),
             board_id: Some(id(board).to_owned()),

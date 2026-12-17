@@ -1,8 +1,8 @@
-// Deleting an account (KOB-17). Anyone can, having signed in within 10 minutes and typed their email, unless they are
-// the only owner of a workspace others are in. For 7 days the account reaches nothing (lib/access.ts memberOf and
-// ownPerms) and signing in offers to cancel. Then: in workspaces shared with others the member becomes "Deleted user"
-// and what they wrote stays; workspaces they were alone in go with them; their History, connections and the user row
-// are purged; and their WorkOS login is deleted.
+// Deleting an account (KOB-17). Anyone can, having signed in within 10 minutes and typed their email (with none, the
+// words shown), unless they are the only owner of a workspace others are in. For 7 days the account reaches nothing
+// (lib/access.ts memberOf and ownPerms) and signing in offers to cancel. Then: in workspaces shared with others the
+// member becomes "Deleted user" and what they wrote stays; workspaces they were alone in go with them; their History,
+// connections and the user row are purged; and their WorkOS login is deleted.
 import { v } from 'convex/values';
 import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
@@ -20,7 +20,7 @@ import { takeVisible } from './lib/scan';
 import { requireRecentSignIn } from './lib/signIns';
 import { endForDeletedAccount } from './members';
 import { endRuns } from './workspaceDeletion';
-import { ACCOUNT_GRACE_MS, deletionDay as day } from '../shared/deletion';
+import { ACCOUNT_GRACE_MS, deletionDay as day, NO_EMAIL_CONFIRM } from '../shared/deletion';
 
 /** The most memberships one call settles; a call that stops short schedules the next. */
 const BATCH = 20;
@@ -95,8 +95,12 @@ export const schedule = mutation({
   handler: async (ctx, { confirm }) => {
     const user = await requireUser(ctx);
     if (user.deletion) fail('bad_request', `Your account is being deleted already, on ${day(user.deletion.at)}`);
-    if (!user.email || confirm.trim().toLowerCase() !== user.email.toLowerCase())
+    // An account with no email address, as a sign-in that gives none leaves it, types the words instead.
+    if (!user.email) {
+      if (confirm.trim() !== NO_EMAIL_CONFIRM) fail('bad_request', `Type ${NO_EMAIL_CONFIRM} exactly as it is shown`);
+    } else if (confirm.trim().toLowerCase() !== user.email.toLowerCase()) {
       fail('bad_request', 'Type your email address exactly as it is shown');
+    }
     await requireRecentSignIn(ctx);
     const { blockers } = await plan(ctx, user);
     if (blockers.length)

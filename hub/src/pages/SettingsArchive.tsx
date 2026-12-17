@@ -106,7 +106,11 @@ function WorkspaceArchive() {
           ))}
         </List>
       </SettingsList>
-      <SettingsList title="Channels" count={workspaceChannels.length} empty={!workspaceChannels.length}>
+      <SettingsList
+        title="Channels"
+        count={workspaceChannels.length > 0 && (channels?.length ?? 0) >= ARCHIVE_CAP ? `${workspaceChannels.length}+` : workspaceChannels.length}
+        empty={!workspaceChannels.length}
+      >
         <List aria-label="Archived workspace channels" density="default" columns={['16px']}>
           {workspaceChannels.map((c) => (
             <ListRow
@@ -164,6 +168,10 @@ function WorkspaceArchive() {
 
 /** How many projects are asked what they hold, one by one, on a backend without `archive:projectCounts`. */
 const ASKED = 20;
+/** Archived board and channel queries stop at 200 rows; show "200+" when a list reaches that cap. */
+const ARCHIVE_CAP = 200;
+/** Legacy docs:list stops at 1000 rows. */
+const DOCS_LIST_CAP = 1000;
 
 /** What one project holds archived, as `archive:projectCounts` answers (krnl-api functions/archive.rs). */
 type Held = {
@@ -318,7 +326,15 @@ function ProjectHolds({
     return <ArchiveError project={project.name} error={pages} retry={() => { setPages(undefined); retry(attempt + 1); }} />;
   // Nothing until every answer is in, so a row never grows as counts arrive.
   if ((docs && pages === undefined) || (boards && boarded === undefined) || channels === undefined) return null;
-  return <HoldsRow project={project} pages={pages ?? 0} boards={boarded?.length ?? 0} channels={channels} />;
+  return (
+    <HoldsRow
+      project={project}
+      pages={pages ?? 0}
+      boards={boarded?.length ?? 0}
+      channels={channels}
+      caps={{ pages: DOCS_LIST_CAP, boards: ARCHIVE_CAP, channels: ARCHIVE_CAP }}
+    />
+  );
 }
 
 function archiveError(error: unknown) {
@@ -342,9 +358,11 @@ function HoldsRow({
   boards,
   channels,
   cap,
+  caps,
   outsideSidebar,
 }: {
   cap?: number;
+  caps?: { pages?: number; boards?: number; channels?: number };
   outsideSidebar?: boolean;
   project: Pick<Project, '_id' | 'name' | 'color'>;
   pages: number;
@@ -353,13 +371,13 @@ function HoldsRow({
 }) {
   const w = useWorkspace();
   const counts = [
-    [pages, 'page', 'pages'],
-    [boards, 'board', 'boards'],
-    [channels, 'channel', 'channels'],
+    [pages, 'page', 'pages', caps?.pages ?? cap],
+    [boards, 'board', 'boards', caps?.boards ?? cap],
+    [channels, 'channel', 'channels', caps?.channels ?? cap],
   ] as const;
   const held = counts
     .filter(([n]) => n > 0)
-    .map(([n, one, many]) => `${n.toLocaleString('en-GB')}${n === cap ? '+' : ''} ${n === 1 ? one : many}`);
+    .map(([n, one, many, limit]) => `${n.toLocaleString('en-GB')}${limit !== undefined && n >= limit ? '+' : ''} ${n === 1 ? one : many}`);
   if (!held.length) return null;
   return (
     <ListRow

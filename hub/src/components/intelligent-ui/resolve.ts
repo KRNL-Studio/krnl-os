@@ -7,6 +7,7 @@
  * is gone, or whose type no longer fits (a number turned into text), comes back as a `BrokenBinding`
  * with the properties that could replace it, never as an exception.
  */
+import { calendarDay, relativeDay } from '@/lib/dates';
 import { localDay, resultType, type Property } from '../../../shared/databases';
 import type {
   BoardViewBlock,
@@ -269,15 +270,8 @@ export function daysBetween(from: string, to: string): number {
   return Math.round((ms(to) - ms(from)) / 86_400_000);
 }
 
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-export const dayLabel = (day: string) => {
-  const [y, m, d] = day.split('-').map(Number);
-  return `${d} ${MONTHS[m - 1]} ${y}`;
-};
-export const monthLabel = (month: string) => {
-  const [y, m] = month.split('-').map(Number);
-  return `${MONTHS[m - 1]} ${y}`;
-};
+export const dayLabel = (day: string) => calendarDay(day);
+export const monthLabel = (month: string) => calendarDay(month, 'month');
 
 /** The placeholder for a figure with nothing to count. */
 export const NO_VALUE = 'No data';
@@ -704,9 +698,6 @@ export type CalendarEntry = { id: string; title: string; day: string; dayLabel: 
 export type CalendarBucket = { key: 'overdue' | 'today' | 'week' | 'later'; label: string; entries: CalendarEntry[] };
 export type CalendarData = { title?: string; databaseName: string; dateName: string; buckets: CalendarBucket[]; count: number };
 
-const relativeDay = (n: number) =>
-  n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : n === -1 ? 'Yesterday' : n > 0 ? `In ${n} days` : `${-n} days ago`;
-
 /** Upcoming dates (renewals, deadlines) in four buckets: overdue (last 30 days), today, the next 7 days, later. */
 export function resolveCalendar(block: CalendarViewBlock, source: UiDataSource, ctx: ResolveContext): Resolved<CalendarData> {
   const b = new Binder(block.id, source.getDatabase(block.databaseId), block.databaseId);
@@ -1067,8 +1058,9 @@ export function setWidgetValue(spec: UiPageSpecV1, set: ValueSet): UiPageSpecV1 
     if (next.templateKey === 'burn_tracker' && set.key === 'hardCap' && binding.unconfirmed) {
       const amount = set.value;
       if (amount === null || amount <= 0) return;
+      // The linked card is the one still waiting on this starting cap, whatever its id is now.
       walkBlocks(next.root, (card) => {
-        if (card.type !== 'kpi_card' || card.id !== 'kpi_month_spend') return;
+        if (card.type !== 'kpi_card') return;
         if (card.capTarget?.unconfirmed && card.capTarget.value === binding.value) {
           card.capTarget.value = amount;
           delete card.capTarget.unconfirmed;

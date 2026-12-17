@@ -18,6 +18,12 @@ async function hostFor(ctx: MutationCtx, workspaceId: Id<'workspaces'>, hostId: 
   return host as Doc<'members'> & { agent: { keyId: Id<'apiKeys'> } };
 }
 
+/** Who connected a device, while its key works. A revoked key is nobody's device. */
+async function keyOwner(ctx: MutationCtx, keyId: Id<'apiKeys'> | undefined) {
+  const key = keyId ? await ctx.db.get('apiKeys', keyId) : null;
+  return key && !key.revoked ? key.createdBy : undefined;
+}
+
 /** A retained run still holds its device after it reports a terminal status. */
 async function holdsRun(ctx: MutationCtx, agent: Doc<'members'>) {
   return !!await ctx.db.query('runs').withIndex('by_agentId_and_outstandingHold', (q) =>
@@ -48,6 +54,10 @@ export const retireMore = internalMutation({
   },
 });
 
+/** Refusals of createAgent, worded the same in krnl-api (functions/agents.rs). */
+const AGENT_NAME_DASH = 'An agent\'s name cannot start with "-"';
+const ADD_TO_OTHERS_DEVICE = 'Only an owner or an admin can add an agent to a device someone else connected';
+
 /** A named agent with standing instructions. It has no model of its own: when
  *  mentioned or assigned, it runs on a device through Claude Code or Codex,
  *  signed in with that person's subscription. */
@@ -60,10 +70,14 @@ export const createAgent = mutation({
     if (me.role === 'guest') fail('forbidden', 'Guests cannot add agents');
     const clean = name.trim().slice(0, 60);
     if (!clean || /[<>@\n]/.test(clean)) fail('bad_request', 'Give the agent a name without "@"');
+    // The name can reach a command line on the device it runs on, where a leading "-" would read as an option.
+    if (clean.startsWith('-')) fail('bad_request', AGENT_NAME_DASH);
     const taken = await ctx.db.query('members').withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', workspaceId).eq('name', clean)).first();
     if (taken?.archivedAt && !taken.removed) fail('conflict', `There is already an agent called ${clean}, archived. Restore it on the Agents page, or pick another name.`);
     if (taken && !taken.removed) fail('conflict', `There is already a member called ${clean}`);
     const host = await hostFor(ctx, workspaceId, hostId);
+    // An agent runs on its device with that device's owner's sign-ins, so only they, or an owner or admin, put one there.
+    if (!isAdmin(me) && (await keyOwner(ctx, host.agent.keyId)) !== me._id) fail('forbidden', ADD_TO_OTHERS_DEVICE);
     const id = await ctx.db.insert('members', {
       workspaceId,
       kind: 'agent',
@@ -84,11 +98,10 @@ export const createAgent = mutation({
  *  connected the device it runs on now. Only an owner or admin may move it onto a device someone else connected. */
 async function assertMayChange(ctx: MutationCtx, me: Doc<'members'>, agent: Doc<'members'>, host: { agent: { keyId: Id<'apiKeys'> } } | null) {
   if (isAdmin(me)) return;
-  const keyOwner = async (keyId: Id<'apiKeys'> | undefined) => (keyId ? (await ctx.db.get('apiKeys', keyId))?.createdBy : undefined);
-  if (agent.agent?.createdBy !== me._id && (await keyOwner(agent.agent?.keyId)) !== me._id) {
+  if (agent.agent?.createdBy !== me._id && (await keyOwner(ctx, agent.agent?.keyId)) !== me._id) {
     fail('forbidden', `Only an owner, an admin or whoever made ${agent.name} can change it`);
   }
-  if (host && host.agent.keyId !== agent.agent?.keyId && (await keyOwner(host.agent.keyId)) !== me._id) {
+  if (host && host.agent.keyId !== agent.agent?.keyId && (await keyOwner(ctx, host.agent.keyId)) !== me._id) {
     fail('forbidden', 'Only an owner or an admin can move an agent onto a device someone else connected');
   }
 }

@@ -941,14 +941,16 @@ test('Markdown keeps a literal title, even with trailing hashes, and the first h
   expect(plain(markdownToBlocks(exported)[0].content)).toBe(title);
 });
 
-test('a full length paragraph fits back into Import with its final newline', async () => {
+test('a full length paragraph fits back into Import without an extra newline', async () => {
   const body = 'a'.repeat(900_000);
   const { markdown } = await readableMarkdown([{ type: 'paragraph', content: body }], { origin: ORIGIN });
-  expect(markdown).toBe(body + '\n');
+  expect(markdown.length).toBe(900_000);
+  expect(markdown).toBe(body);
   expect(tooMuchText(markdown)).toBe(false);
-  expect(tooMuchText(body + '\r\n')).toBe(false);
-  expect(tooMuchText(markdown + '\n')).toBe(true);
-  expect(tooMuchText(markdown, markdown)).toBe(true);
+  expect(tooMuchText(body.slice(1) + '\n')).toBe(false);
+  expect(tooMuchText(body + '\n')).toBe(true);
+  expect(tooMuchText(body.slice(1) + '\r\n')).toBe(true);
+  expect(tooMuchText(body.slice(1) + '🌊')).toBe(true);
 });
 
 test('the export warns about a headerless table and a restart at one', async () => {

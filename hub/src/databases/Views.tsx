@@ -1,3 +1,4 @@
+import { calendarDay, monthYear } from '@/lib/dates';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useQuery } from 'convex/react';
 import {
@@ -129,7 +130,7 @@ function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
   const values = property ? row.values[property.id] : undefined;
   const id = Array.isArray(values) ? values[0] : first?.match(/^atlas:\/\/file\/([a-zA-Z0-9_-]+)$/)?.[1];
   const attachment = useQuery(api.filesAccess.read, id ? { storageId: id as Id<'_storage'> } : 'skip');
-  // Only a picture the server sends as one: an SVG or another type is sent as a file to save (server/files.ts).
+  // Show pictures, including SVGs, in an <img>. Other files are for download.
   const src =
     attachment && isImage(attachment.contentType)
       ? attachment.url
@@ -759,14 +760,14 @@ function CalendarDay({ day, props, rows }: { day: string; props: ViewProps; rows
       className={`db-calendar-day min-h-28 min-w-0 space-y-1 p-1.5 ${isOver ? 'bg-fill-hover' : ''}`}
     >
       <div className="flex min-h-6 items-center justify-between gap-1 pl-0.5 text-xs text-muted-foreground">
-        {new Date(`${day}T00:00:00Z`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' })}
+        {calendarDay(day, 'tick')}
         {props.editable && props.add && (
           <Hint label="New row">
             <Button
               variant="ghost"
               size="icon-xs"
               className="db-calendar-new"
-              aria-label={`New row on ${day}`}
+              aria-label={`New row on ${calendarDay(day)}`}
               onClick={() => {
                 const property =
                   props.allProperties.find((p) => p.id === props.config.settings?.dateProperty) ??
@@ -876,11 +877,7 @@ function Calendar(props: ViewProps) {
           </Button>
         </Hint>
         <span className="text-sm font-medium">
-          {new Date(`${props.anchor}T00:00:00Z`).toLocaleDateString('en-IN', {
-            month: 'long',
-            year: 'numeric',
-            timeZone: 'UTC',
-          })}
+          {monthYear(new Date(`${props.anchor}T00:00:00`))}
         </span>
         <CalendarLegend props={props} />
       </div>

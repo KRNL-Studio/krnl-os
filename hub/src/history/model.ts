@@ -1,4 +1,3 @@
-import { format, formatDistanceStrict } from 'date-fns';
 import type { ActiveFilter } from '@/lib/filters';
 import { isNegated } from '@/lib/filters';
 
@@ -71,12 +70,7 @@ export function sessionLine(s: { project: string; source: string; messageCount?:
   return parts.join(' · ');
 }
 
-/** A date the way a list says it: "3 hours ago" within the week, then "12 Nov", then "12 Nov 2025". */
-export function when(at: number, now = Date.now()): string {
-  const days = (now - at) / 86_400_000;
-  if (days < 7) return formatDistanceStrict(at, now, { addSuffix: true });
-  return new Date(at).getFullYear() === new Date(now).getFullYear() ? format(at, 'd MMM') : format(at, 'd MMM yyyy');
-}
+export { shortAgo as when } from '@/lib/dates';
 
 /** A snippet split on the search words, odd parts being the matches, so a row can set them in text-1. A word
  * starts and runs on in any script, not only in ASCII letters as `\b` and `\w` read them. */

@@ -107,11 +107,11 @@ export default async ({ page, url, state, rpc, shot }) => {
     "Undo and Redo start off on a new board",
   );
   expect(
-    (await undo.getAttribute("title")).includes(
+    (await undo.getAttribute("data-tip")).includes(
       meta === "Meta" ? "⌘ Z" : "Ctrl+Z",
     ),
     "Undo names its key",
-    await undo.getAttribute("title"),
+    await undo.getAttribute("data-tip"),
   );
 
   // KOB-92: Ctrl+B on selected words, then leaving the card, keeps them bold.
@@ -195,7 +195,7 @@ export default async ({ page, url, state, rpc, shot }) => {
   await page.waitForTimeout(200);
   const connectTitle = await f
     .locator("#selbar [data-connectto]")
-    .getAttribute("title");
+    .getAttribute("data-tip");
   expect(
     connectTitle === "Connect to another card (C)",
     "the bar names the connect key",
@@ -312,7 +312,7 @@ export default async ({ page, url, state, rpc, shot }) => {
     c: [Atlas.card("C").x, Atlas.card("C").y],
   }));
   expect(
-    (await f.locator("#selbar [data-zoomsel]").getAttribute("title")) ===
+    (await f.locator("#selbar [data-zoomsel]").getAttribute("data-tip")) ===
       "Zoom to selection (Shift+2)",
     "the bar names the zoom key",
   );

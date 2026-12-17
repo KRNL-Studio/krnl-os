@@ -28,7 +28,7 @@ use super::database_values::{validate_cell, validate_values};
 use super::databases::{add_for, database_for, ensure_page_for, AddRows};
 use super::js::{js_len, js_number, js_trim, number_in, truthy};
 use super::keys::{caller_key, sha256};
-use super::notify::{notify, Notice};
+use super::notify::{acting_runs, notify, ActingRuns, Notice};
 use super::{fields, str_of, Functions, Run};
 use crate::access::{access, in_workspace, require_member, viewer_for, Feature, Level, Place};
 use crate::rpc::{Ctx, Reply};
@@ -636,6 +636,10 @@ pub(crate) fn submit(ctx: &Ctx, w: &Write, link: FormLink<'_>, answers: &Value, 
     let page_id = ensure_page_for(ctx, w, &publisher, database_id, row_id)?;
     w.patch(Table::Docs, &page_id, fields(json!({ "createdBy": actor_id, "updatedBy": actor_id })))?;
     let viewer = viewer_for(&publisher);
+    let actor_runs = match w.get(Table::Members, &actor_id)? {
+        Some(actor) => acting_runs(ctx, w, &actor)?,
+        None => ActingRuns::default(),
+    };
     for id in database.get("watchers").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         let Some(watcher) = w.get(Table::Members, id)? else { continue };
         if !truthy(watcher.get("removed"))
@@ -650,6 +654,7 @@ pub(crate) fn submit(ctx: &Ctx, w: &Write, link: FormLink<'_>, answers: &Value, 
                     workspace_id: str_of(&database, "workspaceId").to_owned(),
                     kind: "form_response",
                     actor_id: Some(actor_id.clone()),
+                    actor_runs: actor_runs.clone(),
                     title: format!("New response to {}", form["name"].as_str().unwrap_or_default()),
                     doc_id: Some(page_id.clone()),
                     ..Notice::default()

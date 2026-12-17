@@ -132,26 +132,26 @@ describe('issueMenu', () => {
 });
 
 describe('shortAge', () => {
-  const now = Date.UTC(2026, 11, 5, 12, 0, 0);
+  const now = new Date(2026, 11, 5, 12).getTime();
   test.each([
-    [now - 10_000, 'now'],
+    [now - 10_000, 'just now'],
     [now - 5 * 60_000, '5m'],
     [now - 3 * 3_600_000, '3h'],
     [now - 2 * 86_400_000, '2d'],
-    [now - 15 * 86_400_000, '2w'],
+    [now - 15 * 86_400_000, '20 Nov'],
   ])('%i reads as %s', (at, want) => {
     expect(shortAge(at, now)).toBe(want);
   });
 
-  test('past five weeks it reads as a day and month', () => {
+  test('past a week it reads as a day and month', () => {
     expect(shortAge(Date.UTC(2026, 7, 14, 12), now)).toBe('14 Aug');
   });
 
   test('a time from another year carries the year', () => {
-    expect(shortAge(Date.UTC(2025, 2, 4), now)).toMatch(/Mar 25/);
+    expect(shortAge(new Date(2025, 2, 4, 12).getTime(), now)).toBe('4 Mar 2025');
   });
 
-  test('a time in the future reads as now', () => {
-    expect(shortAge(now + 60_000, now)).toBe('now');
+  test('a time in the future reads as just now', () => {
+    expect(shortAge(now + 60_000, now)).toBe('just now');
   });
 });

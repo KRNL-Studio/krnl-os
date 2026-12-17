@@ -1,0 +1,454 @@
+[
+ {
+  "name": "an ordinary board",
+  "board": "{\"id\":\"b1\",\"cards\":[{\"x\":1,\"y\":2,\"width\":{\"value\":1},\"height\":{\"value\":900},\"components\":[{\"text\":\"hello\"}]}]}",
+  "want": {
+   "key": "b1",
+   "cards": 1,
+   "preview": [
+    {
+     "x": 1,
+     "y": 2,
+     "w": 100,
+     "h": 500,
+     "label": "hello"
+    }
+   ]
+  }
+ },
+ {
+  "name": "an id that is a number",
+  "board": "{\"id\":7,\"cards\":[]}",
+  "want": {
+   "key": "",
+   "cards": 0,
+   "preview": []
+  }
+ },
+ {
+  "name": "an id that is an object",
+  "board": "{\"id\":{\"a\":1}}",
+  "want": {
+   "key": "",
+   "cards": 0,
+   "preview": []
+  }
+ },
+ {
+  "name": "cards that are text",
+  "board": "{\"id\":\"b\",\"cards\":\"abc\"}",
+  "want": {
+   "key": "b",
+   "cards": 0,
+   "preview": []
+  }
+ },
+ {
+  "name": "cards that are an object with a length",
+  "board": "{\"cards\":{\"length\":5}}",
+  "want": {
+   "key": "",
+   "cards": 0,
+   "preview": []
+  }
+ },
+ {
+  "name": "cards that are not objects",
+  "board": "{\"cards\":[null,3,\"x\",[1],true,{\"x\":5,\"y\":6}]}",
+  "want": {
+   "key": "",
+   "cards": 6,
+   "preview": [
+    {
+     "x": 5,
+     "y": 6,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    }
+   ]
+  }
+ },
+ {
+  "name": "a text that is a list, beside a title",
+  "board": "{\"cards\":[{\"x\":0,\"y\":0,\"components\":[{\"text\":[\"a\"],\"title\":\"T\"}]}]}",
+  "want": {
+   "key": "",
+   "cards": 1,
+   "preview": [
+    {
+     "x": 0,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": "T"
+    }
+   ]
+  }
+ },
+ {
+  "name": "a text that is a number",
+  "board": "{\"cards\":[{\"x\":0,\"y\":0,\"components\":[{\"text\":4}]}]}",
+  "want": {
+   "key": "",
+   "cards": 1,
+   "preview": [
+    {
+     "x": 0,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    }
+   ]
+  }
+ },
+ {
+  "name": "an empty text before a title",
+  "board": "{\"cards\":[{\"x\":0,\"y\":0,\"components\":[{\"text\":\"\",\"title\":\"T\"}]}]}",
+  "want": {
+   "key": "",
+   "cards": 1,
+   "preview": [
+    {
+     "x": 0,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    }
+   ]
+  }
+ },
+ {
+  "name": "components that are null",
+  "board": "{\"cards\":[{\"x\":0,\"y\":0,\"components\":null}]}",
+  "want": {
+   "key": "",
+   "cards": 1,
+   "preview": [
+    {
+     "x": 0,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    }
+   ]
+  }
+ },
+ {
+  "name": "a first component that is null",
+  "board": "{\"cards\":[{\"x\":0,\"y\":0,\"components\":[null,{\"text\":\"later\"}]}]}",
+  "want": {
+   "key": "",
+   "cards": 1,
+   "preview": [
+    {
+     "x": 0,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    }
+   ]
+  }
+ },
+ {
+  "name": "components that are text",
+  "board": "{\"cards\":[{\"x\":0,\"y\":0,\"components\":\"hello\"}]}",
+  "want": {
+   "key": "",
+   "cards": 1,
+   "preview": [
+    {
+     "x": 0,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    }
+   ]
+  }
+ },
+ {
+  "name": "sizes that are missing, bare numbers or text",
+  "board": "{\"cards\":[{\"x\":0,\"y\":0,\"width\":500,\"height\":{\"value\":\"9\"}},{\"x\":1,\"y\":1,\"width\":null,\"height\":[]}]}",
+  "want": {
+   "key": "",
+   "cards": 2,
+   "preview": [
+    {
+     "x": 0,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 1,
+     "y": 1,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    }
+   ]
+  }
+ },
+ {
+  "name": "a place that is text",
+  "board": "{\"cards\":[{\"x\":\"1\",\"y\":2},{\"y\":3}]}",
+  "want": {
+   "key": "",
+   "cards": 2,
+   "preview": []
+  }
+ },
+ {
+  "name": "a long label",
+  "board": "{\"cards\":[{\"x\":-4.5,\"y\":0,\"components\":[{\"title\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}]}",
+  "want": {
+   "key": "",
+   "cards": 1,
+   "preview": [
+    {
+     "x": -4.5,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ]
+  }
+ },
+ {
+  "name": "no more than 24 boxes",
+  "board": "{\"cards\":[{\"x\":0,\"y\":0},{\"x\":1,\"y\":0},{\"x\":2,\"y\":0},{\"x\":3,\"y\":0},{\"x\":4,\"y\":0},{\"x\":5,\"y\":0},{\"x\":6,\"y\":0},{\"x\":7,\"y\":0},{\"x\":8,\"y\":0},{\"x\":9,\"y\":0},{\"x\":10,\"y\":0},{\"x\":11,\"y\":0},{\"x\":12,\"y\":0},{\"x\":13,\"y\":0},{\"x\":14,\"y\":0},{\"x\":15,\"y\":0},{\"x\":16,\"y\":0},{\"x\":17,\"y\":0},{\"x\":18,\"y\":0},{\"x\":19,\"y\":0},{\"x\":20,\"y\":0},{\"x\":21,\"y\":0},{\"x\":22,\"y\":0},{\"x\":23,\"y\":0},{\"x\":24,\"y\":0},{\"x\":25,\"y\":0},{\"x\":26,\"y\":0},{\"x\":27,\"y\":0},{\"x\":28,\"y\":0},{\"x\":29,\"y\":0}]}",
+  "want": {
+   "key": "",
+   "cards": 30,
+   "preview": [
+    {
+     "x": 0,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 1,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 2,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 3,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 4,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 5,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 6,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 7,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 8,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 9,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 10,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 11,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 12,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 13,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 14,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 15,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 16,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 17,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 18,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 19,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 20,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 21,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 22,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    },
+    {
+     "x": 23,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": ""
+    }
+   ]
+  }
+ },
+ {
+  "name": "a board that is a list",
+  "board": "[]",
+  "want": {
+   "key": "",
+   "cards": 0,
+   "preview": []
+  }
+ },
+ {
+  "name": "a board that is null",
+  "board": "null",
+  "want": {
+   "key": "",
+   "cards": 0,
+   "preview": []
+  }
+ },
+ {
+  "name": "a label cut where an emoji starts keeps no half of it",
+  "board": "{\"id\": \"e1\", \"cards\": [{\"x\": 0, \"y\": 0, \"components\": [{\"text\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\ud83d\\ude00 and more\"}]}]}",
+  "want": {
+   "key": "e1",
+   "cards": 1,
+   "preview": [
+    {
+     "x": 0,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ]
+  }
+ },
+ {
+  "name": "a label with accents and an emoji inside the limit is kept whole",
+  "board": "{\"id\": \"e2\", \"cards\": [{\"x\": 0, \"y\": 0, \"components\": [{\"text\": \"Café ☕ plans 😀\"}]}]}",
+  "want": {
+   "key": "e2",
+   "cards": 1,
+   "preview": [
+    {
+     "x": 0,
+     "y": 0,
+     "w": 380,
+     "h": 180,
+     "label": "Café ☕ plans 😀"
+    }
+   ]
+  }
+ }
+]

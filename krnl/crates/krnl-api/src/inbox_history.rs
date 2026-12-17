@@ -21,7 +21,7 @@ const TARGETS: &[(&str, Table)] = &[
     ("channelId", Table::Channels),
     ("docId", Table::Docs),
     ("runId", Table::Runs),
-    // The run the actor wrote in (notify.rs, `acting_run`), on an item routed to a session.
+    // A run the actor may have written in (session_route.rs, `recorded_from`), on an item routed to a session.
     ("actorRunId", Table::Runs),
     ("boardId", Table::Boards),
     ("boardCommentId", Table::BoardComments),
@@ -105,9 +105,9 @@ fn targets_here(r: &Read, doc: &Doc, workspace: &str) -> Result<bool> {
             }
         }
     }
-    if let Some(issues) = doc.get("issueIds").and_then(Value::as_array) {
-        for issue in issues.iter().filter_map(Value::as_str) {
-            if in_workspace(r, Table::Issues, issue, workspace)?.is_none() {
+    for (field, table) in [("issueIds", Table::Issues), ("actorRunPeople", Table::Members)] {
+        for id in doc.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            if in_workspace(r, table, id, workspace)?.is_none() {
                 return Ok(false);
             }
         }
@@ -142,7 +142,7 @@ fn validate_notice(n: &Notice, workspace: &str) -> Result<()> {
     for (field, value) in &n.doc {
         let valid = match field.as_str() {
             "readAt" | "doneAt" | "snoozedUntil" | "returnedAt" => value.is_number(),
-            "issueIds" => value.as_array().is_some_and(|ids| ids.iter().all(Value::is_string)),
+            "issueIds" | "actorRunPeople" => value.as_array().is_some_and(|ids| ids.iter().all(Value::is_string)),
             "kind" | "title" | "preview" | "workspaceId" | "recipientId" | "actorId" | "cardId" | "blockId" => {
                 value.is_string()
             }
