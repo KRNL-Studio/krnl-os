@@ -14,6 +14,7 @@ use crate::access::{
 use crate::rpc::{Ctx, Reply};
 use crate::storage::{self, UploadGrant};
 use krnl_core::access::{Viewer, Visible};
+use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use rand::Rng;
@@ -404,6 +405,24 @@ pub(crate) fn imported_row_problem(table: &str, row: &Doc) -> Option<&'static st
     let text = |key: &'static str| row.get(key).and_then(Value::as_str);
     match table {
         "boards" => {
+            // The importer checks that parents exist. Check which tables they belong to before it remaps them.
+            if row.contains_key("projectId") && !is_id_of(str_of(row, "projectId"), Table::Projects) {
+                return Some("Its project id is invalid.");
+            }
+            if row.contains_key("folderId") {
+                if !row.contains_key("projectId") {
+                    return Some("Its board has a folder but no project.");
+                }
+                if !is_id_of(str_of(row, "folderId"), Table::Folders) {
+                    return Some("Its folder id is invalid.");
+                }
+            }
+            if text("name").is_none() {
+                return Some("Its board name is not text.");
+            }
+            if !row.get("snapshotAt").is_some_and(Value::is_number) {
+                return Some("Its snapshot cursor is not a number.");
+            }
             let Some(board) = text("board") else { return Some("Its board is not text.") };
             if js_len(board) > MAX_BOARD {
                 return Some("Its board is too large.");
@@ -419,6 +438,9 @@ pub(crate) fn imported_row_problem(table: &str, row: &Doc) -> Option<&'static st
             }
         }
         "boardOps" => {
+            if !is_id_of(str_of(row, "boardId"), Table::Boards) {
+                return Some("Its change does not name a board.");
+            }
             let (Some(op), Some(inv)) = (text("op"), text("inv")) else { return Some("Its change is not text.") };
             if text("hid").is_none() || text("label").is_none() {
                 return Some("Its change is not text.");

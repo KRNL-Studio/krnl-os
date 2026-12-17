@@ -1192,6 +1192,58 @@ fn a_board_or_change_a_write_would_refuse_stays_out_and_is_reported() {
 }
 
 #[test]
+fn imported_boards_and_changes_need_the_same_parents_and_field_types_as_writes() {
+    let w = World::new("import-boards");
+    let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Design" }));
+    let folder = w.ok(&w.owner, "folders:create", json!({ "projectId": project, "name": "Plans" }));
+    let board = w.ok(
+        &w.owner,
+        "boards:create",
+        json!({ "workspaceId": w.ws, "projectId": project, "folderId": folder, "name": "Roadmap", "board": r#"{"cards":[]}"# }),
+    );
+    let change = json!({
+        "hid": "step1", "label": "Create card",
+        "op": r#"{"type":"createCard","card":{"id":"c1","x":5,"y":6}}"#,
+        "inv": r#"{"type":"deleteCard","cardId":"c1"}"#
+    });
+    w.ok(&w.owner, "boards:appendOps", json!({ "boardId": board, "ops": [change] }));
+
+    for (case, boards, changes) in [
+        ("unchanged", 1, 1),
+        ("folder without a project", 0, 0),
+        ("change on a project", 1, 0),
+        ("numeric name", 0, 0),
+        ("text cursor", 0, 0),
+    ] {
+        let (bytes, _) = export_zip_edited(&w, &w.owner, &w.ws, &[], |tables| {
+            let row = &mut tables.get_mut("boards").unwrap()[0];
+            match case {
+                "unchanged" => {}
+                "folder without a project" => {
+                    row.as_object_mut().unwrap().remove("projectId");
+                }
+                "change on a project" => tables.get_mut("boardOps").unwrap()[0]["boardId"] = project.clone(),
+                "numeric name" => row["name"] = json!(7),
+                "text cursor" => row["snapshotAt"] = json!("0"),
+                _ => unreachable!(),
+            }
+        });
+        let to = World::new("imported-boards");
+        let report = import_into(&to, &to.owner, bytes).unwrap();
+        assert_eq!(count_all(&to, Table::Boards), boards, "{case}: {report}");
+        // A change pointing at a project would be invisible in a query by board.
+        assert_eq!(count_all(&to, Table::BoardOps), changes, "{case}: {report}");
+        let left = left_out_of(&report);
+        if boards == 0 {
+            assert_eq!(left["boards"]["rows"], 1, "{case}: {report}");
+        }
+        if changes == 0 {
+            assert_eq!(left["boardOps"]["rows"], 1, "{case}: {report}");
+        }
+    }
+}
+
+#[test]
 fn the_board_checks_name_what_is_wrong() {
     use super::super::boards::imported_row_problem;
     let row = |v: Value| v.as_object().unwrap().clone();
@@ -1208,16 +1260,18 @@ fn the_board_checks_name_what_is_wrong() {
             Some("Its board has a place or size that is not a number."),
         ),
     ] {
-        assert_eq!(imported_row_problem("boards", &row(json!({ "board": board }))), want, "{board}");
+        let board_row = row(json!({ "board": board, "name": "Map", "snapshotAt": 0 }));
+        assert_eq!(imported_row_problem("boards", &board_row), want, "{board}");
     }
-    let change = |op: Value| row(json!({ "hid": "h", "label": "l", "op": op, "inv": "{\"type\":\"noop\"}" }));
+    let board_id = new_id(Table::Boards);
+    let change = |op: Value| {
+        row(json!({ "boardId": board_id, "hid": "h", "label": "l", "op": op, "inv": r#"{"type":"noop"}"# }))
+    };
     assert_eq!(imported_row_problem("boardOps", &change(json!(r#"{"type":"noop"}"#))), None);
     assert!(imported_row_problem("boardOps", &change(json!(r#"{"type":"toString"}"#))).is_some());
     assert!(imported_row_problem("boardOps", &change(json!({ "type": "noop" }))).is_some());
-    assert!(imported_row_problem(
-        "boardOps",
-        &row(json!({ "hid": 1, "label": "l", "op": "{\"type\":\"noop\"}", "inv": "{\"type\":\"noop\"}" }))
-    )
-    .is_some());
+    let mut bad_hid = change(json!(r#"{"type":"noop"}"#));
+    bad_hid.insert("hid".into(), json!(1));
+    assert!(imported_row_problem("boardOps", &bad_hid).is_some());
     assert_eq!(imported_row_problem("issues", &row(json!({ "board": 7 }))), None);
 }
