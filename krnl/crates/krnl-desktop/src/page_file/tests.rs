@@ -36,7 +36,7 @@ impl Drop for Scratch {
 
 /// Save `bytes` as `name` in parts of `part` bytes, as the page does.
 fn save(files: &PageFiles, folder: Option<PathBuf>, name: &str, bytes: &[u8], part: usize) -> Result<PathBuf, String> {
-    let id = files.begin(MAIN, folder, name, bytes.len() as u64)?;
+    let id = files.begin(files.page(MAIN), folder, name, bytes.len() as u64)?;
     for chunk in bytes.chunks(part) {
         files.write(MAIN, id, chunk)?;
     }
@@ -54,7 +54,7 @@ fn a_file_sent_in_parts_is_saved_whole_and_the_staging_file_goes() {
     assert_eq!(dir.names(), ["Retrospective.png"]);
     // An empty file is a file too.
     assert_eq!(save(&files, dir.some(), "empty.json", b"", 4096).unwrap(), dir.0.join("empty.json"));
-    assert!(files.open().is_empty());
+    assert!(files.open().saves.is_empty());
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn the_page_never_saves_outside_the_downloads_folder() {
     // No Downloads folder, or one given as a relative path, and nothing is saved anywhere.
     let missing = dir.0.join("missing");
     for folder in [None, Some(missing.clone()), Some(PathBuf::from("Downloads"))] {
-        assert_eq!(files.begin(MAIN, folder, "a.png", 1).unwrap_err(), NO_DOWNLOADS);
+        assert_eq!(files.begin(files.page(MAIN), folder, "a.png", 1).unwrap_err(), NO_DOWNLOADS);
     }
     assert!(!missing.exists());
 }
@@ -97,23 +97,23 @@ fn the_page_never_saves_outside_the_downloads_folder() {
 fn a_file_over_the_limit_or_sent_wrong_is_refused_and_leaves_nothing() {
     let dir = Scratch::new("limits");
     let files = PageFiles::default();
-    assert_eq!(files.begin(MAIN, dir.some(), "huge.zip", MAX_BYTES + 1).unwrap_err(), TOO_BIG);
-    assert!(files.begin(MAIN, dir.some(), "max.zip", MAX_BYTES).is_ok(), "the limit itself is allowed");
+    assert_eq!(files.begin(files.page(MAIN), dir.some(), "huge.zip", MAX_BYTES + 1).unwrap_err(), TOO_BIG);
+    assert!(files.begin(files.page(MAIN), dir.some(), "max.zip", MAX_BYTES).is_ok(), "the limit itself is allowed");
     files.close_window(MAIN);
     // More than it said.
-    let id = files.begin(MAIN, dir.some(), "a.png", 3).unwrap();
+    let id = files.begin(files.page(MAIN), dir.some(), "a.png", 3).unwrap();
     files.write(MAIN, id, b"ab").unwrap();
     assert_eq!(files.write(MAIN, id, b"cd").unwrap_err(), INTERRUPTED);
     assert_eq!(files.finish(MAIN, id).unwrap_err(), INTERRUPTED, "the save is over");
     // Less than it said.
-    let id = files.begin(MAIN, dir.some(), "b.png", 3).unwrap();
+    let id = files.begin(files.page(MAIN), dir.some(), "b.png", 3).unwrap();
     files.write(MAIN, id, b"ab").unwrap();
     assert_eq!(files.finish(MAIN, id).unwrap_err(), INTERRUPTED);
     // A part too big for one message.
-    let id = files.begin(MAIN, dir.some(), "c.png", MAX_BYTES).unwrap();
+    let id = files.begin(files.page(MAIN), dir.some(), "c.png", MAX_BYTES).unwrap();
     assert_eq!(files.write(MAIN, id, &vec![0; MAX_PART + 1]).unwrap_err(), INTERRUPTED);
     assert!(dir.names().is_empty(), "{:?}", dir.names());
-    assert!(files.open().is_empty());
+    assert!(files.open().saves.is_empty());
 }
 
 #[test]
@@ -129,7 +129,7 @@ fn a_part_is_base64_and_never_larger_than_the_limit() {
 fn only_the_window_that_began_a_save_can_add_to_it_finish_it_or_stop_it() {
     let dir = Scratch::new("window");
     let files = PageFiles::default();
-    let id = files.begin(MAIN, dir.some(), "a.png", 2).unwrap();
+    let id = files.begin(files.page(MAIN), dir.some(), "a.png", 2).unwrap();
     assert_eq!(files.write("main-1", id, b"ab").unwrap_err(), INTERRUPTED);
     assert_eq!(files.finish("main-1", id).unwrap_err(), INTERRUPTED);
     files.cancel("main-1", id);
@@ -143,10 +143,10 @@ fn only_the_window_that_began_a_save_can_add_to_it_finish_it_or_stop_it() {
 fn a_save_stopped_or_left_by_its_page_leaves_nothing_behind() {
     let dir = Scratch::new("gone");
     let files = PageFiles::default();
-    let stopped = files.begin(MAIN, dir.some(), "a.png", 4).unwrap();
+    let stopped = files.begin(files.page(MAIN), dir.some(), "a.png", 4).unwrap();
     files.write(MAIN, stopped, b"ab").unwrap();
-    let left = files.begin(MAIN, dir.some(), "b.png", 4).unwrap();
-    let other = files.begin("main-1", dir.some(), "c.png", 1).unwrap();
+    let left = files.begin(files.page(MAIN), dir.some(), "b.png", 4).unwrap();
+    let other = files.begin(files.page("main-1"), dir.some(), "c.png", 1).unwrap();
     assert_eq!(dir.names().len(), 3, "a staging file each");
     files.cancel(MAIN, stopped);
     files.close_window(MAIN);
@@ -158,13 +158,33 @@ fn a_save_stopped_or_left_by_its_page_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_save_its_page_left_while_it_was_out_of_the_list_goes_when_it_comes_back() {
+    let dir = Scratch::new("left-busy");
+    let files = PageFiles::default();
+    // A part is being written, so the save is out of the list, when the page reloads or the window closes.
+    let id = files.begin(files.page(MAIN), dir.some(), "a.zip", 4).unwrap();
+    let writing = files.take(MAIN, id).unwrap();
+    files.close_window(MAIN);
+    assert_eq!(files.open().keep(id, writing).unwrap_err(), INTERRUPTED, "what write does once the part is in");
+    // A begin that arrived from the page that went, and finished after it went.
+    let old = files.page(MAIN);
+    files.close_window(MAIN);
+    assert_eq!(files.begin(old, dir.some(), "b.zip", 4).unwrap_err(), INTERRUPTED);
+    assert!(files.open().saves.is_empty(), "no save holds a slot for a page that is gone");
+    assert!(dir.names().is_empty(), "no staging file is left");
+    // The window's new page saves as before.
+    assert_eq!(save(&files, dir.some(), "c.zip", b"abcd", 2).unwrap(), dir.0.join("c.zip"));
+}
+
+#[test]
 fn only_so_many_saves_are_open_at_once() {
     let dir = Scratch::new("many");
     let files = PageFiles::default();
-    let ids: Vec<u64> = (0..MAX_OPEN).map(|n| files.begin(MAIN, dir.some(), &format!("{n}.png"), 1).unwrap()).collect();
-    assert_eq!(files.begin("main-1", dir.some(), "more.png", 1).unwrap_err(), TOO_MANY);
+    let ids: Vec<u64> =
+        (0..MAX_OPEN).map(|n| files.begin(files.page(MAIN), dir.some(), &format!("{n}.png"), 1).unwrap()).collect();
+    assert_eq!(files.begin(files.page("main-1"), dir.some(), "more.png", 1).unwrap_err(), TOO_MANY);
     files.cancel(MAIN, ids[0]);
-    assert!(files.begin("main-1", dir.some(), "more.png", 1).is_ok());
+    assert!(files.begin(files.page("main-1"), dir.some(), "more.png", 1).is_ok());
     assert_eq!(dir.names().len(), MAX_OPEN, "only the open saves' staging files");
 }
 
@@ -173,6 +193,7 @@ fn a_full_or_closed_downloads_folder_is_said_as_such() {
     use std::io::{Error, ErrorKind};
     assert_eq!(write_error(&Error::from(ErrorKind::StorageFull)), crate::save_file::NO_SPACE);
     assert_eq!(write_error(&Error::from(ErrorKind::QuotaExceeded)), crate::save_file::NO_SPACE);
+    assert_eq!(write_error(&Error::from(ErrorKind::FileTooLarge)), crate::save_file::TOO_BIG_FOR_DISK);
     assert_eq!(write_error(&Error::from(ErrorKind::PermissionDenied)), crate::save_file::NOT_ALLOWED);
     assert_eq!(write_error(&Error::from(ErrorKind::ReadOnlyFilesystem)), crate::save_file::NOT_ALLOWED);
     assert_eq!(write_error(&Error::other("odd")), NOT_WRITTEN);
@@ -198,4 +219,13 @@ fn the_commands_are_only_for_the_main_windows_on_the_launched_origin() {
             "allow-save-page-file-cancel"
         ]
     );
+}
+
+#[test]
+fn build_rs_names_every_command_so_its_permission_exists() {
+    // A command missing there has no permission file, and the capability is refused at start.
+    let build = include_str!("../../build.rs");
+    for command in COMMANDS {
+        assert!(build.contains(&format!("\"{command}\"")), "build.rs does not list {command}");
+    }
 }

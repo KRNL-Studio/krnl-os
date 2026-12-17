@@ -17,7 +17,18 @@ export type View =
   | { kind: 'idle'; saved: Saved | null }
   | { kind: 'running'; progress: Progress }
   | { kind: 'error'; message: string; saved: Saved | null }
-  | { kind: 'done'; name: string; size: number; rows: number; warnings: string[]; blob: Blob; download: Download };
+  | {
+      kind: 'done';
+      name: string;
+      size: number;
+      rows: number;
+      warnings: string[];
+      blob: Blob;
+      /** How the last save went; null until the first one has answered. */
+      download: Download | null;
+      /** A save is under way: the app can take a while to write a large ZIP. */
+      saving: boolean;
+    };
 
 /** Whether the ZIP was saved, and what to say about it: where it went, or why it was not saved. */
 export type Download = { ok: boolean; text: string };
@@ -59,9 +70,11 @@ export function subscribe(key: string, listener: () => void) {
     listeners.get(key)?.delete(listener);
     // The finished ZIP is kept for "Download again" only while its row is on screen. Once nothing shows it (Settings
     // was left), it is let go, so a large export does not sit in memory until the tab closes. Checked a moment later,
-    // so a screen that subscribes again straight away (a re-render, React's strict mode) keeps it.
+    // so a screen that subscribes again straight away (a re-render, React's strict mode) keeps it. One that is still
+    // saving, or that was not saved, is kept: the person may be off making room for it.
     queueMicrotask(() => {
-      if (!listeners.get(key)?.size && viewOf(key).kind === 'done') views.delete(key);
+      const view = viewOf(key);
+      if (!listeners.get(key)?.size && view.kind === 'done' && !view.saving && view.download?.ok) views.delete(key);
     });
   };
 }
@@ -95,14 +108,32 @@ export async function saveBlob(blob: Blob, name: string): Promise<Download> {
   }
 }
 
-/** "Download again": save a finished export's ZIP once more. */
-export async function saveAgain(key: string) {
+/** Save a finished export's ZIP, once at a time, and show how it went on its row, or in a toast when no row shows
+ *  it any more. The staged pages go once it is saved. */
+async function saveDone(key: string) {
   const view = viewOf(key);
-  if (view.kind !== 'done') return;
+  if (view.kind !== 'done' || view.saving) return;
+  set(key, { ...view, saving: true });
   const download = await saveBlob(view.blob, view.name);
+  if (download.ok) {
+    const { staging } = await stagingOf();
+    await staging.clear(key).catch(() => {});
+  }
   const now = viewOf(key);
-  if (now.kind === 'done' && now.blob === view.blob) set(key, { ...now, download });
+  if (now.kind !== 'done' || now.blob !== view.blob) return;
+  set(key, { ...now, download, saving: false });
+  if (listeners.get(key)?.size) return;
+  // Nothing shows it: say how it went here. A saved one is let go; one that was not is kept to save again.
+  if (download.ok) {
+    views.delete(key);
+    toast.success(download.text);
+  } else {
+    toast.error(download.text);
+  }
 }
+
+/** "Download again": save a finished export's ZIP once more. */
+export const saveAgain = (key: string) => saveDone(key);
 
 type Query = (ref: never, args: Record<string, unknown>) => Promise<unknown>;
 
@@ -163,8 +194,6 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
         if (viewOf(key).kind === 'running') set(key, { kind: 'running', progress });
       },
     );
-    const download = await saveBlob(done.blob, done.name);
-    await staging.clear(key).catch(() => {});
     set(key, {
       kind: 'done',
       name: done.name,
@@ -172,14 +201,11 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
       rows: Object.values(done.counts).reduce((a, b) => a + b, 0),
       warnings: done.warnings,
       blob: done.blob,
-      download,
+      download: null,
+      saving: false,
     });
-    // Finished while Settings was not open: it has downloaded, and nothing will unsubscribe to let the ZIP go. One
-    // the app could not save is kept, so Settings says why and offers to save it again.
-    if (!listeners.get(key)?.size) {
-      if (download.ok) views.delete(key);
-      else toast.error(download.text);
-    }
+    // Its staged pages stay until it is saved, so one the app could not save can be built again after a reload.
+    await saveDone(key);
   } catch (e) {
     if (isCancel(e)) {
       await staging.clear(key).catch(() => {});
