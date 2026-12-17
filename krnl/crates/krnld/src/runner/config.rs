@@ -54,6 +54,9 @@ pub struct Config {
     pub max_concurrent: u64,
     pub timeout_minutes: f64,
     pub auto_update: bool,
+    /// The KRNL OS app's core on this computer, when this home is it: every request goes through
+    /// this socket and never over TCP (`crate::core_socket`).
+    pub core_socket: Option<PathBuf>,
 }
 
 impl fmt::Debug for Config {
@@ -65,6 +68,7 @@ impl fmt::Debug for Config {
             .field("agents", &self.agents)
             .field("dirs", &self.dirs)
             .field("max_concurrent", &self.max_concurrent)
+            .field("core_socket", &self.core_socket)
             .finish_non_exhaustive()
     }
 }
@@ -141,10 +145,27 @@ pub fn load_config(path: &Path) -> anyhow::Result<Config> {
     if device.is_none() {
         bad.push("device must be a short name with no spaces or \"@\"".into());
     }
+    // Set by the desktop app when it pairs krnld with its own core. Only that home may have one: any
+    // other is reached over https.
+    let core_socket = match c.get("coreSocket") {
+        None | Some(Js::Null) => None,
+        Some(socket) => {
+            let socket = socket.as_str().map(PathBuf::from).filter(|s| s.is_absolute());
+            if socket.is_none() {
+                bad.push("coreSocket must be the absolute path of the KRNL OS app's socket".into());
+            }
+            if url.is_some_and(|u| !crate::core_socket::may_have_socket(u)) {
+                bad.push(
+                    "coreSocket is only for the KRNL OS app on this computer, at its http://127.0.0.1 address".into(),
+                );
+            }
+            socket
+        }
+    };
     // TS: MCP_PATH, the kit's atlas-mcp.mjs under Node. krnld serves a run's KRNL OS tools itself
     // (`krnld mcp`, mcp.rs), so a machine with krnld needs no Node kit. The folder that holds this
     // config holds its key, so a run never uploads a file from it.
-    let (command, args) = mcp_command(path);
+    let (command, args) = mcp_command(path, core_socket.as_deref());
     let presets_for = RunPresets { command: command.clone(), args: args.clone(), level: Level::Edit };
     let chat_presets = RunPresets { command, args, level: Level::Chat };
     let named = |a: &Js| a.get("preset").filter(|p| p.truthy()).map(|p| p.as_str().and_then(Preset::named));
@@ -219,6 +240,7 @@ pub fn load_config(path: &Path) -> anyhow::Result<Config> {
         max_concurrent: max_concurrent as u64,
         timeout_minutes,
         auto_update: auto_update != Some(&Js::Bool(false)),
+        core_socket,
     })
 }
 
@@ -258,14 +280,19 @@ pub fn project_dirs(cfg: &Config) -> Vec<(String, String)> {
 
 /// The command a run's CLI starts for the KRNL OS tools: this krnld, as `krnld mcp`, kept out of
 /// the folder that holds `config`.
-fn mcp_command(config: &Path) -> (String, Vec<String>) {
+fn mcp_command(config: &Path, core_socket: Option<&Path>) -> (String, Vec<String>) {
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "krnld".into());
     // Linux names a binary that was replaced while it ran "<path> (deleted)"; the path is where its
     // update now is.
     let exe = exe.strip_suffix(" (deleted)").map(str::to_owned).unwrap_or(exe);
     let folder = config.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-    (exe, vec!["mcp".into(), "--keep-out".into(), folder.to_string_lossy().into_owned()])
+    let mut args = vec!["mcp".into(), "--keep-out".into(), folder.to_string_lossy().into_owned()];
+    // A run's tools reach the app's own core as the runner does, through its socket.
+    if let Some(socket) = core_socket {
+        args.extend(["--core-socket".into(), socket.to_string_lossy().into_owned()]);
+    }
+    (exe, args)
 }
 
 /// TS: os.homedir()
@@ -481,6 +508,37 @@ mod tests {
         assert!(codex.contains(&format!("mcp_servers.krnl-os.command={}", serde_json::json!(exe))));
         assert!(codex.contains(&format!("mcp_servers.krnl-os.args={}", server["args"])));
         assert!(!codex.iter().chain(&c.agents[2].1).any(|a| a.contains("atlas-mcp.mjs")));
+    }
+
+    #[test]
+    fn only_the_apps_own_core_has_a_socket_and_a_runs_tools_go_through_it() {
+        let t = Temp::new();
+        let with = |url: &str, socket: &str| {
+            t.config(&format!(
+                r#"{{"url": "{url}", "key": "{KEY}", "device": "lab", "coreSocket": {socket},
+                    "agents": {{"claude-code": {{"preset": "claude"}}, "codex": {{"preset": "codex"}}}}}}"#
+            ))
+        };
+        let c = load_config(&with("http://127.0.0.1:4001", r#""/run/krnl/core.sock""#)).unwrap();
+        assert_eq!(c.core_socket.as_deref(), Some(Path::new("/run/krnl/core.sock")));
+        let tail = ["--core-socket", "/run/krnl/core.sock"];
+        let config = &c.agents[0].1[c.agents[0].1.iter().position(|a| a == "--mcp-config").unwrap() + 1];
+        let config: serde_json::Value = serde_json::from_str(config).unwrap();
+        let args = config["mcpServers"]["krnl-os"]["args"].as_array().unwrap().clone();
+        assert_eq!(args[args.len() - 2..], tail.map(serde_json::Value::from), "{args:?}");
+        let codex = c.agents[1].1.iter().find(|a| a.starts_with("mcp_servers.krnl-os.args=")).unwrap();
+        assert!(codex.ends_with(r#""--core-socket","/run/krnl/core.sock"]"#), "{codex}");
+        assert_eq!(load_config(&with("http://127.0.0.1:4001", "null")).unwrap().core_socket, None);
+
+        // A home elsewhere is reached over https, never through a socket, and a socket is a whole path.
+        for (url, socket, why) in [
+            ("https://os.example", r#""/run/krnl/core.sock""#, "coreSocket is only for the KRNL OS app"),
+            ("http://127.0.0.1:4001", r#""core.sock""#, "coreSocket must be the absolute path"),
+            ("http://127.0.0.1:4001", "3", "coreSocket must be the absolute path"),
+        ] {
+            let e = load_config(&with(url, socket)).unwrap_err().to_string();
+            assert!(e.contains(why), "{url} {socket}: {e}");
+        }
     }
 
     #[test]

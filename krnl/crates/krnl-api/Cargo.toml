@@ -74,6 +74,9 @@ export-testkit = []
 # stand-in for github.com and api.github.com, to check the GitHub dialog in a browser. Off by default;
 # krnl-desktop refuses to compile with it.
 github-stub = []
+# For krnl-desktop's smoke build only (its `smoke` feature turns this on): log lines the desktop smoke test
+# (krnl/tools/smoke.mjs) waits for, such as the GitHub poller starting. Off by default.
+smoke = []
 
 [dev-dependencies]
 ctor = { version = "1.0.13", default-features = false }

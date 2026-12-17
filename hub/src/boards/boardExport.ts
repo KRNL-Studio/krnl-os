@@ -3,6 +3,7 @@
    canvas's own stylesheets, then draws that on a canvas: only the board, never the tool rail, the panel or the
    bars around it. A copy that carries the stylesheets looks exactly like the board, and stays quick on a big one
    where copying every element's computed style took a minute for 2,000 cards. Loaded only when someone exports. */
+import { saveDownload } from '@/lib/saveDownload';
 import { canvasFonts } from './canvasLook';
 import { imagePdf } from './pdf';
 
@@ -231,6 +232,11 @@ export async function drawBoard(win: CanvasWin, which: ExportWhich, home?: Image
   return { picture, scene };
 }
 
+/** Save the picture as a file of the format asked for, named for the board (src/lib/saveDownload.ts). */
+export async function saveBoard(picture: HTMLCanvasElement, scene: ExportScene, format: ExportFormat, title: string) {
+  return saveDownload(await exportFile(picture, scene, format, title), exportFileName(title, format));
+}
+
 /** The picture as a file of the format asked for. */
 export async function exportFile(picture: HTMLCanvasElement, scene: ExportScene, format: ExportFormat, title: string) {
   if (format === 'png') {
@@ -247,16 +253,4 @@ export async function exportFile(picture: HTMLCanvasElement, scene: ExportScene,
     rgb[j + 2] = rgba[i + 2];
   }
   return imagePdf({ rgb, pixelsWide: w, pixelsHigh: h, ...pdfPage(scene.width, scene.height), title });
-}
-
-/** Hand a file to the browser to save. */
-export function saveFile(blob: Blob, name: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }

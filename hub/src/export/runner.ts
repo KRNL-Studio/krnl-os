@@ -56,7 +56,7 @@ export type Progress = {
   waiting: boolean;
 };
 
-export type Finished = { blob: Blob; name: string; counts: Record<string, number>; warnings: string[] };
+export type Finished = { zipId: string; blob: Blob; name: string; counts: Record<string, number>; warnings: string[] };
 
 export type Target = { scope: 'workspace'; workspaceId: Id<'workspaces'> } | { scope: 'personal'; userId: string };
 /** An export's key in staging and on the page: one home's export is never resumed in another (src/homes/scope.ts). */
@@ -402,12 +402,15 @@ export async function runExport(
 
   /* ---- the ZIP */
   current.phase = 'building';
+  // A reload can build a new ZIP from the same pages. Only its save may now clear them.
+  current.zipId = crypto.randomUUID();
   await staging.save(current);
   report();
   const blob = await build(current, staging, signal, current.startedAt);
   report('done');
   const date = new Date(current.startedAt).toISOString().slice(0, 10);
   return {
+    zipId: current.zipId,
     blob,
     name:
       target.scope === 'workspace'

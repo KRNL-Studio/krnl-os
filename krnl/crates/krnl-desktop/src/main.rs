@@ -2,16 +2,18 @@
 //! starts the core on 127.0.0.1 at a free port, and opens a window on it. The window is the same
 //! React UI as the hosted app, given the core's launch token before any page script runs.
 //!
-//!   krnl-desktop [--windows N] [--profile NAME] [--db PATH] [--import FILE --as EMAIL]
+//!   krnl-desktop [--windows N] [--profile NAME [--check-updates]] [--db PATH] [--import FILE --as EMAIL]
 //!
 //! `--profile` launches a profile other than the person's, with its own keys, data folder, port file,
-//! log and window storage (src/profile.rs), so a real window can be driven without touching theirs.
+//! log and window storage (src/profile.rs), so a real window can be driven without touching theirs. It
+//! never looks for updates unless `--check-updates` asks, as only the update test does (src/update.rs).
 //! `--import` moves a workspace exported from os.krnl.studio into the database before the window
 //! opens (krnl-import), as the person with that email, and prints what went where.
 //!
 //! The UI talks to the core the way it talks to today's backend. Its native commands set the app
 //! appearance, reach the remote homes in the sidebar (src/remote_homes.rs) and run krnld, the runner,
-//! for this core (src/local_runner.rs), all scoped to the core's loopback origin. Rust calls the updater and dialog plugins directly (src/update.rs).
+//! for this core (src/local_runner.rs), and save files into Downloads (src/save_file.rs, src/page_file.rs),
+//! all scoped to the core's loopback origin. Rust calls the updater and dialog plugins directly (src/update.rs).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -34,18 +36,22 @@ use tauri::webview::{DownloadEvent, PageLoadEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod connectors;
-mod downloads;
+mod core_socket;
+mod focus;
 mod local_runner;
 #[cfg(target_os = "macos")]
 mod macos;
 mod menu;
 mod native_auth;
 mod navigation;
+mod notice;
+mod page_file;
 mod port;
 mod profile;
 mod remote_homes;
 mod save_file;
 mod startup;
+mod system_open;
 mod update;
 mod window_drag;
 mod window_theme;
@@ -198,7 +204,10 @@ impl Windows {
         let script = token_script(&self.origin, &self.token, &self.name, &label);
         let (windows, opener) = (self.clone(), app.clone());
         let allowed = self.origin.clone();
-        let core = self.origin.clone();
+        // A link the system did not open because too many are opening is said in this window (notice.rs).
+        let (told_app, told, told_origin) = (app.clone(), label.clone(), self.origin.clone());
+        let tell = move |text: &str| notice::tell(&told_app, &told, &told_origin, text);
+        let tell_too = tell.clone();
         let started = self.started;
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
             .title("KRNL OS")
@@ -232,9 +241,8 @@ impl Windows {
             // site ever runs where the launch token is.
             .on_navigation(move |url| {
                 let ok = navigation::allow_navigation(url.as_str(), &allowed, |release| {
-                    if !open_in_browser(release) {
-                        tracing::warn!("could not open the desktop release in the system browser");
-                    }
+                    let opened = system_open::open_in_browser(release);
+                    link_opened(opened, "the desktop release in the system browser", &tell);
                 });
                 if !ok {
                     tracing::info!("blocked navigation outside the core");
@@ -247,58 +255,19 @@ impl Windows {
                 match navigation::new_window(url.as_str(), &windows.origin, &navigation::click_key(&windows.token)) {
                     navigation::NewWindow::App => windows.open_later(&opener, url),
                     navigation::NewWindow::Browser(url) => {
-                        if open_in_browser(&url) {
-                            tracing::info!("opened a link in the system browser");
-                        } else {
-                            tracing::warn!("could not open a link in the system browser");
-                        }
+                        link_opened(system_open::open_in_browser(&url), "a link in the system browser", &tell_too)
                     }
                     navigation::NewWindow::System(link) => {
-                        if open_in_system(&link) {
-                            tracing::info!("opened an email or phone link in the system");
-                        } else {
-                            tracing::warn!("could not open an email or phone link in the system");
-                        }
+                        let opened = system_open::open_in_system(&link);
+                        link_opened(opened, "an email or phone link in the system", &tell_too)
                     }
                     navigation::NewWindow::Refused => tracing::info!("refused a new window that is not a web page"),
                 }
                 tauri::webview::NewWindowResponse::Deny
             })
-            // A file the page made itself (a board's PNG, an export) goes to Downloads; nothing else is saved.
-            // On Linux every window shares one webview context and the first window's handler decides for
-            // all of them. Tauri runs it only while that window is open, so once the first window closes,
-            // downloads from the others fail. A handler on the shared context is never asked where to save
-            // (WebKitGTK 2.52), so the fix is a native save command the page calls, as save_file.rs is.
-            .on_download(move |w, event| match event {
-                DownloadEvent::Requested { url, destination } => {
-                    let path = w.path();
-                    let folder = downloads::folder(path.download_dir().ok(), path.home_dir().ok());
-                    match downloads::destination(&core, url.as_str(), destination, folder.as_deref()) {
-                        Some(to) => {
-                            *destination = to;
-                            true
-                        }
-                        None => {
-                            tracing::warn!("refused a download: not a file the app made, or no Downloads folder");
-                            false
-                        }
-                    }
-                }
-                DownloadEvent::Finished { success, .. } => {
-                    if success {
-                        tracing::info!("saved a download in the Downloads folder");
-                    } else {
-                        tracing::warn!("a download failed");
-                    }
-                    true
-                }
-                _ => true,
-            })
+            .on_download(|_, event| refuse_download(&event))
             .on_page_load(move |w, payload| {
-                // The page is going: the remote homes' sockets it opened go with it.
-                if payload.event() == PageLoadEvent::Started {
-                    remote_homes::page_gone(w.app_handle(), w.label());
-                }
+                page_loading(payload.event(), w.label(), |label| pages_gone(w.app_handle(), label));
                 if payload.event() == PageLoadEvent::Finished {
                     tracing::info!(target: "krnl::timing", "window {} loaded at {} ms", w.label(), started.elapsed().as_millis());
                 }
@@ -496,8 +465,13 @@ async fn reopen_when_free(maker: &Maker) -> Result<Store> {
 /// Serve `app` until a move asks for the core again. Then stop it, let go of the database, put the moved
 /// copy in place and serve a new core on the same port with the same launch token, so the windows and the
 /// mover reach it as before, and reload the windows. Runs on the core's own runtime for as long as the
-/// app does.
-async fn serve_moving(maker: Maker, mut app: Arc<App>, listener: tokio::net::TcpListener) {
+/// app does. Each core is served on `socket` too, krnld's way in (core_socket.rs).
+async fn serve_moving(
+    maker: Maker,
+    mut app: Arc<App>,
+    listener: tokio::net::TcpListener,
+    socket: Option<core_socket::Bound>,
+) {
     let port = match listener.local_addr() {
         Ok(addr) => addr.port(),
         Err(_) => return,
@@ -516,6 +490,7 @@ async fn serve_moving(maker: Maker, mut app: Arc<App>, listener: tokio::net::Tcp
                 return;
             }
         };
+        let mut on_socket = socket.as_ref().and_then(|s| s.serve(&app));
         tokio::select! {
             _ = &mut task => return,
             () = app.reload_requested() => {}
@@ -527,6 +502,11 @@ async fn serve_moving(maker: Maker, mut app: Arc<App>, listener: tokio::net::Tcp
         if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
             task.abort();
         }
+        if let Some(on_socket) = on_socket.as_mut() {
+            if tokio::time::timeout_at(deadline, &mut *on_socket).await.is_err() {
+                on_socket.abort();
+            }
+        }
         app.finish_shutdown(deadline).await;
         let worker = app.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -537,15 +517,18 @@ async fn serve_moving(maker: Maker, mut app: Arc<App>, listener: tokio::net::Tcp
         // The database and its lock go with the last hold on the core. A request or task still holding it
         // is waited for, and so is the lock, rather than failing the app while it lets go.
         let token = app.token.clone();
-        drop(app);
-        let store = match reopen_when_free(&maker).await {
-            Ok(store) => store,
-            Err(error) => {
-                startup::fail(&maker.handle, Failure::from(error.context("opening the workspace after a move")));
-                return;
+        let made = make_again(&maker.handle.state::<focus::Focus>(), app, || async {
+            match reopen_when_free(&maker).await {
+                Ok(store) => Some(Arc::new(maker.app(store, Some(&token)))),
+                Err(error) => {
+                    startup::fail(&maker.handle, Failure::from(error.context("opening the workspace after a move")));
+                    None
+                }
             }
-        };
-        app = Arc::new(maker.app(store, Some(&token)));
+        })
+        .await;
+        let Some(made) = made else { return };
+        app = made;
         listener = match krnl_api::bind(port).await {
             Ok(l) => Some(l),
             Err(error) => {
@@ -579,34 +562,75 @@ impl Drop for Core {
     }
 }
 
-/// Open a fixed GitHub destination in the system browser.
+/// How handing a link to the system went: the log hears it, and so does the person in the window (`tell`) when the
+/// link was held back because too many are opening, so a click never vanishes without a word.
+fn link_opened(opened: system_open::Opened, what: &str, tell: impl Fn(&str)) {
+    match opened {
+        system_open::Opened::Started => tracing::info!("opened {what}"),
+        _ => tracing::warn!("could not open {what}"),
+    }
+    if let Some(text) = opened.notice() {
+        tell(text);
+    }
+}
+
+/// The window saves nothing itself, so every download it starts is refused. A file kept on the core is saved by
+/// save_file.rs, and one the page made (a board's PNG, an export) by page_file.rs, so the page hears whether it was
+/// saved.
+fn refuse_download(event: &DownloadEvent<'_>) -> bool {
+    if let DownloadEvent::Requested { .. } = event {
+        tracing::warn!("refused a download in the window: files are saved through the app's commands");
+    }
+    false
+}
+
+/// A page starting to load in a window means the page before it went: what it began goes with it (`page_gone`).
+fn page_loading(event: PageLoadEvent, label: &str, page_gone: impl FnOnce(&str)) {
+    if event == PageLoadEvent::Started {
+        page_gone(label);
+    }
+}
+
+/// A window's page went: the remote homes' sockets it opened and the files it was saving go with it.
+fn pages_gone(app: &tauri::AppHandle, label: &str) {
+    remote_homes::page_gone(app, label);
+    page_file::page_gone(app, label);
+}
+
+/// What a window's event means for the shell: its focus for the GitHub poller (focus.rs), and a window closed
+/// takes its page's sockets and saves with it (`page_gone`). Each window says so for itself, so the order the
+/// system sends focus and blur in does not matter.
+fn window_event(focus: &focus::Focus, label: &str, event: &tauri::WindowEvent, page_gone: impl FnOnce(&str)) {
+    match event {
+        tauri::WindowEvent::Destroyed => {
+            focus.changed(label, false);
+            page_gone(label);
+        }
+        tauri::WindowEvent::Focused(focused) => focus.changed(label, *focused),
+        _ => {}
+    }
+}
+
+/// A move makes the core again (`serve_moving`). The old core hears nothing more about focus and is let go of,
+/// so the database goes with its last hold, then the new one, if `make` makes it, is told which windows are in
+/// front.
+async fn make_again<S, F>(focus: &focus::Focus, old: Arc<S>, make: impl FnOnce() -> F) -> Option<Arc<S>>
+where
+    S: focus::Sink + 'static,
+    F: std::future::Future<Output = Option<Arc<S>>>,
+{
+    focus.detach();
+    drop(old);
+    let made = make().await?;
+    let sink: Arc<dyn focus::Sink> = made.clone();
+    focus.attach(&sink);
+    Some(made)
+}
+
+/// Open a fixed GitHub destination in the system browser. Signing in waits for the answer, off the UI thread,
+/// so it can say when the browser did not open.
 fn open_github_browser(url: &str) -> bool {
-    open_in_browser(url)
-}
-
-/// Open a web address in the system browser. Only an http or https address comes here
-/// (navigation.rs), so the command never reads it as one of its options.
-fn open_in_browser(url: &str) -> bool {
-    (url.starts_with("https://") || url.starts_with("http://")) && system_opens(url)
-}
-
-/// Open an email or phone link in the system's mail or phone app. Only a `mailto:` or `tel:` link the person
-/// clicked comes here (navigation.rs), so the command never reads it as one of its options.
-fn open_in_system(link: &str) -> bool {
-    (link.starts_with("mailto:") || link.starts_with("tel:")) && system_opens(link)
-}
-
-/// Hand `url` to the system's opener. Callers check it starts with its scheme.
-fn system_opens(url: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    let command = std::process::Command::new("/usr/bin/open").arg(url).status();
-    #[cfg(target_os = "linux")]
-    let command = std::process::Command::new("xdg-open").arg(url).status();
-    #[cfg(target_os = "windows")]
-    let command = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).status();
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let command: std::io::Result<std::process::ExitStatus> = Err(std::io::ErrorKind::Unsupported.into());
-    command.is_ok_and(|status| status.success())
+    system_open::open_in_browser_and_wait(url)
 }
 
 /// Everything from the shell being ready to the windows being open.
@@ -648,8 +672,13 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     if let Err(error) = window_drag::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable moving the window by its title row");
     }
-    if let Err(error) = save_file::install(&handle, &origin) {
+    // The first save of either kind looks for staging files a crash left, never the start (save_file.rs).
+    let left = Arc::new(save_file::LeftBehind::default());
+    if let Err(error) = save_file::install(&handle, &origin, left.clone()) {
         tracing::warn!(%error, "could not enable saving files");
+    }
+    if let Err(error) = page_file::install(&handle, &origin, left) {
+        tracing::warn!(%error, "could not enable saving files the page makes");
     }
     // Settings, Connectors: the sidecar runs on the core's threads, and stops with the app (`main`).
     let connectors = connectors::host(&core.handle(), &profile, &db, &origin, resources);
@@ -666,15 +695,19 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         started,
     };
     let app = Arc::new(maker.app(store, None));
+    tell_focus(&handle, &app);
     if let Err(error) = remote_homes::install(&handle, &profile, &origin, &app.token, &db) {
         tracing::warn!(%error, "could not enable remote homes");
     }
-    // krnld, the runner, for this core: started again if it ran with the app last time.
-    if let Err(error) = local_runner::install(&handle, &origin, &db, &profile) {
+    // krnld, the runner, for this core: started again if it ran with the app last time. It reaches the
+    // core only through the core's socket.
+    let socket = core_socket::bind_for(&db);
+    let socket_path = socket.as_ref().map(|s| s.path().to_owned());
+    if let Err(error) = local_runner::install(&handle, &origin, &db, &profile, socket_path.as_deref()) {
         tracing::warn!(%error, "could not enable running agents on this computer");
     }
     // The server runs until the core stops (`Core`), made again in place when a move asks.
-    core.runtime().spawn(serve_moving(maker, app.clone(), listener));
+    core.runtime().spawn(serve_moving(maker, app.clone(), listener, socket));
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);
@@ -697,8 +730,19 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     tauri_app.manage(opener);
     tauri_app.manage(connectors);
     tauri_app.manage(core);
-    update::check_in_background(handle);
+    let asked = std::env::args().any(|a| a == update::ASKED);
+    if update::wanted(chosen.is_person(), asked) {
+        update::check_in_background(handle);
+    } else {
+        tracing::info!(target: "krnl::update", "update: not looked for, as the profile {profile} is not your own");
+    }
     Ok(())
+}
+
+/// The core hears which windows are in front from now on, for its GitHub poller (src/focus.rs).
+fn tell_focus(handle: &tauri::AppHandle, app: &Arc<App>) {
+    let sink: Arc<dyn focus::Sink> = app.clone();
+    handle.state::<focus::Focus>().attach(&sink);
 }
 
 /// Stops the connectors sidecar before the app exits, so it is never left running on its own.
@@ -724,6 +768,7 @@ fn main() -> Result<()> {
     let app = shell
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        .manage(focus::Focus::default())
         .invoke_handler(tauri::generate_handler![
             remote_homes::remote_home_save,
             remote_homes::remote_home_redeem,
@@ -750,25 +795,19 @@ fn main() -> Result<()> {
             remote_homes::cloud_home_save,
             remote_homes::cloud_open,
             save_file::save_core_file,
+            page_file::save_page_file_begin,
+            page_file::save_page_file_write,
+            page_file::save_page_file_finish,
+            page_file::save_page_file_cancel,
+            page_file::save_page_file_show,
             local_runner::local_runner_status,
             local_runner::local_runner_start,
             local_runner::local_runner_stop,
         ])
-        .on_window_event(|window, event| match event {
-            tauri::WindowEvent::Destroyed => {
-                if let Some(app) = window.app_handle().try_state::<Arc<App>>() {
-                    app.github_window_focus(window.label(), false);
-                }
-                remote_homes::page_gone(window.app_handle(), window.label())
-            }
-            // The GitHub poller pauses while no window of the app has been in front for long. Each window says
-            // so for itself, so the order the system sends focus and blur in does not matter.
-            tauri::WindowEvent::Focused(focused) => {
-                if let Some(app) = window.app_handle().try_state::<Arc<App>>() {
-                    app.github_window_focus(window.label(), *focused);
-                }
-            }
-            _ => {}
+        .on_window_event(|window, event| {
+            window_event(&window.state::<focus::Focus>(), window.label(), event, |label| {
+                pages_gone(window.app_handle(), label)
+            })
         })
         .setup(move |tauri_app| {
             // Never an error back to Tauri: it would panic, and the app would vanish without a word.
@@ -800,6 +839,109 @@ mod tests {
         assert!(script.starts_with(r#"if (window.location.origin === "http://127.0.0.1:4321")"#));
         assert!(script.contains(&format!(r#""platform":"{}""#, window_drag::PLATFORM)));
         assert!(script.contains(r#""windowLabel":"main-0""#));
+    }
+
+    /// The core, as the shell's focus sees it: what it heard.
+    #[derive(Default)]
+    struct Heard(std::sync::Mutex<Vec<(String, bool)>>);
+
+    impl focus::Sink for Heard {
+        fn focus(&self, window: &str, focused: bool) {
+            self.0.lock().unwrap().push((window.to_owned(), focused));
+        }
+    }
+
+    impl Heard {
+        fn take(&self) -> Vec<(String, bool)> {
+            std::mem::take(&mut self.0.lock().unwrap())
+        }
+    }
+
+    fn said(list: &[(&str, bool)]) -> Vec<(String, bool)> {
+        list.iter().map(|(w, f)| (w.to_string(), *f)).collect()
+    }
+
+    #[test]
+    fn a_windows_focus_reaches_the_core_and_a_window_closed_takes_its_page_with_it() {
+        let focus = focus::Focus::default();
+        let core = Arc::new(Heard::default());
+        let sink: Arc<dyn focus::Sink> = core.clone();
+        focus.attach(&sink);
+        core.take();
+        let gone = std::cell::RefCell::new(Vec::<String>::new());
+        let note = |label: &str| gone.borrow_mut().push(label.to_owned());
+        window_event(&focus, "main-0", &tauri::WindowEvent::Focused(true), note);
+        window_event(&focus, "main-0", &tauri::WindowEvent::Focused(false), note);
+        window_event(&focus, "main-1", &tauri::WindowEvent::Focused(true), note);
+        window_event(&focus, "main-1", &tauri::WindowEvent::Moved(tauri::PhysicalPosition::new(4, 2)), note);
+        assert!(gone.borrow().is_empty(), "only a window closed takes its page");
+        // A window closed while in front is no longer in front, and its page's sockets and saves go.
+        window_event(&focus, "main-1", &tauri::WindowEvent::Destroyed, note);
+        assert_eq!(core.take(), said(&[("main-0", true), ("main-0", false), ("main-1", true), ("main-1", false)]));
+        assert_eq!(*gone.borrow(), ["main-1"]);
+    }
+
+    #[test]
+    fn a_page_starting_to_load_lets_go_of_what_the_page_before_it_began() {
+        let mut gone = Vec::new();
+        page_loading(PageLoadEvent::Finished, "main-0", |label| gone.push(label.to_owned()));
+        assert!(gone.is_empty());
+        page_loading(PageLoadEvent::Started, "main-0", |label| gone.push(label.to_owned()));
+        assert_eq!(gone, ["main-0"]);
+        // What goes is the page's saves: a save the page before began is over (page_file.rs).
+        let dir = Scratch::new("page-load");
+        let files = page_file::PageFiles::default();
+        let id = files.begin(files.page("main-0"), Some(dir.path().to_owned()), "a.png", 1).unwrap();
+        page_loading(PageLoadEvent::Started, "main-0", |label| files.close_window(label));
+        assert_eq!(files.write("main-0", id, b"a").unwrap_err(), page_file::INTERRUPTED);
+    }
+
+    #[test]
+    fn the_window_never_downloads_anything_itself() {
+        let url: tauri::Url = "http://127.0.0.1:4321/board.png".parse().unwrap();
+        let mut destination = PathBuf::from("/tmp/board.png");
+        assert!(!refuse_download(&DownloadEvent::Requested { url: url.clone(), destination: &mut destination }));
+        assert!(!refuse_download(&DownloadEvent::Finished { url, path: None, success: true }));
+    }
+
+    #[test]
+    fn only_a_link_held_back_by_the_limit_is_said_in_the_window() {
+        let told = std::cell::RefCell::new(Vec::<String>::new());
+        let tell = |text: &str| told.borrow_mut().push(text.to_owned());
+        link_opened(system_open::Opened::Started, "a link", tell);
+        link_opened(system_open::Opened::Failed, "a link", tell);
+        assert!(told.borrow().is_empty());
+        link_opened(system_open::Opened::Busy, "a link", tell);
+        assert_eq!(*told.borrow(), [system_open::TOO_MANY_LINKS]);
+    }
+
+    #[test]
+    fn a_core_made_again_after_a_move_hears_focus_and_the_old_one_is_let_go_of() {
+        let focus = focus::Focus::default();
+        let old = Arc::new(Heard::default());
+        let sink: Arc<dyn focus::Sink> = old.clone();
+        focus.attach(&sink);
+        drop(sink);
+        focus.changed("main-0", true);
+        old.take();
+        let gone = Arc::downgrade(&old);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let made = runtime.block_on(make_again(&focus, old, || async {
+            // The old core is let go of before the new one is made, so the database's lock is free.
+            assert!(gone.upgrade().is_none(), "the old core was still held while the new one was made");
+            Some(Arc::new(Heard::default()))
+        }));
+        let made = made.unwrap();
+        assert_eq!(made.take(), said(&[("main-0", true)]), "the new core was not told which window is in front");
+        focus.changed("main-0", false);
+        assert_eq!(made.take(), said(&[("main-0", false)]));
+        // A core that could not be made again: the one before is let go of all the same, and hears no more.
+        let before = Arc::downgrade(&made);
+        let failed = runtime.block_on(make_again(&focus, made, || async { None::<Arc<Heard>> }));
+        assert!(failed.is_none());
+        assert!(before.upgrade().is_none(), "the shell held the core");
+        // With no core, a window coming to the front goes nowhere, and nothing panics.
+        focus.changed("main-0", true);
     }
 
     #[test]

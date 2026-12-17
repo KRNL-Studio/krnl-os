@@ -12,15 +12,14 @@ const RELEASE: &str = "https://github.com/KRNL-Studio/krnl-os-releases/releases/
 /// tell the two apart. So only the fixed download link leaves for the browser here. A click on a link
 /// to another site reaches `new_window` through `link_script` instead.
 ///
-/// A `blob:` link the core's own page made passes too. The webview only starts a download (a board's PNG,
-/// an export) from a link it lets through, and `downloads.rs` then saves it. Shown instead, such a blob is
-/// the page's own content under the page's own origin and policy: nothing the page could not show itself.
+/// A `blob:` link is stopped too, even one the core's page made: a file the page makes is saved through
+/// page_file.rs, never downloaded by the window.
 pub fn allow_navigation(url: &str, core: &str, open_release: impl FnOnce(&'static str)) -> bool {
     if url == RELEASE {
         open_release(RELEASE);
         return false;
     }
-    on_core(url, core) || crate::downloads::is_core_blob(core, url)
+    on_core(url, core)
 }
 
 /// Where a request for a new window goes: a link that opens in a new tab, or `window.open`.
@@ -130,15 +129,41 @@ fn system_link(asked: &str, key: &str) -> Option<String> {
     // Only the address: a mail link's query can carry headers a mail app acts on (`attach=`), and a cell
     // never makes one. The characters are those of an email address or a phone number, so no opener, and no
     // shell an older `xdg-open` passes the link through, reads anything else in it.
-    let allowed: fn(char) -> bool = match link.scheme() {
-        "mailto" => |c| c.is_ascii_alphanumeric() || "@.+-_%,!#*/=^{}~".contains(c),
-        "tel" => |c| c.is_ascii_digit() || "+()*#.-".contains(c),
-        _ => return None,
-    };
-    let path = link.path();
-    let plain = !path.is_empty() && path.chars().all(allowed) && link.query().is_none() && link.fragment().is_none();
+    let opened = match link.scheme() {
+        "mailto" => {
+            let path = link.path();
+            let mail = |c: char| c.is_ascii_alphanumeric() || "@.+-_%,!#*/=^{}~".contains(c);
+            (!path.is_empty() && path.chars().all(mail)).then(|| link.to_string())
+        }
+        "tel" => phone(link.path()).map(|number| format!("tel:{number}")),
+        _ => None,
+    }?;
+    let plain = link.query().is_none() && link.fragment().is_none();
     // It starts with its scheme, so it is never read as one of the opener's options.
-    (plain && link.as_str().len() <= LONGEST_SYSTEM_LINK).then(|| link.into())
+    (plain && opened.len() <= LONGEST_SYSTEM_LINK).then_some(opened)
+}
+
+/// A character of a phone number, as a `tel:` link spells it.
+fn phone_char(c: char) -> bool {
+    c.is_ascii_digit() || "+()*#.-".contains(c)
+}
+
+/// The phone number in a `tel:` link's path, with any extension written as RFC 3966 has it (`;ext=12`). An
+/// extension may come as `;ext=12`, `ext.12`, `ext12` or `x12`, in any case, as a number typed into a cell
+/// often has one. Anything else after the number is refused. The `;ext=` is the only character outside a
+/// number's own that reaches the opener, and a shell would read it as setting a variable, nothing more.
+fn phone(path: &str) -> Option<String> {
+    let (number, rest) = path.split_at(path.find(|c: char| !phone_char(c)).unwrap_or(path.len()));
+    if !number.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(number.to_owned());
+    }
+    let rest = rest.to_ascii_lowercase();
+    let extension = [";ext=", "ext.", "ext", "x"].iter().find_map(|mark| rest.strip_prefix(mark))?;
+    let digits = (1..=10).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| format!("{number};ext={extension}"))
 }
 
 fn on_core(url: &str, core: &str) -> bool {
@@ -170,8 +195,8 @@ mod tests {
             ("http://github.com/KRNL-Studio/krnl-os-releases/releases/latest", false),
             // A frame moving itself to another site is stopped, and nothing opens.
             ("https://example.com/", false),
-            // A file the core's page made, which the webview then downloads. Not one another origin made.
-            ("blob:http://127.0.0.1:8123/0b8e3a4c-6f2d-4c1a-9e57-2f7d0f1b9a11", true),
+            // A file the page made is saved through page_file.rs, never by the window: no blob passes.
+            ("blob:http://127.0.0.1:8123/0b8e3a4c-6f2d-4c1a-9e57-2f7d0f1b9a11", false),
             ("blob:http://127.0.0.1:9000/0b8e3a4c-6f2d-4c1a-9e57-2f7d0f1b9a11", false),
             ("blob:https://example.com/0b8e3a4c-6f2d-4c1a-9e57-2f7d0f1b9a11", false),
             ("blob:null/0b8e3a4c-6f2d-4c1a-9e57-2f7d0f1b9a11", false),
@@ -229,6 +254,12 @@ mod tests {
             ("mailto:first.last+tag@b.test", "mailto:first.last+tag@b.test"),
             ("tel:+442079460958", "tel:+442079460958"),
             ("tel:(020)7946-0958", "tel:(020)7946-0958"),
+            // A number with an extension, however a cell spells it (cellHref.ts drops the spaces).
+            ("tel:+442079460958;ext=123", "tel:+442079460958;ext=123"),
+            ("tel:+442079460958ext.123", "tel:+442079460958;ext=123"),
+            ("tel:+442079460958Ext123", "tel:+442079460958;ext=123"),
+            ("tel:+442079460958x123", "tel:+442079460958;ext=123"),
+            ("tel:020-7946-0958X9", "tel:020-7946-0958;ext=9"),
         ] {
             assert_eq!(new_window(&clicked(to, KEY), CORE, KEY), NewWindow::System(opened.into()), "{to}");
         }
@@ -263,7 +294,15 @@ mod tests {
             clicked("mailto:a|b@b.test", KEY),
             clicked("mailto:a@b.test#x", KEY),
             clicked("tel:+44 20", KEY),
-            clicked("tel:1;ext=2", KEY),
+            clicked("tel:1;ext=", KEY),
+            clicked("tel:1;ext=2;ext=3", KEY),
+            clicked("tel:1;ext=2a", KEY),
+            clicked("tel:1;ext=12345678901", KEY),
+            clicked("tel:1;phone-context=example.com", KEY),
+            clicked("tel:1;ext=2$(id)", KEY),
+            clicked("tel:1x2x3", KEY),
+            clicked("tel:x123", KEY),
+            clicked("tel:+", KEY),
             clicked("tel:1`id`", KEY),
             clicked(&format!("mailto:{}@example.com", "a".repeat(2048)), KEY),
             // Exactly the opener's address, asked once.

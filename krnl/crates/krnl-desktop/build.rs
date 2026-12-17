@@ -18,9 +18,11 @@ fn main() {
     // exists. The folder is ignored by git. Run from source without `npm run build`, the Connectors tab
     // says the runtime is not in this build, so the empty folder never hides a missing build silently.
     std::fs::create_dir_all(&sidecar).expect("making packages/connectors/dist");
-    // The app's own commands (src/remote_homes.rs COMMANDS, src/save_file.rs, src/local_runner.rs COMMANDS).
+    // The app's own commands (src/remote_homes.rs COMMANDS, src/save_file.rs, src/page_file.rs COMMANDS,
+    // src/local_runner.rs COMMANDS).
     // With an app manifest every app command needs a capability, and only the main windows on the core's
-    // loopback origin are given one (remote_homes::install, save_file::install, local_runner::install).
+    // loopback origin are given one (remote_homes::install, save_file::install, page_file::install,
+    // local_runner::install).
     const COMMANDS: &[&str] = &[
         "remote_home_save",
         "remote_home_redeem",
@@ -47,6 +49,11 @@ fn main() {
         "cloud_home_save",
         "cloud_open",
         "save_core_file",
+        "save_page_file_begin",
+        "save_page_file_write",
+        "save_page_file_finish",
+        "save_page_file_cancel",
+        "save_page_file_show",
         "local_runner_status",
         "local_runner_start",
         "local_runner_stop",

@@ -13,6 +13,7 @@ import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { downloadFile } from '@/knowledge/templates';
 import { errorText } from '@/lib/errors';
+import { saveProblem } from '@/lib/saveDownload';
 import { plural } from '@/lib/selection';
 import { cn } from '@/lib/utils';
 import { automatic, localDay, viewerZone, type Property, type ViewRequest } from '../../shared/databases';
@@ -428,13 +429,13 @@ export function ImportExport({
         }
         cursor = page.cursor;
       } while (cursor);
-      downloadFile(
+      await downloadFile(
         `${database.name} view`,
         Papa.unparse({ fields: visible.map((p) => p.name), data: rows }, { escapeFormulae: true }),
         'csv',
       );
     } catch (error) {
-      toast.error(errorText(error));
+      toast.error(saveProblem(error));
     } finally {
       setExporting(undefined);
     }
@@ -500,7 +501,7 @@ export function ImportExport({
         } while (cursor);
         archives.push({ database: meta, views, rows });
       }
-      downloadFile(
+      await downloadFile(
         database.name,
         JSON.stringify(
           archives.length === 1
@@ -512,7 +513,7 @@ export function ImportExport({
         'json',
       );
     } catch (error) {
-      toast.error(problemText(error));
+      toast.error(saveProblem(error, problemText));
     } finally {
       setExporting(undefined);
     }

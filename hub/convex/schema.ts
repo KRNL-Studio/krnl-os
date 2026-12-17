@@ -566,6 +566,7 @@ export default defineSchema({
     channelId: v.id('channels'),
     parentId: v.optional(v.id('messages')), // thread replies point at the root
     authorId: v.id('members'),
+    sendId: v.optional(v.string()), // a browser send keeps this id across retries and reloads
     body: v.string(), // markdown
     kind: messageKind,
     mentions: v.array(v.id('members')),
@@ -585,6 +586,7 @@ export default defineSchema({
   })
     .index('by_workspaceId', ['workspaceId'])
     .index('by_channelId_and_parentId', ['channelId', 'parentId'])
+    .index('by_send', ['sendId', 'authorId', 'channelId', 'parentId'])
     // Every index ends in _creationTime, so this reads "messages in a channel since t" with a range, not a scan.
     .index('by_channelId', ['channelId'])
     .index('by_parentId', ['parentId'])

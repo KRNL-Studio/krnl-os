@@ -25,6 +25,10 @@
 //! The installer closes every KRNL OS window of this Windows user, so another profile open beside
 //! this one closes too, without having been asked.
 //!
+//! Only the person's own launch looks. A launch on a named profile (`--profile`, src/profile.rs) is an agent's
+//! or a test's, and runs the installed app, so it must never replace that app under the person. The update
+//! test, which installs a copy of its own, asks for it with `--check-updates` (krnl/tools/update-test.sh).
+//!
 //! Every outcome goes to the log as an `update:` line on stderr, which the release workflow's update
 //! test waits for (krnl/tools/smoke.mjs --expect). A Windows release build has no console, so there
 //! these lines go nowhere.
@@ -39,6 +43,15 @@ use tauri_plugin_updater::{Error, UpdaterExt};
 
 /// How often a running app looks again: a window can stay open for days.
 const EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// The flag a launch on a named profile gives to look for updates all the same: the update test's, on its
+/// own installed copy.
+pub const ASKED: &str = "--check-updates";
+
+/// Whether this launch looks for updates: the person's own profile always, a named one only when asked.
+pub fn wanted(person: bool, asked: bool) -> bool {
+    person || asked
+}
 
 /// Look for an update now and then every [`EVERY`], in the background, until one is installed.
 pub fn check_in_background(handle: AppHandle) {
@@ -132,6 +145,15 @@ async fn ask(handle: &AppHandle, question: String, yes: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_persons_own_launch_updates_unless_a_named_one_asks() {
+        assert!(wanted(true, false));
+        assert!(wanted(true, true));
+        assert!(!wanted(false, false), "a test or agent profile must never replace the installed app");
+        assert!(wanted(false, true));
+        assert_eq!(ASKED, "--check-updates");
+    }
 
     #[test]
     fn asks_first_only_where_installing_interrupts() {

@@ -1,8 +1,8 @@
 //! Where krnld keeps its socket and its state on each platform.
 
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::{fs, io};
 
 /// The longest path a Unix socket can have. `sun_path` holds 104 bytes on macOS and 108 on Linux,
 /// and the last of them ends the path.
@@ -95,144 +95,8 @@ pub fn lock(file: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(unix)]
-pub fn uid() -> u32 {
-    // SAFETY: getuid(2) cannot fail and touches no memory.
-    unsafe { libc::getuid() }
-}
-
-#[cfg(not(unix))]
-pub fn uid() -> u32 {
-    0
-}
-
-/// Makes `dir` if need be and makes it this user's alone (mode 0700). Refuses a folder that is
-/// a link or belongs to someone else, and a path that another user could redirect (see
-/// `trusted_path`), so krnld's state and socket cannot be moved or read.
-pub fn private_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = fs::symlink_metadata(dir)?;
-        if !meta.file_type().is_dir() {
-            return refuse(dir, "is a link or a file, not a folder");
-        }
-        if meta.uid() != uid() {
-            return refuse(dir, "belongs to another user");
-        }
-        if let Some(parent) = std::path::absolute(dir)?.parent() {
-            trusted_path(parent)?;
-        }
-        if meta.mode() & 0o777 != 0o700 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn refuse(path: &Path, why: &str) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} {why}", path.display())))
-}
-
-/// Checks that no other user can change where `path` leads, so it is safe to open again later by
-/// name. Every folder on the way, and every link followed, belongs to this user or to root. A
-/// folder others may write to must be sticky (like /tmp), so they cannot rename what is not
-/// theirs. A folder only this user's own group may write to is allowed, as systems that give each
-/// user a group of their own make them.
-/// Refuses a file whose contents another user could choose: it, or a link on the way to it,
-/// belongs to someone other than this user or root, it can be written by other users, or a
-/// folder on its path could be redirected (see `trusted_path`). A missing file is `NotFound`.
-#[cfg(unix)]
-pub(crate) fn trusted_file(file: &Path) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: getgid(2) cannot fail and touches no memory.
-    let my_group = unsafe { libc::getgid() };
-    let mut at = std::path::absolute(file)?;
-    for _ in 0..40 {
-        let folder = at.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
-        trusted_path(&folder)?;
-        let meta = fs::symlink_metadata(&at)?;
-        if meta.uid() != uid() && meta.uid() != 0 {
-            return refuse(&at, "belongs to another user");
-        }
-        if meta.file_type().is_symlink() {
-            at = folder.join(fs::read_link(&at)?);
-            continue;
-        }
-        if meta.mode() & 0o002 != 0 || (meta.mode() & 0o020 != 0 && meta.gid() != my_group) {
-            return refuse(&at, "can be changed by other users");
-        }
-        return Ok(());
-    }
-    refuse(file, "goes through too many links")
-}
-
-#[cfg(unix)]
-fn trusted_path(path: &Path) -> io::Result<()> {
-    use std::ffi::OsString;
-    use std::os::unix::fs::MetadataExt;
-    use std::path::Component;
-
-    fn parts(path: &Path) -> Vec<OsString> {
-        let mut out: Vec<OsString> = path
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s.to_os_string()),
-                Component::ParentDir => Some("..".into()),
-                _ => None,
-            })
-            .collect();
-        out.reverse();
-        out
-    }
-    // SAFETY: getgid(2) cannot fail and touches no memory.
-    let (me, my_group) = (uid(), unsafe { libc::getgid() });
-    let check_folder = |at: &Path| -> io::Result<()> {
-        let meta = fs::symlink_metadata(at)?;
-        if meta.uid() != me && meta.uid() != 0 {
-            return refuse(at, "belongs to another user");
-        }
-        let others_write = meta.mode() & 0o002 != 0 || (meta.mode() & 0o020 != 0 && meta.gid() != my_group);
-        if others_write && meta.mode() & 0o1000 == 0 {
-            return refuse(at, "can be changed by other users");
-        }
-        Ok(())
-    };
-    let mut at = PathBuf::from("/");
-    check_folder(&at)?;
-    let mut todo = parts(path);
-    let mut links = 0;
-    while let Some(part) = todo.pop() {
-        if part == ".." {
-            at.pop();
-            continue;
-        }
-        let next = at.join(&part);
-        let meta = fs::symlink_metadata(&next)?;
-        if meta.file_type().is_symlink() {
-            if meta.uid() != me && meta.uid() != 0 {
-                return refuse(&next, "is a link another user made");
-            }
-            links += 1;
-            if links > 40 {
-                return refuse(path, "goes through too many links");
-            }
-            let target = fs::read_link(&next)?;
-            if target.is_absolute() {
-                at = PathBuf::from("/");
-            }
-            todo.extend(parts(&target));
-            continue;
-        }
-        if !meta.is_dir() {
-            return refuse(&next, "is not a folder");
-        }
-        check_folder(&next)?;
-        at = next;
-    }
-    Ok(())
-}
+pub(crate) use krnl_paths::trusted_file;
+pub use krnl_paths::{private_dir, uid};
 
 #[cfg(all(test, unix))]
 mod tests {

@@ -22,9 +22,32 @@ pub(super) struct Plan {
 
 // TS: atlas-runner.mjs plan
 pub(super) fn plan(cfg: &Config, cmd: &[String], prompt: &str, agent: &str) -> anyhow::Result<Plan> {
+    // The agent's name comes from KRNL OS, where any member who may edit agents chooses it. It never
+    // chooses the program: a program named by it alone could be any on PATH, and in the program's name
+    // it may not be a path or start like an option.
+    if cmd.first().is_some_and(|program| program.trim_start().starts_with("{agent}")) {
+        bail!("the program in {} begins with {{agent}}, so an agent's name would choose it", cfg.path.display());
+    }
+    if cmd.first().is_some_and(|program| program.contains("{agent}"))
+        && (agent.contains(['/', '\\']) || agent.starts_with(['-', '.']))
+    {
+        bail!("an agent named {agent:?} cannot name the program in {}", cfg.path.display());
+    }
     let quoted = serde_json::to_string(agent)?;
     let escaped = &quoted[1..quoted.len() - 1];
-    let mut args: Vec<_> = cmd.iter().map(|a| a.replace("{agent}", escaped)).collect();
+    // Nor is it ever the tool's options, as the prompt is not (below): a name like `--flag` that would
+    // begin an argument gets the same leading space.
+    let mut args: Vec<_> = cmd
+        .iter()
+        .map(|a| {
+            let replaced = a.replace("{agent}", escaped);
+            if a.starts_with("{agent}") && escaped.starts_with('-') {
+                format!(" {replaced}")
+            } else {
+                replaced
+            }
+        })
+        .collect();
     let stdin = if let Some(i) = args.iter().position(|a| a.contains("{prompt}")) {
         let replaced = args[i].replace("{prompt}", prompt);
         // A prompt is text, never the tool's options: `claude -p {prompt}` given `--mcp-config=...` or
@@ -162,6 +185,7 @@ mod tests {
                 max_concurrent: 1,
                 timeout_minutes: 60.0,
                 auto_update: false,
+                core_socket: None,
             }
         }
 
@@ -214,6 +238,47 @@ mod tests {
         assert_eq!(p.args, ["--prompt=--x"]);
         let p = plan(&t.config(), &cmd, "fix the build - then test", "a").unwrap();
         assert_eq!(p.args, ["-p", "fix the build - then test", "--strict-mcp-config"]);
+    }
+
+    #[test]
+    fn an_agent_name_that_looks_like_an_option_stays_the_name() {
+        let t = Temp::new();
+        let cmd = t.command("tool", &["--as", "{agent}", "{agent}@lab", "--name={agent}", "{prompt}"]);
+        for agent in ["--dangerously-skip-permissions", "-c", "--mcp-config={}"] {
+            let p = plan(&t.config(), &cmd, "hello", agent).unwrap();
+            assert_eq!(
+                p.args,
+                [
+                    "--as".to_string(),
+                    format!(" {agent}"),
+                    format!(" {agent}@lab"),
+                    format!("--name={agent}"),
+                    "hello".into()
+                ],
+                "{agent}"
+            );
+        }
+        // A plain name, or a dash inside one, is as given.
+        let p = plan(&t.config(), &cmd, "hello", "scout-2").unwrap();
+        assert_eq!(p.args, ["--as", "scout-2", "scout-2@lab", "--name=scout-2", "hello"]);
+    }
+
+    #[test]
+    fn an_agent_name_never_chooses_the_program() {
+        let t = Temp::new();
+        let tool = t.command("tool-scout", &[])[0].clone();
+        let cmd = vec![tool.replace("scout", "{agent}"), "{prompt}".into()];
+        assert_eq!(plan(&t.config(), &cmd, "hello", "scout").unwrap().file, tool);
+        for agent in ["../../bin/sh", "a/b", r"a\b", "-x", "--x", ".hidden", ".."] {
+            let e = plan(&t.config(), &cmd, "hello", agent).unwrap_err().to_string();
+            assert!(e.contains("cannot name the program"), "{agent}: {e}");
+        }
+        // A program that is the name alone, or begins with it, would be whichever the name picks.
+        for program in ["{agent}", "{agent}-cli", " {agent}"] {
+            let cmd = vec![program.to_string(), "{prompt}".into()];
+            let e = plan(&t.config(), &cmd, "hello", "sh").unwrap_err().to_string();
+            assert!(e.contains("begins with {agent}, so an agent's name would choose it"), "{program}: {e}");
+        }
     }
 
     #[test]

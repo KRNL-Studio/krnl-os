@@ -498,8 +498,9 @@ impl App {
         Ok(())
     }
 
-    /// A desktop window (`label`) gained focus (`true`), or lost it or closed. The GitHub poller stops after a
-    /// while with no window in front and catches up when one is back (`functions::github_poll`).
+    /// A desktop window (`label`) gained focus (`true`), or lost it or closed. The GitHub poller slows to a check
+    /// every half hour after a while with no window in front, and catches up when one is back
+    /// (`functions::github_poll`).
     pub fn github_window_focus(&self, label: &str, focused: bool) {
         if let Some(device) = &self.github_device {
             device.poll.focus(label, focused, functions::now_ms());
@@ -1461,6 +1462,40 @@ pub fn serve_on_until(
 #[derive(Clone)]
 struct Serving(#[allow(dead_code)] tokio::sync::mpsc::Sender<()>);
 
+/// Serve the core on a Unix socket as well, until it shuts down: the desktop app's socket for krnld on
+/// this computer. Only this account can reach a socket in a folder of its own, so a krnld that reaches the
+/// core this way knows it is this core, whatever holds the TCP port. Call it after `serve_on_until`, which
+/// gives the core its port.
+///
+/// A request through it is answered as one to the core's own address from this computer. No browser can
+/// reach a Unix socket, so the Host check that stops DNS rebinding (`local_only`) has nothing to stop here,
+/// and a krnld paired while the core had another port still reaches it.
+#[cfg(unix)]
+pub fn serve_unix(app: Arc<App>, listener: tokio::net::UnixListener) -> tokio::task::JoinHandle<()> {
+    let core = app.clone();
+    let router = router(app.clone()).layer(middleware::map_request(move |mut req: Request| {
+        let port = core.port.get().copied().unwrap_or(0);
+        async move {
+            if let Ok(host) = HeaderValue::from_str(&format!("127.0.0.1:{port}")) {
+                req.headers_mut().insert(header::HOST, host);
+            }
+            let here = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            req.extensions_mut().insert(axum::extract::ConnectInfo(here));
+            req
+        }
+    }));
+    // As in serve_on_until, wait for every connection to let go of the core before a move.
+    let (serving, mut released) = tokio::sync::mpsc::channel::<()>(1);
+    let router = Router::new().fallback_service(router).layer(axum::Extension(Serving(serving)));
+    tokio::spawn(async move {
+        let stopping = async move { app.shutdown.signaled().await };
+        if let Err(e) = axum::serve(listener, router).with_graceful_shutdown(stopping).await {
+            tracing::error!("the core's socket stopped: {e}");
+        }
+        released.recv().await;
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2194,6 +2229,41 @@ mod tests {
         ] {
             assert_eq!(upgrade_status(port, origins).await, 403, "{origins:?}");
         }
+    }
+
+    /// The status of a GET of `/healthz` asking for `host`, over `io`.
+    #[cfg(unix)]
+    async fn healthz_status<S>(mut io: S, host: &str) -> u16
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let request = format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        io.write_all(request.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        io.read_to_string(&mut out).await.unwrap();
+        out[9..12].parse().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cores_socket_answers_as_the_core_whatever_host_it_is_asked_for() {
+        let app = served("unix").await;
+        let path = app._dir.path().join("core.sock");
+        let task = serve_unix(app.app.clone(), tokio::net::UnixListener::bind(&path).unwrap());
+        let tcp = || tokio::net::TcpStream::connect(("127.0.0.1", app.port));
+        let unix = || tokio::net::UnixStream::connect(&path);
+        let own = format!("127.0.0.1:{}", app.port);
+        // Over TCP only the core's own name is answered, against DNS rebinding.
+        assert_eq!(healthz_status(tcp().await.unwrap(), &own).await, 200);
+        assert_eq!(healthz_status(tcp().await.unwrap(), "127.0.0.1:1").await, 403);
+        // No browser reaches the socket: a krnld paired at an older port is answered as this core.
+        for host in [own.as_str(), "127.0.0.1:1", "evil.example"] {
+            assert_eq!(healthz_status(unix().await.unwrap(), host).await, 200, "{host}");
+        }
+        // It stops with the core.
+        app.app.begin_shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(10), task).await.unwrap().unwrap();
     }
 
     #[cfg(not(feature = "test-identities"))]

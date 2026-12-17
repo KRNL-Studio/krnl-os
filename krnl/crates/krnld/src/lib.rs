@@ -7,6 +7,8 @@
 
 pub mod agents;
 pub mod client;
+#[cfg(unix)]
+pub mod core_socket;
 pub mod daemon;
 #[cfg(unix)]
 pub mod homes;

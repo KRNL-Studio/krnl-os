@@ -63,3 +63,31 @@ test('on Linux the agent paths need krnld, and say how to get it', { skip: proce
   assert.equal(elsewhere.status, 2, elsewhere.stderr);
   assert.match(elsewhere.stderr, /no krnld at .*nowhere/);
 });
+
+test('an installed launch looks for updates only with --updates, which needs --installed', { skip: process.platform !== 'linux' }, (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krnl-smoke-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = (name, script) => fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
+  write('dbus-run-session', 'shift 2\nexec "$@"');
+  write('xvfb-run', 'shift 3\nexec "$@"');
+  // The app says what it was given, then quits.
+  write('krnl-desktop', 'printf "%s\\n" "$@" > "$SMOKE_TEST_ARGS"\nexit 1');
+  const given = (...extra) => {
+    const file = path.join(dir, `args-${extra.length}`);
+    const result = spawnSync(process.execPath, [smoke, '--installed', ...extra, '--no-keyring', '--bin', path.join(dir, 'krnl-desktop')], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, SMOKE_TEST_ARGS: file },
+      timeout: 10_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    return fs.readFileSync(file, 'utf8').trim().split('\n');
+  };
+  const plain = given();
+  assert.ok(plain.includes('--profile'), plain.join(' '));
+  assert.ok(!plain.includes('--check-updates'), 'a named profile must never replace the installed app');
+  assert.ok(given('--updates').includes('--check-updates'));
+  const smokeRun = spawnSync(process.execPath, [smoke, '--updates', '--bin', path.join(dir, 'krnl-desktop')], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(smokeRun.status, 2, smokeRun.stderr);
+  assert.match(smokeRun.stderr, /--updates goes with --installed/);
+});

@@ -30,9 +30,11 @@ async function mount(edit?: (page: { message: Record<string, unknown> }[]) => vo
   await owner.mutation(api.messages.send, { channelId, body: 'Earlier note' });
 
   const notice = [{ topic: 'test', tables: ['messages'] }];
-  const held: (() => void)[] = [];
+  const held: ((lost?: boolean) => void)[] = [];
+  const deliveries: string[] = [];
   const respond = async (init: RequestInit, hold: boolean) => {
-    const { calls } = JSON.parse(String(init.body)) as { calls: { path: string; kind: string; args: JSONValue }[] };
+    const { calls } = JSON.parse(String(init.body)) as { calls: { path: string; kind: string; args: JSONValue; opId: string }[] };
+    if (hold) deliveries.push(calls[0].opId);
     const results = [];
     for (const { path, kind, args } of calls) {
       const a = jsonToConvex(args) as Record<string, any>;
@@ -48,7 +50,7 @@ async function mount(edit?: (page: { message: Record<string, unknown> }[]) => vo
       }
     }
     // The send is saved, but its answer waits.
-    if (hold) await new Promise<void>((resolve) => held.push(resolve));
+    if (hold && await new Promise<boolean | undefined>((resolve) => held.push(resolve))) return Response.error();
     return Response.json({ results });
   };
   const pending = new Set<Promise<Response>>();
@@ -104,6 +106,9 @@ async function mount(edit?: (page: { message: Record<string, unknown> }[]) => vo
     owner,
     channelId,
     host,
+    deliveries,
+    heldCount: () => held.length,
+    loseAnswer: () => held.shift()!(true),
     box,
     type,
     key,
@@ -147,6 +152,23 @@ async function mount(edit?: (page: { message: Record<string, unknown> }[]) => vo
     },
   };
 }
+
+test('a manual retry after the answer was lost posts once, even without a transport receipt', async () => {
+  const chat = await mount();
+  try {
+    await chat.send('Booked the hall');
+    expect(await chat.bodies()).toEqual(['Booked the hall', 'Earlier note']);
+    await act(async () => chat.loseAnswer());
+    expect(chat.box().value).toBe('Booked the hall');
+    await chat.key(chat.box(), 'Enter');
+    await vi.waitFor(() => expect(chat.heldCount()).toBe(1));
+    await chat.release();
+    expect(await chat.bodies()).toEqual(['Booked the hall', 'Earlier note']);
+    expect(chat.deliveries[1]).toBe(chat.deliveries[0]);
+  } finally {
+    await chat.close();
+  }
+});
 
 test('the delete question opened as a message is sent survives its server copy, and deletes it', async () => {
   const chat = await mount();

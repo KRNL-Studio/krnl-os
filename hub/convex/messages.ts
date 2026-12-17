@@ -122,6 +122,7 @@ export const channel = query({
 export type PostArgs = {
   channelId: Id<'channels'>;
   body: string;
+  sendId?: string;
   parentId?: Id<'messages'>;
   kind?: Doc<'messages'>['kind'];
   needsReply?: boolean;
@@ -295,12 +296,23 @@ export async function postMessage(ctx: MutationCtx, me: Doc<'members'>, a: PostA
   }
 
   const found = await mentionsIn(ctx, me, channel, body);
+  // A draft outlives the RPC receipt. Check after access, in the same transaction as the insert.
+  if (a.sendId !== undefined) {
+    const sendId = a.sendId;
+    if (!/^[A-Za-z0-9_-]{16,64}$/.test(sendId)) fail('bad_request', 'Invalid message send id');
+    const prior = await ctx.db
+      .query('messages')
+      .withIndex('by_send', (q) => q.eq('sendId', sendId).eq('authorId', me._id).eq('channelId', channel._id).eq('parentId', root?._id))
+      .first();
+    if (prior) return { id: prior._id, reach: { notTold: found.notTold, nobodyTold: !!prior.noOneAsked } };
+  }
   const now = Date.now();
   const id = await ctx.db.insert('messages', {
     workspaceId: me.workspaceId,
     channelId: a.channelId,
     parentId: root?._id,
     authorId: me._id,
+    sendId: a.sendId,
     body,
     kind: a.kind ?? 'note',
     mentions: found.mentions,
@@ -358,12 +370,13 @@ export async function postMessage(ctx: MutationCtx, me: Doc<'members'>, a: PostA
 const sendArgs = {
   channelId: v.id('channels'),
   body: v.string(),
+  sendId: v.optional(v.string()),
   parentId: v.optional(v.id('messages')),
   kind: v.optional(messageKind),
   needsReply: v.optional(v.boolean()),
 };
 
-async function sendAs(ctx: MutationCtx, a: { channelId: Id<'channels'>; body: string; parentId?: Id<'messages'>; kind?: Doc<'messages'>['kind']; needsReply?: boolean }) {
+async function sendAs(ctx: MutationCtx, a: { channelId: Id<'channels'>; body: string; sendId?: string; parentId?: Id<'messages'>; kind?: Doc<'messages'>['kind']; needsReply?: boolean }) {
   const channel = await ctx.db.get('channels', a.channelId);
   if (!channel) fail('not_found', 'No such channel');
   const me = await requireMember(ctx, channel.workspaceId);

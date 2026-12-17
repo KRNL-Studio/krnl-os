@@ -4,7 +4,8 @@
 //! - krnld ships inside the app, beside its executable (a Tauri sidecar: `tauri.krnld.conf.json`,
 //!   which the release build adds). A build without it says so, and the UI offers the device kit.
 //! - Starting asks the core for a pairing code (the UI does, through `keys:startPairing`) and runs
-//!   `krnld pair <this core> <code>`, so the key comes the way every device's key comes, through
+//!   `krnld pair <this core> -` with the code on its stdin, never in its command line, where other
+//!   accounts could read it. So the key comes the way every device's key comes, through
 //!   `/api/pair`, and is kept by krnld in a file only this account can read. Its folder is
 //!   `krnld/` beside the database, so a launch on another database (a smoke test's) has its own.
 //! - Then either the app runs `krnld serve --runner --home <this core>` as its own child, restarts
@@ -17,6 +18,11 @@
 //!   remembers the address it paired krnld with, and when the core has moved, it moves the
 //!   pairing too (`krnld rehome`) and installs the service again, so no krnld goes on sending the
 //!   key to whatever listens on the old port.
+//! - krnld reaches this core only through the core's own Unix socket, never its TCP port, which any
+//!   account may take while the app is closed (core_socket.rs). Pairing gives krnld the socket's path
+//!   (`--core-socket`); a pairing an older app made, or one whose socket moved with the data, gets it
+//!   on the next launch (`krnld pin-core`). The login service gets the new krnld on the first launch
+//!   with no active runs.
 //! - The pairing is with one workspace of this core, and the app remembers which, so another
 //!   workspace's Agents page says where krnld runs agents rather than showing its state as its own.
 //! - What the runner is doing comes from krnld itself (`krnld homes --json`, which reads the status
@@ -60,6 +66,9 @@ const TRIES: u32 = 3;
 pub struct Choice {
     pub enabled: bool,
     pub keep_running: bool,
+    /// The pairing changed while the service had an active run. Install again on an idle launch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    service_pending: bool,
     /// The core's address when the app paired krnld with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
@@ -117,6 +126,9 @@ pub struct LocalRunner {
     krnld: Option<PathBuf>,
     /// The login service's name (`service_for`).
     service: String,
+    /// The core's socket, which krnld reaches it through (core_socket.rs). None off Unix, or when the
+    /// app could not make it.
+    core_socket: Option<PathBuf>,
     child: Arc<(Mutex<Supervised>, Condvar)>,
 }
 
@@ -143,7 +155,7 @@ pub fn dir_args(dir: &Path) -> Vec<String> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         dir.hash(&mut h);
-        let uid = uid();
+        let uid = krnl_paths::uid();
         let socket = std::env::temp_dir().join(format!("krnl-{uid}")).join(format!("{:016x}.sock", h.finish()));
         let socket = if socket.as_os_str().len() > 100 {
             PathBuf::from(format!("/tmp/krnl-{uid}/{:016x}.sock", h.finish()))
@@ -156,23 +168,13 @@ pub fn dir_args(dir: &Path) -> Vec<String> {
     args
 }
 
-#[cfg(unix)]
-fn uid() -> u32 {
-    extern "C" {
-        fn getuid() -> u32;
-    }
-    // SAFETY: getuid(2) cannot fail and touches no memory.
-    unsafe { getuid() }
-}
-
-#[cfg(not(unix))]
-fn uid() -> u32 {
-    0
-}
-
 impl LocalRunner {
-    pub fn new(origin: &str, db: &Path, profile: &str) -> LocalRunner {
-        LocalRunner { service: service_for(profile), ..LocalRunner::with_krnld(origin, db, find_krnld()) }
+    pub fn new(origin: &str, db: &Path, profile: &str, core_socket: Option<&Path>) -> LocalRunner {
+        LocalRunner {
+            service: service_for(profile),
+            core_socket: core_socket.map(Path::to_owned),
+            ..LocalRunner::with_krnld(origin, db, find_krnld())
+        }
     }
 
     fn with_krnld(origin: &str, db: &Path, krnld: Option<PathBuf>) -> LocalRunner {
@@ -182,6 +184,7 @@ impl LocalRunner {
             dir,
             krnld,
             service: SERVICE.to_owned(),
+            core_socket: None,
             child: Arc::new((Mutex::new(Supervised::default()), Condvar::new())),
         }
     }
@@ -202,13 +205,28 @@ impl LocalRunner {
 
     /// `krnld <args> --dir <dir>`, its output, or what it said when it failed.
     fn krnld(&self, args: &[&str]) -> Result<String, String> {
+        self.krnld_fed(args, None)
+    }
+
+    /// `krnld`, given `input` on stdin: a secret goes there, never into its command line, where other
+    /// accounts on this computer can read it (`ps`, `/proc/<pid>/cmdline`).
+    fn krnld_fed(&self, args: &[&str], input: Option<&str>) -> Result<String, String> {
         let krnld = self.krnld.as_ref().ok_or(NO_KRNLD)?;
-        let out = Command::new(krnld)
+        let mut child = Command::new(krnld)
             .args(args)
             .args(dir_args(&self.dir))
-            .stdin(Stdio::null())
-            .output()
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("Could not run krnld: {e}"))?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            use std::io::Write;
+            // A line is far smaller than a pipe holds, so this never waits on krnld reading it. One that
+            // stopped without reading says why below.
+            let _ = stdin.write_all(format!("{input}\n").as_bytes());
+        }
+        let out = child.wait_with_output().map_err(|e| format!("Could not run krnld: {e}"))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
@@ -233,14 +251,17 @@ impl LocalRunner {
         self.home_at(self.origin())
     }
 
+    fn has_active_run(&self, url: &str) -> bool {
+        self.home_at(url).is_some_and(|home| home["health"]["state"] == "running")
+    }
+
     /// The core moved to another port since krnld was paired with it: the pairing moves with it,
-    /// and a login service is installed again for the new address. Without this the card would
+    /// and `resume` installs a login service again for the new address. Without this the card would
     /// say Not installed, and the service would go on sending the device key to the old port, to
-    /// whatever listens there now.
-    fn follow_port(&self) -> Result<(), String> {
-        let mut c = self.choice();
+    /// whatever listens there now. Says whether it moved.
+    fn follow_port(&self, c: &mut Choice) -> Result<bool, String> {
         let Some(old) = c.origin.clone().filter(|o| o.trim_end_matches('/') != self.origin()) else {
-            return Ok(());
+            return Ok(false);
         };
         let old = old.trim_end_matches('/').to_owned();
         if self.home_at(&old).is_some() {
@@ -252,11 +273,23 @@ impl LocalRunner {
             }
         }
         c.origin = Some(self.origin().to_owned());
-        self.save_choice(&c)?;
-        if c.enabled && c.keep_running {
-            self.install_service()?;
+        self.save_choice(c)?;
+        Ok(true)
+    }
+
+    /// krnld is paired with this core, but not through its socket at the path the app has now: a
+    /// pairing an older app made over TCP, or one whose socket moved with the data. It is given the
+    /// socket, and from then on never reaches this core any other way. Says whether it changed.
+    fn pin_core(&self) -> Result<bool, String> {
+        let (Some(socket), Some(home)) = (&self.core_socket, self.home()) else {
+            return Ok(false);
+        };
+        let socket = socket.to_string_lossy();
+        if home["coreSocket"].as_str() == Some(socket.as_ref()) {
+            return Ok(false);
         }
-        Ok(())
+        self.krnld(&["pin-core", self.origin(), &socket])?;
+        Ok(true)
     }
 
     fn service_running(&self) -> bool {
@@ -317,6 +350,8 @@ impl LocalRunner {
     /// krnld: as the app's own child, or as a login service when `keep_running`.
     pub fn start(&self, code: Option<&str>, keep_running: bool, workspace_id: Option<&str>) -> Result<Status, String> {
         let krnld = self.krnld.clone().ok_or(NO_KRNLD)?;
+        // Without the core's socket krnld would reach the core over TCP: it is not started.
+        let socket = self.core_socket.as_ref().ok_or(NO_SOCKET)?.to_string_lossy().into_owned();
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("Could not make {}: {e}", self.dir.display()))?;
         let mut choice = self.choice();
         let paired = self.home();
@@ -328,14 +363,17 @@ impl LocalRunner {
         }
         if paired.is_none() {
             let code = code.filter(|c| !c.trim().is_empty()).ok_or("Pairing needs a code from this KRNL OS.")?;
-            self.krnld(&["pair", self.origin(), code])?;
+            self.krnld_fed(&["pair", self.origin(), "-", "--core-socket", &socket], Some(code.trim()))?;
             choice.workspace_id = workspace_id.map(String::from);
+        } else {
+            self.pin_core()?;
         }
         choice.origin = Some(self.origin().to_owned());
         self.stop_child();
         if keep_running {
-            self.install_service()?;
+            self.install_when_idle(&mut choice)?;
         } else {
+            choice.service_pending = false;
             self.uninstall_service();
             self.spawn(krnld);
         }
@@ -343,6 +381,17 @@ impl LocalRunner {
         choice.keep_running = keep_running;
         self.save_choice(&choice)?;
         Ok(self.status())
+    }
+
+    /// A forced install restarts the service on Linux and stops all its runs. The pairing can
+    /// already have the new socket, so the next launch needs a separate record of work left.
+    fn install_when_idle(&self, choice: &mut Choice) -> Result<(), String> {
+        choice.service_pending = true;
+        if !self.has_active_run(self.origin()) {
+            self.install_service()?;
+            choice.service_pending = false;
+        }
+        Ok(())
     }
 
     /// Installs the login service for this core, run from a copy of krnld of its own, which its
@@ -376,7 +425,7 @@ impl LocalRunner {
     pub fn stop(&self) -> Result<Status, String> {
         self.stop_child();
         self.uninstall_service();
-        self.save_choice(&Choice { enabled: false, keep_running: false, ..self.choice() })?;
+        self.save_choice(&Choice { enabled: false, keep_running: false, service_pending: false, ..self.choice() })?;
         Ok(self.status())
     }
 
@@ -388,18 +437,47 @@ impl LocalRunner {
         }
     }
 
-    /// When the app starts: follows the core to a new port, then runs krnld again if the person
-    /// had it running with the app.
+    /// When the app starts: follows the core to a new port and gives krnld the core's socket, then
+    /// runs krnld again if the person had it running with the app.
     pub fn resume(&self) {
+        let mut c = self.choice();
         if self.krnld.is_some() {
-            if let Err(e) = self.follow_port() {
+            // Rehoming moves the status file. Leave it where the active service writes it until
+            // the next launch. The saved origin still records that the move is due.
+            let old = c.origin.as_deref().map(|o| o.trim_end_matches('/'));
+            if c.enabled && c.keep_running && old.is_some_and(|url| url != self.origin() && self.has_active_run(url)) {
+                return;
+            }
+            let moved = self.follow_port(&mut c).unwrap_or_else(|e| {
                 tracing::warn!("could not move krnld's pairing to {}: {e}", self.origin());
+                false
+            });
+            let pinned = self.pin_core().unwrap_or_else(|e| {
+                tracing::warn!("could not give krnld this core's socket: {e}");
+                false
+            });
+            // A service still runs the krnld and the address it was installed with, and that krnld may
+            // not know the socket: installed again, once, it runs this app's, for the core as it is now.
+            if (moved || pinned || c.service_pending) && c.enabled && c.keep_running {
+                let pending = c.service_pending;
+                if let Err(e) = self.install_when_idle(&mut c) {
+                    tracing::warn!("could not install the {} service again: {e}", self.service);
+                }
+                if c.service_pending != pending {
+                    if let Err(e) = self.save_choice(&c) {
+                        tracing::warn!("could not save the pending service update: {e}");
+                    }
+                }
             }
         }
-        let c = self.choice();
         if c.enabled && !c.keep_running {
-            if let Some(krnld) = self.krnld.clone() {
-                self.spawn(krnld);
+            match (self.krnld.clone(), &self.core_socket) {
+                (Some(krnld), Some(_)) => self.spawn(krnld),
+                (Some(_), None) => {
+                    tracing::warn!("krnld is not started: {NO_SOCKET}");
+                    self.child.0.lock().unwrap_or_else(|e| e.into_inner()).failed = Some(NO_SOCKET.into());
+                }
+                (None, _) => {}
             }
         }
     }
@@ -444,6 +522,9 @@ impl LocalRunner {
         }
     }
 }
+
+const NO_SOCKET: &str =
+    "KRNL OS could not open its socket for krnld, so krnld cannot reach it safely. Quit KRNL OS and open it again.";
 
 const NO_KRNLD: &str =
     "This build of KRNL OS does not include krnld, so it cannot run agents here. Use Connect a device instead.";
@@ -582,8 +663,14 @@ fn capability(origin: &str) -> CapabilityBuilder {
 
 /// Keeps the runner's state, grants its commands to the main windows on this launch's loopback
 /// origin, and runs krnld again if it ran with the app last time.
-pub fn install(app: &AppHandle, origin: &str, db: &Path, profile: &str) -> tauri::Result<()> {
-    let runner = Arc::new(LocalRunner::new(origin, db, profile));
+pub fn install(
+    app: &AppHandle,
+    origin: &str,
+    db: &Path,
+    profile: &str,
+    core_socket: Option<&Path>,
+) -> tauri::Result<()> {
+    let runner = Arc::new(LocalRunner::new(origin, db, profile, core_socket));
     runner.resume();
     app.manage(runner);
     app.add_capability(capability(origin))

@@ -50,14 +50,36 @@ impl Core {
     /// The same core, now listening on another port, as the desktop app's core does when its last
     /// port is taken. Nothing answers at the old one.
     async fn move_port(&mut self) {
+        self.stop().await;
+        self.restart().await;
+    }
+
+    /// Stops the core, as quitting the app does: nothing answers at its port or its socket.
+    async fn stop(&mut self) {
         if let Some(app) = self.app.upgrade() {
             app.begin_shutdown();
             let _ = (&mut self.task).await;
             let _ = app.finish_shutdown(tokio::time::Instant::now() + Duration::from_secs(10)).await;
         }
+    }
+
+    /// Starts the stopped core again, at a port free now.
+    async fn restart(&mut self) {
         let (port, app, task) = Core::serve(&self.db).await;
         self.token = app.token.clone();
         (self.task, self.app, self.url) = (task, Arc::downgrade(&app), format!("http://127.0.0.1:{port}"));
+    }
+
+    /// The core served on a Unix socket at `path` too, as the desktop app's core is, until it stops.
+    fn serve_socket(&self, path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        krnl_api::serve_unix(self.app.upgrade().unwrap(), listener);
+    }
+
+    fn port(&self) -> u16 {
+        self.url.rsplit(':').next().unwrap().parse().unwrap()
     }
 
     /// The core on the database at `db`, at a free port. A core shut down a moment ago may still
@@ -341,6 +363,34 @@ async fn pairing_again_keeps_the_folders_and_finds_a_signed_in_claude() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_code_given_as_a_dash_is_read_from_stdin() {
+    use tokio::io::AsyncWriteExt;
+    let t = Temp::new();
+    let core = Core::start(&t.0, "Local").await;
+    let agent = t.script("stand-in", STAND_IN);
+    let agent_arg = format!("agent={}", agent.display());
+    let (code, pairing) = core.code("lab").await;
+    let mut child = t
+        .krnld(&["pair", &core.url, "-", "--device", "lab", "--agent", &agent_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(format!("{code}\n").as_bytes()).await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await.unwrap().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("✓ connected to Local as lab"), "{said}");
+    let seen = core.call("query", "keys:pairing", json!({ "pairingId": pairing })).await;
+    assert_eq!(seen["state"], "connected", "{seen}");
+    // Nothing on stdin: refused, and nothing is paired again.
+    let (ok, _, err) = t.run(&["pair", &core.url, "-", "--agent", &agent_arg]).await;
+    assert!(!ok);
+    assert!(err.contains("reads the code from stdin, and there was none"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pairing_that_cannot_work_says_why_and_keeps_nothing() {
     let t = Temp::new();
     let core = Core::start(&t.0, "Local").await;
@@ -420,8 +470,13 @@ async fn a_core_that_moved_port_keeps_its_pairing_and_the_old_port_gets_nothing(
 
 /// A listener on 127.0.0.1 that answers every request with `answer` and counts the requests.
 async fn http_stub(answer: String) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    http_stub_at(0, answer).await
+}
+
+/// `http_stub` at `port`, or any free one for 0.
+async fn http_stub_at(port: u16, answer: String) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = seen.clone();
@@ -457,4 +512,137 @@ async fn a_pairing_code_does_not_follow_a_redirect() {
     assert!(!ok, "{err}");
     assert!(err.contains("HTTP 307"), "{err}");
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0, "the code was sent on to the redirect");
+}
+
+/// What a program that took the app's port while the app was closed answers: anything, with a run to
+/// claim. It counts who comes.
+fn squatter_answer() -> String {
+    let body =
+        r#"{"status":"success","result":{"runs":[{"_id":"r1","prompt":"not from your core","agent":"agent@lab"}]}}"#;
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// The stand-in agent, which also leaves a line in `ran` for each run, so a run nobody asked for shows.
+fn counted_agent(t: &Temp) -> (PathBuf, PathBuf) {
+    let ran = t.0.join("ran");
+    let agent = t.script("stand-in", &format!("echo \"$ATLAS_RUN_ID\" >> {}\n{STAND_IN}", ran.display()));
+    (agent, ran)
+}
+
+async fn runs_and_ends(core: &Core, agent: &str) {
+    let run = core.start_run(agent, "say hello").await;
+    let ended = core.ended(&run, Duration::from_secs(60)).await;
+    assert_eq!(ended["status"], "done", "{ended}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_paired_through_the_cores_socket_never_reaches_whatever_holds_its_port() {
+    use tokio::io::AsyncWriteExt;
+    let t = Temp::new();
+    let mut core = Core::start(&t.0, "Local").await;
+    let socket = t.0.join("core.sock");
+    core.serve_socket(&socket);
+    let (agent, ran) = counted_agent(&t);
+    let agent_arg = format!("agent={}", agent.display());
+    let socket_arg = socket.to_string_lossy().into_owned();
+    let (code, _) = core.code("lab").await;
+    let mut pair = t
+        .krnld(&["pair", &core.url, "-", "--device", "lab", "--agent", &agent_arg, "--core-socket", &socket_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pair.stdin.take().unwrap().write_all(format!("{code}\n").as_bytes()).await.unwrap();
+    let out = tokio::time::timeout(Duration::from_secs(60), pair.wait_with_output()).await.unwrap().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (_, listed, _) = t.run(&["homes", "--json"]).await;
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed[0]["coreSocket"], socket_arg.as_str(), "{listed}");
+    let paired_at = core.url.clone();
+
+    let mut serve = t.krnld(&["serve", "--runner", "--home", &paired_at]).spawn().unwrap();
+    let agent_id = core.agent_of("lab").await;
+    runs_and_ends(&core, &agent_id).await;
+
+    // The app quits, and another program takes its port. The app starts again on another port, with
+    // the same socket, as it does when its port is taken.
+    core.stop().await;
+    let (_, squatter) = http_stub_at(core.port(), squatter_answer()).await;
+    core.restart().await;
+    core.serve_socket(&socket);
+    // krnld still names the old address, reaches the core through its socket, and runs what the core
+    // asks for. The program on the old port hears nothing: no key, no poll, no claim.
+    runs_and_ends(&core, &agent_id).await;
+    // SAFETY: kill(2) on the krnld this test started, which it has not reaped yet.
+    unsafe { libc::kill(serve.id().unwrap() as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(40), serve.wait()).await.unwrap().unwrap();
+    assert!(status.success(), "{status}");
+    // Pairing again by hand, without the socket, still goes through it, and keeps it.
+    let (code, _) = core.code("lab").await;
+    let (ok, out, err) = t.run(&["pair", &paired_at, &code, "--device", "lab", "--agent", &agent_arg]).await;
+    assert!(ok, "{out}\n{err}");
+    let (_, listed, _) = t.run(&["homes", "--json"]).await;
+    assert!(listed.contains(&socket_arg), "{listed}");
+    assert_eq!(squatter.load(std::sync::atomic::Ordering::SeqCst), 0, "something reached the old port");
+    assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 2, "a run nobody asked for ran");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pairing_an_older_app_made_is_pinned_to_the_cores_socket() {
+    let t = Temp::new();
+    let mut core = Core::start(&t.0, "Local").await;
+    let (agent, ran) = counted_agent(&t);
+    let agent_arg = format!("agent={}", agent.display());
+    let (code, _) = core.code("lab").await;
+    // Paired over TCP, as an app before the socket did.
+    let (ok, out, err) = t.run(&["pair", &core.url, &code, "--device", "lab", "--agent", &agent_arg]).await;
+    assert!(ok, "{out}\n{err}");
+    let paired_at = core.url.clone();
+    let socket = t.0.join("core.sock");
+    let socket_arg = socket.to_string_lossy().into_owned();
+
+    // Only a path, only for a home that is this computer's own core, and only one paired here.
+    let (ok, _, err) = t.run(&["pin-core", &paired_at, "core.sock"]).await;
+    assert!(!ok && err.contains("is not an absolute path"), "{err}");
+    let (ok, _, err) = t.run(&["pin-core", "https://os.krnl.studio", &socket_arg]).await;
+    assert!(!ok && err.contains("only its http://127.0.0.1 address has a socket"), "{err}");
+    let (ok, _, err) = t.run(&["pin-core", "http://127.0.0.1:1", &socket_arg]).await;
+    assert!(!ok && err.contains("this machine is not paired with http://127.0.0.1:1"), "{err}");
+    // The app's first launch after an update pins it, before its socket is even served.
+    let (ok, out, err) = t.run(&["pin-core", &paired_at, &socket_arg]).await;
+    assert!(ok, "{out}\n{err}");
+    let (_, listed, _) = t.run(&["homes", "--json"]).await;
+    assert!(listed.contains(&socket_arg), "{listed}");
+
+    // Another program holds the address krnld was paired with; the core is on another port and its socket.
+    core.stop().await;
+    let (_, squatter) = http_stub_at(core.port(), squatter_answer()).await;
+    core.restart().await;
+    core.serve_socket(&socket);
+    let mut serve = t.krnld(&["serve", "--runner", "--home", &paired_at]).spawn().unwrap();
+    let agent_id = core.agent_of("lab").await;
+    runs_and_ends(&core, &agent_id).await;
+    assert_eq!(squatter.load(std::sync::atomic::Ordering::SeqCst), 0, "something reached the old port");
+    assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 1, "a run nobody asked for ran");
+
+    // SAFETY: kill(2) on the krnld this test started, which it has not reaped yet.
+    unsafe { libc::kill(serve.id().unwrap() as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(40), serve.wait()).await.unwrap().unwrap();
+    assert!(status.success(), "{status}");
+
+    // With the app closed, a krnld starting at login reaches nothing, and still not the old port.
+    core.stop().await;
+    let mut serve = t.krnld(&["serve", "--runner", "--home", &paired_at]).spawn().unwrap();
+    let port = paired_at.rsplit(':').next().unwrap();
+    let status = t.dir().join(format!("state/homes/.127.0.0.1-{port}.json.krnld/status.json"));
+    wait_for_state(&status, "error").await;
+    assert_eq!(squatter.load(std::sync::atomic::Ordering::SeqCst), 0, "something reached the old port");
+    // SAFETY: as above.
+    unsafe { libc::kill(serve.id().unwrap() as i32, libc::SIGTERM) };
+    let status = tokio::time::timeout(Duration::from_secs(40), serve.wait()).await.unwrap().unwrap();
+    assert!(status.success(), "{status}");
 }

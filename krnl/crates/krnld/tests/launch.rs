@@ -152,6 +152,7 @@ impl Rig {
             max_concurrent: 1,
             timeout_minutes: options.timeout_minutes,
             auto_update: false,
+            core_socket: None,
         };
         let daemon = Daemon::open(&root.join("daemon")).unwrap();
         let launcher = Arc::new(PtyLauncher::new(

@@ -43,6 +43,27 @@ test('mentions land in the inbox; replies reach everyone in the thread', async (
   expect(page.page).toHaveLength(1); // replies stay in the thread
 });
 
+test('concurrent retries of a reply count and notify once, scoped to its author', async () => {
+  const { t, owner, ws, general } = await world();
+  const priya = await join(t, owner, ws, 'Priya');
+  const parentId = await priya.who.mutation(api.messages.send, { channelId: general, body: 'Ready?' });
+  const args = { channelId: general, parentId, body: 'Yes', sendId: 'one-delivery-12345678' };
+  const [first, retry] = await Promise.all([owner.mutation(api.messages.deliver, args), owner.mutation(api.messages.deliver, args)]);
+  expect(retry).toEqual(first);
+  const thread = await priya.who.query(api.messages.thread, { rootId: parentId });
+  expect(thread!.root.message.replyCount).toBe(1);
+  expect(thread!.replies[0].message.sendId).toBe(args.sendId);
+  expect(await priya.who.query(api.inbox.list, { workspaceId: ws })).toHaveLength(1);
+  const post = { channelId: general, body: args.body, sendId: args.sendId };
+  const sent = await owner.mutation(api.messages.deliver, post);
+  expect(sent.id).not.toBe(first.id);
+  await owner.mutation(api.messages.edit, { id: sent.id, body: 'Ready now' });
+  expect(await owner.mutation(api.messages.deliver, post)).toEqual(sent);
+  expect((await owner.query(api.messages.thread, { rootId: sent.id }))!.root.message.body).toBe('Ready now');
+  expect((await priya.who.mutation(api.messages.deliver, args)).id).not.toBe(first.id);
+  expect((await owner.mutation(api.messages.deliver, { ...args, sendId: 'two-delivery-12345678' })).id).not.toBe(first.id);
+});
+
 test('a mention of someone outside the workspace is ignored', async () => {
   const { t, owner, general } = await world();
   const other = await signIn(t, 'Stranger');

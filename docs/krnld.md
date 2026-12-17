@@ -21,9 +21,11 @@ sessions to `krnld mcp`.
 
 ```sh
 krnld pair <home address> <code>            # the code from Agents > Connect a device
+krnld pair <home address> -                 # the same, with the code read from stdin
 krnld homes                                 # the homes paired here, and what each runner is doing
 krnld unpair <home address>
 krnld rehome <old address> <new address>    # the same home at another port keeps its key
+krnld pin-core <home address> <socket>      # reach the app's own core only through its socket
 ```
 
 `pair` trades the one-time code for a device key through the home's `POST /api/pair`, as the Node kit does. It
@@ -32,7 +34,18 @@ status`, which start no session) and tells the home, which makes their agents. `
 device (the host name by default), `--projects DIR` sets the folder edit runs work in, and `--agent
 TOOL=PROGRAM` adds an agent of your own that runs PROGRAM with the prompt as its argument. A paired device
 speaks only as the tools at it, so TOOL is one of `claude-code`, `claude`, `codex`, `cursor`, `gemini`,
-`opencode` or `agent`.
+`opencode` or `agent`. Given `-` for the code, `pair` reads it from the first line of stdin, so a program
+that pairs krnld for you (the desktop app does) never puts it in a command line, where other accounts on the
+computer could read it.
+
+The desktop app also gives `pair` `--core-socket PATH`: its core's Unix socket, in a folder only your account
+can open. That home is then reached only through the socket, never over TCP: polling, claims, reports, live
+updates and each run's KRNL OS tools (`krnld mcp --core-socket`) all go through it. Before each use krnld checks
+that the socket is one your account owns, in folders no other account can change, and that the process on the
+other end runs as you. So whatever else holds the core's port while the app is closed never sees the device key
+and cannot hand krnld work. `pin-core` gives a pairing an older app made over TCP its socket; the app runs it on
+first start after an update. The path always comes from the app, never from whatever answers at the address.
+Pairing the same home again keeps its socket. Only a plain http home at this computer's own address takes one.
 
 A home is kept in a config of its own, in krnld's state folder: `homes/<host>[-<port>].json`, so one machine
 can be paired with its own KRNL OS and a hosted one at once. The Node kit kept one `~/.atlas/agent.json` per
@@ -94,8 +107,8 @@ The core keeps its port from one launch to the next, and moves only when that po
 the address it paired krnld with. When the core has moved, the app moves the pairing with `krnld rehome <old>
 <new>` (or removes a stale one with `krnld unpair` if it was paired again at the new port) and installs the login
 service again with `--home <new>`. So no krnld goes on sending the device key to whatever now listens on the old
-port. `rehome` only moves a home to another port or path of the same host. A login service that starts before the
-app does still polls the old port until the app opens and moves it.
+port. `rehome` only moves a home to another port or path of the same host, and keeps its socket. A home with a
+socket does not care which port the core is on: the core answers on its socket whatever the address says.
 
 ## How the desktop release carries krnld
 

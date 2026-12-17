@@ -4,6 +4,9 @@ import type { ConvexReactClient } from '../backend/client';
 import { activeHomeClient } from '@/homes/active';
 import { homeRemoved } from '@/homes/scope';
 import { pathOn } from '@/homes/transport';
+import { errorText } from '@/lib/errors';
+import { saveDownload, savedText, saveProblem, toastSaved, type Saved as SavedFile } from '@/lib/saveDownload';
+import { toast } from 'sonner';
 
 /*
  * The exports this tab is taking, kept outside any screen so that one carries on when the person moves round
@@ -16,7 +19,22 @@ export type View =
   | { kind: 'idle'; saved: Saved | null }
   | { kind: 'running'; progress: Progress }
   | { kind: 'error'; message: string; saved: Saved | null }
-  | { kind: 'done'; name: string; size: number; rows: number; warnings: string[]; blob: Blob };
+  | {
+      kind: 'done';
+      zipId: string;
+      name: string;
+      size: number;
+      rows: number;
+      warnings: string[];
+      blob: Blob;
+      /** How the last save went; null until the first one has answered. */
+      download: Download | null;
+      /** A save is under way: the app can take a while to write a large ZIP. */
+      saving: boolean;
+    };
+
+/** Whether the ZIP was saved, and what to say about it: where it went, or why it was not saved. */
+export type Download = { ok: true; text: string; file: SavedFile } | { ok: false; text: string };
 
 /** An export that was stopped part way, found in staging. */
 export type Saved = { startedAt: number; tables: number; tableIndex: number; files: number };
@@ -55,9 +73,11 @@ export function subscribe(key: string, listener: () => void) {
     listeners.get(key)?.delete(listener);
     // The finished ZIP is kept for "Download again" only while its row is on screen. Once nothing shows it (Settings
     // was left), it is let go, so a large export does not sit in memory until the tab closes. Checked a moment later,
-    // so a screen that subscribes again straight away (a re-render, React's strict mode) keeps it.
+    // so a screen that subscribes again straight away (a re-render, React's strict mode) keeps it. One that is still
+    // saving, or that was not saved, is kept: the person may be off making room for it.
     queueMicrotask(() => {
-      if (!listeners.get(key)?.size && viewOf(key).kind === 'done') views.delete(key);
+      const view = viewOf(key);
+      if (!listeners.get(key)?.size && view.kind === 'done' && !view.saving && view.download?.ok) views.delete(key);
     });
   };
 }
@@ -86,17 +106,51 @@ export async function look(key: string) {
   set(key, current.kind === 'error' ? { ...current, saved: savedOf(run) } : { kind: 'idle', saved: savedOf(run) });
 }
 
-export function saveBlob(blob: Blob, name: string) {
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = name;
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  // The browser needs the address a moment longer than the click.
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+/** Save the ZIP (src/lib/saveDownload.ts), and say how it went. */
+export async function saveBlob(blob: Blob, name: string): Promise<Download> {
+  try {
+    const file = await saveDownload(blob, name);
+    return { ok: true, text: savedText(file), file };
+  } catch (error) {
+    return { ok: false, text: saveProblem(error, (other) => `${name} was not saved. ${errorText(other)}`) };
+  }
 }
+
+/** Save a finished export's ZIP, once at a time, and show how it went on its row, or in a toast when no row shows
+ *  it any more. The staged pages go once it is saved. */
+async function saveDone(key: string) {
+  const view = viewOf(key);
+  if (view.kind !== 'done' || view.saving) return;
+  // Another window may have removed the home before Download again.
+  if (homeRemoved(key)) {
+    set(key, IDLE);
+    return;
+  }
+  set(key, { ...view, saving: true });
+  const download = await saveBlob(view.blob, view.name);
+  const now = viewOf(key);
+  if (now.kind !== 'done' || now.blob !== view.blob) return;
+  // Said at once: a browser has already started the download, and the staged pages can go after.
+  const told: View = { ...now, download, saving: false };
+  set(key, told);
+  if (download.ok && !view.download?.ok) {
+    const { staging } = await stagingOf();
+    await staging.clear(key, view.zipId).catch(() => {});
+  }
+  // Anything since (Done, or Download again while the pages were cleared) is the newer word on this export.
+  if (viewOf(key) !== told || listeners.get(key)?.size) return;
+  // Nothing shows it: say how it went here. A saved one is let go; one that was not is kept to save again. A browser
+  // shows its own download, as it always did, so only the app says it saved one.
+  if (download.ok) {
+    views.delete(key);
+    if (download.file.where === 'desktop') toastSaved(download.file);
+  } else {
+    toast.error(download.text);
+  }
+}
+
+/** "Download again": save a finished export's ZIP once more. */
+export const saveAgain = (key: string) => saveDone(key);
 
 type Query = (ref: never, args: Record<string, unknown>) => Promise<unknown>;
 
@@ -162,18 +216,19 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
       set(key, IDLE);
       return;
     }
-    saveBlob(done.blob, done.name);
-    await staging.clear(key).catch(() => {});
     set(key, {
       kind: 'done',
+      zipId: done.zipId,
       name: done.name,
       size: done.blob.size,
       rows: Object.values(done.counts).reduce((a, b) => a + b, 0),
       warnings: done.warnings,
       blob: done.blob,
+      download: null,
+      saving: false,
     });
-    // Finished while Settings was not open: it has downloaded, and nothing will unsubscribe to let the ZIP go.
-    if (!listeners.get(key)?.size) views.delete(key);
+    // Its staged pages stay until it is saved, so one the app could not save can be built again after a reload.
+    await saveDone(key);
   } catch (e) {
     if (isCancel(e) || controller.signal.aborted || client?.isClosed || homeRemoved(key)) {
       await staging.clear(key).catch(() => {});

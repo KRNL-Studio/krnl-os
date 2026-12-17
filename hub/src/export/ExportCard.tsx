@@ -3,8 +3,9 @@ import { useConvex } from 'convex/react';
 import { past } from '@/lib/dates';
 import { Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { showSaved } from '@/lib/saveDownload';
 import { SettingsRow } from '@/pages/SettingsSection';
-import { cancel, discard, look, reset, saveBlob, start, subscribe, viewOf, type View } from './controller';
+import { cancel, discard, look, reset, saveAgain, start, subscribe, viewOf, type View } from './controller';
 import { keyOf, type Progress, type Target } from './runner';
 
 /*
@@ -79,13 +80,27 @@ export function ExportRow({ target, title, description, action }: { target: Targ
   }
 
   if (view.kind === 'done') {
+    // In the app, a saved file can be shown in the file manager (krnl-desktop page_file.rs), by its save's id.
+    const file = !view.saving && view.download?.ok ? view.download.file : null;
+    const shownId = file?.where === 'desktop' ? file.id : null;
     return (
+      // Wide: on a phone its buttons go under the line, which keeps room to be read.
       <SettingsRow
+        wide
         title={title}
         description={
-          <span aria-live="polite" className="break-all">
-            Downloaded {view.name}, {size(view.size)}
-          </span>
+          view.download && !view.download.ok && !view.saving ? (
+            <span role="alert" className="break-words text-danger-fg">
+              {view.download.text}
+            </span>
+          ) : (
+            // Read out once: the live line holds only how the save went, so "Saving" is shown but never announced
+            // before it. Its own key, so the running row's live line is not reused with "Saving" in it.
+            <span key="done" className="break-words">
+              {view.saving || !view.download ? `Saving ${view.name}, ${size(view.size)}` : null}
+              <span aria-live="polite">{view.saving || !view.download ? '' : `${view.download.text}, ${size(view.size)}`}</span>
+            </span>
+          )
         }
         below={
           view.warnings.length > 0 ? (
@@ -105,10 +120,15 @@ export function ExportRow({ target, title, description, action }: { target: Targ
           ) : undefined
         }
       >
-        <Button variant="ghost" size="sm" onClick={() => reset(key)}>
+        <Button variant="ghost" size="sm" disabled={view.saving} onClick={() => reset(key)}>
           Done
         </Button>
-        <Button variant="secondary" size="sm" onClick={() => saveBlob(view.blob, view.name)}>
+        {shownId !== null && (
+          <Button variant="ghost" size="sm" onClick={() => void showSaved(shownId)}>
+            Show file
+          </Button>
+        )}
+        <Button variant="secondary" size="sm" disabled={view.saving} onClick={() => void saveAgain(key)}>
           <Download aria-hidden /> Download again
         </Button>
       </SettingsRow>

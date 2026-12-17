@@ -368,22 +368,14 @@ impl Cloud {
     }
 }
 
-/// Open `url` in the system browser: an https address, or http on this machine's loopback.
+/// Open `url` in the system browser: an https address, or http on this machine's loopback. Waits for the
+/// opener's answer, so signing in can say when the browser did not open.
 pub fn open_in_browser(url: &Url) -> bool {
     let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"));
     if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) {
         return false;
     }
-    let url = url.as_str();
-    #[cfg(target_os = "macos")]
-    let command = std::process::Command::new("/usr/bin/open").arg(url).status();
-    #[cfg(target_os = "linux")]
-    let command = std::process::Command::new("xdg-open").arg(url).status();
-    #[cfg(target_os = "windows")]
-    let command = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).status();
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let command: std::io::Result<std::process::ExitStatus> = Err(std::io::ErrorKind::Unsupported.into());
-    command.is_ok_and(|status| status.success())
+    crate::system_open::open_in_browser_and_wait(url.as_str())
 }
 
 /// A page on the dashboard the person is sent to from Settings: the dashboard itself, or a workspace's

@@ -113,20 +113,19 @@ mod tests {
         assert!(first.moved.is_none());
         let old = first.port;
 
-        // Something else holds the old port now.
-        let holder = first.listener;
+        // Keep both listeners bound so no other test can take either port.
         let second = listen(&db).await.unwrap();
-        assert_ne!(second.port, old);
-        assert_eq!(second.moved, Some(Moved { from: old, to: second.port }));
-        let kept: Moved = serde_json::from_slice(&std::fs::read(beside(&db, ".port-moved")).unwrap()).unwrap();
-        assert_eq!(kept, Moved { from: old, to: second.port });
+        let new = second.listener.local_addr().unwrap().port();
+        assert_ne!(new, old);
+        assert_eq!(second.port, new);
+        let moved = Moved { from: old, to: new };
+        assert_eq!(second.moved, Some(moved));
+        let saved: u16 = std::fs::read_to_string(beside(&db, ".port")).unwrap().trim().parse().unwrap();
+        let record: Moved = serde_json::from_slice(&std::fs::read(beside(&db, ".port-moved")).unwrap()).unwrap();
+        assert_eq!(saved, new);
+        assert_eq!(record, moved);
 
-        // The next launch gets the new port back and still says where it was.
-        let new = second.port;
-        drop(second.listener);
-        let third = listen(&db).await.unwrap();
-        assert_eq!(third.port, new);
-        assert_eq!(third.moved, Some(Moved { from: old, to: new }));
-        drop(holder);
+        // The next launch at the same address still says where it was.
+        assert_eq!(kept(Some(saved), new, Some(record)), Some(moved));
     }
 }
