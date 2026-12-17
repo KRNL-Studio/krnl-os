@@ -4,6 +4,7 @@ import { api } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { INDEXED_CHARS, relevance, searchTail } from './lib/knowledge';
+import { insertDocuments } from '../server/engine/runtime';
 import { SEARCH_INDEX_CHARS } from '../server/engine/sql';
 import { backfillSearchTails } from '../scripts/backfill-search-tails';
 import type { SearchHit } from './knowledge';
@@ -20,20 +21,19 @@ async function world() {
         .query('members')
         .withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', ws).eq('name', 'Rohit'))
         .unique();
-      const ids: Id<'docs'>[] = [];
-      for (const page of pages)
-        ids.push(
-          await ctx.db.insert('docs', {
-            workspaceId: ws,
-            projectId: project,
-            ...page,
-            createdBy: me!._id,
-            updatedBy: me!._id,
-            archived: false,
-            status: 'draft',
-          }),
-        );
-      return ids;
+      // Insert the corpus in one engine batch. Each page still gets its own id and creation time.
+      return (await insertDocuments(
+        'docs',
+        pages.map((page) => ({
+          workspaceId: ws,
+          projectId: project,
+          ...page,
+          createdBy: me!._id,
+          updatedBy: me!._id,
+          archived: false,
+          status: 'draft',
+        })),
+      )) as Id<'docs'>[];
     });
   const search = (q: string, numItems = 10, cursor: string | null = null) =>
     owner.query(api.knowledge.search, {

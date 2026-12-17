@@ -91,10 +91,6 @@ impl Fixture {
     fn row(&self, t: Table, id: &str) -> Doc {
         self.w.app.store.read(|r| r.get(t, id)).unwrap().unwrap()
     }
-    fn pass(&self, t: &str) -> Value {
-        let ctx = Ctx::new(&self.w.app, &self.priya);
-        self.w.app.store.write(|w| frame_pass(&ctx, w, &sha256(t), APP).map_err(anyhow::Error::from)).unwrap()
-    }
 }
 fn message(v: &Value) -> &str {
     text(&v["error"], "message")
@@ -727,17 +723,43 @@ fn site_refusals_are_literal_and_ordered() {
 #[test]
 fn frame_pass_refusals_and_budgets() {
     let f = Fixture::new("dev-pass");
+    // Exercise the production entry point without spending any of Priya's passes.
+    let sam = f.connect(&f.sam);
+    let ctx = Ctx::new(&f.w.app, &f.sam);
+    let pass = |origin: &str| {
+        f.w.app.store.write(|w| frame_pass(&ctx, w, &sha256(&sam), origin).map_err(anyhow::Error::from)).unwrap()
+    };
+    assert_eq!(pass(LOCAL), signed_out());
+    assert_eq!(pass(APP), json!({"result":{"member":f.sid,"site":f.site,"origin":APP}}));
+    let last_use = |token: &str| {
+        let c =
+            f.w.app
+                .store
+                .read(|r| r.first(Table::SiteConnections, &[("tokenHash", json!(sha256(token)))]))
+                .unwrap()
+                .unwrap();
+        c["lastUsedAt"].as_u64().expect("lastUsedAt must be an integer")
+    };
+    assert!(last_use(&sam) > 0);
+
     let t = f.connect(&f.priya);
-    assert_eq!(f.pass("madeup"), signed_out());
-    let p = f.pass(&t);
+    // A pass returns every two seconds. Exercise all 30 calls in one instant.
+    let ctx = Ctx::new(&f.w.app, &f.priya);
+    let at = 1_800_000_000_000_u64;
+    let pass = |token: &str| {
+        f.w.app
+            .store
+            .write(|w| frame_pass_with_clock(&ctx, w, &sha256(token), APP, || at as f64).map_err(anyhow::Error::from))
+            .unwrap()
+    };
+    assert_eq!(pass("madeup"), signed_out());
+    let p = pass(&t);
     assert_eq!(p, json!({"result":{"member":f.pid,"site":f.site,"origin":APP}}));
-    let c =
-        f.w.app.store.read(|r| r.first(Table::SiteConnections, &[("tokenHash", json!(sha256(&t)))])).unwrap().unwrap();
-    assert!(c["lastUsedAt"].is_u64(), "{}", c["lastUsedAt"]);
+    assert_eq!(last_use(&t), at);
     for _ in 1..30 {
-        assert!(f.pass(&t).get("result").is_some());
+        assert!(pass(&t).get("result").is_some());
     }
-    let p = f.pass(&t);
+    let p = pass(&t);
     assert_eq!(message(&p), "Too many passes in a minute. Wait a moment.");
     assert_eq!(p["error"]["code"], "rate_limited");
     assert!(p["retryAfter"].as_f64().unwrap() > 0.0);
@@ -746,7 +768,7 @@ fn frame_pass_refusals_and_budgets() {
         "members:setAccess",
         json!({"memberId":f.pid,"perms":{"chat":"view","issues":"view","docs":"view","boards":"view","agents":"none"}}),
     );
-    assert_eq!(f.pass(&t), forbidden("You can see pins here but not test as other accounts"));
+    assert_eq!(pass(&t), forbidden("You can see pins here but not test as other accounts"));
 }
 // TS: hub/convex/devmode.ts:397,453-455,574-575. An unknown read, an oversize screenshot refused inside the
 // mutation (so its devmodeFile turn rolls back with it), and a refusal once the member's 30 are spent.

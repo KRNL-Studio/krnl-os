@@ -4,7 +4,7 @@ import { setup, signIn } from '../tests/setup';
 import { nestedRows } from '../shared/databaseHierarchy';
 import { compareKeys, rowKeys, type ViewRequest, type ViewResult } from '../shared/databases';
 
-test('nested keyset pages combine typed computed root sorts, relation filters and numeric hierarchy paths', async () => {
+async function nestedFixture() {
   const t = setup();
   const owner = await signIn(t, 'Combined');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Combined' });
@@ -88,7 +88,14 @@ test('nested keyset pages combine typed computed root sorts, relation filters an
   });
   const rows = (await owner.query(api.databases.view, { databaseId, request: {} })).rows;
   const byId = new Map(rows.map((row) => [row._id, row]));
-  for (const propertyId of ['score', 'label', 'date', 'checked', 'count', 'rel']) {
+  return { owner, databaseId, inputs, rows, byId };
+}
+
+// Check each sort separately. Each walks every cursor in both directions and both date ranges.
+test.each(['score', 'label', 'date', 'checked', 'count', 'rel'])(
+  'nested keyset pages combine the %s root sort, relation filters and numeric hierarchy paths',
+  async (propertyId) => {
+    const { owner, databaseId, inputs, rows, byId } = await nestedFixture();
     for (const direction of ['asc', 'desc'] as const) {
       const request: ViewRequest = {
         nested: true,
@@ -154,8 +161,8 @@ test('nested keyset pages combine typed computed root sorts, relation filters an
         expect(actual).toEqual(expected);
       }
     }
-  }
-});
+  },
+);
 
 test('nested matching rows retain dimmed parents, collapse, move and archive with explicit choices', async () => {
   const t = setup();

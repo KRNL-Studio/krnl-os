@@ -424,6 +424,8 @@ test('public form limits use the address the transport reports, not a header the
       headers: { 'content-type': 'application/json', 'x-vercel-forwarded-for': forged },
       body: JSON.stringify({ title: 'Spam' }),
     });
+  // The address's bucket refills a turn every six seconds: hold the clock still while it is used up.
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now());
   for (let i = 0; i < 10; i++) expect((await post(`203.0.113.${i}`)).status).toBe(200);
   expect((await post('203.0.113.99')).status).toBe(429);
   expect((await post('203.0.113.99', '198.51.100.8')).status).toBe(200);

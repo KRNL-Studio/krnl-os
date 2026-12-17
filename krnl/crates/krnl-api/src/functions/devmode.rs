@@ -405,16 +405,20 @@ pub(crate) fn frame_read(ctx: &Ctx, r: &Read, hash: &str, origin: &str, action: 
 }
 // TS: hub/convex/devmode.ts:403 (framePass)
 pub(crate) fn frame_pass(ctx: &Ctx, w: &Write, hash: &str, origin: &str) -> AppResult<Value> {
+    frame_pass_with_clock(ctx, w, hash, origin, now_ms)
+}
+
+fn frame_pass_with_clock(ctx: &Ctx, w: &Write, hash: &str, origin: &str, now: impl Fn() -> f64) -> AppResult<Value> {
     let Some((c, site, me)) = caller(ctx, w, hash, origin, Level::View)? else { return Ok(signed_out()) };
     if !access(ctx, w, &me).can(&Place::of(&site), Feature::Issues, Level::Edit)? {
         return Ok(forbidden("You can see pins here but not test as other accounts"));
     }
-    if let Err(retry) = limit(w, &DEVMODE_PASS, id(&me), 1.0, now_ms())? {
+    if let Err(retry) = limit(w, &DEVMODE_PASS, id(&me), 1.0, now())? {
         return Ok(
             json!({"error":{"code":"rate_limited","message":"Too many passes in a minute. Wait a moment."},"retryAfter":retry}),
         );
     }
-    w.patch(Table::SiteConnections, id(&c), fields(json!({"lastUsedAt":js_number(now_ms())})))?;
+    w.patch(Table::SiteConnections, id(&c), fields(json!({"lastUsedAt":js_number(now())})))?;
     Ok(json!({"result":{"member":id(&me),"site":id(&site),"origin":c.get("origin")}}))
 }
 // TS: hub/convex/devmode.ts:432 (frameWrite)
