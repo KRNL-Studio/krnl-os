@@ -27,6 +27,7 @@ type ProjectItems = {
   canEdit: boolean;
   hasBoards: boolean;
 };
+const ARCHIVE_CAP = 200;
 const PROJECT_ITEMS = makeFunctionReference<'query', { workspaceId: string; projectId: string }, ProjectItems | null>('archive:projectItems');
 
 type Item = {
@@ -75,7 +76,8 @@ export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
       target: { kind: 'doc', id: d._id },
       name: d.title || 'Untitled',
       when: d.updatedAt,
-      to: `${base}/docs/${d._id}`,
+      // A project beyond the sidebar limit has no Project route; open the page by id on the workspace route.
+      to: entry ? `${base}/docs/${d._id}` : `/w/${ws}/docs/${d._id}`,
       restore: canEdit ? () => updateDoc({ docId: d._id, archived: false }) : undefined,
       mayDelete: !!canEdit && mayDeleteForever(w, d.createdBy),
     }));
@@ -137,9 +139,9 @@ export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
   return (
     <div data-selecting={checked.size ? '' : undefined}>
       {elsewhere}
-      <Section title="Pages" icon={FileText} items={pages} onDelete={setDeleting} ticks={ticks} />
-      <Section title="Boards" icon={LayoutDashboard} items={boardItems} onDelete={setDeleting} ticks={ticks} />
-      <Section title="Channels" icon={Hash} items={channelItems} onDelete={setDeleting} ticks={ticks} />
+      <Section title="Pages" icon={FileText} items={pages} capped={!legacy && pages.length >= ARCHIVE_CAP} onDelete={setDeleting} ticks={ticks} />
+      <Section title="Boards" icon={LayoutDashboard} items={boardItems} capped={boardItems.length >= ARCHIVE_CAP} onDelete={setDeleting} ticks={ticks} />
+      <Section title="Channels" icon={Hash} items={channelItems} capped={channelItems.length >= ARCHIVE_CAP} onDelete={setDeleting} ticks={ticks} />
       {picked.length > 0 && (
         <ItemsBar
           workspaceId={ws}
@@ -171,12 +173,14 @@ function Section({
   title,
   icon: Icon,
   items,
+  capped,
   onDelete,
   ticks,
 }: {
   title: string;
   icon: LucideIcon;
   items: Item[];
+  capped?: boolean;
   onDelete: (item: Item) => void;
   ticks: { checked: ReadonlySet<string>; onCheck: (id: string, range: boolean) => void };
 }) {
@@ -194,7 +198,7 @@ function Section({
     }
   };
   return (
-    <SettingsList title={title} count={items.length} empty={!items.length}>
+    <SettingsList title={title} count={capped ? `${items.length}+` : items.length} empty={!items.length}>
       <List aria-label={`Archived ${title.toLowerCase()}`} density="default" columns={['16px']} trailingColumns={['120px']}>
         {items.map((item) => {
           const menu: MenuItemSpec[] = [

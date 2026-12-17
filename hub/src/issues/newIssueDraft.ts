@@ -19,7 +19,7 @@
    stays open or not, so no other dialog offers or restores it. If the create fails, the draft is kept as it was. A
    sending entry nobody holds was left by a tab that went away mid-send: it is offered with a note that the issue may
    have been made already, rather than lost. */
-import { homeScopedKey, saveHomeItem } from '@/homes/scope';
+import { homeScopedKey, saveHomeItem, unscopedHomeKey } from '@/homes/scope';
 import { DESCRIPTION_MAX } from './limits';
 
 export type IssueDraft = {
@@ -55,7 +55,7 @@ export type Locks = {
 };
 
 const PREFIX = 'atlas.issueDraft.';
-export const isIssueDraftKey = (key: string) => key.startsWith(PREFIX) || key.includes(`:${PREFIX}`);
+export const isIssueDraftKey = (key: string) => unscopedHomeKey(key).startsWith(PREFIX);
 /** As long as a page's unsaved typing is kept. */
 export const DRAFT_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
 /** Drafts kept per person, workspace and home: the newest ones. */

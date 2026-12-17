@@ -16,7 +16,7 @@ import { HomesRoot } from '../HomesRoot';
 import { BACK_TO_LOCAL, homeLabel } from '../HomeBadge';
 import { HomeSwitcher } from '../HomeSwitcher';
 import { createHomeRegistry, HOMES_KEY, LOCAL_HOME, type HomeRegistry } from '../registry';
-import { forgetHomeData, homeScopedKey, markHomeRemoved } from '../scope';
+import { forgetHomeData, homeRemoved, homeScopedKey, markHomeRemoved } from '../scope';
 import type { HomeVault } from '../vault';
 import { rememberDesktopPlace } from '@/lib/desktopNavigation';
 import { asDesktopWindow, fakeNative, MemoryStorage, type FakeNative } from './fakes';
@@ -472,6 +472,106 @@ describe('Manage homes', () => {
     expect(registry.active().id).toBe('local');
     expect(localStorage.getItem(queued)).toBeNull();
     expect(localStorage.getItem('atlas.canvas.outbox.b1')).toBe('[]');
+  });
+
+  test('a stale Remove confirmation in a second window never clears the removal marker', async () => {
+    const vps = registry.add({
+      name: 'Work VPS',
+      hostType: 'vps',
+      endpointUrl: 'https://vps.example.com',
+      authMode: 'token',
+    });
+    render(<Switcher client={{} as ConvexReactClient} />);
+    await click(document.querySelector('[data-testid="home-switcher"]'));
+    await click(byText(/Manage homes/, '[role="menuitem"]'));
+    const row = document.querySelector(`li[data-home="${vps.id}"]`)!;
+    await click([...row.querySelectorAll('button')].find((b) => b.textContent === 'Remove'));
+
+    // First window finishes removing the home while this confirmation stays open.
+    const other = createHomeRegistry(localStorage, { session: new MemoryStorage() });
+    markHomeRemoved(vps.id);
+    forgetHomeData(vps.id);
+    other.remove(vps.id);
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: HOMES_KEY }));
+    });
+
+    // Confirming the stale dialog fails because the home is gone, without rolling back the marker.
+    await click([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Remove').slice(-1)[0]);
+    await settle();
+    expect(homeRemoved(homeScopedKey('atlas.unsaved.d1', vps.id))).toBe(true);
+    expect(writeBackup('d1', [], vps.id)).toBe(false);
+  });
+
+  test('a storage clean-up failure keeps the home in the list so removal can be retried', async () => {
+    const vps = registry.add({
+      name: 'Work VPS',
+      hostType: 'vps',
+      endpointUrl: 'https://vps.example.com',
+      authMode: 'token',
+    });
+    const backup = homeScopedKey('atlas.unsaved.d1', vps.id);
+    writeBackup('d1', [], vps.id);
+    render(<Switcher client={{} as ConvexReactClient} />);
+    await click(document.querySelector('[data-testid="home-switcher"]'));
+    await click(byText(/Manage homes/, '[role="menuitem"]'));
+    const row = document.querySelector(`li[data-home="${vps.id}"]`)!;
+    await click([...row.querySelectorAll('button')].find((b) => b.textContent === 'Remove'));
+
+    const removeSpy = vi.spyOn(localStorage, 'removeItem').mockImplementationOnce(() => {
+      throw new Error('blocked');
+    });
+    await click([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Remove').slice(-1)[0]);
+    await settle();
+    removeSpy.mockRestore();
+    expect(registry.get(vps.id)).toBeTruthy();
+    expect(localStorage.getItem(backup)).toBeTruthy();
+
+    // Retry once storage works again.
+    await click([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Remove').slice(-1)[0]);
+    await settle();
+    expect(registry.get(vps.id)).toBeUndefined();
+    expect(localStorage.getItem(backup)).toBeNull();
+  });
+
+  test('recounts drafts when another window writes one and again before confirming removal', async () => {
+    const vps = registry.add({
+      name: 'Work VPS',
+      hostType: 'vps',
+      endpointUrl: 'https://vps.example.com',
+      authMode: 'token',
+    });
+    const chat = { text: 'draft', question: false, mentions: [], unsent: [] };
+    writeChatDraft(chatDraftKey(vps.id, 'm1', 'c1'), chat);
+    writeChatDraft(chatDraftKey(vps.id, 'm1', 'c2'), chat);
+    render(<Switcher client={{} as ConvexReactClient} />);
+    await click(document.querySelector('[data-testid="home-switcher"]'));
+    await click(byText(/Manage homes/, '[role="menuitem"]'));
+    const row = document.querySelector(`li[data-home="${vps.id}"]`)!;
+    await click([...row.querySelectorAll('button')].find((b) => b.textContent === 'Remove'));
+
+    const desc = () => [...document.querySelectorAll('[data-slot$="description"]')].map((d) => d.textContent ?? '').join(' ');
+    expect(desc()).toContain('2 chat drafts');
+
+    // Another window saves a third draft and fires storage: the dialog updates live.
+    const third = chatDraftKey(vps.id, 'm1', 'c3');
+    writeChatDraft(third, chat);
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: third }));
+    });
+    expect(desc()).toContain('3 chat drafts');
+
+    // A fourth draft lands before confirm without a storage event: confirm recounts and stays open.
+    writeChatDraft(chatDraftKey(vps.id, 'm1', 'c4'), chat);
+    await click([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Remove').slice(-1)[0]);
+    await settle();
+    expect(registry.get(vps.id)).toBeTruthy();
+    expect(desc()).toContain('4 chat drafts');
+
+    // Confirming again with the updated count removes the home.
+    await click([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Remove').slice(-1)[0]);
+    await settle();
+    expect(registry.get(vps.id)).toBeUndefined();
   });
 
   test('counts each account and each valid draft without reviving expired backups', () => {

@@ -2,6 +2,7 @@ import { describeError, isCancel, keyOf, runExport, type Progress, type Target }
 import { indexedDbStaging, memoryStaging, type Run, type Staging } from './staging';
 import type { ConvexReactClient } from '../backend/client';
 import { activeHomeClient } from '@/homes/active';
+import { homeRemoved } from '@/homes/scope';
 import { pathOn } from '@/homes/transport';
 
 /*
@@ -75,6 +76,10 @@ const savedOf = (run: Run | null): Saved | null =>
 export async function look(key: string) {
   const current = viewOf(key);
   if (current.kind === 'running' || current.kind === 'done') return;
+  if (homeRemoved(key)) {
+    set(key, IDLE);
+    return;
+  }
   const { staging } = await stagingOf();
   const run = await staging.load(key).catch(() => null);
   if (viewOf(key).kind === 'running') return;
@@ -120,7 +125,7 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
   // The home this export is from, taken before anything is awaited: a home switched mid-way stops it.
   const client = activeHomeClient();
   const key = keyOf(target, client?.homeId);
-  if (viewOf(key).kind === 'running') return;
+  if (viewOf(key).kind === 'running' || client?.isClosed || homeRemoved(key)) return;
   const controller = new AbortController();
   controllers.set(key, controller);
   const stopWithHome = client?.onClose(() => controller.abort());
@@ -152,6 +157,11 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
         if (viewOf(key).kind === 'running') set(key, { kind: 'running', progress });
       },
     );
+    if (controller.signal.aborted || client?.isClosed || homeRemoved(key)) {
+      await staging.clear(key).catch(() => {});
+      set(key, IDLE);
+      return;
+    }
     saveBlob(done.blob, done.name);
     await staging.clear(key).catch(() => {});
     set(key, {
@@ -165,7 +175,7 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
     // Finished while Settings was not open: it has downloaded, and nothing will unsubscribe to let the ZIP go.
     if (!listeners.get(key)?.size) views.delete(key);
   } catch (e) {
-    if (isCancel(e)) {
+    if (isCancel(e) || controller.signal.aborted || client?.isClosed || homeRemoved(key)) {
       await staging.clear(key).catch(() => {});
       set(key, IDLE);
     } else {
