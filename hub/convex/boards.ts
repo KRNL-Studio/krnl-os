@@ -6,13 +6,13 @@ import { access, assertCanAt, atLeast, fail, memberOf, permsAt, requireMember } 
 import { visibleFolder } from './folders';
 import { takeVisible } from './lib/scan';
 import { claimsOf } from './lib/media';
-import { boardSummary } from './lib/boardSummary';
 import { mintUploadUrl } from '../server/engine/runtime';
 import {
   assertBoardDepth,
   BAD_PLACE_BOARD,
   BAD_PLACE_OP,
   BOARD_OP_TYPES,
+  boardSummary,
   MAX_BOARD,
   MAX_OP,
   parseBoardJson,
