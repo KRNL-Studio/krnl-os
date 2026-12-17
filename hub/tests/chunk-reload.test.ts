@@ -127,3 +127,21 @@ test('a page that really asked for a missing file still reloads once the home an
   await vi.advanceTimersByTimeAsync(10_000);
   expect(p.reload).toHaveBeenCalledTimes(1);
 });
+
+test('a hanging HEAD gives way to another probe, with the same reload safeguards', async () => {
+  const p = page();
+  const aborted = vi.fn();
+  vi.mocked(fetch).mockImplementationOnce((_, init) => new Promise((_, reject) => {
+    init!.signal!.addEventListener('abort', () => {
+      aborted();
+      reject(new Error('timed out'));
+    });
+  }));
+  const { reloadForUpdate } = await import('../src/lib/chunkReload');
+  reloadForUpdate();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(aborted).toHaveBeenCalledOnce();
+  expect(p.reload).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(p.reload).toHaveBeenCalledOnce();
+});
