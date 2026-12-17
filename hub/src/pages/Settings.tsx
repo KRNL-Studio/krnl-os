@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useNavigate, useParams } from 'react-router';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { ago, duration, keyDay, past } from '@/lib/dates';
 import {
   Cloud,
   Copy,
@@ -76,7 +76,7 @@ import { useTexture, type Texture } from '@/lib/texture';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { manyToast, plural, useChecked, useEscapeClears } from '@/lib/selection';
 import { isAgent } from '@/lib/members';
-import { KEY_DAYS, KEY_DAY, keyDay } from '../../shared/workspaceKeys';
+import { KEY_DAYS, KEY_DAY } from '../../shared/workspaceKeys';
 import {
   AutosaveInput,
   SettingsFrame,
@@ -808,7 +808,7 @@ function Codes({ onNew }: { onNew: () => void }) {
               : c.expiresAt
                 ? c.expiresAt < now
                   ? 'Expired'
-                  : `Ends ${formatDistanceToNowStrict(c.expiresAt, { addSuffix: true })}`
+                  : `Ends ${ago(c.expiresAt, now)}`
                 : 'Never ends';
             return (
               <ListRow
@@ -1119,7 +1119,7 @@ function DeviceKeyRow({
     : online
       ? 'Online'
       : k.lastUsedAt
-        ? `Seen ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}`
+        ? `Seen ${past(k.lastUsedAt, now)}`
         : 'Never used';
   const facts = (
     <>
@@ -1336,7 +1336,7 @@ function NewWorkspaceKey({ onClose }: { onClose: () => void }) {
                 className="w-40"
                 value={days}
                 onChange={setDays}
-                options={KEY_DAYS.map((d) => ({ value: String(d), label: d === 365 ? '1 year' : `${d} days` }))}
+                options={KEY_DAYS.map((d) => ({ value: String(d), label: d === 365 ? duration(1, 'year') : duration(d, 'day') }))}
               />
             </div>
           </div>

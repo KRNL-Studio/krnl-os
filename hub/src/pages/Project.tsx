@@ -2,7 +2,7 @@ import { Suspense, useState } from 'react';
 import { lazyPage as lazy, DatabasePage, BoardRoute, DocPage, AppPageRoute } from '@/lib/lazyPages';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, Navigate, Route, Routes, useNavigate, useParams } from 'react-router';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { shortAgo } from '@/lib/dates';
 import { ArrowRight, Plus, Settings2, Text, UserPlus } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -214,7 +214,7 @@ function Overview() {
                           {d.title || 'Untitled'}
                         </Link>
                       </span>
-                      <span className="shrink-0 tabular-nums">{formatDistanceToNowStrict(d.updatedAt, { addSuffix: true })}</span>
+                      <span className="shrink-0 tabular-nums">{shortAgo(d.updatedAt)}</span>
                     </li>
                   ))}
                 </ul>

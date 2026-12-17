@@ -1,3 +1,4 @@
+import { past, shortAgo } from '@/lib/dates';
 import { useMemo, useState } from 'react';
 import { useAction, useQuery } from 'convex/react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
@@ -31,7 +32,6 @@ import {
   KIND_LABEL,
   KINDS,
   PRODUCT_PARAM,
-  ago,
   authorOf,
   entryMatches,
   groupByDay,
@@ -229,7 +229,7 @@ function LogTab({ wc, projectId, filters, choose }: { wc: WhatChanged; projectId
       {fresh.length > 0 && (
         <section aria-label="Catch up" className="mb-4 flex h-7 items-center gap-2 text-sm text-muted-foreground">
           <span className="min-w-0 truncate">
-            {fresh.length} new {seen ? `since you looked ${ago(seen)}` : 'to catch up on'}
+            {fresh.length} new {seen ? `since you looked ${past(seen)}` : 'to catch up on'}
           </span>
           <Button variant="ghost" size="xs" onClick={markSeen}>Mark as caught up</Button>
         </section>
@@ -330,7 +330,7 @@ export function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle }: { ent
       lead={[<AuthorMark key="a" author={a} size="sm" />]}
       trailing={[
         <span key="k">{KIND_LABEL[e.kind]}</span>,
-        <span key="t" className="whitespace-nowrap">{ago(e.createdAt)}</span>,
+        <span key="t" className="whitespace-nowrap">{shortAgo(e.createdAt)}</span>,
       ]}
       selected={selectable ? chosen : undefined}
       onSelectedChange={selectable ? (v) => toggle(v) : undefined}
@@ -477,7 +477,7 @@ export function DeliveryRow({ delivery: d, wc, attempt }: { delivery: Delivery; 
       // The action sits in its own trailing column, so rows with and without one line up.
       trailing={[
         <span key="s">{DELIVERY_LABEL[d.state]}</span>,
-        <span key="t" className="whitespace-nowrap">{ago(d.updatedAt)}</span>,
+        <span key="t" className="whitespace-nowrap">{shortAgo(d.updatedAt)}</span>,
         <span key="a" className="relative z-1 flex">
           {d.state === 'failed' && canPublish ? (
             <Button size="xs" variant="ghost" disabled={busy} onClick={retry}>Retry</Button>

@@ -1,5 +1,6 @@
+import { calendarDay, duration } from '@/lib/dates';
 import type { FilterOp } from '@/lib/filters';
-import { kindOf, needsValue, type Leaf } from './filterRules';
+import { kindOf, needsValue, textFor, type Leaf } from './filterRules';
 import type { Property } from '../../shared/databases';
 
 /* How a database filter rule reads: in the Filter panel's condition menu and as a FilterChip under the view bar. */
@@ -50,11 +51,12 @@ export function labelFor(op: Leaf['op'], kind: string): string {
 /** The condition's values as a chip reads them: "7 days" for a relative condition, option and member names. */
 function valuesFor(leaf: Leaf, property: Property, members: Member[]): string[] {
   if (leaf.op === 'within_past' || leaf.op === 'within_next')
-    return typeof leaf.value === 'number' ? [`${leaf.value} days`] : [];
+    return typeof leaf.value === 'number' ? [duration(leaf.value, 'day')] : [];
   const value = leaf.value;
   if (value === undefined || value === null || value === '') return [];
   if (typeof value === 'boolean') return [value ? 'Yes' : 'No'];
-  if (typeof value === 'object' && !Array.isArray(value)) return [value.start.slice(0, 10)];
+  if (typeof value === 'object' && !Array.isArray(value)) return [calendarDay(value.start.slice(0, 10))];
+  if (typeof value === 'number' && kindOf(property) === 'time') return [calendarDay(textFor(value, property))];
   const ids = Array.isArray(value) ? value : [String(value)];
   return ids.map(
     (id) =>

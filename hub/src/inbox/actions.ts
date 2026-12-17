@@ -1,6 +1,6 @@
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
-import { clock, shortDay, weekday, weekdayDay } from '@/lib/dates';
+import { when } from '@/lib/dates';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import type { FunctionReturnType } from 'convex/server';
@@ -32,27 +32,7 @@ function pieces(ids: Ids): Ids[] {
 
 const plural = (n: number) => `${n} ${n === 1 ? 'item' : 'items'}`;
 
-/** A time a person can read: just the time today ("14:05"), the weekday within six days either way ("Mon, 14:05"),
- *  else the date too ("Mon 8 Dec, 14:05"), written the same on every machine (src/lib/dates.ts). */
-export function when(at: number, now = Date.now()): string {
-  const time = clock(at);
-  if (new Date(at).toDateString() === new Date(now).toDateString()) return time;
-  // Either way: a session last month said only "Mon", which could have been any Monday.
-  return `${Math.abs(at - now) < 6 * 24 * 3_600_000 ? weekday(at) : weekdayDay(at, now)}, ${time}`;
-}
-
-/** How long ago, as a row's trailing cell shows it: "now", "5m", "3h", "2d", then the date ("3 Dec"). */
-export function shortAgo(at: number, now = Date.now()): string {
-  const s = Math.max(0, Math.floor((now - at) / 1000));
-  if (s < 60) return 'now';
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h`;
-  const d = Math.floor(h / 24);
-  if (d < 7) return `${d}d`;
-  return shortDay(at, now);
-}
+export { shortAgo, when } from '@/lib/dates';
 
 /** The greeting for the hour of the day where the person is. */
 export function greeting(hour = new Date().getHours()): string {

@@ -1,3 +1,4 @@
+import { stamp } from '@/lib/dates';
 import { format, formatDistanceToNow, isValid, parseISO } from 'date-fns';
 import type { FunctionReturnType } from 'convex/server';
 import type { api } from '../../convex/_generated/api';
@@ -14,7 +15,7 @@ import {
 
 export function presentValue(value: CellValue | undefined, property?: Property): string {
   if (property && ['created_time', 'edited_time'].includes(property.type) && typeof value === 'number')
-    return format(new Date(value), 'd MMM yyyy, HH:mm');
+    return stamp(value);
   if (property && resultType(property) === 'date' && value && typeof value === 'object' && !Array.isArray(value)) {
     const date = (text: string) => {
       const day = new Date(text.includes('T') ? text : `${text}T00:00:00`);
@@ -114,7 +115,7 @@ export function defaultStatusOptions(newId: () => string) {
 }
 
 /** A moment in the app's en-GB style, as created and edited times show it: 16 Oct 2026, 20:50. */
-export const formatStamp = (ms: number) => format(new Date(ms), 'd MMM yyyy, HH:mm');
+export const formatStamp = stamp;
 
 /** A total's name in a menu or the totals row: "Sum", "Count". */
 export const totalLabel = (total: string) => total[0].toUpperCase() + total.slice(1);

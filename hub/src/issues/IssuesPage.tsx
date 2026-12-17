@@ -1,3 +1,4 @@
+import { stamp } from '@/lib/dates';
 import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } from 'react';
 import { useQuery } from 'convex/react';
 import { useMoveIssue, useUpdateIssue } from './optimistic';
@@ -721,7 +722,7 @@ function ListView({
                               </span>,
                               <Hint
                                 key="t"
-                                label={`Updated ${new Date(updated).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}`}
+                                label={`Updated ${stamp(updated)}`}
                               >
                                 <span>{shortAge(updated, now)}</span>
                               </Hint>,

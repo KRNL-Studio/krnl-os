@@ -1,3 +1,4 @@
+import { dayHeading, shortDay } from '@/lib/dates';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useAction, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
@@ -220,7 +221,7 @@ export function groupByDay(entries: Entry[], now = Date.now()) {
   const sorted = [...entries].sort((a, b) => b.occurredAt - a.occurredAt || b.createdAt - a.createdAt);
   const groups: { label: string; items: Entry[] }[] = [];
   for (const e of sorted) {
-    const label = dayLabel(e.occurredAt, now);
+    const label = dayHeading(e.occurredAt, now);
     const last = groups[groups.length - 1];
     if (last?.label === label) last.items.push(e);
     else groups.push({ label, items: [e] });
@@ -228,25 +229,7 @@ export function groupByDay(entries: Entry[], now = Date.now()) {
   return groups;
 }
 
-export function ago(value: number, now = Date.now()) {
-  const minutes = Math.round((now - value) / 60000);
-  if (minutes < 1) return 'just now';
-  if (minutes < 60) return `${minutes} min ago`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours} h ago`;
-  const days = Math.round(hours / 24);
-  if (days < 7) return `${days} d ago`;
-  return new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' }).format(value);
-}
-export const shortDate = (value: number | null) => (value ? new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' }).format(value) : 'Not yet');
-export function dayLabel(value: number, now = Date.now()) {
-  const day = (t: number) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
-  const diff = Math.round((day(now) - day(value)) / 86400000);
-  if (diff === 0) return 'Today';
-  if (diff === 1) return 'Yesterday';
-  if (diff < 7) return new Intl.DateTimeFormat('en-GB', { weekday: 'long' }).format(value);
-  return new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }).format(value);
-}
+export const shortDate = (value: number | null) => (value == null ? 'Not yet' : shortDay(value));
 
 /** The word for where a release is, beside its revision in the header. */
 export function releaseState(release: Release | null, approved: boolean) {

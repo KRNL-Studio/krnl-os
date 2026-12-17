@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { past } from '@/lib/dates';
 import { ChevronRight, UserPlus } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -302,7 +302,7 @@ function PeopleList({ label, rows }: { label: string; rows: Person[] }) {
             : 'Online now'
           : p.kind === 'agent'
             ? p.lastSeen
-              ? `Seen ${formatDistanceToNowStrict(p.lastSeen, { addSuffix: true })}`
+              ? `Seen ${past(p.lastSeen)}`
               : 'Never connected'
             : 'Offline';
         const { reach, preset } = accessOf(p);

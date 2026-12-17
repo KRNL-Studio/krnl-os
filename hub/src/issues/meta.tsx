@@ -1,3 +1,4 @@
+import { dueDay } from '@/lib/dates';
 import {
   Circle,
   CircleCheck,
@@ -69,18 +70,11 @@ const localDay = (d: Date) =>
 /** Done and cancelled: no longer due, so never overdue. */
 export const isClosed = (status: string) => status === 'done' || status === 'canceled';
 
-/** "Today", "Tomorrow", "22 Sep" in the viewer's own order, and whether it is overdue: an open issue
+/** "Today", "Tomorrow", "22 Sep", and whether it is overdue: an open issue
  * due before today. */
 export function dueText(date: string, closed: boolean, now = new Date()): { label: string; overdue: boolean } {
   const t = localDay(now);
-  const tomorrow = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1));
-  const d = new Date(date + 'T00:00:00');
-  const label =
-    date === t
-      ? 'Today'
-      : date === tomorrow
-        ? 'Tomorrow'
-        : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const label = dueDay(new Date(date + 'T00:00:00'), now);
   return { label, overdue: !closed && date < t };
 }
 
