@@ -78,6 +78,8 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
             key={read.key}
             readKey={read.key}
             label={read.description ?? read.key}
+            widgetSlug={definition.manifest.slug}
+            locale={env.resolve.locale}
             pending={pending}
             onSave={onSetValue && ((value) => onSetValue({ blockId: block.id, key: read.key, value }))}
           />
