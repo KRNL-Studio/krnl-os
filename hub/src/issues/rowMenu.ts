@@ -75,21 +75,4 @@ export function issueMenu(issue: { status: Status; priority: number }, a: IssueM
   return items;
 }
 
-/** "now", "5m", "3h", "2d", "4w", then "4 Mar" (or "Mar 25" in another year): the updated column of a row, 64 px wide. */
-export function shortAge(at: number, now: number): string {
-  const s = Math.max(0, Math.round((now - at) / 1000));
-  if (s < 60) return 'now';
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h`;
-  const d = Math.floor(h / 24);
-  if (d < 7) return `${d}d`;
-  if (d < 35) return `${Math.floor(d / 7)}w`;
-  const date = new Date(at);
-  const sameYear = date.getFullYear() === new Date(now).getFullYear();
-  return date.toLocaleDateString(
-    'en-GB',
-    sameYear ? { day: 'numeric', month: 'short' } : { month: 'short', year: '2-digit' },
-  );
-}
+export { shortAgo as shortAge } from '@/lib/dates';

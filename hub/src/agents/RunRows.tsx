@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useMutation } from 'convex/react';
 import { Link } from 'react-router';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { past, shortAgo } from '@/lib/dates';
 import { Clock, ScrollText, Square } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -26,8 +26,6 @@ const STATUS: Record<Run['run']['status'], string> = {
   failed: 'Failed',
   cancelled: 'Stopped',
 };
-
-const ago = (at: number) => formatDistanceToNowStrict(at, { addSuffix: true });
 
 /** Where a run is, as one line: its device or why it waits, who asked, and when. */
 function where(r: Run): string {
@@ -106,23 +104,13 @@ export function RunRow({ r, now, canUse, current, selected, onSelectedChange, on
   );
 }
 
-/** "now", "4m", "3h", "2d": the time a finished run ended, short enough for the trailing column. */
-function shortAgo(at: number, now: number): string {
-  const m = Math.floor(Math.max(0, now - at) / 60_000);
-  if (m < 1) return 'now';
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h`;
-  return `${Math.floor(h / 24)}d`;
-}
-
 /** A run's whole story: what it was asked, where it ran, who asked, the chain it is part of, and its output. */
 export function RunDetails({ r, onClose }: { r: Run; onClose: () => void }) {
   const { run } = r;
   const facts = [
     STATUS[run.status],
     where(r),
-    `asked by ${r.requestedBy} ${ago(run._creationTime)}`,
+    `asked by ${r.requestedBy} ${past(run._creationTime)}`,
     r.resumed && 'continues its conversation',
     run.exit !== undefined && `exit ${run.exit}`,
   ].filter((x): x is string => !!x);
@@ -203,7 +191,7 @@ export function RunsBar({ chosen, onClear }: { chosen: Run[]; onClear: () => voi
             const r = await cancelMany({ workspaceId: w.workspace._id, runIds: stopping.runs.map((x) => x.run._id) });
             const nameOf = (id: string) => {
               const run = stopping.runs.find((x) => x.run._id === id);
-              return run ? `${run.agent.name} (${ago(run.run._creationTime)})` : 'one';
+              return run ? `${run.agent.name} (${past(run.run._creationTime)})` : 'one';
             };
             manyToast(r, r.done ? `${plural(r.done, 'run')} stopped` : 'No runs stopped', nameOf);
             onClear();

@@ -1,3 +1,4 @@
+import { past } from '@/lib/dates';
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link } from 'react-router';
@@ -10,7 +11,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { OptionSelect } from '@/components/OptionSelect';
 import { toastError } from '@/lib/errors';
 import { cn } from '@/lib/utils';
-import { ago, feedSummary, productLabel, type WhatChanged } from './model';
+import { feedSummary, productLabel, type WhatChanged } from './model';
 
 type Mode = 'off' | 'pulls' | 'pushes';
 
@@ -108,7 +109,7 @@ export function GitHubFeeds({
                     <p className="truncate font-mono text-sm">{r.fullName}</p>
                     {r.last ? (
                       <p className={cn('text-xs', r.last.ok ? 'text-subtle-foreground' : 'text-danger-fg')}>
-                        {r.last.ok ? 'Last sent' : 'Not sent'} {ago(r.last.at)}: {r.last.message}
+                        {r.last.ok ? 'Last sent' : 'Not sent'} {past(r.last.at)}: {r.last.message}
                       </p>
                     ) : r.mode !== 'off' && !r.waiting && !r.stopped ? (
                       <p className="text-xs text-subtle-foreground">

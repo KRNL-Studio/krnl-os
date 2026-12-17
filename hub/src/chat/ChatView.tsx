@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useConvex, useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
-import { format, isSameDay, isToday, isYesterday } from 'date-fns';
+import { isSameDay } from 'date-fns';
+import { clock, dayHeading, stamp } from '@/lib/dates';
 import { ArrowLeft, CheckCircle2, CircleDot, CircleHelp, ListChecks, MessageSquareReply, MessagesSquare, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
@@ -552,7 +553,7 @@ function MessageSkeleton({ rows, label }: { rows: number; label?: string }) {
 }
 
 function DayDivider({ t, first }: { t: number; first?: boolean }) {
-  const label = isToday(t) ? 'Today' : isYesterday(t) ? 'Yesterday' : format(t, 'EEEE d MMMM');
+  const label = dayHeading(t);
   return (
     <div className={cn('flex h-8 items-center gap-3 px-2 text-xs font-medium text-subtle-foreground select-none', first ? 'mt-0' : 'mt-4')} role="separator" aria-label={label}>
       {label}
@@ -768,7 +769,7 @@ function Message({
   const gone = m.deletedAt !== undefined;
   const canEdit = canWrite && mine && !gone;
   const canDelete = canWrite && (mine || isAdmin(w)) && !gone;
-  const time = format(at(m), 'HH:mm');
+  const time = clock(at(m));
   // Which message a button is for: who wrote it and how it starts. Messages in a run share an author and a minute.
   const subject = line ? `${author.name}: ${line}` : `${author.name} at ${time}`;
   const act = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
@@ -906,7 +907,7 @@ function Message({
             <div className="message-heading flex h-5 min-w-0 items-center gap-x-2">
               <span className="min-w-0 truncate text-sm font-medium text-foreground">{author.name}</span>
               {author.kind === 'agent' && <span className="text-xs text-subtle-foreground select-none">agent</span>}
-              <time className="shrink-0 text-xs text-subtle-foreground tabular-nums select-none" dateTime={new Date(at(m)).toISOString()} title={format(at(m), 'PPpp')}>
+              <time className="shrink-0 text-xs text-subtle-foreground tabular-nums select-none" dateTime={new Date(at(m)).toISOString()} title={stamp(at(m))}>
                 {time}
               </time>
               <MessageTags m={m} className="max-md:hidden" />

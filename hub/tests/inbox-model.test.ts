@@ -22,8 +22,8 @@ const ids = (menu: ReturnType<typeof rowMenu>) => menu.map((m) => ('id' in m ? m
 
 test('shortAgo counts minutes, hours and days, then gives the date', () => {
   const now = Date.UTC(2026, 11, 5, 12);
-  expect(shortAgo(now - 20_000, now)).toBe('now');
-  expect(shortAgo(now + 60_000, now)).toBe('now');
+  expect(shortAgo(now - 20_000, now)).toBe('just now');
+  expect(shortAgo(now + 60_000, now)).toBe('just now');
   expect(shortAgo(now - 5 * 60_000, now)).toBe('5m');
   expect(shortAgo(now - 3 * 3_600_000, now)).toBe('3h');
   expect(shortAgo(now - 2 * 86_400_000, now)).toBe('2d');

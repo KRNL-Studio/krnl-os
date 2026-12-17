@@ -1,3 +1,4 @@
+import { stamp } from '@/lib/dates';
 import { useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link } from 'react-router';
@@ -305,7 +306,7 @@ function JobRow({
           {row.owner} works, {row.reviewer} reviews · attempt {job.attempts} of {job.maxAttempts} · {job.budgetMinutes}{' '}
           min each
           {job.state === 'working' && job.expiresAt && (
-            <> · ends {new Date(job.expiresAt).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}</>
+            <> · ends {stamp(job.expiresAt)}</>
           )}
         </p>
         {job.dependsOn.length > 0 && (
