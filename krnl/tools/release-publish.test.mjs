@@ -86,7 +86,7 @@ if (url === 'https://api.github.com/repos/fixture/releases/releases/latest') {
 }
 `;
 
-function fixture(t, product) {
+function fixture(t, product, { windows = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'krnl-release-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const name = `${product}.json`;
@@ -105,7 +105,7 @@ function fixture(t, product) {
   writeFileSync(join(bin, 'seq'), '#!/bin/sh\necho 1\n', { mode: 0o755 });
   const published = [{ id: 2, name, body: next }];
   if (product === 'app') {
-    for (const suffix of installers) {
+    for (const suffix of windows ? [...installers, 'x64-setup.exe'] : installers) {
       const body = `installer ${suffix}`;
       for (const name of [`krnl-os_1.1.0_${suffix}`, `krnl-os_${suffix}`]) {
         writeFileSync(join(dist, name), body);
@@ -182,9 +182,9 @@ test('a retry with the wrong public latest tag leaves the old feed live', (t) =>
   assert.equal(mock.client(), old);
 });
 
-for (const suffix of installers) {
+for (const suffix of [...installers, 'x64-setup.exe']) {
   test(`a retry with stale latest ${suffix} bytes leaves the old feed live`, (t) => {
-    const mock = fixture(t, 'app');
+    const mock = fixture(t, 'app', { windows: suffix === 'x64-setup.exe' });
     const alias = `krnl-os_${suffix}`;
     const failed = mock.run(alias);
     assert.equal(failed.status, 1);
@@ -192,3 +192,13 @@ for (const suffix of installers) {
     assert.equal(mock.client(), old);
   });
 }
+
+test('a release without Windows publishes, and so does one with it', (t) => {
+  for (const windows of [false, true]) {
+    const mock = fixture(t, 'app', { windows });
+    const published = mock.run();
+    assert.equal(published.status, 0, published.stderr);
+    assert.equal(published.stdout.includes('x64-setup.exe)'), windows, published.stdout);
+    assert.equal(mock.client(), next);
+  }
+});
