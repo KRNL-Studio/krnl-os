@@ -1351,3 +1351,23 @@ test('the import limit excludes one final Markdown newline', async () => {
   await expect(importDoc('limit', { markdown: text + '\n' })).resolves.toMatchObject({ changed: true });
   await expect(importDoc('over', { markdown: text + '\n\n' })).rejects.toThrow('900,000');
 });
+
+test('search quotes the matching tag only when the body has no match', async () => {
+  const { ws, owner, importDoc } = await world();
+  const tags = ['other', 'marshonly'];
+  await importDoc('populated', { title: 'Fieldwork', markdown: 'No dates yet.', tags });
+  await importDoc('empty', { title: 'Notebook', markdown: '', tags });
+  await importDoc('both', { title: 'Survey', markdown: 'Marshonly data.', tags });
+  const hits = await allSearch(owner, { workspaceId: ws, q: 'marshonly', type: 'doc' });
+  expect(hits.map((hit) => hit.snippet).sort()).toEqual(['Marshonly data.', 'marshonly', 'marshonly']);
+});
+
+test('search drops a matching raw heading ending in a lone carriage return', async () => {
+  const { ws, owner, t, member } = await world();
+  const author = member('Rohit')._id;
+  await t.run((ctx) => ctx.db.insert('docs', {
+    workspaceId: ws, title: 'Freshplan', markdown: '# Freshplan\r', createdBy: author, updatedBy: author, updatedAt: 1, archived: false,
+  }));
+  const hits = await allSearch(owner, { workspaceId: ws, q: 'Freshplan', type: 'doc' });
+  expect(hits.map((hit) => hit.snippet)).toEqual(['']);
+});

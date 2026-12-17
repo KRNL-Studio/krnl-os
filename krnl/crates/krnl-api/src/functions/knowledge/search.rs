@@ -666,9 +666,20 @@ pub(crate) fn search_for(ctx: &Ctx, r: &Read, me: &Doc, a: &SearchArgs) -> AppRe
         let Some(row) = r.get(h.table, &h.row_id)? else { continue };
         let Some(hit) = describe(r, &ac, &cache, h.kind, &row)? else { continue };
         let Some(row) = check(&viewer, row, &in_workspace) else { continue };
-        let fallback = matches!(hit.kind, Kind::Row | Kind::Board)
-            && !words.iter().any(|w| matches_words(&hit.body, std::slice::from_ref(w)));
-        let quoted = if fallback { &hit.text } else { &hit.body };
+        let matches = |text: &str| words.iter().any(|w| matches_words(text, std::slice::from_ref(w)));
+        let quoted = match hit.kind {
+            Kind::Row | Kind::Board if !matches(&hit.body) => hit.text.as_str(),
+            Kind::Doc if !matches(&hit.body) => row
+                .get()
+                .get("tags")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .find(|tag| matches(tag))
+                .unwrap_or(&hit.body),
+            _ => &hit.body,
+        };
         let mut out = hit.shown();
         out.insert("snippet".into(), json!(snippet(quoted, &words)));
         let mut citation = Map::new();

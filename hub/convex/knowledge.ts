@@ -468,7 +468,7 @@ function pagePreview(doc: Doc<'docs'>) {
     if (first?.type === 'heading' && richText(first.content).trim().toLowerCase() === title)
       return richText([first.children, ...doc.blocks.slice(1)]);
   } else if (!doc.blocks) {
-    const heading = /^ {0,3}#{1,6}[ \t]+([^\r\n]+)(?:\r?\n|$)/.exec(doc.markdown);
+    const heading = /^ {0,3}#{1,6}[ \t]+([^\r\n]+)\r?(?:\n|$)/.exec(doc.markdown);
     if (heading && heading[1].trim().toLowerCase() === title)
       return markdownText(doc.markdown.slice(heading[0].length));
   }
@@ -674,10 +674,15 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
     const hit = row ? await describe(ctx, ac, r.type, row) : null;
     if (!hit) continue;
     const { body, text, ...shown } = hit;
-    const fallback = (shown.type === 'row' || shown.type === 'board') && !words.some((word) => matchesWords(body, [word]));
+    const matches = (value: string) => words.some((word) => matchesWords(value, [word]));
+    let quoted = body;
+    if (!matches(body)) {
+      if (shown.type === 'row' || shown.type === 'board') quoted = text;
+      if (shown.type === 'doc' && row && 'tags' in row) quoted = row.tags?.find(matches) ?? body;
+    }
     page.push({
       ...shown,
-      snippet: snippet(fallback ? text : body, words),
+      snippet: snippet(quoted, words),
       citation: { id: shown.id, url: shown.url, title: shown.title, revision: shown.revision },
     });
   }

@@ -757,3 +757,25 @@ fn snippets_keep_opening_words_and_drop_only_a_complete_title_heading() {
         ]
     );
 }
+
+#[test]
+fn snippets_quote_the_matching_tag_only_when_the_body_has_no_match() {
+    let l = library("snippet-tags");
+    let tags = json!({"tags":["other","marshonly"]});
+    l.page("Fieldwork", "No dates yet.", tags.clone());
+    l.page("Notebook", "", tags.clone());
+    l.page("Survey", "Marshonly data.", tags);
+    let hits = l.all(&l.w.owner, json!({"q":"marshonly","type":"doc"}));
+    let mut snippets: Vec<_> = hits.iter().map(|hit| hit["snippet"].as_str().unwrap()).collect();
+    snippets.sort();
+    assert_eq!(snippets, ["Marshonly data.", "marshonly", "marshonly"]);
+}
+
+#[test]
+fn snippets_drop_a_matching_raw_heading_ending_in_a_lone_carriage_return() {
+    let l = library("snippet-cr");
+    l.page("Freshplan", "# Freshplan\r", json!({}));
+    let hits = l.all(&l.w.owner, json!({"q":"Freshplan","type":"doc"}));
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["snippet"], "");
+}
