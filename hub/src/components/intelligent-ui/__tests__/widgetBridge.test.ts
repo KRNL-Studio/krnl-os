@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { ConvexError } from 'convex/values';
 import { describe, expect, test, vi } from 'vitest';
 import type { WidgetReadPayload } from '../resolve';
 import type { UiWidgetDefinitionV1, UiWidgetManifestV1 } from '../schema';
@@ -261,6 +262,13 @@ describe('the host', () => {
     expect(options.confirm).toHaveBeenCalledWith(action);
     expect(options.execute).toHaveBeenCalledWith(action);
     expect(posted).toEqual([expect.objectContaining({ type: 'actionResult', requestId: 'a2', ok: true })]);
+  });
+
+  test('a refused write reaches the widget as words, not as JSON', async () => {
+    const refused = new ConvexError({ code: 'bad_request', message: 'Date needs a valid date or range' });
+    const { posted, send } = await readySetup({ execute: vi.fn(() => Promise.reject(refused)) });
+    await send({ type: 'requestAction', requestId: 'a6', action: update() });
+    expect(posted).toEqual([expect.objectContaining({ requestId: 'a6', ok: false, error: 'Date needs a valid date or range' })]);
   });
 
   test('a cancelled action never runs', async () => {
