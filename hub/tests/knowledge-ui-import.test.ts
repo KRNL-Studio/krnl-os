@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ConvexError } from 'convex/values';
-import { conflictDocId, documentUrl, isConflict, localDate, parseImportedDocument } from '../src/knowledge/document';
+import { conflictDocId, documentUrl, isConflict, localDate, parseImportedDocument, separateDraftId } from '../src/knowledge/document';
 
 describe('knowledge document import', () => {
   it('preserves rich blocks rather than sending lossy Markdown alongside them', () => {
@@ -127,5 +127,13 @@ describe('knowledge routes and version conflicts', () => {
     expect(conflictDocId(conflict)).toBe('doc1');
     expect(conflictDocId(new ConvexError({ code: 'forbidden', docId: 'secret' }))).toBeUndefined();
     expect(conflictDocId(new Error('conflict'))).toBeUndefined();
+  });
+  it('reads the separate draft the core saved when an import collided with a changed page', () => {
+    // The core keeps the file's text as a draft of its own in a shared workspace, so the person is told where it is.
+    const saved = new ConvexError({ code: 'conflict', message: 'Read latest', docId: 'doc1', conflictDocId: 'draft1' });
+    expect(conflictDocId(saved)).toBe('doc1');
+    expect(separateDraftId(saved)).toBe('draft1');
+    expect(separateDraftId(new ConvexError({ code: 'conflict', message: 'Read latest', docId: 'doc1' }))).toBeUndefined();
+    expect(separateDraftId(new ConvexError({ code: 'forbidden', conflictDocId: 'secret' }))).toBeUndefined();
   });
 });

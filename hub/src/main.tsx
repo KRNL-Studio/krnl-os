@@ -1,23 +1,45 @@
-import { createRoot } from 'react-dom/client';
-import { installChunkReload, reloadForUpdate } from '@/lib/chunkReload';
+import { installChunkReload, offline, reloadForUpdate } from '@/lib/chunkReload';
+import { chunkLine } from '@/shell/chunkLine';
 import { watchRouteRise } from '@/lib/rise';
 import { hasSession } from '@/lib/session';
-import { Landing } from '@/pages/Landing';
 import './index.css';
 import './mobile.css';
 
-// A visitor at "/" with no session gets the landing page and nothing else: no auth client, no
-// Convex, no router. Everything else (and anyone who was signed in) loads the app, which is a
-// separate chunk. The landing page's own links are plain <a href>s, so signing in is a full load.
+// Even React or one of its dependencies may be the missing file.
+function startupFailed() {
+  const root = document.getElementById('root')!;
+  const message = document.createElement('p');
+  const button = document.createElement('button');
+  button.textContent = 'Reload';
+  button.className = 'mt-4 rounded-md bg-secondary px-4 py-2';
+  button.onclick = () => location.reload();
+  root.className = 'flex min-h-dvh flex-col items-center justify-center text-sm';
+  root.setAttribute('role', 'alert');
+  root.replaceChildren(message, button);
+  let pending = true;
+  function update() {
+    const line = chunkLine(pending, !offline(), true);
+    message.textContent = line.text;
+    button.disabled = !line.reload;
+  }
+  window.addEventListener('online', update);
+  window.addEventListener('offline', update);
+  update();
+  reloadForUpdate(() => {
+    pending = false;
+    update();
+  });
+}
+
 installChunkReload();
 watchRouteRise();
-const root = document.getElementById('root')!;
+// The signed-out landing page needs no auth client, backend or router.
 if (window.location.pathname === '/' && !hasSession()) {
-  createRoot(root).render(<Landing />);
+  import('./startLanding').then((m) => m.startLanding()).catch(startupFailed);
   // Start fetching the app the moment someone reaches for "Sign in", so the next page is quick.
   const warm = (e: Event) => {
     if ((e.target as Element | null)?.closest?.('a[href="/signin"]')) {
-      void import('./boot');
+      void import('./boot').catch(() => {});
       document.removeEventListener('pointerover', warm);
       document.removeEventListener('focusin', warm);
     }
@@ -25,5 +47,5 @@ if (window.location.pathname === '/' && !hasSession()) {
   document.addEventListener('pointerover', warm, { passive: true });
   document.addEventListener('focusin', warm);
 } else {
-  import('./boot').then((m) => m.boot(), () => void reloadForUpdate());
+  import('./boot').then((m) => m.boot()).catch(startupFailed);
 }

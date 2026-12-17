@@ -683,6 +683,7 @@ export function ListRow({
         >
           <span className="flex min-w-0 items-baseline gap-2">
             <span
+              data-slot="row-title-text"
               className={cn('max-w-full min-w-0 shrink-0 truncate', (titleWeight === 500 || active) && 'font-medium')}
             >
               {href ? (

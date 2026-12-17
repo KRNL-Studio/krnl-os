@@ -106,6 +106,14 @@ function finding() {
     on('q', 'databases:open', () => ({})),
     q('databases:view', () => ({ databaseId: NO_DATABASE, request: {} })),
     q('databases:get', (s) => ({ databaseId: s.project })),
+    // An unknown and a malformed id, as a database or row page asks with a link (kernel-ui-spec 3.18).
+    q('databases:open', () => ({ databaseId: NO_DATABASE })),
+    q('databases:open', () => ({ databaseId: 'not-an-id' })),
+    q('databases:get', () => ({ databaseId: NO_DATABASE })),
+    q('databases:get', () => ({ databaseId: 'not-an-id' })),
+    q('databases:row', () => ({ databaseId: NO_DATABASE, rowId: NO_ROW })),
+    on('q', 'databases:row', () => ({ rowId: 'not-an-id' })),
+    on('q', 'databases:row', () => ({ rowId: NO_DATABASE })),
   ];
 }
 

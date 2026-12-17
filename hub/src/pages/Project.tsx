@@ -1,4 +1,5 @@
-import { lazy, Suspense, useState } from 'react';
+import { Suspense, useState } from 'react';
+import { lazyPage as lazy, DatabasePage, BoardRoute, DocPage, AppPageRoute } from '@/lib/lazyPages';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, Navigate, Route, Routes, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
@@ -40,11 +41,7 @@ import { ProjectSettings, usePeople } from './ProjectSettings';
 import { useProjectTools } from './projectTools';
 
 const RowPage = lazy(() => import('@/databases/RowPage').then((m) => ({ default: m.RowPage })));
-const DatabasePage = lazy(() => import('@/databases/DatabasePage').then((m) => ({ default: m.DatabasePage })));
-const DocPage = lazy(() => import('@/docs/DocPage').then((m) => ({ default: m.DocPage })));
 const AppPagesPage = lazy(() => import('@/appPages/AppPagesPage').then((m) => ({ default: m.AppPagesPage })));
-const AppPageRoute = lazy(() => import('@/appPages/AppPageRoute').then((m) => ({ default: m.AppPageRoute })));
-const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ default: m.BoardRoute })));
 const DevmodePage = lazy(() => import('@/devmode/DevmodePage').then((m) => ({ default: m.DevmodePage })));
 
 export function ProjectPage() {

@@ -12,3 +12,9 @@
 [data-channel-switcher] {
   max-width: calc(100% + 16px);
 }
+
+/* Spec 3.3: a hairline under the header once the body has scrolled. The feed scrolls inside the page, so the
+   header's own mark never leaves the view; the chat page says when its feed is scrolled instead. */
+[data-chat][data-feed-scrolled] > [data-slot='page-header'] {
+  border-bottom-color: var(--border);
+}

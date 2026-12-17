@@ -82,9 +82,12 @@ function useQueryImpl(ref: any, ...rest: any[]): any {
   return state.loaded ? state.value : undefined;
 }
 
-type MutationFn = ((args?: any) => Promise<any>) & { withOptimisticUpdate: (fn: (store: LocalStore, args: any) => void) => MutationFn };
+/** An optimistic update. It may return a function that is given the server's answer before the optimistic value goes
+ *  (src/backend/client.ts). */
+type Optimistic = (store: LocalStore, args: any) => void | ((value: any) => void);
+type MutationFn = ((args?: any) => Promise<any>) & { withOptimisticUpdate: (fn: Optimistic) => MutationFn };
 
-function mutationFn(client: ConvexReactClient, ref: any, optimistic?: (store: LocalStore, args: any) => void): MutationFn {
+function mutationFn(client: ConvexReactClient, ref: any, optimistic?: Optimistic): MutationFn {
   const fn = ((args?: any) => client.mutation(ref, args, optimistic ? { optimisticUpdate: optimistic } : undefined)) as MutationFn;
   fn.withOptimisticUpdate = (update) => mutationFn(client, ref, update);
   return fn;
