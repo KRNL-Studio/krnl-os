@@ -401,7 +401,10 @@ body.presenting #keys, body.presenting #hint, body.presenting #find, body.presen
   #status [data-act='toggleFlow'], #status [data-act='tidy'], #status [data-act='tidy'] + .statsep { display: none; }
   /* Find takes the place of the keyboard list, which a phone has no keys for. */
   #status #keysBtn { display: none; }
-  /* The bar over a selected card is wider than a phone: it wraps, so Delete stays in reach. */
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  /* Touch targets can make the bar wider than a landscape phone. Wrap it so Delete stays in reach. */
   #selbar { flex-wrap: wrap; height: auto; max-width: calc(100vw - 16px); }
 }
 
@@ -413,7 +416,6 @@ body.presenting #keys, body.presenting #hint, body.presenting #find, body.presen
   #toggleSide { width: 44px; height: 44px; }
   #shapeMenu button, #moreMenu button { height: 44px; }
   /* The bar over a selection: every control a 44px target. A swatch keeps its 20px colour inside its target. */
-  #selbar { height: auto; }
   #selbar .ico, #selbar .seg button { width: 44px; height: 44px; }
   #selbar .seg { height: auto; }
   #selbar .sw {

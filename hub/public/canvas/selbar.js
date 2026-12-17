@@ -204,10 +204,14 @@ const Selbar = (() => {
   function place() {
     queued = 0;
     const s = subject();
-    const above = placeAdder(s);
-    const r = s && !moving ? rectOf(s) : null;
     const left = railInset() + 8;
     const right = innerWidth - (sidebarHidden() ? 8 : document.getElementById('side').offsetWidth + 8);
+    // On a short touch screen the first row can sit behind the inspector toggle, 12px from the edge.
+    const landscape = matchMedia('(pointer: coarse) and (orientation: landscape)').matches;
+    const barRight = landscape ? right - document.getElementById('toggleSide').offsetWidth - 12 : right;
+    bar.style.maxWidth = landscape ? `${barRight - left}px` : '';
+    const above = placeAdder(s);
+    const r = s && !moving ? rectOf(s) : null;
     if (!r || r.bottom < 0 || r.top > innerHeight || r.right < left || r.left > right) {
       bar.classList.remove('on');
       return;
@@ -222,7 +226,7 @@ const Selbar = (() => {
       const below = Math.max(r.bottom, adder ? adder.getBoundingClientRect().bottom : r.bottom);
       top = Math.min(below + gap, innerHeight - h - 8);
     }
-    const x = Math.min(Math.max((r.left + r.right) / 2 - w / 2, left), Math.max(left, right - w));
+    const x = Math.min(Math.max((r.left + r.right) / 2 - w / 2, left), Math.max(left, barRight - w));
     bar.style.transform = `translate(${Math.round(x)}px, ${Math.round(Math.max(8, top))}px)`;
     bar.classList.add('on');
   }

@@ -91,3 +91,26 @@ test('dragging a connector through the add row reaches the card above', async ({
     .toMatchObject([{ from: { cardId: 'source' }, to: { cardId: 'target' } }]);
   await shot(page, testInfo, 'connector-drop');
 });
+
+test.describe('on a landscape phone', () => {
+  test.use({ hasTouch: true, viewport: { width: 667, height: 375 } });
+
+  test('Duplicate and Delete stay in reach on a selected card', async ({ page, app }, testInfo) => {
+    const board = await makeBoard(app, [['note', 0, 'Launch notes']]);
+    const canvas = await board.open(page);
+    await canvas.getByText('Launch notes', { exact: true }).tap();
+    const bar = canvas.getByRole('toolbar', { name: 'Card' });
+    await expect(bar).toBeVisible();
+    const duplicate = bar.getByRole('button', { name: 'Duplicate card' });
+    const remove = bar.getByRole('button', { name: 'Delete card' });
+    await expect(duplicate).toBeInViewport({ ratio: 1 });
+    await expect(remove).toBeInViewport({ ratio: 1 });
+    // A button can fit inside the viewport and still be under the inspector toggle.
+    for (const button of await bar.getByRole('button').all()) await button.tap({ trial: true });
+    await shot(page, testInfo, 'landscape-selection');
+    await remove.tap();
+    await expect(canvas.locator('#viewport > .card')).toHaveCount(0);
+    await expect.poll(async () => (await board.snapshot()).cards).toEqual([]);
+    await shot(page, testInfo, 'landscape-deleted');
+  });
+});
