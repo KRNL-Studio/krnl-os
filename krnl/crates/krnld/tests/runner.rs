@@ -102,6 +102,8 @@ struct Slow {
     ended: Arc<Mutex<Vec<String>>>,
     launching: tokio::sync::Notify,
     resume: Arc<tokio::sync::Notify>,
+    running: Arc<tokio::sync::Notify>,
+    finish: Arc<tokio::sync::Notify>,
 }
 
 impl Slow {
@@ -113,6 +115,8 @@ impl Slow {
             ended: Arc::default(),
             launching: Default::default(),
             resume: Arc::default(),
+            running: Arc::default(),
+            finish: Arc::default(),
         }
     }
 }
@@ -129,6 +133,7 @@ impl Launcher for Slow {
     fn launch(&self, _hub: Arc<Hub>, run: Run, _claim: Claim) -> Launch {
         self.launching.notify_one();
         let (refuse, ended, resume) = (self.refuse, self.ended.clone(), self.resume.clone());
+        let (running, finish) = (self.running.clone(), self.finish.clone());
         Box::pin(async move {
             if refuse {
                 anyhow::bail!("no room");
@@ -136,6 +141,8 @@ impl Launcher for Slow {
             resume.notified().await;
             let going = Going { id: run.id.clone(), stopped: Arc::default() };
             let ended = Box::pin(async move {
+                running.notify_one();
+                finish.notified().await;
                 ended.lock().unwrap().push(run.id);
             });
             Ok(Started { run: Arc::new(going), ended })
@@ -615,6 +622,11 @@ async fn once_waits_for_a_run_it_is_still_starting() {
         assert_eq!((runner.active(), slow.works.load(Ordering::SeqCst)), (0, 1));
         assert!(!looping.is_finished());
         slow.resume.notify_one();
+        // The loop must still own the work while it waits for the run to end.
+        slow.running.notified().await;
+        assert_eq!((runner.active(), runner.busy(), slow.works.load(Ordering::SeqCst)), (1, 1, 1));
+        assert!(!looping.is_finished());
+        slow.finish.notify_one();
         looping.await.unwrap().unwrap();
     })
     .await

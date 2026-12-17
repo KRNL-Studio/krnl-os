@@ -723,22 +723,39 @@ fn site_refusals_are_literal_and_ordered() {
 #[test]
 fn frame_pass_refusals_and_budgets() {
     let f = Fixture::new("dev-pass");
+    // Exercise the production entry point without spending any of Priya's passes.
+    let sam = f.connect(&f.sam);
+    let ctx = Ctx::new(&f.w.app, &f.sam);
+    let pass = |origin: &str| {
+        f.w.app.store.write(|w| frame_pass(&ctx, w, &sha256(&sam), origin).map_err(anyhow::Error::from)).unwrap()
+    };
+    assert_eq!(pass(LOCAL), signed_out());
+    assert_eq!(pass(APP), json!({"result":{"member":f.sid,"site":f.site,"origin":APP}}));
+    let last_use = |token: &str| {
+        let c =
+            f.w.app
+                .store
+                .read(|r| r.first(Table::SiteConnections, &[("tokenHash", json!(sha256(token)))]))
+                .unwrap()
+                .unwrap();
+        c["lastUsedAt"].as_u64().expect("lastUsedAt must be an integer")
+    };
+    assert!(last_use(&sam) > 0);
+
     let t = f.connect(&f.priya);
     // A pass returns every two seconds. Exercise all 30 calls in one instant.
     let ctx = Ctx::new(&f.w.app, &f.priya);
-    let at = now_ms();
+    let at = 1_800_000_000_000_u64;
     let pass = |token: &str| {
         f.w.app
             .store
-            .write(|w| frame_pass_with_clock(&ctx, w, &sha256(token), APP, || at).map_err(anyhow::Error::from))
+            .write(|w| frame_pass_with_clock(&ctx, w, &sha256(token), APP, || at as f64).map_err(anyhow::Error::from))
             .unwrap()
     };
     assert_eq!(pass("madeup"), signed_out());
     let p = pass(&t);
     assert_eq!(p, json!({"result":{"member":f.pid,"site":f.site,"origin":APP}}));
-    let c =
-        f.w.app.store.read(|r| r.first(Table::SiteConnections, &[("tokenHash", json!(sha256(&t)))])).unwrap().unwrap();
-    assert_eq!(c["lastUsedAt"].as_f64(), Some(at));
+    assert_eq!(last_use(&t), at);
     for _ in 1..30 {
         assert!(pass(&t).get("result").is_some());
     }
