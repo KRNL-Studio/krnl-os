@@ -271,7 +271,7 @@ describe('#4b bound by template ids, not display names', () => {
   });
   afterEach(() => fresh.close());
 
-  it('burn-tracker@v4 over a v1 workspace a person renamed: bound by ref, written and read by property id', async () => {
+  it('burn-tracker@v5 over a v1 workspace a person renamed: bound by ref, written and read by property id', async () => {
     await clientOf(fresh).call('template_install', { template: 'burn-tracker@v1', project: 'Finance' });
     // The person renamed the databases and a column the connectors write.
     const ex = fresh.databases.get(DB_IDS.expenses)!;
@@ -281,7 +281,7 @@ describe('#4b bound by template ids, not display names', () => {
     const b = await resolveBindings(clientOf(fresh), { project: 'Finance' });
     expect(b).toEqual({ expenses: DB_IDS.expenses, subscriptions: DB_IDS.subscriptions, metered: DB_IDS.metered });
     expect(fresh.calls.map((c) => c.action)).toEqual(['template_install', 'template_install']);
-    expect(fresh.calls[1]!.args.template).toBe('burn-tracker@v4');
+    expect(fresh.calls[1]!.args.template).toBe('burn-tracker@v5');
     const sinks = new KrnlSinks(clientOf(fresh), b, state, { project: 'Finance', logger });
     await sinks.upsert('expenses', [{ key: 'led:1', Name: 'GitHub · 2026-11-01', Provider: 'GitHub', Amount: 170 }]);
     // Into v1's own columns, under the names they have now: no column added.
@@ -411,7 +411,7 @@ describe('sign-off R2: an install that is no longer whole', () => {
   it('binds the survivors by name and makes only the missing target, once across restarts', async () => {
     await resolveBindings(clientOf(fresh), { project: 'Finance' });
     await clientOf(fresh).call('delete_forever', { kind: 'database', id: DB_IDS.metered, confirm: 'Metered Infra' });
-    await expect(clientOf(fresh).call('template_install', { template: 'burn-tracker@v4', project: 'Finance' })).rejects.toMatchObject({ code: 'conflict', message: expect.stringContaining('no longer whole') });
+    await expect(clientOf(fresh).call('template_install', { template: 'burn-tracker@v5', project: 'Finance' })).rejects.toMatchObject({ code: 'conflict', message: expect.stringContaining('no longer whole') });
     const b = await resolveBindings(clientOf(fresh), { project: 'Finance' });
     expect([b.expenses, b.subscriptions]).toEqual([DB_IDS.expenses, DB_IDS.subscriptions]);
     expect(b.metered).toMatch(/^db_made_/);
@@ -439,7 +439,7 @@ describe('sign-off R2: an install that is no longer whole', () => {
   });
 
   it('does not swallow any other conflict: an upgrade krnl-serve refuses still fails the boot', async () => {
-    fresh.intercept = (action) => (action === 'template_install' ? { status: 409, body: { error: { code: 'conflict', message: 'Upgrading burn-tracker to burn-tracker@v4 needs Last charged in Subscriptions to be a date property' } } } : undefined);
+    fresh.intercept = (action) => (action === 'template_install' ? { status: 409, body: { error: { code: 'conflict', message: 'Upgrading burn-tracker to burn-tracker@v5 needs Last charged in Subscriptions to be a date property' } } } : undefined);
     await expect(resolveBindings(clientOf(fresh), { project: 'Finance' })).rejects.toMatchObject({ code: 'conflict' });
     expect(fresh.calls.map((c) => c.action)).toEqual(['template_install']);
   });

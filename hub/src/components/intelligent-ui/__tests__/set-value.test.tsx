@@ -284,7 +284,7 @@ test('parseNumber reads a number as a person types one', () => {
   expect(parseNumber('123456.78')).toBe(123456.78);
 });
 
-test('the gauge distinguishes zero cash and zero runway from missing data', () => {
+function mountGauge(requestAction: (action: unknown) => Promise<{ ok: boolean }>) {
   // Run the built-in gauge with a single full month of expenses.
   const [markup, script] = burnRunwayGaugeWidget.htmlBundle.split('<script>');
   host.innerHTML = markup;
@@ -297,27 +297,37 @@ test('the gauge distinguishes zero cash and zero runway from missing data', () =
     ],
     rows: [{ values: { day: '2000-01-01', amount: 100 } }],
   };
+  let render!: (reads: unknown) => void;
+  const onData = (listener: typeof render) => { render = listener; };
+  runInNewContext(script.split('</script>')[0], { document, window: { krnlWidget: { onData, requestAction } } });
+  const setCash = (value: number | null) => render({ expenses, cashInBank: { value } });
+  setCash(null);
+  return {
+    setCash,
+    itemInput: host.querySelector<HTMLInputElement>('#q-item')!,
+    amountInput: host.querySelector<HTMLInputElement>('#q-amount')!,
+    logButton: host.querySelector<HTMLButtonElement>('#q-go')!,
+    msg: host.querySelector('#q-msg')!,
+  };
+}
+
+test('the gauge distinguishes zero cash and zero runway from missing data', () => {
+  const { setCash } = mountGauge(vi.fn());
+  expect(host.querySelector('#g-note')?.textContent).toContain('Confirm or change');
+  expect(host.querySelector('#f-left')?.textContent).toBe('Not enough data');
+  expect(host.querySelector('#f-cash')?.textContent).toBe('Not set');
+  expect(host.querySelector('#f-runway')?.textContent).toBe('Not enough data');
+  setCash(0);
+  expect(host.querySelector('#f-cash')?.textContent).toBe('₹0');
+  expect(host.querySelector('#f-runway')?.textContent).toBe('0.0 months');
+});
+
+test('Log expense checks the amount and submits a date value', () => {
   const requested: unknown[] = [];
-  const requestAction = (action: unknown) => {
+  const { itemInput, amountInput, logButton, msg } = mountGauge((action) => {
     requested.push(action);
     return Promise.resolve({ ok: true });
-  };
-  const onData = (render: (reads: unknown) => void) => {
-    render({ expenses, cashInBank: { value: null } });
-    expect(host.querySelector('#g-note')?.textContent).toContain('Confirm or change');
-    expect(host.querySelector('#f-left')?.textContent).toBe('Not enough data');
-    expect(host.querySelector('#f-cash')?.textContent).toBe('Not set');
-    expect(host.querySelector('#f-runway')?.textContent).toBe('Not enough data');
-    render({ expenses, cashInBank: { value: 0 } });
-    expect(host.querySelector('#f-cash')?.textContent).toBe('₹0');
-    expect(host.querySelector('#f-runway')?.textContent).toBe('0.0 months');
-  };
-  runInNewContext(script.split('</script>')[0], { document, window: { krnlWidget: { onData, requestAction } } });
-
-  const itemInput = host.querySelector<HTMLInputElement>('#q-item')!;
-  const amountInput = host.querySelector<HTMLInputElement>('#q-amount')!;
-  const logButton = host.querySelector<HTMLButtonElement>('#q-go')!;
-  const msg = host.querySelector('#q-msg')!;
+  });
 
   // Ambiguous comma decimals and numbers that cannot round-trip are refused, just like Set.
   itemInput.value = 'Coffee';
@@ -339,4 +349,26 @@ test('the gauge distinguishes zero cash and zero runway from missing data', () =
   // The date goes as a date value, which is what both backends accept. A bare string is refused.
   const { day } = (requested[0] as { values: { day: unknown } }).values;
   expect(day).toEqual({ start: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) });
+});
+
+test.each([
+  ['Taxi', '320', 'Taxi', '320'],
+  ['Taxi', '1,250', 'Taxi', ''],
+  [' Hosting ', '320', '', '320'],
+  [' Hosting ', '1,250', '', ''],
+])('after saving, Log expense clears only unchanged fields (%s, %s)', async (item, amount, remainingItem, remainingAmount) => {
+  let finish!: () => void;
+  const save = new Promise<{ ok: boolean }>((resolve) => { finish = () => resolve({ ok: true }); });
+  const requestAction = vi.fn(() => save);
+  const { itemInput, amountInput, logButton, msg } = mountGauge(requestAction);
+  itemInput.value = ' Hosting ';
+  amountInput.value = '1,250';
+  logButton.click();
+  expect(requestAction).toHaveBeenCalledOnce();
+  itemInput.value = item;
+  amountInput.value = amount;
+  finish();
+  await save;
+  expect(msg.textContent).toBe('Logged.');
+  expect([itemInput.value, amountInput.value]).toEqual([remainingItem, remainingAmount]);
 });

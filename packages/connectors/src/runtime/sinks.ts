@@ -3,7 +3,7 @@
 // #burn-alerts (`post` with a `dedupe_key`, which krnl-serve records with the message in one write,
 // so a retry or a lost state.db never posts twice), health via `checkin`.
 //
-// krnl-serve's burn-tracker@v4 makes Expenses, Fixed Subscriptions and Metered Infra with every
+// krnl-serve's burn-tracker@v5 makes Expenses, Fixed Subscriptions and Metered Infra with every
 // column the connectors write, so a fresh install binds and syncs with no schema changes. Targets are
 // bound by template ref and columns by template property id, so renames are tolerated. A workspace
 // a person has edited may lack some: a column a connector writes that the database lacks is added
@@ -85,7 +85,7 @@ export type Bindings = Record<string, string>;
 export type AdoptedProperties = Record<string, Record<string, string>>;
 
 /** The template the sidecar installs and binds: the one place its slug is named. */
-export const BURN_TRACKER_TEMPLATE = 'burn-tracker@v4';
+export const BURN_TRACKER_TEMPLATE = 'burn-tracker@v5';
 /** The databases the burn tracker makes, by target, with the names they may go by (a fallback: they are bound by `ref`). */
 export const BURN_TRACKER_TARGETS: Record<string, string[]> = {
   expenses: ['expenses', 'ledger', 'expense ledger'],
@@ -730,7 +730,7 @@ export const MADE_DATABASES: Record<string, string> = { expenses: 'Expenses', me
 /**
  * The database ids for each target: explicit ones from configuration, otherwise from installing
  * BURN_TRACKER_TEMPLATE (idempotent: an installed template answers with the databases it already
- * made, and over burn-tracker@v1 or v2 it upgrades that workspace in place), bound by each database's
+ * made, and over burn-tracker@v1 to v4 it upgrades that workspace in place), bound by each database's
  * template `ref`. A fresh install binds every target this way, with no schema change. A target the
  * answer lacks (a database a person deleted) is found by name in the same project (`db_list`) or
  * else made there (`db_create`) — found first, so a create whose answer was lost is never made

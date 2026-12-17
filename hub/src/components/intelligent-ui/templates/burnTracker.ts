@@ -7,10 +7,9 @@
  * `burnTrackerSampleData(today)` builds matching databases with six months of expenses dated relative
  * to `today`, so previews and tests always have a current month.
  *
- * This is `burn-tracker@v4` (krnl-serve's ui_templates/burn_tracker_v4.json; `burn-tracker@v1`, the first
- * two-database layout, v2, whose gauge showed a breach in the brand orange, and v3, which bound an invented
- * cash in the bank, stay as shipped, and v4 over any of them upgrades it in place, keeping every id and any
- * cash a person set).
+ * This is `burn-tracker@v5` (krnl-serve's ui_templates/burn_tracker_v5.json). The core keeps v1
+ * to v4 as shipped. v4 removed the sample cash balance. v5 fixes Log expense and keeps edits made
+ * during a save. It upgrades earlier installs in place, keeping their ids and any cash a person set.
  * The three databases carry the columns packages/connectors writes and reads (runtime/sinks.ts): every row
  * a connector makes is keyed by `Sync key`, and `Decision`, `Owner` and `Hard cap` are people's alone. Their
  * names are the ones `resolveBindings()` binds by: Expenses, Fixed Subscriptions and Metered Infra.
@@ -206,10 +205,11 @@ const GAUGE_HTML = String.raw`<style>
   }
   $('q-go').addEventListener('click', function () {
     var r = latest;
-    var item = $('q-item').value.trim();
-    var rawAmount = $('q-amount').value.trim();
+    var rawItem = $('q-item').value;
+    var rawAmount = $('q-amount').value;
+    var item = rawItem.trim();
     var amount = parseAmount(rawAmount);
-    if (!r || !item || !rawAmount) { $('q-msg').textContent = 'Add an item and an amount.'; return; }
+    if (!r || !item || !rawAmount.trim()) { $('q-msg').textContent = 'Add an item and an amount.'; return; }
     if (amount === null) { $('q-msg').textContent = 'Enter a positive amount such as 1250, 1,250 or 12.50.'; return; }
     var values = {};
     values[col(r.expenses, 'title')] = item;
@@ -220,7 +220,10 @@ const GAUGE_HTML = String.raw`<style>
     window.krnlWidget.requestAction({ type: 'db_row_create', databaseId: r.expenses.database.id, values: values }).then(function (res) {
       $('q-go').disabled = false;
       $('q-msg').textContent = res.ok ? 'Logged.' : res.error === 'Cancelled' ? '' : res.error || 'Not logged.';
-      if (res.ok) { $('q-item').value = ''; $('q-amount').value = ''; }
+      if (res.ok) {
+        if ($('q-item').value === rawItem) $('q-item').value = '';
+        if ($('q-amount').value === rawAmount) $('q-amount').value = '';
+      }
     });
   });
   window.krnlWidget.onData(render);

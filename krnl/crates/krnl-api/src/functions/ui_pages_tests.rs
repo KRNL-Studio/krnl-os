@@ -521,7 +521,7 @@ fn hub_gauge_html() -> String {
 // v1 and v2 are byte for byte as shipped (every install's digest is the bundle's), so their gauge is still the one
 // that showed a breach in the brand orange; v3 shows it in red.
 #[test]
-fn the_built_in_burn_tracker_v1_and_v2_are_as_shipped() {
+fn the_built_in_burn_tracker_v1_to_v4_are_as_shipped() {
     use sha2::{Digest, Sha256};
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/functions/ui_templates");
     let hex = |f: &str| {
@@ -530,15 +530,14 @@ fn the_built_in_burn_tracker_v1_and_v2_are_as_shipped() {
     };
     assert_eq!(hex("burn_tracker_v1.json"), "6b8155b88c190fb2f47f14fb81a8423d30a8bb91d814483b57aadc4bc0a7bbc2");
     assert_eq!(hex("burn_tracker_v2.json"), "14abf9cfae6878717375398125ad0bf5bf5c49e53b307c9591ce0c40d8989f7b");
-    // v3 is as shipped too, invented cash and all: v4 is the one without it.
     assert_eq!(hex("burn_tracker_v3.json"), "fab7b0c46ff94725ee1a4070fccb5c63ed80e3b1955c2de143132536ea01356d");
+    assert_eq!(hex("burn_tracker_v4.json"), "b5ee321267356b63c1d08665c1571eedd719e212960b36fbbb8fd3d629d919a7");
     let t = super::ui_templates::built_in("burn-tracker@v1").unwrap();
     let v2 = super::ui_templates::built_in("burn-tracker@v2").unwrap();
     let v3 = super::ui_templates::built_in("burn-tracker@v3").unwrap();
     let gauge = t["widgets"][0]["htmlBundle"].as_str().unwrap();
     assert_eq!(gauge, v2["widgets"][0]["htmlBundle"].as_str().unwrap());
     assert!(gauge.contains(".breach{color:var(--accent-500)!important}"));
-    assert_ne!(gauge, hub_gauge_html());
     assert!(v3["widgets"][0]["htmlBundle"].as_str().unwrap().contains(".breach{color:var(--danger-fg)!important}"));
     assert_eq!(t["widgets"][0]["manifest"]["slug"], "burn-runway-gauge");
     assert_eq!(t["pages"][0]["spec"]["templateKey"], "burn_tracker");
@@ -677,7 +676,7 @@ fn an_install_lands_whole_or_not_at_all() {
     let (_, message) = refused(&w, "templates:install", json!({ "workspaceId": s.ws, "template": "nope@v1" }));
     assert_eq!(
         message,
-        "No template nope@v1. Built in: burn-tracker@v1, burn-tracker@v2, burn-tracker@v3, burn-tracker@v4"
+        "No template nope@v1. Built in: burn-tracker@v1, burn-tracker@v2, burn-tracker@v3, burn-tracker@v4, burn-tracker@v5"
     );
 }
 
@@ -1893,19 +1892,82 @@ fn page_cash(f: &Fixture) -> Value {
     found.remove(0)
 }
 
+#[test]
+fn burn_tracker_v5_upgrades_the_shipped_v4_in_place_and_replays() {
+    let f = Fixture::new("ui-template-v5");
+    let install = |template: &str| f.agent("template_install", json!({ "template": template, "project": "KOB" }));
+    let before = install("burn-tracker@v4");
+    assert_eq!(before["databases"].as_array().unwrap().len(), 3);
+    let expenses = &by_ref(&before, "db_burn_expenses")["id"];
+    f.agent("db_rows_add", json!({ "database": expenses, "rows": [{ "Name": "Hosting", "Amount": 1250 }] }));
+    let rows = || f.agent("db_query", json!({ "database": expenses }))["rows"].clone();
+    let saved = rows();
+    assert_eq!(saved.as_array().unwrap().len(), 1);
+
+    let up = install("burn-tracker");
+    assert_eq!(up["installed"], true);
+    assert_eq!(up["upgradedFrom"], "burn-tracker@v4");
+    assert_eq!(up["template"], "burn-tracker@v5");
+    assert_eq!(up["databases"], before["databases"]);
+    assert_eq!(up["pages"][0]["id"], before["pages"][0]["id"]);
+    assert_eq!(up["widgets"][0]["id"], before["widgets"][0]["id"]);
+    let get = || f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    let page = get();
+    assert_eq!(page["widgets"][0]["htmlBundle"], hub_gauge_html());
+    assert_eq!(rows(), saved);
+
+    let again = install("burn-tracker");
+    assert_eq!(again["installed"], false);
+    assert_eq!(again["databases"], up["databases"]);
+    assert_eq!(f.w.app.store.read(|r| r.count(Table::Databases, &[])).unwrap(), 3);
+    assert_eq!(get(), page);
+    assert_eq!(rows(), saved);
+}
+
+#[test]
+fn burn_tracker_v5_changes_only_the_version_and_the_gauge() {
+    let mut expected = super::ui_templates::built_in("burn-tracker@v4").unwrap();
+    expected["version"] = json!(5);
+    expected["widgets"][0]["htmlBundle"] = json!(hub_gauge_html());
+    assert_eq!(super::ui_templates::built_in("burn-tracker@v5").unwrap(), expected);
+    assert_eq!(super::ui_templates::built_in("burn-tracker").unwrap(), expected);
+}
+
+#[test]
+fn burn_tracker_v5_keeps_a_persons_gauge_and_confirmed_values_on_v4() {
+    let f = Fixture::new("ui-template-v5-own");
+    f.agent("template_install", json!({ "template": "burn-tracker@v4", "project": "KOB" }));
+    let get = || f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    let page = get();
+    let mut mine = page["spec"].clone();
+    let bindings = mine.pointer_mut("/root/children/1/children/0/bindings").unwrap();
+    bindings["cashInBank"]["value"] = json!(4200000);
+    bindings["hardCap"].as_object_mut().unwrap().remove("unconfirmed");
+    mine.pointer_mut("/root/children/0/children/0/capTarget").unwrap().as_object_mut().unwrap().remove("unconfirmed");
+    f.agent("ui_page_update", json!({ "page": page["_id"], "expected_version": page["version"], "spec": mine }));
+    let widget = f.agent("ui_widget_get", json!({ "widget": "burn-runway-gauge" }));
+    f.agent(
+        "ui_widget_save",
+        json!({ "manifest": widget["manifest"], "html_bundle": "<p>Our gauge</p>", "expected_version": widget["version"] }),
+    );
+
+    let up = f.agent("template_install", json!({ "template": "burn-tracker@v5", "project": "KOB" }));
+    assert_eq!(up["upgradedFrom"], "burn-tracker@v4");
+    let after = get();
+    assert_eq!(after["spec"], mine);
+    assert_eq!(after["widgets"][0]["htmlBundle"], "<p>Our gauge</p>");
+}
+
 // v4 removes the invented cash and the quoted cap. Its gauge can show a zero balance.
-// The unversioned name and the hub both use v4.
 #[test]
 fn burn_tracker_v4_invents_no_cash_and_quotes_no_cap() {
     let v3 = super::ui_templates::built_in("burn-tracker@v3").unwrap();
     let v4 = super::ui_templates::built_in("burn-tracker@v4").unwrap();
-    assert_eq!(super::ui_templates::built_in("burn-tracker").unwrap(), v4);
     assert_eq!(v4["version"], 4);
     for k in ["key", "name", "databases"] {
         assert_eq!(v4[k], v3[k], "{k}");
     }
     assert_eq!(v4["widgets"][0]["manifest"], v3["widgets"][0]["manifest"]);
-    assert_eq!(v4["widgets"][0]["htmlBundle"], hub_gauge_html());
     let text = v4.to_string();
     assert!(!text.contains("4200000") && !text.contains("3,00,000"), "{text}");
     let said = "See monthly spending and renewals. You can change the starting cap.";
@@ -1927,36 +1989,40 @@ fn burn_tracker_v4_invents_no_cash_and_quotes_no_cap() {
 }
 
 #[test]
-fn burn_tracker_v4_keeps_the_old_sample_for_confirmation() {
+fn burn_tracker_v5_keeps_the_old_sample_for_confirmation() {
     for from in ["burn-tracker@v1", "burn-tracker@v2", "burn-tracker@v3"] {
-        let f = Fixture::new("ui-template-v4");
+        let f = Fixture::new("ui-template-v5");
         let before = f.agent("template_install", json!({ "template": from, "project": "KOB" }));
         assert_eq!(page_cash(&f), json!({ "kind": "value", "value": 4200000 }), "{from}");
         let up = f.agent("template_install", json!({ "template": "burn-tracker", "project": "KOB" }));
         assert_eq!(
             (&up["installed"], &up["upgradedFrom"], &up["template"]),
-            (&json!(true), &json!(from), &json!("burn-tracker@v4"))
+            (&json!(true), &json!(from), &json!("burn-tracker@v5"))
         );
         assert_eq!(up["pages"][0]["id"], before["pages"][0]["id"]);
+        assert_eq!(up["widgets"][0]["id"], before["widgets"][0]["id"]);
+        for db in before["databases"].as_array().unwrap() {
+            assert_eq!(by_ref(&up, db["ref"].as_str().unwrap())["id"], db["id"]);
+        }
         assert_eq!(
             page_cash(&f),
             json!({ "kind": "value", "valueType": "number", "value": 4200000, "unconfirmed": true }),
             "{from}"
         );
         let page = f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
-        assert_eq!(page["template"]["id"], "burn-tracker@v4");
+        assert_eq!(page["template"]["id"], "burn-tracker@v5");
         assert_eq!(page["widgets"][0]["htmlBundle"], hub_gauge_html());
         assert!(!page["spec"]["description"].as_str().unwrap().contains("3,00,000"));
-        let again = f.agent("template_install", json!({ "template": "burn-tracker@v4", "project": "KOB" }));
+        let again = f.agent("template_install", json!({ "template": "burn-tracker@v5", "project": "KOB" }));
         assert_eq!(again["installed"], json!(false));
     }
 }
 
 #[test]
-fn burn_tracker_v4_preserves_edited_pages_and_repaired_bindings() {
+fn burn_tracker_v5_preserves_edited_pages_and_repaired_bindings() {
     for from in ["burn-tracker@v1", "burn-tracker@v2", "burn-tracker@v3"] {
         for cash in [1850000, 0, 4200000] {
-            let f = Fixture::new("ui-template-v4-own");
+            let f = Fixture::new("ui-template-v5-own");
             f.agent("template_install", json!({ "template": from, "project": "KOB" }));
             let get = || f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
             let path = "/root/children/1/children/0";
@@ -1999,8 +2065,8 @@ fn burn_tracker_v4_preserves_edited_pages_and_repaired_bindings() {
 }
 
 #[test]
-fn burn_tracker_v4_refuses_an_ambiguous_gauge_without_changing_the_page() {
-    let f = Fixture::new("ui-template-v4-ambiguous");
+fn burn_tracker_v5_refuses_an_ambiguous_gauge_without_changing_the_page() {
+    let f = Fixture::new("ui-template-v5-ambiguous");
     f.agent("template_install", json!({ "template": "burn-tracker@v3", "project": "KOB" }));
     let get = || f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
     let page = get();
@@ -4849,7 +4915,7 @@ fn templates_are_listed_at_their_latest_version_by_the_name_an_install_takes() {
     let burn = &listed[0];
     assert_eq!(
         (&burn["template"], &burn["key"], &burn["version"], &burn["name"], &burn["pages"], &burn["databases"]),
-        (&json!("burn-tracker@v4"), &json!("burn-tracker"), &json!(4), &json!("Burn tracker"), &json!(1), &json!(3))
+        (&json!("burn-tracker@v5"), &json!("burn-tracker"), &json!(5), &json!("Burn tracker"), &json!(1), &json!(3))
     );
     // No cap is quoted: the person sets their own.
     assert_eq!(burn["description"], "See monthly spending and renewals. You can change the starting cap.");
@@ -4861,6 +4927,6 @@ fn templates_are_listed_at_their_latest_version_by_the_name_an_install_takes() {
     );
     let installed =
         f.w.ui("templates:install", json!({ "workspaceId": f.s.ws, "projectId": f.p, "template": burn["template"] }));
-    assert_eq!(installed["template"], "burn-tracker@v4");
+    assert_eq!(installed["template"], "burn-tracker@v5");
     assert!(installed["pages"][0]["id"].is_string(), "{installed}");
 }
