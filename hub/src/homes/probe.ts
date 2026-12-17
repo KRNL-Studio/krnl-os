@@ -5,6 +5,7 @@
    server: the app makes the account once it opens). The whole test has one deadline (remote_homes.rs `probe`), and
    TLS and connection failures are told apart. Remote homes are a desktop feature: a page without the native
    side has nothing to test with. */
+import { duration } from '@/lib/dates';
 import { normalizeEndpoint } from './endpoint';
 import { nativeError, type NativeBridge } from './native';
 
@@ -23,7 +24,7 @@ const fail = (kind: ProbeFailure, message: string): ProbeResult => ({ ok: false,
 
 const MESSAGES: Partial<Record<ProbeFailure, string>> = {
   'unreachable': 'Could not reach the server. Check the address and that krnl-serve is running.',
-  'timeout': `The server did not answer within ${PROBE_TIMEOUT_MS / 1000} seconds.`,
+  'timeout': `The server did not answer within ${duration(PROBE_TIMEOUT_MS / 1000, 'second')}.`,
   'tls': "The server's TLS certificate was not accepted. Check that it is valid for this address.",
   'not-krnl': 'Something answered at this address, but not a KRNL OS server.',
   'starting': 'The server is running but not ready yet. Try again in a moment.',

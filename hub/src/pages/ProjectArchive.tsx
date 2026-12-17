@@ -4,7 +4,7 @@ import { useOptionalQuery } from '@/appPages/useOptionalQuery';
 import { Button } from '@/components/ui/button';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate } from 'react-router';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { shortAgo } from '@/lib/dates';
 import { FileText, Hash, LayoutDashboard, RotateCcw, SquareArrowOutUpRight, Trash2, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -212,7 +212,7 @@ function Section({
               key={item.target.id}
               title={item.name}
               lead={[<Icon key="i" className="size-4 text-faint-foreground" aria-hidden />]}
-              trailing={[<span key="t">{formatDistanceToNowStrict(item.when, { addSuffix: true })}</span>]}
+              trailing={[<span key="t">{shortAgo(item.when)}</span>]}
               href={item.to}
               selected={ticks.checked.has(item.target.id)}
               onSelectedChange={tickable ? (_, range) => ticks.onCheck(item.target.id, range) : undefined}

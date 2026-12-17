@@ -1,3 +1,4 @@
+import { calendarDay } from '@/lib/dates';
 import { ArrowUpRight, ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
 import {
   memo,
@@ -240,11 +241,6 @@ export function Timeline(props: ViewProps) {
   });
   // Every tick of the window, worked out once per zoom, so a scroll only picks the ones in view.
   const ticks = useMemo(() => {
-    const label = new Intl.DateTimeFormat('en-IN', {
-      ...(zoom === 'day' || zoom === 'week' ? { day: 'numeric' as const } : { year: 'numeric' as const }),
-      month: 'short',
-      timeZone: 'UTC',
-    });
     const date = new Date(`${start}T00:00:00Z`);
     if (zoom === 'week') date.setUTCDate(date.getUTCDate() - ((date.getUTCDay() + 6) % 7));
     if (zoom === 'month' || zoom === 'quarter') date.setUTCDate(1);
@@ -255,10 +251,7 @@ export function Timeline(props: ViewProps) {
       result.push({
         day,
         left: tableWidth + (dayNumber(day) - dayNumber(start)) * scale,
-        label:
-          zoom === 'quarter'
-            ? `Q${Math.ceil((date.getUTCMonth() + 1) / 3)} ${date.getUTCFullYear()}`
-            : label.format(date),
+        label: calendarDay(day, zoom === 'day' || zoom === 'week' ? 'tick' : zoom),
       });
       if (zoom === 'month' || zoom === 'quarter') date.setUTCMonth(date.getUTCMonth() + (zoom === 'quarter' ? 3 : 1));
       else date.setUTCDate(date.getUTCDate() + (zoom === 'week' ? 7 : 1));
@@ -568,7 +561,7 @@ export function Timeline(props: ViewProps) {
                   <div
                     className="db-timeline-bar"
                     style={{ left: tableWidth + left * scale, width }}
-                    title={`${label} · ${dates.start} → ${dates.end}`}
+                    title={`${label} · ${calendarDay(dates.start)} → ${calendarDay(dates.end)}`}
                   >
                     <Button
                       variant="ghost"

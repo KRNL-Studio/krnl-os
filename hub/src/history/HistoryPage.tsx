@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { usePaginatedQuery, useQuery } from 'convex/react';
 import { Link, useParams, useSearchParams } from 'react-router';
-import { format } from 'date-fns';
+import { stamp } from '@/lib/dates';
 import { Bot, ChevronDown, ChevronUp, Circle, CircleAlert, Diamond, MessageSquare, Network, Terminal, Upload } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -304,7 +304,7 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
               </>
             )}
             <span aria-hidden>·</span>
-            <span className="tabular-nums">{format(s!.startedAt, 'd MMM yyyy, HH:mm')}</span>
+            <span className="tabular-nums">{stamp(s!.startedAt)}</span>
             <span aria-hidden>·</span>
             <span className="tabular-nums">{total} messages</span>
             {s!.labelledBy && <span aria-hidden>·</span>}
@@ -392,7 +392,7 @@ function Message({ seq, who, at, target, children }: { seq: number; who: string;
     >
       <p className="flex items-baseline gap-2">
         <span className="text-sm font-medium text-foreground">{who}</span>
-        <span className="text-xs text-subtle-foreground tabular-nums">{format(at, 'd MMM, HH:mm')}</span>
+        <span className="text-xs text-subtle-foreground tabular-nums">{stamp(at)}</span>
       </p>
       <p className="mt-0.5 text-base break-words whitespace-pre-wrap text-foreground">{children}</p>
     </li>

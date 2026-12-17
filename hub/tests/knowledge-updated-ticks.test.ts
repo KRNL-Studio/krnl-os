@@ -49,7 +49,7 @@ test('a row changed after the page opened stops saying now', async () => {
   // Someone edits a page; its row comes back with the new time.
   const edited = Date.now();
   await show(START - 60 * 60_000, edited);
-  expect(shown()).toEqual(['1h', 'now']);
+  expect(shown()).toEqual(['1h', 'just now']);
   await act(async () => {
     vi.advanceTimersByTime(10 * 60_000);
   });

@@ -41,7 +41,7 @@ class RunnerCostTests(unittest.TestCase):
         extra = "    timeout-minutes: 60\n    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'\n"
         self.assertTrue(validate("krnl-ci.yml", workflow("macos-15", extra=extra)))
 
-    def test_rejects_hosted_desktop_outside_the_ci_workflows(self):
+    def test_rejects_unlisted_hosted_desktop_jobs_outside_ci(self):
         tag = "github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')"
         for filename, condition in (("krnl-release.yml", tag), ("krnl-release.yml", "github.event_name == 'workflow_dispatch'"),
                                     ("krnld-release.yml", "github.event_name == 'workflow_dispatch'"),
@@ -50,7 +50,7 @@ class RunnerCostTests(unittest.TestCase):
                 with self.subTest(filename=filename, condition=condition, label=label):
                     extra = f"    timeout-minutes: 60\n    if: {condition}\n"
                     self.assertEqual(validate(filename, workflow(label, trigger="push", extra=extra)),
-                                     ["example: hosted Mac or Windows is only for the CI workflows"])
+                                     ["example: hosted Mac or Windows is outside the allowlist"])
 
     def test_rejects_dynamic_matrix_labels(self):
         extra = "    strategy:\n      matrix:\n        include:\n          - runner: ${{ inputs.runner }}\n"
@@ -130,6 +130,31 @@ class RunnerCostTests(unittest.TestCase):
         self.assertTrue(validate("krnl-ci.yml", workflow(runner, extra=extra)))
         self.assertTrue(validate("krnl-release.yml", workflow(runner, extra="    timeout-minutes: 60\n")))
         self.assertTrue(validate("krnl-release.yml", workflow(runner, extra=f"    if: {gate}\n")))
+
+    def test_only_the_two_opted_in_windows_release_jobs_may_use_hosted_windows(self):
+        switch = "needs.ui.outputs.windows == 'true' && "
+        gate = ("!github.event.deleted && ( (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v'))"
+                " || github.event_name == 'workflow_dispatch' )")
+        for name, limit in (("windows", 120), ("open-windows", 30)):
+            with self.subTest(name=name):
+                extra = f"    needs: ui\n    timeout-minutes: {limit}\n    if: ${{{{ {switch}{gate} }}}}\n"
+                template = workflow("windows-2025", trigger="[push, workflow_dispatch, pull_request]", extra=extra)
+                self.assertTrue(validate("krnl-release.yml", template))
+                job = template.replace("example:", f"{name}:")
+                self.assertEqual(validate("krnl-release.yml", job), [])
+                for filename in ("krnld-release.yml", "krnl-ci.yml", "other.yml"):
+                    self.assertTrue(validate(filename, job))
+                for original, replacement in ((switch, ""), ("needs.ui.outputs.windows", "vars.KRNL_WINDOWS_RELEASE"),
+                                              ("refs/tags/app-v", "refs/"), ("workflow_dispatch", "pull_request"),
+                                              (f"minutes: {limit}", f"minutes: {limit + 1}")):
+                    self.assertTrue(validate("krnl-release.yml", job.replace(original, replacement)), original)
+
+    def test_windows_release_jobs_refuse_runner_substitutions(self):
+        for name in ("windows", "open-windows"):
+            for runner in (LINUX, "macos-15", "windows-2025-16core"):
+                with self.subTest(name=name, runner=runner):
+                    template = workflow(runner, trigger="workflow_dispatch").replace("example:", f"{name}:")
+                    self.assertEqual(validate("krnl-release.yml", template), [f"{name}: requires windows-2025"])
 
 
 class ForkPullRequestTests(unittest.TestCase):

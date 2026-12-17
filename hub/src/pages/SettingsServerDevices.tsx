@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { ago, shortAgo } from '@/lib/dates';
 import { Copy, Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
@@ -82,7 +82,6 @@ function useAdminFetch() {
 const said = (body: Record<string, unknown> | undefined, fallback: string) =>
   typeof body?.errorMessage === 'string' ? body.errorMessage : fallback;
 const who = (u: User) => (u.email && u.email !== u.name ? `${u.name} (${u.email})` : u.name);
-const ago = (ms: number) => formatDistanceToNowStrict(ms, { addSuffix: true });
 
 /**
  * Whether the open home is a server with invites, before any admin route is asked for. A remote home in the desktop
@@ -169,7 +168,7 @@ export function SettingsServerDevices() {
                       {d.signsIn === false && <span className="text-muted-foreground"> · no longer signs in</span>}
                     </TableCell>
                     <TableCell className="text-muted-foreground">
-                      {d.lastUsedAt ? ago(d.lastUsedAt) : 'Never'}
+                      {d.lastUsedAt ? shortAgo(d.lastUsedAt) : 'Never'}
                     </TableCell>
                     <TableCell>
                       <Button

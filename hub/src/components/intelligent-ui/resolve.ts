@@ -7,6 +7,7 @@
  * is gone, or whose type no longer fits (a number turned into text), comes back as a `BrokenBinding`
  * with the properties that could replace it, never as an exception.
  */
+import { calendarDay, relativeDay } from '@/lib/dates';
 import { localDay, resultType, type Property } from '../../../shared/databases';
 import type {
   BoardViewBlock,
@@ -269,15 +270,8 @@ export function daysBetween(from: string, to: string): number {
   return Math.round((ms(to) - ms(from)) / 86_400_000);
 }
 
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-export const dayLabel = (day: string) => {
-  const [y, m, d] = day.split('-').map(Number);
-  return `${d} ${MONTHS[m - 1]} ${y}`;
-};
-export const monthLabel = (month: string) => {
-  const [y, m] = month.split('-').map(Number);
-  return `${MONTHS[m - 1]} ${y}`;
-};
+export const dayLabel = (day: string) => calendarDay(day);
+export const monthLabel = (month: string) => calendarDay(month, 'month');
 
 /** The placeholder for a figure with nothing to count. */
 export const NO_VALUE = 'No data';
@@ -703,9 +697,6 @@ export function resolveBoard(block: BoardViewBlock, source: UiDataSource, ctx: R
 export type CalendarEntry = { id: string; title: string; day: string; dayLabel: string; relative: string; badge?: { text: string; color?: string } };
 export type CalendarBucket = { key: 'overdue' | 'today' | 'week' | 'later'; label: string; entries: CalendarEntry[] };
 export type CalendarData = { title?: string; databaseName: string; dateName: string; buckets: CalendarBucket[]; count: number };
-
-const relativeDay = (n: number) =>
-  n === 0 ? 'Today' : n === 1 ? 'Tomorrow' : n === -1 ? 'Yesterday' : n > 0 ? `In ${n} days` : `${-n} days ago`;
 
 /** Upcoming dates (renewals, deadlines) in four buckets: overdue (last 30 days), today, the next 7 days, later. */
 export function resolveCalendar(block: CalendarViewBlock, source: UiDataSource, ctx: ResolveContext): Resolved<CalendarData> {
