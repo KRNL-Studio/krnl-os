@@ -5005,6 +5005,8 @@ function wire() {
   /* A tap is one finger that lifts without moving. It is recognised here, because the
      touch branch below returns before the mouse logic runs. */
   const taps = new Map();
+  // Keep the add row clear until the drop has found its card. Capture ends on release or cancellation.
+  stage.addEventListener('lostpointercapture', () => stage.classList.remove('connecting'));
   stage.addEventListener('pointercancel', e => {
     typeDue = null;
     if (box) { box.el?.remove(); box = null; mode = null; }
@@ -5096,6 +5098,7 @@ function wire() {
       target = Atlas.sc;
       mode = 'connect';
       stage.setPointerCapture(e.pointerId);
+      stage.classList.add('connecting');
       return;
     }
 

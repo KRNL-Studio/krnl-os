@@ -24,6 +24,9 @@ async function makeBoard(app: App, rows: [string, number, string][]) {
       await expect(page.locator('[data-board-preview]')).toBeHidden();
       return canvas;
     },
+    async snapshot() {
+      return JSON.parse((await app.rpc('query', 'boards:load', { boardId })).board);
+    },
   };
 }
 
@@ -57,4 +60,34 @@ test('moving another card in a second window keeps the draft link and focus', as
   await expect(input).toHaveValue(address);
   await expect(input).toBeFocused();
   await second.close();
+});
+
+test('dragging a connector through the add row reaches the card above', async ({ page, app }, testInfo) => {
+  await page.setViewportSize({ width: 1200, height: 725 });
+  const board = await makeBoard(app, [
+    ['top', 0, 'Review launch plans'],
+    ['target', 350, 'Send the report'],
+    ['source', 415, 'Make the charts'],
+  ]);
+  const canvas = await board.open(page);
+  const source = canvas.locator('#viewport [data-c="source"]');
+  const target = canvas.locator('#viewport [data-c="target"]');
+  await source.click({ position: { x: 15, y: 15 } });
+  await expect(source.locator('.adder.up')).toBeVisible();
+  const dot = source.locator('[data-dot="n"]');
+  const { x, y, width, height } = (await target.boundingBox())!;
+  await dot.hover();
+  await page.mouse.down();
+  await page.mouse.move(x + width / 2, y + height / 2, { steps: 10 });
+  await shot(page, testInfo, 'connector-drag');
+  const highlighted = await target.evaluate((el) => el.classList.contains('linkto'));
+  await page.mouse.up();
+  expect(highlighted).toBe(true);
+  await expect(canvas.locator('#wires path.wire[data-arrow]')).toHaveCount(1);
+  await expect(source.locator('.adder.up')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect
+    .poll(async () => (await board.snapshot()).arrows)
+    .toMatchObject([{ from: { cardId: 'source' }, to: { cardId: 'target' } }]);
+  await shot(page, testInfo, 'connector-drop');
 });

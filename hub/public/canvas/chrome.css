@@ -151,6 +151,7 @@ body.dock-raised #hint { bottom: 112px; }
   gap: 2px; align-items: center; flex-wrap: wrap; max-width: 420px; padding: 4px;
 }
 .card.sel > .adder { display: flex; z-index: 6; }
+#stage.connecting .adder { visibility: hidden; }
 /* Above the card when below it would be under the bars at the foot of the window (Selbar.place). */
 .card.sel > .adder.up { top: auto; bottom: calc(100% + 8px); }
 .adder button { height: 24px; padding: 0 8px; font-size: var(--text-xs); font-weight: 400; }
