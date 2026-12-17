@@ -129,15 +129,41 @@ fn system_link(asked: &str, key: &str) -> Option<String> {
     // Only the address: a mail link's query can carry headers a mail app acts on (`attach=`), and a cell
     // never makes one. The characters are those of an email address or a phone number, so no opener, and no
     // shell an older `xdg-open` passes the link through, reads anything else in it.
-    let allowed: fn(char) -> bool = match link.scheme() {
-        "mailto" => |c| c.is_ascii_alphanumeric() || "@.+-_%,!#*/=^{}~".contains(c),
-        "tel" => |c| c.is_ascii_digit() || "+()*#.-".contains(c),
-        _ => return None,
-    };
-    let path = link.path();
-    let plain = !path.is_empty() && path.chars().all(allowed) && link.query().is_none() && link.fragment().is_none();
+    let opened = match link.scheme() {
+        "mailto" => {
+            let path = link.path();
+            let mail = |c: char| c.is_ascii_alphanumeric() || "@.+-_%,!#*/=^{}~".contains(c);
+            (!path.is_empty() && path.chars().all(mail)).then(|| link.to_string())
+        }
+        "tel" => phone(link.path()).map(|number| format!("tel:{number}")),
+        _ => None,
+    }?;
+    let plain = link.query().is_none() && link.fragment().is_none();
     // It starts with its scheme, so it is never read as one of the opener's options.
-    (plain && link.as_str().len() <= LONGEST_SYSTEM_LINK).then(|| link.into())
+    (plain && opened.len() <= LONGEST_SYSTEM_LINK).then_some(opened)
+}
+
+/// A character of a phone number, as a `tel:` link spells it.
+fn phone_char(c: char) -> bool {
+    c.is_ascii_digit() || "+()*#.-".contains(c)
+}
+
+/// The phone number in a `tel:` link's path, with any extension written as RFC 3966 has it (`;ext=12`). An
+/// extension may come as `;ext=12`, `ext.12`, `ext12` or `x12`, in any case, as a number typed into a cell
+/// often has one. Anything else after the number is refused. The `;ext=` is the only character outside a
+/// number's own that reaches the opener, and a shell would read it as setting a variable, nothing more.
+fn phone(path: &str) -> Option<String> {
+    let (number, rest) = path.split_at(path.find(|c: char| !phone_char(c)).unwrap_or(path.len()));
+    if !number.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(number.to_owned());
+    }
+    let rest = rest.to_ascii_lowercase();
+    let extension = [";ext=", "ext.", "ext", "x"].iter().find_map(|mark| rest.strip_prefix(mark))?;
+    let digits = (1..=10).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| format!("{number};ext={extension}"))
 }
 
 fn on_core(url: &str, core: &str) -> bool {
@@ -228,6 +254,12 @@ mod tests {
             ("mailto:first.last+tag@b.test", "mailto:first.last+tag@b.test"),
             ("tel:+442079460958", "tel:+442079460958"),
             ("tel:(020)7946-0958", "tel:(020)7946-0958"),
+            // A number with an extension, however a cell spells it (cellHref.ts drops the spaces).
+            ("tel:+442079460958;ext=123", "tel:+442079460958;ext=123"),
+            ("tel:+442079460958ext.123", "tel:+442079460958;ext=123"),
+            ("tel:+442079460958Ext123", "tel:+442079460958;ext=123"),
+            ("tel:+442079460958x123", "tel:+442079460958;ext=123"),
+            ("tel:020-7946-0958X9", "tel:020-7946-0958;ext=9"),
         ] {
             assert_eq!(new_window(&clicked(to, KEY), CORE, KEY), NewWindow::System(opened.into()), "{to}");
         }
@@ -262,7 +294,15 @@ mod tests {
             clicked("mailto:a|b@b.test", KEY),
             clicked("mailto:a@b.test#x", KEY),
             clicked("tel:+44 20", KEY),
-            clicked("tel:1;ext=2", KEY),
+            clicked("tel:1;ext=", KEY),
+            clicked("tel:1;ext=2;ext=3", KEY),
+            clicked("tel:1;ext=2a", KEY),
+            clicked("tel:1;ext=12345678901", KEY),
+            clicked("tel:1;phone-context=example.com", KEY),
+            clicked("tel:1;ext=2$(id)", KEY),
+            clicked("tel:1x2x3", KEY),
+            clicked("tel:x123", KEY),
+            clicked("tel:+", KEY),
             clicked("tel:1`id`", KEY),
             clicked(&format!("mailto:{}@example.com", "a".repeat(2048)), KEY),
             // Exactly the opener's address, asked once.

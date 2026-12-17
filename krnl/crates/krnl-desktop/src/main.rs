@@ -49,6 +49,7 @@ mod profile;
 mod remote_homes;
 mod save_file;
 mod startup;
+mod system_open;
 mod update;
 mod window_drag;
 mod window_theme;
@@ -234,7 +235,7 @@ impl Windows {
             // site ever runs where the launch token is.
             .on_navigation(move |url| {
                 let ok = navigation::allow_navigation(url.as_str(), &allowed, |release| {
-                    if !open_in_browser(release) {
+                    if !system_open::open_in_browser(release) {
                         tracing::warn!("could not open the desktop release in the system browser");
                     }
                 });
@@ -249,14 +250,14 @@ impl Windows {
                 match navigation::new_window(url.as_str(), &windows.origin, &navigation::click_key(&windows.token)) {
                     navigation::NewWindow::App => windows.open_later(&opener, url),
                     navigation::NewWindow::Browser(url) => {
-                        if open_in_browser(&url) {
+                        if system_open::open_in_browser(&url) {
                             tracing::info!("opened a link in the system browser");
                         } else {
                             tracing::warn!("could not open a link in the system browser");
                         }
                     }
                     navigation::NewWindow::System(link) => {
-                        if open_in_system(&link) {
+                        if system_open::open_in_system(&link) {
                             tracing::info!("opened an email or phone link in the system");
                         } else {
                             tracing::warn!("could not open an email or phone link in the system");
@@ -562,34 +563,10 @@ impl Drop for Core {
     }
 }
 
-/// Open a fixed GitHub destination in the system browser.
+/// Open a fixed GitHub destination in the system browser. Signing in waits for the answer, off the UI thread,
+/// so it can say when the browser did not open.
 fn open_github_browser(url: &str) -> bool {
-    open_in_browser(url)
-}
-
-/// Open a web address in the system browser. Only an http or https address comes here
-/// (navigation.rs), so the command never reads it as one of its options.
-fn open_in_browser(url: &str) -> bool {
-    (url.starts_with("https://") || url.starts_with("http://")) && system_opens(url)
-}
-
-/// Open an email or phone link in the system's mail or phone app. Only a `mailto:` or `tel:` link the person
-/// clicked comes here (navigation.rs), so the command never reads it as one of its options.
-fn open_in_system(link: &str) -> bool {
-    (link.starts_with("mailto:") || link.starts_with("tel:")) && system_opens(link)
-}
-
-/// Hand `url` to the system's opener. Callers check it starts with its scheme.
-fn system_opens(url: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    let command = std::process::Command::new("/usr/bin/open").arg(url).status();
-    #[cfg(target_os = "linux")]
-    let command = std::process::Command::new("xdg-open").arg(url).status();
-    #[cfg(target_os = "windows")]
-    let command = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).status();
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let command: std::io::Result<std::process::ExitStatus> = Err(std::io::ErrorKind::Unsupported.into());
-    command.is_ok_and(|status| status.success())
+    system_open::open_in_browser_and_wait(url)
 }
 
 /// Everything from the shell being ready to the windows being open.
