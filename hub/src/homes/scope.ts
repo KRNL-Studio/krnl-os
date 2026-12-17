@@ -9,6 +9,13 @@ const MARK = 'krnl.home.';
 export const homeKeyPrefix = (homeId: string) => `${MARK}${homeId}:`;
 const prefixOf = homeKeyPrefix;
 
+/** The unscoped key: for a remote home's key (`krnl.home.<id>:<rest>`), `<rest>`; otherwise `key` itself. */
+export function unscopedHomeKey(key: string): string {
+  if (!key.startsWith(MARK)) return key;
+  const end = key.indexOf(':');
+  return end > MARK.length ? key.slice(end + 1) : key;
+}
+
 /** `key` for `homeId`: unchanged for the Local home (or when no home is known), and otherwise behind a prefix
  *  naming the home, so keys that are found by their own prefix (a document's drafts) still are. */
 export function homeScopedKey(key: string, homeId: string | null | undefined): string {
@@ -35,13 +42,19 @@ export function saveHomeItem(storage: Pick<Storage, 'getItem' | 'setItem' | 'rem
 
 export function markHomeRemoved(homeId: string, storage = safeStorage()) {
   if (homeId === LOCAL_HOME_ID || !storage) throw new Error('This device cannot record the removal.');
-  storage.setItem(removedKey(homeId), '1');
-  return () => storage.removeItem(removedKey(homeId));
+  const key = removedKey(homeId);
+  // Another window may have already marked this home removed: rolling back here must not clear its marker.
+  const had = storage.getItem(key) === '1';
+  if (!had) storage.setItem(key, '1');
+  return () => {
+    if (!had) storage.removeItem(key);
+  };
 }
 
 /** Drop everything kept in `storage` for a home that was removed. */
 export function forgetHomeData(homeId: string, storage: Storage | null = safeStorage()) {
-  if (!storage || homeId === LOCAL_HOME_ID) return;
+  if (homeId === LOCAL_HOME_ID) return;
+  if (!storage) throw new Error('Could not delete local data for this home. Try again.');
   try {
     const prefix = prefixOf(homeId);
     const keys: string[] = [];
@@ -51,7 +64,7 @@ export function forgetHomeData(homeId: string, storage: Storage | null = safeSto
     }
     for (const k of keys) storage.removeItem(k);
   } catch {
-    /* storage blocked */
+    throw new Error('Could not delete local data for this home. Try again.');
   }
 }
 

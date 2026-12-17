@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -32,8 +32,22 @@ type Props = {
 export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses }: Props) {
   const homes = useHomeList(registry);
   const [editing, setEditing] = useState<{ id: string; name: string } | null>(null);
-  const [removing, setRemoving] = useState<WorkspaceHome | null>(null);
+  const [removing, setRemoving] = useState<{ home: WorkspaceHome; description: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const removingHome = removing?.home;
+
+  useEffect(() => {
+    if (!removingHome) return;
+    const prefix = homeKeyPrefix(removingHome.id);
+    const refresh = (e: StorageEvent) => {
+      if (e.key !== null && !e.key.startsWith(prefix)) return;
+      setRemoving((current) =>
+        current?.home.id === removingHome.id ? { ...current, description: removeLine(current.home) } : current,
+      );
+    };
+    window.addEventListener('storage', refresh);
+    return () => window.removeEventListener('storage', refresh);
+  }, [removingHome]);
   // The dialog stays mounted while closed, so a rename left open, or its error, would greet the next opening.
   const [shown, setShown] = useState(open);
   if (shown !== open) {
@@ -55,19 +69,32 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
     }
   };
 
-  const remove = async (home: WorkspaceHome) => {
+  const remove = async ({ home, description }: { home: WorkspaceHome; description: string }) => {
+    if (!registry.get(home.id)) throw new Error('This home is gone.');
     const undoMark = markHomeRemoved(home.id);
     try {
-      // Keep the home in the list while a failed clean-up can still be retried.
+      const latest = removeLine(home);
+      if (latest !== description) {
+        setRemoving((current) => (current?.home.id === home.id ? { ...current, description: latest } : current));
+        throw new Error('Unsaved changes for this home changed. Review the updated details and confirm again.');
+      }
+      // Keep the home in the list while any clean-up can still fail and be retried.
       await forgetStagedExports(homeKeyPrefix(home.id));
+      forgetHomeData(home.id);
       if (home.authRef) await env.vault.forget(home);
       if (registry.active().id === home.id) switchHome(registry, 'local');
       registry.remove(home.id);
     } catch (error) {
-      undoMark();
+      // Never clear the removal marker if the home is already gone.
+      if (registry.get(home.id) && !(error instanceof Error && error.message === 'This home is gone.')) {
+        try {
+          undoMark();
+        } catch {
+          /* storage blocked */
+        }
+      }
       throw error;
     }
-    forgetHomeData(home.id);
   };
 
   return (
@@ -145,7 +172,12 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
                     >
                       Rename
                     </Button>
-                    <Button type="button" size="sm" variant="ghost" onClick={() => setRemoving(home)}>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setRemoving({ home, description: removeLine(home) })}
+                    >
                       Remove
                     </Button>
                   </div>
@@ -168,8 +200,8 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
       <ConfirmDialog
         open={!!removing}
         onOpenChange={(o) => !o && setRemoving(null)}
-        title={removing ? `Remove ${removing.name}?` : 'Remove home?'}
-        description={removing ? removeLine(removing) : undefined}
+        title={removing ? `Remove ${removing.home.name}?` : 'Remove home?'}
+        description={removing?.description}
         confirmLabel="Remove"
         destructive
         onConfirm={() => (removing ? remove(removing) : undefined)}
