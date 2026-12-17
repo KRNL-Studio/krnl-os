@@ -5,6 +5,7 @@ import { useConvex, useHomeAnswering } from 'convex/react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { isChunkError } from '@/lib/chunkReload';
+import { PageLoadError } from '@/lib/lazyPages';
 import { reportClientError } from '@/lib/reportError';
 import { NotFound, notFoundLine, LostPage } from './NotFound';
 import { ChunkFailure } from './ChunkFailure';
@@ -16,6 +17,7 @@ import type { Crumb } from './PageHeader';
  * name an ArgumentValidationError. Anything else is a real failure and goes to the error panel.
  */
 export function isMissingRecord(error: unknown): boolean {
+  if (error instanceof PageLoadError) return false;
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   return /ArgumentValidationError/.test(message);
 }
@@ -122,7 +124,7 @@ class Boundary extends Component<Props, State> {
           <p className="text-sm text-muted-foreground">This {this.props.label} could not load</p>
           {code && <p className="mt-1 font-mono text-xs text-subtle-foreground">{code}</p>}
           <div className="mt-4 flex flex-wrap items-center justify-center gap-1">
-            {error instanceof SyntaxError ? (
+            {error instanceof PageLoadError || error instanceof SyntaxError ? (
               <Button variant="ghost" size="sm" onClick={() => window.location.reload()}>
                 Reload
               </Button>

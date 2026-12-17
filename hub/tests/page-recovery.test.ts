@@ -204,6 +204,19 @@ test('a static host answering during a home outage cannot reload the page', asyn
   expect(reload).toHaveBeenCalledOnce();
 });
 
+test.each(['data-closed', 'data-ending-style'])('the phone sidebar with %s no longer blocks recovery', async (attribute) => {
+  const sidebar = document.body.appendChild(document.createElement('div'));
+  sidebar.setAttribute('role', 'dialog');
+  sidebar.dataset.slot = 'sidebar';
+  sidebar.setAttribute(attribute, '');
+  try {
+    await openMine();
+    expect(reload).toHaveBeenCalledOnce();
+  } finally {
+    sidebar.remove();
+  }
+});
+
 test.each(['dialog', 'input', 'textarea', 'contenteditable'])('an open or focused %s makes reload a manual choice', async (kind) => {
   const answer = Promise.withResolvers<Response>();
   head.mockReturnValueOnce(answer.promise);

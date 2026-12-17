@@ -35,7 +35,7 @@ installChunkReload();
 watchRouteRise();
 // The signed-out landing page needs no auth client, backend or router.
 if (window.location.pathname === '/' && !hasSession()) {
-  import('./startLanding').catch(startupFailed);
+  import('./startLanding').then((m) => m.startLanding()).catch(startupFailed);
   // Start fetching the app the moment someone reaches for "Sign in", so the next page is quick.
   const warm = (e: Event) => {
     if ((e.target as Element | null)?.closest?.('a[href="/signin"]')) {

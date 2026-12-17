@@ -69,7 +69,9 @@ export function reloadForUpdate(onRefused?: () => void): (() => void) | undefine
     cancel();
     // A dialog may live outside the failed panel. Leave the choice with the person editing it.
     if (
-      document.querySelector('dialog[open], [role="dialog"], [role="alertdialog"]') ||
+      document.querySelector(
+        ':is(dialog[open], [role="dialog"], [role="alertdialog"]):not([data-closed], [data-ending-style], [hidden], [aria-hidden="true"])',
+      ) ||
       document.activeElement?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')
     ) {
       return onRefused?.();

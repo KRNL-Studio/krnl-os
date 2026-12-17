@@ -1,8 +1,27 @@
 import { lazy, type ComponentType } from 'react';
 
+export class PageLoadError extends Error {}
+
+// React keeps a failed import. Only errors after the component loads can be retried by rendering again.
+export const lazyPage: typeof lazy = (load) =>
+  lazy(async () => {
+    try {
+      const module = await load();
+      if (!module.default) throw new Error('Missing page component');
+      return module;
+    } catch (cause) {
+      const error = new PageLoadError(cause instanceof Error ? cause.message : String(cause));
+      if (cause instanceof Error) {
+        error.name = cause.name;
+        error.stack = cause.stack;
+      }
+      throw error;
+    }
+  });
+
 // Let the browser share successful imports. A failed prefetch must never become the page's result.
 function page<Props extends object>(load: () => Promise<ComponentType<Props>>) {
-  const component = lazy(() => load().then((value) => ({ default: value })));
+  const component = lazyPage(() => load().then((value) => ({ default: value })));
   return Object.assign(component, { prefetch: () => void load().catch(() => {}) });
 }
 

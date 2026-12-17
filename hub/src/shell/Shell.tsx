@@ -72,6 +72,7 @@ import { ClosingBanner } from './ClosingBanner';
 import { Avatar } from './Avatar';
 import { Logo } from './Logo';
 import { prefetchRoute } from '@/lib/prefetch';
+import { reportClientError } from '@/lib/reportError';
 import { TextureField } from '@/components/texture/TextureField';
 import { PanelBoundary } from './PanelBoundary';
 import { SkipLink } from './SkipLink';
@@ -102,8 +103,14 @@ import { routeTrail } from './routeTrail';
 // The background tools are optional. A missing file must leave the open editor in place.
 const KnowledgeWebMcp = lazy<ComponentType>(() =>
   import('@/knowledge/KnowledgeWebMcp')
-    .then((m) => ({ default: m.KnowledgeWebMcp }))
-    .catch(() => ({ default: () => null })),
+    .then((m) => {
+      if (typeof m.KnowledgeWebMcp !== 'function') throw new Error('Missing KnowledgeWebMcp export');
+      return { default: m.KnowledgeWebMcp };
+    })
+    .catch((error) => {
+      void reportClientError(error);
+      return { default: () => null };
+    }),
 );
 
 export function Shell() {

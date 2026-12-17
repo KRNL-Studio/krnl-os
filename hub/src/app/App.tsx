@@ -1,5 +1,5 @@
-import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from 'react';
-import { Shell, Inbox, ProjectPage, Settings, WorkspaceChat, MyIssues, AgentsPage, DatabasePage, BoardRoute, DocPage, AppPageRoute } from '@/lib/lazyPages';
+import { Suspense, useEffect, useState, useSyncExternalStore } from 'react';
+import { lazyPage as lazy, Shell, Inbox, ProjectPage, Settings, WorkspaceChat, MyIssues, AgentsPage, DatabasePage, BoardRoute, DocPage, AppPageRoute } from '@/lib/lazyPages';
 import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
 import { profileHint } from '@/homes/localOnly';
 import { LocalHomeOnly } from '@/homes/LocalHomeOnly';

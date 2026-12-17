@@ -1,5 +1,5 @@
-import { lazy, Suspense, useState } from 'react';
-import { DatabasePage, BoardRoute, DocPage, AppPageRoute } from '@/lib/lazyPages';
+import { Suspense, useState } from 'react';
+import { lazyPage as lazy, DatabasePage, BoardRoute, DocPage, AppPageRoute } from '@/lib/lazyPages';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, Navigate, Route, Routes, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
