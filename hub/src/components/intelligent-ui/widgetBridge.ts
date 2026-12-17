@@ -22,6 +22,7 @@
  *
  * Everything here is plain functions, so the security rules are unit-tested without a browser.
  */
+import { ConvexError } from 'convex/values';
 import { LIMITS, MUTATING_ACTIONS, matchUrlGrant, validateUiAction, type UiAction, type UiWidgetDefinitionV1, type UiWidgetManifestV1 } from './schema';
 import type { RowIdMap, WidgetReadPayload } from './resolve';
 
@@ -401,6 +402,17 @@ export type WidgetHostOptions = {
 export const NOT_READY = 'The widget is not connected yet.';
 export const BUSY = 'Another request is waiting for an answer.';
 
+/** What a widget hears when its action failed. A ConvexError's `message` is its data as JSON, so this reads the data. */
+function failureText(e: unknown): string {
+  const failed = 'The action failed.';
+  if (e instanceof ConvexError) {
+    const d = e.data as { message?: unknown } | string | undefined;
+    const said = typeof d === 'string' ? d : d?.message;
+    return typeof said === 'string' && said ? said.slice(0, 200) : failed;
+  }
+  return e instanceof Error && e.message ? e.message.slice(0, 200) : failed;
+}
+
 /**
  * The host's handler for port messages. One action waits for an answer at a time; another asked
  * meanwhile is refused, so a widget cannot stack dialogs. After `close` (unmount, a new definition, the
@@ -470,7 +482,7 @@ export function createWidgetHost(o: WidgetHostOptions) {
       await o.execute(now.action);
       reply(message.requestId, true);
     } catch (e) {
-      reply(message.requestId, false, e instanceof Error ? e.message.slice(0, 200) : 'The action failed.');
+      reply(message.requestId, false, failureText(e));
     } finally {
       busy = false;
     }

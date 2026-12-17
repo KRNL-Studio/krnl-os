@@ -4,16 +4,23 @@
 // archived things, with what it holds, so it never points at an empty archive; a project's page links back.
 import { act, createElement as h, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { MemoryRouter } from 'react-router';
+import { MemoryRouter, Route, Routes } from 'react-router';
 import { getFunctionName, type FunctionReference } from 'convex/server';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 
 /** What each project holds archived: pages (one with a child archived with it), boards and channels. */
 const held = vi.hoisted(() => ({
-  docs: {} as Record<string, { _id: string; parentId?: string }[]>,
-  boards: {} as Record<string, { _id: string }[]>,
-  channels: [] as { _id: string; name: string; projectId?: string }[],
+  docs: {} as Record<string, { _id: string; parentId?: string; title?: string; updatedAt?: number; createdBy?: string }[]>,
+  docById: {} as Record<string, { _id: string; workspaceId: string; projectId?: string; title: string; archived: boolean; updatedAt: number; createdBy: string }>,
+  boards: {} as Record<string, { _id: string; name?: string; updatedAt?: number; createdBy?: string; canEdit?: boolean }[]>,
+  channels: [] as { _id: string; name: string; projectId?: string; archivedAt?: number }[],
+  projectItems: null as null | Record<string, {
+    docs: { _id: string; title: string; updatedAt: number; createdBy: string }[];
+    channels: { _id: string; name: string; projectId: string; archivedAt: number }[];
+    canEdit: boolean;
+    hasBoards: boolean;
+  }>,
 }));
 /** Pages are asked once through the client, as the page does; boards and channels are watched. `counts` is the
  *  core's answer to archive:projectCounts; without it the backend is the legacy one, which has no such function. */
@@ -35,15 +42,26 @@ const client = vi.hoisted(() => ({
     return { docs: held.docs[args.projectId] ?? [], canEdit: true };
   },
 }));
-vi.mock('../src/appPages/useOptionalQuery', () => ({ useOptionalQuery: () => ({ status: 'missing' }) }));
+vi.mock('../src/appPages/useOptionalQuery', () => ({
+  useOptionalQuery: (_ref: unknown, args: { projectId?: string }) =>
+    held.projectItems && args.projectId && args.projectId in held.projectItems
+      ? { status: 'ok', value: held.projectItems[args.projectId] }
+      : { status: 'missing' },
+}));
 vi.mock('../src/backend/react', () => ({
   useConvex: () => client,
   useMutation: () => vi.fn(),
   useAction: () => vi.fn(),
-  useQuery: (ref: FunctionReference<'query'>, args: { projectId?: string } | 'skip') => {
+  useQuery: (ref: FunctionReference<'query'>, args: { projectId?: string; docId?: string } | 'skip') => {
     if (args === 'skip') return undefined;
     const name = getFunctionName(ref);
     if (name === 'docs:list') return { docs: held.docs[args.projectId ?? ''] ?? [], canEdit: true };
+    if (name === 'docs:get') {
+      const doc = args.docId ? held.docById[args.docId] : undefined;
+      return doc ? { doc, canEdit: true, canComment: true } : null;
+    }
+    if (name === 'members:list') return [];
+    if (name === 'agents:archivedNames') return [];
     if (name === 'boards:archived') return held.boards[args.projectId ?? ''] ?? [];
     if (name === 'channels:archived') return held.channels;
     return undefined;
@@ -53,6 +71,8 @@ vi.mock('../src/backend/react', () => ({
 const { SettingsArchive } = await import('../src/pages/SettingsArchive');
 const { forgetMissing } = await import('../src/appPages/missing');
 const { ProjectArchive } = await import('../src/pages/ProjectArchive');
+const { ProjectPage } = await import('../src/pages/Project');
+const { DocPage } = await import('../src/docs/DocPage');
 
 const FULL = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
 const project = (id: string, name: string, extra: object = {}) => ({
@@ -77,8 +97,10 @@ let host: HTMLDivElement;
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   held.docs = {};
+  held.docById = {};
   held.boards = {};
   held.channels = [];
+  held.projectItems = null;
   client.asked = [];
   client.counted = 0;
   client.failed = false;
@@ -161,17 +183,111 @@ describe('Settings, Archive', () => {
     expect(section?.className).not.toContain(':hidden');
   });
 
-  test('a timeout offers retry without starting legacy reads, including projects beyond the sidebar', async () => {
+  test('a timeout offers retry without starting legacy reads, and opens a page in project 501 beyond the sidebar', async () => {
+    const docId = '0123456789abcdefghjkmnpqrstvwxyz';
+    held.docById[docId] = {
+      _id: docId,
+      workspaceId: 'w1',
+      projectId: 'p501',
+      title: 'Last page',
+      archived: true,
+      updatedAt: 1,
+      createdBy: 'm1',
+    };
+    held.projectItems = {
+      p501: {
+        docs: [{ _id: docId, title: 'Last page', updatedAt: 1, createdBy: 'm1' }],
+        channels: [],
+        canEdit: true,
+        hasBoards: false,
+      },
+    };
     client.failed = true;
-    await show(workspace([project('p1', 'Launch')]), h(SettingsArchive));
+    await act(() =>
+      root.render(
+        h(
+          WorkspaceContext,
+          { value: workspace([project('p1', 'Launch')]) },
+          h(
+            MemoryRouter,
+            { initialEntries: ['/w/w1/settings/archive'] },
+            h(
+              Routes,
+              null,
+              h(Route, { path: '/w/:workspaceId/settings/archive', element: h(SettingsArchive) }),
+              h(Route, { path: '/w/:workspaceId/docs/:docId', element: h(DocPage) }),
+              h(Route, { path: '/w/:workspaceId/p/:projectId/*', element: h(ProjectPage) }),
+            ),
+          ),
+        ),
+      ),
+    );
+    await act(async () => {});
     expect(host.textContent).toContain('The request timed out.');
     expect(client.asked).toEqual([]);
+
     client.failed = false;
     client.counts = [{ projectId: 'p501', name: 'Finance', pages: 200, boards: 1, channels: 0, cap: 200 }];
     await act(async () => host.querySelector<HTMLButtonElement>('[role=alert] button')!.click());
+    await act(async () => {});
     expect(client.counted).toBe(2);
     expect(host.textContent).toContain('200+ pages · 1 board');
-    expect(links(host)).toContainEqual(['Finance', '/w/w1/settings/archive?project=p501']);
+    const finance = [...host.querySelectorAll('a')].find((a) => a.textContent === 'Finance');
+    expect(finance?.getAttribute('href')).toBe('/w/w1/settings/archive?project=p501');
+
+    // Follow Finance to its archive, then open Last page: it must open instead of hitting ProjectNotFound.
+    await act(async () => finance!.click());
+    await act(async () => {});
+    const pageLink = [...host.querySelectorAll('a')].find((a) => a.textContent === 'Last page');
+    expect(pageLink).toBeTruthy();
+    await act(async () => pageLink!.click());
+    await act(async () => {});
+    expect(host.textContent).toContain('Last page');
+    expect(host.textContent).toContain('This page is archived');
+    expect(host.textContent).not.toContain('This project does not exist');
+  });
+
+  test('capped archive lists show 200+ in workspace channels, fallback project rows and project sections', async () => {
+    held.channels = Array.from({ length: 200 }, (_, i) => ({
+      _id: `c${i}`,
+      name: `chan-${i}`,
+      archivedAt: i + 1,
+    }));
+    held.boards.p1 = Array.from({ length: 200 }, (_, i) => ({
+      _id: `b${i}`,
+      name: `Board ${i}`,
+      updatedAt: i + 1,
+      createdBy: 'm1',
+      canEdit: true,
+    }));
+    await show(workspace([project('p1', 'Launch')]), h(SettingsArchive));
+    const channelsHeading = host.querySelector('section[aria-label="Channels"]')?.textContent ?? '';
+    expect(channelsHeading).toContain('200+');
+    const inProjects = host.querySelector('[data-slot="archive-elsewhere"]')?.textContent ?? '';
+    expect(inProjects).toContain('200+ boards');
+
+    held.projectItems = {
+      p1: {
+        docs: Array.from({ length: 200 }, (_, i) => ({
+          _id: `d${i}`,
+          title: `Doc ${i}`,
+          updatedAt: i + 1,
+          createdBy: 'm1',
+        })),
+        channels: Array.from({ length: 200 }, (_, i) => ({
+          _id: `pc${i}`,
+          name: `pchan-${i}`,
+          projectId: 'p1',
+          archivedAt: i + 1,
+        })),
+        canEdit: true,
+        hasBoards: true,
+      },
+    };
+    await show(workspace([project('p1', 'Launch')]), h(ProjectArchive, { projectId: 'p1' as never }));
+    expect(host.querySelector('section[aria-label="Pages"]')?.textContent).toContain('200+');
+    expect(host.querySelector('section[aria-label="Boards"]')?.textContent).toContain('200+');
+    expect(host.querySelector('section[aria-label="Channels"]')?.textContent).toContain('200+');
   });
 
   test('a failed legacy read is never called an empty archive', async () => {

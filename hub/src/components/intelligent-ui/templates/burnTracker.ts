@@ -176,15 +176,45 @@ const GAUGE_HTML = String.raw`<style>
         : 'Spend is within the hard cap.';
     $('q-go').disabled = !(r.expenses && col(r.expenses, 'title') && amountId && dateId);
   }
+  function canonicalDecimal(s) {
+    var neg = s.charAt(0) === '-';
+    var body = neg ? s.slice(1) : s;
+    var parts = body.toLowerCase().split('e');
+    var exp = parts[1] ? Number(parts[1]) : 0;
+    var num = parts[0].split('.');
+    var whole = num[0];
+    var frac = num[1] || '';
+    var digits = whole + frac;
+    var point = whole.length + exp;
+    if (point <= 0) {
+      while (point < 0) { digits = '0' + digits; point++; }
+    } else if (point > digits.length) {
+      while (digits.length < point) digits += '0';
+    }
+    var intPart = digits.slice(0, point).replace(/^0+/, '') || '0';
+    var fracPart = digits.slice(point).replace(/0+$/, '');
+    if (intPart === '0' && !fracPart) return '0';
+    return (neg ? '-' : '') + intPart + (fracPart ? '.' + fracPart : '');
+  }
+  function parseAmount(text) {
+    var t = text.trim();
+    if (!/^(?:\d+|\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?: \d{3})+)(?:\.\d+)?$/.test(t)) return null;
+    var raw = t.replace(/[ ,]/g, '');
+    var n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0 || n > Number.MAX_SAFE_INTEGER) return null;
+    return canonicalDecimal(raw) === canonicalDecimal(String(n)) ? n : null;
+  }
   $('q-go').addEventListener('click', function () {
     var r = latest;
     var item = $('q-item').value.trim();
-    var amount = Number($('q-amount').value.replace(/[^0-9.]/g, ''));
-    if (!r || !item || !(amount > 0)) { $('q-msg').textContent = 'Add an item and an amount.'; return; }
+    var rawAmount = $('q-amount').value.trim();
+    var amount = parseAmount(rawAmount);
+    if (!r || !item || !rawAmount) { $('q-msg').textContent = 'Add an item and an amount.'; return; }
+    if (amount === null) { $('q-msg').textContent = 'Enter a positive amount such as 1250, 1,250 or 12.50.'; return; }
     var values = {};
     values[col(r.expenses, 'title')] = item;
     values[col(r.expenses, 'number')] = amount;
-    values[col(r.expenses, 'date')] = today();
+    values[col(r.expenses, 'date')] = { start: today() };
     $('q-go').disabled = true;
     $('q-msg').textContent = 'Waiting for you to confirm';
     window.krnlWidget.requestAction({ type: 'db_row_create', databaseId: r.expenses.database.id, values: values }).then(function (res) {
