@@ -3,8 +3,8 @@ import { afterAll, afterEach, expect, test, vi } from 'vitest';
 import { api } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
-import { runDueJobs } from '../server/engine/runtime';
-import { OPEN_LIMIT, STALE_AFTER_MS } from '../shared/inbox';
+import { insertDocuments, runDueJobs } from '../server/engine/runtime';
+import { BULK_LIMIT, OPEN_LIMIT, STALE_AFTER_MS } from '../shared/inbox';
 
 const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', {
   max: 2,
@@ -455,21 +455,21 @@ test('Mark done on one group touches that group alone, and undo brings back what
 
 test('undo works through more than one page of restored items, and is refused once the items have been done a while', async () => {
   const w = await world();
-  await addInbox(w.t, { ws: w.ws, recipientId: w.me, count: 250 });
-  const ids = idsOf(await list(w.owner, w.ws));
-  expect(ids).toHaveLength(250);
-  const stamps = [await w.owner.mutation(api.inbox.markManyDone, { workspaceId: w.ws, ids: ids.slice(0, 200) })];
-  stamps.push(await w.owner.mutation(api.inbox.markManyDone, { workspaceId: w.ws, ids: ids.slice(200) }));
+  // Two separate clicks usually get different stamps. Seed one stamp that needs two pages to undo.
+  const stamp = Date.UTC(2026, 0, 1);
+  vi.useFakeTimers({ toFake: ['Date'], now: stamp });
+  const batch = { workspaceId: w.ws, recipientId: w.me, kind: 'mention', doneAt: stamp, readAt: stamp };
+  await w.t.run(() => insertDocuments('notifications', Array.from({ length: BULK_LIMIT + 1 }, (_, i) => ({
+    ...batch, title: `Item ${i}`,
+  }))));
   expect(await openCount(w.t, w.me)).toBe(0);
-  for (const at of new Set(stamps)) {
-    let more = true;
-    for (let rounds = 0; more && rounds < 10; rounds++)
-      more = await w.owner.mutation(api.inbox.restoreDone, { workspaceId: w.ws, at });
-    expect(more).toBe(false);
-  }
-  expect(await openCount(w.t, w.me)).toBe(250);
+  const restore = () => w.owner.mutation(api.inbox.restoreDone, { workspaceId: w.ws, at: stamp });
+  expect(await restore()).toBe(true);
+  expect(await openCount(w.t, w.me)).toBe(BULK_LIMIT);
+  expect(await restore()).toBe(false);
+  expect(await openCount(w.t, w.me)).toBe(BULK_LIMIT + 1);
 
-  const at = Date.now() - HOUR;
+  const at = stamp - HOUR;
   await w.t.run((ctx) =>
     ctx.db.insert('notifications', {
       recipientId: w.me,

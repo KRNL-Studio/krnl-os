@@ -346,7 +346,7 @@ test('an option removed after loading the form is retained with current choices 
   expect(await count()).toBe(1);
 });
 test('persistent per-IP and per-form limits refuse excess submissions visibly and keep the answers', async () => {
-  const { t, publish, post, count } = await fixture();
+  const { t, formId, publish, post, count } = await fixture();
   const token = await publish();
   vi.spyOn(Date, 'now').mockReturnValue(Date.now());
   for (let i = 0; i < 10; i++)
@@ -357,8 +357,10 @@ test('persistent per-IP and per-form limits refuse excess submissions visibly an
   expect(html).toContain('Too many submissions');
   expect(html).toContain('value="Lead 10"');
   expect(await count()).toBe(10);
-  for (let i = 0; i < 89; i++)
-    expect(await t.withClient(`198.18.0.${i}`).mutation(internal.databaseForms.attempt, { token })).toBe('ok');
+  // All eleven attempts count against the form. Leave one for a new address.
+  const spent = await t.run((ctx) => formLimiter.limit(ctx, 'formTotal', { key: formId, count: 88 }));
+  expect(spent.ok).toBe(true);
+  expect(await t.withClient('198.18.0.1').mutation(internal.databaseForms.attempt, { token })).toBe('ok');
   expect(await t.withClient('198.18.1.1').mutation(internal.databaseForms.attempt, { token })).toBe('limited');
 });
 test('a form disabled while a submission is in flight saves nothing and says so', async () => {

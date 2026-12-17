@@ -50,7 +50,7 @@ const pinDate = (at: number) => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(at);
 };
-const thisMinute = () => Math.floor(Date.now() / MINUTE) * MINUTE;
+const start = Date.UTC(2026, 0, 1);
 
 const saved = async () => {
   await Promise.allSettled(later.splice(0));
@@ -97,7 +97,7 @@ test('a malformed or oversized report is refused and nothing is kept', async () 
 });
 
 test('reports are limited per caller, and one caller cannot use up another’s', async () => {
-  pinDate(thisMinute() + MINUTE / 2);
+  pinDate(start + MINUTE / 2);
   for (let i = 0; i < 10; i++) expect((await post({ message: `Boom ${'x'.repeat(i)}`, route: '/' })).status).toBe(204);
   const refused = await post({ message: 'Boom again', route: '/' });
   expect(refused.status).toBe(429);
@@ -107,7 +107,7 @@ test('reports are limited per caller, and one caller cannot use up another’s',
 });
 
 test('the limit is per minute of the clock: a new minute gives a new allowance', async () => {
-  const next = thisMinute() + MINUTE;
+  const next = start + MINUTE;
   pinDate(next - 1);
   for (let i = 0; i < CLIENT_ERRORS_PER_MINUTE; i++)
     expect((await post({ message: `Late ${'x'.repeat(i)}`, route: '/' })).status).toBe(204);
