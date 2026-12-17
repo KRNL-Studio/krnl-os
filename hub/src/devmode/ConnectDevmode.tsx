@@ -4,6 +4,7 @@ import { useLocation, useNavigate } from 'react-router';
 import { Clock, EyeOff, Lock } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
+import { PROBE_TIMEOUT_MS } from '@/backend/client';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -102,7 +103,15 @@ function ApproveInApp({ request, search }: { request: DevmodeRequest; search: st
     if (!frame || asked.current === starts) return;
     asked.current = starts;
     void startHandoff(request).then(async (started) => {
-      if (started === 'no-window') return setStep((await fetchHandoffMode()) === 'app' ? 'no-app' : 'sign-in');
+      if (started === 'no-window') {
+        const stop = new AbortController();
+        const timer = setTimeout(() => stop.abort(), PROBE_TIMEOUT_MS);
+        try {
+          return setStep((await fetchHandoffMode(stop.signal)) === 'app' ? 'no-app' : 'sign-in');
+        } finally {
+          clearTimeout(timer);
+        }
+      }
       if ('refused' in started) {
         setRefused(started);
         return setStep('refused');
