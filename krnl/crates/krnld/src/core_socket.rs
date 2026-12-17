@@ -126,6 +126,7 @@ mod tests {
         // Nor may its group write to it, even this account's own group: on macOS every account is in it.
         let shared = dir.join("shared");
         std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
         let in_shared = shared.join("core.sock");
         let _third = tokio::net::UnixListener::bind(&in_shared).unwrap();
         std::fs::set_permissions(&in_shared, std::fs::Permissions::from_mode(0o600)).unwrap();
