@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useParams } from 'react-router';
 import { Check, CircleHelp, Copy, ExternalLink, Globe, Pencil, Plus, Trash2 } from 'lucide-react';
@@ -33,7 +33,21 @@ import { isMac } from '@/lib/keys';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { policy, policyText } from './install';
 import { devmodeShortcut, onThisComputer, openWithDevmode } from './open';
+import { fetchHandoffMode, NO_APP_BEFORE, type HandoffMode } from './handoffMode';
 import { confirmAction } from '@/lib/confirm';
+
+/** How Connect is approved on this KRNL OS, once its config has said (undefined until then). */
+function useHandoffMode(): HandoffMode | undefined {
+  const [mode, setMode] = useState<HandoffMode>();
+  useEffect(() => {
+    const stop = new AbortController();
+    void fetchHandoffMode(stop.signal).then((m) => {
+      if (!stop.signal.aborted) setMode(m);
+    });
+    return () => stop.abort();
+  }, []);
+  return mode;
+}
 
 type Site = {
   _id: Id<'sites'>;
@@ -56,6 +70,8 @@ export function DevmodePage() {
   const w = useWorkspace();
   const mobile = useIsMobile();
   const local = useLocality() === 'local';
+  // Whether Connect on a site can be approved here at all: not from a browser on a core with no window (F22).
+  const handoff = useHandoffMode();
   const data = useQuery(api.devmode.sites, { projectId: project._id });
   const signing = useQuery(api.devmode.signing, {});
   const [editing, setEditing] = useState<Site | 'new' | null>(null);
@@ -106,6 +122,7 @@ export function DevmodePage() {
                       in to this KRNL OS: it waits for your answer and then connects.
                     </p>
                   )}
+                  {!local && handoff === 'app' && <p data-slot="devmode-no-app">{NO_APP_BEFORE}</p>}
                 </div>
               )}
               {signing === false && (
