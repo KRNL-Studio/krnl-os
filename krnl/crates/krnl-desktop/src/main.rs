@@ -1179,8 +1179,8 @@ mod tests {
         if kept_out("a_database_the_account_cant_read_says_so", std::fs::File::open(&db)) {
             let n = refused(&db, 6);
             assert_eq!(n.title, "KRNL OS isn't allowed to open a file it needs");
-            let real = krnl_keys::real_path(&db).unwrap();
-            assert!(n.message.contains(&format!("change {}, or the folder it is in", real.display())), "{}", n.message);
+            // The path the app was given, not its real one: on a Mac the temporary folder is behind a link.
+            assert!(n.message.contains(&format!("change {}, or the folder it is in", db.display())), "{}", n.message);
         }
     }
 
