@@ -2,6 +2,7 @@
 import { v } from 'convex/values';
 import { Transform } from '@tiptap/pm/transform';
 import { internal } from './_generated/api';
+import { markdownLength } from '../shared/markdownLength';
 import { internalAction } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import { documentCaller, documentResultValidator, type DocumentResult } from './prosemirror';
@@ -17,7 +18,7 @@ export const prepareDocument = internalAction({
   handler: async (_ctx, a): Promise<{ content: string; markdown: string; blocks: unknown[] }> => {
     if ((a.blocks === undefined) === (a.markdown === undefined))
       fail('bad_request', 'Provide exactly one of markdown or blocks');
-    if (a.markdown !== undefined && a.markdown.length > 900_000) fail('bad_request', 'Document is too large');
+    if (a.markdown !== undefined && markdownLength(a.markdown) > 900_000) fail('bad_request', 'Document is too large');
     const doc = blocksNode(a.blocks ?? markdownToBlocks(a.markdown!));
     return { content: JSON.stringify(doc.toJSON()), markdown: documentMarkdown(doc), blocks: documentBlocks(doc) };
   },
