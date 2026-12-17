@@ -6,7 +6,14 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Empty } from '@/components/ui/empty';
 import { Input } from '@/components/ui/input';
 import { KbdKeys } from '@/components/ui/kbd';
@@ -88,29 +95,9 @@ export function DevmodePage() {
             late && <ListSkeleton density="default" rows={3} columns={['16px']} />
           ) : (
             <>
-              {onThisComputer(window.location.origin) && (
-                <div role="note" className="mb-6 grid gap-1 text-xs leading-5 text-subtle-foreground">
-                  <p>
-                    This KRNL OS runs on this computer, at {window.location.host}. The snippet and the Test panel work
-                    only for apps that run on this computer too, such as one at http://localhost:5173, opened in a
-                    browser here. Nobody else can reach them.
-                  </p>
-                  <p>
-                    For the Test panel, give the app's dev mode handler this issuer:{' '}
-                    <code className="font-mono">{window.location.origin}</code>. It checks each pass against that
-                    address, so the app's server must run here as well.
-                  </p>
-                  {local && (
-                    <p>
-                      Connect on a site asks you to approve it here, in the KRNL OS window. Your browser is never signed
-                      in to this KRNL OS: it waits for your answer and then connects.
-                    </p>
-                  )}
-                </div>
-              )}
               {signing === false && (
                 <p role="status" className="mb-6 text-xs text-subtle-foreground">
-                  Signing is not configured, so the Test panel cannot sign anyone in. Pins still work.
+                  Signing is not configured, so the Test panel cannot sign anyone in. Dev mode pins still work.
                 </p>
               )}
               {data.sites.map((site) => (
@@ -122,6 +109,7 @@ export function DevmodePage() {
                   onEdit={() => setEditing(site)}
                 />
               ))}
+              {onThisComputer(window.location.origin) && <HereOnly local={local} />}
               <PolicySection />
             </>
           )}
@@ -139,6 +127,21 @@ export function DevmodePage() {
         </Dialog>
       )}
     </>
+  );
+}
+
+/**
+ * On a KRNL OS that runs on this computer, what that limits, after the sites so the page leads with its list (spec
+ * principle 7). Shown as text rather than a Hint: the issuer is something to copy, and a phone has no hover.
+ */
+function HereOnly({ local }: { local: boolean }) {
+  return (
+    <p role="note" className="mb-6 text-xs leading-5 text-subtle-foreground">
+      The snippet and the Test panel work only for apps that run on {isMac ? 'this Mac' : 'this computer'} too, such as
+      one at http://localhost:5173. Set their dev mode handler's issuer to{' '}
+      <code className="font-mono">{window.location.origin}</code>.
+      {local && ' Connect on a site asks you to approve it here, in the KRNL OS window.'}
+    </p>
   );
 }
 
@@ -169,8 +172,17 @@ function PolicySection() {
       {/* One muted line (spec 6.1); why each directive is there lives in the Hint. */}
       <p className="mt-2 flex items-center gap-1 text-xs text-subtle-foreground">
         Only if the app sets one: every page needs script-src, the rest apply while dev mode is open.
-        <Hint label={policy(os).map((p) => `${p.directive}: ${p.why}`).join('. ')}>
-          <Button variant="ghost" size="icon-xs" aria-label="Why each directive" className="text-faint-foreground max-md:hidden">
+        <Hint
+          label={policy(os)
+            .map((p) => `${p.directive}: ${p.why}`)
+            .join('. ')}
+        >
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            aria-label="Why each directive"
+            className="text-faint-foreground max-md:hidden"
+          >
             <CircleHelp aria-hidden />
           </Button>
         </Hint>
@@ -212,7 +224,7 @@ function SiteBlock({
     }
   };
   const goes = [
-    `Pins go to ${site.folderId ? folders.path(site.folderId) : 'the backlog'}`,
+    `Issues pinned on it go to ${site.folderId ? folders.path(site.folderId) : 'the backlog'}`,
     assignee && `assigned to ${assignee.name}`,
     site.priority && `${PRIORITIES[priorityOf(site.priority)].label.toLowerCase()} priority`,
   ]
@@ -270,8 +282,8 @@ function SiteBlock({
         {/* Plain inline text, so the line wraps as a sentence and the key cap stays in it. */}
         <p className="text-xs leading-5 text-subtle-foreground">
           Add it to the app's pages. It does nothing until someone opens dev mode: press{' '}
-          <KbdKeys keys={shortcut} mac={isMac} className="align-middle" /> on the app or add #krnl to the address.
-          {onThisComputer(window.location.origin) && ' It loads from this computer, so it works only here.'}
+          <KbdKeys keys={shortcut} mac={isMac} className="align-middle" /> on the app or add #krnl to the address. A pin
+          dropped on a page there becomes an issue here.
         </p>
       </div>
     </section>
@@ -332,6 +344,8 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
     >
       <DialogHeader>
         <DialogTitle>{site ? `Edit ${site.name}` : 'Add a site'}</DialogTitle>
+        {/* Says what a pin is before the fields below name it. */}
+        <DialogDescription>In dev mode, a pin dropped on the site becomes an issue in this project.</DialogDescription>
       </DialogHeader>
       <div className="grid gap-1.5">
         <Label htmlFor="devmode-name">Name</Label>
@@ -354,7 +368,7 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
           rows={3}
         />
         <p className="text-xs text-subtle-foreground">
-          One a line, as the browser shows them: https, or http on localhost
+          One per line, as the browser shows them: https, or http on localhost
         </p>
       </div>
       <dl className="grid grid-cols-[88px_1fr] items-center gap-y-1 text-base">

@@ -30,7 +30,8 @@ export function describe(p: Progress) {
     case 'starting':
       return 'Starting';
     case 'tables':
-      return `Table ${Math.min(p.tableIndex + 1, p.tables)} of ${p.tables}, ${p.rows.toLocaleString('en-GB')} rows so far`;
+      // A middle dot, not a comma: "of 42, 265 rows" read as 42,265.
+      return `Table ${Math.min(p.tableIndex + 1, p.tables)} of ${p.tables} · ${p.rows.toLocaleString('en-GB')} ${p.rows === 1 ? 'row' : 'rows'} so far`;
     case 'files':
       return `Files ${p.filesDone} of ${p.files}`;
     case 'building':

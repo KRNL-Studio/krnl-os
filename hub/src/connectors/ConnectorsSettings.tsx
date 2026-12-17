@@ -7,6 +7,8 @@ import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
+import { Empty } from '@/components/ui/empty';
+import { ListSkeleton } from '@/components/ui/skeleton';
 import {
   Dialog,
   DialogContent,
@@ -85,9 +87,9 @@ function RuntimeNotice({
   const { node, minimumNode, bundled, download, downloadVersion } = status.runtime;
   if (!bundled) {
     return (
-      <Card className="mb-4 p-4 text-base">
-        This build of KRNL OS does not include the connectors runtime. Install the latest release of KRNL OS to use
-        connectors.
+      <Card className="mb-4 p-4 text-base" role="status">
+        <p className="font-medium">Connectors are not available here</p>
+        <p className="mt-1 text-muted-foreground">The KRNL OS desktop release has them: install it to use connectors.</p>
       </Card>
     );
   }
@@ -381,7 +383,7 @@ function SetupDialog({
 /** Settings, Connectors: the desktop app's connectors sidecar. `state` is Settings' own `useConnectorsStatus`. */
 export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
   const w = useWorkspace();
-  const { token, status, setStatus, refresh } = state;
+  const { token, status, setStatus, refresh, failed } = state;
   const [editing, setEditing] = useState<ConnectorId | null>(null);
   const live = useRef(true);
   useEffect(() => {
@@ -394,7 +396,13 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
   }, [refresh]);
 
   if (!token || status === null) return null;
-  if (status === undefined) return <p className="text-base text-muted-foreground">Asking the connectors…</p>;
+  // Until the first answer: the rows' skeleton, or, when the ask failed, one line and a way to ask again.
+  if (status === undefined)
+    return failed ? (
+      <Empty line="The connectors did not answer" texture={false} action={{ label: 'Try again', onClick: () => void refresh() }} />
+    ) : (
+      <ListSkeleton density="two-line" rows={3} />
+    );
 
   const run = async (command: ConnectorsCommand, done?: string) => {
     try {
@@ -406,6 +414,9 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
     }
   };
   const running = status.sidecar.state === 'running';
+  // Without the runtime nothing here can run, so the rows only list what connectors do: the notice above says, once,
+  // what is missing and how to get it, rather than each row offering a Set up that cannot work.
+  const blocked = !status.runtime.bundled;
   // The core lets only an owner set a connector up; an admin can still turn one on or off.
   const owner = w.me.role === 'owner';
   const keyEnding = keyEndingText(status.workspace?.keyEndsAt);
@@ -415,7 +426,8 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
   return (
     <SettingsList>
       <p className="mb-3 text-xs text-subtle-foreground">
-        Bring spend from other services into this workspace's burn tracker. They run on this computer while KRNL OS is open, and their keys stay in its keychain.
+        Bring spend from other services into this workspace's burn tracker.
+        {!blocked && ' They run on this computer while KRNL OS is open, and their keys stay in its keychain.'}
       </p>
       <RuntimeNotice
         status={status}
@@ -430,12 +442,12 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
             : `Connectors write to the ${status.workspace.projectName} project.`}
         </p>
       )}
-      {keyEnding && (
+      {keyEnding && !blocked && (
         <p className="mb-4 text-base" role="status">
           {keyEnding}
         </p>
       )}
-      {!owner && (
+      {!owner && !blocked && (
         <p className="mb-4 text-base text-muted-foreground">Only an owner of this workspace can set up connectors.</p>
       )}
       <Card variant="list">
@@ -447,19 +459,21 @@ export function ConnectorsSettings({ state }: { state: ConnectorsState }) {
               <div className="min-w-0 flex-1 basis-64">
                 <div className="flex items-center gap-2">
                   <span className="text-base font-medium">{name}</span>
-                  <StatusBadge c={c} running={running} />
+                  {!blocked && <StatusBadge c={c} running={running} />}
                 </div>
-                <p className="mt-0.5 text-sm text-muted-foreground">{c.available ? NAMES[c.id]?.what : c.note}</p>
+                <p className="mt-0.5 text-sm text-muted-foreground">
+                  {c.available || blocked ? NAMES[c.id]?.what : c.note}
+                </p>
                 {c.configured && c.enabled && running && c.loaded !== false && (
                   <p className="mt-0.5 text-sm text-muted-foreground">{lastSync(c)}</p>
                 )}
-                {c.configured && problem && (
+                {c.configured && problem && !blocked && (
                   <p className="mt-0.5 text-sm text-destructive" role="status">
                     {problem}
                   </p>
                 )}
               </div>
-              {c.available && (
+              {c.available && !blocked && (
                 <div className="flex shrink-0 items-center gap-2">
                   {c.configured && (
                     <Switch

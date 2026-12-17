@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
 import { getFunctionName } from 'convex/server';
 import { ConvexError } from 'convex/values';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { forgetMissing } from '../missing';
 import { ShellActions, WorkspaceContext, type WorkspaceData } from '@/shell/workspace';
 import type { Perms } from '@/shell/access';
 
@@ -82,6 +83,8 @@ function Where() {
   return null;
 }
 beforeEach(() => {
+  // Each test is a backend of its own: what an earlier one lacked says nothing here.
+  forgetMissing();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   answers.clear();
   mutations.clear();
@@ -133,6 +136,8 @@ describe('making an App Page from the UI', () => {
     await render(workspace(EDIT), menu);
     expect(items()).not.toContain('New app page');
 
+    // Another backend, one with App Pages: what the first lacked is forgotten when the backend may have changed.
+    forgetMissing();
     answer('templates:list', { workspaceId: WS }, { value: [burn] });
     await render(workspace(EDIT), menu);
     expect(items()).toContain('New app page');
@@ -161,6 +166,18 @@ describe('making an App Page from the UI', () => {
     expect(offered.length).toBeGreaterThan(0);
     await act(async () => offered[0].click());
     expect(newAppPage).toHaveBeenCalledWith({ projectId: 'project1' });
+  });
+
+  test('on a backend without App Pages the Apps address says so plainly, with nothing to make', async () => {
+    const tab = (
+      <Routes>
+        <Route path="/w/:workspaceId/p/:projectId/apps" element={<AppPagesPage />} />
+      </Routes>
+    );
+    await render(workspace(EDIT), tab, '/w/w1/p/project1/apps');
+    expect(document.body.textContent).toContain('App pages are not available in this workspace yet');
+    expect(document.body.textContent).not.toMatch(/KRNL OS core|this copy/);
+    expect(button('New app page')).toBeUndefined();
   });
 
   test('a search hit for an App Page opens its route', () => {
