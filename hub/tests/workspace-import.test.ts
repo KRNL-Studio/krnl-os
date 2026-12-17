@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 const sent: { path: string; init?: RequestInit }[] = [];
-let answer: () => Response = () => new Response('{}');
+let answer: () => Response | Promise<Response> = () => new Response('{}');
 let client: unknown = null;
 let homeId = 'local';
 
@@ -82,6 +82,13 @@ describe('importWorkspaceExport', () => {
       answer = make;
       await expect(importWorkspaceExport(zip(), token)).rejects.toThrow(NO_REPORT);
     }
+  });
+
+  test('a lost reply without progress warns to check workspaces before trying again', async () => {
+    answer = () => Promise.reject(new TypeError('Failed to fetch'));
+    await expect(importWorkspaceExport(zip(), token)).rejects.toThrow(NO_ANSWER);
+    expect(NO_ANSWER).toContain('Check your workspaces before trying again.');
+    expect(NO_ANSWER).not.toContain('could not reach the server');
   });
 
   test('signed out, nothing is sent', async () => {
@@ -219,6 +226,7 @@ describe('importWorkspaceExport with progress', () => {
     xhr = await opened();
     xhr.onerror!();
     await expect(lost).rejects.toThrow(NO_ANSWER);
+    await expect(lost).rejects.toThrow('Check your workspaces before trying again.');
   });
 });
 
