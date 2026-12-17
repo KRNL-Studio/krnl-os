@@ -14,6 +14,10 @@
 //! `POST <home>/api/pair`, as `atlas-runner.mjs --pair` does: it says which of Claude Code and Codex
 //! are here and signed in, and the home makes their agents. A key travels in that answer, so a home
 //! is reached over https, or over http only at this computer's own address.
+//!
+//! The KRNL OS app pairs krnld with its own core with `--core-socket`: that home is then reached only
+//! through the core's socket, never over TCP (`crate::core_socket`), and `pin_core` gives a pairing an
+//! older app made its socket.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -82,6 +86,8 @@ pub struct Home {
     pub device: String,
     pub workspace: Option<String>,
     pub config: PathBuf,
+    /// The app's core's socket, when this home is reached through it.
+    pub core_socket: Option<PathBuf>,
 }
 
 /// The homes paired here, by file name. A file that is not a usable config is left out.
@@ -101,7 +107,7 @@ pub fn list(state: &Path) -> Vec<Home> {
         .filter_map(|config| {
             let cfg = load_config(&config).ok()?;
             let workspace = read(&config).get("workspace").and_then(Value::as_str).map(String::from);
-            Some(Home { url: cfg.url, device: cfg.device, workspace, config })
+            Some(Home { url: cfg.url, device: cfg.device, workspace, config, core_socket: cfg.core_socket })
         })
         .collect()
 }
@@ -170,6 +176,34 @@ pub fn rehome(state: &Path, from: &str, to: &str) -> anyhow::Result<PathBuf> {
     Ok(new_file)
 }
 
+/// Makes the home at `url`, the KRNL OS app on this computer, reached only through its core's socket
+/// at `socket` from now on: a pairing an older app made, or one whose socket moved with the app's data.
+/// The path comes from the app, never from whatever answers at the home's address, and the socket is
+/// checked before each use, so this trusts no one new. A runner already running for it reads the change
+/// when it starts again.
+pub fn pin_core(state: &Path, url: &str, socket: &Path) -> anyhow::Result<PathBuf> {
+    let u = home_url(url)?;
+    if !crate::core_socket::may_have_socket(u.as_str()) {
+        bail!("{url} is not the KRNL OS app on this computer: only its http://127.0.0.1 address has a socket");
+    }
+    if !socket.is_absolute() {
+        bail!("{} is not an absolute path", socket.display());
+    }
+    let file = file_for(state, url)?;
+    if !file.is_file() {
+        bail!("this machine is not paired with {url}");
+    }
+    let mut cfg = read(&file);
+    if !cfg.is_object() {
+        bail!("{} is not a home's config", file.display());
+    }
+    cfg["coreSocket"] = json!(socket.to_string_lossy());
+    let text = serde_json::to_string_pretty(&cfg)? + "\n";
+    write_private(&file, text.as_bytes()).with_context(|| format!("could not write {}", file.display()))?;
+    load_config(&file)?;
+    Ok(file)
+}
+
 fn read(config: &Path) -> Value {
     std::fs::read(config).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
 }
@@ -190,6 +224,9 @@ pub struct Pair {
     pub agents: Vec<(String, String)>,
     /// The folder edit runs work in.
     pub projects: Option<PathBuf>,
+    /// The KRNL OS app's core's socket, for the app's own core: pairing, and every request after it,
+    /// goes through it (`crate::core_socket`).
+    pub core_socket: Option<PathBuf>,
 }
 
 /// What a pairing did.
@@ -313,6 +350,17 @@ pub async fn pair(state: &Path, p: &Pair) -> anyhow::Result<Paired> {
             bail!("{} is not a folder", projects.display());
         }
     }
+    let config = file_for(state, &url)?;
+    let old = read(&config);
+    // A home the app's core was pinned to stays pinned: pairing it again by hand goes through the same
+    // socket, so neither the code nor the key ever travels over TCP to whatever holds the port.
+    let socket = p.core_socket.clone().or_else(|| old.get("coreSocket").and_then(Value::as_str).map(PathBuf::from));
+    if let Some(socket) = &socket {
+        if !crate::core_socket::may_have_socket(&url) {
+            bail!("--core-socket is only for the KRNL OS app on this computer, at its http://127.0.0.1 address");
+        }
+        crate::core_socket::check(socket)?;
+    }
     let device = device_name(p.device.as_deref());
     let mut found = vec![probe(Preset::Claude).await, probe(Preset::Codex).await];
     let presets: Vec<(String, &'static str)> = found
@@ -326,19 +374,17 @@ pub async fn pair(state: &Path, p: &Pair) -> anyhow::Result<Paired> {
     if presets.is_empty() && p.agents.is_empty() {
         bail!("neither Claude Code nor Codex is installed here. Install one, sign in, and run this again");
     }
-    let config = file_for(state, &url)?;
-    let old = read(&config);
     // Asked before the code is spent: a folder krnld cannot keep a key in would lose it.
     crate::paths::private_dir(&dir(state)).with_context(|| format!("could not use {}", dir(state).display()))?;
 
     let _ = rustls::crypto::ring::default_provider().install_default();
     // No redirects: a 307 or 308 would send the code on to wherever it points, plain http included,
     // past the address check `home_url` made.
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
+        .redirect(reqwest::redirect::Policy::none());
+    let client = crate::core_socket::client(builder, socket.as_deref()).build()?;
     let body = json!({ "code": p.code.trim(), "device": device, "found": found });
     let res = client
         .post(format!("{url}/api/pair"))
@@ -391,6 +437,10 @@ pub async fn pair(state: &Path, p: &Pair) -> anyhow::Result<Paired> {
     // The owner's opt-out survives pairing again: an absent setting would load as on.
     if let Some(auto) = old.get("autoUpdate").filter(|a| a.is_boolean()) {
         cfg["autoUpdate"] = auto.clone();
+    }
+    // So does the app's core's socket.
+    if let Some(socket) = &socket {
+        cfg["coreSocket"] = json!(socket.to_string_lossy());
     }
     let text = serde_json::to_string_pretty(&cfg)? + "\n";
     write_private(&config, text.as_bytes()).with_context(|| format!("could not write {}", config.display()))?;

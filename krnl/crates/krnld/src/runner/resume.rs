@@ -593,6 +593,7 @@ mod tests {
                 max_concurrent: 1,
                 timeout_minutes: 60.0,
                 auto_update: false,
+                core_socket: None,
             }
         }
 

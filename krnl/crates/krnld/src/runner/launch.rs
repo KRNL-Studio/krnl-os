@@ -502,13 +502,8 @@ fn start(owner: Arc<LaunchState>, hub: Arc<Hub>, run: Run, claim: Claim, fence: 
             ("ATLAS_RUN_ID".into(), run.id.clone()),
             ("ATLAS_RUN_LEVEL".into(), if level == Level::Edit { "edit" } else { "chat" }.into()),
         ];
-        let env_remove = if let Some(token) = claim.token.as_ref().filter(|s| !s.is_empty()) {
-            env.push(("ATLAS_RUN_TOKEN".into(), token.clone()));
-            vec!["ATLAS_KEY".into()]
-        } else {
-            env.push(("ATLAS_KEY".into(), hub.cfg.key.clone()));
-            Vec::new()
-        };
+        let (secret, env_remove) = run_secret(&hub.cfg.key, hub.cfg.core_socket.is_some(), claim.token.as_deref());
+        env.extend(secret);
         let stdin =
             prompt_file(&hub.cfg, &run, &p).await.map_err(|e| anyhow::anyhow!("could not start {}: {e}", p.file))?;
         let ready = super::exec::Confirmation::new()?;
@@ -955,9 +950,20 @@ async fn finish(owner: &LaunchState, entry: &Arc<Entry>) {
     entry.processes.finish().await;
 }
 
+/// What a run speaks to its home with: its own token, with any device key its environment inherited
+/// taken out; or, from a home that gives runs no token, the device key. Never the device key for the
+/// app's own core, which krnld reaches through its socket: the run's own tools would send it over TCP.
+fn run_secret(key: &str, through_socket: bool, token: Option<&str>) -> (Option<(String, String)>, Vec<String>) {
+    match token.filter(|t| !t.is_empty()) {
+        Some(token) => (Some(("ATLAS_RUN_TOKEN".into(), token.into())), vec!["ATLAS_KEY".into()]),
+        None if through_socket => (None, vec!["ATLAS_KEY".into()]),
+        None => (Some(("ATLAS_KEY".into(), key.into())), Vec::new()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{end, push_output, Arc, Claim, Entry, Hub, LaunchState, PathBuf, StdinFile};
+    use super::{end, push_output, run_secret, Arc, Claim, Entry, Hub, LaunchState, PathBuf, StdinFile};
 
     #[test]
     fn the_end_of_run_future_stays_below_sixteen_kibibytes() {
@@ -978,5 +984,16 @@ mod tests {
             push_output(&mut ring, read);
         }
         assert_eq!(ring, "RESULT\nnext\nlast\n\rprogress\r");
+    }
+
+    #[test]
+    fn a_run_on_the_apps_own_core_never_gets_the_device_key() {
+        let token = |t: &str| Some(("ATLAS_RUN_TOKEN".to_string(), t.to_string()));
+        for socket in [false, true] {
+            assert_eq!(run_secret("key", socket, Some("tok")), (token("tok"), vec!["ATLAS_KEY".to_string()]));
+        }
+        assert_eq!(run_secret("key", false, None), (Some(("ATLAS_KEY".into(), "key".into())), vec![]));
+        assert_eq!(run_secret("key", false, Some("")), (Some(("ATLAS_KEY".into(), "key".into())), vec![]));
+        assert_eq!(run_secret("key", true, None), (None, vec!["ATLAS_KEY".to_string()]));
     }
 }

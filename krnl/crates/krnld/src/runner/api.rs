@@ -85,8 +85,10 @@ impl Hub {
     pub fn new(cfg: Config) -> anyhow::Result<Hub> {
         // reqwest's rustls brings no cryptography of its own here; it uses ring, as russh does.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        // Node's fetch takes no proxy from the environment, and the key goes nowhere else.
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).no_proxy().build()?;
+        // Node's fetch takes no proxy from the environment, and the key goes nowhere else. The app's own
+        // core is reached only through its socket.
+        let builder = reqwest::Client::builder().timeout(Duration::from_secs(30)).no_proxy();
+        let client = crate::core_socket::client(builder, cfg.core_socket.as_deref()).build()?;
         let mine: Vec<(String, String)> =
             cfg.agents.iter().map(|(name, _)| (format!("{name}@{}", cfg.device), name.clone())).collect();
         let speaker = mine
@@ -155,6 +157,11 @@ impl Hub {
         }
         let body =
             serde_json::to_vec(&Body { agent: &self.speaker, action, args }).map_err(|e| no_answer(e.to_string()))?;
+        // The key goes to the app's core only through a socket no other account can have put there. If it
+        // is not there (the app is closed), nothing is sent, as when a hub does not answer.
+        if let Some(socket) = &self.cfg.core_socket {
+            crate::core_socket::check(socket).map_err(|e| no_answer(format!("{e:#}")))?;
+        }
         let res = self
             .client
             .post(format!("{}/api/agent", self.cfg.url))
@@ -221,19 +228,41 @@ fn chain(e: &dyn std::error::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// A hub that answers every call with `reply`, as raw HTTP, then hangs up.
     async fn hub_answering(reply: &'static str) -> Hub {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (url, _) = listen_answering(reply).await;
+        hub_at(url, None)
+    }
+
+    /// A listener on 127.0.0.1 answering every request with `reply`, and every request it was sent.
+    async fn listen_answering(reply: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let kept = heard.clone();
         tokio::spawn(async move {
-            while let Ok((mut io, _)) = listener.accept().await {
-                let mut request = vec![0u8; 64 * 1024];
-                let _ = io.read(&mut request).await;
-                let _ = io.write_all(reply.as_bytes()).await;
+            while let Ok((io, _)) = listener.accept().await {
+                answer(io, reply, kept.clone()).await;
             }
         });
+        (url, heard)
+    }
+
+    async fn answer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        mut io: S,
+        reply: &str,
+        heard: Arc<Mutex<Vec<String>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut request = vec![0u8; 64 * 1024];
+        let n = io.read(&mut request).await.unwrap_or(0);
+        heard.lock().unwrap().push(String::from_utf8_lossy(&request[..n]).into_owned());
+        let _ = io.write_all(reply.as_bytes()).await;
+    }
+
+    fn hub_at(url: String, core_socket: Option<std::path::PathBuf>) -> Hub {
         let cfg = Config {
             path: std::path::PathBuf::from("agent.json"),
             url,
@@ -246,6 +275,7 @@ mod tests {
             max_concurrent: 1,
             timeout_minutes: 60.0,
             auto_update: false,
+            core_socket,
         };
         Hub::new(cfg).unwrap()
     }
@@ -268,6 +298,55 @@ mod tests {
         let refused = "HTTP/1.1 403 Forbidden\r\ncontent-length: 3\r\n\r\nno.";
         let e = hub_answering(refused).await.api("run_claim", &serde_json::json!({})).await.unwrap_err();
         assert_eq!(e.status, Some(403));
+    }
+
+    const RUN_FOR_YOU: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\
+                               content-length: 67\r\n\r\n\
+                               {\"result\":{\"runs\":[{\"id\":\"r1\",\"agent\":\"claude@dev\",\"prompt\":\"x\"}]}}";
+
+    #[tokio::test]
+    async fn the_apps_core_is_reached_only_through_its_socket_never_whatever_holds_its_port() {
+        use std::os::unix::fs::PermissionsExt;
+        // Something else on the core's port, answering as a hub would.
+        let (url, port_heard) = listen_answering(RUN_FOR_YOU).await;
+        let id = uuid::Uuid::now_v7().simple().to_string();
+        let dir = std::env::temp_dir().join(format!("krnld-api-{}", &id[20..]));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let socket = dir.join("core.sock");
+        let hub = hub_at(url, Some(socket.clone()));
+
+        // The app is closed: no socket. Nothing is sent anywhere, and it is no answer, to ask again later.
+        let e = hub.api("runner_poll", &serde_json::json!({})).await.unwrap_err();
+        assert_eq!(e.status, None, "{e:?}");
+        assert!(!e.refused());
+
+        // The app's core is there: every call goes to it, with the key, and still none to the port.
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let core_heard = Arc::new(Mutex::new(Vec::new()));
+        let kept = core_heard.clone();
+        tokio::spawn(async move {
+            while let Ok((io, _)) = listener.accept().await {
+                answer(io, RUN_FOR_YOU, kept.clone()).await;
+            }
+        });
+        let polled = hub.api("runner_poll", &serde_json::json!({})).await.unwrap();
+        assert_eq!(polled["runs"][0]["id"], "r1");
+        hub.api("run_claim", &serde_json::json!({ "id": "r1" })).await.unwrap();
+        let core_heard = core_heard.lock().unwrap().clone();
+        assert_eq!(core_heard.len(), 2, "{core_heard:?}");
+        assert!(core_heard.iter().all(|r| r.contains("authorization: Bearer key")), "{core_heard:?}");
+        assert!(port_heard.lock().unwrap().is_empty(), "the port was sent {:?}", port_heard.lock().unwrap());
+
+        // A socket another account could have swapped is not used, and nothing goes to the port either.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let e = hub.api("runner_poll", &serde_json::json!({})).await.unwrap_err();
+        assert!(e.message.contains("can be changed by other users"), "{e:?}");
+        assert!(port_heard.lock().unwrap().is_empty());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

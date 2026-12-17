@@ -36,6 +36,7 @@ use tauri::webview::{DownloadEvent, PageLoadEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod connectors;
+mod core_socket;
 mod focus;
 mod local_runner;
 #[cfg(target_os = "macos")]
@@ -478,8 +479,13 @@ async fn reopen_when_free(maker: &Maker) -> Result<Store> {
 /// Serve `app` until a move asks for the core again. Then stop it, let go of the database, put the moved
 /// copy in place and serve a new core on the same port with the same launch token, so the windows and the
 /// mover reach it as before, and reload the windows. Runs on the core's own runtime for as long as the
-/// app does.
-async fn serve_moving(maker: Maker, mut app: Arc<App>, listener: tokio::net::TcpListener) {
+/// app does. Each core is served on `socket` too, krnld's way in (core_socket.rs).
+async fn serve_moving(
+    maker: Maker,
+    mut app: Arc<App>,
+    listener: tokio::net::TcpListener,
+    socket: Option<core_socket::Bound>,
+) {
     let port = match listener.local_addr() {
         Ok(addr) => addr.port(),
         Err(_) => return,
@@ -498,6 +504,7 @@ async fn serve_moving(maker: Maker, mut app: Arc<App>, listener: tokio::net::Tcp
                 return;
             }
         };
+        let mut on_socket = socket.as_ref().and_then(|s| s.serve(&app));
         tokio::select! {
             _ = &mut task => return,
             () = app.reload_requested() => {}
@@ -508,6 +515,11 @@ async fn serve_moving(maker: Maker, mut app: Arc<App>, listener: tokio::net::Tcp
         stop.send(()).ok();
         if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
             task.abort();
+        }
+        if let Some(on_socket) = on_socket.as_mut() {
+            if tokio::time::timeout_at(deadline, &mut *on_socket).await.is_err() {
+                on_socket.abort();
+            }
         }
         app.finish_shutdown(deadline).await;
         let worker = app.clone();
@@ -633,12 +645,15 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     if let Err(error) = remote_homes::install(&handle, &profile, &origin, &app.token, &db) {
         tracing::warn!(%error, "could not enable remote homes");
     }
-    // krnld, the runner, for this core: started again if it ran with the app last time.
-    if let Err(error) = local_runner::install(&handle, &origin, &db, &profile) {
+    // krnld, the runner, for this core: started again if it ran with the app last time. It reaches the
+    // core only through the core's socket.
+    let socket = core_socket::bind_for(&db);
+    let socket_path = socket.as_ref().map(|s| s.path().to_owned());
+    if let Err(error) = local_runner::install(&handle, &origin, &db, &profile, socket_path.as_deref()) {
         tracing::warn!(%error, "could not enable running agents on this computer");
     }
     // The server runs until the core stops (`Core`), made again in place when a move asks.
-    core.runtime().spawn(serve_moving(maker, app.clone(), listener));
+    core.runtime().spawn(serve_moving(maker, app.clone(), listener, socket));
     tracing::info!(target: "krnl::timing", "core listening on {origin} at {} ms", started.elapsed().as_millis());
     #[cfg(feature = "smoke")]
     smoke::announce(&origin, &app.token);

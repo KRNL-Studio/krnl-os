@@ -4,11 +4,13 @@
 //!
 //! ```text
 //! krnld [serve] [--runner [--config FILE | --home URL]] [--with-parent]   run the daemon
-//! krnld pair <home URL> <code | -> [--device NAME] [--agent NAME=PROGRAM]... [--projects DIR]
+//! krnld pair <home URL> <code> [--device NAME] [--agent NAME=PROGRAM]... [--projects DIR]
+//!            [--core-socket PATH]    the code may be `-`, to read it from stdin
 //! krnld homes [--json]                list the KRNL OS homes this machine is paired with
 //! krnld unpair <home URL>
 //! krnld rehome <old URL> <new URL>    the same home at a new port keeps its key
-//! krnld mcp [--keep-out DIR]...       the KRNL OS tools for a run krnld started, over stdio
+//! krnld pin-core <home URL> <PATH>    reach the app's own core only through its socket at PATH
+//! krnld mcp [--keep-out DIR]... [--core-socket PATH]   a run's KRNL OS tools, over stdio
 //! krnld pipe                          join stdin and stdout to the local daemon (for SSH)
 //! krnld ls                            list sessions
 //! krnld new <claude|codex|shell> [--cwd D] [--title T] [-- ARGS...]
@@ -33,6 +35,10 @@
 //! home's `/api/pair`, and keeps the home's runner config in krnld's state folder (`homes/`, one
 //! file per home, so a machine can be paired with its own KRNL OS and a hosted one at once). A code
 //! given as `-` is read from stdin, so a program that runs `pair` keeps it out of the command line.
+//! The desktop app pairs krnld with its own core with `--core-socket`: that home, and every run's
+//! tools for it, is then reached only through the core's socket, never over TCP, so whatever holds
+//! the port while the app is closed never sees the key or hands out work. `pin-core` does the same
+//! for a pairing an older app made.
 //! `serve --runner` then runs the device runner for every home paired here, or for the one
 //! `--home` names: it claims KRNL OS runs addressed to their agents and runs each in a terminal of
 //! this krnld. `--runner --config FILE` runs it for one config of the atlas-runner's shape instead.
@@ -172,7 +178,8 @@ mod unix {
             let env: std::collections::HashMap<String, String> =
                 std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
             let keep_out = a.flag_all("--keep-out").into_iter().map(PathBuf::from).collect();
-            let settings = krnld::runner::mcp::Settings::from_env(&env, keep_out)?;
+            let core_socket = a.flag("--core-socket").map(PathBuf::from);
+            let settings = krnld::runner::mcp::Settings::from_env(&env, keep_out)?.through(core_socket)?;
             return krnld::runner::mcp::serve(krnld::runner::mcp::Server::new(settings)?).await;
         }
         let dirs = a.dirs()?;
@@ -324,6 +331,14 @@ mod unix {
                 );
                 Ok(())
             }
+            "pin-core" => {
+                let (Some(url), Some(socket)) = (a.words.get(1), a.words.get(2)) else {
+                    bail!("pin-core needs the home's address and its core's socket: krnld pin-core <address> <path>");
+                };
+                krnld::homes::pin_core(&dirs.state, url, Path::new(socket))?;
+                println!("{url} is now reached only through {socket}. Restart a krnld running it to use it.");
+                Ok(())
+            }
             "service" => service(a, &dirs).await,
             "update" => update(a).await,
             "install" => {
@@ -467,6 +482,7 @@ mod unix {
             device: a.flag("--device").map(String::from),
             agents,
             projects: a.flag("--projects").map(PathBuf::from),
+            core_socket: a.flag("--core-socket").map(PathBuf::from),
         };
         let paired = krnld::homes::pair(&dirs.state, &p).await?;
         println!("✓ connected to {} as {}", paired.workspace, paired.device);
@@ -519,7 +535,7 @@ mod unix {
                 .iter()
                 .map(|h| {
                     json!({ "url": h.url, "device": h.device, "workspace": h.workspace, "config": h.config,
-                            "health": health(h) })
+                            "coreSocket": h.core_socket, "health": health(h) })
                 })
                 .collect();
             println!("{}", Value::Array(rows));

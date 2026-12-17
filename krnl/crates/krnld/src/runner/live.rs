@@ -9,6 +9,7 @@
 //! the runner polls instead.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,7 +31,41 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// A pass is renewed once it has less than this left. TS: `pass.expiresAt - Date.now() > 120_000`
 const RENEW_BEFORE_MS: f64 = 120_000.0;
 
-type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+/// The live socket.
+enum Socket {
+    /// Over the network: a hosted KRNL OS (wss), or this computer's when it has no socket of its own.
+    /// Both are boxed: a websocket stream is a few hundred bytes, TLS makes one far larger.
+    Net(Box<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>),
+    /// The KRNL OS app's core, through its own socket (`crate::core_socket`).
+    Core(Box<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>>),
+}
+
+impl Socket {
+    /// Opens the socket at `url`: through `core` when the home has one, else over the network.
+    async fn open(url: &str, core: Option<&Path>) -> anyhow::Result<Socket> {
+        Ok(match core {
+            None => Socket::Net(Box::new(tokio_tungstenite::connect_async(url).await?.0)),
+            Some(path) => {
+                let io = crate::core_socket::connect(path).await?;
+                Socket::Core(Box::new(tokio_tungstenite::client_async(url, io).await?.0))
+            }
+        })
+    }
+
+    async fn send(&mut self, msg: Message) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+        match self {
+            Socket::Net(ws) => ws.send(msg).await,
+            Socket::Core(ws) => ws.send(msg).await,
+        }
+    }
+
+    async fn next(&mut self) -> Option<Result<Message, tokio_tungstenite::tungstenite::Error>> {
+        match self {
+            Socket::Net(ws) => ws.next().await,
+            Socket::Core(ws) => ws.next().await,
+        }
+    }
+}
 type OnUpdate = Box<dyn Fn(Value) + Send>;
 type OnError = Box<dyn Fn(&str) + Send>;
 
@@ -82,6 +117,8 @@ struct Http {
     base: String,
     key: String,
     client: reqwest::Client,
+    /// The app's core's socket, which every request goes through when the home has one.
+    socket: Option<PathBuf>,
 }
 
 fn ms_now() -> f64 {
@@ -89,8 +126,18 @@ fn ms_now() -> f64 {
 }
 
 impl Http {
+    /// Whether a request may go: the app's core's socket, when the home has one, is still this
+    /// account's alone. Nothing is sent otherwise.
+    fn check(&self) -> Result<(), String> {
+        match &self.socket {
+            Some(socket) => crate::core_socket::check(socket).map_err(|e| format!("{e:#}")),
+            None => Ok(()),
+        }
+    }
+
     /// TS: atlas-live.mjs rpc, a query by its name with no sign-in: the key is in its arguments.
     async fn rpc(&self, name: &str, args: &Value) -> Result<(Value, Vec<Dep>), String> {
+        self.check()?;
         let body = json!({ "calls": [{ "kind": "query", "path": name, "args": args }] });
         let res = self
             .client
@@ -118,6 +165,7 @@ impl Http {
 
     /// A pass, from KRNL OS for the device key. TS: freshPass's fetch
     async fn pass(&self) -> Result<Pass, String> {
+        self.check()?;
         let res = self
             .client
             .post(format!("{}/api/realtime-token", self.base))
@@ -177,6 +225,13 @@ fn may_send_pass(hub: &str, realtime: &str) -> bool {
     }
 }
 
+/// Whether the live updates at `realtime` are those of the app's core at `hub`, which a home with a
+/// socket reaches through it: plain http or ws at the same host.
+fn the_cores_own(hub: &str, realtime: &str) -> bool {
+    let (Ok(hub), Ok(rt)) = (reqwest::Url::parse(hub), reqwest::Url::parse(realtime)) else { return false };
+    matches!(rt.scheme(), "http" | "ws") && hub.host_str() == rt.host_str()
+}
+
 impl Live {
     /// A connection to the hub this runner answers to, or None when live updates are unavailable
     /// there, saying why. TS: atlas-live.mjs live
@@ -184,9 +239,12 @@ impl Live {
         let base = hub.cfg.url.trim_end_matches('/').to_owned();
         // As the agent API's calls: no proxy from the environment. Nor a redirect, which would send
         // the key in a query's arguments on to wherever it pointed (TS: redirect: 'error'; KOB-505).
-        let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().ok()?;
-        let http = Http { base, key: hub.cfg.key.clone(), client };
+        let builder = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none());
+        let socket = hub.cfg.core_socket.clone();
+        let client = crate::core_socket::client(builder, socket.as_deref()).build().ok()?;
+        let http = Http { base, key: hub.cfg.key.clone(), client, socket };
         let config = async {
+            http.check()?;
             let res = http
                 .client
                 .get(format!("{}/api/config", http.base))
@@ -211,6 +269,12 @@ impl Live {
         };
         if !may_send_pass(&http.base, url) {
             tracing::info!("this KRNL OS server's live updates are not over https; polling instead");
+            return None;
+        }
+        // The app's core serves its own live updates, through the same socket. One that names
+        // anywhere else is not the core's.
+        if http.socket.is_some() && !the_cores_own(&http.base, url) {
+            tracing::info!("this KRNL OS app's live updates are not its own; polling instead");
             return None;
         }
         let pass = match http.pass().await {
@@ -407,8 +471,9 @@ impl Connection {
     /// new secret, and its socket refuses the last pass, which atlas-live.mjs would keep using
     /// until it ran out.
     async fn connect(&mut self) -> bool {
-        let opened = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(&self.url)).await;
-        let Ok(Ok((ws, _))) = opened else {
+        let opened =
+            tokio::time::timeout(Duration::from_secs(15), Socket::open(&self.url, self.http.socket.as_deref()));
+        let Ok(Ok(ws)) = opened.await else {
             self.closed();
             return false;
         };
@@ -695,7 +760,7 @@ mod tests {
         let mut conn = Connection {
             open: Arc::new(AtomicBool::new(false)),
             opened_at: None,
-            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new() },
+            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new(), socket: None },
             url: String::new(),
             pass: None,
             say,
@@ -763,7 +828,7 @@ mod tests {
         let mut conn = Connection {
             open: Arc::new(AtomicBool::new(true)),
             opened_at: None,
-            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new() },
+            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new(), socket: None },
             url: String::new(),
             pass: None,
             say,
@@ -810,13 +875,13 @@ mod tests {
         let mut conn = Connection {
             open: Arc::new(AtomicBool::new(true)),
             opened_at: None,
-            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new() },
+            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new(), socket: None },
             url: String::new(),
             pass: None,
             say,
             watches: Vec::new(),
             topics: HashMap::from([("watched".into(), Topic { watches: 1, ..Topic::default() })]),
-            ws: Some(ws),
+            ws: Some(Socket::Net(Box::new(ws))),
             r#ref: 0,
             backoff: RECONNECT_FIRST,
             reconnect_at: None,
@@ -854,6 +919,17 @@ mod tests {
         assert!(!may_send_pass("http://127.0.0.1:4000", "http://realtime.example"));
         assert!(!may_send_pass("http://127.0.0.1:4000", "ftp://127.0.0.1"));
         assert!(!may_send_pass("http://127.0.0.1:4000", "not a url"));
+    }
+
+    #[test]
+    fn a_home_with_a_socket_takes_only_its_own_live_updates() {
+        // The core names itself at the port it has now, which may not be the one krnld paired with.
+        assert!(the_cores_own("http://127.0.0.1:4000", "http://127.0.0.1:4100"));
+        assert!(the_cores_own("http://127.0.0.1:4000", "ws://127.0.0.1:4000"));
+        assert!(!the_cores_own("http://127.0.0.1:4000", "wss://abc.supabase.co"));
+        assert!(!the_cores_own("http://127.0.0.1:4000", "https://127.0.0.1:4000"));
+        assert!(!the_cores_own("http://127.0.0.1:4000", "http://realtime.example"));
+        assert!(!the_cores_own("http://127.0.0.1:4000", "not a url"));
     }
 
     #[test]

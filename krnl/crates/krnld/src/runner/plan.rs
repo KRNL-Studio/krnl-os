@@ -23,7 +23,11 @@ pub(super) struct Plan {
 // TS: atlas-runner.mjs plan
 pub(super) fn plan(cfg: &Config, cmd: &[String], prompt: &str, agent: &str) -> anyhow::Result<Plan> {
     // The agent's name comes from KRNL OS, where any member who may edit agents chooses it. It never
-    // chooses the program: in the program's name it may not be a path or start like an option.
+    // chooses the program: a program named by it alone could be any on PATH, and in the program's name
+    // it may not be a path or start like an option.
+    if cmd.first().is_some_and(|program| program.trim_start().starts_with("{agent}")) {
+        bail!("the program in {} begins with {{agent}}, so an agent's name would choose it", cfg.path.display());
+    }
     if cmd.first().is_some_and(|program| program.contains("{agent}"))
         && (agent.contains(['/', '\\']) || agent.starts_with(['-', '.']))
     {
@@ -181,6 +185,7 @@ mod tests {
                 max_concurrent: 1,
                 timeout_minutes: 60.0,
                 auto_update: false,
+                core_socket: None,
             }
         }
 
@@ -267,6 +272,12 @@ mod tests {
         for agent in ["../../bin/sh", "a/b", r"a\b", "-x", "--x", ".hidden", ".."] {
             let e = plan(&t.config(), &cmd, "hello", agent).unwrap_err().to_string();
             assert!(e.contains("cannot name the program"), "{agent}: {e}");
+        }
+        // A program that is the name alone, or begins with it, would be whichever the name picks.
+        for program in ["{agent}", "{agent}-cli", " {agent}"] {
+            let cmd = vec![program.to_string(), "{prompt}".into()];
+            let e = plan(&t.config(), &cmd, "hello", "sh").unwrap_err().to_string();
+            assert!(e.contains("begins with {agent}, so an agent's name would choose it"), "{program}: {e}");
         }
     }
 

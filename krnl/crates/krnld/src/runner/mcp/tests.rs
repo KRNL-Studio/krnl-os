@@ -118,8 +118,8 @@ async fn board_upload(State(seen): State<Shared>, h: HeaderMap, body: Bytes) -> 
     Json(json!({ "storageId": "board-image-1" }))
 }
 
-/// A stand-in home on 127.0.0.1, and what it saw.
-async fn home() -> (String, Shared) {
+/// A stand-in home's routes, and what it saw.
+fn home_routes() -> (Router, Shared) {
     let seen = Shared::default();
     let app = Router::new()
         .route("/api/agent", post(agent_api))
@@ -128,6 +128,12 @@ async fn home() -> (String, Shared) {
         .route("/api/attachments/{id}/finish", post(finish))
         .route("/upload/board", post(board_upload))
         .with_state(seen.clone());
+    (app, seen)
+}
+
+/// A stand-in home on 127.0.0.1, and what it saw.
+async fn home() -> (String, Shared) {
+    let (app, seen) = home_routes();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -372,4 +378,47 @@ async fn a_line_that_is_not_utf8_is_skipped_and_the_next_is_answered() {
     let answer: Value = serde_json::from_str(said.trim()).unwrap();
     assert_eq!(answer["id"], 1);
     assert_eq!(answer["result"], json!({}));
+}
+
+#[tokio::test]
+async fn a_run_on_the_apps_core_calls_it_only_through_its_socket() {
+    // Whatever holds the core's port, and the core itself on its socket in a folder of this account's.
+    let (port_holder, squatter) = home().await;
+    // A short folder: a socket's whole path must fit in 104 bytes on macOS.
+    let folder = std::env::temp_dir().join(format!("kmcp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+    std::fs::create_dir(&folder).unwrap();
+    let t = Temp(std::fs::canonicalize(&folder).unwrap());
+    let folder = t.0.clone();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = folder.join("core.sock");
+    let (app, core) = home_routes();
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let settings = Settings::from_env(&run_env(&port_holder, "chat"), vec![]).unwrap();
+    let s = Server::new(settings.through(Some(socket.clone())).unwrap()).unwrap();
+    let call = json!({ "name": "post", "arguments": { "text": "hi", "channel": "general" } });
+    assert_eq!(text(&s.tools_call(json!(1), &call).await), "posted");
+    assert_eq!(
+        core.lock().unwrap().calls,
+        [(
+            format!("Bearer {TOKEN}"),
+            json!({ "agent": "claude-code@mac", "action": "post", "args": { "text": "hi", "channel": "general" } })
+        )]
+    );
+    assert!(squatter.lock().unwrap().calls.is_empty(), "the run's token went to whatever holds the port");
+
+    // A socket another account could have swapped is not used, and nothing goes over TCP instead.
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let refused = s.tools_call(json!(2), &call).await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(text(&refused).contains("is not usable"), "{refused}");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(core.lock().unwrap().calls.len(), 1);
+    assert!(squatter.lock().unwrap().calls.is_empty());
+
+    // Only this computer's own core over plain http has a socket.
+    let remote = Settings::from_env(&run_env("https://os.krnl.studio", "chat"), vec![]).unwrap();
+    assert!(remote.through(Some(socket)).is_err());
 }
