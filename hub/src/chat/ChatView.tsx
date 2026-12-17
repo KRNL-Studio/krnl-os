@@ -926,13 +926,7 @@ function Message({
                 initial={decodeMentions(m.body, names)}
                 onCancel={onDoneEditing}
                 onSend={async (body) => {
-                  // Close only once the edit has landed; on failure the editor stays open with the text.
-                  try {
-                    await whenSent(m._id, async (id) => report(id, await edit({ id, body })));
-                  } catch (e) {
-                    toast.error(errorText(e));
-                    throw e;
-                  }
+                  await whenSent(m._id, async (id) => report(id, await edit({ id, body })));
                   onDoneEditing();
                 }}
               />

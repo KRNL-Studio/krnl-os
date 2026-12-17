@@ -1,5 +1,6 @@
 import { forwardRef, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
+import { ConvexError } from 'convex/values';
 import { ArrowUp, Check, CircleHelp } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
@@ -8,6 +9,7 @@ import { Hint } from '@/components/Hint';
 import { Avatar } from '@/shell/Avatar';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
+import { errorText } from '@/lib/errors';
 import { isFormCandidate } from '@/lib/members';
 import { useNoRun, useRunAvailability } from '@/agents/useRunAvailability';
 import { encodeMentions, mentionedIds, shiftMentions, type Mention } from './mentionText';
@@ -102,6 +104,8 @@ export const Composer = forwardRef<
   // A message waits for its files: none still uploading, none that failed and is still in the box.
   const filesSettled = !uploads.busy && !uploads.failed;
   const [sendingFiles, setSendingFiles] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState('');
   const area = useRef<HTMLTextAreaElement>(null);
   // The text as last rendered, for a send that fails after the box has been reused.
   const latest = useRef(text);
@@ -246,7 +250,7 @@ export const Composer = forwardRef<
   const send = async () => {
     const body = encodeMentions(text, mentions.current).trim();
     // While it asks, an Enter that reaches the box before the question takes focus does not ask again.
-    if ((!body && !uploads.ready.length) || asking?.open || !filesSettled) return;
+    if ((!body && !uploads.ready.length) || asking?.open || !filesSettled || savingEdit) return;
     // Editing a message only starts runs for agents it newly names (the server does the same).
     const agents = noRuns
       ? []
@@ -266,6 +270,20 @@ export const Composer = forwardRef<
     const body = encodeMentions(text, mentions.current).trim();
     const files = uploads.ready;
     if ((!body && !files.length) || !filesSettled || sendingFiles) return;
+    // An edit has just one version to save. Keep its words and mentions in place until the row closes.
+    if (initial) {
+      setSavingEdit(true);
+      setEditError('');
+      try {
+        await onSend(body, { needsReply: false, files });
+      } catch (error) {
+        setEditError(error instanceof ConvexError ? errorText(error) : 'Could not save changes.');
+        area.current?.focus();
+      } finally {
+        setSavingEdit(false);
+      }
+      return;
+    }
     // Clear at once so the next message can be typed; put it back if sending fails. Files stay in the box
     // until the message carrying them has landed.
     const sent: Aside = { id: newSendId(), text, question, mentions: mentions.current, ...(feed ? { after: feed.newest } : {}), sending: true };
@@ -345,11 +363,11 @@ export const Composer = forwardRef<
         variant={onCancel || filled ? 'primary' : 'ghost'}
         size={onCancel ? 'sm' : 'icon-sm'}
         className={cn('composer-send', !onCancel && 'touch-face', !onCancel && !filled && 'text-faint-foreground')}
-        aria-label={action ?? (onCancel ? 'Save changes' : 'Send')}
+        aria-label={editError ? 'Try again' : action ?? (onCancel ? 'Save changes' : 'Send')}
         onClick={() => void send()}
-        disabled={disabled || !filled || !filesSettled || sendingFiles}
+        disabled={disabled || !filled || !filesSettled || sendingFiles || savingEdit}
       >
-        {onCancel ? <><Check /> {action ?? 'Save'}</> : <ArrowUp />}
+        {onCancel ? <><Check /> {editError ? 'Try again' : action ?? 'Save'}</> : <ArrowUp />}
       </Button>
     </Hint>
   );
@@ -477,6 +495,7 @@ export const Composer = forwardRef<
         onPaste={fileDrop.onPaste}
         placeholder={readOnly ? 'You can read this channel but not post in it' : placeholder}
         disabled={disabled}
+        readOnly={savingEdit}
         rows={1}
         aria-label={label ?? placeholder}
         aria-autocomplete="list"
@@ -490,7 +509,11 @@ export const Composer = forwardRef<
       />
       {onCancel ? (
         <div className="flex items-center justify-end gap-1 px-2 pb-2">
-          <span className="mr-auto px-1 text-xs text-subtle-foreground select-none max-md:hidden">Esc to cancel</span>
+          {editError ? (
+            <span role="alert" className="mr-auto px-1 text-xs text-danger-fg">{editError}</span>
+          ) : (
+            <span className="mr-auto px-1 text-xs text-subtle-foreground select-none max-md:hidden">Esc to cancel</span>
+          )}
           <Button type="button" size="sm" variant="ghost" onClick={onCancel}>Cancel</Button>
           {sendButton}
         </div>
