@@ -305,7 +305,8 @@ async function accessToken(claims: Record<string, unknown>, key?: CryptoKey) {
     .setProtectedHeader({ alg: 'RS256', kid: 'workos-1' })
     .setIssuer('https://api.workos.com/user_management/client_main')
     .setSubject('user_1')
-    .setExpirationTime(Math.floor(Date.now() / 1000) - 60)
+    // Long expired, at a fixed time: sign-out reads who the token names, not whether it is still good.
+    .setExpirationTime(1_700_000_000)
     .sign(key ?? privateKey);
 }
 const workosKeys = generateKeyPair('RS256', { extractable: true });

@@ -255,12 +255,16 @@ export function sealedRun(ctx: Ctx, m: Pick<Doc<'members'>, '_id'>) {
   return SEALED.get(ctx.db)?.get(m._id) ?? null;
 }
 
-/** The run an item this member writes counts as coming from, for push (lib/sessionRoute.ts, mayPush): a run someone
- *  else started that is held on the member's device first, as its process can call with the device key
- *  (docs/folders.md), then the run whose token the member is calling with. */
-export async function actingRun(ctx: Ctx, m: Pick<Doc<'members'>, '_id' | 'kind' | 'agent'>) {
-  const held = m.kind === 'agent' && m.agent?.keyId ? await heldRuns(ctx, m.agent.keyId) : null;
-  return held?.[0] ?? sealedRun(ctx, m);
+/** Every run an item this member writes may have been written in, for push (lib/sessionRoute.ts, recordedFrom): the
+ *  run whose token the member is calling with, then each run someone else started that is held on the member's
+ *  device, as its process can read the device key and its runs' tokens (docs/folders.md). Null when the device
+ *  holds more such runs than can be read, so which wrote it cannot be told. */
+export async function actingRuns(ctx: Ctx, m: Pick<Doc<'members'>, '_id' | 'kind' | 'agent'>): Promise<Doc<'runs'>[] | null> {
+  const sealed = sealedRun(ctx, m);
+  const mine = sealed ? [sealed] : [];
+  if (m.kind !== 'agent' || !m.agent?.keyId) return mine;
+  const held = await heldRuns(ctx, m.agent.keyId);
+  return held && [...mine, ...held.filter((r) => r._id !== sealed?._id)];
 }
 
 function partiesFor(ctx: Ctx, m: Doc<'members'>): Promise<Parties> {

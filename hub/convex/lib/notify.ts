@@ -1,7 +1,7 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
-import { actingRun } from './access';
-import { sessionFor } from './sessionRoute';
+import { actingRuns } from './access';
+import { recordedFrom, sessionFor } from './sessionRoute';
 
 type Kind = Doc<'notifications'>['kind'];
 
@@ -16,6 +16,16 @@ export async function* ownersOf(ctx: MutationCtx, workspaceId: Id<'workspaces'>)
         q.eq('workspaceId', workspaceId).eq('role', 'owner').eq('kind', 'human').eq('removed', removed),
       );
   }
+}
+
+/** Every run what `actor` writes now may have been written in (lib/access.ts, actingRuns), with the run a message it
+ *  posted was posted in: a run's own report is posted as it ends, once it may already be let go of. Null when they
+ *  cannot all be read. */
+export async function runsBehind(ctx: MutationCtx, actor: Doc<'members'>, messageId?: Id<'messages'>) {
+  const runs = await actingRuns(ctx, actor);
+  const posted = runs && messageId ? await ctx.db.get('messages', messageId) : null;
+  const own = posted?.runId && posted.authorId === actor._id && !runs?.some((r) => r._id === posted.runId) ? await ctx.db.get('runs', posted.runId) : null;
+  return runs && own ? [...runs, own] : runs;
 }
 
 /** The longest preview an item keeps. */
@@ -54,17 +64,23 @@ export async function notify(
   const target = await ctx.db.get('members', to);
   // An archived agent hears nothing until it is restored, however it was reached: a mention, an assignment or a thread.
   if (!target || target.removed || target.archivedAt || target.workspaceId !== n.workspaceId) return;
-  const sessionId = target.kind === 'agent' ? (resolved ? resolved.sessionId : await sessionFor(ctx, target._id, n)) : undefined;
+  let sessionId = target.kind === 'agent' ? (resolved ? resolved.sessionId : await sessionFor(ctx, target._id, n)) : undefined;
+  // An item a run may have written is pushed into a session only when everyone those runs answer to may push
+  // (mayPush), so it records them (recordedFrom). When the runs cannot all be read, it goes to no one session, so it
+  // is pushed nowhere.
+  const actor = sessionId && n.actorId ? await ctx.db.get('members', n.actorId) : null;
+  const runs = actor ? await runsBehind(ctx, actor, n.messageId) : [];
+  if (!runs) sessionId = undefined;
+  const key = sessionId && runs?.length && target.agent?.keyId ? await ctx.db.get('apiKeys', target.agent.keyId) : null;
+  const from = sessionId && runs ? recordedFrom(key, runs) : {};
   // A sibling session that has gone: the agent would only be telling itself.
   if (n.actorId === to && !sessionId) return;
-  // An item a run wrote is pushed into a session only when everyone the run answers to may push (mayPush).
-  const actor = sessionId && n.actorId ? await ctx.db.get('members', n.actorId) : null;
-  const actorRun = actor ? await actingRun(ctx, actor) : null;
   await ctx.db.insert('notifications', {
     recipientId: to,
     ...item,
     sessionId,
-    actorRunId: actorRun?._id,
+    actorRunId: from.actorRunId,
+    actorRunPeople: from.actorRunPeople,
     preview: n.preview ? n.preview.slice(0, PREVIEW_MAX) : undefined,
   });
 }

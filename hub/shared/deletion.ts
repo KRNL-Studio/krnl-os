@@ -6,6 +6,8 @@ const DAY = 24 * 60 * 60_000;
 export const WORKSPACE_GRACE_MS = 14 * DAY;
 /** An account is locked this long before it goes, and its owner can cancel by signing in. */
 export const ACCOUNT_GRACE_MS = 7 * DAY;
+/** What someone whose account has no email address types to delete it, in place of the address. */
+export const NO_EMAIL_CONFIRM = 'DELETE MY ACCOUNT';
 
 export const deletionDay = (at: number) =>
   new Date(at).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });

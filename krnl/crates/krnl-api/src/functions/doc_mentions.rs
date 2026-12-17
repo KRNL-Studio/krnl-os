@@ -9,7 +9,7 @@ use krnl_store::{Doc, Read, Write};
 use serde_json::{json, Value};
 
 use super::js::{js_trim, truthy};
-use super::notify::{notify, Notice};
+use super::notify::{acting_runs, notify, ActingRuns, Notice};
 use super::str_of;
 use crate::access::{access, device_for, directory_of, folders_of, sees_own, viewer_for, Feature, Folders, Place};
 use crate::rpc::Ctx;
@@ -204,6 +204,16 @@ pub(crate) fn notify_mentions(
     let after = Value::Array(after.to_vec());
     let mut place = None;
     let mut told = 0;
+    // Someone hidden from a guest is told nothing, as in chat (chat.rs, mentions_in).
+    let writer = w.get(Table::Members, by)?;
+    let directory = match &writer {
+        Some(writer) => directory_of(ctx, w, writer)?,
+        None => None,
+    };
+    let actor_runs = match &writer {
+        Some(writer) => acting_runs(ctx, w, writer)?,
+        None => ActingRuns::default(),
+    };
     for (member_id, now) in mentions_in(Some(&after)) {
         let then = was.get(&member_id);
         if now.count <= then.map_or(0, |n| n.count) {
@@ -213,6 +223,11 @@ pub(crate) fn notify_mentions(
         let Some(member) = member else { continue };
         if member.get("workspaceId") != doc.get("workspaceId") || str_of(&member, "_id") == by {
             continue;
+        }
+        if let Some(directory) = &directory {
+            if !directory.sees(ctx, w, &member)? {
+                continue;
+            }
         }
         if place.is_none() {
             place = Some(access(ctx, w, &member).list_place(doc, None)?);
@@ -243,6 +258,7 @@ pub(crate) fn notify_mentions(
                 workspace_id: str_of(doc, "workspaceId").into(),
                 kind: "mention",
                 actor_id: Some(by.into()),
+                actor_runs: actor_runs.clone(),
                 title: title.into(),
                 preview,
                 doc_id: Some(str_of(doc, "_id").into()),

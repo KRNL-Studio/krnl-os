@@ -4,6 +4,16 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 16 Dec 2026 · A hosted account with no email types DELETE MY ACCOUNT
+
+Decided by the fix B lead, for the coordinator's review. A hosted sign-in keeps only the email address
+it gives, so a hosted account can have none. `accountDeletion:schedule` on the TypeScript backend now asks
+such an account to type `DELETE MY ACCOUNT` (`NO_EMAIL_CONFIRM` in `hub/shared/deletion.ts`), trimmed but
+not case-folded, and refuses anything else with `bad_request` "Type DELETE MY ACCOUNT exactly as it is
+shown". The recent sign-in is still required. The core keeps the 20 Nov rule below: a profile with no email
+types the words in `hub/src/pages/localProfileConfirm.txt`, and scheduling needs the operating system's
+own authentication, which only the native app can give.
+
 ## 16 Dec 2026 · A hosted WorkOS core deletes a deleted account's WorkOS login, when told to
 
 Work package 12 of the move to the Rust core (docs/cutover.md). Decided by the wave 3 cutover lead while

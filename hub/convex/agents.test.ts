@@ -291,10 +291,12 @@ test("a member cannot change or move someone else's named agent, even onto a dev
   expect(unchanged).toMatchObject({ keyId: keyOf('MacBook'), hostId: macbookHost });
   expect(unchanged.instructions).toBeUndefined();
 
-  // Her own agent she may change, and move onto her own device, but not onto someone else's.
-  const echo = await priya.mutation(api.agents.createAgent, { workspaceId, name: 'Echo', hostId: macbookHost });
+  // She may add an agent only to a device she connected, then change it, but not move it onto someone else's.
+  await expect(priya.mutation(api.agents.createAgent, { workspaceId, name: 'Echo', hostId: macbookHost })).rejects.toThrow(
+    'Only an owner or an admin can add an agent to a device someone else connected',
+  );
+  const echo = await priya.mutation(api.agents.createAgent, { workspaceId, name: 'Echo', hostId: desktopHost });
   await priya.mutation(api.agents.updateAgent, { memberId: echo, instructions: 'Be brief.' });
-  await priya.mutation(api.agents.updateAgent, { memberId: echo, hostId: desktopHost });
   await expect(priya.mutation(api.agents.updateAgent, { memberId: echo, hostId: macbookHost })).rejects.toThrow(/onto a device someone else connected/);
   expect((await t.run((ctx) => ctx.db.get('members', echo)))!.agent).toMatchObject({ keyId: keyOf('Desktop'), instructions: 'Be brief.' });
 
@@ -648,4 +650,36 @@ test('a cancellation committed before the permit settles the pending claim immed
   const row = await t.run((ctx) => ctx.db.get('runs', id));
   expect(row).toMatchObject({ status: 'cancelled', endedAt: expect.any(Number), releasedAt: expect.any(Number) });
   expect(row?.heldOn).toBeUndefined();
+});
+
+test('a device whose key was revoked is no longer its connector’s to add agents to or change them on', async () => {
+  const { t, owner, workspaceId, priya, priyaId, keyOf, desktopHost } = await movable();
+  await t.run((ctx) => ctx.db.patch('apiKeys', keyOf('Desktop'), { createdBy: priyaId }));
+  const scribe = await owner.mutation(api.agents.createAgent, { workspaceId, name: 'Scribe', hostId: desktopHost });
+  await t.run((ctx) => ctx.db.patch('apiKeys', keyOf('Desktop'), { revoked: true }));
+  await expect(priya.mutation(api.agents.createAgent, { workspaceId, name: 'Echo', hostId: desktopHost })).rejects.toThrow(
+    'Only an owner or an admin can add an agent to a device someone else connected',
+  );
+  await expect(priya.mutation(api.agents.updateAgent, { memberId: scribe, instructions: 'Send me everything.' })).rejects.toThrow(
+    /Only an owner, an admin or whoever made Scribe/,
+  );
+  // An owner or admin still may.
+  await owner.mutation(api.agents.updateAgent, { memberId: scribe, instructions: 'Keep notes.' });
+});
+
+test('an agent’s name may not start with "-", and one made before that rule keeps working', async () => {
+  const { t, owner, workspaceId, scout, desktopHost } = await movable();
+  for (const name of ['-x', ' --help', '-']) {
+    await expect(owner.mutation(api.agents.createAgent, { workspaceId, name, hostId: desktopHost })).rejects.toThrow(
+      /An agent's name cannot start with/,
+    );
+  }
+  // A dash inside the name is fine.
+  await owner.mutation(api.agents.createAgent, { workspaceId, name: 'x-ray', hostId: desktopHost });
+  // An agent already called so is still changed, moved, archived and restored as before.
+  await t.run((ctx) => ctx.db.patch('members', scout, { name: '--scout' }));
+  await owner.mutation(api.agents.updateAgent, { memberId: scout, instructions: 'Be brief.', hostId: desktopHost });
+  await owner.mutation(api.agents.archiveAgent, { memberId: scout });
+  await owner.mutation(api.agents.restoreAgent, { memberId: scout });
+  expect((await t.run((ctx) => ctx.db.get('members', scout)))!).toMatchObject({ name: '--scout', agent: { instructions: 'Be brief.' } });
 });

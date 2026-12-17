@@ -221,6 +221,26 @@ test('issues move to another project with a new key, and the old key still finds
   });
 });
 
+test('an archived destination is named only to someone who could move issues into it', async () => {
+  const w = await world();
+  // A client who can edit issues in Ops, and sees nothing of Vale.
+  const perms = { chat: 'view', issues: 'edit', docs: 'view', boards: 'view', agents: 'none' } as const;
+  const { display } = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.ws, projectId: w.ops, perms });
+  const client = await signIn(w.t, 'Client');
+  await client.mutation(api.rooms.enter, { code: display });
+  const one = await client.mutation(api.issues.create, { projectId: w.ops, title: 'Theirs' });
+  await w.owner.mutation(api.projects.update, { projectId: w.vale, status: 'archived' });
+  const said = await client.mutation(api.issueBulk.move, { issueIds: [one.id], projectId: w.vale }).then(
+    () => 'moved',
+    (e: unknown) => String(e),
+  );
+  expect(said).not.toMatch(/Vale|archived|moved/);
+  // Someone who could move issues there is told why they cannot.
+  await expect(w.owner.mutation(api.issueBulk.move, { issueIds: [one.id], projectId: w.vale })).rejects.toThrow(
+    /Vale is archived. Restore it to move issues into it/,
+  );
+});
+
 test('anyone but an admin moves issues only where nobody new would see them', async () => {
   const w = await world();
   // A client who can see Ops, and nothing in Vale.

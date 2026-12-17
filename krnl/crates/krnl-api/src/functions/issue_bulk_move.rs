@@ -323,18 +323,19 @@ pub(crate) fn move_many_for(
     caller: &Verified,
 ) -> AppResult<Moves> {
     let project_id = id(project);
-    if str_of(project, "status") == "archived" {
-        return Err(fail(
-            "bad_request",
-            format!("{} is archived. Restore it to move issues into it.", str_of(project, "name")),
-        ));
-    }
     if let Some(f) = folder_id {
         visible_folder(&access(ctx, w, me), f, Some(project_id))?;
     }
     let place =
         Place { project_id: Some(project_id.to_owned()), folder_id: folder_id.map(str::to_owned), ..Place::default() };
     assert_can_at(ctx, w, me, &place, Feature::Issues, Level::Edit, "item")?;
+    // Said after the access check, so only someone who could move issues here learns its name or that it is archived.
+    if str_of(project, "status") == "archived" {
+        return Err(fail(
+            "bad_request",
+            format!("{} is archived. Restore it to move issues into it.", str_of(project, "name")),
+        ));
+    }
     let ids = ids_of(issue_ids)?;
     if ids.len() > MOVE_MAX {
         return Err(fail("bad_request", format!("Move at most {MOVE_MAX} issues at once, not {}", ids.len())));

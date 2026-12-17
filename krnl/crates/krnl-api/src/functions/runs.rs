@@ -23,7 +23,7 @@ use super::chat::{post_message, Kind, PostArgs};
 use super::folders::channel_within;
 use super::js::{js_number, js_number_text, js_slice, js_trim, truthy};
 use super::many::each_once;
-use super::notify::{notify, Notice};
+use super::notify::{acting_runs, notify, ActingRuns, Notice};
 use super::run_policy::{agent_runs_on, device_access, ids_in, index, notify_refusal, rows_of, settings_of, DAY};
 use super::scan::take_visible;
 use super::sessions::{may_resume_live, session_key, session_to_resume, SessionFor};
@@ -677,6 +677,10 @@ pub(crate) fn fail_queued(ctx: &Ctx, w: &Write, run: &Doc, why: &str) -> AppResu
         workspace_id: str_of(run, "workspaceId").to_owned(),
         kind: "run",
         actor_id: Some(str_of(run, "agentId").to_owned()),
+        actor_runs: match &agent {
+            Some(agent) => acting_runs(ctx, w, agent)?,
+            None => ActingRuns::default(),
+        },
         title: format!("{name} did not start"),
         preview: Some(why.to_owned()),
         run_id: Some(id(run).to_owned()),
@@ -1198,6 +1202,7 @@ pub(crate) fn finish(
         workspace_id: str_of(run, "workspaceId").to_owned(),
         kind: "run",
         actor_id: Some(id(&agent).to_owned()),
+        actor_runs: acting_runs(ctx, w, &agent)?,
         title: format!("{} {outcome}", str_of(&agent, "name")),
         preview: if !reported && !last.is_empty() { Some(last) } else { prompt_end },
         run_id: Some(id(run).to_owned()),

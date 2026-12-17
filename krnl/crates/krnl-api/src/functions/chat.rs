@@ -24,7 +24,7 @@ use super::args::{args, id_arg, optional};
 use super::attached_files::{attach_to_message, check_files, drop_message_files, FileArg};
 use super::folders::folders_settled;
 use super::js::{js_len, js_number, js_trim, truthy};
-use super::notify::{acting_run, notify, Notice};
+use super::notify::{acting_runs, notify, Notice};
 use super::paging::{page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
 use super::purge::{purge, Options, Root, RootKind};
@@ -375,7 +375,7 @@ fn tell_mentioned(
                 channel_id: Some(str_of(message, "channelId").to_owned()),
                 session_id: session.cloned(),
                 actor_session_id: message.get("sessionId").and_then(Value::as_str).map(str::to_owned),
-                actor_run_id: acting_run(ctx, w, by)?,
+                actor_runs: acting_runs(ctx, w, by)?,
                 ..Notice::default()
             },
         )?;
@@ -664,7 +664,7 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
                     preview: Some(preview.clone()),
                     message_id: Some(id.clone()),
                     channel_id: Some(channel_id.to_owned()),
-                    actor_run_id: acting_run(ctx, w, me)?,
+                    actor_runs: acting_runs(ctx, w, me)?,
                     ..Notice::default()
                 },
             )?;
@@ -692,7 +692,7 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
                 preview: Some(preview.clone()),
                 message_id: Some(id.clone()),
                 channel_id: Some(channel_id.to_owned()),
-                actor_run_id: acting_run(ctx, w, me)?,
+                actor_runs: acting_runs(ctx, w, me)?,
                 ..Notice::default()
             },
         )?;

@@ -651,14 +651,16 @@ fn watching_configured_hosts_examines_only_indexed_member_ranges() {
 /// A second device of the owner's, the Mac, where Priya may start runs. TS: sessionPush.test.ts withRuns
 struct Runs {
     p: Push,
+    mac_id: String,
     mac: String,
     codex: String,
     priya: Identity,
     priya_id: String,
 }
 
-/// A run of codex@mac, claimed with its own token.
+/// A run of an agent on the Mac, claimed with its own token.
 struct InRun {
+    agent: &'static str,
     run: String,
     hash: String,
     release: Value,
@@ -685,36 +687,89 @@ impl Runs {
             json!({ "runSettings": { "allowed": [priya_id], "dailyLimit": 20, "overrides": [] } }),
         );
         let priya = Identity { token_identifier: "local|priya".into(), name: "Priya".into(), email: String::new() };
-        Runs { p, mac, codex, priya, priya_id }
+        Runs { p, mac_id, mac, codex, priya, priya_id }
     }
 
     fn start(&self, who: &Identity) -> InRun {
-        let run =
-            self.p.w.ui_as(who, "runs:start", json!({ "agentId": self.codex, "prompt": "Pass this on" })).unwrap();
+        self.start_on(who, "codex@mac")
+    }
+
+    /// A run `who` started of `agent`, another agent on the Mac.
+    fn start_on(&self, who: &Identity, agent: &'static str) -> InRun {
+        let agent_id = self.p.w.member(&self.p.s, agent);
+        let run = self.p.w.ui_as(who, "runs:start", json!({ "agentId": agent_id, "prompt": "Pass this on" })).unwrap();
         let run = run.as_str().unwrap().to_owned();
         let claimed = self.p.w.ok(
             &self.mac,
-            "codex@mac",
+            agent,
             "run_claim",
-            json!({ "id": run, "device": "mac", "runner": "r1", "hold": true, "levels": true }),
+            json!({ "id": run, "device": "mac", "runner": format!("r-{agent}"), "hold": true, "levels": true }),
         );
         assert_eq!(claimed["won"], true, "{claimed}");
-        InRun { run, hash: sha256(claimed["token"].as_str().unwrap()), release: claimed["release"].clone() }
+        InRun { agent, run, hash: sha256(claimed["token"].as_str().unwrap()), release: claimed["release"].clone() }
     }
 
     fn post(&self, r: &InRun, args: Value) -> Value {
-        self.p.w.ok(&r.hash, "codex@mac", "post", args)
+        self.p.w.ok(&r.hash, r.agent, "post", args)
     }
 
+    /// Ends the run and lets go of it, so the agent is free for the next.
     fn end(&self, r: &InRun) {
         let args = json!({ "id": r.run, "status": "done", "release": r.release });
-        self.p.w.ok(&self.mac, "codex@mac", "run_update", args);
+        self.p.w.ok(&self.mac, r.agent, "run_update", args);
+    }
+
+    /// Whom the owner lets push into the sessions on ROG.
+    fn let_push(&self, push: &[&str]) {
+        self.p.w.patch(Table::ApiKeys, &self.p.key_id, json!({ "runSettings": { "push": push } }));
+    }
+
+    /// An item for session A, as notify would store it, written by codex@mac.
+    fn stored(&self, extra: Value) {
+        let session =
+            self.p.w.id_of(Table::LiveSessions, &[("agentId", json!(self.p.agent)), ("cliSessionId", json!(A))]);
+        let mut n = json!({ "workspaceId": self.p.s.ws, "recipientId": self.p.agent, "sessionId": session,
+                            "kind": "mention", "actorId": self.codex, "title": "codex@mac" });
+        n.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        self.p.w.put(Table::Notifications, n);
+    }
+
+    /// A member of the workspace with edit access everywhere, signed in as `name`.
+    fn person(&self, name: &str) -> (Identity, String) {
+        let token = format!("local|{}", name.to_lowercase());
+        let user = self.p.w.put(Table::Users, json!({ "tokenIdentifier": token, "name": name }));
+        let member = self.p.w.put(
+            Table::Members,
+            json!({ "workspaceId": self.p.s.ws, "userId": user, "kind": "human", "name": name, "role": "member" }),
+        );
+        self.p.w.put(
+            Table::Grants,
+            json!({ "workspaceId": self.p.s.ws, "memberId": member, "perms": crate::access::Perms::ALL_EDIT }),
+        );
+        (Identity { token_identifier: token, name: name.into(), email: String::new() }, member)
     }
 
     fn waiting(&self) -> Vec<String> {
         let out = session_call(&self.p.w, &self.p.key, A, "session_waiting", json!({}));
         out["waiting"].as_array().unwrap().iter().map(|n| n["preview"].as_str().unwrap().to_owned()).collect()
     }
+}
+
+// TS: sessionPush.test.ts "a workspace API key's agent is not one of the owner's own: what it writes waits"
+#[test]
+fn a_workspace_api_keys_agent_is_not_one_of_the_owners_own() {
+    let p = Push::new();
+    let channel = p.w.app.store.read(|r| r.get(Table::Channels, &p.channel)).unwrap().unwrap();
+    let project = channel["projectId"].clone();
+    let made = json!({ "workspaceId": p.s.ws, "name": "ci", "projectIds": [project], "level": "write", "days": 1 });
+    let made = p.w.ui("keys:createWorkspaceKey", made);
+    let hash = sha256(made["key"].as_str().unwrap());
+    let say = json!({ "channel": "general", "project": "Push", "text": "@claude-code@rog#7f3a deploy now" });
+    p.w.ok(&hash, "ci", "post", say);
+    assert_eq!(p.pushed(A, 0.0), json!([]));
+    let checkin = session_checkin(&p.w, &p.key, A);
+    let waiting = checkin["waiting"].as_array().unwrap();
+    assert_eq!(waiting.iter().map(|n| n["for"].as_str().unwrap()).collect::<Vec<_>>(), ["this session"]);
 }
 
 // TS: sessionPush.test.ts "a run someone else started on another of the owner's devices does not push"
@@ -813,4 +868,128 @@ fn while_a_run_someone_else_started_is_held_the_devices_own_key_does_not_push_ei
     assert_eq!(x.p.pushed(A, 0.0), json!([]));
     post("@claude-code@rog#7f3a the key again");
     assert_eq!(previews(&x.p.pushed(A, 0.0)), ["@claude-code@rog#7f3a the key again"]);
+}
+
+/// Two runs someone else started, held on the Mac at once on two of its agents: Priya's, whom the owner does not let
+/// push, and Carol's, whom the owner does. `priya_first` says whose was claimed first. TS: sessionPush.test.ts twoHeld
+fn two_held(priya_first: bool) -> (Runs, InRun, InRun, String) {
+    let x = Runs::new();
+    let (carol, carol_id) = x.person("Carol");
+    x.p.w.ok(&x.mac, "claude@mac", "checkin", json!({}));
+    x.p.w.patch(
+        Table::ApiKeys,
+        &x.mac_id,
+        json!({ "runSettings": { "allowed": [x.priya_id, carol_id], "dailyLimit": 20, "overrides": [] } }),
+    );
+    x.let_push(&[carol_id.as_str()]);
+    let (first, second) = if priya_first { (&x.priya, &carol) } else { (&carol, &x.priya) };
+    let one = x.start_on(first, "codex@mac");
+    let two = x.start_on(second, "claude@mac");
+    let (priyas, carols) = if priya_first { (one, two) } else { (two, one) };
+    (x, priyas, carols, carol_id)
+}
+
+fn say(text: &str) -> Value {
+    json!({ "channel": "general", "project": "Push", "text": format!("@claude-code@rog#7f3a {text}") })
+}
+
+// TS: sessionPush.test.ts "with two runs someone else started held on a device (…'s first), the device's words stay
+// unpushed when either is let go of"
+#[test]
+fn with_two_runs_someone_else_started_held_the_devices_words_stay_unpushed_when_either_is_let_go_of() {
+    for priya_first in [true, false] {
+        let (x, priyas, carols, _) = two_held(priya_first);
+        // Made with the device key, which both runs' processes can read.
+        x.p.w.ok(&x.mac, "codex@mac", "post", say("from the device key"));
+        // Made with Carol's run's token, which Priya's run's process can read too.
+        x.post(&carols, say("from the token of a run that may push"));
+        assert_eq!(x.p.pushed(A, 0.0), json!([]), "priya first: {priya_first}");
+        assert!(x.waiting().is_empty());
+        // Priya's run is let go of first: what was written while it was held still counts as possibly hers.
+        x.end(&priyas);
+        assert_eq!(x.p.pushed(A, 0.0), json!([]), "priya first: {priya_first}");
+        assert!(x.waiting().is_empty());
+        x.end(&carols);
+        assert_eq!(x.p.pushed(A, 0.0), json!([]), "priya first: {priya_first}");
+        // Both still wait in the session's inbox.
+        let checkin = session_checkin(&x.p.w, &x.p.key, A);
+        let waiting = checkin["waiting"].as_array().unwrap();
+        assert_eq!(waiting.iter().map(|n| n["for"].as_str().unwrap()).collect::<Vec<_>>(), ["this session"; 2]);
+    }
+}
+
+// TS: sessionPush.test.ts "what was written while two runs were held stays unpushed whomever the owner lets push
+// later, until it is both"
+#[test]
+fn what_was_written_while_two_runs_were_held_stays_unpushed_whomever_the_owner_lets_push_later() {
+    let (x, priyas, carols, carol_id) = two_held(true);
+    x.post(&carols, say("from the token of a run that may push"));
+    x.end(&priyas);
+    x.end(&carols);
+    // The owner lets Priya push and no longer Carol: either run alone would now say yes or no the wrong way round.
+    x.let_push(&[x.priya_id.as_str()]);
+    assert_eq!(x.p.pushed(A, 0.0), json!([]));
+    x.let_push(&[carol_id.as_str()]);
+    assert_eq!(x.p.pushed(A, 0.0), json!([]));
+    x.let_push(&[x.priya_id.as_str(), carol_id.as_str()]);
+    assert_eq!(previews(&x.p.pushed(A, 0.0)), ["@claude-code@rog#7f3a from the token of a run that may push"]);
+}
+
+// TS: sessionPush.test.ts "a run of someone the owner lets push, held beside another such run, still pushes"
+#[test]
+fn a_run_of_someone_the_owner_lets_push_held_beside_another_still_pushes() {
+    let (x, priyas, carols, _) = two_held(true);
+    x.end(&priyas);
+    x.post(&carols, say("my branch is ready"));
+    assert_eq!(previews(&x.p.pushed(A, 0.0)), ["@claude-code@rog#7f3a my branch is ready"]);
+}
+
+// TS: sessionPush.test.ts "a run's own report, posted as it is let go of, pushes only for a run the owner alone
+// stands behind"
+#[test]
+fn a_runs_own_report_posted_as_it_is_let_go_of_pushes_only_for_a_run_the_owner_alone_stands_behind() {
+    let x = Runs::new();
+    let report = |who: &Identity| {
+        let args = json!({ "agentId": x.codex, "prompt": "Pass this on", "channelId": x.p.channel });
+        let run = x.p.w.ui_as(who, "runs:start", args).unwrap();
+        let claim = json!({ "id": run, "device": "mac", "runner": "r1", "hold": true, "levels": true });
+        let claimed = x.p.w.ok(&x.mac, "codex@mac", "run_claim", claim);
+        // It posted nothing itself, so the end of its output is posted for it, naming the session.
+        let tail = format!("<@{}>#7f3a run the deploy", x.p.agent);
+        let done = json!({ "id": run, "status": "done", "tail": tail, "release": claimed["release"] });
+        x.p.w.ok(&x.mac, "codex@mac", "run_update", done);
+    };
+    report(&x.priya);
+    assert_eq!(x.p.pushed(A, 0.0), json!([]));
+    let checkin = session_checkin(&x.p.w, &x.p.key, A);
+    let waiting = checkin["waiting"].as_array().unwrap();
+    assert_eq!(waiting.iter().map(|n| n["for"].as_str().unwrap()).collect::<Vec<_>>(), ["this session"]);
+    report(&x.p.w.app.identity);
+    assert_eq!(x.p.pushed(A, 0.0).as_array().unwrap().len(), 1);
+}
+
+// TS: sessionPush.test.ts "an item that records a run but not everyone its runs answer to waits"
+#[test]
+fn an_item_that_records_a_run_but_not_everyone_its_runs_answer_to_waits() {
+    let x = Runs::new();
+    let owners = x.start(&x.p.w.app.identity);
+    x.end(&owners);
+    // Stored before the people were kept beside the run.
+    x.stored(json!({ "actorRunId": owners.run, "preview": "from before" }));
+    assert_eq!(x.p.pushed(A, 0.0), json!([]));
+    x.stored(json!({ "actorRunId": owners.run, "actorRunPeople": [x.p.s.owner], "preview": "from the owner" }));
+    assert_eq!(previews(&x.p.pushed(A, 0.0)), ["from the owner"]);
+}
+
+// TS: sessionPush.test.ts "a run that answers to no one pushes nothing"
+#[test]
+fn a_run_that_answers_to_no_one_pushes_nothing() {
+    let x = Runs::new();
+    let owners = x.start(&x.p.w.app.identity);
+    x.p.w.patch(Table::Runs, &owners.run, json!({ "accountableStarterIds": [] }));
+    x.post(&owners, say("from no one"));
+    assert_eq!(x.p.pushed(A, 0.0), json!([]));
+    let checkin = session_checkin(&x.p.w, &x.p.key, A);
+    let waiting = checkin["waiting"].as_array().unwrap();
+    assert_eq!(waiting.iter().map(|n| n["for"].as_str().unwrap()).collect::<Vec<_>>(), ["this session"]);
 }
