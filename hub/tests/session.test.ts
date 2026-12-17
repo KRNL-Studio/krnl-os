@@ -1,6 +1,7 @@
 // Our own sign-in (server/session.ts) against a fake WorkOS: what it sends, the cookies it sets, and
 // what it refuses.
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { internal } from '../convex/_generated/api';
 import { emailKey, handleSession, safeReturn, waitText, type SignInGate } from '../server/session';
 import { setup } from './setup';
@@ -297,13 +298,45 @@ test('without an API key sign-in says it is not set up, and other paths are left
   expect(await handleSession(new Request(`${ORIGIN}/api/rpc`, { method: 'POST' }), gate)).toBeNull();
 });
 
-test('signing out revokes the WorkOS session and clears the cookie', async () => {
-  const payload = Buffer.from(JSON.stringify({ sid: 'session_9' })).toString('base64url');
-  const res = await post('signout', {}, { authorization: `Bearer x.${payload}.y` });
-  expect(calls).toEqual([
+/** An access token for client_main, signed with `key` (WorkOS's own unless another is given). */
+async function accessToken(claims: Record<string, unknown>, key?: CryptoKey) {
+  const { privateKey } = await workosKeys;
+  return new SignJWT(claims)
+    .setProtectedHeader({ alg: 'RS256', kid: 'workos-1' })
+    .setIssuer('https://api.workos.com/user_management/client_main')
+    .setSubject('user_1')
+    .setExpirationTime(Math.floor(Date.now() / 1000) - 60)
+    .sign(key ?? privateKey);
+}
+const workosKeys = generateKeyPair('RS256', { extractable: true });
+const revoked = () => calls.filter((c) => c.path === '/user_management/sessions/revoke');
+
+async function servingKeys() {
+  const jwk = { ...(await exportJWK((await workosKeys).publicKey)), kid: 'workos-1', alg: 'RS256', use: 'sig' };
+  const before = reply;
+  reply = (path, body) => (path === '/sso/jwks/client_main' ? Response.json({ keys: [jwk] }) : before(path, body));
+}
+
+test('signing out revokes the WorkOS session a signed token names, expired or not, and clears the cookie', async () => {
+  await servingKeys();
+  const res = await post('signout', {}, { authorization: `Bearer ${await accessToken({ sid: 'session_9' })}` });
+  expect(revoked()).toEqual([
     { path: '/user_management/sessions/revoke', body: { session_id: 'session_9' }, auth: 'Bearer sk_test_key' },
   ]);
   expect(cookies(res)[0]).toMatch(/^krnl_session=; .*Max-Age=0/);
+});
+
+test('signing out with a token WorkOS did not sign only clears the cookie', async () => {
+  await servingKeys();
+  const unsigned = `x.${Buffer.from(JSON.stringify({ sid: 'session_9' })).toString('base64url')}.y`;
+  const forged = await accessToken({ sid: 'session_9' }, (await generateKeyPair('RS256')).privateKey);
+  const none = `${Buffer.from(JSON.stringify({ alg: 'none' })).toString('base64url')}.${Buffer.from(JSON.stringify({ sid: 'session_9', iss: 'https://api.workos.com/user_management/client_main' })).toString('base64url')}.`;
+  for (const token of [unsigned, forged, none]) {
+    const res = await post('signout', {}, { authorization: `Bearer ${token}` });
+    expect(res.status).toBe(200);
+    expect(cookies(res)[0]).toMatch(/^krnl_session=; .*Max-Age=0/);
+  }
+  expect(revoked()).toEqual([]);
 });
 
 /* KOB-28: open sign-up. Every code sent costs an email and a WorkOS call, and every code tried is a guess,

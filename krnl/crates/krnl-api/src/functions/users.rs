@@ -63,7 +63,10 @@ pub fn users_ensure(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         .or_else(|| local_part(&id.email))
         .or_else(|| hint.email.as_deref().and_then(local_part))
         .unwrap_or_else(|| "Someone".into());
-    let email = Some(id.email.clone()).filter(|e| !e.is_empty()).or(hint.email);
+    // On a hosted core the sign-in says who someone is, so an email the app offers is not kept: a person
+    // signed in without one has none on file. This device's own core and its test people take the app's.
+    let offered = hint.email.filter(|_| !ctx.app.remote_auth.is_remote());
+    let email = Some(id.email.clone()).filter(|e| !e.is_empty()).or(offered);
     let avatar = hint.avatar_url.filter(|u| u.starts_with("https://"));
     if let Some(existing) = ctx.user(w)? {
         sign_in::bind(w, &id.token_identifier, str_of(&existing, "_id"), Via::Ensure)?;

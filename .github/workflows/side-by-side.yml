@@ -63,15 +63,15 @@ env:
 jobs:
   side-by-side:
     name: side-by-side (G1)
-    # On pull requests it runs only with the side-by-side label: it takes ~20 min of a Boat VM.
+    # On pull requests it runs only with the side-by-side label: it takes ~20 min of a runner.
     # The path filter above still skips it when the labelled PR cannot affect the comparison.
     if: >-
       github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
       contains(github.event.pull_request.labels.*.name, 'side-by-side') &&
       (github.event.action != 'labeled' || github.event.label.name == 'side-by-side'))
-    # A Boat VM: Ubuntu 24.04, as the guest this used. postgres.sh installs PostgreSQL 17 there.
-    runs-on: boat
+    # GitHub's Ubuntu 24.04, as the guest this used. postgres.sh installs PostgreSQL 17 there.
+    runs-on: ubuntu-24.04
     # The cold build, the comparison and cleanup.
     timeout-minutes: 120
     env:

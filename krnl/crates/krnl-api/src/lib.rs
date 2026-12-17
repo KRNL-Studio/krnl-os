@@ -126,7 +126,21 @@ impl Secrets {
         rand::rngs::OsRng.fill_bytes(&mut s.topic);
         s
     }
+
+    /// The secrets of a core on `store`. Realtime passes are signed with a secret of this database's own,
+    /// derived from its key and its device id (`Store::derive_secret`), so a pass handed out before a restart
+    /// still holds after it until it runs out: a window left open across a restart, or a server's deploy, can
+    /// join again with the pass it has, and its client then asks again for what it shows. A pass from another
+    /// database fails, even one opened with the same key. The topic secret is new on each launch, so the
+    /// topics a window had are not announced on again: the queries it asks again name the new ones.
+    pub fn of(store: &Store) -> Self {
+        let label = format!("{REALTIME_PASS_LABEL}:{}", store.device());
+        Secrets { realtime: store.derive_secret(&label), ..Secrets::random() }
+    }
 }
+
+/// The label of the secret realtime passes are signed with (`Secrets::of`).
+const REALTIME_PASS_LABEL: &str = "realtime-pass";
 
 pub struct App {
     pub store: Store,
@@ -277,7 +291,7 @@ impl Drop for SocketSlot {
 
 impl App {
     pub fn new(store: Store, identity: Identity, ui: Option<PathBuf>) -> Self {
-        let secrets = Secrets::random();
+        let secrets = Secrets::of(&store);
         let mut token = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut token);
         let kit_key = agent_kit::KitKey::from_seed(&store.derive_secret(agent_kit::KEY_LABEL));
@@ -1456,6 +1470,31 @@ mod tests {
         let store = Store::open_for_test(&dir.path().join("krnl.db"), &[3u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
         (dir, App::new(store, me, None))
+    }
+
+    #[test]
+    fn a_realtime_pass_still_holds_after_the_core_restarts_on_the_same_database() {
+        // A window left open across a restart joins again with the pass it holds (F04): the new launch has to
+        // take it, while a core on another database refuses it, even one opened with the same key.
+        let (dir, first) = app("pass-restart");
+        let pass = realtime::pass(&first.secrets.realtime, Some("me"), &["w1".to_owned()], None);
+        let token = pass["pass"]["token"].as_str().unwrap().to_owned();
+        let topic = first.secrets.topic;
+        drop(first);
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[3u8; 32]).unwrap();
+        let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: String::new() };
+        let again = App::new(store, me, None);
+        let claims = realtime::verify(&again.secrets.realtime, &token).expect("the restarted core takes its own pass");
+        assert_eq!(claims.user.as_deref(), Some("me"));
+        assert_ne!(again.secrets.topic, topic, "the topic secret is still new on each launch");
+        let other_dir = test_dir("krnl-caller-pass-other-");
+        let other = Store::open_for_test(&other_dir.path().join("krnl.db"), &[3u8; 32]).unwrap();
+        let other = App::new(
+            other,
+            Identity { token_identifier: "local|me".into(), name: "Me".into(), email: String::new() },
+            None,
+        );
+        assert!(realtime::verify(&other.secrets.realtime, &token).is_none(), "another database's core refuses it");
     }
 
     fn naming(person: &str) -> HeaderMap {

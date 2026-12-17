@@ -64,11 +64,11 @@ fn once(text: &[u16]) -> Vec<u16> {
     let word_start = |before, u| !word(before) && word(u);
     let mut t = pem_blocks(text);
     replace_all(&mut t, dash, private_key_at);
-    replace_all(&mut t, |before, u| !token(before) && one_of(u, "srwgxhnAyG1vSdl"), provider_at);
+    replace_all(&mut t, |before, u| !token(before) && one_of(u, "srwgxhnAyG1vSdlMNO"), provider_at);
     replace_all(&mut t, |before, u| !token(before) && u == b'e' as u16, jwt_at);
     replace_all(&mut t, |before, u| !word(before) && one_of(u, "apd"), device_key_at);
     replace_all(&mut t, |before, u| !word(before) && u == b'B' as u16, bearer_at);
-    replace_all(&mut t, |before, u| !scheme(before) && letter(u), url_at);
+    replace_all(&mut t, |before, u| (!scheme(before) || before == b'.' as u16) && letter(u), url_at);
     replace_all(&mut t, word_start, password_at);
     replace_all(&mut t, word_start, secret_at);
     replace_all(&mut t, word_start, key_at);
@@ -488,6 +488,9 @@ enum Tail {
     Slack,
     /// SendGrid's `[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}`, after `SG.`.
     TwoParts,
+    /// Discord's `[A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.(?:[A-Za-z0-9_-]{38}|[A-Za-z0-9_-]{27})`, after its
+    /// first letter. Each part is the whole run of token characters, as a dot or no token character must follow it.
+    Discord,
 }
 
 /// Each prefix, with `[...]` for any one of the characters inside, and what follows it. An
@@ -526,6 +529,7 @@ const PROVIDERS: &[(&str, Tail)] = &[
     ("lin_api_", Tail::AtLeast(alnum, 30)),
     ("secret_", Tail::AtLeast(alnum, 36)),
     ("ntn_", Tail::AtLeast(alnum, 36)),
+    ("[MNO]", Tail::Discord),
 ];
 
 /// `pattern` at `i`, where `[...]` stands for any one of the characters inside: where it ends.
@@ -581,13 +585,21 @@ fn tail_end(s: &[u16], i: usize, tail: &Tail) -> Option<usize> {
             (first - i >= 20 && is(s, first, b'.')).then_some(())?;
             at_least(s, first + 1, token, 20)
         }
+        Tail::Discord => {
+            let first = run(s, i, token);
+            ((23..=25).contains(&(first - i)) && is(s, first, b'.')).then_some(())?;
+            let second = run(s, first + 1, token);
+            (second - (first + 1) == 6 && is(s, second, b'.')).then_some(())?;
+            let third = run(s, second + 1, token);
+            [27, 38].contains(&(third - (second + 1))).then_some(third)
+        }
     }
 }
 
 /// RULES[1], `(?<![A-Za-z0-9_-])(?:sk-ant-...|...)(?![A-Za-z0-9_-])`: a key that begins with its
 /// provider's prefix, the first of them that matches. TS: hub/public/agent/atlas-redact.mjs:37
 fn provider_at(s: &[u16], i: usize) -> Option<Found> {
-    if !after_none(s, i, token) || !at(s, i, |u| one_of(u, "srwgxhnAyG1vSdl")) {
+    if !after_none(s, i, token) || !at(s, i, |u| one_of(u, "srwgxhnAyG1vSdlMNO")) {
         return None;
     }
     PROVIDERS.iter().find_map(|(prefix, tail)| tail_end(s, prefix_at(s, i, prefix)?, tail)).map(|end| whole(i, end))
@@ -661,20 +673,23 @@ fn bearer_at(s: &[u16], i: usize) -> Option<Found> {
         .then_some(Found { end, swap: Swap::Replace { keep: scheme, with: " [redacted]", quote: None } })
 }
 
-/// RULES[5], `/(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)(?!\[redacted\]@)[^\s@/]{3,}@/gi`:
+/// RULES[5], `/(?:(?<![a-z0-9+.-])|(?<=\[(?:redacted|blob)\]\.))([a-z][a-z0-9+.-]*:\/\/[^\s:/@]*:)(?!\[redacted\]@)[^\s@/]{3,}@/gi`:
 /// user:password@ in a URL, made `${m[1]}[redacted]@`. The scheme, the user and the password are
 /// each the whole run of what they may have, as `://`, `:` and `@` must follow them and none of
-/// them can be in the run before it. TS: hub/public/agent/atlas-redact.mjs:78
+/// them can be in the run before it. The scheme may also follow a dot after a `[redacted]` or
+/// `[blob]`, in either case. TS: hub/public/agent/atlas-redact.mjs:79
 fn url_at(s: &[u16], i: usize) -> Option<Found> {
-    if !after_none(s, i, scheme) || !at(s, i, letter) {
+    let after_mark = ends_as(s, i, "[redacted].", true) || ends_as(s, i, "[blob].", true);
+    if !(after_none(s, i, scheme) || after_mark) || !at(s, i, letter) {
         return None;
     }
     let colon = run(s, i, scheme);
     if !starts(s, colon, "://") {
         return None;
     }
+    // The user may be empty, as in `redis://:password@host`.
     let user = run(s, colon + 3, |u| !(space(u) || one_of(u, ":/@")));
-    if user == colon + 3 || !is(s, user, b':') || starts_any_case(s, user + 1, "[redacted]@") {
+    if !is(s, user, b':') || starts_any_case(s, user + 1, "[redacted]@") {
         return None;
     }
     let password = run(s, user + 1, |u| !(space(u) || one_of(u, "@/")));
@@ -823,7 +838,7 @@ fn password_at(s: &[u16], i: usize) -> Option<Found> {
     Some(unless_refused(ok, named(value, end)))
 }
 
-/// RULES[7], `\b([A-Za-z0-9_]{0,40}(?:API_?KEY|SECRET|TOKEN|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIALS?)[A-Za-z0-9_]{0,40}OP)VALUE(8)`
+/// RULES[7], `\b([A-Za-z0-9_]{0,40}(?:API_?KEY|SECRET|TOKEN|PRIVATE_?KEY|ACCESS_?KEY|ACCOUNT_?KEY|CREDENTIALS?)[A-Za-z0-9_]{0,40}OP)VALUE(8)`
 /// with `gi`, made `${m[1]}[redacted]` unless the value is code. TS: hub/public/agent/atlas-redact.mjs:91
 fn secret_at(s: &[u16], i: usize) -> Option<Found> {
     let name = word_at(s, i, 40 + "CREDENTIALS".len() + 40)?;
@@ -836,6 +851,8 @@ fn secret_at(s: &[u16], i: usize) -> Option<Found> {
         "PRIVATE_KEY",
         "ACCESSKEY",
         "ACCESS_KEY",
+        "ACCOUNTKEY",
+        "ACCOUNT_KEY",
         "CREDENTIAL",
         "CREDENTIALS",
     ];
@@ -1104,6 +1121,24 @@ mod tests {
             ("Authorization: Bearer abcdefghijklmnopqrstuvwxyz", "Authorization: Bearer [redacted]", 1),
             ("postgres://admin:s3cret@db:5432", "postgres://admin:[redacted]@db:5432", 1),
             ("x://u:[REDACTED]@h", "x://u:[REDACTED]@h", 0),
+            // A URL with a password and no user.
+            ("redis://:s3cretpass@cache:6379", "redis://:[redacted]@cache:6379", 1),
+            ("[redacted].postgres://admin:hunter2@db", "[redacted].postgres://admin:[redacted]@db", 1),
+            ("[BLOB].redis://:s3cretpass@cache", "[BLOB].redis://:[redacted]@cache", 1),
+            ("x.postgres://admin:hunter2@db", "x.postgres://admin:[redacted]@db", 1),
+            ("ftp://:21@example.com", "ftp://:21@example.com", 0),
+            // A Discord token: M, N or O, then three dotted parts.
+            // Written in parts, so the file holds nothing shaped like a token.
+            (
+                concat!("Bot MTA4NjQ1NjE4NzQ2MjE0MjA5Ng", ".GxYz12.", "abcdefghijklmnopqrstuvwxyz0123456789AB"),
+                "Bot [redacted]",
+                1,
+            ),
+            (
+                "PTA4NjQ1NjE4NzQ2MjE0MjA5Ng.GxYz12.abcdefghijklmnopqrstuvwxyz0123456789AB",
+                "PTA4NjQ1NjE4NzQ2MjE0MjA5Ng.GxYz12.abcdefghijklmnopqrstuvwxyz0123456789AB",
+                0,
+            ),
         ]);
     }
 
@@ -1119,6 +1154,11 @@ mod tests {
             ("API_KEY=${MY_API_KEY}", "API_KEY=${MY_API_KEY}", 0),
             ("TOKEN=process.env.TOKEN", "TOKEN=process.env.TOKEN", 0),
             ("max_tokens: 4096", "max_tokens: 4096", 0),
+            (
+                "AccountName=acme;AccountKey=Zm9vYmFyZm9vYmFyZm9vYmFy+/==;EndpointSuffix=core.windows.net",
+                "AccountName=acme;AccountKey=[redacted];EndpointSuffix=core.windows.net",
+                1,
+            ),
             ("STRIPE_KEY=live9f3k2j4h5g6d7s8a", "STRIPE_KEY=[redacted]", 1),
             ("keyboard = createShortcut(options)", "keyboard = createShortcut(options)", 0),
             // Five parts before KEY are one too many.
@@ -1226,19 +1266,26 @@ mod tests {
     }
 
     /// redact_cases.json: what today's atlas-redact.mjs makes of each text (tools/redact-cases.mjs
-    /// writes it), the text and the count both.
+    /// writes it), the text and the count both. The file keeps each string as base64 of its UTF-8 in short
+    /// runs, as the cases are made to look like keys.
     #[test]
     fn every_case_comes_out_as_todays_code_makes_it() {
+        use base64::Engine;
         #[derive(serde::Deserialize)]
         struct Case {
             text: String,
             out: String,
             redacted: usize,
         }
+        fn kept(s: &str) -> String {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(s.replace(' ', "")).unwrap();
+            String::from_utf8(bytes).unwrap()
+        }
         let cases: Vec<Case> = serde_json::from_str(include_str!("redact_cases.json")).unwrap();
         assert_eq!(cases.len(), 400);
         for c in &cases {
-            assert_eq!(remove_secrets(&c.text), (c.out.clone(), c.redacted), "{:?}", c.text);
+            let (text, out) = (kept(&c.text), kept(&c.out));
+            assert_eq!(remove_secrets(&text), (out, c.redacted), "{text:?}");
         }
     }
 }

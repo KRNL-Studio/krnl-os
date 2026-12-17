@@ -127,7 +127,7 @@ test('incoming messages follow the bottom and preserve a reader above it',async(
 });
 
 test('code and table overflow stays inside a focusable box',async({page})=>{
- await loadPreview(page,'/w/ws1/chat/c_general');const code=page.getByRole('region',{name:'Code block'}).last();await code.waitFor();
+ await loadPreview(page,'/w/ws1/chat/c_general');const code=page.getByRole('group',{name:'Code block'}).last();await code.waitFor();
  expect(await code.evaluate(el=>el.scrollWidth>el.clientWidth)).toBe(true);
  await code.evaluate(el=>{el.scrollLeft=100});expect(await code.evaluate(el=>el.scrollLeft)).toBeGreaterThan(0);
  await loadPreview(page,'/w/ws1/p/p_vale/docs/d1');const table=page.getByRole('region',{name:/Document table/});await table.waitFor();

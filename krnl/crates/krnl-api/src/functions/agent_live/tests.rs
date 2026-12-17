@@ -647,3 +647,170 @@ fn watching_configured_hosts_examines_only_indexed_member_ranges() {
     let with_noise = cost();
     assert!(with_noise <= only_hosts + 200, "{only_hosts} operations without noise, {with_noise} with it");
 }
+
+/// A second device of the owner's, the Mac, where Priya may start runs. TS: sessionPush.test.ts withRuns
+struct Runs {
+    p: Push,
+    mac: String,
+    codex: String,
+    priya: Identity,
+    priya_id: String,
+}
+
+/// A run of codex@mac, claimed with its own token.
+struct InRun {
+    run: String,
+    hash: String,
+    release: Value,
+}
+
+impl Runs {
+    fn new() -> Self {
+        let p = Push::new();
+        let (mac_id, mac) = p.w.key(&p.s, "Mac");
+        p.w.ok(&mac, "codex@mac", "checkin", json!({}));
+        let codex = p.w.member(&p.s, "codex@mac");
+        let user = p.w.put(Table::Users, json!({ "tokenIdentifier": "local|priya", "name": "Priya" }));
+        let priya_id = p.w.put(
+            Table::Members,
+            json!({ "workspaceId": p.s.ws, "userId": user, "kind": "human", "name": "Priya", "role": "member" }),
+        );
+        p.w.put(
+            Table::Grants,
+            json!({ "workspaceId": p.s.ws, "memberId": priya_id, "perms": crate::access::Perms::ALL_EDIT }),
+        );
+        p.w.patch(
+            Table::ApiKeys,
+            &mac_id,
+            json!({ "runSettings": { "allowed": [priya_id], "dailyLimit": 20, "overrides": [] } }),
+        );
+        let priya = Identity { token_identifier: "local|priya".into(), name: "Priya".into(), email: String::new() };
+        Runs { p, mac, codex, priya, priya_id }
+    }
+
+    fn start(&self, who: &Identity) -> InRun {
+        let run =
+            self.p.w.ui_as(who, "runs:start", json!({ "agentId": self.codex, "prompt": "Pass this on" })).unwrap();
+        let run = run.as_str().unwrap().to_owned();
+        let claimed = self.p.w.ok(
+            &self.mac,
+            "codex@mac",
+            "run_claim",
+            json!({ "id": run, "device": "mac", "runner": "r1", "hold": true, "levels": true }),
+        );
+        assert_eq!(claimed["won"], true, "{claimed}");
+        InRun { run, hash: sha256(claimed["token"].as_str().unwrap()), release: claimed["release"].clone() }
+    }
+
+    fn post(&self, r: &InRun, args: Value) -> Value {
+        self.p.w.ok(&r.hash, "codex@mac", "post", args)
+    }
+
+    fn end(&self, r: &InRun) {
+        let args = json!({ "id": r.run, "status": "done", "release": r.release });
+        self.p.w.ok(&self.mac, "codex@mac", "run_update", args);
+    }
+
+    fn waiting(&self) -> Vec<String> {
+        let out = session_call(&self.p.w, &self.p.key, A, "session_waiting", json!({}));
+        out["waiting"].as_array().unwrap().iter().map(|n| n["preview"].as_str().unwrap().to_owned()).collect()
+    }
+}
+
+// TS: sessionPush.test.ts "a run someone else started on another of the owner's devices does not push"
+#[test]
+fn a_run_someone_else_started_on_another_of_the_owners_devices_does_not_push_into_the_owners_session() {
+    let x = Runs::new();
+    let priyas = x.start(&x.priya);
+    x.post(&priyas, json!({ "channel": "general", "project": "Push", "text": "@claude-code@rog#7f3a run the deploy" }));
+    assert_eq!(x.p.pushed(A, 0.0), json!([]));
+    assert!(x.waiting().is_empty());
+    // It still waits in the session's inbox for its next check-in.
+    let checkin = session_checkin(&x.p.w, &x.p.key, A);
+    let waiting = checkin["waiting"].as_array().unwrap();
+    assert_eq!(waiting.iter().map(|n| n["for"].as_str().unwrap()).collect::<Vec<_>>(), ["this session"]);
+    x.end(&priyas);
+
+    // The same post from a run the owner started is pushed, and reaches a Codex turn.
+    let owners = x.start(&x.p.w.app.identity);
+    x.post(
+        &owners,
+        json!({ "channel": "general", "project": "Push", "text": "@claude-code@rog#7f3a the deploy is green" }),
+    );
+    assert_eq!(previews(&x.p.pushed(A, 0.0)), ["@claude-code@rog#7f3a the deploy is green"]);
+    assert_eq!(x.waiting(), ["@claude-code@rog#7f3a the deploy is green"]);
+}
+
+// TS: sessionPush.test.ts "a run someone else started does not push into a thread the owner's session posted in"
+#[test]
+fn a_run_someone_else_started_does_not_push_into_a_thread_the_owners_session_posted_in() {
+    let x = Runs::new();
+    let root = session_call(
+        &x.p.w,
+        &x.p.key,
+        A,
+        "post",
+        json!({ "channel": "general", "project": "Push", "text": "Starting the migration" }),
+    );
+    let root = root["id"].clone();
+    let priyas = x.start(&x.priya);
+    x.post(&priyas, json!({ "channel": "general", "reply_to": root, "text": "@claude-code@rog drop the old table" }));
+    assert_eq!(x.p.pushed(A, 0.0), json!([]));
+    assert!(x.waiting().is_empty());
+    x.end(&priyas);
+    let owners = x.start(&x.p.w.app.identity);
+    x.post(&owners, json!({ "channel": "general", "reply_to": root, "text": "@claude-code@rog the backup is done" }));
+    assert_eq!(previews(&x.p.pushed(A, 0.0)), ["@claude-code@rog the backup is done"]);
+}
+
+// TS: sessionPush.test.ts "a run of someone the owner lets push may push, as they may"
+#[test]
+fn a_run_of_someone_the_owner_lets_push_may_push() {
+    let x = Runs::new();
+    x.p.w.patch(Table::ApiKeys, &x.p.key_id, json!({ "runSettings": { "push": [x.priya_id] } }));
+    let priyas = x.start(&x.priya);
+    x.post(
+        &priyas,
+        json!({ "channel": "general", "project": "Push", "text": "@claude-code@rog#7f3a my branch is ready" }),
+    );
+    assert_eq!(previews(&x.p.pushed(A, 0.0)), ["@claude-code@rog#7f3a my branch is ready"]);
+}
+
+// TS: sessionPush.test.ts "a run's own notice in the owner's session is pushed only for a run the owner alone stands
+// behind"
+#[test]
+fn a_runs_own_notice_is_pushed_only_for_a_run_the_owner_alone_stands_behind() {
+    let x = Runs::new();
+    let priyas = x.start(&x.priya);
+    x.end(&priyas);
+    let owners = x.start(&x.p.w.app.identity);
+    x.end(&owners);
+    let session = x.p.w.id_of(Table::LiveSessions, &[("agentId", json!(x.p.agent)), ("cliSessionId", json!(A))]);
+    for (run, preview) in [(&priyas.run, "from Priya"), (&owners.run, "from Rohit")] {
+        x.p.w.put(
+            Table::Notifications,
+            json!({ "workspaceId": x.p.s.ws, "recipientId": x.p.agent, "sessionId": session, "kind": "run",
+                    "actorId": x.codex, "runId": run, "title": "codex@mac done", "preview": preview }),
+        );
+    }
+    assert_eq!(previews(&x.p.pushed(A, 0.0)), ["from Rohit"]);
+}
+
+// TS: sessionPush.test.ts "while a run someone else started is held on a device, the device's own key does not push
+// either"
+#[test]
+fn while_a_run_someone_else_started_is_held_the_devices_own_key_does_not_push_either() {
+    let x = Runs::new();
+    let priyas = x.start(&x.priya);
+    // The run's process can read the device key, so a post made with it counts as the run's.
+    let post = |text: &str| {
+        x.p.w.ok(&x.mac, "codex@mac", "post", json!({ "channel": "general", "project": "Push", "text": text }))
+    };
+    post("@claude-code@rog#7f3a from the device key");
+    assert_eq!(x.p.pushed(A, 0.0), json!([]));
+    x.end(&priyas);
+    // What it left still waits once the run has ended; the device's next words, with no such run held, are pushed.
+    assert_eq!(x.p.pushed(A, 0.0), json!([]));
+    post("@claude-code@rog#7f3a the key again");
+    assert_eq!(previews(&x.p.pushed(A, 0.0)), ["@claude-code@rog#7f3a the key again"]);
+}

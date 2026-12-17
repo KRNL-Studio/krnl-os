@@ -524,3 +524,34 @@ fn an_agents_mention_can_reach_a_sibling_session_but_never_its_own() {
     assert_eq!(n["preview"], "@codex@mac#bbbb");
     assert_eq!(w.app.store.read(|r| r.count(Table::Notifications, &[("recipientId", json!(agent))])).unwrap(), 1);
 }
+
+// TS: messages.test.ts, "a guest mentions only people their directory shows: anyone else stays unnamed and is not
+// told"
+#[test]
+fn a_guest_mentions_only_people_their_directory_shows() {
+    let (w, vale, vale_chat) = messages_world("guest-mentions");
+    let ops = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Ops" }));
+    let guest = |letters: &str, project: &Value| {
+        let who = person(letters);
+        w.ok(&who, "users:ensure", json!({}));
+        let code = w.ok(&w.owner, "rooms:createCode", json!({ "workspaceId": w.ws, "projectId": project }));
+        w.ok(&who, "rooms:enter", json!({ "code": code["display"] }));
+        who
+    };
+    let gita = guest("gita", &json!(vale));
+    let olu = guest("olu", &ops);
+    let members = w.ok(&w.owner, "members:list", json!({ "workspaceId": w.ws }));
+    let olu_id = members.as_array().unwrap().iter().find(|m| m["member"]["name"] == "Olu").unwrap()["member"]["_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let body = format!("<@{olu_id}> and <@{}>", w.me);
+    let id = w.ok(&gita, "messages:send", json!({ "channelId": vale_chat, "body": body }));
+    let thread = w.ok(&gita, "messages:thread", json!({ "rootId": id }));
+    assert_eq!(thread["root"]["names"], json!({ w.me.clone(): "Rohit" }));
+    assert_eq!(w.ok(&olu, "inbox:list", json!({ "workspaceId": w.ws })), json!([]));
+    // A member's mention of the same person is named as before.
+    let said = w.ok(&w.owner, "messages:send", json!({ "channelId": vale_chat, "body": format!("<@{olu_id}>") }));
+    let thread = w.ok(&w.owner, "messages:thread", json!({ "rootId": said }));
+    assert_eq!(thread["root"]["names"], json!({ olu_id: "Olu" }));
+}

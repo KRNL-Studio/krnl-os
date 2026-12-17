@@ -289,8 +289,8 @@ Letter-spacing is set per step as `--text-*--letter-spacing` in `@theme`, so nob
 | 11 | `text-2xs` | 400, 500 (600 initials only) | +0.01em | Kbd, count badges, workspace tile initial |
 | 12 | `text-xs` | 400, 500 (600 initials only) | 0 | metadata, captions, badges, group labels, mono facts, initials in 24 and 32 px avatars |
 | 13 | `text-sm`, `text-base` | 400, 500 | -0.01em | everything working, workspace name (500) |
-| 15 | `text-md` | 500, 600 | -0.01em | section titles (500), dialog titles (600), doc body (400, 15/24) |
-| 17 | `text-lg` | 400, 600 | -0.012em | serif doc prose (400), phone titles (600) |
+| 15 | `text-md` | 500, 600 | -0.01em | section titles (500), dialog and phone header titles (600), doc body (400, 15/24) |
+| 17 | `text-lg` | 400, 600 | -0.012em | serif doc prose (400) |
 | 20 | `text-xl` | 600 | -0.018em | page and record titles |
 | 28 | `text-2xl` | 600 | -0.024em | doc title, first-run heading only |
 
@@ -444,11 +444,16 @@ clears. Phone: full width minus 16, above the safe area, actions in a "⋯" past
 
 ### 3.3 PageHeader
 
-44 px, panel ground, 1px `--border` bottom only when the body is scrolled (`data-scrolled`), padding 0 16
-(the trail's first crumb has 8 px of its own padding, so its text starts at 24). Left: phone sidebar trigger,
-then the **trail**. Right: `actions` (Toolbar rule, 3.5). Trail: parents 13/400 text-3, separators `/` text-3,
-last crumb 13/500 text-1; a project crumb carries its 8 px mark. Phone: back arrow + parent name, title 15/600.
-The chips row (3.5) is part of the sticky header block, under the 44 px row.
+The header is 44 px on desktop, on the panel ground. It has a 1 px `--border` below when the body scrolls
+(`data-scrolled`). The **trail** sits on the left and `actions` on the right (3.5). The 16 px padding and the
+first crumb's 8 px put its text at 24 px. Parents use 13/400 text-3, separators `/` text-3 and the last crumb
+13/500 text-1. A project crumb carries its 8 px mark.
+
+On a phone the header is 52 px below the safe area. The title is 15/600. Top-level pages start with the
+sidebar button. A child page starts with a back arrow and, from 430 px, its parent's name. A project's tab
+pages (4.2) keep the sidebar button and the project's name, with a channel switcher after a slash in chat.
+The 44 px project tabs sit below the header with a hairline underneath. The chips row (3.5) comes last in
+the sticky block.
 
 ```tsx
 type Crumb = { label: string; href?: string; markColour?: string; icon?: LucideIcon };
@@ -467,9 +472,12 @@ description paragraph. A section with no items does not render (no "None yet" li
 
 ### 3.5 Toolbar, Filter and Display
 
-The rule: **a page header shows at most four controls**, in this order: Filter, Display, view
-SegmentedControl, one creation action. Plus, on record pages only, a "⋯" menu. Search is not a box on list
-pages.
+**A page header shows at most four controls**. Filter comes first, then Display, the view SegmentedControl
+and one creation action. Record pages may add a "⋯" menu. On a phone a list page may use the last of its
+four places for a "⋯" menu. People with edit access to Agents get "New agent" in its header
+and "Start a run" in that menu. Only admins get "Connect a device". The menu also lists History. If
+History is the only action, show it directly. Connections keeps "Connect a client" and puts "Copy server
+URL" in the menu. Both phone menus have rows at least 44 px tall. Search is not a box on list pages.
 - **Filter** (28 px ghost, `ListFilter`, label "Filter" from 1024 px up): a Popover (not a Menu) holding the
   existing cmdk `Command`: a search field over the field list (Assignee, Folder, Status, Priority, Label,
   Pinned, Stale). Enter or click on a field opens its value page in the same popover; Backspace on an empty
@@ -480,7 +488,7 @@ pages.
 - **Chips row**: only when a filter is set; 36 px, inside the sticky header, chips then "Clear" (ghost xs).
 - Below 768 px: Filter and Display are icon buttons, the creation action a 44 px icon button, the view switch
   moves into Display, and the header carries no Search (the palette is in the sidebar title row and sheet).
-  Below 430 px the trail shows its last crumb only. The header never wraps.
+  Below 430 px the back arrow loses its label. Project tab pages keep the project name (3.3). The header never wraps.
 
 ```tsx
 type FilterField = { id: string; label: string; icon: LucideIcon; values: () => FilterValue[] | Promise<FilterValue[]> };
@@ -507,6 +515,7 @@ Phone: 32 px face, 44 hit.
   Open/Done pill and the Knowledge switch.
 - **Tabs** (page-level views: database views, settings on phone does not use tabs): 28 px items, 13/500
   text-2, active text-1 with a 2 px text-1 underline at the bottom of the 36 px bar, `--border` under the bar.
+  On a phone a project's tabs (4.2) fill a 44 px row that scrolls sideways.
 - **Switch**: 28 x 16 track, full radius; off `--ink-300`, on `--foreground`; thumb 12 px, `--background`
   when on, `--card` when off (dark) or white (light). Disabled 0.45.
 - **Checkbox**: 16 px, `--radius-xs`, 1px `--input`; checked fill `--foreground`, 12 px check in
@@ -654,6 +663,16 @@ rises above a box marked `data-toast-clear` (a composer, a dialog's or sheet's f
   emits); a bad shape renders Not found without a call. (2) A `null` result renders Not found. (3) An error
   whose message contains `ArgumentValidationError` (krnl says so; legacy dev does) renders Not found.
   (4) Anything else goes to the error panel. krnl gains side-by-side cases for an unknown and a malformed id.
+- **Databases and their rows** follow the contract with three additions (`databases/missing.tsx`).
+  (a) The id check also reads which table the id was made for (`lib/ids.ts isIdOf`, as both backends' argument
+  check reads it), so a cut-off link, or the id of a row in place of a database (or the reverse), is Not found
+  without a call. (b) Both backends answer a read of a database that is deleted or unknown with the error code
+  `not_found`, not `null`, so that code renders Not found; any other error still goes to the error panel.
+  (c) A row page whose database is there but whose row is not (deleted, of another database, or a bad row id)
+  is the row's Not found. A database: trail Knowledge + "Not found", line "This database does not exist or was
+  deleted", action "Go to Knowledge". A row: trail Knowledge, the database's name + "Not found", line "This row
+  does not exist or was deleted", action "Go to" the database's name. In a project the trail starts with the
+  project. The row's side peek keeps its short line, "Row unavailable", with the way back to the database.
 - **Error panel** (`PanelBoundary`): header stays; line "This page could not load", a 12 mono text-3 line with
   the short code if any, ghost "Try again" and "Copy details". Raw "Server Error" never shows. Offline: "You
   are offline. Changes will sync when you reconnect." as a 32 px bar at the top of the panel, text-2 on
@@ -710,12 +729,19 @@ with a "+" on hover (always on touch). From top:
    the header's foot. Apps lists the project's App Pages and shows only where the backend has them (the core, not
    the legacy hosted backend), to whoever can read the project's knowledge (decision 16). The tabs show on those
    pages only (any chat channel counts as Chat); an issue, a doc, an open App Page or settings keep the trail
-   alone. From 768 px only the project's crumb comes before the tabs, so they sit in the same place on every tab
-   page: crumbs that only repeat the tab's name are kept for screen readers and phones, and a channel's switcher
-   follows the tabs after a slash. Below 768 px there are no tabs: the trail's back arrow and the command menu
-   reach every page. Folders, Product docs, Releases, Dev mode, Changelog, Rules and Archive are not tabs: set-up
-   tools live in project settings > Tools, the project "⋯" menu and the command menu. Dropping a doc on a
-   project row moves it out of its folder (`onDropRef`).
+   alone. At every width a crumb that repeats a tab name is plain text for screen readers only. The tab
+   provides the link. From 768 px only the project's crumb shows before the tabs, so they stay in place
+   on every tab page. A channel's switcher follows the tabs after a slash. Below 768 px the same tabs sit
+   under the header in a 44 px row (`PhoneProjectTabs`).
+   The row scrolls sideways and fades at the edge that has more tabs. The header holds the sidebar button
+   and the project's name. A channel's switcher follows the name after a slash. While a field has focus,
+   hide the row if the keyboard shortens the visual viewport below 80% of the layout height before focus.
+   Multiply the visual height by the zoom scale first. This works when both viewports shrink together and
+   keeps the tabs visible on zoom alone. Reset the baseline on rotation. The row returns when the keyboard
+   closes, even if the field keeps focus. Folders, Product docs,
+   Releases, Dev mode, Changelog, Rules and Archive are not tabs. Set-up tools live in project settings > Tools,
+   the project "⋯" menu and the command menu. Dropping a doc on a project row moves it out of its folder
+   (`onDropRef`).
 5. **Foot print**: the signature print (5.2) rises behind the bottom 224 px of the sidebar, under the projects
    and the footer.
 6. **Footer**: one 32 px row: Avatar sm + name 13/500 text-2 + a 28 px Settings icon. Avatar menu `md`:
@@ -1027,7 +1053,13 @@ Beat: `21-database-table-*`, `69-database-properties-menu-*`.
 **Agents**. Remove: "Start a run is unavailable" banner, the paragraphs, the MCP block (Connections has it), the
 Devices section (Settings has it). Restructure: sections Waiting on you (gutter dot rows; Answer on the current
 row), Running (two-line: agent glyph, agent, issue, step, elapsed mono), Queue, Recent; each only with items.
-No device connected: Empty "No devices connected" + "Connect a device". Target: `list`. Beat: `22-agents-*`,
+On a phone a waiting row gives the question up to two lines above the sender and place. Remove only whole
+known names at the start. Keep uncertain handles and package names such as `@types/react`. After a quiet
+week a question leaves the waiting count. Show the number of older questions under Waiting on you, even
+if none still wait. The link opens "Older than a week" in the Inbox on each visit, including Back. A
+person can collapse it during that visit. Ticking or expanding a group here leaves current questions
+from the same source alone. With no agents, runs or questions show "No devices connected" and offer
+"Connect a device" to admins only. Target: `list`. Beat: `22-agents-*`,
 `04-empty-agents-*`, `44-settings-agents-*`.
 
 **Dev mode**. Reachable from project settings > Tools and the command menu once set up. `read` width; sites as
@@ -1098,7 +1130,8 @@ email input + primary. Join: "Join with a code", one mono InputOTP with 6 slots,
 **Connect MCP and Connections**. Remove: marketing footer; leaving the shell. Restructure: Connections
 (`/connections`, `McpConnectionsPage` in `agents/ConnectMcp.tsx`) renders inside the shell at `list` width:
 ListRows (client name, scopes text-3, last used, Revoke in the row menu), Empty "No connections yet" + "Connect
-a client". The MCP review (`/connect/mcp`, `ConnectMcp`) and `/connect/devmode` (`devmode/ConnectDevmode.tsx`)
+a client". If copying the server URL fails, show the address in a read-only field and explain how to
+copy it by hand. The MCP review (`/connect/mcp`, `ConnectMcp`) and `/connect/devmode` (`devmode/ConnectDevmode.tsx`)
 keep the first-run frame with a 400 px card: client name, what it may do as three compact rows, primary
 Allow, ghost Deny. Beat: `47-connections-*`.
 
@@ -1254,8 +1287,8 @@ Against after-pictures (1440 light and dark, 1024, 390) and the code on `ui/over
 19. `/w/<ws>/nowhere` shows Not found with a way back.
 20. A malformed and an unknown issue id both show "This issue does not exist or was deleted" on krnl and on
     legacy, never "Server Error".
-21. The header is 44 px, and no page has both a trail title and a matching body H1 except issue, doc,
-    database, release.
+21. The header is 44 px on desktop and 52 px below the safe area on a phone. The phone's 44 px project tab
+    row clears the keyboard (4.2). Only an issue, doc, database or release repeats its trail title in a body H1.
 22. Text selection is grey, the cursor over buttons and rows is the arrow, scrolling past the end does not
     bounce, and resizing the desktop window shows no white.
 

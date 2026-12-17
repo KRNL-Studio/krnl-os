@@ -124,3 +124,18 @@ test('an inbox item goes once its channel or issue feature is no longer open to 
   expect(await guest.who.query(api.inbox.list, { workspaceId: ws })).toEqual([]);
   expect(await guest.who.query(api.inbox.unreadCount, { workspaceId: ws })).toBe(0);
 });
+
+test('a guest mentions only people their directory shows: anyone else stays unnamed and is not told', async () => {
+  const { t, owner, ws, vale, valeChat } = await world();
+  const ops = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Ops' });
+  const gita = await join(t, owner, ws, 'Gita', { projectId: vale });
+  const olu = await join(t, owner, ws, 'Olu', { projectId: ops });
+  const rohitId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === 'Rohit')!.member._id;
+  const id = await gita.who.mutation(api.messages.send, { channelId: valeChat, body: `<@${olu.id}> and <@${rohitId}>` });
+  const thread = await gita.who.query(api.messages.thread, { rootId: id });
+  expect(thread!.root.names).toEqual({ [rohitId]: 'Rohit' });
+  expect(await olu.who.query(api.inbox.list, { workspaceId: ws })).toEqual([]);
+  // A member's mention of the same person is named as before.
+  const said = await owner.mutation(api.messages.send, { channelId: valeChat, body: `<@${olu.id}>` });
+  expect((await owner.query(api.messages.thread, { rootId: said }))!.root.names).toEqual({ [olu.id]: 'Olu' });
+});

@@ -21,6 +21,8 @@ const TARGETS: &[(&str, Table)] = &[
     ("channelId", Table::Channels),
     ("docId", Table::Docs),
     ("runId", Table::Runs),
+    // The run the actor wrote in (notify.rs, `acting_run`), on an item routed to a session.
+    ("actorRunId", Table::Runs),
     ("boardId", Table::Boards),
     ("boardCommentId", Table::BoardComments),
     ("sessionId", Table::LiveSessions),

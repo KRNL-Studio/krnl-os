@@ -17,7 +17,6 @@
 .prose-chat img, .prose-chat video, .prose-chat iframe { max-width: 100%; }
 .prose-chat pre { max-width: 100%; white-space: pre; overflow-wrap: normal; }
 .scroll-box { min-width: 0; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border-radius: var(--radius-lg); }
-.scroll-hint { margin-top: 4px; font-size: var(--text-xs); color: var(--muted-foreground); }
 
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   /* Every control's least size on a touch screen. In the base layer, under the utilities and the components' own CSS,
@@ -32,7 +31,13 @@
       min-height: 44px;
       min-width: 44px;
     }
-    input:not([type='checkbox'], [type='radio']), select { min-height: 44px; min-width: 0; }
+    /* A bare text area (a chat or comment composer) sits in a box that frames it, and the box takes the touch. */
+    input:not([type='checkbox'], [type='radio']),
+    select,
+    textarea:not([data-variant='bare']) {
+      min-height: 44px;
+      min-width: 0;
+    }
     textarea { min-width: 0; }
     /* The anchor for the 44 px square below. In the base layer, so a box placed with `absolute` (a library card's
        tick box) stays where its own class puts it. */
@@ -102,6 +107,28 @@
   [data-header-actions] [data-slot='button'], .touch-face { border: 4px solid transparent; box-shadow: none; padding-inline: 8px; border-radius: calc(var(--radius-md) + 4px); }
   /* The one inset ring (spec 2.10): 2 px inside the visible face, so inside the 4 px transparent border too. */
   [data-header-actions] [data-slot='button']:focus-visible, .touch-face:focus-visible { outline: 2px solid var(--ring); outline-offset: -6px; }
+  /* A project's tabs on a phone (ProjectTabs.tsx): their row draws the hairline under the header block, so the block
+     adds none of its own when scrolled, unless a filter's chips sit under the row. The row shows below 768 px wide
+     only (a phone on its side gets the header's tabs), so the rule asks the same. A row wider than the screen fades
+     at the edge that has more tabs. */
+  @media (max-width: 767px) {
+    [data-slot='page-header']:has(> [data-slot='project-tabs-phone']):not(:has(> [data-header-chips])) {
+      border-bottom-color: transparent;
+    }
+  }
+  [data-slot='project-tabs-scroll'][data-more-end] {
+    mask-image: linear-gradient(to right, var(--foreground) calc(100% - 24px), transparent);
+  }
+  [data-slot='project-tabs-scroll'][data-more-start] {
+    mask-image: linear-gradient(to left, var(--foreground) calc(100% - 24px), transparent);
+  }
+  [data-slot='project-tabs-scroll'][data-more-start][data-more-end] {
+    mask-image: linear-gradient(to right, transparent, var(--foreground) 24px, var(--foreground) calc(100% - 24px), transparent);
+  }
+  /* Keep a focused tab visible even while the keyboard is closing (spec 4.2). */
+  :root[data-keyboard]:has(:is(input, textarea, [contenteditable='true']):focus) [data-slot='project-tabs-phone'] {
+    display: none;
+  }
   [data-mobile='true'] {
     top: var(--visual-top, 0px);
     height: var(--visual-h, 100dvh);

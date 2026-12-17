@@ -219,3 +219,26 @@ test('the agent tools do the same: archive, file with items, delete_forever with
   await settle();
   expect([await get('docs', a), await get('boards', board), (await get('docs', b))?.archived]).toEqual([null, null, false]);
 });
+
+test('archive several: one hidden from the caller gets the same answer whether it is archived or not', async () => {
+  const { t, owner, priya, ws, vale } = await world();
+  const hr = await owner.mutation(api.folders.create, { projectId: vale, name: 'HR' });
+  await owner.mutation(api.folders.setAccess, { folderId: hr, members: [] });
+  const doc = await owner.mutation(api.docs.create, { workspaceId: ws, projectId: vale, folderId: hr, title: 'Pay' });
+  const board = await owner.mutation(api.boards.create, { workspaceId: ws, projectId: vale, folderId: hr, name: 'Map' });
+  const channel = await owner.mutation(api.channels.create, { workspaceId: ws, projectId: vale, folderId: hr, name: 'pay' });
+  // Gita is a guest of Vale, so the project Ops is hidden from her.
+  const ops = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Ops' });
+  const gita = await signIn(t, 'Gita');
+  await gita.mutation(api.rooms.enter, { code: (await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: vale })).display });
+  const hidden = [{ kind: 'doc' as const, id: doc }, { kind: 'board' as const, id: board }, { kind: 'channel' as const, id: channel }];
+  const answers = async () => [
+    await priya.mutation(api.archive.setMany, { workspaceId: ws, archived: true, targets: hidden }),
+    await gita.mutation(api.archive.setMany, { workspaceId: ws, archived: true, targets: [{ kind: 'project', id: ops }] }),
+  ];
+  const before = await answers();
+  expect(before.map((r) => r.done)).toEqual([0, 0]);
+  const all = [...hidden, { kind: 'project' as const, id: ops }];
+  expect(await owner.mutation(api.archive.setMany, { workspaceId: ws, archived: true, targets: all })).toEqual({ done: 4, skipped: [] });
+  expect(await answers()).toEqual(before);
+});

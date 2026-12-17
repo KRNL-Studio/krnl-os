@@ -62,6 +62,7 @@ export const RULES = [
           'sbp_[a-f0-9]{40}',
           'lin_api_[A-Za-z0-9]{30,}',
           '(?:secret_|ntn_)[A-Za-z0-9]{36,}',
+          '[MNO][A-Za-z0-9_-]{23,25}\\.[A-Za-z0-9_-]{6}\\.(?:[A-Za-z0-9_-]{38}|[A-Za-z0-9_-]{27})',
         ].join('|') +
         ')(?![A-Za-z0-9_-])',
       'g',
@@ -74,8 +75,8 @@ export const RULES = [
   // KRNL OS device keys, Convex deploy keys.
   { re: /\batlas_[A-Za-z0-9_-]{30,}|\b(?:prod|dev|preview):[a-z0-9-]+\|[A-Za-z0-9+/=_-]{20,}/g, to: () => '[redacted]' },
   { re: /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{20,}/g, to: (m) => `${m[1]} [redacted]` },
-  // user:password@ in URLs.
-  { re: /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)(?!\[redacted\]@)[^\s@/]{3,}@/gi, to: (m) => `${m[1]}[redacted]@` },
+  // user:password@ in URLs, and :password@ with no user. The scheme may follow a dot after a [redacted] or [blob].
+  { re: /(?:(?<![a-z0-9+.-])|(?<=\[(?:redacted|blob)\]\.))([a-z][a-z0-9+.-]*:\/\/[^\s:/@]*:)(?!\[redacted\]@)[^\s@/]{3,}@/gi, to: (m) => `${m[1]}[redacted]@` },
   // NAME=value, NAME: value and "name": "value" for a name that says it is secret.
   // Passwords: a short one still counts, so long as the value is not a word of the language.
   {
@@ -88,7 +89,7 @@ export const RULES = [
   },
   // Anything else named for a secret. Under eight characters it is more likely a label than a secret.
   {
-    re: new RegExp(`\\b([A-Za-z0-9_]{0,40}(?:API_?KEY|SECRET|TOKEN|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIALS?)[A-Za-z0-9_]{0,40}${OP})${VALUE(8)}`, 'gi'),
+    re: new RegExp(`\\b([A-Za-z0-9_]{0,40}(?:API_?KEY|SECRET|TOKEN|PRIVATE_?KEY|ACCESS_?KEY|ACCOUNT_?KEY|CREDENTIALS?)[A-Za-z0-9_]{0,40}${OP})${VALUE(8)}`, 'gi'),
     to: (m) => `${m[1]}[redacted]`,
     when: (m) => !CODE.test(m[2]),
   },

@@ -13,9 +13,9 @@ use super::channels::archive_channel;
 use super::docs::{update_doc, DocChange};
 use super::js::truthy;
 use super::many::each_once;
-use super::projects::{update_project_for, ProjectPatch, Status};
+use super::projects::{assert_may_change_project, update_project_for, ProjectPatch, Status};
 use super::{str_of, Functions, Run};
-use crate::access::require_member;
+use crate::access::{access, assert_can_at, require_member, Feature, Level, Place};
 use crate::rpc::Ctx;
 
 pub const FUNCTIONS: Functions = &[("archive:setMany", Run::Mutation(set_many))];
@@ -61,13 +61,15 @@ fn ours(w: &Write, table: Table, id: &str, me: &Doc) -> AppResult<Option<Doc>> {
     Ok(w.get(table, id)?.filter(|row| row.get("workspaceId") == me.get("workspaceId")))
 }
 
-/// TS: archive.ts:27 archiveOne
+/// Each case checks access before it says whether the thing is archived, so one hidden from `me` gets the same
+/// answer either way. TS: archive.ts:27 archiveOne
 fn archive_one(ctx: &Ctx, w: &Write, me: &Doc, t: &Archivable, archived: bool) -> AppResult<Option<String>> {
     let already = if archived { "it is archived already" } else { "it is not archived" };
     let skip = |why: &str| Ok(Some(why.to_owned()));
     match t {
         Archivable::Doc(id) => {
             let Some(doc) = ours(w, Table::Docs, id, me)? else { return skip(GONE) };
+            assert_can_at(ctx, w, me, &access(ctx, w, me).doc_place(&doc, None)?, Feature::Docs, Level::Edit, "doc")?;
             if doc.get("archived") == Some(&Value::Bool(archived)) {
                 return skip(already);
             }
@@ -76,6 +78,7 @@ fn archive_one(ctx: &Ctx, w: &Write, me: &Doc, t: &Archivable, archived: bool) -
         Archivable::Database(_) => return skip("a database is not archived: delete it forever instead"),
         Archivable::Board(id) => {
             let Some(board) = ours(w, Table::Boards, id, me)? else { return skip(GONE) };
+            assert_can_at(ctx, w, me, &Place::of(&board), Feature::Boards, Level::Edit, "board")?;
             if board.get("archived") == Some(&Value::Bool(archived)) {
                 return skip(already);
             }
@@ -83,6 +86,7 @@ fn archive_one(ctx: &Ctx, w: &Write, me: &Doc, t: &Archivable, archived: bool) -
         }
         Archivable::Channel(id) => {
             let Some(channel) = ours(w, Table::Channels, id, me)? else { return skip(GONE) };
+            assert_can_at(ctx, w, me, &Place::of(&channel), Feature::Chat, Level::View, "channel")?;
             if truthy(channel.get("archivedAt")) == archived {
                 return skip(already);
             }
@@ -90,6 +94,7 @@ fn archive_one(ctx: &Ctx, w: &Write, me: &Doc, t: &Archivable, archived: bool) -
         }
         Archivable::Project(id) => {
             let Some(project) = ours(w, Table::Projects, id, me)? else { return skip(GONE) };
+            assert_may_change_project(ctx, w, me, &project)?;
             if (str_of(&project, "status") == "archived") == archived {
                 return skip(already);
             }

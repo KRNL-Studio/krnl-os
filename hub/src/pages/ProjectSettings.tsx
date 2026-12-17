@@ -244,7 +244,7 @@ function Members({ projectId }: { projectId: Id<'projects'> }) {
     </Button>
   ) : undefined;
   return (
-    <QueryState data={people} skeleton={<ListSkeleton density="two-line" rows={4} trailingColumns={['120px']} />} empty={null}>
+    <QueryState data={people} skeleton={<ListSkeleton density="two-line" rows={4} trailingColumns={ACCESS_COLUMNS} />} empty={null}>
       {(all) => {
         const humans = all.filter((p) => p.kind === 'human');
         const agents = all.filter((p) => p.kind === 'agent');
@@ -263,10 +263,22 @@ function Members({ projectId }: { projectId: Id<'projects'> }) {
   );
 }
 
+/** Where someone reaches (their role, the whole workspace or this project only) over how much they may do there: two
+ *  short lines in one column wide enough for the longest words, so neither is cut short ("Whole workspace, f…" was)
+ *  and a phone, which keeps only a row's first trailing column, shows both. */
+export const ACCESS_COLUMNS = ['120px'];
+
+/** The two access cells of a row: where the person reaches, and the preset their permissions match, if any. */
+export function accessOf(p: Pick<Person, 'via' | 'role' | 'perms'>): { reach: string; preset?: string } {
+  const reach = p.via === 'admin' ? ROLE_LABELS[p.role] : p.via === 'project' ? 'This project only' : 'Whole workspace';
+  const preset = p.perms && p.via !== 'admin' ? (PRESETS.find((x) => x.key === presetOf(p.perms!))?.label ?? 'Custom access') : undefined;
+  return { reach, preset };
+}
+
 function PeopleList({ label, rows }: { label: string; rows: Person[] }) {
   const w = useWorkspace();
   return (
-    <List aria-label={label} density="two-line" columns={['24px']} trailingColumns={['120px']}>
+    <List aria-label={label} density="two-line" columns={['24px']} trailingColumns={ACCESS_COLUMNS}>
       {rows.map((p) => {
         const status = p.live
           ? p.kind === 'agent' && p.doing
@@ -277,8 +289,7 @@ function PeopleList({ label, rows }: { label: string; rows: Person[] }) {
               ? `Seen ${formatDistanceToNowStrict(p.lastSeen, { addSuffix: true })}`
               : 'Never connected'
             : 'Offline';
-        const reach = p.via === 'admin' ? ROLE_LABELS[p.role] : p.via === 'project' ? 'This project only' : 'Whole workspace';
-        const preset = p.perms && p.via !== 'admin' ? (PRESETS.find((x) => x.key === presetOf(p.perms!))?.label ?? 'Custom access') : undefined;
+        const { reach, preset } = accessOf(p);
         return (
           <ListRow
             key={p.id}
@@ -299,7 +310,17 @@ function PeopleList({ label, rows }: { label: string; rows: Person[] }) {
                 <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size="md" />
               </span>,
             ]}
-            trailing={[<span key="r" className="truncate">{preset ? `${reach}, ${preset.toLowerCase()}` : reach}</span>]}
+            trailing={[
+              <span key="r" data-slot="access" className="flex min-w-0 flex-col items-end text-right">
+                <span className="truncate">{reach}</span>
+                {preset && (
+                  <span className="truncate text-subtle-foreground">
+                    <span className="sr-only">, </span>
+                    {preset}
+                  </span>
+                )}
+              </span>,
+            ]}
           />
         );
       })}

@@ -82,9 +82,12 @@ function useQueryImpl(ref: any, ...rest: any[]): any {
   return state.loaded ? state.value : undefined;
 }
 
-type MutationFn = ((args?: any) => Promise<any>) & { withOptimisticUpdate: (fn: (store: LocalStore, args: any) => void) => MutationFn };
+/** An optimistic update. It may return a function that is given the server's answer before the optimistic value goes
+ *  (src/backend/client.ts). */
+type Optimistic = (store: LocalStore, args: any) => void | ((value: any) => void);
+type MutationFn = ((args?: any) => Promise<any>) & { withOptimisticUpdate: (fn: Optimistic) => MutationFn };
 
-function mutationFn(client: ConvexReactClient, ref: any, optimistic?: (store: LocalStore, args: any) => void): MutationFn {
+function mutationFn(client: ConvexReactClient, ref: any, optimistic?: Optimistic): MutationFn {
   const fn = ((args?: any) => client.mutation(ref, args, optimistic ? { optimisticUpdate: optimistic } : undefined)) as MutationFn;
   fn.withOptimisticUpdate = (update) => mutationFn(client, ref, update);
   return fn;
@@ -172,6 +175,15 @@ function usePaginatedQueryImpl(ref: any, args: any, options: { initialNumItems: 
     [lastShown, setPages],
   );
   return { results, status, isLoading: status === 'LoadingFirstPage' || status === 'LoadingMore', loadMore };
+}
+
+/** Whether the open home answers (`ConvexReactClient.isAnswering`), and a way to try it again at once. */
+export function useHomeAnswering(): { answering: boolean; retry: () => void } {
+  const client = useConvex();
+  const subscribe = useCallback((cb: () => void) => client.onAnswering(cb), [client]);
+  const answering = useSyncExternalStore(subscribe, () => client.isAnswering, () => true);
+  const retry = useCallback(() => client.retryNow(), [client]);
+  return { answering, retry };
 }
 
 export const useQuery = useQueryImpl as typeof Convex.useQuery;

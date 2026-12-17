@@ -74,6 +74,26 @@ test('project settings: Members only when hosted, Danger only for an admin', () 
   expect(keys(projectSettingsTabs({ admin: false, local: true }))).toEqual(['general', 'tools', 'rules', 'archive']);
 });
 
+test("project members: where someone reaches and what they may do are two lines of one column, each line whole", async () => {
+  const { accessOf, ACCESS_COLUMNS } = await import('../src/pages/ProjectSettings');
+  const { PRESETS } = await import('../src/shell/access');
+
+  // One 120 px line held both and cut them to "Whole workspace, f…". Geist at 12 px averages under 6.5 px a
+  // character (the widest value, "Whole workspace", measures about 100 px), so 7 px each is a safe bound. One
+  // column, since a phone keeps only a row's first trailing column and would drop a second.
+  const fits = (text: string, column: string) => text.length * 7 <= parseInt(column, 10);
+  const full = PRESETS[0].perms;
+  const reaches = (['admin', 'project', 'workspace'] as const).flatMap((via) =>
+    (['owner', 'admin', 'member', 'guest'] as const).map((role) => accessOf({ via, role, perms: full } as never)),
+  );
+  expect(ACCESS_COLUMNS).toHaveLength(1);
+  for (const { reach } of reaches) expect(fits(reach, ACCESS_COLUMNS[0]), reach).toBe(true);
+  const presets = [...PRESETS.map((x) => accessOf({ via: 'project', role: 'member', perms: x.perms } as never).preset!), 'Custom access'];
+  for (const preset of presets) expect(fits(preset, ACCESS_COLUMNS[0]), preset).toBe(true);
+  expect(accessOf({ via: 'workspace', role: 'member', perms: full } as never)).toEqual({ reach: 'Whole workspace', preset: 'Full access' });
+  expect(accessOf({ via: 'admin', role: 'owner', perms: full } as never)).toEqual({ reach: 'Owner', preset: undefined });
+});
+
 test('a typed issue key keeps up to five capitals and digits', () => {
   expect(cleanKey('web-site 2')).toBe('WEBSI');
   expect(cleanKey('k1')).toBe('K1');

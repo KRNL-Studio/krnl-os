@@ -2,9 +2,8 @@ name: Repo policy
 
 # Checks that cover the whole repository, on every pull request: whichever files it changes, no
 # workflow may reach a runner outside the cost policy (.github/ci/check-runner-cost.py), no fork's
-# pull request may reach a self-hosted or Boat runner, and every path must check out on a Mac and
-# on Windows. Hub CI runs only for the paths it builds and tests, so these live here. A fork's pull
-# request skips this job and gets fork-pr.yml instead.
+# pull request may reach a self-hosted runner, and every path must check out on a Mac and on
+# Windows. Hub CI runs only for the paths it builds and tests, so these live here.
 on:
   pull_request:
 
@@ -17,16 +16,15 @@ concurrency:
 
 jobs:
   policy:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: boat
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # The policy scripts read workflows with PyYAML. The guests and Boat's image have it.
+      # The policy scripts read workflows with PyYAML, which this installs when the runner lacks it.
       - name: Check for PyYAML
         run: python3 -c 'import yaml' 2> /dev/null || (sudo apt-get update -q && sudo apt-get install -y -q python3-yaml)
-      # The checks below run Node. A Boat VM's own Node is behind nvm, which a step's shell does not load.
+      # The checks below run Node 22, as the other workflows do.
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

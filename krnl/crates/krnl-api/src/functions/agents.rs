@@ -408,6 +408,38 @@ struct HostChange {
     expected_host_id: String,
 }
 
+/// Who may change a named agent's instructions or device: an owner or admin, whoever made the
+/// agent, or whoever connected the device it runs on now. Only an owner or admin may move it onto a
+/// device someone else connected. TS: agents.ts assertMayChange
+fn assert_may_change(r: &Read, me: &Doc, agent: &Doc, host: Option<&Doc>) -> AppResult<()> {
+    if is_admin(me) {
+        return Ok(());
+    }
+    let key_owner = |key_id: &str| -> AppResult<Option<String>> {
+        if key_id.is_empty() {
+            return Ok(None);
+        }
+        Ok(r.get(Table::ApiKeys, key_id)?.map(|k| str_of(&k, "createdBy").to_owned()))
+    };
+    let mine = |owner: Option<String>| owner.as_deref() == Some(id(me));
+    if agent_text(agent, "createdBy") != id(me) && !mine(key_owner(agent_text(agent, "keyId"))?) {
+        return Err(fail(
+            "forbidden",
+            format!("Only an owner, an admin or whoever made {} can change it", str_of(agent, "name")),
+        ));
+    }
+    if let Some(host) = host {
+        let key_id = agent_text(host, "keyId");
+        if key_id != agent_text(agent, "keyId") && !mine(key_owner(key_id)?) {
+            return Err(fail(
+                "forbidden",
+                "Only an owner or an admin can move an agent onto a device someone else connected",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A named agent's instructions, or the device it runs on. TS: agents.ts:102 updateAgent
 fn update_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let UpdateArgs { member_id, instructions, host_id, authority } = args(a)?;
@@ -426,6 +458,7 @@ fn update_agent(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         Some(h) => Some(host_for(w, workspace_id, h)?),
         None => None,
     };
+    assert_may_change(w, &me, &agent, host.as_ref())?;
     let apply = || {
         if let Some(host) = &host {
             // A run still held on the old device cannot follow the agent to another device.

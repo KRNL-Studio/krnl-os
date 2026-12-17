@@ -28,3 +28,11 @@ test('a first production sign-in keeps the account only for an email the token v
   const dev = await as('user_dev2', 'dev@example.com', true).mutation(api.users.ensure, {});
   expect(dev).not.toBe(ids.otherEnv);
 });
+
+test('a WorkOS sign-in with no email keeps none, whatever email the browser offers', async () => {
+  const t = setup();
+  const as = t.withIdentity({ issuer: NEW_ISSUER, subject: 'user_bare', tokenIdentifier: `${NEW_ISSUER}|user_bare` });
+  const id = await as.mutation(api.users.ensure, { email: 'rohit@example.com' });
+  await as.mutation(api.users.ensure, { email: 'rohit@example.com' });
+  expect((await t.run((ctx) => ctx.db.get('users', id)))?.email).toBeUndefined();
+});

@@ -21,6 +21,8 @@ vi.mock('../src/backend/react', () => {
   const get = () => workspaces.value;
   return {
     useConvex: () => backend,
+    // The not-answering bar on the loading screen: the home answers here.
+    useHomeAnswering: () => ({ answering: true, retry: () => {} }),
     useConvexAuth: () => ({ isAuthenticated: true }),
     useMutation: () => ensure,
     useQuery: (ref: FunctionReference<'query'>) => {

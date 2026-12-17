@@ -1,11 +1,13 @@
 // @vitest-environment happy-dom
 // Deleting for good, one thing or several: what the question says, and what it asks for. A project or a database asks
 // for its name to be typed; an issue, like anything else, is a plain confirm (spec 3.11). Archiving is suggested only
-// where it is still a choice.
+// where it is still a choice. The question is plain (audit F47): its title, one sentence, and a line naming what goes
+// with it only when anything does. An issue has no archive, so its question is not "forever".
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { getFunctionName, type FunctionReference } from 'convex/server';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { toast } from 'sonner';
 
 const backend = vi.hoisted(() => ({
   preview: undefined as unknown,
@@ -60,7 +62,7 @@ const button = (text: string) =>
   [...document.querySelectorAll('button')].find((b) => b.textContent === text) as HTMLButtonElement | undefined;
 const text = () => document.body.textContent ?? '';
 
-async function ask(kind: string, more: { archived?: boolean } = {}) {
+async function ask(kind: string, more: { archived?: boolean; subject?: string; subIssues?: number } = {}) {
   await act(() =>
     root.render(
       createElement(DeleteForeverDialog, {
@@ -102,18 +104,18 @@ test('a doc deleted from an Archive view is not told to archive it', async () =>
   expect(description()).toBe('This cannot be undone.');
 });
 
-test('an issue is a plain confirm: no name to type, and Delete forever sends the name the server gave', async () => {
+test('an issue is a plain confirm: no name to type, and Delete sends the name the server gave', async () => {
   backend.preview = undefined;
   await ask('issue');
   // Nothing to press while the count loads, and Cancel is there from the start.
-  expect(button('Delete forever')).toBeUndefined();
+  expect(button('Delete')).toBeUndefined();
   expect(button('Cancel')).toBeDefined();
 
   backend.preview = preview({ name: 'KS-12', stays: ['Chat messages about it stay in their channels.'] });
   await ask('issue');
   expect(nameField()).toBeNull();
   expect(text()).not.toContain('to confirm');
-  expect(button('Delete forever')?.disabled).toBe(false);
+  expect(button('Delete')?.disabled).toBe(false);
 
   await submit();
   expect(backend.remove).toHaveBeenCalledTimes(1);
@@ -136,21 +138,125 @@ test.each(['project', 'database'])('a %s still asks for its name to be typed', a
   expect(backend.remove).toHaveBeenCalledWith({ target: { kind, id: 'x1' }, confirm: 'Spare' });
 });
 
-test('with nothing else to go, it says only the thing itself is deleted', async () => {
-  backend.preview = preview({ name: 'KS-12' });
+const question = () => document.querySelector('[data-slot="dialog-content"]')?.textContent;
+
+test('one issue with nothing else to go is asked plainly: its key, one sentence, Cancel and Delete', async () => {
+  backend.preview = preview({ name: 'KS-12', stays: ['Chat messages about it stay in their channels.'] });
   await ask('issue');
-  expect(text()).toContain('Only “KS-12” itself is deleted.');
-  expect(text()).not.toContain('What goes with it');
-  expect(text()).not.toContain('Nothing else');
+  expect(document.querySelector('[data-slot="dialog-title"]')?.textContent).toBe('Delete KS-12?');
+  expect(question()).toBe('Delete KS-12?This cannot be undone.CancelDelete');
+  expect(text()).not.toContain('forever');
+  expect(text()).not.toContain('itself is deleted');
 });
 
-test('what goes with it is listed under Also deleted', async () => {
-  backend.preview = preview({ name: 'Launch plan', goes: [{ count: 3, words: 'pages' }], files: 1 });
-  await ask('doc');
-  expect(text()).toContain('Also deleted');
-  expect(text()).toContain('3 pages');
-  expect(text()).toContain('1 file');
+test('an issue with sub-issues and nothing else going says they stay; one with none does not', async () => {
+  backend.preview = preview({ name: 'KS-12', stays: ['Chat messages about it stay in their channels.'] });
+  await ask('issue', { subIssues: 3 });
+  expect(text()).toContain('Its 3 sub-issues stay as issues of their own.');
+  // The chat line is still no warning, so it stays out of a question with nothing else going.
+  expect(text()).not.toContain('Chat messages');
+  await ask('issue', { subIssues: 1 });
+  expect(text()).toContain('Its sub-issue stays as an issue of its own.');
+  await ask('issue', { subIssues: 0 });
+  expect(text()).not.toContain('sub-issue');
+});
+
+test('an issue with sub-issues and comments says both what goes and that they stay', async () => {
+  backend.preview = preview({
+    name: 'KS-12',
+    goes: [{ count: 4, words: 'comments and changes' }],
+    stays: ['Chat messages about it stay in their channels.'],
+  });
+  await ask('issue', { subIssues: 2 });
+  expect(text()).toContain('Also deleted: 4 comments and changes.');
+  expect(text()).toContain('Its 2 sub-issues stay as issues of their own.');
+  expect(text()).toContain('Chat messages about it stay in their channels.');
+  await ask('issue', { subIssues: 0 });
+  expect(text()).not.toContain('sub-issue');
+});
+
+test('an issue with comments and files names them in one line, then what stays', async () => {
+  backend.preview = preview({
+    name: 'KS-12',
+    goes: [{ count: 4, words: 'comments and changes' }],
+    files: 2,
+    stays: ['Chat messages about it stay in their channels.'],
+  });
+  await ask('issue');
+  expect(text()).toContain('Also deleted: 4 comments and changes, and 2 files.');
+  expect(text()).toContain('Chat messages about it stay in their channels.');
+});
+
+test('a page from the Archive still says forever, and names what goes with it in one line', async () => {
+  backend.preview = preview({
+    name: 'Launch plan',
+    goes: [
+      { count: 3, words: 'pages' },
+      { count: 1, words: 'board' },
+    ],
+    files: 1,
+  });
+  await ask('doc', { archived: true });
+  expect(document.querySelector('[data-slot="dialog-title"]')?.textContent).toBe('Delete “Launch plan” forever?');
+  expect(text()).toContain('Also deleted: 3 pages, 1 board and 1 file.');
+  expect(button('Delete forever')).toBeDefined();
   expect(text()).not.toContain('itself is deleted');
+});
+
+test('a count that stopped early ends "and more", so no one count reads as the one that is "at least"', async () => {
+  backend.preview = preview({ name: 'Launch', goes: [{ count: 500, words: 'issues' }], more: true });
+  await ask('project', { archived: true });
+  expect(text()).toContain('Also deleted: 500 issues and more.');
+  backend.preview = preview({
+    name: 'Launch',
+    goes: [
+      { count: 500, words: 'issues' },
+      { count: 3, words: 'pages' },
+    ],
+    more: true,
+  });
+  await ask('project', { archived: true });
+  expect(text()).toContain('Also deleted: 500 issues, 3 pages and more.');
+  expect(text()).not.toContain('at least');
+});
+
+test('an issue is asked for by its key and its title', async () => {
+  backend.preview = preview({ name: 'KS-12' });
+  await ask('issue', { subject: 'Fix the sign-in loop' });
+  expect(document.querySelector('[data-slot="dialog-title"]')?.textContent).toBe(
+    'Delete KS-12 “Fix the sign-in loop”?',
+  );
+  // The key is still what confirms it, as both backends check.
+  await submit();
+  expect(backend.remove).toHaveBeenCalledWith({ target: { kind: 'issue', id: 'x1' }, confirm: 'KS-12' });
+});
+
+test('what stays is said for anything but an issue, even when nothing else goes', async () => {
+  backend.preview = preview({ name: 'Launch', stays: ['The GitHub installation stays connected.'] });
+  await ask('project', { archived: true });
+  expect(text()).toContain('The GitHub installation stays connected.');
+  expect(text()).not.toContain('Also deleted');
+});
+
+test('pages beneath a page are named, and a delete that stopped part way says what is left', async () => {
+  backend.preview = preview({
+    name: 'Launch plan',
+    goes: [{ count: 2, words: 'pages' }],
+    pages: ['Venue', 'Press'],
+    deleting: true,
+  });
+  await ask('doc', { archived: true });
+  expect(text()).toContain('Left to delete: 2 pages.');
+  expect(text()).toContain('Pages beneath it include “Venue”, “Press”.');
+});
+
+test('an issue deleted says so in a sentence', async () => {
+  const success = vi.spyOn(toast, 'success');
+  backend.preview = preview({ name: 'KS-12' });
+  await ask('issue');
+  await submit();
+  await vi.waitFor(() => expect(success).toHaveBeenCalledWith('KS-12 is deleted'));
+  success.mockRestore();
 });
 
 async function askMany(more: { archived?: boolean } = {}) {

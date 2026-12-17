@@ -3,12 +3,12 @@ import { mutation } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import type { Infer } from 'convex/values';
-import { requireMember } from './lib/access';
+import { access, assertCanAt, requireMember } from './lib/access';
 import { eachOnce, manyV } from './lib/many';
 import { updateDoc } from './docs';
 import { updateBoard } from './boards';
 import { archiveChannel } from './channels';
-import { updateProjectFor } from './projects';
+import { assertMayChangeProject, updateProjectFor } from './projects';
 
 // Archiving and restoring several things at once (KOB-146): pages, boards, channels and projects, from a list or an
 // archive view. Each goes as it would alone, by its own rule; one that cannot is skipped, saying why.
@@ -24,12 +24,15 @@ export type Archivable = Infer<typeof archivable>;
 
 const GONE = 'it has gone, or you cannot see it';
 
+// Each case checks access before it says whether the thing is archived, so one hidden from `me` gets the same
+// answer either way.
 async function archiveOne(ctx: MutationCtx, me: Doc<'members'>, t: Archivable, archived: boolean) {
   const already = archived ? 'it is archived already' : 'it is not archived';
   switch (t.kind) {
     case 'doc': {
       const doc = await ctx.db.get('docs', t.id);
       if (!doc || doc.workspaceId !== me.workspaceId) return GONE;
+      await assertCanAt(ctx, me, await access(ctx, me).docPlace(doc), 'docs', 'edit', 'doc');
       if (doc.archived === archived) return already;
       await updateDoc(ctx, me, doc, { archived });
       return;
@@ -39,6 +42,7 @@ async function archiveOne(ctx: MutationCtx, me: Doc<'members'>, t: Archivable, a
     case 'board': {
       const board = await ctx.db.get('boards', t.id);
       if (!board || board.workspaceId !== me.workspaceId) return GONE;
+      await assertCanAt(ctx, me, board, 'boards', 'edit', 'board');
       if (board.archived === archived) return already;
       await updateBoard(ctx, me, board, { archived });
       return;
@@ -46,6 +50,7 @@ async function archiveOne(ctx: MutationCtx, me: Doc<'members'>, t: Archivable, a
     case 'channel': {
       const channel = await ctx.db.get('channels', t.id);
       if (!channel || channel.workspaceId !== me.workspaceId) return GONE;
+      await assertCanAt(ctx, me, channel, 'chat', 'view', 'channel');
       if (!!channel.archivedAt === archived) return already;
       await archiveChannel(ctx, me, channel, archived);
       return;
@@ -53,6 +58,7 @@ async function archiveOne(ctx: MutationCtx, me: Doc<'members'>, t: Archivable, a
     case 'project': {
       const project = await ctx.db.get('projects', t.id);
       if (!project || project.workspaceId !== me.workspaceId) return GONE;
+      await assertMayChangeProject(ctx, me, project);
       if ((project.status === 'archived') === archived) return already;
       await updateProjectFor(ctx, me, project, { status: archived ? 'archived' : 'active' });
       return;

@@ -1,6 +1,6 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
-import { access, atLeast, foldersOf, lets, permsFor, sealedRun } from './access';
+import { access, actingRun, atLeast, foldersOf, lets, permsFor, sealedRun } from './access';
 import { BULK_MAX } from '../../shared/bulk';
 import { mentionIds, plain } from './mentions';
 import { comesBefore, orderOf, summon } from '../runs';
@@ -54,7 +54,7 @@ export async function onAgentAddressed(
     const device = s && s.agentId === a.agent._id ? await deviceFor(ctx, a.agent) : null;
     // Issue comments already resolved the claim session with the inbox's liveness window.
     const there = a.comment !== undefined || (!!s && s.endedAt === undefined && Date.now() - s.lastSeenAt < RESUME_QUIET_MS);
-    if (there && s && device && (a.comment === undefined || s.keyId === device.key._id) && (await mayPush(ctx, device.key, a.by._id))) return;
+    if (there && s && device && (a.comment === undefined || s.keyId === device.key._id) && (await mayPush(ctx, device.key, { actorId: a.by._id, actorRunId: (await actingRun(ctx, a.by))?._id }))) return;
   }
 
   const runsOn = a.agent.agent?.hostId ?? a.agent._id;

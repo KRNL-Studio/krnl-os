@@ -353,8 +353,9 @@ export const check = mutation({
 
 const activityItem = v.object({ entry: schema.doc('issueActivity'), author: v.optional(person), names: v.record(v.string(), v.string()) });
 
-/** Activity by author and by mention, each read once per request however many entries they appear in. */
-function lookups(ctx: QueryCtx) {
+/** Activity by author and by mention, each read once per request however many entries they appear in. A mention is
+ *  named only for a member `shown` lets through: one of the issue's workspace whom the reader's directory shows. */
+function lookups(ctx: QueryCtx, shown: (m: Doc<'members'>) => Promise<boolean> = async () => false) {
   const people = new Map<string, ReturnType<typeof personOf>>();
   const names = new Map<string, Promise<string | null>>();
   return {
@@ -365,7 +366,7 @@ function lookups(ctx: QueryCtx) {
     name(id: string) {
       if (!names.has(id)) {
         const mid = ctx.db.normalizeId('members', id);
-        names.set(id, mid ? ctx.db.get('members', mid).then((m) => m?.name ?? null) : Promise.resolve(null));
+        names.set(id, mid ? ctx.db.get('members', mid).then(async (m) => (m && (await shown(m)) ? m.name : null)) : Promise.resolve(null));
       }
       return names.get(id)!;
     },
@@ -402,7 +403,8 @@ export const activity = query({
         const issue = q.eq('issueId', issueId);
         return first ? issue.lte('_creationTime', first.time) : issue;
       }).order('desc');
-      const cache = lookups(ctx);
+      const directory = await directoryOf(ctx, r.me);
+      const cache = lookups(ctx, async (m) => m.workspaceId === issue.workspaceId && (!directory || (await directory(m))));
       const limit = Math.min(1000, Math.max(1, Math.ceil(numItems)));
       for await (const entry of rows) {
         const time = entry._creationTime;

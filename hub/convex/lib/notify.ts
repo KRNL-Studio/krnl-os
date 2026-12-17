@@ -1,5 +1,6 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
+import { actingRun } from './access';
 import { sessionFor } from './sessionRoute';
 
 type Kind = Doc<'notifications'>['kind'];
@@ -56,10 +57,14 @@ export async function notify(
   const sessionId = target.kind === 'agent' ? (resolved ? resolved.sessionId : await sessionFor(ctx, target._id, n)) : undefined;
   // A sibling session that has gone: the agent would only be telling itself.
   if (n.actorId === to && !sessionId) return;
+  // An item a run wrote is pushed into a session only when everyone the run answers to may push (mayPush).
+  const actor = sessionId && n.actorId ? await ctx.db.get('members', n.actorId) : null;
+  const actorRun = actor ? await actingRun(ctx, actor) : null;
   await ctx.db.insert('notifications', {
     recipientId: to,
     ...item,
     sessionId,
+    actorRunId: actorRun?._id,
     preview: n.preview ? n.preview.slice(0, PREVIEW_MAX) : undefined,
   });
 }

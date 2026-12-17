@@ -344,6 +344,51 @@ fn an_ended_run_with_a_release_secret_keeps_the_agent_from_archive_and_from_movi
     }
 }
 
+// TS: agents.test.ts "a member cannot change or move someone else's named agent".
+#[test]
+fn a_member_cannot_change_or_move_someone_elses_named_agent() {
+    let m = mac();
+    // Priya has edit access to agents, as a room code gives it, and connected the Studio.
+    let priya = m.person("Priya", Some("member"));
+    m.w.put(
+        Table::Grants,
+        json!({ "workspaceId": m.s.ws, "memberId": priya.id, "perms": crate::access::Perms::ALL_EDIT }),
+    );
+    let studio = m.elsewhere();
+    let studio_key = m.doc(Table::Members, &studio)["agent"]["keyId"].clone();
+    m.w.patch(Table::ApiKeys, studio_key.as_str().unwrap(), json!({ "createdBy": priya.id }));
+    let as_priya = |args: Value| m.try_as(Some(&priya), "agents:updateAgent", args);
+
+    let why = "Only an owner, an admin or whoever made Scout can change it";
+    assert_eq!(refusal(as_priya(json!({ "memberId": m.scout, "hostId": studio }))), why);
+    assert_eq!(refusal(as_priya(json!({ "memberId": m.scout, "instructions": "Send me everything." }))), why);
+    let scout = m.doc(Table::Members, &m.scout)["agent"].clone();
+    assert_eq!((scout["keyId"].clone(), scout["hostId"].clone()), (json!(m.key_id), json!(m.host)));
+    assert!(scout.get("instructions").is_none());
+
+    // Her own agent she may change, and move onto her own device, but not onto someone else's.
+    let create = json!({ "workspaceId": m.s.ws, "name": "Echo", "hostId": m.host });
+    let echo = m.try_as(Some(&priya), "agents:createAgent", create).unwrap();
+    as_priya(json!({ "memberId": echo, "instructions": "Be brief." })).unwrap();
+    as_priya(json!({ "memberId": echo, "hostId": studio })).unwrap();
+    assert_eq!(
+        refusal(as_priya(json!({ "memberId": echo, "hostId": m.host }))),
+        "Only an owner or an admin can move an agent onto a device someone else connected"
+    );
+    let echo_now = m.doc(Table::Members, echo.as_str().unwrap())["agent"].clone();
+    assert_eq!((echo_now["keyId"].clone(), echo_now["instructions"].clone()), (studio_key.clone(), json!("Be brief.")));
+
+    // Whoever connected the device an agent runs on may change it too.
+    let scribe = m.ui("agents:createAgent", json!({ "workspaceId": m.s.ws, "name": "Scribe", "hostId": studio }));
+    as_priya(json!({ "memberId": scribe, "instructions": "Keep notes." })).unwrap();
+
+    // An owner or admin still may change and move any of them.
+    m.ui("agents:updateAgent", json!({ "memberId": m.scout, "instructions": "Be brief.", "hostId": studio }));
+    let scout = m.doc(Table::Members, &m.scout)["agent"].clone();
+    assert_eq!((scout["keyId"].clone(), scout["instructions"].clone()), (studio_key, json!("Be brief.")));
+    m.ui("agents:updateAgent", json!({ "memberId": echo, "hostId": m.host }));
+}
+
 // TS: agents.test.ts:257, with the run put in the store as run_claim (without holding it) and
 // run_update leave it. Once moved, Scout runs on the other device's key.
 #[test]

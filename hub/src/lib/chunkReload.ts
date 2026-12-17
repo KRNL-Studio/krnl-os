@@ -8,18 +8,46 @@ export const isChunkError = (e: unknown) =>
     e instanceof Error ? e.message : String(e),
   );
 
-/** Reload now, unless we already did in the last minute (then the files really are missing). */
+/** Reload, unless we already did in the last minute (then the files really are missing). A file also fails
+ *  when the home that serves this page does not answer (a local core stopped or still starting, a server
+ *  away): a reload then lands on the browser's own error page, which never comes back by itself. So the
+ *  reload waits until this page's address answers again, and happens at once after a deploy. */
 export function reloadForUpdate(): boolean {
+  if (waiting) return true;
   try {
     const last = Number(sessionStorage.getItem(KEY) ?? 0);
     if (Date.now() - last < 60_000) return false;
-    sessionStorage.setItem(KEY, String(Date.now()));
   } catch {
     return false;
   }
-  showUpdating();
-  window.location.reload();
+  waiting = true;
+  void served().then((waited) => {
+    try {
+      sessionStorage.setItem(KEY, String(Date.now()));
+    } catch {
+      // It was readable a moment ago; reload all the same.
+    }
+    // After a wait the home was away, not updated: the reload says nothing.
+    if (!waited) showUpdating();
+    window.location.reload();
+  });
   return true;
+}
+
+let waiting = false;
+
+/** Settles once this page's address answers, asking again with pauses that grow to ten seconds; true when it had
+ *  to wait. A 5xx is a proxy or a server still starting, so it is not an answer yet: a reload would show its page. */
+async function served(): Promise<boolean> {
+  for (let pause = 1_000, waited = false; ; pause = Math.min(pause * 2, 10_000), waited = true) {
+    try {
+      const res = await fetch(window.location.href, { method: 'HEAD', cache: 'no-store' });
+      if (res.status < 500) return waited;
+    } catch {
+      // Not answering: ask again after the pause.
+    }
+    await new Promise((r) => setTimeout(r, pause));
+  }
 }
 
 function showUpdating() {

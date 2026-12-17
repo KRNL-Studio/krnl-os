@@ -52,6 +52,10 @@ const SECRETS: [string, string, string][] = [
   ['a Bearer header', 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345', 'abcdefghijklmnopqrstuvwxyz012345'],
   ['a password in a URL', 'postgres://admin:hunter2hunter2@db.example.com/app', 'hunter2hunter2'],
   ['a KRNL OS device key', join('atlas', '_') + rep('Zm9vYmFy', 5), 'Zm9vYmFyZm9vYmFy'],
+  ['a password in a URL with no user', 'redis://:s3cretpass@cache.example.com:6379', 's3cretpass'],
+  ['a Heroku Redis URL', 'rediss://:p0a1b2c3d4e5f6a7b8c9@ec2-1-2-3-4.compute-1.amazonaws.com:25070', 'p0a1b2c3d4e5f6a7b8c9'],
+  ['an Azure storage connection string', 'DefaultEndpointsProtocol=https;AccountName=acme;AccountKey=' + rep('Zm9vYmFy', 3) + '+/==;EndpointSuffix=core.windows.net', 'Zm9vYmFyZm9vYmFy'],
+  ['a Discord bot token', join('MTA4NjQ1NjE4NzQ2MjE0MjA5Ng', '.GxYz12.') + rep('a1B2c3', 6) + 'a1', 'a1B2c3a1B2c3'],
 ];
 
 test.each(SECRETS)('%s is taken out', (_name, sample, core) => {
@@ -284,6 +288,9 @@ test('ordinary text, code, paths and commit ids are left alone', () => {
     // Forty characters an AWS key could be, before a dot and a bracket that no rule left.
     'import page from "src/ui/Logo2/v3/foo4/bar5/qux6/route7999.[id].tsx";',
     'a'.repeat(9000).replace(/(.{40})/g, '$1 ').trim(),
+    // Three dotted parts of a Discord token's lengths, but not beginning with M, N or O.
+    'PTA4NjQ1NjE4NzQ2MjE0MjA5Ng.GxYz12.abcdefghijklmnopqrstuvwxyz0123456789AB',
+    'ftp://:21@example.com',
   ];
   for (const text of fine) expect(redact(text), text.slice(0, 60)).toEqual({ text, redacted: 0 });
 });

@@ -112,7 +112,7 @@ export const sessionPush = query({
         .withIndex('by_recipientId_and_sessionId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('sessionId', session._id).eq('doneAt', undefined).gt('_creationTime', a.since))
         .order('asc'),
       20,
-      async (n) => (await ac.seesNotice(n)) && (await mayPush(ctx, key, n.actorId)),
+      async (n) => (await ac.seesNotice(n)) && (await mayPush(ctx, key, n)),
       500,
     );
     return rows.map((n) => ({

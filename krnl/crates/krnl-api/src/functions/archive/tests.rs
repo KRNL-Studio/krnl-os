@@ -113,3 +113,44 @@ fn one_named_twice_is_archived_once() {
     assert_eq!(set_many(&x, &x.rohit, true, targets), json!({ "done": 1, "skipped": [] }));
     assert_eq!(field(&x, Table::Docs, &doc, "archived"), true);
 }
+
+// TS: hub/convex/knowledgeBulk.test.ts, "archive several: one hidden from the caller gets the same answer whether it
+// is archived or not"
+#[test]
+fn one_hidden_from_the_caller_gets_the_same_answer_whether_it_is_archived_or_not() {
+    let x = Fx::new("archive-hidden");
+    let (ws, vale) = (&x.s.ws, &x.vale);
+    let hr = x.made(&x.rohit, "folders:create", json!({ "projectId": vale, "name": "HR" }));
+    x.ok(&x.rohit, "folders:setAccess", json!({ "folderId": hr, "members": [] }));
+    let in_hr = |path: &str, a: Value| {
+        let mut a = a;
+        a["workspaceId"] = json!(ws);
+        a["projectId"] = json!(vale);
+        a["folderId"] = json!(hr);
+        x.made(&x.rohit, path, a)
+    };
+    let doc = in_hr("docs:create", json!({ "title": "Pay" }));
+    let board = in_hr("boards:create", json!({ "name": "Map" }));
+    let channel = in_hr("channels:create", json!({ "name": "pay" }));
+    // Gita is a guest of Vale, so the project Ops is hidden from her.
+    let ops = x.w.project(&x.s, "Ops");
+    let gita = person("gita");
+    x.ok(&gita, "users:ensure", json!({}));
+    let code = x.ok(&x.rohit, "rooms:createCode", json!({ "workspaceId": ws, "projectId": vale }));
+    x.ok(&gita, "rooms:enter", json!({ "code": code["display"] }));
+    let hidden = json!([
+        { "kind": "doc", "id": doc }, { "kind": "board", "id": board }, { "kind": "channel", "id": channel },
+    ]);
+    let answers = || {
+        [
+            set_many(&x, &x.priya, true, hidden.clone()),
+            set_many(&x, &gita, true, json!([{ "kind": "project", "id": ops }])),
+        ]
+    };
+    let before = answers();
+    assert_eq!([&before[0]["done"], &before[1]["done"]], [&json!(0), &json!(0)]);
+    let mut all = hidden.as_array().unwrap().clone();
+    all.push(json!({ "kind": "project", "id": ops }));
+    assert_eq!(set_many(&x, &x.rohit, true, json!(all)), json!({ "done": 4, "skipped": [] }));
+    assert_eq!(answers(), before);
+}

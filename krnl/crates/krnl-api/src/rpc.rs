@@ -352,7 +352,13 @@ pub(crate) fn calls_of(body: &Value) -> Vec<Value> {
     body["calls"].as_array().map(|c| c.iter().take(64).cloned().collect()).unwrap_or_default()
 }
 
-/// Run each call on its own task as `caller`, in order. `skip` answers a call without running it.
+/// How many of one request's calls run at once: as many as the store keeps idle readers for (krnl-store's
+/// `MAX_IDLE_READERS`). Each call past that opened a new SQLCipher connection with a cold cache, and those opens
+/// queue behind each other: a page's first batch of eleven queries took 83 ms, and 34 ms one after another (F25).
+pub(crate) const CALLS_AT_ONCE: usize = 4;
+
+/// Run a request's calls as `caller`, `CALLS_AT_ONCE` at a time, and answer them in order. `skip` answers a call
+/// without running it.
 async fn run_calls(
     app: &Arc<App>,
     caller: Arc<Identity>,
@@ -360,21 +366,73 @@ async fn run_calls(
     report: bool,
     skip: impl Fn(&Value) -> Option<Done>,
 ) -> Vec<Done> {
-    let tasks: Vec<_> = calls
+    let jobs: Vec<(Value, Option<Done>)> = calls
         .into_iter()
         .map(|call| {
             let skipped = skip(&call);
-            let (app, caller) = (app.clone(), caller.clone());
-            tokio::task::spawn_blocking(move || skipped.unwrap_or_else(|| run_call(&app, &caller, &call, report)))
+            (call, skipped)
         })
         .collect();
-    let mut done = Vec::with_capacity(tasks.len());
+    let app = app.clone();
+    let run =
+        move |(call, skipped): (Value, Option<Done>)| skipped.unwrap_or_else(|| run_call(&app, &caller, &call, report));
+    in_turns(jobs, CALLS_AT_ONCE, run)
+        .await
+        .into_iter()
+        .map(|done| {
+            done.unwrap_or_else(|e| {
+                Done::Failed(result_of_error("rpc", &AppError::Internal(anyhow!("call panicked: {e}"))))
+            })
+        })
+        .collect()
+}
+
+/// Run `f` over `items` on at most `width` blocking tasks, each taking the next item no task has taken yet, and
+/// answer in the items' order. An item whose run panicked answers with what the panic said.
+pub(crate) async fn in_turns<T, R>(
+    items: Vec<T>,
+    width: usize,
+    f: impl Fn(T) -> R + Send + Sync + 'static,
+) -> Vec<Result<R, String>>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+{
+    let n = items.len();
+    let queue = Arc::new(std::sync::Mutex::new(items.into_iter().enumerate()));
+    let f = Arc::new(f);
+    let tasks: Vec<_> = (0..width.max(1).min(n))
+        .map(|_| {
+            let (queue, f) = (queue.clone(), f.clone());
+            tokio::task::spawn_blocking(move || {
+                let mut done = Vec::new();
+                loop {
+                    let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
+                    let Some((i, item)) = next else { break };
+                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item)));
+                    done.push((i, ran.map_err(|p| panic_text(p.as_ref()))));
+                }
+                done
+            })
+        })
+        .collect();
+    let mut out: Vec<Option<Result<R, String>>> = (0..n).map(|_| None).collect();
     for t in tasks {
-        done.push(t.await.unwrap_or_else(|e| {
-            Done::Failed(result_of_error("rpc", &AppError::Internal(anyhow!("call panicked: {e}"))))
-        }));
+        // A task only fails to join when the runtime is going away: its items stay unanswered below.
+        if let Ok(done) = t.await {
+            for (i, ran) in done {
+                out[i] = Some(ran);
+            }
+        }
     }
-    done
+    out.into_iter().map(|ran| ran.unwrap_or_else(|| Err("it was not run".to_owned()))).collect()
+}
+
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic".to_owned())
 }
 
 /// Run a request's calls as `caller` and answer them, then tell open windows what changed. Only the
@@ -557,6 +615,83 @@ mod tests {
         });
         assert!(late.is_err());
         assert_eq!(users(&app).unwrap(), before);
+    }
+
+    /// F25: a batch's calls run at most `CALLS_AT_ONCE` at a time, so one request on its own needs no more store
+    /// connections than the store keeps, and the answers keep the calls' order, a panic answering for its own call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_runs_its_calls_a_few_at_a_time_and_answers_them_in_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::{Condvar, Mutex};
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (busy, high, shut) = (in_flight.clone(), peak.clone(), gate.clone());
+        let run = tokio::spawn(in_turns((0..12).collect::<Vec<usize>>(), CALLS_AT_ONCE, move |i| {
+            high.fetch_max(busy.fetch_add(1, SeqCst) + 1, SeqCst);
+            let (open, turn) = &*shut;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = turn.wait(open).unwrap();
+            }
+            drop(open);
+            busy.fetch_sub(1, SeqCst);
+            assert_ne!(i, 7, "call seven fails");
+            i * 10
+        }));
+        // Every call waits at the gate until the first turn is all in, so a batch that ran each call on a task of
+        // its own would have more than a turn's worth waiting there.
+        let first_turn = async {
+            while in_flight.load(SeqCst) < CALLS_AT_ONCE {
+                tokio::task::yield_now().await;
+            }
+        };
+        // Fails rather than hangs if fewer than a turn's worth ever start.
+        tokio::time::timeout(std::time::Duration::from_secs(30), first_turn).await.expect("a whole turn starts");
+        let (open, turn) = &*gate;
+        *open.lock().unwrap() = true;
+        turn.notify_all();
+        let answers = run.await.unwrap();
+        assert_eq!(peak.load(SeqCst), CALLS_AT_ONCE);
+        assert_eq!(answers.len(), 12);
+        for (i, answer) in answers.into_iter().enumerate() {
+            match answer {
+                Ok(v) => assert_eq!(v, i * 10),
+                Err(e) => assert!(i == 7 && e.contains("call seven fails"), "{i}: {e}"),
+            }
+        }
+        assert!(in_turns(Vec::<u8>::new(), CALLS_AT_ONCE, |x| x).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_wide_batch_answers_every_call_in_its_place() {
+        let (_dir, app) = app("wide-batch");
+        let app = Arc::new(app);
+        let me = app.identity.clone();
+        handle_as(
+            app.clone(),
+            me.clone(),
+            json!({ "calls": [{ "kind": "mutation", "path": "users:ensure", "args": {} }] }),
+        )
+        .await;
+        let calls: Vec<Value> = (0..11)
+            .map(|i| {
+                if i == 5 {
+                    json!({ "kind": "query", "path": "no:such", "args": {} })
+                } else {
+                    json!({ "kind": "query", "path": "users:me", "args": {} })
+                }
+            })
+            .collect();
+        let out = handle_as(app.clone(), me, json!({ "calls": calls })).await;
+        let results = out["results"].as_array().unwrap();
+        assert_eq!(results.len(), 11);
+        for (i, r) in results.iter().enumerate() {
+            assert_eq!(r["status"], if i == 5 { "error" } else { "success" }, "{i}: {r}");
+            if i != 5 {
+                assert_eq!(r["value"]["name"], "Me", "{r}");
+            }
+        }
     }
 
     #[test]

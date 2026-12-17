@@ -19,7 +19,7 @@ use super::agents::{authority_command, authority_digest, authority_id, local_aut
 use super::args::{args, id_arg, optional};
 use super::issues::{add_activity, update_issue, UpdateIssueArgs};
 use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
-use super::notify::{notify, Notice};
+use super::notify::{acting_run, notify, Notice};
 use super::runs::{summon, SummonArgs};
 use super::scan::take_visible;
 use super::work_queue_state::{queue_state, OPEN_JOB_STATES};
@@ -759,6 +759,7 @@ fn submit_job(ctx: &Ctx, w: &Write, me: &Doc, issue: &Doc, a: &SubmitArgs, share
         workspace_id: str_of(issue, "workspaceId").to_owned(),
         kind: "comment",
         actor_id: Some(me_id.to_owned()),
+        actor_run_id: acting_run(ctx, w, me)?,
         title: format!("{} ready for review", key_of(&project, issue)),
         preview: Some(js_slice(summary, 300).to_owned()),
         issue_id: Some(issue_id.to_owned()),

@@ -53,11 +53,12 @@ pub struct People<'r, 'c> {
     authors: HashMap<String, Value>,
     people: HashMap<String, Option<Value>>,
     names: HashMap<String, Option<String>>,
+    shown: HashMap<String, Option<String>>,
 }
 
 impl<'r, 'c> People<'r, 'c> {
     pub fn new(r: &'r Read<'c>) -> Self {
-        People { r, authors: HashMap::new(), people: HashMap::new(), names: HashMap::new() }
+        People { r, authors: HashMap::new(), people: HashMap::new(), names: HashMap::new(), shown: HashMap::new() }
     }
 
     pub fn author(&mut self, id: &str) -> AppResult<Value> {
@@ -78,6 +79,32 @@ impl<'r, 'c> People<'r, 'c> {
         let p = person_of(self.r, id)?;
         self.people.insert(id.to_owned(), p.clone());
         Ok(p)
+    }
+
+    /// `names` for only the members `shown` lets through (issues.ts `lookups`, for an issue's activity).
+    pub fn names_shown<'a>(
+        &mut self,
+        ids: impl IntoIterator<Item = &'a str>,
+        shown: &dyn Fn(&Doc) -> AppResult<bool>,
+    ) -> AppResult<Value> {
+        let mut out = Map::new();
+        for id in ids {
+            let name = match self.shown.get(id) {
+                Some(n) => n.clone(),
+                None => {
+                    let n = match self.r.get(Table::Members, id)? {
+                        Some(m) if shown(&m)? => m.get("name").and_then(Value::as_str).map(str::to_owned),
+                        _ => None,
+                    };
+                    self.shown.insert(id.to_owned(), n.clone());
+                    n
+                }
+            };
+            if let Some(n) = name.filter(|n| !n.is_empty()) {
+                out.insert(id.to_owned(), json!(n));
+            }
+        }
+        Ok(Value::Object(out))
     }
 
     /// The name of each mentioned member who is still there and has one, by id (`namesFor`).
