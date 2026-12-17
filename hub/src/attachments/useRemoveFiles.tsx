@@ -6,7 +6,7 @@ import type { MenuItemSpec } from '@/components/ui/context-menu';
 import { readableError } from '@/lib/errors';
 import type { AttachedFile } from './files';
 
-/** Taking a file away, asked about first: it is deleted for everyone. */
+/** Taking a file away, asked about first: the file is deleted. */
 function RemoveFileDialog<F extends AttachedFile>({
   file,
   open,
@@ -26,7 +26,7 @@ function RemoveFileDialog<F extends AttachedFile>({
       onOpenChange={(next) => !next && onClose()}
       finalFocus={returnFocus}
       title={`Remove ${file?.name ?? 'this file'}?`}
-      description="The file is deleted for everyone. This cannot be undone."
+      description="This deletes the file, and it cannot be undone."
       confirmLabel="Remove file"
       destructive
       onConfirm={async () => {

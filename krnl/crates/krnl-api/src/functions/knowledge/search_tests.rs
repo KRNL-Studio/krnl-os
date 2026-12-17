@@ -720,3 +720,62 @@ fn a_board_too_deep_to_read_is_found_by_name_and_does_not_break_search() {
     assert_eq!(ids(&l.all(by, json!({"q": "nickel"}))), [board]);
     assert_eq!(ids(&l.all(by, json!({"q": "nickel", "type": "board"}))), [board]);
 }
+
+#[test]
+fn snippets_keep_opening_words_and_drop_only_a_complete_title_heading() {
+    let l = library("snippet-openings");
+    let w = &l.w;
+    let paragraph = |text| json!({"type":"paragraph", "content":[{"type":"text","text":text}]});
+    let heading = |text| json!({"type":"heading", "content":[{"type":"text","text":text}]});
+    l.page(
+        "Riverwatch",
+        "",
+        json!({"blocks":[heading("Riverwatch"), paragraph("Riverwatch covers rainshadow data.")]}),
+    );
+    l.page("Plan", "Plan for the rainshadow survey.", json!({}));
+    l.page("River", "", json!({"blocks":[heading("Riverbanks"), paragraph("The rainshadow habitat.")]}));
+    l.page("Rainshadow graph", "Check the axes.", json!({}));
+    w.ok(
+        &w.owner,
+        "issues:create",
+        json!({"projectId": l.project, "title": "Budget", "description": "Budget covers rainshadow costs."}),
+    );
+    let channel = w.ok(&w.owner, "channels:create", json!({"workspaceId": w.ws, "name": "launch"}));
+    w.ok(&w.owner, "messages:send", json!({"channelId": channel, "body": "Launch follows the rainshadow study."}));
+    let hits = l.all(&w.owner, json!({"q":"rainshadow"}));
+    let mut snippets: Vec<_> = hits.iter().map(|hit| hit["snippet"].as_str().unwrap()).collect();
+    snippets.sort();
+    assert_eq!(
+        snippets,
+        [
+            "Budget covers rainshadow costs.",
+            "Check the axes.",
+            "Launch follows the rainshadow study.",
+            "Plan for the rainshadow survey.",
+            "Riverbanks The rainshadow habitat.",
+            "Riverwatch covers rainshadow data.",
+        ]
+    );
+}
+
+#[test]
+fn snippets_quote_the_matching_tag_only_when_the_body_has_no_match() {
+    let l = library("snippet-tags");
+    let tags = json!({"tags":["other","marshonly"]});
+    l.page("Fieldwork", "No dates yet.", tags.clone());
+    l.page("Notebook", "", tags.clone());
+    l.page("Survey", "Marshonly data.", tags);
+    let hits = l.all(&l.w.owner, json!({"q":"marshonly","type":"doc"}));
+    let mut snippets: Vec<_> = hits.iter().map(|hit| hit["snippet"].as_str().unwrap()).collect();
+    snippets.sort();
+    assert_eq!(snippets, ["Marshonly data.", "marshonly", "marshonly"]);
+}
+
+#[test]
+fn snippets_drop_a_matching_raw_heading_ending_in_a_lone_carriage_return() {
+    let l = library("snippet-cr");
+    l.page("Freshplan", "# Freshplan\r", json!({}));
+    let hits = l.all(&l.w.owner, json!({"q":"Freshplan","type":"doc"}));
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["snippet"], "");
+}
