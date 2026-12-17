@@ -1,5 +1,4 @@
-import { toast } from 'sonner';
-import { saveDownload, savedText } from '@/lib/saveDownload';
+import { saveDownload, toastSaved } from '@/lib/saveDownload';
 
 export const templates = {
   note: { label: 'Note', markdown: '## Notes\n\n## Next steps\n' },
@@ -17,5 +16,5 @@ export async function downloadFile(title: string, content: string, extension: 'm
     type: extension === 'md' ? 'text/markdown' : extension === 'csv' ? 'text/csv;charset=utf-8' : 'application/json',
   });
   const saved = await saveDownload(blob, `${title.replace(/[^\w\- ]+/g, '').trim() || 'document'}.${extension}`);
-  if (saved.where === 'desktop') toast.success(savedText(saved));
+  if (saved.where === 'desktop') toastSaved(saved);
 }

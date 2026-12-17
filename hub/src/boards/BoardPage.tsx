@@ -20,7 +20,7 @@ import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { useMentionables } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
-import { saveDownload, savedText, saveProblem } from '@/lib/saveDownload';
+import { saveProblem, toastSaved } from '@/lib/saveDownload';
 import { looksLikeId } from '@/lib/ids';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -576,7 +576,7 @@ function BoardPage() {
     setExporting(true);
     const toastId = toast.loading(which === 'board' ? 'Drawing the board…' : 'Drawing the selection…');
     try {
-      const { drawBoard, exportFile, exportFileName } = await import('@/boards/boardExport');
+      const { drawBoard, saveBoard } = await import('@/boards/boardExport');
       // A remote home's pictures are read through its own transport (src/homes).
       const home = backend.transport.remote
         ? { origin: backend.transport.origin, fetch: (path: string) => backend.fetch(path) }
@@ -590,12 +590,11 @@ function BoardPage() {
         return;
       }
       const title = load?.name || name || 'Board';
-      const file = exportFileName(title, format);
       // Said only once the file is saved: the desktop app answers with the name it used, or why it could not.
-      const saved = await saveDownload(await exportFile(drawn.picture, drawn.scene, format, title), file);
-      toast.success(savedText(saved), { id: toastId });
+      toastSaved(await saveBoard(drawn.picture, drawn.scene, format, title), { id: toastId });
     } catch (e) {
-      toast.error(`Could not download the board: ${saveProblem(e)}`, { id: toastId });
+      // A save that failed says so as every save does ("<name> was not saved. <why>"); drawing that failed, as before.
+      toast.error(saveProblem(e, (drawing) => `Could not download the board: ${errorText(drawing)}`), { id: toastId });
     } finally {
       setExporting(false);
     }

@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { Toaster } from '@/components/ui/sonner';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { listenForAppNotices } from '@/shell/appNotices';
 import { behind, corner, PHONE_SHEETS, TOAST_CLEAR, TOAST_CLEAR_PHONE, TOAST_EDGE, TOAST_EDGE_PHONE, TOAST_GAP, toastBottom, type Place } from './toastRoom';
 
 /** Sonner's live region, which is always there; its toasts slide in and out over 0.4s. */
@@ -47,6 +48,8 @@ function phonePlace(toasts: HTMLElement[], safe: { top: number; bottom: number }
  */
 export function AppToaster() {
   const phone = useIsMobile();
+  // The desktop app's own words for this window, such as a link it held back (src/shell/appNotices.ts).
+  useEffect(() => listenForAppNotices(), []);
   useEffect(() => {
     const root = document.documentElement;
     const within = region();
