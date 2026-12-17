@@ -343,7 +343,10 @@ fn a_hosted_move_keeps_the_device_working_but_offers_no_queued_run_or_deleted_pr
             "starterId": owner, "status": "queued", "prompt": "Review", "expiresAt": expires}),
         ),
     ] {
-        let row = json!({"kind": "row", "table": table, "id": id, "creationTime": 1, "doc": doc});
+        let mut row = json!({"kind": "row", "table": table, "id": id, "creationTime": 1, "doc": doc});
+        if table == "apiKeys" {
+            row["keyKind"] = json!(if id == &scoped { "workspace" } else { "device" });
+        }
         writeln!(gz, "{row}").unwrap();
     }
     let footer = json!({"kind": "footer", "files": 0, "bytes": 0,

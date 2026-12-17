@@ -33,6 +33,8 @@ const canonical = (v: unknown): string =>
       : JSON.stringify(v);
 
 /** The SHA-256, in hex, of each carried table's `carriedType`, by table name. */
-export function schemaDigest(types: Record<string, unknown>): string {
-  return createHash('sha256').update(canonical(JSON.parse(JSON.stringify(types)))).digest('hex');
+export function schemaDigest(types: Record<string, unknown>, hostedMove = false): string {
+  // Earlier hosted exports did not check deletion or pairing, even in files with only forms.
+  const schema = hostedMove ? { types, hostedMove: 2 } : types;
+  return createHash('sha256').update(canonical(JSON.parse(JSON.stringify(schema)))).digest('hex');
 }

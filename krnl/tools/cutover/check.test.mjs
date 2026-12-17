@@ -168,7 +168,7 @@ test('the spot check opens by id what the issue list leaves out, and fails only 
   }
 });
 
-test('a hosted move must carry every key and form, and a publication for each link', () => {
+test('a hosted move must carry every eligible key and form, and a publication for each link', () => {
   const exported = {
     header: { hostedMove: true },
     lines: [
@@ -183,6 +183,10 @@ test('a hosted move must carry every key and form, and a publication for each li
   assert.equal(check().problems.length, 2);
   report.tables.apiKeys = { inFile: 2, inStore: 2, kept: 0 };
   report.tables.databaseForms = { inFile: 2, inStore: 2, kept: 0 };
+  assert.deepEqual(check().problems, []);
+  exported.lines[0].withheld = true;
+  assert.equal(check().problems.length, 1);
+  report.tables.apiKeys = { inFile: 2, inStore: 1, kept: 1 };
   assert.deepEqual(check().problems, []);
   report.formLinks = 0;
   assert.deepEqual(check().problems, ['form links: 1 exported, 0 carried']);

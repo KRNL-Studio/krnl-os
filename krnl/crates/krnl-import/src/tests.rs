@@ -3081,6 +3081,7 @@ fn hosted_sample() -> Sample {
         lines[0]["hostedMove"] = json!(true);
         lines[0]["schemaDigest"] = row_schema::snapshot()["hostedDigest"].clone();
         lines[0]["tables"].as_array_mut().unwrap().extend([json!("databases"), json!("databaseForms")]);
+        lines[2]["keyKind"] = json!("workspace");
         let key = &mut lines[2]["doc"];
         key["hint"] = json!("abcd");
         key["tokenHash"] = json!("a".repeat(64));
@@ -3106,6 +3107,100 @@ fn hosted_sample() -> Sample {
         ));
     });
     s
+}
+
+#[test]
+fn hosted_moves_require_a_fresh_database() {
+    let s = hosted_sample();
+    for table in [
+        Table::Users,
+        Table::Workspaces,
+        Table::Members,
+        Table::ApiKeys,
+        Table::DatabaseForms,
+        Table::Runs,
+        Table::McpTokens,
+        Table::SiteConnections,
+    ] {
+        let t = Temp::new("hosted-used");
+        let store = t.store();
+        store
+            .write(|w| {
+                let sql = format!("insert into {} (id, created, doc) values (?1, 1, ?2)", table.name());
+                w.conn().execute(&sql, params![new_id(table), json!({"tokenHash": "c".repeat(64)}).to_string()])?;
+                Ok(())
+            })
+            .unwrap();
+        let err = import_hosted_move(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err();
+        assert!(format!("{err:#}").contains("fresh database"), "{table:?}: {err:#}");
+        assert_eq!(ops(&store), 0);
+    }
+}
+
+#[test]
+fn hosted_moves_require_the_exported_key_kind_to_match_its_scope() {
+    let t = Temp::new("hosted-kind");
+    let store = t.store();
+    let s = hosted_sample();
+    for lines in [
+        s.edited(|l| {
+            l[2]["doc"].as_object_mut().unwrap().remove("scope");
+        }),
+        s.edited(|l| {
+            l[2].as_object_mut().unwrap().remove("keyKind");
+        }),
+        s.edited(|l| l[2]["keyKind"] = json!("device")),
+    ] {
+        let err = import_hosted_move(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
+        assert!(format!("{err:#}").contains("key kind"), "{err:#}");
+        assert_eq!(ops(&store), 0);
+    }
+}
+
+#[test]
+fn hosted_moves_keep_withheld_keys_aside_and_forms_unpublished() {
+    let t = Temp::new("hosted-withheld");
+    let store = t.store();
+    let s = hosted_sample();
+    let mut lines = s.edited(|l| {
+        l[2]["withheld"] = json!(true);
+        let form = l.last_mut().unwrap()["doc"].as_object_mut().unwrap();
+        form.remove("publishedBy");
+        form.remove("tokenHash");
+        form.insert("enabled".into(), json!(false));
+    });
+    assert!(import_hosted_move(&store, &t.file(&lines), "verify@atlas.test").is_err());
+    let key = lines[2]["doc"].as_object_mut().unwrap();
+    key.remove("hint");
+    key.remove("tokenHash");
+    let report = import_hosted_move(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["apiKeys"], count(1, 0, 1));
+    assert_eq!(report.form_links, 0);
+    assert_eq!(sql_count(&store, "select count(*) from apiKeys"), 0);
+    assert_eq!(sql_count(&store, "select count(*) from databaseFormPublications"), 0);
+}
+
+#[test]
+fn hosted_moves_refuse_a_form_actor_with_another_owner() {
+    let t = Temp::new("hosted-actor");
+    let store = t.store();
+    let s = hosted_sample();
+    let owner = member_of(&s, ME_MEMBER);
+    for extra in [
+        json!({"agent":{"runtime":"local", "createdBy":owner, "keyId":s.key}}),
+        json!({"agent":{"runtime":"local", "createdBy":owner}}),
+        json!({"userId":new_id(Table::Users)}),
+        json!({"role":"owner"}),
+        json!({"mergedInto":owner}),
+    ] {
+        let lines = s.edited(|l| {
+            let actor = l.iter_mut().find(|r| r["doc"]["name"] == "Form: Contact").unwrap();
+            actor["doc"].as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        });
+        let err = import_hosted_move(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
+        assert!(format!("{err:#}").contains("dedicated form actor"), "{err:#}");
+        assert_eq!(sql_count(&store, "select count(*) from databaseFormPublications"), 0);
+    }
 }
 
 #[test]
@@ -3218,13 +3313,11 @@ fn hosted_moves_refuse_repeated_hashes_and_bad_credentials_atomically() {
         }),
         "a row of futureTable",
     );
-    let other = sample();
-    arrived_by_sync(&store, Table::Projects, &other.project, other.lines[PROJECT]["doc"].clone());
-    refuse(
-        s.edited(|l| l[2]["doc"]["scope"]["projects"] = json!([s.project, other.project])),
-        "which is in this database already and not in the file",
-    );
+    refuse(s.edited(|l| l.last_mut().unwrap()["doc"]["tokenHash"] = json!("a".repeat(64))), "duplicate token hash");
     refuse(s.edited(|l| l[ENDED_RUN]["doc"]["tokenHash"] = json!("a".repeat(64))), "never carries");
     refuse(s.edited(|l| l.last_mut().unwrap()["doc"]["token"] = json!("a".repeat(64))), "never carries");
     refuse(s.edited(|l| l.last_mut().unwrap()["doc"]["actorId"] = member_of(&s, ME_MEMBER).into()), "not an agent");
+    let other = sample();
+    arrived_by_sync(&store, Table::Projects, &other.project, other.lines[PROJECT]["doc"].clone());
+    refuse(s.edited(|l| l[2]["doc"]["scope"]["projects"] = json!([s.project, other.project])), "fresh database");
 }

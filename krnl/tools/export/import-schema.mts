@@ -97,7 +97,7 @@ for (const p of ['convex/src/values/value.ts', 'convex/src/values/base64.ts',
 // selected table but the scheduled jobs, which no export carries.
 const carried = Object.entries(tables).filter(([key]) => key !== '_scheduled_functions');
 const digestFor = (hosted: boolean) => schemaDigest(Object.fromEntries(carried.map(([key, t]) =>
-  [key, carriedType(t.documentType, fieldsLeftOut(key, t.omitted, hosted))])));
+  [key, carriedType(t.documentType, fieldsLeftOut(key, t.omitted, hosted))])), hosted);
 const snapshot = { versions, sources, dependencySources, digest: digestFor(false), hostedDigest: digestFor(true), numbers, tables };
 const cases = [];
 function control(name, validator, encoded) {

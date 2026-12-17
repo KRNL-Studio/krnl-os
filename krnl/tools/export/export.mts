@@ -219,6 +219,30 @@ async function walk(tx: Tx, D: string, workspace: string) {
 
 const ordered = (rows: Map<string, Found>) => [...rows].sort(([a, x], [b, y]) => x.ct - y.ct || (a < b ? -1 : a > b ? 1 : 0)).map(([id]) => id);
 
+/** Pairings stay behind. Only move a paired device if the core can infer the same restriction
+ *  from its first ten remaining agents (agent_api/caller.rs, assert_may_name). */
+async function keysNeedingPairing(tx: Tx, D: string, workspace: string) {
+  const paired = await tx.unsafe(`select doc->>'keyId' as key, doc->>'device' as device from ${D}
+    where tbl = 'pairings' and doc->>'workspaceId' = $1 and doc ? 'keyId' and doc ? 'device'`, [workspace]);
+  const withheld = new Set<string>();
+  if (!paired.length) return withheld;
+  const names = new Map<string, string[]>();
+  const agents = await tx.unsafe(`select doc->'agent'->>'keyId' as key, doc->>'name' as name from ${D}
+    where tbl = 'members' and doc->>'workspaceId' = $1 and doc->'agent' ? 'keyId'
+    and doc->>'removed' is distinct from 'true' order by creation_time, id collate "C"`, [workspace]);
+  for (const { key, name } of agents) {
+    const known = names.get(key) ?? [];
+    if (known.length < 10) known.push(name);
+    names.set(key, known);
+  }
+  const deviceAgent = /^(?:claude-code|claude|codex|cursor|gemini|opencode|agent|feed)@([a-z0-9_-]{1,60})$/i;
+  for (const { key, device } of paired) {
+    const inferred = names.get(key)?.find((n) => deviceAgent.test(n))?.split('@')[1];
+    if (inferred?.toLowerCase() !== device.toLowerCase()) withheld.add(key);
+  }
+  return withheld;
+}
+
 /** Full rows by id, in the order given. */
 async function* rowsById(tx: Tx, D: string, table: string, ids: string[]) {
   for (const part of chunks(ids, 500)) {
@@ -245,6 +269,7 @@ const digestFor = (hostedMove: boolean) => schemaDigest(
       return [table, carriedType(documentType, omissions(table, omitted, hostedMove))];
     }),
   ),
+  hostedMove,
 );
 
 export const SCHEMA_DIGEST = digestFor(false);
@@ -263,8 +288,17 @@ export async function exportWorkspace(sql: Sql<Record<string, never>>, args: Arg
       // People: the persons behind the workspace's members.
       const userIds = [...new Set([...found.get('members')!.values()].map((m) => m.keys.userId).filter((v): v is string => typeof v === 'string'))];
       const people = new Map<string, Found>();
+      const deleting = new Set<string>();
       for (const part of chunks(userIds))
-        for (const r of await tx.unsafe(`select id, creation_time from ${D} where tbl = 'users' and id = any($1::text[])`, [part])) people.set(r.id, { ct: Number(r.creation_time), keys: {} });
+        for (const r of await tx.unsafe(`select id, creation_time, doc ? 'deletion' as deleting from ${D} where tbl = 'users' and id = any($1::text[])`, [part])) {
+          people.set(r.id, { ct: Number(r.creation_time), keys: {} });
+          if (hostedMove && r.deleting) deleting.add(r.id);
+        }
+      const pending = (member: unknown) => {
+        const user = typeof member === 'string' && found.get('members')!.get(member)?.keys.userId;
+        return typeof user === 'string' && deleting.has(user);
+      };
+      const needsPairing = hostedMove ? await keysNeedingPairing(tx, D, args.workspace) : new Set<string>();
 
       // The editor's copy of each page.
       const pageIds = [...found.get('docs')!.keys()];
@@ -312,7 +346,25 @@ export async function exportWorkspace(sql: Sql<Record<string, never>>, args: Arg
       const emit = async (table: string, rows: Map<string, Found>, shape: (doc: Record<string, unknown>) => Record<string, unknown>) => {
         counts[table] = 0;
         for await (const r of rowsById(tx, D, table, ordered(rows))) {
-          await out.write({ kind: 'row', table, id: r.id, creationTime: Number(r.creation_time), doc: shape(r.doc) });
+          const doc = shape(r.doc);
+          const row = { kind: 'row', table, id: r.id, creationTime: Number(r.creation_time), doc };
+          if (hostedMove && table === 'apiKeys') {
+            // keys.ts sets scope only on workspace keys. Labels and creators overlap.
+            const keyKind = 'scope' in doc ? 'workspace' : 'device';
+            const withheld = pending(doc.createdBy) || (keyKind === 'device' && !doc.invited && needsPairing.has(r.id));
+            if (withheld) {
+              delete doc.tokenHash;
+              delete doc.hint;
+            }
+            await out.write({ ...row, keyKind, withheld });
+          } else {
+            if (hostedMove && table === 'databaseForms' && pending(doc.publishedBy)) {
+              delete doc.tokenHash;
+              delete doc.publishedBy;
+              doc.enabled = false;
+            }
+            await out.write(row);
+          }
           counts[table]++;
         }
         log(`${table}: ${counts[table]}`);

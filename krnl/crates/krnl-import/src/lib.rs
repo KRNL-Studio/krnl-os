@@ -30,7 +30,8 @@
 //!   and a scheduled job, which the export never carries and which would run here again. A
 //!   database moves in without the time its next round of clock formulas was due, as that round's
 //!   job stayed behind; it is noted (`TIME_REFRESH`), and the round starts again here.
-//! - Only the operator's hosted move admits device and workspace keys. It drops deleted projects
+//! - Only the operator's hosted move into a fresh database admits device and workspace keys.
+//!   Withheld keys arrive without credentials and stay aside. The move drops deleted projects
 //!   from a key's scope, keeping the scope even if empty. Form links go into private publication
 //!   state by hash. The desktop entry point always refuses such an archive.
 //! - The person running the app is one of the workspace's people (a member not removed), named by
@@ -394,13 +395,13 @@ impl<'a, 'c> Run<'a, 'c> {
         }
         let conn = self.w.conn();
         if self.hosted_move {
-            // Lookups are global. Count hashes already here as well as those later in the file.
-            let mut hashes = conn.prepare(
-                "select doc ->> '$.tokenHash' from apiKeys
-                 union all select tokenHash from databaseFormPublications
-                 union all select doc ->> '$.tokenHash' from runs where doc ->> '$.tokenHash' is not null",
-            )?;
-            self.token_hashes = hashes.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            // Accounts and token lookups are global. Check inside the same write as the import.
+            let private =
+                ["databaseFormPublications", "importedRows", "importedFiles", "ops", "known_rows", "known_workspaces"];
+            for table in Table::ALL.into_iter().map(Table::name).chain(private) {
+                let sql = format!("select exists(select 1 from {table})");
+                ensure!(!conn.query_row(&sql, [], |r| r.get::<_, bool>(0))?, "a hosted move requires a fresh database");
+            }
         }
         let mut before = self.w.workspace_in_history(&workspace)?;
         for (sql, param) in &checks {
@@ -475,9 +476,15 @@ impl<'a, 'c> Run<'a, 'c> {
             // export, and here it could act.
             bail!("{table} {id} has {field}, which an export never carries");
         }
-        // Run credentials live on runs, whose secrets remain forbidden in both modes.
-        let mut place =
-            if self.hosted_move && table == "apiKeys" { Place::Store(Table::ApiKeys) } else { place(&table, &doc)? };
+        // Legacy keys share a label and creator. The exporter records the original kind outside
+        // the document so dropping a workspace key's scope cannot turn it into a device key.
+        let hosted_key = self.hosted_move && table == "apiKeys";
+        if hosted_key {
+            let kind = if doc.contains_key("scope") { "workspace" } else { "device" };
+            ensure!(r["keyKind"] == kind, "apiKeys {id}: missing or inconsistent key kind");
+        }
+        let withheld = hosted_key && r["withheld"] == true;
+        let mut place = if hosted_key && !withheld { Place::Store(Table::ApiKeys) } else { place(&table, &doc)? };
         if table == "databaseRelationEdges" {
             // An older export may contain two rows for one logical edge. Keep
             // the extra ID as provenance until native projection consumes it.
@@ -519,7 +526,8 @@ impl<'a, 'c> Run<'a, 'c> {
         if !staged {
             self.ensure_points_inside(&table, &id, &doc)?;
         }
-        row_schema::validate(&table, &id, &doc, digested, self.hosted_move)?;
+        // A withheld key must match the ordinary export, with neither hash nor hint.
+        row_schema::validate(&table, &id, &doc, digested, self.hosted_move && !withheld)?;
         self.identities.check(self.w, &table, &id, &doc)?;
         let person_here = table == "users" && self.person_here(&id, &doc)?;
         if !person_here {
@@ -534,7 +542,7 @@ impl<'a, 'c> Run<'a, 'c> {
                 }
                 self.member_rows.insert(id.clone(), doc.clone());
             }
-            "apiKeys" if self.hosted_move => {
+            "apiKeys" if place == Place::Store(Table::ApiKeys) => {
                 let creator = doc["createdBy"].as_str().context("missing key creator")?;
                 self.needed.push((format!("{table} {id}"), creator.to_owned(), Some("members")));
                 self.check_hash(doc["tokenHash"].as_str().context("missing key hash")?)?;
@@ -1030,6 +1038,9 @@ impl<'a, 'c> Run<'a, 'c> {
                 text(m, "kind").as_deref() == Some("agent"),
                 "databaseForms {id}: its actor {actor} is not an agent"
             );
+            // databaseForms.save creates just workspaceId, kind, name and role. In particular
+            // a userId or agent record would give this actor another owner.
+            ensure!(m.len() == 4 && m["role"] == "member", "databaseForms {id}: {actor} is not a dedicated form actor");
             let name = text(form, "name").unwrap_or_default();
             ensure!(
                 text(m, "name") == Some(format!("Form: {name}")),

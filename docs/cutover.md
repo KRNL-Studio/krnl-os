@@ -44,7 +44,7 @@ be in the WorkOS organisation first (step 1.4).
 | What | What to do |
 |---|---|
 | The Terms of Service | Agree again on "Before you go on" at first sign-in. The export carries each person's name, email and avatar only. The legacy database keeps the record of agreement until it is deleted |
-| A paired computer (the runner, the local MCP server, the history import) | Nothing. It keeps its key and downloads the kit the core signs |
+| A paired computer (the runner, the local MCP server, the history import) | Pair again if no agent has checked in yet or the agents no longer identify the paired device. Otherwise it keeps its key and downloads the kit the core signs |
 | An agent given a workspace API key | Nothing. Its project limits and expiry stay the same. Revoked and expired keys still fail |
 | A published form | Keep using the shared link. The editor shows whether the link is on or off, with no URL to copy. Keep a copy before the move if you need one. "Regenerate link" gives you a new URL and stops the old one working immediately |
 | A remote MCP connection (Claude, ChatGPT, Claude Code over HTTP) | Remove the connector and add `https://os.krnl.studio/api/mcp` again, then approve it |
@@ -53,6 +53,9 @@ be in the WorkOS organisation first (step 1.4).
 | A run or work queue job open at the freeze | Start it again. Open work stays aside so nothing runs twice |
 | A project linked to what changed? or what's true? | Link it again (D4) |
 | Saved filters on a list and personal session history | These do not move (D5) |
+
+If someone has asked to delete their account, their device keys, workspace keys and public form
+links stay off. The forms remain as drafts.
 
 Write the message to members from this table and send it before the freeze (step 2.1).
 
@@ -287,6 +290,15 @@ owner (0600). It holds key hashes, four-character hints and form link hashes. Th
 form tokens and run credentials stay behind. The importer refuses a marked file without the flag
 and an ordinary file with it. A desktop move cannot opt in. The inbox step is unchanged.
 
+Use a fresh database for each hosted move. The exporter records each key's kind from the
+original scope. Device and workspace keys can have the same label and creator. The importer
+refuses a missing kind or a scope that disagrees with it.
+
+The exporter checks for pending account deletion without copying the deletion record. It
+withholds those members' keys and removes the links from forms they published. Pairing codes
+also stay behind. If the core cannot infer the paired device name from the first ten remaining
+agents on a key, the key stays aside and the device must pair again.
+
 What each checks, and what to do if it fails:
 
 - **export** reads the workspace and its members' inbox in one read-only transaction, then checks
@@ -298,7 +310,7 @@ What each checks, and what to do if it fails:
   refusal means roll back: the move needs a fix.
 - **verify** compares the counts (every row the export read is moved in or kept aside; every
   notice is imported, already there, or skipped for a recipient who is not a member). Check that
-  the exported and carried counts match for keys, forms and form links, including disabled links.
+  the exported and carried counts match for eligible keys, forms and form links, including disabled links.
   Drafts have no link. The check then serves a copy of the database on this machine. It reads the
   workspace, its members, every project and a sample of issues, messages and pages back against
   the export (`counts.txt`, `spot.txt`). Any difference fails it. Stop and roll back.

@@ -115,7 +115,7 @@ export function compareHosted({ header, lines: all }, report) {
   const problems = [];
   if (header.hostedMove !== true) problems.push('expected a hosted move export');
   const rows = all.filter((l) => l.kind === 'row');
-  const keys = rows.filter((r) => r.table === 'apiKeys').length;
+  const keys = rows.filter((r) => r.table === 'apiKeys' && r.withheld !== true).length;
   const forms = rows.filter((r) => r.table === 'databaseForms');
   const links = forms.filter((r) => r.doc.tokenHash !== undefined).length;
   const lines = [];
