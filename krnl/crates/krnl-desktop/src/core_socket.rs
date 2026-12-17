@@ -3,8 +3,9 @@
 //! The core listens on a port of 127.0.0.1, which any account on the computer may take while the app
 //! is closed. The socket is in a folder only this account can open, so a krnld that reaches the core
 //! through it knows it is this app's core, and never sends the device key to anything else. It sits in
-//! krnld's folder beside the database, so it moves with the data, and the app gives krnld its path
-//! (local_runner.rs). Off Unix there is none: the app runs no krnld there.
+//! krnld's folder beside the database when that path is safe and fits, or in a private runtime
+//! folder. The app gives krnld its path (local_runner.rs).
+//! Off Unix there is none. The app runs no krnld there.
 
 use std::path::Path;
 #[cfg(unix)]
@@ -62,14 +63,14 @@ impl Bound {
 pub fn bind_for(db: &Path) -> Option<Bound> {
     #[cfg(unix)]
     {
-        let path = path_for(db);
-        match bind(&path) {
-            Ok(bound) => Some(bound),
-            Err(error) => {
-                tracing::warn!("krnld cannot reach this core: {error:#}");
-                None
+        for path in paths_for(db) {
+            match bind(&path) {
+                Ok(bound) => return Some(bound),
+                Err(error) => tracing::debug!("cannot bind {}: {error:#}", path.display()),
             }
         }
+        tracing::warn!("krnld cannot reach this core: no usable socket path");
+        None
     }
     #[cfg(not(unix))]
     {
@@ -78,29 +79,23 @@ pub fn bind_for(db: &Path) -> Option<Bound> {
     }
 }
 
-/// Where the core's socket is for the database at `db`: `krnld/core.sock` beside it, or in a short
-/// folder of this account's own when that path would not fit in the 104 bytes a Unix socket has: the
-/// runtime folder Linux gives each account, where there is one, as no other account can make a folder
-/// in it first, or the temporary folder.
+/// Try beside the database first. A socket needs a short path, with no parent another account
+/// could change. The alternatives keep the same name for this database across launches.
 #[cfg(unix)]
-pub fn path_for(db: &Path) -> PathBuf {
+fn paths_for(db: &Path) -> impl Iterator<Item = PathBuf> {
     use sha2::Digest;
     let dir = db.parent().unwrap_or(Path::new(".")).join("krnld");
-    let beside = dir.join("core.sock");
-    if beside.as_os_str().len() <= 100 {
-        return beside;
-    }
     let digest = sha2::Sha256::digest(dir.as_os_str().as_encoded_bytes());
     let name = format!("{}-core.sock", hex::encode(&digest[..8]));
-    let uid = crate::local_runner::uid();
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
-    let base = runtime.filter(|d| d.is_absolute()).unwrap_or_else(std::env::temp_dir);
-    let short = base.join(format!("krnl-{uid}")).join(&name);
-    if short.as_os_str().len() <= 100 {
-        short
-    } else {
-        PathBuf::from(format!("/tmp/krnl-{uid}/{name}"))
+    let private = format!("krnl-{}", krnl_paths::uid());
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let mut bases = vec![std::env::temp_dir(), PathBuf::from("/tmp")];
+    if let Some(runtime) = runtime {
+        bases.insert(0, runtime);
     }
+    bases.dedup();
+    let short = bases.into_iter().map(move |base| base.join(&private).join(&name));
+    std::iter::once(dir.join("core.sock")).chain(short).filter(|p| p.is_absolute() && p.as_os_str().len() <= 100)
 }
 
 /// Binds the socket at `path`, in a folder of this account's own that only it can open (700), and
@@ -112,11 +107,10 @@ pub fn bind(path: &Path) -> anyhow::Result<Bound> {
     use std::io::ErrorKind;
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 
-    let uid = crate::local_runner::uid();
+    let uid = krnl_paths::uid();
     let dir = path.parent().context("the core's socket has no folder")?;
-    if let Some(up) = dir.parent() {
-        std::fs::create_dir_all(up).with_context(|| format!("could not make {}", up.display()))?;
-    }
+    // Check the existing parents before changing anything in the socket folder.
+    krnl_paths::check_socket_parent(dir.parent().context("the socket folder has no parent")?)?;
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => {
             return Err(e).with_context(|| format!("could not make {}", dir.display()));
@@ -145,6 +139,7 @@ pub fn bind(path: &Path) -> anyhow::Result<Bound> {
         .with_context(|| format!("could not listen on {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("could not make {} private", path.display()))?;
+    krnl_paths::check_socket(path)?;
     Ok(Bound { path: path.to_owned(), listener })
 }
 
@@ -162,6 +157,7 @@ mod tests {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
             let dir = PathBuf::from(format!("/tmp/kcs-{name}-{}-{nanos}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
             Short(dir)
         }
 
@@ -181,7 +177,36 @@ mod tests {
     }
 
     #[test]
-    fn the_socket_sits_beside_the_database_unless_that_path_is_too_long() {
+    fn a_group_writable_parent_moves_the_socket_to_a_private_folder() {
+        let dir = Short::new("share");
+        let share = dir.path().join("share");
+        let data = share.join("app");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db = data.join("krnl.db");
+        let beside = data.join("krnld/core.sock");
+
+        std::fs::set_permissions(&share, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let first = bind_for(&db).unwrap();
+        assert_eq!(first.path(), beside);
+        krnl_paths::check_socket(first.path()).unwrap();
+        drop(first);
+
+        std::fs::set_permissions(&share, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let next = bind_for(&db).unwrap();
+        assert!(!next.path().starts_with(&share), "{}", next.path().display());
+        assert!(krnl_paths::check_socket(&beside).is_err());
+        krnl_paths::check_socket(next.path()).unwrap();
+        assert_eq!(mode(&share), 0o775);
+        assert_eq!(mode(next.path().parent().unwrap()), 0o700);
+        assert_eq!(mode(next.path()), 0o600);
+        std::os::unix::net::UnixStream::connect(next.path()).unwrap();
+        std::fs::remove_file(next.path()).unwrap();
+    }
+
+    #[test]
+    fn long_paths_have_a_short_stable_alternative_for_each_database() {
+        let path_for = |db: &Path| paths_for(db).next().unwrap();
         assert_eq!(path_for(Path::new("/d/krnl.db")), Path::new("/d/krnld/core.sock"));
         let long = PathBuf::from(format!("/tmp/{}/krnl.db", "x".repeat(120)));
         let short = path_for(&long);

@@ -3462,6 +3462,7 @@ dependencies = [
  "krnl-api",
  "krnl-import",
  "krnl-keys",
+ "krnl-paths",
  "krnl-store",
  "objc2",
  "objc2-foundation",
@@ -3563,6 +3564,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "krnl-paths"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+]
+
+[[package]]
 name = "krnl-store"
 version = "0.1.0"
 dependencies = [
@@ -3620,6 +3629,7 @@ dependencies = [
  "hmac 0.13.0",
  "krnl-api",
  "krnl-mcp",
+ "krnl-paths",
  "krnl-store",
  "libc",
  "minisign",

@@ -152,7 +152,7 @@ pub fn dir_args(dir: &Path) -> Vec<String> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         dir.hash(&mut h);
-        let uid = uid();
+        let uid = krnl_paths::uid();
         let socket = std::env::temp_dir().join(format!("krnl-{uid}")).join(format!("{:016x}.sock", h.finish()));
         let socket = if socket.as_os_str().len() > 100 {
             PathBuf::from(format!("/tmp/krnl-{uid}/{:016x}.sock", h.finish()))
@@ -163,20 +163,6 @@ pub fn dir_args(dir: &Path) -> Vec<String> {
         args.push(socket.to_string_lossy().into_owned());
     }
     args
-}
-
-#[cfg(unix)]
-pub(crate) fn uid() -> u32 {
-    extern "C" {
-        fn getuid() -> u32;
-    }
-    // SAFETY: getuid(2) cannot fail and touches no memory.
-    unsafe { getuid() }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn uid() -> u32 {
-    0
 }
 
 impl LocalRunner {

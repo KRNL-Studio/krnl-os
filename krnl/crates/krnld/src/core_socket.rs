@@ -7,10 +7,10 @@
 //!
 //! Before each use krnld checks that no other account could have put that socket there or can move
 //! it: it is a socket, it and every link on the way belong to this account (or root), and no folder on
-//! its path can be changed by another account (`paths::trusted_file`). That check lets a folder's group
+//! its path can be changed by another account (`krnl_paths::trusted_file`). That check lets a folder's group
 //! write to it when the group is this account's own, and on macOS every account shares one (`staff`),
 //! so here no folder on the socket's real path may be written by its group or others at all, unless it
-//! is root's and sticky, as /tmp is (`no_one_else_writes`). Then nothing can swap the socket between
+//! is root's and sticky, as /tmp is (`krnl_paths::check_socket`). Then nothing can swap the socket between
 //! the check and the connection. A socket file is made by the process that listens on it, so one that
 //! passes was made by a program of this account's own, the same account that can read the device key
 //! anyway. A connection krnld opens itself (the live socket's) also checks who listens, through the
@@ -20,39 +20,7 @@ use std::path::Path;
 
 use anyhow::{bail, Context};
 
-/// Whether the socket at `path` is safe to send this home's key through, saying why not.
-pub fn check(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::FileTypeExt;
-    if !path.is_absolute() {
-        bail!("the core's socket {} is not an absolute path", path.display());
-    }
-    crate::paths::trusted_file(path).with_context(|| format!("the core's socket {} is not usable", path.display()))?;
-    no_one_else_writes(path).with_context(|| format!("the core's socket {} is not usable", path.display()))?;
-    let meta = std::fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
-    if !meta.file_type().is_socket() {
-        bail!("{} is not a socket", path.display());
-    }
-    Ok(())
-}
-
-/// Every folder on the real path to `path` belongs to this account or root, and only its owner can
-/// write to it, unless it is root's and sticky (/tmp), where no one can move what another made.
-fn no_one_else_writes(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let folder = path.parent().context("a socket's path has a folder")?;
-    let real = std::fs::canonicalize(folder).with_context(|| format!("cannot read {}", folder.display()))?;
-    for at in real.ancestors() {
-        let meta = std::fs::metadata(at).with_context(|| format!("cannot read {}", at.display()))?;
-        if meta.uid() != crate::paths::uid() && meta.uid() != 0 {
-            bail!("{} belongs to another account", at.display());
-        }
-        let sticky_root = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
-        if meta.mode() & 0o022 != 0 && !sticky_root {
-            bail!("{} can be changed by other accounts", at.display());
-        }
-    }
-    Ok(())
-}
+pub use krnl_paths::check_socket as check;
 
 /// A connection to the core's socket, once `check` passes and the program listening on it is known to
 /// run as this account.

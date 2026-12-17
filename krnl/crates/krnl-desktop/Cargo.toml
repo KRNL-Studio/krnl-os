@@ -17,6 +17,7 @@ smoke = ["krnl-api/smoke"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+krnl-paths.workspace = true
 krnl-api.workspace = true
 krnl-store.workspace = true
 krnl-keys.workspace = true
