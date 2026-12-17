@@ -781,6 +781,15 @@ async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if app.remote_auth.mode() == remote_auth::AuthMode::Token {
         body["invites"] = json!(true);
     }
+    // How Connect in dev mode is approved here, so the dev mode frame and page can say it before anyone presses
+    // it (hub/src/devmode): in the app's window; by signing in, in the browser (a server); or not at all until
+    // the app is open, on a core for one person with no window, such as krnl-serve started by hand, where a
+    // browser cannot sign in (mcp_handoff/devmode.rs). The hosted web app answers "sign-in".
+    body["devmodeHandoff"] = json!(match (app.devmode_handoff.has_window(), app.remote_auth.mode()) {
+        (true, _) => "window",
+        (false, remote_auth::AuthMode::Local) => "app",
+        (false, _) => "sign-in",
+    });
     json_answer(StatusCode::OK, body)
 }
 

@@ -14,6 +14,7 @@ import { errorText } from '@/lib/errors';
 import { TAG, type Approval } from './embed/protocol';
 import { openerFrame, parseDevmodeRequest, savePendingDevmode, type DevmodeRequest } from './connectRequest';
 import { answerHandoff, inAppWindow, pendingHandoff, startHandoff, waitForHandoff, type Outcome, type Refused } from './handoff';
+import { fetchHandoffMode, NO_APP_LINE, NO_APP_TITLE } from './handoffMode';
 
 /** The fragment the desktop app opens its window on for a request a browser handed it (krnl-api mcp_handoff/devmode.rs). */
 const REVIEW = /^#review-devmode=([A-Za-z0-9_-]{43})$/;
@@ -77,13 +78,15 @@ function SignInFirst({ search }: { search: string }) {
   );
 }
 
-type Step = 'opening' | 'waiting' | 'connected' | 'sign-in' | 'lost' | 'refused' | Exclude<Outcome, { token: string }>;
+type Step =
+  'opening' | 'waiting' | 'connected' | 'sign-in' | 'no-app' | 'lost' | 'refused' | Exclude<Outcome, { token: string }>;
 
 /**
  * The popup in a browser the desktop app never signs in: the request is shown in the app's own window, and this page
  * waits for the answer there, then gives the frame its token. Only a popup the dev mode frame opened starts one, so
- * another page cannot push a request into the window. A core with no window (a server, or one started by hand) says
- * so at once, and the popup signs in as it always has.
+ * another page cannot push a request into the window. A core with no window says so at once: on a server the popup
+ * signs in as it always has; on a core for one person (krnl-serve started by hand), where a browser cannot sign in,
+ * it says to open the app (F22).
  */
 function ApproveInApp({ request, search }: { request: DevmodeRequest; search: string }) {
   const [frame] = useState(openerFrame);
@@ -98,8 +101,8 @@ function ApproveInApp({ request, search }: { request: DevmodeRequest; search: st
   useEffect(() => {
     if (!frame || asked.current === starts) return;
     asked.current = starts;
-    void startHandoff(request).then((started) => {
-      if (started === 'no-window') return setStep('sign-in');
+    void startHandoff(request).then(async (started) => {
+      if (started === 'no-window') return setStep((await fetchHandoffMode()) === 'app' ? 'no-app' : 'sign-in');
       if ('refused' in started) {
         setRefused(started);
         return setStep('refused');
@@ -129,6 +132,7 @@ function ApproveInApp({ request, search }: { request: DevmodeRequest; search: st
       </Stop>
     );
   if (step === 'sign-in') return <SignInFirst search={search} />;
+  if (step === 'no-app') return <Stop title={NO_APP_TITLE}>{NO_APP_LINE}</Stop>;
   if (step === 'opening') return <Reading />;
   if (step === 'connected') return <Stop title="Connected">Dev mode is on for this site. You can close this window.</Stop>;
   if (step === 'denied') return <Stop title="Not connected">You cancelled in KRNL OS. You can close this window.</Stop>;

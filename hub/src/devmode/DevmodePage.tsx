@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useParams } from 'react-router';
 import { Check, CircleHelp, Copy, ExternalLink, Globe, Pencil, Plus, Trash2 } from 'lucide-react';
@@ -40,7 +40,21 @@ import { isMac } from '@/lib/keys';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { policy, policyText } from './install';
 import { devmodeShortcut, onThisComputer, openWithDevmode } from './open';
+import { fetchHandoffMode, NO_APP_BEFORE, type HandoffMode } from './handoffMode';
 import { confirmAction } from '@/lib/confirm';
+
+/** How Connect is approved on this KRNL OS, once its config has said (undefined until then). */
+function useHandoffMode(): HandoffMode | undefined {
+  const [mode, setMode] = useState<HandoffMode>();
+  useEffect(() => {
+    const stop = new AbortController();
+    void fetchHandoffMode(stop.signal).then((m) => {
+      if (!stop.signal.aborted) setMode(m);
+    });
+    return () => stop.abort();
+  }, []);
+  return mode;
+}
 
 type Site = {
   _id: Id<'sites'>;
@@ -63,6 +77,8 @@ export function DevmodePage() {
   const w = useWorkspace();
   const mobile = useIsMobile();
   const local = useLocality() === 'local';
+  // Whether Connect on a site can be approved here at all: not from a browser on a core with no window (F22).
+  const handoff = useHandoffMode();
   const data = useQuery(api.devmode.sites, { projectId: project._id });
   const signing = useQuery(api.devmode.signing, {});
   const [editing, setEditing] = useState<Site | 'new' | null>(null);
@@ -109,7 +125,9 @@ export function DevmodePage() {
                   onEdit={() => setEditing(site)}
                 />
               ))}
-              {onThisComputer(window.location.origin) && <HereOnly local={local} />}
+              {onThisComputer(window.location.origin) && (
+                <HereOnly local={local} noApp={!local && handoff === 'app'} />
+              )}
               <PolicySection />
             </>
           )}
@@ -134,13 +152,15 @@ export function DevmodePage() {
  * On a KRNL OS that runs on this computer, what that limits, after the sites so the page leads with its list (spec
  * principle 7). Shown as text rather than a Hint: the issuer is something to copy, and a phone has no hover.
  */
-function HereOnly({ local }: { local: boolean }) {
+function HereOnly({ local, noApp }: { local: boolean; noApp: boolean }) {
   return (
     <p role="note" className="mb-6 text-xs leading-5 text-subtle-foreground">
       The snippet and the Test panel work only for apps that run on {isMac ? 'this Mac' : 'this computer'} too, such as
       one at http://localhost:5173. Set their dev mode handler's issuer to{' '}
       <code className="font-mono">{window.location.origin}</code>.
       {local && ' Connect on a site asks you to approve it here, in the KRNL OS window.'}
+      {/* A browser on a core with no window cannot approve Connect (F22). */}
+      {noApp && <span data-slot="devmode-no-app"> {NO_APP_BEFORE}</span>}
     </p>
   );
 }

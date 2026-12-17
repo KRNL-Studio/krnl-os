@@ -218,7 +218,9 @@ const LEFT_OUT_LABELS: Record<string, string> = {
   boards: 'Boards',
   boardMedia: 'Board attachments',
   messages: 'Messages',
+  // Older cores reported missing chat files under the claims table.
   messageMedia: 'Chat attachments',
+  messageFiles: 'Chat attachments',
 };
 
 export function leftOutLabel(table: string) {

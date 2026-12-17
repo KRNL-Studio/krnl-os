@@ -41,6 +41,12 @@ const rpc = (calls: unknown[], headers: Record<string, string> = {}) =>
     }),
   );
 
+test('/api/config says a browser signs in to connect dev mode, as a server core does', async () => {
+  const res = await handle(new Request('https://atlas.test/api/config'));
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ devmodeHandoff: 'sign-in' });
+});
+
 test('/api/rpc limits each caller, before running anything, and other callers are unaffected', async () => {
   process.env.ATLAS_RPC_LIMIT = '5';
   // The limit counts in one-minute windows of the wall clock (server/rpcLimit.ts). Pin Date, and only Date,

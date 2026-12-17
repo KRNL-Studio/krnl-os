@@ -121,6 +121,7 @@ describe('leftOutLabel', () => {
 
   test('names the files of chat messages as it names the other attachments', () => {
     expect(leftOutLabel('messageMedia')).toBe('Chat attachments');
+    expect(leftOutLabel('messageFiles')).toBe('Chat attachments');
   });
 });
 

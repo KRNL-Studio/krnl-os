@@ -207,6 +207,21 @@ async fn a_core_with_no_window_says_so_and_keeps_nothing() {
     assert_eq!(f.opened.lock().unwrap().len(), 2);
 }
 
+/// The page and the frame ask in advance how Connect is approved here (F22): a core for one person with no window
+/// cannot be connected from a browser until the app is open; one with a window approves there.
+#[tokio::test]
+async fn the_public_config_says_whether_a_window_can_approve_connect() {
+    async fn config(f: &Fixture) -> Value {
+        let (status, body) = f.send(Method::GET, "/api/config", &[], "").await;
+        assert_eq!(status, 200, "{body}");
+        body["devmodeHandoff"].clone()
+    }
+    assert_eq!(config(&core(None)).await, "app");
+    assert_eq!(config(&core(Some(true))).await, "window");
+    // A window that fails to show is still the app's: its popup says so when asked.
+    assert_eq!(config(&core(Some(false))).await, "window");
+}
+
 #[tokio::test]
 async fn one_request_waits_at_a_time() {
     let f = core(Some(true));
