@@ -149,14 +149,17 @@ pub(crate) const STORED_FILE_CSP: &str = "sandbox; default-src 'none'; frame-anc
 
 // TS: hub/server/files.ts (servedAs). A stored file is someone's bytes, under whatever type they gave it,
 // on the core's own origin. Only a picture, a sound or a video, which the UI shows or plays in place, is
-// sent under its own type. Every other file, whatever its type (HTML, SVG, XML, JavaScript, CSS, JSON, PDF
-// or anything unknown), is sent as plain bytes to save. So no page can load a stored file as a script or a
+// sent under its own type. Every other file, whatever its type (HTML, XML, JavaScript, CSS, JSON, PDF or
+// anything unknown), is sent as plain bytes to save. So no page can load a stored file as a script or a
 // style sheet, and a browser never shows one as a page. The type the uploader gave stays in the file's
-// metadata, for the UI.
+// metadata, for the UI. An SVG is a picture the UI draws in an <img> only, where it runs nothing. It is sent
+// under its own type so an <img> draws it, but as an attachment: opened from its link it downloads, and the
+// sandbox policy and nosniff go with it as with every file.
 const PICTURES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
 const SENT_AS_THEMSELVES: &[&str] = &[
     "image/avif",
     "image/bmp",
+    "image/svg+xml",
     "video/mp4",
     "video/webm",
     "video/ogg",

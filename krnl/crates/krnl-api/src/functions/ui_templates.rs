@@ -2068,16 +2068,26 @@ fn patch_tracker(mut spec: Value, shipped: &Value, next: &Value, from: &str, to:
         if cap["value"].as_f64() == Some(300_000.0) {
             cap["valueType"] = json!("number");
             cap["unconfirmed"] = json!(true);
-            // Only the original linked target follows the gauge. Keep independent targets intact.
+            // Match the monthly sum by its installed bindings. A card can move or change its id.
+            let path = "/root/children/0/children/0";
+            let spending = next.pointer(path).ok_or_else(unmapped_tracker)?;
+            let target = shipped.pointer(path).and_then(|card| card.get("capTarget")).ok_or_else(unmapped_tracker)?;
             let mut cards = Vec::new();
-            let target = shipped.pointer("/root/children/0/children/0/capTarget").ok_or_else(unmapped_tracker)?;
             find(
                 &mut spec["root"],
-                &|node| node["type"] == "kpi_card" && node["id"] == "kpi_month_spend" && &node["capTarget"] == target,
+                &|node| {
+                    node["type"] == "kpi_card"
+                        && ["databaseId", "propertyId", "aggregation", "filter"]
+                            .iter()
+                            .all(|k| node[*k] == spending[*k])
+                        && &node["capTarget"] == target
+                },
                 &mut cards,
             );
-            if let [card] = cards.as_mut_slice() {
-                card["capTarget"]["unconfirmed"] = json!(true);
+            match cards.as_mut_slice() {
+                [] => {} // The card was removed or has an independent target.
+                [card] => card["capTarget"]["unconfirmed"] = json!(true),
+                _ => return Err(unmapped_tracker()),
             }
         }
     }

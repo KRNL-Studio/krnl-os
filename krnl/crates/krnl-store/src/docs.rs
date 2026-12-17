@@ -568,10 +568,25 @@ impl<'c> Read<'c> {
     /// Rows by id within one parent, in creation order. The read is pinned to that parent,
     /// as it would be when walking all its rows.
     pub fn get_by_ids(&self, table: Table, ids: &[Value], parent: (&str, &str)) -> Result<Vec<Doc>> {
+        self.by_ids(table, ids, parent, "doc")
+    }
+
+    /// Like `get_by_ids`, but leave large fields such as page content in the store.
+    pub fn get_by_ids_projected(
+        &self,
+        table: Table,
+        ids: &[Value],
+        parent: (&str, &str),
+        fields: &[&str],
+    ) -> Result<Vec<Doc>> {
+        self.by_ids(table, ids, parent, &projection(fields))
+    }
+
+    fn by_ids(&self, table: Table, ids: &[Value], parent: (&str, &str), body: &str) -> Result<Vec<Doc>> {
         let (key, value) = parent;
         let pinned = track::note_range_read(self, table, &[(key.to_owned(), Value::from(value))])?;
         let mut stmt = self.conn.prepare_cached(&format!(
-            "select id, created, doc from {}
+            "select id, created, {body} from {}
              where id in (select value from json_each(?1) where type = 'text') and {} = ?2
              order by created, id",
             table.name(),

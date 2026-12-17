@@ -12,6 +12,7 @@ import {
   BAD_PLACE_BOARD,
   BAD_PLACE_OP,
   BOARD_OP_TYPES,
+  boardSummary,
   MAX_BOARD,
   MAX_OP,
   parseBoardJson,
@@ -77,24 +78,11 @@ export const list = query({
     const out = [];
     for (const b of rows) {
       const who = await ctx.db.get('members', b.updatedBy);
-      let cards = 0;
-      let key = '';
-      let preview: { x: number; y: number; w: number; h: number; label: string }[] = [];
+      let summary: ReturnType<typeof boardSummary> = { key: '', cards: 0, preview: [] };
       try {
-        const parsed = parseBoardSnapshot(b.board, 'Board is not valid JSON');
-        cards = (parsed.cards ?? []).length;
-        key = parsed.id ?? '';
-        preview = (parsed.cards ?? []).slice(0, 24).filter((c: { x?: unknown; y?: unknown }) =>
-          Number.isFinite(c.x) && Number.isFinite(c.y)).map((c: {
-            x: number; y: number; width?: { value?: number }; height?: { value?: number };
-            components?: { text?: string; title?: string }[];
-          }) => ({
-            x: c.x, y: c.y,
-            w: Math.max(100, Math.min(760, c.width?.value ?? 380)),
-            h: Math.max(80, Math.min(500, c.height?.value ?? 180)),
-            label: (c.components?.[0]?.text ?? c.components?.[0]?.title ?? '').slice(0, 36),
-          }));
+        summary = boardSummary(parseBoardSnapshot(b.board, 'Board is not valid JSON'));
       } catch { /* a board mid-migration */ }
+      const { key, cards, preview } = summary;
       out.push({ _id: b._id, key, folderId: b.folderId, name: b.name, theme: b.theme, updatedAt: b.updatedAt, updatedBy: who?.name ?? 'someone', cards, preview });
     }
     out.sort((a, b) => b.updatedAt - a.updatedAt);

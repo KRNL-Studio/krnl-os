@@ -130,7 +130,7 @@ function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
   const values = property ? row.values[property.id] : undefined;
   const id = Array.isArray(values) ? values[0] : first?.match(/^atlas:\/\/file\/([a-zA-Z0-9_-]+)$/)?.[1];
   const attachment = useQuery(api.filesAccess.read, id ? { storageId: id as Id<'_storage'> } : 'skip');
-  // Only a picture the server sends as one: an SVG or another type is sent as a file to save (server/files.ts).
+  // Show pictures, including SVGs, in an <img>. Other files are for download.
   const src =
     attachment && isImage(attachment.contentType)
       ? attachment.url

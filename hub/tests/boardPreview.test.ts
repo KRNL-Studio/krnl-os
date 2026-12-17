@@ -111,6 +111,26 @@ describe('the cards a preview draws', () => {
   });
 });
 
+describe('a preview of a board with odd values', () => {
+  it('draws a colour that is not a note colour as white, and leaves out cards that are not objects', () => {
+    const odd = JSON.stringify({
+      cards: [
+        null,
+        'card',
+        { id: 'a', x: 0, y: 0, chrome: { background: true, fill: 'constructor' } },
+        { id: '__proto__', x: 10, y: 0, chrome: { background: true, fill: '__proto__' } },
+      ],
+    });
+    const cards = previewCards(odd, JSON.stringify({ a: { w: 'x' } }));
+    expect(cards.map((c) => [c.x, c.fill, c.w])).toEqual([
+      [0, PREVIEW_FILLS.white, 380],
+      [10, PREVIEW_FILLS.white, 380],
+    ]);
+    expect(previewCards(odd, 'null')).toHaveLength(2);
+    expect(previewCards(odd, '[1]')).toHaveLength(2);
+  });
+});
+
 describe('where a preview puts the board', () => {
   const two = previewCards(board([card('a', 0, 0), card('b', 1000, 500)]), null);
   const view = { width: 1101, height: 836, readonly: false, sideOpen: false, coarse: false };

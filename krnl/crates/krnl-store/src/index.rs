@@ -422,7 +422,7 @@ impl IndexScan<'_, '_> {
 
     /// The query for the next batch. The cursor comes before the bounds, so SQLite seeks to it
     /// rather than to a bound it is already past.
-    fn query(&self) -> (String, Vec<Sql>) {
+    fn query(&self, limit: usize) -> (String, Vec<Sql>) {
         let (cmp, dir) = if self.order == Order::Asc { (">", "asc") } else { ("<", "desc") };
         let marks = |n: usize| vec!["?"; n].join(", ");
         let after = self
@@ -443,12 +443,12 @@ impl IndexScan<'_, '_> {
             sql += term;
         }
         let by: Vec<String> = self.sort.iter().map(|c| format!("{c} {dir}")).collect();
-        sql += &format!(" order by {} limit {BATCH}", by.join(", "));
+        sql += &format!(" order by {} limit {limit}", by.join(", "));
         (sql, terms.into_iter().flat_map(|(_, p)| p.iter().cloned()).collect())
     }
 
-    fn fill(&mut self) -> Result<()> {
-        let (sql, params) = self.query();
+    fn fill(&mut self, limit: usize) -> Result<()> {
+        let (sql, params) = self.query(limit);
         let n = self.sort.len();
         let mut stmt = self.read.conn().prepare_cached(&sql)?;
         let rows = stmt
@@ -457,7 +457,7 @@ impl IndexScan<'_, '_> {
                 Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?, keys))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        self.done = rows.len() < BATCH;
+        self.done = rows.len() < limit;
         if let Some((_, _, _, keys)) = rows.last() {
             self.after = Some(keys.clone());
         }
@@ -477,7 +477,7 @@ impl Iterator for IndexScan<'_, '_> {
         if self.done {
             return None;
         }
-        if let Err(e) = self.fill() {
+        if let Err(e) = self.fill(BATCH) {
             self.done = true;
             return Some(Err(e));
         }
@@ -510,7 +510,7 @@ impl<'c> Read<'c> {
         order: Order,
         after: Option<&Cursor>,
     ) -> Result<Walk<Tracked<'r, 'c>>> {
-        self.walk_body(range, order, after, "doc".into())
+        self.walk_body(range, order, after, "doc".into(), None)
     }
 
     /// Walk a scoped range without transferring fields the caller does not read.
@@ -520,7 +520,21 @@ impl<'c> Read<'c> {
         order: Order,
         fields: &[&str],
     ) -> Result<Walk<Tracked<'r, 'c>>> {
-        self.walk_body(range, order, None, crate::docs::projection(fields))
+        self.walk_body(range, order, None, crate::docs::projection(fields), None)
+    }
+
+    /// One batch of a projected walk. The caller can reduce the next batch by the number of
+    /// accepted rows and resume after the last candidate. Include the index fields in `fields`
+    /// when making that cursor from a projected row.
+    pub fn walk_projected_batch<'r>(
+        &'r self,
+        range: &IndexRange,
+        order: Order,
+        fields: &[&str],
+        after: Option<&Cursor>,
+        remaining: usize,
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
+        self.walk_body(range, order, after, crate::docs::projection(fields), Some(remaining))
     }
 
     fn walk_body<'r>(
@@ -529,6 +543,7 @@ impl<'c> Read<'c> {
         order: Order,
         after: Option<&Cursor>,
         body: String,
+        batch: Option<usize>,
     ) -> Result<Walk<Tracked<'r, 'c>>> {
         let index = range.index;
         if let Some(m) = &range.mistake {
@@ -543,6 +558,12 @@ impl<'c> Read<'c> {
         let pinned = track::note_range_read(self, index.table, &eq)?;
         let mut scan = self.index_scan(range, &eq, order, after)?;
         scan.body = body;
+        if let Some(remaining) = batch {
+            if !scan.done && remaining > 0 {
+                scan.fill(remaining.min(BATCH))?;
+            }
+            scan.done = true;
+        }
         Ok(Walk::new(Tracked::new(self, index.table, pinned, Rows::Index(scan))))
     }
 
@@ -590,7 +611,14 @@ impl<'c> Read<'c> {
             };
             let [t, c] = columns(f);
             let (kind, v) = arg_key(value);
-            bounds.push((format!("({t}, {c}) {op} (?, ?)"), vec![Sql::Integer(kind), v]));
+            // For a strict lower bound SQLite can seek to the first equal key and then step
+            // through every tie. Seek beyond them all. Every creation time sorts below a blob.
+            let term = if rest.len() == 1 && order == Order::Asc && op == ">" {
+                format!("({t}, {c}, created) > (?, ?, x'')")
+            } else {
+                format!("({t}, {c}) {op} (?, ?)")
+            };
+            bounds.push((term, vec![Sql::Integer(kind), v]));
         }
         let mut scan = IndexScan {
             read: self,
@@ -714,7 +742,7 @@ mod tests {
                                 *field_value = if i < eq { equal(field) } else { json!(3) };
                             }
                             let cursor = index.cursor(doc.as_object().unwrap());
-                            let (sql, params) = r.index_scan(&range, &pairs, order, Some(&cursor))?.query();
+                            let (sql, params) = r.index_scan(&range, &pairs, order, Some(&cursor))?.query(BATCH);
                             let plan: Vec<String> = r
                                 .conn()
                                 .prepare(&format!("explain query plan {sql}"))?
@@ -737,6 +765,39 @@ mod tests {
                 assert!(!plan.contains("TEMP B-TREE"), "{plan}");
             }
         }
+    }
+
+    #[test]
+    fn an_archive_seek_steps_over_the_whole_sibling_group() {
+        let (_dir, path) = temp_db("archive-parent-seek");
+        let store = Store::open_for_test(&path, &[19u8; 32]).unwrap();
+        store
+            .write(|w| {
+                let page = obj(json!({"workspaceId":"w", "projectId":"p", "archived":true, "parentId":"a"}));
+                for _ in 0..500 {
+                    w.insert(Table::Docs, page.clone())?;
+                }
+                let mut next = page;
+                next.insert("parentId".into(), json!("b"));
+                let id = w.insert(Table::Docs, next)?;
+                let index = Index::get(Table::Docs, "by_workspaceId_and_projectId_and_archived_and_parentId")?;
+                let eq = [
+                    ("workspaceId".into(), json!("w")),
+                    ("projectId".into(), json!("p")),
+                    ("archived".into(), json!(true)),
+                ];
+                let range = index.eq("workspaceId", "w").eq("projectId", "p").eq("archived", true).gt("parentId", "a");
+                let (sql, params) = w.index_scan(&range, &eq, Order::Asc, None)?.query(BATCH);
+                let mut stmt = w.conn().prepare(&sql)?;
+                let ids = stmt
+                    .query_map(rusqlite::params_from_iter(params), |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(ids, [id]);
+                let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+                assert!(steps < 500, "the seek took {steps} SQLite steps for 500 siblings");
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
