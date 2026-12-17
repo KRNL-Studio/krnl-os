@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
-import { format, formatDistanceToNowStrict } from 'date-fns';
+import { clock, past } from '@/lib/dates';
 import { Download, ExternalLink, Lock, Plus, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -446,7 +446,7 @@ function TokenForm({ busy, onSave }: { busy: boolean; onSave: (token: string) =>
 
 /** What the desktop says when it is reading GitHub less often than usual, or not at all. */
 function pauseText(pause: GitHubPollPause) {
-  const at = pause.until ? ` at ${format(pause.until, 'HH:mm')}` : ' soon';
+  const at = pause.until ? ` at ${clock(pause.until)}` : ' soon';
   switch (pause.reason) {
     case 'background':
       return 'KRNL OS is in the background, so it checks GitHub every 30 minutes. It catches up when you come back.';
@@ -515,7 +515,7 @@ function ConnectedRepo({
         >
           {polled.error ??
             (polled.checkedAt
-              ? `Checked GitHub ${formatDistanceToNowStrict(polled.checkedAt, { addSuffix: true })}.`
+              ? `Checked GitHub ${past(polled.checkedAt)}.`
               : 'Not checked yet.')}
         </p>
       )}

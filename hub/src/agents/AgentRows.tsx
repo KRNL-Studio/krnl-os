@@ -1,4 +1,4 @@
-import { formatDistanceToNowStrict } from 'date-fns';
+import { past, shortAgo } from '@/lib/dates';
 import { Archive, ArchiveRestore, Play, RotateCcw, SquareTerminal, type LucideIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ListRow } from '@/components/ui/list-row';
@@ -77,7 +77,7 @@ export function SessionRow({ x, agent, now }: { x: Session; agent: string; now: 
       lead={[<SquareTerminal key="i" className="size-4 text-faint-foreground" aria-hidden />]}
       trailing={[
         <span key="t" className="whitespace-nowrap">
-          {now - x.lastSeenAt < ONLINE_MS ? 'Active' : formatDistanceToNowStrict(x.lastSeenAt, { addSuffix: true })}
+          {now - x.lastSeenAt < ONLINE_MS ? 'Active' : shortAgo(x.lastSeenAt, now)}
         </span>,
       ]}
       href={x.issue ? `/w/${w.workspace._id}/p/${x.issue.projectId}/issues/${x.issue._id}` : undefined}
@@ -91,7 +91,7 @@ export function ArchivedRow({ a, restore }: { a: Archived; restore: () => void }
     <ListRow
       title={a.name}
       secondary={[
-        `Archived ${formatDistanceToNowStrict(a.archivedAt, { addSuffix: true })}${a.by ? ` by ${a.by}` : ''}`,
+        `Archived ${past(a.archivedAt)}${a.by ? ` by ${a.by}` : ''}`,
         a.runsAs && `runs as ${a.runsAs}`,
       ]
         .filter(Boolean)

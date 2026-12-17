@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { format } from 'date-fns';
+import { day } from '@/lib/dates';
 import { subtree, type MNode, type Tree } from './layout';
 import { followPointer } from './drag';
 
@@ -530,7 +530,7 @@ export const MapCanvas = forwardRef<MapHandle, Props>(function MapCanvas(props, 
         <div className="pointer-events-none absolute z-20 max-w-xs rounded-md bg-popover px-2 py-1 text-xs shadow-float" style={{ left: Math.min(tip.x + 14, (wrap.current?.clientWidth ?? 600) - 280), top: tip.y + 16 }}>
           <p className="font-medium text-foreground">{n.label}</p>
           <p className="mt-0.5 text-subtle-foreground">
-            {n.kind === 'project' || n.kind === 'topic' ? `${n.count} session${n.count === 1 ? '' : 's'}` : n.kind === 'session' && n.meta ? `${n.meta.project} · ${n.meta.messages} messages · ${format(n.meta.endedAt, 'd MMM yyyy')}` : n.kind === 'decision' ? 'Decision' : n.kind === 'open' ? 'Open work' : ''}
+            {n.kind === 'project' || n.kind === 'topic' ? `${n.count} session${n.count === 1 ? '' : 's'}` : n.kind === 'session' && n.meta ? `${n.meta.project} · ${n.meta.messages} messages · ${day(n.meta.endedAt)}` : n.kind === 'decision' ? 'Decision' : n.kind === 'open' ? 'Open work' : ''}
             {n.meta?.kind ? ` · ${n.meta.kind}` : ''}
           </p>
         </div>

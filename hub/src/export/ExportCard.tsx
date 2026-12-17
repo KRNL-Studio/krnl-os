@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import { useConvex } from 'convex/react';
-import { formatDistanceToNowStrict } from 'date-fns';
+import { past } from '@/lib/dates';
 import { Download } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { showSaved } from '@/lib/saveDownload';
@@ -145,7 +145,7 @@ export function ExportRow({ target, title, description, action }: { target: Targ
             {view.message}
           </span>
         ) : saved ? (
-          `Stopped ${formatDistanceToNowStrict(saved.startedAt, { addSuffix: true })}, after ${saved.tableIndex} of ${saved.tables} tables`
+          `Stopped ${past(saved.startedAt)}, after ${saved.tableIndex} of ${saved.tables} tables`
         ) : (
           description
         )

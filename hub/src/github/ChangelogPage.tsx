@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { usePaginatedQuery, useQuery } from 'convex/react';
 import type { FunctionReturnType } from 'convex/server';
 import { Link, useParams, useSearchParams } from 'react-router';
-import { format } from 'date-fns';
+import { day, shortDay } from '@/lib/dates';
 import { ArrowUpRight, GitBranch, ScrollText } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -106,7 +106,7 @@ export function ChangelogPage() {
                   meta={[e.prerelease && 'Pre-release', several && e.repo].filter(Boolean).join(' · ') || undefined}
                   trailing={[
                     <span key="i" className="whitespace-nowrap">{e.issues.length ? `${e.issues.length} ${e.issues.length === 1 ? 'issue' : 'issues'}` : ''}</span>,
-                    <time key="d" className="whitespace-nowrap" dateTime={new Date(e.publishedAt).toISOString()}>{format(e.publishedAt, 'd MMM')}</time>,
+                    <time key="d" className="whitespace-nowrap" dateTime={new Date(e.publishedAt).toISOString()}>{shortDay(e.publishedAt)}</time>,
                   ]}
                   onOpen={() => setOpen(e)}
                   menu={[
@@ -143,7 +143,7 @@ function ReleaseNotes({ entry: e, base }: { entry: Entry; base: string }) {
         <DialogTitle>{e.name}</DialogTitle>
         <DialogDescription className="flex flex-wrap items-center gap-x-2 text-xs text-subtle-foreground">
           <span className="font-mono">{e.tag}</span>
-          <span>{format(e.publishedAt, 'd MMM yyyy')}</span>
+          <span>{day(e.publishedAt)}</span>
           <span>{e.repo}</span>
           {e.prerelease && <span>Pre-release</span>}
           <a href={e.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 text-muted-foreground hover:text-foreground">

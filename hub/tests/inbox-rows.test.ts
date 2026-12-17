@@ -70,7 +70,7 @@ test('a row time ages while the inbox stays open', async () => {
     phone.on = false;
     const host = draw([item('a', 'mention')]);
     const trailing = () => host.querySelector('[data-slot=row-trailing]')?.textContent;
-    expect(trailing()).toContain('now');
+    expect(trailing()).toContain('just now');
     await act(async () => {
       vi.advanceTimersByTime(5 * 60_000);
     });

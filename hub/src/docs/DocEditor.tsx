@@ -1,3 +1,4 @@
+import { stamp } from '@/lib/dates';
 import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { BlockNoteRender } from '@/lib/lazyPages';
 import { BlockNoteEditor, createExtension, docToBlocks } from '@blocknote/core';
@@ -131,7 +132,7 @@ function StandaloneDocEditor(props: DocEditorProps) {
         <Card role="alert" className="mx-3 mb-3 flex flex-wrap items-center gap-2 px-3 py-2 text-sm sm:mx-[54px]">
           <span className="min-w-0 flex-1">
             This device has edits to this page from{' '}
-            {new Date(backup.savedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} that did
+            {stamp(backup.savedAt)} that did
             not save.
           </span>
           <Button size="sm" variant="secondary" onClick={restore}>

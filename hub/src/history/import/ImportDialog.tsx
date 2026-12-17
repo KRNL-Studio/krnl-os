@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useConvex, useMutation } from 'convex/react';
 import { Link } from 'react-router';
-import { format } from 'date-fns';
+import { monthYear } from '@/lib/dates';
 import { Check, FileArchive } from 'lucide-react';
 import { api } from '../../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
@@ -164,7 +164,7 @@ export function ImportDialog({ source, onSourceChange, base }: { source: ImportS
             </dl>
             <p className="text-xs text-subtle-foreground">
               {Object.entries(step.p.sources).map(([s, c]) => `${n(c)} from ${SOURCE[s] ?? s}`).join(', ')}
-              {step.p.first ? ` · ${format(step.p.first, 'MMM yyyy')} to ${format(step.p.last || step.p.first, 'MMM yyyy')}` : ''}
+              {step.p.first ? ` · ${monthYear(step.p.first, 'short')} to ${monthYear(step.p.last || step.p.first, 'short')}` : ''}
             </p>
             {!!step.p.sample.length && (
               <ul className="grid gap-1 rounded-lg border border-border px-3 py-2 text-sm">

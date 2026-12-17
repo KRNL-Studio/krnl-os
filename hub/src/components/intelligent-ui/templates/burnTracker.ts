@@ -214,7 +214,7 @@ const GAUGE_HTML = String.raw`<style>
     var values = {};
     values[col(r.expenses, 'title')] = item;
     values[col(r.expenses, 'number')] = amount;
-    values[col(r.expenses, 'date')] = today();
+    values[col(r.expenses, 'date')] = { start: today() };
     $('q-go').disabled = true;
     $('q-msg').textContent = 'Waiting for you to confirm';
     window.krnlWidget.requestAction({ type: 'db_row_create', databaseId: r.expenses.database.id, values: values }).then(function (res) {
