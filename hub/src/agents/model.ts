@@ -159,16 +159,19 @@ const NAME_END = /^(?:#[a-z0-9]{4,40})?(?:[,:;，：；、。！？،؛؟۔।]|
 export function questionText(item: Waiting, names: string[]): string {
   const known = [...new Set(names)].filter(Boolean).sort((a, b) => b.length - a.length);
   let text = (item.n.preview ?? '').trim();
-  while (text.startsWith('@')) {
+  mentions: while (text.startsWith('@')) {
     const lower = text.slice(1).toLowerCase();
-    const name = known.find((k) => lower.startsWith(k.toLowerCase()));
-    if (!name) break;
-    const rest = text.slice(name.length + 1);
-    // In "@Verify Owner's call" the name belongs to the sentence.
-    if (/^['’]\p{L}/u.test(rest)) return text.slice(1);
-    const end = NAME_END.exec(rest);
-    if (!end) break;
-    text = rest.slice(end[0].length).trimStart();
+    for (const name of known) {
+      if (!lower.startsWith(name.toLowerCase())) continue;
+      const rest = text.slice(name.length + 1);
+      // In "@Verify Owner's call" the name belongs to the sentence.
+      if (/^['’]\p{L}/u.test(rest)) return text.slice(1);
+      const end = NAME_END.exec(rest);
+      if (!end) continue;
+      text = rest.slice(end[0].length).trimStart();
+      continue mentions;
+    }
+    break;
   }
   return /[\p{L}\p{N}]/u.test(text) ? text : item.n.title;
 }

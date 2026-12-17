@@ -306,7 +306,7 @@ function Loaded({
       onSelect: () =>
         void copyText(window.location.href.split('?')[0]).then((ok) => ok && toast.success('Link copied')),
     },
-    ...(canEdit && !issue.parentId
+    ...(canEdit && entry.project.status !== 'archived' && !issue.parentId
       ? [{ id: 'sub-issue', label: 'Add sub-issue', icon: ListPlus, onSelect: () => setAdding(true) }]
       : []),
     ...(review?.canRecord
