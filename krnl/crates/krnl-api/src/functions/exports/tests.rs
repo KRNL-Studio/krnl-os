@@ -966,20 +966,62 @@ fn history_checks_leaf_ownership_and_cross_user_cursor() {
     assert!(!all.to_string().contains("PRIVATE_OTHER"));
 }
 
+// Read the outer keys and keep each entry's own scope checks. Braces in comments,
+// strings and nested objects such as references do not start another table.
+fn cascade_entries(source: &str) -> Vec<(&str, &str)> {
+    let token = regex::Regex::new(r#"(?s)//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[\w$]+|\S"#).unwrap();
+    let mut tokens = token.find_iter(source).filter(|m| !m.as_str().starts_with('/'));
+    assert_eq!(tokens.next().unwrap().as_str(), "{");
+    let mut entries = Vec::new();
+    while let Some(key) = tokens.next() {
+        match key.as_str() {
+            "}" => return entries,
+            "," => continue,
+            _ => {}
+        }
+        assert_eq!(tokens.next().unwrap().as_str(), ":");
+        let open = tokens.next().unwrap();
+        assert_eq!(open.as_str(), "{");
+        let mut depth = 1;
+        for token in tokens.by_ref() {
+            match token.as_str() {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                _ => continue,
+            }
+            if depth == 0 {
+                entries.push((key.as_str().trim_matches(['\'', '"']), &source[open.end()..token.start()]));
+                break;
+            }
+        }
+    }
+    panic!("Missing end of cascade");
+}
+
+#[test]
+fn cascade_names_include_quoted_and_compact_entries() {
+    let source = r#"{
+  'quoted': { export: ownRows() },
+  compact:{ parents: [] }, // ignored: {
+  "spaced" : { references: { nested: '}' } },
+}"#;
+    let names: Vec<_> = cascade_entries(source).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["quoted", "compact", "spaced"]);
+}
+
 // TS: hub/tests/purge-map.test.ts:284-379 (export-specific assertions). Deletion-only map tests
 // remain in purge::tests; no deletion logic or engine schema is ported by this unit.
 #[test]
 fn export_map_covers_every_table_and_exact_scope_and_reachability() {
-    assert_eq!(export_map::MAP.iter().map(|e| e.table).collect::<Vec<_>>(), super::super::purge::ORDER);
     let source = include_str!("../../../../../../hub/convex/lib/purge.ts");
-    let next_entry = regex::Regex::new(r"(?m)^  \w+: \{").unwrap();
+    let (_, cascade) = source.split_once("export const cascade").unwrap();
+    let entries = cascade_entries(cascade.split_once('=').unwrap().1);
+    let hosted: Vec<_> = entries.iter().map(|&(name, _)| name).collect();
+    let exported: Vec<_> = export_map::MAP.iter().map(|e| e.table).collect();
+    assert_eq!(exported, hosted);
+    assert_eq!(exported, super::super::purge::ORDER);
     let quoted = regex::Regex::new(r"'([^']*)'").unwrap();
-    for e in export_map::MAP {
-        let needle = format!("  {}: {{", e.table);
-        let start = source.find(&needle).unwrap();
-        let tail = &source[start + needle.len()..];
-        let end = next_entry.find(tail).map(|m| m.start()).unwrap_or(tail.len());
-        let block = &tail[..end];
+    for (e, (_, block)) in export_map::MAP.iter().zip(entries) {
         match e.rule {
             Rule::Skip(why) => {
                 assert!(why.len() > 10);
