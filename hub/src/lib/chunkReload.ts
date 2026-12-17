@@ -115,6 +115,14 @@ export function reloadForUpdate(onRefused?: () => void): (() => void) | undefine
  */
 export function installChunkReload() {
   window.addEventListener('unhandledrejection', (e) => {
-    if (isChunkError(e.reason) && reloadForUpdate()) e.preventDefault();
+    if (isChunkError(e.reason)) {
+      if (reloadForUpdate()) e.preventDefault();
+      return;
+    }
+    // The entry must still start if a dependency of the reporter is missing.
+    const path = window.location.pathname;
+    void import('./reportError')
+      .then(({ reportClientError }) => reportClientError(e.reason, path))
+      .catch(() => {});
   });
 }

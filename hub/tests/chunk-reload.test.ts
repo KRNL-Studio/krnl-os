@@ -18,7 +18,7 @@ function page() {
   });
   const listeners = new Map<string, (e: unknown) => void>();
   vi.stubGlobal('window', {
-    location: { href: 'http://127.0.0.1:47000/w/one/docs', reload: state.reload },
+    location: { pathname: '/w/one/docs', href: 'http://127.0.0.1:47000/w/one/docs', reload: state.reload },
     addEventListener: (type: string, fn: (e: unknown) => void) => void listeners.set(type, fn),
   });
   Object.assign(state, { listeners });
@@ -144,4 +144,22 @@ test('a hanging HEAD gives way to another probe, with the same reload safeguards
   expect(p.reload).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(1_000);
   expect(p.reload).toHaveBeenCalledOnce();
+});
+
+test('an unhandled rejection is reported once without a reload or an overlay', async () => {
+  const p = page();
+  const send = vi.fn().mockResolvedValue(new Response());
+  vi.stubGlobal('fetch', send);
+  const { installChunkReload } = await import('../src/lib/chunkReload');
+  installChunkReload();
+  const event = { reason: new Error('Uncaught failure'), preventDefault: vi.fn() };
+  p.listeners.get('unhandledrejection')!(event);
+  p.listeners.get('unhandledrejection')!(event);
+  await vi.dynamicImportSettled();
+  expect(send).toHaveBeenCalledExactlyOnceWith('/api/client-error', expect.objectContaining({
+    body: expect.stringContaining('Error: Uncaught failure'),
+  }));
+  expect(event.preventDefault).not.toHaveBeenCalled();
+  expect(p.reload).not.toHaveBeenCalled();
+  expect(p.overlays).toBe(0);
 });
