@@ -17,7 +17,7 @@ use super::agent_api::args::Args;
 use super::agent_api::names::{folder_for, project_for};
 use super::agent_api::{agent_for, caller_for};
 use super::docs::{create_doc, CreateDocArgs};
-use super::docs_node::{markdown_len, prepare_document, read_document, write_document};
+use super::docs_node::{prepare_document, read_document, write_document, MAX_DOCUMENT_LENGTH};
 use super::js::{js_len, js_trim, truthy};
 use super::knowledge::agent::doc_for;
 use super::knowledge::{
@@ -135,7 +135,7 @@ fn without_title_heading(markdown: &str, title: Option<&str>) -> String {
 fn input(a: &Args) -> AppResult<Value> {
     let markdown = match a.get("markdown") {
         None => None,
-        Some(Value::String(s)) if markdown_len(s) <= 900_000 => Some(s),
+        Some(Value::String(s)) if js_len(s) <= MAX_DOCUMENT_LENGTH => Some(s),
         Some(_) => return Err(bad("Invalid markdown")),
     };
     if a.get("blocks").is_some_and(|v| !v.is_array()) {

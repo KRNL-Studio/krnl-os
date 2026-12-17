@@ -298,6 +298,29 @@ describe('the popup in a browser', () => {
     expect(calls.map((c) => c.url)).toEqual(['/api/native/devmode-handoff', '/api/config']);
   });
 
+  test('a stalled config request falls back to sign-in after five seconds', async () => {
+    vi.useFakeTimers();
+    auth.mcpHandoff = {};
+    frame();
+    const abort = vi.fn();
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockImplementationOnce((url, init) => new Promise((_, reject) => {
+        expect(url).toBe('/api/config');
+        init?.signal?.addEventListener('abort', () => {
+          abort();
+          reject(new Error('Timed out'));
+        });
+      }));
+    await render(h(DevmodeSignIn), `/connect/devmode${search}`);
+    await flush();
+    await act(() => vi.advanceTimersByTimeAsync(4_999));
+    expect(button('Sign in')).toBeUndefined();
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(abort).toHaveBeenCalledOnce();
+    expect(button('Sign in')).toBeDefined();
+  });
+
   // F22: on krnl-serve started by hand there is no window, and a browser cannot sign in to a core for one person.
   // The popup sent people to a sign-in that could not work; it now says to open the app.
   test('a core for one person with no window says to open the app, not to sign in', async () => {

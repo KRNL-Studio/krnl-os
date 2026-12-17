@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { DocEditorHandle } from '../src/docs/DocEditor';
 
-const doc = { _id: 'a'.repeat(32), title: 'Notes', updatedAt: 1, workspaceId: 'w' };
+const doc = { _id: 'a'.repeat(32), title: 'Notes', archived: false, updatedAt: 1, workspaceId: 'w' };
 const backend = { mutation: vi.fn() };
 const exportPage = vi.fn();
 const create = vi.fn();
@@ -25,8 +25,9 @@ vi.mock('../src/backend/react', () => ({
 }));
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => phone }));
 vi.mock('../src/shell/workspace', () => ({
-  useWorkspace: () => ({ workspace: { _id: 'w' }, projects: [], folders: [] }),
+  useWorkspace: () => ({ workspace: { _id: 'w' }, me: { _id: 'me', role: 'owner' }, projects: [], folders: [] }),
   useProject: () => undefined,
+  isAdmin: () => true,
   useCan: () => editable,
 }));
 vi.mock('../src/shell/crumbs', () => ({ homeCrumb: () => ({ label: 'Home' }) }));
@@ -44,7 +45,6 @@ vi.mock('../src/knowledge/templates', async (original) => ({
   ...(await original<typeof import('../src/knowledge/templates')>()),
   downloadFile: download,
 }));
-vi.mock('../src/docs/DocProperties', () => ({ DocProperties: () => null }));
 vi.mock('../src/docs/DocContextRail', () => ({ DocToc: () => null, DocContextRail: () => null }));
 vi.mock('../src/docs/DocEditor', () => ({
   DocEditor: ({ onReady }: { onReady: typeof ready }) => {
@@ -60,6 +60,7 @@ beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   root = createRoot(document.body.appendChild(document.createElement('div')));
   doc.title = 'Notes';
+  doc.archived = false;
   phone = false;
   editable = true;
   backend.mutation.mockResolvedValue(null);
@@ -169,4 +170,30 @@ test.each(['title', 'body', 'refused', 'renamed'])('Download Markdown waits for 
     expect(flush).toHaveBeenCalledOnce();
     expect(download).toHaveBeenCalledExactlyOnceWith('Saved', '# Saved\n\nBody\n', 'md');
   }
+});
+
+test('a remote archive keeps a tag draft for when the page is restored', async () => {
+  await render();
+  await click(document.querySelector('[aria-controls="doc-properties"]'));
+  await click(document.querySelector('[data-slot="doc-properties"] [data-slot="popover-trigger"]'));
+  const input = () => document.querySelector<HTMLInputElement>('[placeholder="Add a tag"]');
+  await act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(), 'survey, marsh');
+    input()!.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  doc.archived = true;
+  await render();
+  expect(document.body.textContent).toContain('This page is archived. Restore it to finish editing tags');
+  expect(input()).toBeNull();
+  expect(create).not.toHaveBeenCalled();
+  doc.archived = false;
+  await render();
+  expect(input()?.value).toBe('survey, marsh');
+  expect(create).not.toHaveBeenCalled();
+  await act(async () => {
+    input()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
+  expect(create).toHaveBeenCalledExactlyOnceWith({
+    docId: doc._id, expectedMetadataVersion: 0, tags: ['survey', 'marsh'],
+  });
 });

@@ -2,6 +2,7 @@
  *  opening a page that has not loaded yet fails. The fix is a reload, once. */
 
 const KEY = 'atlas.chunkReload';
+const MAX_ATTEMPTS = 12;
 
 export const isChunkError = (e: unknown) =>
   /Failed to fetch dynamically imported module|error loading dynamically imported module|Importing a module script failed|Unable to preload CSS/i.test(
@@ -33,6 +34,7 @@ export function reloadForUpdate(onRefused?: () => void): (() => void) | undefine
 
   const controller = new AbortController();
   const { signal } = controller;
+  let attempts = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   function cancel() {
     if (waiting?.cancel === cancel) waiting = undefined;
@@ -50,6 +52,7 @@ export function reloadForUpdate(onRefused?: () => void): (() => void) | undefine
   async function check(pause: number) {
     if (signal.aborted || window.location.pathname !== path) return cancel();
     if (waitUntilVisible()) return;
+    attempts++;
     let answered = false;
     if (!offline()) {
       // Give each probe its own deadline. Leaving the page still cancels the whole retry loop.
@@ -68,6 +71,10 @@ export function reloadForUpdate(onRefused?: () => void): (() => void) | undefine
       }
     }
     if (signal.aborted || window.location.pathname !== path) return cancel();
+    if (attempts >= MAX_ATTEMPTS && (!answered || offline() || document.visibilityState === 'hidden')) {
+      cancel();
+      return onRefused?.();
+    }
     if (waitUntilVisible()) return;
     if (!answered || offline()) {
       timer = setTimeout(() => void check(Math.min(pause * 2, 10_000)), pause);
@@ -108,6 +115,14 @@ export function reloadForUpdate(onRefused?: () => void): (() => void) | undefine
  */
 export function installChunkReload() {
   window.addEventListener('unhandledrejection', (e) => {
-    if (isChunkError(e.reason) && reloadForUpdate()) e.preventDefault();
+    if (isChunkError(e.reason)) {
+      if (reloadForUpdate()) e.preventDefault();
+      return;
+    }
+    // The entry must still start if a dependency of the reporter is missing.
+    const path = window.location.pathname;
+    void import('./reportError')
+      .then(({ reportClientError }) => reportClientError(e.reason, path))
+      .catch(() => {});
   });
 }

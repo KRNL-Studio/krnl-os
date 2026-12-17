@@ -176,7 +176,7 @@ fn a_groups_items_move_to_done_together_can_be_undone_and_only_the_callers_own_i
 }
 
 #[test]
-fn items_from_one_form_one_agent_or_one_channel_are_one_group_and_the_badge_counts_groups() {
+fn the_badge_groups_form_responses_but_counts_each_question_from_an_agent() {
     let w = World::new("groups");
     let bot = w.add_agent("cube-comms@rog");
     w.add_responses("[audit] form test", 3, false);
@@ -207,11 +207,11 @@ fn items_from_one_form_one_agent_or_one_channel_are_one_group_and_the_badge_coun
     assert_eq!(named("agent"), vec![("cube-comms@rog".to_owned(), 4)]);
     assert_eq!(named("form"), vec![("Contact us".to_owned(), 2), ("[audit] form test".to_owned(), 3)]);
 
-    // One dot per group, not per item.
-    assert_eq!(w.badge(&w.owner), 4);
+    // Two forms, four questions and a mention.
+    assert_eq!(w.badge(&w.owner), 7);
     let audit: Vec<Value> = items.iter().filter(|i| i["source"]["name"] == "[audit] form test").cloned().collect();
     w.ok(&w.owner, "inbox:markManyRead", json!({ "workspaceId": w.ws, "ids": ids(&audit) }));
-    assert_eq!(w.badge(&w.owner), 3);
+    assert_eq!(w.badge(&w.owner), 6);
 }
 
 #[test]
@@ -356,7 +356,7 @@ fn a_group_snoozes_together_and_unsnoozing_brings_it_back() {
 
     w.ok(&w.owner, "inbox:unsnooze", json!({ "workspaceId": w.ws, "ids": ids(&group) }));
     assert_eq!(w.list(&w.owner).len(), 5);
-    assert_eq!(w.badge(&w.owner), 2);
+    assert_eq!(w.badge(&w.owner), 4);
 }
 
 #[test]
@@ -643,7 +643,7 @@ fn only_open_questions_wait_on_the_person_read_or_not_but_not_snoozed_done_older
 }
 
 #[test]
-fn the_badge_counts_question_groups_even_after_reading_them() {
+fn the_badge_counts_individual_questions_even_after_reading_them() {
     let w = World::new("waiting-groups");
     let bot = w.add_agent("scout");
     let other = w.add_agent("planner");
@@ -651,16 +651,16 @@ fn the_badge_counts_question_groups_even_after_reading_them() {
     let second = w.add_question(&bot, &w.me, "Which venue?", 0.0);
     let third = w.add_question(&other, &w.me, "Which date?", 0.0);
     w.add_question(&bot, &w.me, "Old question?", STALE_AFTER_MS + DAY);
-    assert_eq!(w.badge(&w.owner), 2);
-    assert_eq!(w.waiting(&w.owner), 2);
+    assert_eq!(w.badge(&w.owner), 3);
+    assert_eq!(w.waiting(&w.owner), 3);
     w.ok(&w.owner, "inbox:markManyRead", json!({ "workspaceId": w.ws, "ids": [first, second, third] }));
     assert_eq!(w.badge(&w.owner), 0);
-    assert_eq!(w.waiting(&w.owner), 2);
+    assert_eq!(w.waiting(&w.owner), 3);
     w.ok(&w.owner, "inbox:snooze", json!({ "workspaceId": w.ws, "ids": [first, second], "until": now_ms() + DAY }));
     assert_eq!(w.waiting(&w.owner), 1);
     w.ok(&w.owner, "inbox:unsnooze", json!({ "workspaceId": w.ws, "ids": [first, second] }));
-    assert_eq!(w.waiting(&w.owner), 2);
-    assert_eq!(w.badge(&w.owner), 1);
+    assert_eq!(w.waiting(&w.owner), 3);
+    assert_eq!(w.badge(&w.owner), 2);
 }
 
 #[test]
@@ -671,4 +671,20 @@ fn the_badge_stops_at_the_same_open_page_as_the_inbox() {
     w.add_notices(&w.me, OPEN_LIMIT, 0);
     assert_eq!(w.list(&w.owner).len(), OPEN_LIMIT);
     assert_eq!((w.badge(&w.owner), w.waiting(&w.owner)), (0, 0));
+}
+
+#[test]
+fn the_badge_counts_each_question_once_alongside_unread_mentions() {
+    let w = World::new("badge-mixed");
+    let bot = w.add_agent("scout");
+    w.add_notices(&w.me, 1, 1);
+    let read = w.add_question(&bot, &w.me, "Which venue?", 0.0);
+    w.ok(&w.owner, "inbox:markRead", json!({ "id": read }));
+    let counts = |who: &Identity| w.ok(who, "inbox:badgeCounts", json!({ "workspaceId": w.ws }));
+    assert_eq!(counts(&person("outside")), json!({ "unreadOther": 0, "waiting": 0 }));
+    assert_eq!(counts(&w.owner), json!({ "unreadOther": 1, "waiting": 1 }));
+    w.add_question(&bot, &w.me, "Which date?", 0.0);
+    w.add_question(&bot, &w.me, "Old question?", STALE_AFTER_MS + DAY);
+    assert_eq!(counts(&w.owner), json!({ "unreadOther": 1, "waiting": 2 }));
+    assert_eq!((w.badge(&w.owner), w.waiting(&w.owner)), (2, 2));
 }

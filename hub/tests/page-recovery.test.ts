@@ -251,3 +251,17 @@ test('a malformed module offers Reload instead of retrying the same cached synta
   button()!.click();
   expect(reload).toHaveBeenCalledOnce();
 });
+
+test('a home that keeps failing leaves Reload to the person after twelve attempts', async () => {
+  head.mockResolvedValue(new Response(null, { status: 503 }));
+  await openMine();
+  await advance(120_000);
+  expect(head).toHaveBeenCalledTimes(12);
+  expect(host.textContent).toContain('This page could not load');
+  head.mockResolvedValue(new Response());
+  await advance(60_000);
+  expect(head).toHaveBeenCalledTimes(12);
+  expect(reload).not.toHaveBeenCalled();
+  button()!.click();
+  expect(reload).toHaveBeenCalledOnce();
+});

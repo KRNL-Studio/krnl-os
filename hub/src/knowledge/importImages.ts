@@ -4,7 +4,7 @@
  * it as the page's own file, so the page comes back as it left rather than holding megabytes of text.
  */
 
-import { markdownLength } from '../../shared/markdownLength';
+import { MAX_DOCUMENT_LENGTH } from '../../shared/markdownLength';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
@@ -91,8 +91,6 @@ export function withPendingNotes(markdown: string, markers?: ReadonlyMap<string,
 
 /** The most images one import uploads: each is a request of its own, and a file of thousands would never finish. */
 export const MAX_IMPORT_IMAGES = 200;
-/** Both servers refuse an import of more than 900,000 characters (`importValid` in each). */
-export const MAX_IMPORT_CHARACTERS = 900_000;
 /**
  * The core reads at most 2 MiB of a call's body (axum's default limit behind `/api/rpc`), less than Vercel's 4.5 MB,
  * so the text an import sends stays under it with room for the rest of the call.
@@ -108,8 +106,7 @@ export const tooManyImages = (count: number) =>
  * as they are.
  */
 export function tooMuchText(content: string, sent?: string) {
-  const length = sent === undefined ? markdownLength(content) : content.length;
-  return length > MAX_IMPORT_CHARACTERS || new TextEncoder().encode(sent ?? JSON.stringify(content)).length > MAX_IMPORT_BYTES;
+  return content.length > MAX_DOCUMENT_LENGTH || new TextEncoder().encode(sent ?? JSON.stringify(content)).length > MAX_IMPORT_BYTES;
 }
 
 /** The address an uploaded image gets, as long as one can be: what the text of an import is measured with. */

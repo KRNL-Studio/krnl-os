@@ -4,7 +4,7 @@ import { takeVisible } from './lib/scan';
 import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
-import { markdownLength } from '../shared/markdownLength';
+import { MAX_DOCUMENT_LENGTH } from '../shared/markdownLength';
 import {
   access,
   assertCanAt,
@@ -1152,7 +1152,7 @@ function importValid(args: ImportArgs) {
   }
   if ((args.markdown === undefined) === (args.blocks === undefined))
     fail('bad_request', 'Provide exactly one of markdown or blocks');
-  if (markdownLength(args.markdown ?? '') > 900_000 || (args.blocks && JSON.stringify(args.blocks).length > 900_000)) {
+  if ((args.markdown?.length ?? 0) > MAX_DOCUMENT_LENGTH || (args.blocks && JSON.stringify(args.blocks).length > MAX_DOCUMENT_LENGTH)) {
     fail('bad_request', 'Imported document exceeds 900,000 characters');
   }
   if (args.title.length > 200 || !args.title.trim())
