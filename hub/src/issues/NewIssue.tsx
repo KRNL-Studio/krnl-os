@@ -24,6 +24,7 @@ import { LabelsChip } from './LabelsChip';
 import { composing, isMac } from '@/lib/keys';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { OptionSelect } from '@/components/OptionSelect';
 import { DateField } from '@/components/DateField';
 import { WorkspaceContext, atLeast } from '@/shell/workspace';
 import {
@@ -111,6 +112,7 @@ export function NewIssueDialog({
   };
   // Where the issue goes: where the dialog was opened, or the project of a draft restored here.
   const [project, setProject] = useState(projectId);
+  const [refusal, setRefusal] = useState<string | null>(null);
   const [parent, setParent] = useState(defaults?.parent ?? null);
   // This opening's own draft, and whether anything was typed or picked in it yet.
   const [draftId, setDraftId] = useState(newDraftId);
@@ -146,6 +148,7 @@ export function NewIssueDialog({
   const reset = () => {
     const id = newDraftId();
     setProject(projectId);
+    setRefusal(null);
     setParent(defaults?.parent ?? null);
     setDraftId(id);
     setTouched(false);
@@ -334,6 +337,7 @@ export function NewIssueDialog({
       return;
     }
     const next = taken.draft;
+    setRefusal(null);
     setProject(next.projectId as Id<'projects'>);
     setTitle(next.title);
     setDescription(next.description);
@@ -385,23 +389,32 @@ export function NewIssueDialog({
   // Longer than the server keeps: it would be cut without a word, so it is not sent until it fits.
   const tooLong = titleOver > 0 || descriptionOver > 0;
 
+  const destination = w?.projects.find((p) => p.project._id === project)?.project;
+  const archived = destination?.status === 'archived';
+  const blocked = !title.trim() || tooLong || busy || archived;
+  // The refusal can arrive before the workspace learns that the project was archived.
+  const alternatives = (refusal || archived) && w
+    ? w.projects.filter((p) => p.project._id !== project && p.project.status !== 'archived' && atLeast(p.perms.issues, 'edit'))
+    : [];
+
   /** Creating an issue assigned to an agent starts a run of it, so that asks first. */
   const submit = () => {
     // While it asks, the form is not submitted again: an Enter that lands on Create issue before the
     // question takes focus would otherwise open it afresh.
-    if (!title.trim() || tooLong || busy || asking?.open) return;
+    if (blocked || asking?.open) return;
     if (asksBeforeAssigning(who, undefined, skippedAgents(), noRun))
       setAsking((a) => ({ open: true, n: (a?.n ?? 0) + 1 }));
     else void create();
   };
 
   const create = async () => {
-    if (!title.trim() || tooLong || busy) return;
+    if (blocked) return;
     // Restored in another tab and not heard of yet: that tab has it now.
     if (prefix && movedAway(prefix, draftId)) {
       letGo();
       return;
     }
+    setRefusal(null);
     const sent = draftId;
     setSending(sent);
     const withTyped = withLabel(labels, label) ?? labels;
@@ -444,14 +457,15 @@ export function NewIssueDialog({
       // forgotten meanwhile (restored next door, or signed out). A dialog opened afresh looks for it again.
       if (prefix && stillSending(prefix, sent)) saveDraft(prefix, sent, copy);
       setScan((n) => n + 1);
-      toast.error(errorText(e));
+      if (showing.current === sent) setRefusal(errorText(e));
+      else toast.error(errorText(e));
     } finally {
       done();
       setSending((s) => (s === sent ? null : s));
     }
   };
 
-  const here = w?.projects.find((p) => p.project._id === project)?.project.name;
+  const here = destination?.name;
   const elsewhere = (found: KeptDraft) =>
     found.draft.projectId !== projectId
       ? w?.projects.find((p) => p.project._id === found.draft.projectId)?.project.name
@@ -592,6 +606,30 @@ export function NewIssueDialog({
             <LabelsChip labels={labels} label={label} onLabel={edit(setLabel)} onLabels={edit(setLabels)} />
           </div>
           {/* What the person should know before creating: each a line of its own, under the chips. */}
+          {(refusal || archived) && (
+            <div className="flex flex-col gap-2 px-5 pb-3">
+              <p role="alert" className="text-xs text-danger-fg">
+                {refusal ?? `${here} is archived. Restore it to create issues in it.`}
+              </p>
+              {alternatives.length > 0 && (
+                <OptionSelect
+                  aria-label="Project"
+                  size="sm"
+                  value=""
+                  options={[
+                    { value: '', label: 'Choose another project', disabled: true },
+                    ...alternatives.map(({ project: p }) => ({ value: p._id, label: p.name })),
+                  ]}
+                  onChange={edit((id: string) => {
+                    setProject(id as Id<'projects'>);
+                    setParent(null);
+                    setFolderId(null);
+                    setRefusal(null);
+                  })}
+                />
+              )}
+            </div>
+          )}
           {titleOver > 0 && (
             <p id="issue-title-over" className="px-5 pb-3 text-xs text-danger-fg">
               The title is {over(titleOver)} {titleOver === 1 ? 'character' : 'characters'} too long. Shorten it to{' '}
@@ -623,7 +661,7 @@ export function NewIssueDialog({
             <label className="flex items-center gap-2 text-sm text-muted-foreground">
               <Switch checked={more} onCheckedChange={(on) => setMore(on === true)} /> Create more
             </label>
-            <Button type="submit" disabled={!title.trim() || tooLong || busy}>
+            <Button type="submit" disabled={blocked}>
               Create issue
               <Kbd className="max-md:hidden">{isMac ? '⌘' : 'Ctrl'}↵</Kbd>
             </Button>

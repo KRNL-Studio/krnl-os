@@ -680,3 +680,16 @@ fn agent_api_duplicates_are_stable_likeliest_first_capped_at_three_and_skip_the_
         ["1", "0"]
     );
 }
+
+#[test]
+fn an_archived_project_refuses_agent_filing() {
+    let f = Filing::new("archived-filing");
+    f.w.patch(Table::Projects, &f.project, json!({ "status": "archived" }));
+    f.refused(
+        "issue_add",
+        json!({ "project": "Vale", "title": "Find a venue" }),
+        "bad_request",
+        "Vale is archived. Restore it to create issues in it.",
+    );
+    assert!(f.rows().is_empty());
+}
