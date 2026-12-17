@@ -444,12 +444,12 @@ function TokenForm({ busy, onSave }: { busy: boolean; onSave: (token: string) =>
   );
 }
 
-/** What the desktop says when it is not reading GitHub just now. */
+/** What the desktop says when it is reading GitHub less often than usual, or not at all. */
 function pauseText(pause: GitHubPollPause) {
   const at = pause.until ? ` at ${format(pause.until, 'HH:mm')}` : ' soon';
   switch (pause.reason) {
     case 'background':
-      return 'Checking GitHub is paused while KRNL OS is in the background. It catches up when you come back.';
+      return 'KRNL OS is in the background, so it checks GitHub every 30 minutes. It catches up when you come back.';
     case 'rate_limited':
       return `GitHub asked KRNL OS to slow down. It checks again${at}.`;
     case 'offline':

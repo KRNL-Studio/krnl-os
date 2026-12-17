@@ -10,8 +10,8 @@ license.workspace = true
 # For the smoke test (krnl/tools/smoke.mjs) only. Launched with `--smoke PROFILE --db PATH`, the app
 # keeps its database key under that keychain profile and prints the core's address and launch token,
 # so the test can write and read back through the core. Off unless asked for, and a release build
-# with it does not compile (src/main.rs, build.rs).
-smoke = []
+# with it does not compile (src/main.rs, build.rs). It also turns on krnl-api's smoke-only log lines.
+smoke = ["krnl-api/smoke"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

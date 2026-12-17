@@ -12,7 +12,10 @@
 //!
 //! It is polite: every list is asked for with the ETag GitHub last gave (a 304 costs no rate limit), a quiet
 //! repository is asked less often, a rate limit or `Retry-After` pauses it, GitHub not answering backs it
-//! off, and after the window has been in the background for a while it stops until the window is back.
+//! off, and once no window has been in front for a while it slows to one check every half hour, never stopping,
+//! and catches up at once when a window is back. Each check reads the repositories that have waited longest
+//! first, so every one comes round however many there are. One check of a repository reads up to 150 pull
+//! requests, 100 commits and 30 releases, so only a half hour busier than that loses its oldest changes.
 //!
 //! What it remembers between polls (ETags, the pull requests and releases it has seen, the default
 //! branch's head) is kept per repository in the store's `meta` table, which never leaves this device.
@@ -53,12 +56,22 @@ const MINUTE: f64 = 60.0 * SECOND;
 const EVERY: f64 = 2.0 * MINUTE;
 /// The longest a quiet repository waits.
 const QUIET_MOST: f64 = 16.0 * MINUTE;
-/// How long the window may be in the background before polling stops until it is back.
+/// How long the window may be in the background before polling slows down until it is back.
 const BACKGROUND_PAUSE: f64 = 10.0 * MINUTE;
+/// In the background, the least time between two checks.
+const BACKGROUND_EVERY: f64 = 30.0 * MINUTE;
 /// After a refusal of the sign-in, or a repository GitHub will not show: how long until the next try.
 const LATER: f64 = 15.0 * MINUTE;
 /// The longest GitHub not answering backs off for.
 const OFFLINE_MOST: f64 = 30.0 * MINUTE;
+/// The furthest ahead a repository is ever set to be due (`record`). A time further ahead than this was noted
+/// before the clock was put back, and is stale.
+const LONGEST_WAIT: f64 = if QUIET_MOST > LATER { QUIET_MOST } else { LATER };
+/// The furthest ahead a pause is taken as meant: GitHub's rate limit resets within the hour. A reset further
+/// ahead than this (this clock is behind GitHub's) is cut to it.
+const LONGEST_PAUSE: f64 = 60.0 * MINUTE;
+/// A clock put back by less than this, as a time server corrects it, leaves what was set as it was.
+const CLOCK_SLACK: f64 = 5.0 * MINUTE;
 /// Below this many requests left, the poller leaves the rest of the hour to the person.
 const LOW_REMAINING: u64 = 100;
 /// A first poll reads what happened since the repository was connected, but no more than a day back.
@@ -114,6 +127,8 @@ struct Runtime {
     /// The windows that say they have focus. Each says so for itself, in whatever order the system sends it.
     focused: HashSet<String>,
     paused: Option<(Pause, f64)>,
+    /// When a sweep last went past its pauses to look at the repositories.
+    swept_at: Option<f64>,
     offline_failures: u32,
     /// When each repository (`Target::key`) is next due.
     next: HashMap<String, f64>,
@@ -125,8 +140,17 @@ struct Runtime {
 }
 
 impl Runtime {
+    /// With no window in front for `BACKGROUND_PAUSE`. A window that went to the background further ahead than
+    /// `CLOCK_SLACK` went before the clock was put back, so it has been in the background a while already.
     fn background(&self, now: f64) -> bool {
-        self.blurred_at.is_some_and(|at| now - at >= BACKGROUND_PAUSE)
+        self.blurred_at.is_some_and(|at| at > now + CLOCK_SLACK || now - at >= BACKGROUND_PAUSE)
+    }
+
+    /// When the repository `key` is next due, if a poll set it. A time further ahead than any wait `record` sets
+    /// is from before the clock was put back: it counts as never set, so the repository is due now rather than
+    /// when the clock catches up.
+    fn due_at(&self, key: &str, now: f64) -> Option<f64> {
+        self.next.get(key).copied().filter(|&at| at <= now + LONGEST_WAIT + CLOCK_SLACK)
     }
 }
 
@@ -146,6 +170,9 @@ impl Poller {
     /// A window (`label`) gained or lost focus, or closed. The app is in the background only when no window has
     /// focus, so "B focused" arriving before "A blurred" does not count as one. Back from a long absence, every
     /// repository is due at once.
+    ///
+    /// The desktop shell says so for each of its windows (krnl-desktop src/focus.rs). With no window in front
+    /// for `BACKGROUND_PAUSE`, a sweep runs at most every `BACKGROUND_EVERY` instead of stopping.
     pub(crate) fn focus(&self, label: &str, focused: bool, now: f64) {
         let mut rt = self.runtime();
         if focused {
@@ -214,6 +241,7 @@ pub(crate) fn start(app: &Arc<App>) {
     let app = app.clone();
     let task = tokio::spawn(async move {
         // The desktop smoke test (krnl/tools/smoke.mjs) waits for this line: nothing else shows the poller is on.
+        #[cfg(feature = "smoke")]
         tracing::info!("[github] the poller started");
         loop {
             if app.shutdown.is_set() {
@@ -325,20 +353,35 @@ fn targets(ctx: &ActionCtx) -> AppResult<Vec<Target>> {
     })
 }
 
+/// At most `most` of `due`, those that have waited longest first: one never read before any other, then the
+/// earliest due, and the list's own order between equals. A sweep that took them in list order would read the
+/// same first ones each time while in the background, where every one is due at each sweep, and never the rest.
+fn longest_waiting<T>(due: impl Iterator<Item = (Option<f64>, T)>, most: usize) -> Vec<T> {
+    let mut due: Vec<(Option<f64>, T)> = due.collect();
+    // A stable sort: equals keep the list's order.
+    due.sort_by(|(a, _), (b, _)| a.unwrap_or(f64::NEG_INFINITY).total_cmp(&b.unwrap_or(f64::NEG_INFINITY)));
+    due.into_iter().take(most).map(|(_, t)| t).collect()
+}
+
 /// One pass over the repositories that are due. Answers when the next pass is due.
 pub(crate) fn sweep(app: &App, now: f64) -> f64 {
     let Some(device) = app.github_device.as_ref() else { return now + 60.0 * MINUTE };
     let poll = &device.poll;
     {
         let mut rt = poll.runtime();
-        if rt.background(now) {
-            return now + 60.0 * MINUTE;
-        }
+        // A pause further ahead than any pause is meant to last is from before the clock was put back.
         match rt.paused {
-            Some((_, until)) if until > now => return until,
+            Some((_, until)) if until > now && until <= now + LONGEST_PAUSE + CLOCK_SLACK => return until,
             Some(_) => rt.paused = None,
             None => {}
         }
+        // Nobody is looking: a check every half hour, so what GitHub has never piles up for long. A last check
+        // in the future is from before the clock was put back, and does not hold this one off.
+        let recent = |at: f64| at <= now && now - at < BACKGROUND_EVERY;
+        if let Some(at) = rt.swept_at.filter(|&at| rt.background(now) && recent(at)) {
+            return at + BACKGROUND_EVERY;
+        }
+        rt.swept_at = Some(now);
     }
     let ctx = ActionCtx::new(app, Some(&app.identity));
     let connected = match targets(&ctx) {
@@ -355,7 +398,8 @@ pub(crate) fn sweep(app: &App, now: f64) -> f64 {
     }
     let due: Vec<&Target> = {
         let rt = poll.runtime();
-        connected.iter().filter(|t| rt.next.get(&t.key).is_none_or(|&at| at <= now)).take(PER_SWEEP).collect()
+        let due = connected.iter().map(|t| (rt.due_at(&t.key, now), t));
+        longest_waiting(due.filter(|(at, _)| at.is_none_or(|at| at <= now)), PER_SWEEP)
     };
     let mut stopped = false;
     for t in due {
@@ -373,9 +417,14 @@ pub(crate) fn sweep(app: &App, now: f64) -> f64 {
         return until;
     }
     // The first repository due, connected or read for strays. With none, look again for new connections.
-    let due = connected.iter().map(|t| rt.next.get(&t.key).copied().unwrap_or(now));
-    let strays = rt.next.iter().filter(|(k, _)| k.starts_with("stray:")).map(|(_, &at)| at);
-    due.chain(strays).reduce(f64::min).unwrap_or(now + EVERY)
+    let due = connected.iter().map(|t| rt.due_at(&t.key, now).unwrap_or(now));
+    let strays = rt.next.keys().filter(|k| k.starts_with("stray:")).map(|k| rt.due_at(k, now).unwrap_or(now));
+    let next = due.chain(strays).reduce(f64::min).unwrap_or(now + EVERY);
+    if rt.background(now) {
+        next.max(now + BACKGROUND_EVERY)
+    } else {
+        next
+    }
 }
 
 /// Notes how a poll went. Answers whether the sweep goes on to the next repository.
@@ -408,7 +457,8 @@ fn record(poll: &Poller, key: &str, due_key: &str, result: AppResult<bool>, limi
                         .retry_after
                         .map(|s| now + s.max(1.0) * SECOND)
                         .or(limits.reset_at.filter(|&at| at > now))
-                        .unwrap_or(now + MINUTE);
+                        .unwrap_or(now + MINUTE)
+                        .min(now + LONGEST_PAUSE);
                     rt.paused = Some((Pause::RateLimited, until));
                     (false, Some(message))
                 }
@@ -437,7 +487,7 @@ fn record(poll: &Poller, key: &str, due_key: &str, result: AppResult<bool>, limi
     rt.checked.insert(key.to_owned(), Checked { at: Some(now), error });
     // A quiet hour still leaves GitHub's limit for the person: below the floor, wait for the window to reset.
     if go && limits.remaining.is_some_and(|left| left < LOW_REMAINING) {
-        let until = limits.reset_at.filter(|&at| at > now).unwrap_or(now + 15.0 * MINUTE);
+        let until = limits.reset_at.filter(|&at| at > now).unwrap_or(now + 15.0 * MINUTE).min(now + LONGEST_PAUSE);
         rt.paused = Some((Pause::RateLimited, until));
         return false;
     }
@@ -491,10 +541,12 @@ fn strays(ctx: &ActionCtx, device: &Device, connected: &[Target], now: f64) {
             sources.push(t);
         }
     }
-    let mut asked = 0;
+    let mut due: Vec<(Option<f64>, Target)> = Vec::new();
     for source in sources {
         let id = source.installation as i64;
-        let listed = poll.runtime().reaches.get(&id).filter(|(at, _)| now - at < STRAY_LIST_EVERY).cloned();
+        // A list read "in the future" is from before the clock was put back: read it again.
+        let fresh = |at: f64| at <= now && now - at < STRAY_LIST_EVERY;
+        let listed = poll.runtime().reaches.get(&id).filter(|(at, _)| fresh(*at)).cloned();
         let reached = match listed {
             Some((_, reached)) => reached,
             None => {
@@ -528,29 +580,31 @@ fn strays(ctx: &ActionCtx, device: &Device, connected: &[Target], now: f64) {
             if connected_keys.contains(key.as_str()) || !safe_name(&r.full_name) {
                 continue;
             }
-            let due_key = format!("stray:{key}");
-            if poll.runtime().next.get(&due_key).is_some_and(|&at| at > now) {
+            let at = poll.runtime().due_at(&format!("stray:{key}"), now);
+            if at.is_some_and(|at| at > now) {
                 continue;
             }
-            if asked >= STRAYS {
-                return;
-            }
-            asked += 1;
-            let t = Target {
-                key: key.clone(),
-                installation: source.installation,
-                repo_id: r.id,
-                full_name: r.full_name.clone(),
-                default_branch: r.default_branch.clone(),
-                private: r.private,
-                projects: source.projects.clone(),
-                connected_at: now,
-                stray: true,
-            };
-            let (result, limits) = poll_repo(ctx, device, &t, now);
-            if !record(poll, &format!("stray:{key}"), &due_key, result, limits, now) {
-                return;
-            }
+            due.push((
+                at,
+                Target {
+                    key,
+                    installation: source.installation,
+                    repo_id: r.id,
+                    full_name: r.full_name.clone(),
+                    default_branch: r.default_branch.clone(),
+                    private: r.private,
+                    projects: source.projects.clone(),
+                    connected_at: now,
+                    stray: true,
+                },
+            ));
+        }
+    }
+    for t in longest_waiting(due.into_iter(), STRAYS) {
+        let due_key = format!("stray:{}", t.key);
+        let (result, limits) = poll_repo(ctx, device, &t, now);
+        if !record(poll, &due_key, &due_key, result, limits, now) {
+            return;
         }
     }
 }

@@ -77,7 +77,10 @@ connected before the poller existed keeps it off until someone turns it on.
   the rest to you. When GitHub does not answer (offline, or a 5xx), it backs off from one minute to
   30. Any other refusal (a 404, a 409, a 422) is an error on that repository alone, shown on it and
   tried again in 15 minutes, while the others carry on. A new, empty repository is not an error.
-  After 10 minutes with no KRNL OS window in front it stops, and catches up when a window is back.
+  After 10 minutes with no KRNL OS window in front it checks only every 30 minutes, and it catches
+  up at once when a window is back. Each check takes the repositories that have waited longest
+  first, so every one comes round. One check of a repository reads up to 150 pull requests, 100
+  commits and 30 releases, so only a half hour busier than that loses its oldest changes.
   It asks GitHub without holding the device's GitHub sign-in, so the GitHub dialog never waits on it.
 - **Never twice.** Each change has a delivery id made from what changed, and the webhook code ignores
   one it has seen, so a poll repeated after a crash or restart changes nothing. What the poller

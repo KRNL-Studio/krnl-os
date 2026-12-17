@@ -3,7 +3,7 @@
 //! real GitHub account is used. The same work sent through the webhook on a hosted core must leave the same
 //! rows behind.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use krnl_core::Table;
@@ -607,7 +607,8 @@ fn a_rate_limit_or_retry_after_pauses_until_github_says() {
     f.hub().remaining = 50;
     f.device().poll.kick();
     let next = f.sweep(t1 + 3.0 * MINUTES);
-    assert_eq!(next, 4102444800.0 * 1000.0);
+    // GitHub's reset is in 2100 here: the pause is cut to the hour GitHub's limit lasts.
+    assert_eq!(next, t1 + 63.0 * MINUTES);
     assert_eq!(f.status_of_poll()["pause"]["reason"], "rate_limited");
 }
 
@@ -632,7 +633,7 @@ fn no_answer_backs_off_and_the_background_pauses() {
     }
     assert_eq!(gaps, [2.0, 4.0, 4.0, 4.0], "a quiet repository is asked less often");
 
-    // In the background for long, it stops; back in front, everything is due at once.
+    // In the background for long, it waits half an hour from its last check; back in front, everything is due at once.
     let p = &f.device().poll;
     p.focus("main", false, at);
     f.asked();
@@ -865,10 +866,138 @@ fn the_app_is_in_the_background_only_when_no_window_has_focus() {
     f.asked();
     f.sweep(t0 + 20.0 * MINUTES);
     assert!(!f.asked().is_empty(), "polling stopped with a window in front");
-    // The last window goes to the background: then it stops.
+    // The last window goes to the background: then it slows down, and checked a minute ago, it waits.
     p.focus("settings", false, t0 + 21.0 * MINUTES);
     f.sweep(t0 + 40.0 * MINUTES);
     assert!(f.asked().is_empty());
+}
+
+#[test]
+fn in_the_background_it_checks_every_half_hour_and_catches_up_when_a_window_is_back() {
+    let f = Fixture::desktop("background-slow");
+    let p = &f.device().poll;
+    let t0 = now_ms();
+    p.focus("main-0", true, t0);
+    f.sweep(t0);
+    p.focus("main-0", false, t0 + MINUTES);
+    f.asked();
+    // Just gone to the background: the usual pace for a while.
+    f.sweep(t0 + 5.0 * MINUTES);
+    assert!(!f.asked().is_empty(), "it slowed down too soon");
+    // No window in front for long: nothing until half an hour after the last check, whatever is due.
+    assert_eq!(f.sweep(t0 + 12.0 * MINUTES), t0 + 35.0 * MINUTES);
+    assert!(f.asked().is_empty());
+    assert_eq!(f.sweep(t0 + 34.0 * MINUTES), t0 + 35.0 * MINUTES);
+    assert!(f.asked().is_empty());
+    // It never stops for good: every half hour it reads what GitHub has, and says when it looks next.
+    let next = f.sweep(t0 + 35.0 * MINUTES);
+    assert!(!f.asked().is_empty(), "the background check did not run");
+    assert_eq!(next, t0 + 65.0 * MINUTES);
+    f.sweep(t0 + 36.0 * MINUTES);
+    assert!(f.asked().is_empty());
+    assert_eq!(p.status(&f.ctx(), &f.project, t0 + 36.0 * MINUTES).unwrap()["pause"]["reason"], "background");
+    // A window back in front: everything is due at once, even what was read a minute ago (it would not be due
+    // for two more minutes), and the usual pace is back.
+    p.focus("main-1", true, t0 + 36.5 * MINUTES);
+    let next = f.sweep(t0 + 36.5 * MINUTES);
+    assert!(!f.asked().is_empty(), "it did not catch up");
+    assert!(next < t0 + 36.5 * MINUTES + BACKGROUND_EVERY, "{}", (next - t0) / MINUTES);
+    assert!(p.status(&f.ctx(), &f.project, t0 + 36.5 * MINUTES).unwrap()["pause"].is_null());
+}
+
+#[test]
+fn in_the_background_each_check_reads_those_waiting_longest_so_none_is_left_out() {
+    let f = Fixture::desktop("background-fair");
+    let p = &f.device().poll;
+    let t0 = now_ms();
+    // Two more unconnected repositories than one check reads for strays.
+    f.hub().others = (0..STRAYS + 2)
+        .map(|n| {
+            json!({ "id": 700 + n, "full_name": format!("solo/s{n}"), "default_branch": "main", "private": false,
+                    "owner": { "id": OWNER, "login": "solo", "type": "User" } })
+        })
+        .collect();
+    p.focus("main-0", false, t0 - 20.0 * MINUTES);
+    let read = |f: &Fixture| -> HashSet<String> {
+        f.asked()
+            .into_iter()
+            .filter_map(|(path, _)| {
+                path.strip_prefix("/repos/solo/s").map(|rest| rest.split('/').next().unwrap().into())
+            })
+            .collect()
+    };
+    f.sweep(t0);
+    assert_eq!(read(&f).len(), STRAYS);
+    // Half an hour on, every one is due again. The two not read yet come first, whatever the list's order.
+    f.sweep(t0 + BACKGROUND_EVERY);
+    let second = read(&f);
+    assert_eq!(second.len(), STRAYS);
+    assert!(second.contains(&STRAYS.to_string()) && second.contains(&(STRAYS + 1).to_string()), "{second:?}");
+}
+
+#[test]
+fn a_clock_put_back_never_holds_the_checks_off_until_it_catches_up() {
+    let f = Fixture::desktop("clock-back");
+    let p = &f.device().poll;
+    let t0 = now_ms();
+    let ahead = t0 + 3.0 * 24.0 * 60.0 * MINUTES;
+    // A check three days ahead, then the clock is put back to now.
+    p.focus("main-0", true, ahead - MINUTES);
+    f.sweep(ahead);
+    f.asked();
+    // In front: each repository was due two minutes after that check, days from now. It is due now instead.
+    let next = f.sweep(t0);
+    assert!(!f.asked().is_empty(), "a repository due in the future held the check off");
+    assert_eq!(next, t0 + EVERY, "the next check is from now, not from three days ahead");
+    // In the background: the last check, days ahead, does not hold the half-hourly one off either.
+    p.focus("main-0", false, t0 - 20.0 * MINUTES);
+    f.sweep(ahead);
+    f.asked();
+    f.sweep(t0);
+    assert!(!f.asked().is_empty(), "a background check in the future held this one off");
+    assert_eq!(f.sweep(t0 + MINUTES), t0 + BACKGROUND_EVERY, "and the half hour counts from now");
+    assert!(f.asked().is_empty());
+    // A pause set three days ahead (offline, backing off) is stale too.
+    f.hub().queued.push(Err(Failure::Network("offline".into())));
+    p.focus("main-0", true, ahead);
+    assert_eq!(f.sweep(ahead), ahead + MINUTES);
+    f.asked();
+    f.sweep(t0 + 2.0 * MINUTES);
+    assert!(!f.asked().is_empty(), "a pause from three days ahead held the check off");
+}
+
+#[test]
+fn a_clock_behind_githubs_or_corrected_by_a_minute_keeps_what_was_set() {
+    let f = Fixture::desktop("clock-small");
+    let t0 = now_ms();
+    // This clock is ten minutes behind GitHub's: its reset reads seventy minutes away. The pause holds, for an hour.
+    let reset = ((t0 + 70.0 * MINUTES) / 1000.0).floor() * 1000.0;
+    f.hub().queued.push(Ok(Response::new(403, r#"{"message":"API rate limit exceeded"}"#)
+        .with_header("x-ratelimit-remaining", "0")
+        .with_header("x-ratelimit-reset", &(reset / 1000.0).to_string())));
+    assert_eq!(f.sweep(t0), t0 + 60.0 * MINUTES);
+    f.asked();
+    f.device().poll.kick();
+    assert_eq!(f.sweep(t0 + MINUTES), t0 + 60.0 * MINUTES);
+    assert!(f.asked().is_empty(), "the pause was dropped and GitHub asked while it still refuses");
+    // A time server puts the clock back two minutes: the longest wait set stays.
+    let mut rt = Runtime::default();
+    rt.next.insert("solo/notes".into(), t0 + QUIET_MOST);
+    assert_eq!(rt.due_at("solo/notes", t0 - 2.0 * MINUTES), Some(t0 + QUIET_MOST));
+    assert_eq!(rt.due_at("solo/notes", t0 - 60.0 * MINUTES), None, "put back an hour, it is stale");
+    // A window that went to the background before the clock was put back a day is still in the background.
+    rt.blurred_at = Some(t0 + 24.0 * 60.0 * MINUTES);
+    assert!(rt.background(t0));
+    // Just gone, by a reading a moment apart, it is not yet.
+    rt.blurred_at = Some(t0 + SECOND);
+    assert!(!rt.background(t0));
+}
+
+#[test]
+fn of_those_due_the_ones_waiting_longest_go_first() {
+    let due = [(Some(5.0), "five"), (None, "new"), (Some(1.0), "one"), (Some(5.0), "five again"), (None, "new too")];
+    assert_eq!(longest_waiting(due.into_iter(), 4), ["new", "new too", "one", "five"]);
+    assert!(longest_waiting(std::iter::empty::<(Option<f64>, u8)>(), 3).is_empty());
 }
 
 #[test]
