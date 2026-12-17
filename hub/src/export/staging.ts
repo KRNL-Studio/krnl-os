@@ -72,6 +72,7 @@ export function memoryStaging(): Staging & { runs: Map<string, Run>; chunks: Map
     runs,
     chunks,
     async load(key) {
+      if (homeRemoved(key)) return null;
       const run = runs.get(key);
       return run ? structuredClone(run) : null;
     },
@@ -174,10 +175,12 @@ export function indexedDbStaging(): Staging {
     }));
   return {
     async load(key) {
+      if (homeRemoved(key)) return null;
       const db = await open();
       return ((await done(db.transaction(RUNS).objectStore(RUNS).get(key))) as Run | undefined) ?? null;
     },
     async save(run, add = []) {
+      checkHome(run.key);
       // WebKit can reject a Blob in IndexedDB. Read its bytes before opening the write transaction.
       const stored = await Promise.all(
         add.map(async (chunk): Promise<StoredChunk> => {
@@ -187,24 +190,58 @@ export function indexedDbStaging(): Staging {
         }),
       );
       const db = await open();
-      checkHome(run.key);
       const tx = db.transaction([RUNS, CHUNKS], 'readwrite');
-      for (const c of stored) tx.objectStore(CHUNKS).put({ ...c, key: run.key });
-      tx.objectStore(RUNS).put(run);
-      await finished(tx);
+      const complete = finished(tx);
+      const runs = tx.objectStore(RUNS);
+      let removed = false;
+      // Check removal once this write transaction holds the lock on both stores, so a concurrent
+      // clearPrefix either finishes first (and this aborts) or waits and deletes what we write.
+      const probe = runs.get(run.key);
+      probe.onsuccess = () => {
+        if (homeRemoved(run.key)) {
+          removed = true;
+          tx.abort();
+          return;
+        }
+        const chunks = tx.objectStore(CHUNKS);
+        for (const c of stored) chunks.put({ ...c, key: run.key });
+        runs.put(run);
+      };
+      probe.onerror = () => tx.abort();
+      try {
+        await complete;
+      } catch (e) {
+        if (removed) throw new Error('This home has been removed.');
+        throw e;
+      }
     },
     async rewind(run, first) {
-      const db = await open();
       checkHome(run.key);
+      const db = await open();
       const tx = db.transaction([RUNS, CHUNKS], 'readwrite');
       const complete = finished(tx);
       const chunks = tx.objectStore(CHUNKS);
       const range = IDBKeyRange.bound([run.key, '', 0], [run.key, '￿', Number.MAX_SAFE_INTEGER]);
-      for (const key of await done(chunks.getAllKeys(range))) {
-        if (Array.isArray(key) && Number(key[2]) >= first) chunks.delete(key);
+      const keysReq = chunks.getAllKeys(range);
+      let removed = false;
+      keysReq.onsuccess = () => {
+        if (homeRemoved(run.key)) {
+          removed = true;
+          tx.abort();
+          return;
+        }
+        for (const key of keysReq.result) {
+          if (Array.isArray(key) && Number(key[2]) >= first) chunks.delete(key);
+        }
+        tx.objectStore(RUNS).put(run);
+      };
+      keysReq.onerror = () => tx.abort();
+      try {
+        await complete;
+      } catch (e) {
+        if (removed) throw new Error('This home has been removed.');
+        throw e;
       }
-      tx.objectStore(RUNS).put(run);
-      await complete;
     },
     async *read(run, path) {
       const db = await open();
