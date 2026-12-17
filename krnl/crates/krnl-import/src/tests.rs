@@ -1064,6 +1064,12 @@ fn a_link_out_of_the_file_that_lets_someone_in_stops_the_import() {
             s.edited(|l| l[ISSUE]["doc"]["projectId"] = json!(new_id(Table::Projects))),
         ),
         (
+            "a key kept aside by an ordinary import still needs its projects",
+            s.edited(|l| {
+                l[2]["doc"]["scope"] = json!({"projects": [new_id(Table::Projects)], "level": "read", "expiresAt": 1});
+            }),
+        ),
+        (
             "a mention of a member it does not hold",
             s.edited(|l| l[ISSUE]["doc"]["title"] = json!(format!("Ask <@{stranger}> about the venue"))),
         ),
@@ -3155,6 +3161,29 @@ fn hosted_moves_preserve_expiry_keep_links_private_and_leave_open_runs_aside() {
 }
 
 #[test]
+fn hosted_moves_drop_deleted_projects_but_keep_the_key_scoped() {
+    let t = Temp::new("hosted-scope");
+    let store = t.store();
+    let s = hosted_sample();
+    let gone = new_id(Table::Projects);
+    let empty = new_id(Table::ApiKeys);
+    let lines = s.edited(|lines| {
+        // The first key precedes its live project in the file.
+        lines[2]["doc"]["scope"]["projects"] = json!([gone, s.project]);
+        let mut key = lines[2].clone();
+        key["id"] = json!(empty);
+        key["doc"]["tokenHash"] = json!("c".repeat(64));
+        key["doc"]["scope"]["projects"] = json!([gone]);
+        lines.push(key);
+    });
+    let report = import_hosted_move(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["apiKeys"], count(2, 2, 0));
+    let scope = |id| store.read(|r| Ok(r.get(Table::ApiKeys, id)?.unwrap()["scope"].clone())).unwrap();
+    assert_eq!(scope(&s.key), json!({"projects": [s.project], "level": "read", "expiresAt": 1}));
+    assert_eq!(scope(&empty), json!({"projects": [], "level": "read", "expiresAt": 1}));
+}
+
+#[test]
 fn hosted_moves_refuse_repeated_hashes_and_bad_credentials_atomically() {
     let t = Temp::new("hosted-refuse");
     let store = t.store();
@@ -3180,6 +3209,21 @@ fn hosted_moves_refuse_repeated_hashes_and_bad_credentials_atomically() {
     refuse(s.edited(|l| l[2]["doc"]["hint"] = json!(42)), "doc.hint");
     refuse(s.edited(|l| l[2]["doc"]["tokenHash"] = json!("bad")), "invalid token hash");
     refuse(s.edited(|l| l[2]["doc"]["createdBy"] = json!(new_id(Table::Members))), "not in the export");
+    refuse(
+        s.edited(|l| {
+            let id = new_id(Table::Projects);
+            l[2]["doc"]["scope"]["projects"] = json!([id]);
+            l[0]["tables"].as_array_mut().unwrap().push(json!("futureTable"));
+            l.push(row("futureTable", &id, 1.0, json!({"workspaceId": s.ws})));
+        }),
+        "a row of futureTable",
+    );
+    let other = sample();
+    arrived_by_sync(&store, Table::Projects, &other.project, other.lines[PROJECT]["doc"].clone());
+    refuse(
+        s.edited(|l| l[2]["doc"]["scope"]["projects"] = json!([s.project, other.project])),
+        "which is in this database already and not in the file",
+    );
     refuse(s.edited(|l| l[ENDED_RUN]["doc"]["tokenHash"] = json!("a".repeat(64))), "never carries");
     refuse(s.edited(|l| l.last_mut().unwrap()["doc"]["token"] = json!("a".repeat(64))), "never carries");
     refuse(s.edited(|l| l.last_mut().unwrap()["doc"]["actorId"] = member_of(&s, ME_MEMBER).into()), "not an agent");

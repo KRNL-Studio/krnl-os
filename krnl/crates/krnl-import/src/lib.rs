@@ -30,8 +30,9 @@
 //!   and a scheduled job, which the export never carries and which would run here again. A
 //!   database moves in without the time its next round of clock formulas was due, as that round's
 //!   job stayed behind; it is noted (`TIME_REFRESH`), and the round starts again here.
-//! - Only the operator's hosted move admits device and workspace keys. Form links go into private
-//!   publication state by hash. The desktop entry point always refuses such an archive.
+//! - Only the operator's hosted move admits device and workspace keys. It drops deleted projects
+//!   from a key's scope, keeping the scope even if empty. Form links go into private publication
+//!   state by hash. The desktop entry point always refuses such an archive.
 //! - The person running the app is one of the workspace's people (a member not removed), named by
 //!   their email: their account becomes this device's through a local sign-in binding, made after
 //!   the rows. A binding to an account the app made at an earlier launch gives way only when no
@@ -437,6 +438,11 @@ impl<'a, 'c> Run<'a, 'c> {
         Ok(())
     }
 
+    /// A key can precede its projects, just as a page can precede the files it links to.
+    fn needs_inventory(&self, table: &str) -> bool {
+        import_origin::managed_payload(table) || (self.hosted_move && table == "apiKeys")
+    }
+
     fn row(&mut self, r: Value) -> Result<()> {
         // Hosted JSONB exports cannot contain NUL. Refuse it before classification and references.
         krnl_store::refuse_nul(&r, true)?;
@@ -509,7 +515,8 @@ impl<'a, 'c> Run<'a, 'c> {
                 );
             }
         }
-        if !import_origin::managed_payload(&table) {
+        let staged = self.needs_inventory(&table);
+        if !staged {
             self.ensure_points_inside(&table, &id, &doc)?;
         }
         row_schema::validate(&table, &id, &doc, digested, self.hosted_move)?;
@@ -583,7 +590,7 @@ impl<'a, 'c> Run<'a, 'c> {
             }
             _ => {}
         }
-        if import_origin::managed_payload(&table) {
+        if staged {
             let first_clock = self.seq;
             if matches!(place, Place::Store(_)) {
                 self.seq += doc.len() as u64 + 1;
@@ -701,6 +708,32 @@ impl<'a, 'c> Run<'a, 'c> {
         Ok(true)
     }
 
+    /// The hosted app leaves a deleted project in a workspace key's scope (lib/purge.ts, KOB-144).
+    /// Keep only projects in this file. An empty list grants nothing in krnl-api's own_perms.
+    /// Removing the scope itself would turn the key into a device key.
+    fn trim_key_scope(&self, id: &str, doc: &mut krnl_store::Doc) -> Result<()> {
+        let Some(scope) = doc.get_mut("scope") else { return Ok(()) };
+        let projects = scope["projects"].as_array_mut().context("invalid workspace key projects")?;
+        for project in std::mem::take(projects) {
+            let other = project.as_str().context("invalid workspace key project")?;
+            match self.ids.get(other).map(String::as_str) {
+                Some("projects") => projects.push(project),
+                Some(table) => bail!("apiKeys {id} names {other} as a project, but it is a row of {table}"),
+                None => self.check_outside_id("apiKeys", id, other)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn check_outside_id(&self, table: &str, id: &str, other: &str) -> Result<()> {
+        ensure!(
+            !self.here(other)?,
+            "{table} {id} points at {other}, which is in this database already and not in the file: \
+             an import only adds a workspace of its own"
+        );
+        Ok(())
+    }
+
     /// Nothing in a row points at a row this database already has, other than a person. A row may
     /// point at one that is not here at all (the hosted app had deleted it), except a row that lets
     /// someone in (a member, a project, a folder, a channel, a grant, a workspace), the row's parent,
@@ -731,11 +764,7 @@ impl<'a, 'c> Run<'a, 'c> {
             if !mentioned && of == Some(Table::Users) {
                 continue;
             }
-            ensure!(
-                !self.here(other)?,
-                "{table} {id} points at {other}, which is in this database already and not in the file: \
-                 an import only adds a workspace of its own"
-            );
+            self.check_outside_id(table, id, other)?;
             if mentioned || (of.is_some_and(lets_in) && history != Some(other)) {
                 self.needed.push((format!("{table} {id}"), other.to_owned(), None));
             }
@@ -871,7 +900,11 @@ impl<'a, 'c> Run<'a, 'c> {
                 let created = row.get(3)?;
                 let original: String = row.get(4)?;
                 let mut doc = serde_json::from_str(&original)?;
-                import_origin::rewrite(&table, &mut doc, &inventory).with_context(|| format!("{table} {id}"))?;
+                if place == Place::Store(Table::ApiKeys) {
+                    self.trim_key_scope(&id, &mut doc)?;
+                } else {
+                    import_origin::rewrite(&table, &mut doc, &inventory).with_context(|| format!("{table} {id}"))?;
+                }
                 let kept = place == Place::Kept;
                 let backup = (kept && serde_json::to_string(&doc)? != original).then_some(original);
                 self.ensure_points_inside(&table, &id, &doc)?;
@@ -882,7 +915,7 @@ impl<'a, 'c> Run<'a, 'c> {
         }
         w.conn().execute_batch("drop table sync_import_pending_refs_v2")?;
         for (place, table, id) in &self.placed {
-            if !self.reused_people.contains(id) && !import_origin::managed_payload(table) {
+            if !self.reused_people.contains(id) && !self.needs_inventory(table) {
                 import_origin::record_row(w, &workspace, table, id, *place == Place::Kept, None)?;
             }
         }
