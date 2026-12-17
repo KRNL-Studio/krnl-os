@@ -189,6 +189,133 @@ fn only_so_many_saves_are_open_at_once() {
 }
 
 #[test]
+fn a_save_whose_part_is_being_written_still_counts_toward_the_limit() {
+    let dir = Scratch::new("busy-count");
+    let files = PageFiles::default();
+    let ids: Vec<u64> =
+        (0..MAX_OPEN).map(|n| files.begin(files.page(MAIN), dir.some(), &format!("{n}.png"), 2).unwrap()).collect();
+    // A part is being written: the save is out of the list for that moment, and still open.
+    let writing = files.take(MAIN, ids[0]).unwrap();
+    assert_eq!(files.begin(files.page("main-1"), dir.some(), "more.png", 1).unwrap_err(), TOO_MANY);
+    files.open().keep(ids[0], writing).unwrap();
+    // A save that goes, however it goes, makes room: finished, failed part way, or its page gone.
+    files.write(MAIN, ids[0], b"ab").unwrap();
+    files.finish(MAIN, ids[0]).unwrap();
+    let id = files.begin(files.page("main-1"), dir.some(), "more.png", 1).unwrap();
+    assert_eq!(files.begin(files.page("main-1"), dir.some(), "most.png", 1).unwrap_err(), TOO_MANY);
+    assert_eq!(files.write("main-1", id, b"too long").unwrap_err(), INTERRUPTED);
+    assert!(files.begin(files.page("main-1"), dir.some(), "again.png", 1).is_ok());
+    files.close_window(MAIN);
+    assert_eq!(files.slots.load(Ordering::Acquire), 1, "only main-1's save is open");
+}
+
+thread_local! {
+    static PUBLISHING: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called by `finish` just before the file is published.
+pub(super) fn while_publishing() {
+    PUBLISHING.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
+#[test]
+fn a_save_being_published_still_counts_toward_the_limit() {
+    let dir = Scratch::new("publish-count");
+    let files = PageFiles::default();
+    let id = files.begin(files.page(MAIN), dir.some(), "big.zip", 2).unwrap();
+    files.write(MAIN, id, b"ab").unwrap();
+    let (slots, seen) = (files.slots.clone(), std::rc::Rc::new(std::cell::Cell::new(None)));
+    let saw = seen.clone();
+    PUBLISHING.with(|hook| *hook.borrow_mut() = Some(Box::new(move || saw.set(Some(slots.load(Ordering::Acquire))))));
+    let finished = files.finish(MAIN, id);
+    PUBLISHING.with(|hook| *hook.borrow_mut() = None);
+    finished.unwrap();
+    // A copy to another volume can take a while for 4 GB, and the page may begin others meanwhile.
+    assert_eq!(seen.get(), Some(1), "the save let go of its place before its file was published");
+    assert_eq!(files.slots.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn starting_reads_nothing_and_the_first_save_of_either_kind_looks_once_for_what_a_crash_left() {
+    let (origin, server) = crate::save_file::tests::stand_in().await;
+    let dir = Scratch::new("first-save");
+    let old = crate::save_file::tests::left_long_ago(&dir.0, "0123456789abcdef");
+    // What the app's start makes (page_file::install, save_file::install), sharing one sweep.
+    let left = Arc::new(LeftBehind::default());
+    let files = PageFiles::new(left.clone());
+    let core = crate::save_file::FileSaver::new(&origin, left.clone());
+    assert!(old.exists() && !left.swept(), "the folder was read before any save");
+    // A save refused before it reaches the folder reads nothing either.
+    assert_eq!(files.begin(files.page(MAIN), dir.some(), "huge.zip", MAX_BYTES + 1).unwrap_err(), TOO_BIG);
+    assert!(old.exists() && !left.swept());
+    save(&files, dir.some(), "a.png", b"a", 1).unwrap();
+    assert!(!old.exists(), "the first save did not look");
+    let later = crate::save_file::tests::left_long_ago(&dir.0, "fedcba9876543210");
+    save(&files, dir.some(), "b.png", b"b", 1).unwrap();
+    assert!(later.exists(), "a later save looked again");
+    // Nor does the core's first save: one look a launch, whichever kind of save comes first.
+    let link = format!("{origin}/api/storage/ok?storageId=k1&token=t.s");
+    crate::save_file::save(&origin, &core.http, &core.left, dir.some(), &link).await.unwrap();
+    assert!(later.exists(), "the core's first save looked again");
+    server.abort();
+}
+
+#[test]
+fn show_file_shows_only_a_file_this_page_saved_and_only_while_it_is_there() {
+    let dir = Scratch::new("show");
+    let files = PageFiles::default();
+    let id = files.begin(files.page(MAIN), dir.some(), "Board.png", 1).unwrap();
+    assert_eq!(files.finished(&files.page(MAIN), id).unwrap_err(), NOT_THERE, "not saved yet");
+    files.write(MAIN, id, b"x").unwrap();
+    let saved = files.finish(MAIN, id).unwrap();
+    assert_eq!(files.finished(&files.page(MAIN), id).unwrap(), saved);
+    // Not another window's, nor an id never given.
+    assert_eq!(files.finished(&files.page("main-1"), id).unwrap_err(), NOT_THERE);
+    assert_eq!(files.finished(&files.page(MAIN), id + 1).unwrap_err(), NOT_THERE);
+    // Moved away: nothing to show.
+    std::fs::rename(&saved, dir.0.join("elsewhere.png")).unwrap();
+    assert_eq!(files.finished(&files.page(MAIN), id).unwrap_err(), NOT_THERE);
+    std::fs::rename(dir.0.join("elsewhere.png"), &saved).unwrap();
+    assert!(files.finished(&files.page(MAIN), id).is_ok());
+    // A page that went cannot ask for it: the next page of the window is another, and the window's saves are
+    // forgotten.
+    files.close_window(MAIN);
+    assert_eq!(files.finished(&files.page(MAIN), id).unwrap_err(), NOT_THERE);
+    assert!(files.open().finished.iter().all(|f| f.window != MAIN));
+    // Only the last few are kept.
+    let first = save(&files, dir.some(), "first.png", b"1", 1).map(|_| files.next.load(Ordering::Relaxed)).unwrap();
+    for n in 0..MOST_SHOWN {
+        save(&files, dir.some(), &format!("{n}.png"), b"n", 1).unwrap();
+    }
+    assert_eq!(files.finished(&files.page(MAIN), first).unwrap_err(), NOT_THERE);
+    let mine = files.next.load(Ordering::Relaxed);
+    assert!(files.finished(&files.page(MAIN), mine).is_ok());
+    // Each window keeps its own: another window saving many pushes none of this one's out.
+    for n in 0..MOST_SHOWN {
+        let other = files.begin(files.page("main-1"), dir.some(), &format!("other {n}.png"), 1).unwrap();
+        files.write("main-1", other, b"o").unwrap();
+        files.finish("main-1", other).unwrap();
+    }
+    assert!(files.finished(&files.page(MAIN), mine).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn show_file_never_shows_a_link_put_where_the_file_was() {
+    let dir = Scratch::new("show-link");
+    let files = PageFiles::default();
+    let saved = save(&files, dir.some(), "Board.png", b"x", 1).unwrap();
+    let id = files.next.load(Ordering::Relaxed);
+    std::fs::remove_file(&saved).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", &saved).unwrap();
+    assert_eq!(files.finished(&files.page(MAIN), id).unwrap_err(), NOT_THERE);
+}
+
+#[test]
 fn a_full_or_closed_downloads_folder_is_said_as_such() {
     use std::io::{Error, ErrorKind};
     assert_eq!(write_error(&Error::from(ErrorKind::StorageFull)), crate::save_file::NO_SPACE);
@@ -216,7 +343,8 @@ fn the_commands_are_only_for_the_main_windows_on_the_launched_origin() {
             "allow-save-page-file-begin",
             "allow-save-page-file-write",
             "allow-save-page-file-finish",
-            "allow-save-page-file-cancel"
+            "allow-save-page-file-cancel",
+            "allow-save-page-file-show"
         ]
     );
 }

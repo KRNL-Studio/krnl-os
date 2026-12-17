@@ -15,11 +15,15 @@
 //! - The page never names a folder: only the file's name, made safe, inside the Downloads folder.
 //! - A save belongs to the window that began it. It goes, staging file and all, when that window's page goes,
 //!   even one being written to at that moment, or begun by the page that went (see `Page`).
+//! - Nothing opens by itself once a file is saved. The page's "Show file" asks for the file manager by the id
+//!   of a save it just finished (`save_page_file_show`), never by a path.
+//! - The first save of a launch looks for staging files a crash left (save_file.rs `LeftBehind`).
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -27,7 +31,7 @@ use tauri::ipc::CapabilityBuilder;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 use crate::save_file::{
-    downloads, publish, reveal, safe_name, sweep_staging, write_error, Staging, NOT_WRITTEN, NO_DOWNLOADS,
+    downloads, publish, reveal, safe_name, write_error, LeftBehind, Staging, NOT_WRITTEN, NO_DOWNLOADS,
 };
 
 /// The largest file the page may save: 4 GiB.
@@ -37,9 +41,13 @@ pub const MAX_PART: usize = 8 << 20;
 /// Saves open at once, across the app's windows.
 pub const MAX_OPEN: usize = 8;
 
-pub const TOO_BIG: &str = "This file is too big to save. The most KRNL OS saves at once is 4 GB.";
+/// Saves finished that "Show file" can still name, in each window.
+const MOST_SHOWN: usize = 16;
+
+pub const TOO_BIG: &str = "KRNL OS saves files of up to 4 GB.";
 pub const INTERRUPTED: &str = "Saving the file was interrupted. Try again.";
 pub const TOO_MANY: &str = "Too many files are being saved at once. Try again when one has finished.";
+pub const NOT_THERE: &str = "KRNL OS cannot find this file now. Look for it in your Downloads folder.";
 
 /// A window's page, as it was when a call from it arrived. A window keeps its label when its page reloads, so
 /// each page a window shows has a number of its own, and a save from a page that went is dropped, not kept.
@@ -62,6 +70,33 @@ struct Saving {
     file: std::fs::File,
     /// Removed when the save goes, finished or not.
     staging: Staging,
+    /// Its place among the saves open, given back when it goes, finished or not, out of the list or in it.
+    _slot: Slot,
+}
+
+/// One of the `MAX_OPEN` places for a save, held from `begin` until the save goes.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(open: &Arc<AtomicUsize>) -> Option<Slot> {
+        open.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_OPEN).then_some(n + 1))
+            .ok()
+            .map(|_| Slot(open.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A save that finished, which the page that made it may ask to see in the file manager.
+struct Finished {
+    id: u64,
+    window: String,
+    shown: u64,
+    path: PathBuf,
 }
 
 #[derive(Default)]
@@ -69,6 +104,8 @@ struct Open {
     saves: HashMap<u64, Saving>,
     /// How many pages each window has shown before the one it shows now.
     gone: HashMap<String, u64>,
+    /// The last saves finished, newest last.
+    finished: VecDeque<Finished>,
 }
 
 impl Open {
@@ -91,9 +128,17 @@ impl Open {
 pub struct PageFiles {
     open: Mutex<Open>,
     next: AtomicU64,
+    /// Saves begun and not yet gone, whether in `open` or out of it while a part is written.
+    slots: Arc<AtomicUsize>,
+    /// The sweep for staging files left behind, shared with the attachments' saves.
+    left: Arc<LeftBehind>,
 }
 
 impl PageFiles {
+    pub fn new(left: Arc<LeftBehind>) -> Self {
+        PageFiles { left, ..PageFiles::default() }
+    }
+
     fn open(&self) -> std::sync::MutexGuard<'_, Open> {
         self.open.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -123,19 +168,15 @@ impl PageFiles {
             return Err(TOO_BIG.to_owned());
         }
         let folder = downloads.filter(|d| d.is_absolute() && d.is_dir()).ok_or(NO_DOWNLOADS)?;
-        if self.open().saves.len() >= MAX_OPEN {
-            return Err(TOO_MANY.to_owned());
-        }
+        // Every save begun counts until it goes, including one out of the list while a part is written.
+        let slot = Slot::take(&self.slots).ok_or(TOO_MANY)?;
+        self.left.sweep(&folder, std::time::SystemTime::now());
         let (staging, file) = Staging::create(&folder).map_err(|e| write_error(&e))?;
         let Page { window, shown } = page;
-        let saving = Saving { window, shown, folder, name: safe_name(name), size, written: 0, file, staging };
+        let name = safe_name(name);
+        let saving = Saving { window, shown, folder, name, size, written: 0, file, staging, _slot: slot };
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut open = self.open();
-        // Checked again: another window may have begun one meanwhile. The staging file goes with `saving`.
-        if open.saves.len() >= MAX_OPEN {
-            return Err(TOO_MANY.to_owned());
-        }
-        open.keep(id, saving)?;
+        self.open().keep(id, saving)?;
         Ok(id)
     }
 
@@ -158,7 +199,9 @@ impl PageFiles {
     /// Finish the save: every byte said in `begin` is written, then the file is published under its safe name,
     /// or its next free ` (n)`. Answers where it went.
     pub fn finish(&self, window: &str, id: u64) -> Result<PathBuf, String> {
-        let Saving { folder, name, size, written, mut file, staging, .. } = self.take(window, id)?;
+        // The slot is held to the end, so a save being written to disk still counts toward MAX_OPEN.
+        let Saving { window, shown, folder, name, size, written, mut file, staging, _slot: _held } =
+            self.take(window, id)?;
         if written != size {
             tracing::warn!(written, size, "the page finished a file it had not sent all of");
             return Err(INTERRUPTED.to_owned());
@@ -170,12 +213,34 @@ impl PageFiles {
             return Err(NOT_WRITTEN.to_owned());
         }
         drop(file);
+        #[cfg(test)]
+        tests::while_publishing();
         let published = publish(&staging.0, &folder, &name).map_err(|error| {
             tracing::warn!(%error, "could not publish a saved file");
             write_error(&error).to_owned()
         });
         drop(staging);
-        published
+        let path = published?;
+        let mut open = self.open();
+        let theirs: Vec<usize> =
+            open.finished.iter().enumerate().filter(|(_, f)| f.window == window).map(|(at, _)| at).collect();
+        if theirs.len() >= MOST_SHOWN {
+            open.finished.remove(theirs[0]);
+        }
+        open.finished.push_back(Finished { id, window, shown, path: path.clone() });
+        Ok(path)
+    }
+
+    /// Where the save `id` went, for "Show file": only a save the page asking finished, and only while the file
+    /// is still there.
+    pub fn finished(&self, page: &Page, id: u64) -> Result<PathBuf, String> {
+        let path = {
+            let open = self.open();
+            let mine = |f: &&Finished| f.id == id && f.window == page.window && f.shown == page.shown;
+            open.finished.iter().find(mine).map(|f| f.path.clone())
+        };
+        // Never through a link put in its place.
+        path.filter(|p| p.symlink_metadata().is_ok_and(|m| m.is_file())).ok_or_else(|| NOT_THERE.to_owned())
     }
 
     /// Stop a save: its staging file goes.
@@ -189,6 +254,7 @@ impl PageFiles {
         let gone: Vec<Saving> = {
             let mut open = self.open();
             *open.gone.entry(window.to_owned()).or_default() += 1;
+            open.finished.retain(|f| f.window != window);
             let ids: Vec<u64> = open.saves.iter().filter(|(_, s)| s.window == window).map(|(id, _)| *id).collect();
             ids.into_iter().filter_map(|id| open.saves.remove(&id)).collect()
         };
@@ -243,7 +309,7 @@ pub async fn save_page_file_write(
     .map_err(|_| NOT_WRITTEN.to_owned())?
 }
 
-/// Finish saving a file, and show it in the file manager. Answers the name it was saved under.
+/// Finish saving a file. Answers the name it was saved under. Nothing opens: the page offers "Show file".
 #[tauri::command]
 pub async fn save_page_file_finish(window: WebviewWindow, files: Files<'_>, id: u64) -> Result<String, String> {
     let files = files.inner().clone();
@@ -252,8 +318,19 @@ pub async fn save_page_file_finish(window: WebviewWindow, files: Files<'_>, id: 
         .await
         .map_err(|_| NOT_WRITTEN.to_owned())??;
     tracing::info!("saved a file the page made in the Downloads folder");
-    reveal(&saved);
     Ok(file_name(&saved))
+}
+
+/// Show a file this page just saved in the file manager: the save is named by its id, never by a path.
+#[tauri::command]
+pub async fn save_page_file_show(window: WebviewWindow, files: Files<'_>, id: u64) -> Result<(), String> {
+    let files = files.inner().clone();
+    let page = files.page(window.label());
+    let path = tauri::async_runtime::spawn_blocking(move || files.finished(&page, id))
+        .await
+        .map_err(|_| NOT_THERE.to_owned())??;
+    reveal(&path);
+    Ok(())
 }
 
 /// Stop saving a file, and leave nothing behind.
@@ -269,8 +346,13 @@ fn file_name(path: &Path) -> String {
 }
 
 /// The commands, as the capability and build.rs name them.
-pub const COMMANDS: [&str; 4] =
-    ["save_page_file_begin", "save_page_file_write", "save_page_file_finish", "save_page_file_cancel"];
+pub const COMMANDS: [&str; 5] = [
+    "save_page_file_begin",
+    "save_page_file_write",
+    "save_page_file_finish",
+    "save_page_file_cancel",
+    "save_page_file_show",
+];
 
 fn capability(origin: &str) -> CapabilityBuilder {
     COMMANDS.iter().fold(
@@ -279,18 +361,10 @@ fn capability(origin: &str) -> CapabilityBuilder {
     )
 }
 
-/// Keep the saves, and grant the commands to the main windows on this launch's loopback origin only.
-pub fn install(app: &AppHandle, origin: &str) -> tauri::Result<()> {
-    app.manage(Arc::new(PageFiles::default()));
-    // Off the start's path: a Downloads folder on a slow disk or a network share can take a while to list.
-    if let Some(folder) = downloads(app) {
-        let swept = std::thread::Builder::new()
-            .name("staging-sweep".into())
-            .spawn(move || sweep_staging(&folder, std::time::SystemTime::now()));
-        if let Err(error) = swept {
-            tracing::debug!(%error, "could not look for old staging files");
-        }
-    }
+/// Keep the saves, and grant the commands to the main windows on this launch's loopback origin only. Nothing here
+/// reads the Downloads folder: the first save does (`LeftBehind`).
+pub fn install(app: &AppHandle, origin: &str, left: Arc<LeftBehind>) -> tauri::Result<()> {
+    app.manage(Arc::new(PageFiles::new(left)));
     app.add_capability(capability(origin))
 }
 
