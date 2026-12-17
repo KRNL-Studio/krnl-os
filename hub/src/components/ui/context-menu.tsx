@@ -1,4 +1,4 @@
-import { Fragment, useState, type ReactElement, type ReactNode } from 'react';
+import { Fragment, useId, useState, type ReactElement, type ReactNode } from 'react';
 import { ContextMenu as ContextMenuPrimitive } from '@base-ui/react/context-menu';
 import { Menu as MenuPrimitive } from '@base-ui/react/menu';
 import { ArrowLeft, Check, ChevronRight, type LucideIcon } from 'lucide-react';
@@ -7,6 +7,7 @@ import {
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
+  DropdownMenuShortcut,
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
@@ -115,9 +116,9 @@ function ItemBody({ item }: { item: MenuItem }) {
       {Icon && <Icon aria-hidden className={cn(item.danger && 'text-danger-fg')} />}
       <span className="min-w-0 flex-1 truncate">{item.label}</span>
       {item.shortcut && (
-        <span className="ml-4 flex shrink-0">
+        <DropdownMenuShortcut className="ml-4 flex shrink-0">
           <ShortcutKeys id={item.shortcut} />
-        </span>
+        </DropdownMenuShortcut>
       )}
       {item.checked && <Check aria-hidden className="ml-2 size-3.5 text-foreground" />}
     </>
@@ -142,6 +143,9 @@ function Items({ items }: { items: MenuItemSpec[] }) {
           ) : (
             <DropdownMenuItem
               key={item.id}
+              // A row with a check is one choice of several (a theme): a screen reader hears which is chosen, as in the
+              // phone's sheet.
+              {...(item.checked === undefined ? {} : { role: 'menuitemradio', 'aria-checked': item.checked })}
               disabled={item.disabled}
               data-danger={item.danger || undefined}
               className={cn(item.danger && 'text-danger-fg data-highlighted:bg-danger-bg focus:bg-danger-bg')}
@@ -227,8 +231,11 @@ export function MenuSheet({
   title?: string;
 }) {
   const [trail, setTrail] = useState<MenuItem[]>([]);
+  const labelId = useId();
   const parent = trail[trail.length - 1];
   const shown = parent?.items ?? items;
+  // One left edge: when some rows have an icon, a row without one keeps its place, so its words line up.
+  const indent = shown.some((spec) => isMenuItem(spec) && !!spec.icon);
   const close = (v: boolean) => {
     onOpenChange(v);
     if (!v) setTrail([]);
@@ -238,6 +245,7 @@ export function MenuSheet({
       <SheetContent
         side="bottom"
         showCloseButton={false}
+        nestedScrim
         data-slot="menu-sheet"
         className="menu-sheet gap-0 px-2 pt-2 pb-[calc(8px+env(safe-area-inset-bottom))]"
       >
@@ -254,40 +262,56 @@ export function MenuSheet({
               <span className="flex-1 truncate text-left">{parent.label}</span>
             </button>
           )}
-          {sections(shown).map((section, i) => (
-            <Fragment key={i}>
-              {i > 0 && <div role="separator" className="mx-2 my-1 h-px bg-border" />}
-              {section.label && <div className="flex h-8 items-center px-3 type-label">{section.label}</div>}
-              {section.items.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="menuitem"
-                    disabled={item.disabled}
-                    aria-haspopup={item.items?.length ? 'menu' : undefined}
-                    className={cn('menu-sheet-row', item.danger ? 'text-danger-fg' : 'text-foreground')}
-                    onClick={() => {
-                      if (item.items?.length) return setTrail((t) => [...t, item]);
-                      close(false);
-                      item.onSelect?.();
-                    }}
-                  >
-                    {Icon && (
-                      <Icon
-                        aria-hidden
-                        className={cn('size-4', item.danger ? 'text-danger-fg' : 'text-faint-foreground')}
-                      />
-                    )}
-                    <span className="flex-1 truncate text-left">{item.label}</span>
-                    {item.checked && <Check aria-hidden className="size-3.5 text-foreground" />}
-                    {item.items?.length ? <ChevronRight aria-hidden className="size-4 text-faint-foreground" /> : null}
-                  </button>
-                );
-              })}
-            </Fragment>
-          ))}
+          {sections(shown).map((section, i) => {
+            const rows = section.items.map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  // A row with a check is one choice of several (a theme), so a screen reader hears which is chosen.
+                  role={item.checked === undefined ? 'menuitem' : 'menuitemradio'}
+                  aria-checked={item.checked}
+                  disabled={item.disabled}
+                  aria-haspopup={item.items?.length ? 'menu' : undefined}
+                  className={cn('menu-sheet-row', item.danger ? 'text-danger-fg' : 'text-foreground')}
+                  onClick={() => {
+                    if (item.items?.length) return setTrail((t) => [...t, item]);
+                    close(false);
+                    item.onSelect?.();
+                  }}
+                >
+                  {Icon ? (
+                    <Icon
+                      aria-hidden
+                      className={cn('size-4', item.danger ? 'text-danger-fg' : 'text-faint-foreground')}
+                    />
+                  ) : (
+                    indent && <span aria-hidden data-slot="menu-sheet-indent" className="size-4 shrink-0" />
+                  )}
+                  <span className="flex-1 truncate text-left">{item.label}</span>
+                  {item.checked && <Check aria-hidden className="size-3.5 text-foreground" />}
+                  {item.items?.length ? <ChevronRight aria-hidden className="size-4 text-faint-foreground" /> : null}
+                </button>
+              );
+            });
+            return (
+              <Fragment key={i}>
+                {i > 0 && <div role="separator" className="mx-2 my-1 h-px bg-border" />}
+                {section.label ? (
+                  // A labelled section is a group named by its label, as the desktop menu's is.
+                  <div role="group" aria-labelledby={`${labelId}-${i}`} className="flex flex-col">
+                    <div id={`${labelId}-${i}`} className="flex h-8 items-center px-3 type-label">
+                      {section.label}
+                    </div>
+                    {rows}
+                  </div>
+                ) : (
+                  rows
+                )}
+              </Fragment>
+            );
+          })}
         </div>
       </SheetContent>
     </Sheet>

@@ -82,8 +82,8 @@
     padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
   }
   [data-slot='sidebar-inset'] {
-    --shell-h: var(--visual-h, 100dvh);
-    height: var(--shell-h);
+    --shell-h: calc(var(--visual-h, 100dvh) - var(--panel-bars, 0px));
+    height: var(--visual-h, 100dvh);
     min-width: 0;
     overflow-y: auto;
     overscroll-behavior-y: contain;
@@ -102,9 +102,14 @@
   .atlas-header h1 { min-width: 0; }
   .atlas-header [data-slot='sidebar-trigger'], [data-mobile-only] { display: inline-flex; }
   [data-header-actions] { gap: 0; padding-right: 0; }
+  /* The header's buttons carry a 4 px transparent edge; a segmented control has none and sat 4 px from the screen's
+     edge (the Inbox's Open and Done), so it keeps the page's 16 px. */
+  [data-header-actions] > [data-slot='segmented']:last-child { margin-right: 12px; }
   /* A 44px target with a 36px face: the transparent border takes the difference, and the fill stops at the padding box.
      The face keeps the control radius (spec 2.6). */
   [data-header-actions] [data-slot='button'], .touch-face { border: 4px solid transparent; box-shadow: none; padding-inline: 8px; border-radius: calc(var(--radius-md) + 4px); }
+  /* A toast's action (sonner.tsx): sonner's own rule sets its corner, which would square the 36 px face. */
+  [data-sonner-toast] [data-button].touch-face { border-radius: calc(var(--radius-md) + 4px); }
   /* The one inset ring (spec 2.10): 2 px inside the visible face, so inside the 4 px transparent border too. */
   [data-header-actions] [data-slot='button']:focus-visible, .touch-face:focus-visible { outline: 2px solid var(--ring); outline-offset: -6px; }
   /* A project's tabs on a phone (ProjectTabs.tsx): their row draws the hairline under the header block, so the block
@@ -146,8 +151,9 @@
     right: env(safe-area-inset-right);
     width: auto;
     max-width: none;
-    /* Below any toast showing (--toast-room, src/shell/AppToaster.tsx), so none covers a button in it. */
-    max-height: calc(var(--visual-h, 100dvh) - max(env(safe-area-inset-top), var(--toast-room, 0px)) - 8px);
+    /* Below any toast showing when it opened (--sheet-room, src/shell/AppToaster.tsx), so none covers a button in it.
+       It is fixed at opening: an open sheet never moves when a toast comes or goes. */
+    max-height: calc(var(--visual-h, 100dvh) - max(env(safe-area-inset-top), var(--sheet-room, 0px)) - 8px);
     /* Kept: a running animation beats every normal rule, and the dialog's enter keyframes move it 4 px. */
     transform: none !important;
     translate: none;
@@ -167,8 +173,11 @@
   [data-slot='dialog-content'].p-0 { padding: 0 0 env(safe-area-inset-bottom); }
   /* Its 44 px close centres on the title's line (16 px down), not 22 px under it. */
   [data-slot='dialog-content'].p-0 > [data-slot='dialog-close'] { top: 2px; right: 4px; }
-  /* Room for the close button in the corner. A question (AlertDialog) has none, so its text spans the sheet. */
-  [data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 36px; }
+  /* Room for the close button in the corner: the heading stops 4 px short of its 44 px target, which takes 16 to 60 px
+     from the edge (20 px of it the sheet's padding), or 4 to 48 px in a p-0 dialog. A question (AlertDialog) has no
+     close, so its text spans the sheet. */
+  [data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 44px; }
+  [data-slot='dialog-content'].p-0:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 52px; }
   [data-slot='dialog-title'] { line-height: 1.4; }
   [data-slot='dialog-content'] form { min-width: 0; }
   [data-slot='dialog-footer'] { margin-inline: -20px; margin-bottom: calc(-20px - env(safe-area-inset-bottom)); padding-bottom: calc(16px + env(safe-area-inset-bottom)); border-radius: 0; bottom: calc(-20px - env(safe-area-inset-bottom)); }
@@ -192,9 +201,9 @@
     overflow-y: auto;
   }
   [data-slot='sheet-content'] {
-    top: calc(var(--visual-top, 0px) + var(--toast-room, 0px));
+    top: calc(var(--visual-top, 0px) + var(--sheet-room, 0px));
     bottom: auto;
-    height: calc(var(--visual-h, 100dvh) - var(--toast-room, 0px));
+    height: calc(var(--visual-h, 100dvh) - var(--sheet-room, 0px));
     padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
     gap: 0;
     overflow: hidden;
@@ -254,7 +263,8 @@
      taller than the screen. */
   [data-slot='menu-sheet'] {
     bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh)));
-    max-height: calc(var(--visual-h, 100dvh) - 56px);
+    /* Below any toast showing when it opened too (--sheet-room, src/shell/AppToaster.tsx), so none covers its top rows. */
+    max-height: calc(var(--visual-h, 100dvh) - max(56px, var(--sheet-room, 0px)));
     overflow-y: auto;
     padding: 8px max(8px, env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
   }

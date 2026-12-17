@@ -60,8 +60,9 @@ export const SHORTCUTS: readonly Shortcut[] = [
   { id: 'list.up', label: 'Previous row', group: 'Lists', keys: [['K']] },
   { id: 'list.open', label: 'Open row', group: 'Lists', keys: [['Enter']] },
   { id: 'list.select', label: 'Select row', group: 'Lists', keys: [['X']] },
-  { id: 'list.edit', label: 'Edit row', group: 'Lists', keys: [['E']] },
-  { id: 'list.hide', label: 'Hide row', group: 'Lists', keys: [['H']] },
+  // What the Inbox does with them (src/inbox/model.ts): the sheet said "Edit row" and "Hide row", which neither does.
+  { id: 'list.edit', label: 'Mark done', group: 'Lists', keys: [['E']] },
+  { id: 'list.hide', label: 'Snooze', group: 'Lists', keys: [['H']] },
   { id: 'issue.assignMe', label: 'Assign to me', group: 'Issue', keys: [['I']] },
   { id: 'issue.status', label: 'Change status', group: 'Issue', keys: [['S']] },
   { id: 'issue.priority', label: 'Change priority', group: 'Issue', keys: [['P']] },

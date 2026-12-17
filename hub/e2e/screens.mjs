@@ -1,5 +1,7 @@
 const w = '/w/ws1';
 const p = `${w}/p/p_vale`;
+// The preview's first history session (preview/fixtures.ts): an id of the real shape, or the page says Not found.
+const session = 'h0x0'.padEnd(32, '0');
 export const screens = [
  ['inbox', `${w}/inbox`], ['my-issues', `${w}/my-issues`], ['chat', `${w}/chat/c_general`], ['chat-thread', `${w}/chat/c_general?m=msg1`],
  ['inbox-actions', `${w}/inbox`, async page => { const actions=page.getByRole('button',{name:/Actions for /}).first();if(await actions.isVisible())await actions.click(); }],
@@ -27,7 +29,7 @@ export const screens = [
  ['agent-new', `${w}/agents`, async page => { await page.getByRole('button', { name: 'New agent' }).click(); }],
  ['agent-connect', `${w}/agents`, async page => { await page.getByRole('button', { name: 'Connect a device' }).click(); }],
  ['agent-run', `${w}/agents`, async page => { await page.getByRole('button', { name: 'Start a run', exact: true }).click(); }],
- ['history', `${w}/history`], ['history-session', `${w}/history/ses_0_0`],
+ ['history', `${w}/history`], ['history-session', `${w}/history/${session}`],
  ['history-import', `${w}/history`, async page => { await page.getByRole('button', { name: /Import/ }).first().click(); }],
  ['history-map', `${w}/history/map`], ['settings', `${w}/settings`], ['settings-members', `${w}/settings/members`],
  ['settings-access', `${w}/settings/members`, async page => { await page.getByRole('button', { name: 'Edit access for Sam Okafor' }).click(); }],
@@ -41,7 +43,7 @@ export const screens = [
  ['invite-ready', `${w}/settings/codes`, async page => { await page.getByRole('button', { name: 'New code' }).click(); await page.getByRole('button', { name: 'Make code' }).click(); await page.getByText('Room code ready').waitFor(); }],
  ['agent-command', `${w}/agents`, async page => { await page.getByRole('button', { name: 'Connect a device' }).click(); await page.getByLabel('Device name').fill('MacBook'); await page.getByRole('button', { name: 'Get setup command' }).click(); await page.getByText('Run this on the device', { exact: true }).waitFor(); }],
  ['doc-slash', `${p}/docs/d1`, async page => { const editor=page.locator('.tiptap'); await editor.press('Control+End'); await editor.press('Enter'); await editor.press('/'); await page.waitForTimeout(400); }],
- ['history-map-panel', `${w}/history/map?s=ses_0_0`],
+ ['history-map-panel', `${w}/history/map?s=${session}`, async page => { await page.locator('[data-sheet-handle] h2').first().waitFor(); }],
  ['welcome', '/welcome'], ['join', '/join'], ['signin', '/signin?out'], ['signin-join', '/join?out'], ['landing', '/?out'],
 ];
 export async function loadPreview(page, url) {

@@ -1,5 +1,6 @@
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
+import { clock, shortDay, weekday, weekdayDay } from '@/lib/dates';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import type { FunctionReturnType } from 'convex/server';
@@ -31,15 +32,13 @@ function pieces(ids: Ids): Ids[] {
 
 const plural = (n: number) => `${n} ${n === 1 ? 'item' : 'items'}`;
 
-/** A time a person can read: just the time today, else the day too. */
+/** A time a person can read: just the time today ("14:05"), the weekday within six days either way ("Mon, 14:05"),
+ *  else the date too ("Mon 8 Dec, 14:05"), written the same on every machine (src/lib/dates.ts). */
 export function when(at: number, now = Date.now()): string {
-  const time = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(at);
+  const time = clock(at);
   if (new Date(at).toDateString() === new Date(now).toDateString()) return time;
-  const day = new Intl.DateTimeFormat(
-    undefined,
-    at - now < 6 * 24 * 3_600_000 ? { weekday: 'short' } : { weekday: 'short', day: 'numeric', month: 'short' },
-  ).format(at);
-  return `${day}, ${time}`;
+  // Either way: a session last month said only "Mon", which could have been any Monday.
+  return `${Math.abs(at - now) < 6 * 24 * 3_600_000 ? weekday(at) : weekdayDay(at, now)}, ${time}`;
 }
 
 /** How long ago, as a row's trailing cell shows it: "now", "5m", "3h", "2d", then the date ("3 Dec"). */
@@ -52,8 +51,7 @@ export function shortAgo(at: number, now = Date.now()): string {
   if (h < 24) return `${h}h`;
   const d = Math.floor(h / 24);
   if (d < 7) return `${d}d`;
-  const sameYear = new Date(at).getFullYear() === new Date(now).getFullYear();
-  return new Intl.DateTimeFormat('en-GB', sameYear ? { day: 'numeric', month: 'short' } : { day: 'numeric', month: 'short', year: 'numeric' }).format(at);
+  return shortDay(at, now);
 }
 
 /** The greeting for the hour of the day where the person is. */

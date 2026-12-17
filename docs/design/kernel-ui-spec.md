@@ -191,7 +191,10 @@ Everything else is neutral:
   in both themes (dark measured: warning 8.63, review 6.84, success 7.87, danger 5.47 on the popover).
 - Identity: `--id-c` dark `0.13 -> 0.08`, light `0.15 -> 0.10`; `--tint-c` dark `0.045 -> 0.03`. Avatars stay
   hue-coded but stop glowing pink (`13-project-overview-dark`).
-- Project marks: an 8 px circle in `color-mix(in oklab, markColour(c) 65%, var(--background))`. No 22 px
+- Project marks: an 8 px circle in `markFill(c)`, which is `color-mix(in oklab, markColour(c) 65%, var(--foreground))`:
+  the hue stays and the lightness moves away from every ground (the chroma drops by a third), so a mark reaches 3:1 (WCAG 1.4.11) in
+  both themes, on a hovered or selected row too. Mixed toward `--background` it was 1.1 to 2.3:1 in dark. A check drawn on a mark
+  (the colour picker) is `--background`, the mark's own contrast. No 22 px
   coloured "W" tiles anywhere.
 - Workspace tile: 20 px, `--radius-xs`, `--fill-selected` ground, text-1 initial 11/600 (an initials case,
   see 2.8). The workspace colour is not shown in chrome.
@@ -516,11 +519,13 @@ Phone: 32 px face, 44 hit.
 - **Tabs** (page-level views: database views, settings on phone does not use tabs): 28 px items, 13/500
   text-2, active text-1 with a 2 px text-1 underline at the bottom of the 36 px bar, `--border` under the bar.
   On a phone a project's tabs (4.2) fill a 44 px row that scrolls sideways.
-- **Switch**: 28 x 16 track, full radius; off `--ink-300`, on `--foreground`; thumb 12 px, `--background`
+- **Switch**: 28 x 16 track, full radius; off `--faint-foreground` (text-4, the 3:1 level; `--ink-300` was 1.5:1),
+  on `--foreground`; thumb 12 px, `--background`
   when on, `--card` when off (dark) or white (light). Disabled 0.45.
-- **Checkbox**: 16 px, `--radius-xs`, 1px `--input`; checked fill `--foreground`, 12 px check in
+- **Checkbox**: 16 px, `--radius-xs`, 1px `--faint-foreground` (3:1; `--input` was about 1.4:1), hover
+  `--subtle-foreground`; checked fill `--foreground`, 12 px check in
   `--background`. Indeterminate a 8 x 2 bar.
-- **Radio**: 16 px circle, 1px `--input`; selected 6 px `--foreground` centre.
+- **Radio**: 16 px circle, 1px `--faint-foreground`, hover `--subtle-foreground`; selected 6 px `--foreground` centre.
 
 ```tsx
 <SegmentedControl value={view} onValueChange={setView} items={[{ value: 'list', icon: List, label: 'List' }]} iconOnly />
@@ -640,7 +645,7 @@ until wave 5.
 ### 3.16 Avatar
 
 Sizes `xs` 16, `sm` 20, `md` 24, `lg` 32. Full radius, `.id-tint`, initials 10/600 (xs, sm) or 12/600 (md,
-lg). Presence ring per 2.5. Agent avatars: `--radius-xs` square. Stack: -4 px overlap, max 3 then "+n".
+lg). `xs` shows one initial: two 10 px capitals run past a 16 px circle. Presence ring per 2.5. Agent avatars: `--radius-xs` square. Stack: -4 px overlap, max 3 then "+n".
 Old sizes map until wave 5: `2xs`, `xs` to `xs`; `sm` to `sm`; `md`, `default` to `md`; `lg`, `xl`, `2xl` to
 `lg`.
 
@@ -649,9 +654,11 @@ Old sizes map until wave 5: `2xs`, `xs` to `xs`; `sm` to `sm`; `md`, `default` t
 sonner, bottom right 16 px from the panel edge (phone: bottom centre, 16 px above the safe area, and above
 the composer when one is focused), 360 max, popover ground, radius 8, `--elev-float`, padding 12, 13/400
 text-1, optional 16 px icon (success text-2 check, error `--danger-fg`), one optional ghost xs action ("Undo",
-"Open"). 4 s, 8 s with an action. A toast never covers what the reader is about to press: on a computer it
-rises above a box marked `data-toast-clear` (a composer, a dialog's or sheet's footer) that it would cover,
-8 px clear of it (`shell/toastRoom.ts`).
+"Open"). 4 s, 8 s with an action. Several stack open, up to 3 whole toasts 14 px apart: a collapsed stack showed
+the ones behind as empty bars. A toast never covers what the reader is about to press: it rises above a box
+marked `data-toast-clear` (a composer, a dialog's or sheet's footer) that it would cover, 8 px clear of it
+(`shell/toastRoom.ts`). On a phone it also keeps above the keyboard and rises above a whole open dialog or sheet,
+which leaves the toast room at the top of the screen.
 
 ### 3.18 Not found and the error panel
 
@@ -778,11 +785,15 @@ with the page ("Knowledge", not "Northwind Studio / All knowledge").
   `--overlay`. Phone: full-screen sheet.
 - Input row 48: 16 px search icon text-4, 15 px input, placeholder "Search or type a command…" (never clipped,
   no close "x", Esc closes). A removable context chip "in Website relaunch" when opened from a project.
-- Empty query groups, in order: **Suggestions** (the current page's actions, max 4), **Actions** (New issue C,
+- Empty query groups, in order: **Suggestions** (the current page's actions, max 4), then, when opened from a
+  project, a group named for it with **every page of the project** the person may open (Overview, Issues, Chat,
+  Knowledge, Boards, Apps, the set-up tools of 4.2 that are set up there and Project settings, less the page on
+  screen; typing reaches every tool), **Actions** (New issue C,
   New doc, New board, New project, Toggle sidebar ⌘\, Switch theme, Texture), **Go to** (Inbox G I, My issues
   G M, Chat G C, Knowledge G K, Agents G A, History G H, Settings G S), **Projects**. Typing: records (issues,
-  docs, boards, databases, channels, people when hosted) mixed with matching actions and settings, grouped by
-  kind, max 6 per group.
+  docs, boards, databases, channels, people when hosted) mixed with matching actions, settings and every page of
+  every project, grouped by kind, max 6 records per group. A row is matched on its words, never on an id. On a phone the placeholder is cut to "Search…" only
+  beside the project chip, and to "Choose…" in a step, where the row also holds Cancel.
 - Rows 40, radius 6, 16 px icon, label 13 text-1, context 12 text-3 (lifts to text-2 on the selected row), Kbd
   right. Selected `--fill-selected`.
 - Footer 36, `--border` top, 12 text-3: "↵ Open", "↑↓ Move", "⌘↵ Open in new window" (desktop window), "Esc Close".
