@@ -21,8 +21,8 @@
 //! - krnld reaches this core only through the core's own Unix socket, never its TCP port, which any
 //!   account may take while the app is closed (core_socket.rs). Pairing gives krnld the socket's path
 //!   (`--core-socket`); a pairing an older app made, or one whose socket moved with the data, gets it
-//!   on the next launch (`krnld pin-core`), and a login service is installed again, so the krnld it
-//!   runs is one that knows the socket.
+//!   on the next launch (`krnld pin-core`). The login service gets the new krnld on the first launch
+//!   with no active runs.
 //! - The pairing is with one workspace of this core, and the app remembers which, so another
 //!   workspace's Agents page says where krnld runs agents rather than showing its state as its own.
 //! - What the runner is doing comes from krnld itself (`krnld homes --json`, which reads the status
@@ -66,6 +66,9 @@ const TRIES: u32 = 3;
 pub struct Choice {
     pub enabled: bool,
     pub keep_running: bool,
+    /// The pairing changed while the service had an active run. Install again on an idle launch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    service_pending: bool,
     /// The core's address when the app paired krnld with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
@@ -248,12 +251,15 @@ impl LocalRunner {
         self.home_at(self.origin())
     }
 
+    fn has_active_run(&self, url: &str) -> bool {
+        self.home_at(url).is_some_and(|home| home["health"]["state"] == "running")
+    }
+
     /// The core moved to another port since krnld was paired with it: the pairing moves with it,
     /// and `resume` installs a login service again for the new address. Without this the card would
     /// say Not installed, and the service would go on sending the device key to the old port, to
     /// whatever listens there now. Says whether it moved.
-    fn follow_port(&self) -> Result<bool, String> {
-        let mut c = self.choice();
+    fn follow_port(&self, c: &mut Choice) -> Result<bool, String> {
         let Some(old) = c.origin.clone().filter(|o| o.trim_end_matches('/') != self.origin()) else {
             return Ok(false);
         };
@@ -267,7 +273,7 @@ impl LocalRunner {
             }
         }
         c.origin = Some(self.origin().to_owned());
-        self.save_choice(&c)?;
+        self.save_choice(c)?;
         Ok(true)
     }
 
@@ -365,8 +371,9 @@ impl LocalRunner {
         choice.origin = Some(self.origin().to_owned());
         self.stop_child();
         if keep_running {
-            self.install_service()?;
+            self.install_when_idle(&mut choice)?;
         } else {
+            choice.service_pending = false;
             self.uninstall_service();
             self.spawn(krnld);
         }
@@ -374,6 +381,17 @@ impl LocalRunner {
         choice.keep_running = keep_running;
         self.save_choice(&choice)?;
         Ok(self.status())
+    }
+
+    /// A forced install restarts the service on Linux and stops all its runs. The pairing can
+    /// already have the new socket, so the next launch needs a separate record of work left.
+    fn install_when_idle(&self, choice: &mut Choice) -> Result<(), String> {
+        choice.service_pending = true;
+        if !self.has_active_run(self.origin()) {
+            self.install_service()?;
+            choice.service_pending = false;
+        }
+        Ok(())
     }
 
     /// Installs the login service for this core, run from a copy of krnld of its own, which its
@@ -407,7 +425,7 @@ impl LocalRunner {
     pub fn stop(&self) -> Result<Status, String> {
         self.stop_child();
         self.uninstall_service();
-        self.save_choice(&Choice { enabled: false, keep_running: false, ..self.choice() })?;
+        self.save_choice(&Choice { enabled: false, keep_running: false, service_pending: false, ..self.choice() })?;
         Ok(self.status())
     }
 
@@ -422,8 +440,15 @@ impl LocalRunner {
     /// When the app starts: follows the core to a new port and gives krnld the core's socket, then
     /// runs krnld again if the person had it running with the app.
     pub fn resume(&self) {
+        let mut c = self.choice();
         if self.krnld.is_some() {
-            let moved = self.follow_port().unwrap_or_else(|e| {
+            // Rehoming moves the status file. Leave it where the active service writes it until
+            // the next launch. The saved origin still records that the move is due.
+            let old = c.origin.as_deref().map(|o| o.trim_end_matches('/'));
+            if c.enabled && c.keep_running && old.is_some_and(|url| url != self.origin() && self.has_active_run(url)) {
+                return;
+            }
+            let moved = self.follow_port(&mut c).unwrap_or_else(|e| {
                 tracing::warn!("could not move krnld's pairing to {}: {e}", self.origin());
                 false
             });
@@ -433,14 +458,18 @@ impl LocalRunner {
             });
             // A service still runs the krnld and the address it was installed with, and that krnld may
             // not know the socket: installed again, once, it runs this app's, for the core as it is now.
-            let c = self.choice();
-            if (moved || pinned) && c.enabled && c.keep_running {
-                if let Err(e) = self.install_service() {
+            if (moved || pinned || c.service_pending) && c.enabled && c.keep_running {
+                let pending = c.service_pending;
+                if let Err(e) = self.install_when_idle(&mut c) {
                     tracing::warn!("could not install the {} service again: {e}", self.service);
+                }
+                if c.service_pending != pending {
+                    if let Err(e) = self.save_choice(&c) {
+                        tracing::warn!("could not save the pending service update: {e}");
+                    }
                 }
             }
         }
-        let c = self.choice();
         if c.enabled && !c.keep_running {
             match (self.krnld.clone(), &self.core_socket) {
                 (Some(krnld), Some(_)) => self.spawn(krnld),

@@ -317,7 +317,13 @@ fn a_launch_on_another_profile_names_a_service_of_its_own() {
 fn paired_by_an_older_app(dir: &Path, keep_running: bool) {
     let old = LocalRunner { core_socket: None, ..runner(dir) };
     old.krnld(&["pair", ORIGIN, "GOODCODE"]).unwrap();
-    let choice = Choice { enabled: true, keep_running, origin: Some(ORIGIN.into()), workspace_id: Some("ws1".into()) };
+    let choice = Choice {
+        enabled: true,
+        keep_running,
+        origin: Some(ORIGIN.into()),
+        workspace_id: Some("ws1".into()),
+        ..Choice::default()
+    };
     old.save_choice(&choice).unwrap();
     if keep_running {
         old.install_service().unwrap();
@@ -355,6 +361,46 @@ fn without_its_socket_the_app_neither_pairs_nor_runs_krnld() {
     assert!(!dir.path().join("serve-args").exists(), "krnld was started");
     assert_eq!(r.start(None, false, Some("ws1")).unwrap_err(), NO_SOCKET);
     assert_eq!(calls(dir.path()), [format!("pair {ORIGIN}")]);
+}
+
+#[test]
+fn upgrading_a_login_service_waits_for_an_idle_launch() {
+    let dir = Scratch::new("runner-active");
+    paired_by_an_older_app(dir.path(), true);
+    let health = dir.path().join("health");
+    std::fs::write(&health, r#"{"state":"running","runs":1}"#).unwrap();
+    let r = runner(dir.path());
+    assert_eq!(r.status().runs, Some(1));
+    r.resume();
+    assert_eq!(r.home().unwrap()["coreSocket"], SOCKET);
+    let mut expected = vec![format!("pair {ORIGIN}"), "service install".into(), format!("pin-core {ORIGIN} {SOCKET}")];
+    assert_eq!(calls(dir.path()), expected);
+    runner(dir.path()).resume();
+    assert_eq!(calls(dir.path()), expected);
+
+    std::fs::write(health, r#"{"state":"idle"}"#).unwrap();
+    runner(dir.path()).resume();
+    expected.push("service install".into());
+    assert_eq!(calls(dir.path()), expected);
+    runner(dir.path()).resume();
+    assert_eq!(calls(dir.path()), expected);
+}
+
+#[test]
+fn an_active_service_keeps_its_status_file_until_a_port_move_can_finish() {
+    let dir = Scratch::new("runner-active-move");
+    paired_by_an_older_app(dir.path(), true);
+    let health = dir.path().join("health");
+    std::fs::write(&health, r#"{"state":"running","runs":1}"#).unwrap();
+    runner_at(dir.path(), MOVED).resume();
+    assert_eq!(calls(dir.path()), [format!("pair {ORIGIN}"), "service install".into()]);
+
+    std::fs::write(health, r#"{"state":"idle"}"#).unwrap();
+    runner_at(dir.path(), MOVED).resume();
+    assert_eq!(
+        calls(dir.path())[2..],
+        [format!("rehome {ORIGIN} {MOVED}"), format!("pin-core {MOVED} {SOCKET}"), "service install".into()]
+    );
 }
 
 #[test]
