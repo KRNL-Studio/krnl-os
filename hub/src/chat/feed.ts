@@ -64,13 +64,13 @@ export function barInside(room: number): number | null {
 
 /**
  * What a box needs to tell that a message it set aside was sent after all (drafts.ts `alreadySent`): the server's time
- * of the newest message loaded, and my messages, by body and time. Messages still on their way are left out: their
+ * of the newest message loaded, and my messages, by send id or by body and time. Messages still on their way are left out: their
  * time is this device's clock, not the server's.
  */
-export function sentIn(messages: { _id: string; authorId: string; body: string; _creationTime: number }[], me: string) {
+export function sentIn(messages: { _id: string; authorId: string; body: string; _creationTime: number; sendId?: string }[], me: string) {
   const landed = messages.filter((m) => !isSending(m._id));
   return {
     newest: Math.max(0, ...landed.map((m) => m._creationTime)),
-    mine: landed.filter((m) => m.authorId === me).map((m) => ({ body: m.body, at: m._creationTime })),
+    mine: landed.filter((m) => m.authorId === me).map((m) => ({ body: m.body, at: m._creationTime, sendId: m.sendId })),
   };
 }

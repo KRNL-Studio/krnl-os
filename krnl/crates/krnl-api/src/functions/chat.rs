@@ -203,6 +203,8 @@ struct SendArgs {
     channel_id: String,
     body: String,
     #[serde(default, deserialize_with = "optional")]
+    send_id: Option<String>,
+    #[serde(default, deserialize_with = "optional")]
     parent_id: Option<String>,
     #[serde(default, deserialize_with = "optional")]
     kind: Option<Kind>,
@@ -597,14 +599,37 @@ pub(crate) fn may_post(ctx: &Ctx, w: &Write, me: &Doc, a: &PostArgs) -> AppResul
 /// reach. Permission is checked here (`may_post`), so every caller gets the same rules.
 // TS: hub/convex/messages.ts:267
 pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppResult<Posted> {
+    post_once(ctx, w, me, a, None)
+}
+
+fn post_once(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs, send_id: Option<&str>) -> AppResult<Posted> {
     let Checked { channel, root } = may_post(ctx, w, me, &a)?;
     let channel = &channel;
     let body = js_trim(&a.body);
     let channel_id = str_of(channel, "_id");
 
     let found = mentions_in(ctx, w, me, channel, body)?;
-    let now = now_ms() as i64;
     let me_id = str_of(me, "_id");
+    // A draft can outlive the RPC receipt. Check access first, then look up the send in the same
+    // transaction as the insert, before claiming files, counting replies or notifying anyone.
+    if let Some(key) = send_id {
+        if !crate::rpc::op_id_ok(key) {
+            return Err(AppError::app("bad_request", "Invalid message send id"));
+        }
+        let scope = [
+            ("sendId", json!(key)),
+            ("authorId", json!(me_id)),
+            ("channelId", json!(channel_id)),
+            ("parentId", root.as_ref().map_or(Value::Null, |r| r["_id"].clone())),
+        ];
+        if let Some(prior) = w.first(Table::Messages, &scope)? {
+            return Ok(Posted {
+                id: str_of(&prior, "_id").to_owned(),
+                reach: Reach { not_told: found.not_told, nobody_told: truthy(prior.get("noOneAsked")) },
+            });
+        }
+    }
+    let now = now_ms() as i64;
     let kind = a.kind.unwrap_or(Kind::Note);
     let mut doc = fields(json!({
         "workspaceId": me["workspaceId"],
@@ -616,6 +641,9 @@ pub(crate) fn post_message(ctx: &Ctx, w: &Write, me: &Doc, a: PostArgs) -> AppRe
     }));
     if let Some(root) = &root {
         doc.insert("parentId".into(), root["_id"].clone());
+    }
+    if let Some(key) = send_id {
+        doc.insert("sendId".into(), json!(key));
     }
     if a.needs_reply == Some(true) {
         doc.insert("needsReply".into(), json!(true));
@@ -711,13 +739,14 @@ fn send_as(ctx: &Ctx, w: &Write, a: SendArgs) -> AppResult<Posted> {
     let channel =
         w.get(Table::Channels, &a.channel_id)?.ok_or_else(|| AppError::app("not_found", "No such channel"))?;
     let me = require_member(ctx, w, str_of(&channel, "workspaceId"))?;
-    let SendArgs { channel_id, body, parent_id, kind, needs_reply, files } = a;
+    let SendArgs { channel_id, body, send_id, parent_id, kind, needs_reply, files } = a;
     let kind = match kind {
         Some(Kind::System) => Some(Kind::Note),
         k => k,
     };
     let files = files.unwrap_or_default();
-    post_message(ctx, w, &me, PostArgs { channel_id, body, parent_id, kind, needs_reply, files, ..PostArgs::default() })
+    let post = PostArgs { channel_id, body, parent_id, kind, needs_reply, files, ..PostArgs::default() };
+    post_once(ctx, w, &me, post, send_id.as_deref())
 }
 
 /// Send a message: its id. The app uses `deliver`; the seed script and tests use this.

@@ -13,7 +13,7 @@ import { errorText } from '@/lib/errors';
 import { isFormCandidate } from '@/lib/members';
 import { useNoRun, useRunAvailability } from '@/agents/useRunAvailability';
 import { encodeMentions, mentionedIds, shiftMentions, type Mention } from './mentionText';
-import { alreadySent, canFollowSends, failedChatDraft, holdSend, landedChatDraft, newSendId, parseChatDraft, readChatDraft, sendOver, settled, writeChatDraft, type Aside, type ChatDraft, type Mine, type Unsent } from './drafts';
+import { alreadySent, canFollowSends, failedChatDraft, holdSend, landedChatDraft, parseChatDraft, readChatDraft, sendIdFor, sendOver, settled, writeChatDraft, type Aside, type ChatDraft, type Mine, type Unsent } from './drafts';
 import { NO_ONE_MENTIONED } from './feed';
 import { agentDevice, agentOwnName, matchMentions, type Candidate } from './mentionPicker';
 import { agentsToConfirm, skipAgents, skippedAgents } from './confirmAgents';
@@ -28,11 +28,11 @@ import type { FileArg } from '@/attachments/files';
 export type ComposerHandle = { focus: () => void; setText: (s: string) => void };
 
 /** What a chat box holds: its text, and the messages set aside (shown) or another tab is sending (not shown). */
-type Box = { text: string; question: boolean; mentions: Mention[]; unsent: Aside[]; away: Aside[] };
+type Box = Unsent & { retryId?: string; unsent: Aside[]; away: Aside[] };
 
 /** The draft a box would keep, as text: what it shows, what it is sending, and what other tabs are sending. */
 const asKept = (b: Box, flying: Aside[]) =>
-  JSON.stringify({ text: b.text, question: b.question, mentions: b.mentions, unsent: [...b.unsent, ...flying, ...b.away] });
+  JSON.stringify({ text: b.text, question: b.question, mentions: b.mentions, retryId: b.retryId, unsent: [...b.unsent, ...flying, ...b.away] });
 
 /** Everyone who can be @mentioned or assigned in this workspace: not a database form's identity. */
 export function useMentionables(): Candidate[] {
@@ -45,7 +45,7 @@ export const Composer = forwardRef<
   ComposerHandle,
   {
     placeholder: string;
-    onSend: (body: string, opts: { needsReply: boolean; files: FileArg[] }) => Promise<unknown>;
+    onSend: (body: string, opts: { needsReply: boolean; files: FileArg[]; sendId?: string }) => Promise<unknown>;
     disabled?: boolean;
     /** Whether this person may post is not known yet: the box waits, without saying they cannot. */
     pending?: boolean;
@@ -83,6 +83,10 @@ export const Composer = forwardRef<
   const [kept] = useState(() => (draft ? readChatDraft(draft) : null));
   const [text, setText] = useState(initial?.text ?? kept?.text ?? '');
   const [question, setQuestion] = useState(kept?.question ?? false);
+  // Retrying the same message keeps its id. Changing the text, question or uploads starts a new send.
+  const fileKey = uploads.ready.map((f) => f.storageId).join(' ');
+  const [retry, setRetry] = useState(() => kept?.retryId ? { id: kept.retryId, files: '' } : undefined);
+  const retryId = retry?.files === fileKey ? retry.id : undefined;
   const [query, setQuery] = useState<{ start: number; q: string } | null>(null);
   const [active, setActive] = useState(0);
   // Whether this browser can tell a message still sending from one whose tab went (Web Locks, drafts.ts).
@@ -118,11 +122,11 @@ export const Composer = forwardRef<
   const flying = useRef<Aside[]>([]);
   // Sends from this box that have landed, so a late word from another tab does not bring one back.
   const landed = useRef(new Set<string>());
-  const box: Box = { text, question, mentions: mentionList, unsent, away };
+  const box: Box = { text, question, mentions: mentionList, retryId, unsent, away };
   // The box as last rendered, for the storage event and for a send that ends.
   const current = useRef(box);
   useEffect(() => {
-    current.current = { text, question, mentions: mentionList, unsent, away };
+    current.current = box;
   });
   // The draft this box last read or wrote, as text. Opening the box writes nothing: only a change does, so opening a
   // channel does not restart the draft's 30 days.
@@ -131,7 +135,7 @@ export const Composer = forwardRef<
   // Keep the box on this device as it changes. A send that fails puts the text back (or aside), and so back into it.
   useEffect(() => {
     if (!draft) return;
-    const next = asKept({ text, question, mentions: mentionList, unsent, away }, flying.current);
+    const next = asKept(box, flying.current);
     if (next === keptAs.current) return;
     keptAs.current = next;
     writeChatDraft(draft, JSON.parse(next) as Omit<ChatDraft, 'savedAt'>);
@@ -151,11 +155,13 @@ export const Composer = forwardRef<
         text: d?.text ?? '',
         question: d?.question ?? false,
         mentions: d?.mentions ?? [],
+        retryId: d?.retryId,
         unsent: theirs.filter((u) => !u.sending),
         away: theirs.filter((u) => u.sending),
       };
       keptAs.current = asKept(next, flying.current);
       setText(next.text);
+      setRetry(next.retryId ? { id: next.retryId, files: '' } : undefined);
       setQuestion(next.question);
       mentions.current = next.mentions;
       setMentionList(next.mentions);
@@ -209,6 +215,7 @@ export const Composer = forwardRef<
   useImperativeHandle(ref, () => ({
     focus: () => area.current?.focus(),
     setText: (s: string) => {
+      setRetry(undefined);
       remember([]);
       setText(s);
     },
@@ -220,6 +227,7 @@ export const Composer = forwardRef<
 
   const onChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
+    setRetry(undefined);
     remember(shiftMentions(mentions.current, text, value));
     setText(value);
     const caret = e.target.selectionStart;
@@ -233,6 +241,7 @@ export const Composer = forwardRef<
 
   const pick = (c: Candidate) => {
     if (!query) return;
+    setRetry(undefined);
     const caret = area.current?.selectionStart ?? text.length;
     const next = text.slice(0, query.start) + '@' + c.name + ' ' + text.slice(caret);
     const start = query.start;
@@ -286,28 +295,28 @@ export const Composer = forwardRef<
     }
     // Clear at once so the next message can be typed; put it back if sending fails. Files stay in the box
     // until the message carrying them has landed.
-    const sent: Aside = { id: newSendId(), text, question, mentions: mentions.current, ...(feed ? { after: feed.newest } : {}), sending: true };
+    const sent: Aside = { id: sendIdFor(retryId), text, question, mentions: mentions.current, ...(feed ? { after: feed.newest } : {}), sending: true };
     if (body) flying.current = [...flying.current, sent];
     // Held while the send runs, so another box can tell it is still on its way.
     let over = () => {};
     if (draft && body) holdSend(sent.id, new Promise<void>((resolve) => (over = resolve)));
     setText('');
+    setRetry(undefined);
     setQuestion(false);
     remember([]);
     if (area.current) area.current.style.height = 'auto';
     if (files.length) setSendingFiles(true);
     try {
-      await onSend(body, { needsReply: sent.question, files });
+      await onSend(body, { needsReply: sent.question, files, sendId: sent.id });
       if (files.length) uploads.clear();
       if (body) landed.current.add(sent.id);
       settle(sent, () => draft && landedChatDraft(draft, sent.id));
     } catch {
-      if (!body) return;
       // Marked as not on its way in the kept draft too: a box that has closed cannot take it back, and another tab
       // then shows it as not sent.
       settle(sent, () => draft && failedChatDraft(draft, sent.id));
-      if (!latest.current.trim()) restore(sent);
-      else setUnsent((list) => [...list, settled(sent)]);
+      if (!latest.current.trim()) restore(sent, fileKey);
+      else if (body) setUnsent((list) => [...list, settled(sent)]);
     } finally {
       if (files.length) setSendingFiles(false);
       over();
@@ -325,7 +334,8 @@ export const Composer = forwardRef<
   };
 
   /** Put a failed send back in the box. */
-  const restore = (s: Unsent) => {
+  const restore = (s: Aside, files = '') => {
+    setRetry({ id: s.id, files });
     setText(s.text);
     setQuestion(s.question);
     remember(s.mentions);
@@ -529,7 +539,10 @@ export const Composer = forwardRef<
                 className={cn('touch-face', question ? 'bg-fill-selected text-foreground' : 'text-faint-foreground')}
                 aria-pressed={question}
                 aria-label={question ? undefined : 'Ask'}
-                onClick={() => setQuestion((q) => !q)}
+                onClick={() => {
+                  setRetry(undefined);
+                  setQuestion((q) => !q);
+                }}
                 disabled={disabled}
               >
                 <CircleHelp />

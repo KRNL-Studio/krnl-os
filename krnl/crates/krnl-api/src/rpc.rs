@@ -133,7 +133,7 @@ fn failed(app: &App, report: bool, path: &str, e: &AppError) -> Done {
 }
 
 /// An `opId` as the handler takes it: `/^[A-Za-z0-9_-]{16,64}$/`.
-fn op_id_ok(op: &str) -> bool {
+pub(crate) fn op_id_ok(op: &str) -> bool {
     (16..=64).contains(&op.len()) && op.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 

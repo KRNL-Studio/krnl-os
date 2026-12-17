@@ -164,7 +164,7 @@ describe('the chat box keeps its draft', () => {
     await open(design, onSend);
     await type('Booked the hall');
     await enter();
-    expect(onSend).toHaveBeenCalledWith('Booked the hall', { needsReply: false, files: [] });
+    expect(onSend).toHaveBeenCalledWith('Booked the hall', { needsReply: false, files: [], sendId: expect.any(String) });
     expect(localStorage.getItem(design)).toBeNull();
     await reload(design);
     expect(area().value).toBe('');
@@ -192,6 +192,35 @@ describe('the chat box keeps its draft', () => {
     await reload(design);
     expect(area().value).toBe('Second, still typing');
     expect(host.textContent).toContain('Not sent: First message');
+  });
+
+  test('Restore and a reload keep one send id, but changing the message starts a new send', async () => {
+    const ids: (string | undefined)[] = [];
+    let fail!: () => void;
+    const onSend = (_body: string, { sendId }: { sendId?: string }) => {
+      ids.push(sendId);
+      return new Promise<void>((_, reject) => (fail = () => reject(new Error('Lost answer'))));
+    };
+    const show = () => act(async () => root.render(createElement(Composer, { placeholder: 'Message #design', draft: design, onSend })));
+    await show();
+    await type('Booked the hall');
+    await enter();
+    await type('Something else');
+    await act(async () => fail());
+    await type('');
+    const restore = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Restore')!;
+    await act(async () => restore.click());
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await show();
+    await enter();
+    await act(async () => fail());
+    await type('Booked a different hall');
+    await enter();
+    await act(async () => fail());
+    expect(ids[0]).toEqual(expect.any(String));
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[0]);
   });
 
   test('a message on its way is kept until it lands, even when its box closes first', async () => {
@@ -322,7 +351,7 @@ describe('two tabs on one channel', () => {
     for (const t of tabs.splice(0)) await t.close();
   });
 
-  async function openTab(onSend: (body: string) => Promise<unknown> = async () => {}, feed?: { newest: number; mine: { body: string; at: number }[] }) {
+  async function openTab(onSend: (body: string) => Promise<unknown> = async () => {}, feed?: { newest: number; mine: { body: string; at: number; sendId?: string }[] }) {
     const host = document.body.appendChild(document.createElement('div'));
     let root = createRoot(host);
     const props = { placeholder: 'Message #design', draft: design, onSend, feed };
@@ -451,6 +480,18 @@ describe('two tabs on one channel', () => {
     await tab.feed({ newest: 1200, mine: [{ body: 'Booked the hall', at: 1200 }, { body: 'Booked the hall', at: 900 }] });
     expect(tab.notSent()).toEqual([]);
     expect(localStorage.getItem(design)).toBeNull();
+  });
+
+  test('another send with the same words leaves the draft alone, but its own id settles it even after an edit', async () => {
+    const tab = await openTab(held().onSend, { newest: 1000, mine: [] });
+    await tab.type('Booked the hall');
+    await tab.enter();
+    const sendId = readChatDraft(design)!.unsent[0].id;
+    await tab.unmount();
+    await tab.reopen({ newest: 1200, mine: [{ body: 'Booked the hall', at: 1200, sendId: 'another-send' }] });
+    expect(tab.notSent()).toHaveLength(1);
+    await tab.feed({ newest: 1200, mine: [{ body: 'Booked the main hall', at: 1200, sendId }] });
+    expect(tab.notSent()).toEqual([]);
   });
 
   test('with Web Locks, a message another tab is sending shows as still sending, and as not sent once that tab goes', async () => {

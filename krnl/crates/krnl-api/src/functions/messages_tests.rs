@@ -68,6 +68,36 @@ fn grant(w: &World, member: &str, project: &str) -> Option<Doc> {
         .unwrap()
 }
 
+#[test]
+fn retrying_a_delivery_after_a_lost_answer_posts_and_notifies_once() {
+    let (w, _, _) = messages_world("chat-retry");
+    let (priya, _) = w.join("priya");
+    let root = w.ok(&priya, "messages:send", json!({ "channelId": w.general, "body": "Ready?" }));
+    let mut args = json!({
+        "channelId": w.general, "parentId": root, "body": "Yes", "sendId": "one-delivery-12345678"
+    });
+    // Each call is a fresh mutation, even after the transport receipt has expired.
+    let first = w.ok(&w.owner, "messages:deliver", args.clone());
+    assert_eq!(w.ok(&w.owner, "messages:deliver", args.clone()), first);
+    let thread = w.ok(&priya, "messages:thread", json!({ "rootId": root }));
+    assert_eq!(thread["root"]["message"]["replyCount"], 1);
+    assert_eq!(thread["replies"][0]["message"]["sendId"], args["sendId"]);
+    assert_eq!(kinds(&inbox(&w, &priya)), ["reply"]);
+
+    // A channel post is separate from a reply. Replaying it must not undo a later edit.
+    let post = json!({ "channelId": w.general, "body": "Yes", "sendId": args["sendId"] });
+    let sent = w.ok(&w.owner, "messages:deliver", post.clone());
+    assert_ne!(sent["id"], first["id"]);
+    w.ok(&w.owner, "messages:edit", json!({ "id": sent["id"], "body": "Ready now" }));
+    assert_eq!(w.ok(&w.owner, "messages:deliver", post), sent);
+    assert_eq!(body(&w, &sent["id"]), "Ready now");
+
+    // The same words in a new send, or another person's send, still post.
+    assert_ne!(w.ok(&priya, "messages:deliver", args.clone())["id"], first["id"]);
+    args["sendId"] = json!("two-delivery-12345678");
+    assert_ne!(w.ok(&w.owner, "messages:deliver", args)["id"], first["id"]);
+}
+
 // TS: messages.test.ts:24
 #[test]
 fn mentions_land_in_the_inbox_replies_reach_everyone_in_the_thread() {

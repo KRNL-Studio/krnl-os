@@ -392,7 +392,7 @@ export class ConvexReactClient {
 
   /* ------------------------------------------------------------ transport */
 
-  private call(kind: Kind, name: string, args: any, keepalive = false): Promise<Result> {
+  private call(kind: Kind, name: string, args: any, keepalive = false, operationId?: string): Promise<Result> {
     if (this.closed) return Promise.resolve(unsent());
     // Over the limit: held back here, as the server would refuse it. Nothing ran, so a write is safe to make again.
     if (this.limitedUntil) return Promise.resolve(heldBack());
@@ -407,7 +407,7 @@ export class ConvexReactClient {
     }
     if (kind === 'action') return this.post([{ kind, name, args }], false).then(([r]) => r);
     // One id for every attempt at this write: a resend after a lost response returns the first result.
-    const opId = crypto.randomUUID();
+    const opId = operationId ?? crypto.randomUUID();
     const send = () => this.post([{ kind, name, args, opId, ...(keepalive ? { keepalive } : {}) }], false).then(([r]) => r);
     // Mutations go out one request at a time, in the order they were made. The server runs the calls
     // of one request concurrently, so a retried earlier write could otherwise commit after a later one.
@@ -1110,6 +1110,8 @@ export class ConvexReactClient {
       optimisticUpdate?: (store: LocalStore, args: any) => void | ((value: any) => void);
       /** The request outlives the page, for a write made as the page closes. */
       keepalive?: boolean;
+      /** A write that can be retried from a saved draft keeps its original id. */
+      opId?: string;
     },
   ): Promise<any> {
     const name = nameOf(ref);
@@ -1133,7 +1135,7 @@ export class ConvexReactClient {
         if (e) this.emit(e);
       }
     };
-    const r = await this.call('mutation', name, args ?? {}, opts?.keepalive);
+    const r = await this.call('mutation', name, args ?? {}, opts?.keepalive, opts?.opId);
     if (r.status === 'error') {
       drop();
       throw toError(r);

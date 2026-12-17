@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useConvex, useMutation, usePaginatedQuery, useQuery } from 'convex/react';
+import { useConvex, useMutation, usePaginatedQuery, useQuery, type OptimisticLocalStore } from 'convex/react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { format, isSameDay, isToday, isYesterday } from 'date-fns';
 import { ArrowLeft, CheckCircle2, CircleDot, CircleHelp, ListChecks, MessageSquareReply, MessagesSquare, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
@@ -54,10 +54,10 @@ const filesIn = (a: object): FileArg[] => (a as { files?: FileArg[] }).files ?? 
 function useSend(onFailed?: (standIn: string) => void) {
   const w = useWorkspace();
   const { user } = useAuth();
-  const deliver = useMutation(api.messages.deliver);
-  return (args: FunctionArgs<typeof api.messages.deliver>) => {
+  const client = useConvex();
+  return (a: FunctionArgs<typeof api.messages.deliver>): Promise<FunctionReturnType<typeof api.messages.deliver>> => {
     const sending = startSending();
-    const send = deliver.withOptimisticUpdate((store, a) => {
+    const optimisticUpdate = (store: OptimisticLocalStore) => {
       const now = Date.now();
       const temp: Item = {
         message: {
@@ -93,8 +93,8 @@ function useSend(onFailed?: (standIn: string) => void) {
       }
       // Told before the copy goes, so the server's copy takes the copy's row.
       return (r: { id: Id<'messages'> }) => sending.landed(r.id);
-    });
-    return send(args).catch((e: unknown) => {
+    };
+    return client.mutation(api.messages.deliver, a, { opId: a.sendId, optimisticUpdate }).catch((e: unknown) => {
       sending.failed(e);
       onFailed?.(sending.id);
       throw e;
@@ -394,9 +394,9 @@ export function ChatView({
             attach={{ channelId }}
             draft={chatDraftKey(client.homeId, w.me._id, channelId)}
             feed={sent}
-            onSend={async (body, { needsReply, files }) => {
+            onSend={async (body, { needsReply, files, sendId }) => {
               try {
-                const sent = await send(withFiles({ channelId, body, needsReply }, files));
+                const sent = await send(withFiles({ channelId, body, needsReply, sendId }, files));
                 report(sent.id, sent, body);
               } catch (e) {
                 toast.error(errorText(e));
@@ -638,9 +638,9 @@ function Thread({ rootId, canPost, projectId, channelId }: { rootId: Id<'message
                 attach={{ channelId: t.root.message.channelId }}
                 draft={chatDraftKey(client.homeId, w.me._id, t.root.message.channelId, rootId)}
                 feed={sent}
-                onSend={async (body, { files }) => {
+                onSend={async (body, { files, sendId }) => {
                   try {
-                    const sent = await send(withFiles({ channelId: t.root.message.channelId, body, parentId: rootId }, files));
+                    const sent = await send(withFiles({ channelId: t.root.message.channelId, body, parentId: rootId, sendId }, files));
                     report(sent.id, sent, body);
                   } catch (e) {
                     toast.error(errorText(e));
