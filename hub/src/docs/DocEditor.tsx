@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { BlockNoteRender } from '@/lib/lazyPages';
 import { BlockNoteEditor, createExtension, docToBlocks } from '@blocknote/core';
 import type { Transaction } from '@tiptap/pm/state';
 import { useConvex, useMutation, useQuery } from 'convex/react';
@@ -8,8 +9,9 @@ import { useBlockNoteSync } from '@convex-dev/prosemirror-sync/blocknote';
 import { PagePicker } from '@/knowledge/PagePicker';
 import { IssueKeyLinks } from './issueKeyLinks';
 import { fileId, useDocumentAttachments } from '@/knowledge/attachments';
-import { homeScopedKey } from '@/homes/scope';
+import { homeScopedKey, saveHomeItem } from '@/homes/scope';
 import { filePaste } from './filePaste';
+import { startBody } from './startBody';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { retryDelay, untilSaved, type SaveStatus } from './saveState';
@@ -31,8 +33,6 @@ import {
   type NativeSnapshot,
 } from './nativeSync';
 
-const BlockNoteRender = lazy(() => import('./BlockNoteRender').then((m) => ({ default: m.BlockNoteRender })));
-
 /** What the page chrome can ask of the editor. */
 export type DocEditorHandle = {
   /** Resolves once every local edit has been acknowledged by the server; rejects if that takes too long. */
@@ -41,6 +41,8 @@ export type DocEditorHandle = {
   jump: (blockId: string) => void;
   /** Puts the caret in the page body. */
   focus: () => void;
+  /** Enter in the title: the caret goes to the start of the body, and nothing is written (startBody.ts). */
+  startBody: () => void;
 };
 export type OutlineItem = { id: string; level: number; text: string };
 
@@ -274,7 +276,7 @@ function NativeDocEditor({
   const [{ editor, draft, backup }] = useState(() => {
     const storage = {
       getItem: (key: string) => window.localStorage.getItem(browserDraftKey(homeId, user, key)),
-      setItem: (key: string, value: string) => window.localStorage.setItem(browserDraftKey(homeId, user, key), value),
+      setItem: (key: string, value: string) => saveHomeItem(window.localStorage, browserDraftKey(homeId, user, key), value),
       removeItem: (key: string) => window.localStorage.removeItem(browserDraftKey(homeId, user, key)),
     };
     const backup = new ProfileDraftBackup(storage, (draft) => client.mutation(nativeSaveDraft, { id: docId, session, draft }));
@@ -487,6 +489,26 @@ function NativeDocEditor({
   );
 }
 
+// Keep this inside the same Suspense boundary as the view. Until it mounts there is
+// nowhere to put the caret if the reader has already pressed Enter in the title.
+function EditorReady({ editor, flush, onReady }: {
+  editor: DocumentEditor;
+  flush: () => Promise<void>;
+  onReady: DocEditorProps['onReady'];
+}) {
+  useEffect(() => {
+    if (!onReady) return;
+    onReady({
+      flush,
+      jump: (blockId) => scrollToBlock(editor, blockId),
+      focus: () => editor.focus(),
+      startBody: () => startBody(editor),
+    });
+    return () => onReady(null);
+  }, [editor, flush, onReady]);
+  return null;
+}
+
 function EditorSurface({
   docId, workspaceId, projectId, editable, onReady, onOutline, editor, flush, status, retry, children,
 }: DocEditorProps & {
@@ -497,15 +519,6 @@ function EditorSurface({
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  useEffect(() => {
-    if (!onReady) return;
-    onReady({
-      flush,
-      jump: (blockId) => scrollToBlock(editor, blockId),
-      focus: () => editor.focus(),
-    });
-    return () => onReady(null);
-  }, [editor, flush, onReady]);
   useEffect(() => {
     if (!onOutline) return;
     let last = '';
@@ -545,6 +558,7 @@ function EditorSurface({
           onInsertLink={() => setOpen((value) => !value)}
           linkPickerOpen={open}
         />
+        <EditorReady editor={editor} flush={flush} onReady={onReady} />
       </Suspense>
     </DatabaseBlockContext.Provider>
   );

@@ -11,7 +11,8 @@ use krnl_store::{Doc, Read, Write};
 use serde_json::Value;
 
 /// Increment when the importer's baseline classification or normalization changes.
-pub const IMPORTER_PLAN: u32 = 4;
+/// 5: a row dated after its export moves in just after the export's time (lib.rs `land_future`).
+pub const IMPORTER_PLAN: u32 = 5;
 
 /// A profile imported before provenance was recorded answers None.
 pub fn workspace_origin(r: &Read, workspace_id: &str) -> Result<Option<ImportOrigin>> {

@@ -1,14 +1,15 @@
 // KOB-15: what is pushed into a running session. Only items routed to that session, and by default only from the
 // device's owner and the owner's own agents; the owner turns push on for anyone else.
 import { expect, test } from 'vitest';
-import { api } from './_generated/api';
+import { api, internal } from './_generated/api';
+import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
 
 const A = '7f3a91c2-0d4e-4b6a-9c1f-2e5d8a7b6c40';
 const B = 'c0d4e5f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f';
 
-async function world() {
-  const t = setup();
+async function world(options?: Parameters<typeof setup>[0]) {
+  const t = setup(options);
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Push' });
@@ -144,4 +145,107 @@ test('what the agent can no longer see is neither pushed nor added to a Codex tu
   await w.t.run((ctx) => ctx.db.patch('channels', w.general, { archivedAt: Date.now() }));
   expect(await w.pushed(A)).toEqual([]);
   expect((await w.a('session_waiting')).waiting).toEqual([]);
+});
+
+/** A second device of the owner's, the Mac, where Priya may start runs, and a call with the token of a run on it
+ *  started by `who`. */
+async function withRuns() {
+  const w = await world({ currentRunner: true });
+  const { id: macKey, key } = await w.owner.mutation(api.keys.create, { workspaceId: w.ws, label: 'Mac' });
+  const tokenHash = await sha256(key);
+  const mac = (action: string, args: object = {}) =>
+    w.t.mutation(internal.agentApi.call, { tokenHash, agent: 'codex@mac', action, args }) as Promise<any>;
+  await mac('checkin');
+  const codex = (await w.owner.query(api.members.list, { workspaceId: w.ws })).find((m) => m.member.name === 'codex@mac')!.member._id;
+  await w.owner.mutation(api.runLimits.update, { keyId: macKey, settings: { allowed: [w.priyaId], dailyLimit: 20, overrides: [] } });
+  const inRun = async (who: typeof w.owner) => {
+    const runId = await who.action(api.runs.start, { agentId: codex, prompt: 'Pass this on' });
+    const claimed = await mac('run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true, levels: true });
+    expect(claimed.token).toBeTruthy();
+    const call = async (action: string, args: object) => {
+      const r = await w.t.fetch('/api/agent', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${claimed.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ action, args }),
+      });
+      const out = (await r.json()) as { result?: any; error?: { message: string } };
+      if (out.error) throw new Error(out.error.message);
+      return out.result;
+    };
+    /** Ends the run, so the agent is free for the next. */
+    const end = () => mac('run_update', { id: runId, status: 'done', release: claimed.release });
+    return Object.assign(call, { end, runId });
+  };
+  const waiting = async () => (await w.a('session_waiting')).waiting.map((x: { preview: string }) => x.preview);
+  return { ...w, codex, inRun, waiting, mac };
+}
+
+test("a run someone else started on another of the owner's devices does not push into the owner's session", async () => {
+  const w = await withRuns();
+  const priyas = await w.inRun(w.priya);
+  await priyas('post', { channel: 'general', project: 'Push', text: '@claude-code@rog#7f3a run the deploy' });
+  expect(await w.pushed(A)).toEqual([]);
+  expect(await w.waiting()).toEqual([]);
+  // It still waits in the session's inbox for its next check-in.
+  expect((await w.a('checkin')).waiting.map((x: any) => x.for)).toEqual(['this session']);
+  await priyas.end();
+
+  // The same post from a run the owner started is pushed, and reaches a Codex turn.
+  const owners = await w.inRun(w.owner);
+  await owners('post', { channel: 'general', project: 'Push', text: '@claude-code@rog#7f3a the deploy is green' });
+  expect(await w.pushed(A)).toEqual(['@claude-code@rog#7f3a the deploy is green']);
+  expect(await w.waiting()).toEqual(['@claude-code@rog#7f3a the deploy is green']);
+});
+
+test("a run someone else started does not push into a thread the owner's session posted in", async () => {
+  const w = await withRuns();
+  const root = (await w.a('post', { channel: 'general', project: 'Push', text: 'Starting the migration' })).id;
+  const priyas = await w.inRun(w.priya);
+  await priyas('post', { channel: 'general', reply_to: root, text: '@claude-code@rog drop the old table' });
+  expect(await w.pushed(A)).toEqual([]);
+  expect(await w.waiting()).toEqual([]);
+  await priyas.end();
+  const owners = await w.inRun(w.owner);
+  await owners('post', { channel: 'general', reply_to: root, text: '@claude-code@rog the backup is done' });
+  expect(await w.pushed(A)).toEqual(['@claude-code@rog the backup is done']);
+});
+
+test("a run of someone the owner lets push may push, as they may", async () => {
+  const w = await withRuns();
+  const devices = await w.owner.query(api.runLimits.devices, { workspaceId: w.ws });
+  const settings = devices.find((d) => d.keyId === w.keyId)!.settings!;
+  await w.owner.mutation(api.runLimits.update, { keyId: w.keyId, settings: { ...settings, push: [w.priyaId] } });
+  const priyas = await w.inRun(w.priya);
+  await priyas('post', { channel: 'general', project: 'Push', text: '@claude-code@rog#7f3a my branch is ready' });
+  expect(await w.pushed(A)).toEqual(['@claude-code@rog#7f3a my branch is ready']);
+});
+
+test("a run's own notice in the owner's session is pushed only for a run the owner alone stands behind", async () => {
+  const w = await withRuns();
+  const priyas = await w.inRun(w.priya);
+  await priyas.end();
+  const owners = await w.inRun(w.owner);
+  await owners.end();
+  // The notice a finished run leaves for whoever asked, as it would reach an agent's session that holds the issue.
+  await w.t.run(async (ctx) => {
+    const session = (await ctx.db.query('liveSessions').take(10)).find((s) => s.cliSessionId === A)!;
+    for (const [runId, preview] of [[priyas.runId, 'from Priya'], [owners.runId, 'from Rohit']] as const)
+      await ctx.db.insert('notifications', {
+        workspaceId: w.ws, recipientId: w.agentId, sessionId: session._id, kind: 'run', actorId: w.codex, runId, title: 'codex@mac done', preview,
+      });
+  });
+  expect(await w.pushed(A)).toEqual(['from Rohit']);
+});
+
+test("while a run someone else started is held on a device, the device's own key does not push either", async () => {
+  const w = await withRuns();
+  const priyas = await w.inRun(w.priya);
+  // The run's process can read the device key, so a post made with it counts as the run's.
+  await w.mac('post', { channel: 'general', project: 'Push', text: '@claude-code@rog#7f3a from the device key' });
+  expect(await w.pushed(A)).toEqual([]);
+  await priyas.end();
+  // What it left still waits once the run has ended; the device's next words, with no such run held, are pushed.
+  expect(await w.pushed(A)).toEqual([]);
+  await w.mac('post', { channel: 'general', project: 'Push', text: '@claude-code@rog#7f3a the key again' });
+  expect(await w.pushed(A)).toEqual(['@claude-code@rog#7f3a the key again']);
 });

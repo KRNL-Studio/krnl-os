@@ -218,8 +218,8 @@ const tools = [
   }, ['manifest', 'html_bundle']),
   T('ui_widget_get', 'Read a saved widget: its manifest, html_bundle and version.', { widget: { type: 'string', description: 'Widget ID or slug, from ui_widget_list.' } }, ['widget']),
   T('ui_widget_list', 'List the saved widgets you can see: id, slug, title, version (without their html).', { project: { type: 'string' } }),
-  T('template_install', 'Install a page template in one step: its databases (with their properties), its widgets and its pages, bound to each other, all or nothing. Installing the same template again returns what is there (installed false); a later built-in version over an earlier install upgrades it in place, keeping every id, row and rename (installed true, upgradedFrom). Built in: burn-tracker@v1, burn-tracker@v2, burn-tracker@v3 (burn-tracker is the latest). Or give a bundle of your own: {key, version, name, databases: [{ref, name, properties}], widgets: [{manifest, htmlBundle}], pages: [{slug, title, spec}]}, where specs name databases by ref. Needs edit access to docs where it lands.', {
-    template: { type: 'string', description: 'A built-in template, e.g. burn-tracker@v3.' },
+  T('template_install', 'Install a page template in one step: its databases (with their properties), its widgets and its pages, bound to each other, all or nothing. Installing the same template again returns what is there (installed false); a later built-in version over an earlier install upgrades it in place, keeping every id, row and rename (installed true, upgradedFrom). Use burn-tracker for the latest built-in version. Or give a bundle of your own: {key, version, name, databases: [{ref, name, properties}], widgets: [{manifest, htmlBundle}], pages: [{slug, title, spec}]}, where specs name databases by ref. Needs edit access to docs where it lands.', {
+    template: { type: 'string', description: 'A built-in template, e.g. burn-tracker.' },
     bundle: { type: 'object', description: 'A template of your own, instead of template.' },
     slug: { type: 'string', maxLength: 64, description: 'Install it again under another name: its pages and widgets get slugs starting with this.' },
     project: { type: 'string' }, folder: { type: 'string' },
@@ -293,6 +293,7 @@ const tools = [
     add_labels: { type: 'array', items: { type: 'string' }, description: 'With ids: labels to add, keeping the others.' },
     remove_labels: { type: 'array', items: { type: 'string' }, description: 'With ids: labels to take off.' },
     claim: { type: 'boolean', description: 'Returns the project\'s working rules (rules), which you follow, and suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead.' },
+    revision: { type: 'integer', minimum: 1, description: 'When claiming a queue job, send the revision from work_queue. The KRNL OS core refuses the claim if the job has changed.' },
     take_over: { type: 'boolean', description: 'With claim: take the issue from the person assigned to it. Only when they asked you to.' },
     reopen: { type: 'boolean', description: 'With claim: claim a done or canceled issue and move it back to In progress. Without it, claiming one is refused.' },
     status,

@@ -7,7 +7,9 @@ import {
   IntelligentUiPage,
   checkUiPageSpec,
   repairBinding,
+  setWidgetValue,
   type BindingRepair,
+  type ValueSet,
   type UiDataSource,
   type UiWidgetDefinitionV1,
 } from '@/components/intelligent-ui';
@@ -69,8 +71,9 @@ export function LiveSpec({
 }
 
 /**
- * An App Page's content, live: on its own route, or inside a doc. Its buttons and the "Repair binding" card work
- * for those who can change the page. With `blockId`, only that block, which the page must let be embedded.
+ * An App Page's content, live: on its own route, or inside a doc. Its buttons, the "Repair binding" card and "Set"
+ * for a widget's unset value work for those who can change the page. With `blockId`, only that block, which the
+ * page must let be embedded.
  */
 export function AppPageBody({ page, blockId }: { page: AppPage; blockId?: string }) {
   const update = useMutation(updateAppPage);
@@ -94,10 +97,27 @@ export function AppPageBody({ page, blockId }: { page: AppPage; blockId?: string
     },
     [checked, update, page._id, version],
   );
+  // A failed save throws on, so the field stays open with the number in it.
+  const setValue = useCallback(
+    (set: ValueSet) => {
+      if (!checked.ok) return;
+      const spec = setWidgetValue(checked.value, set);
+      if (!spec) return void toast.error('That value cannot go there.');
+      return update({ pageId: page._id, expectedVersion: version, spec }).then(
+        () => toast.success(set.value === null ? 'Value cleared' : 'Value set'),
+        (e) => {
+          toast.error(errorText(e));
+          throw e;
+        },
+      );
+    },
+    [checked, update, page._id, version],
+  );
   const host = {
     widgets,
     onExecuteAction: page.canEdit ? execute : undefined,
     onRepairBinding: page.canEdit ? repair : undefined,
+    onSetValue: page.canEdit ? setValue : undefined,
   };
   return (
     <LiveSpec workspaceId={page.workspaceId} spec={page.spec}>

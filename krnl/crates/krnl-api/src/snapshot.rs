@@ -63,7 +63,7 @@ use anyhow::{bail, ensure, Context, Result};
 use krnl_core::sync_types::{Change, Field, Operation};
 use krnl_core::Table;
 use krnl_store::rusqlite::{params, Connection, OpenFlags, OptionalExtension, Statement};
-use krnl_store::{open_sqlite, sign_in, DbLock, Store};
+use krnl_store::{open_sqlite, sign_in, DbLock, LockedFile, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -440,8 +440,8 @@ pub(crate) fn lock_copy_source(db: &Path) -> Result<(PathBuf, CopyLock)> {
 }
 
 pub(crate) struct CopyLock {
-    _offline: fs::File,
-    _backfill: Option<fs::File>,
+    _offline: LockedFile,
+    _backfill: Option<LockedFile>,
 }
 
 /// A copy excludes offline maintenance immediately and can wait for a backfill transaction.
@@ -461,7 +461,7 @@ pub(crate) fn copy_lock(db: &Path, exclusive: bool) -> Result<CopyLock> {
             }
         });
         file.lock_shared().with_context(|| format!("waiting for the backfill at {}", db.display()))?;
-        Some(file)
+        Some(LockedFile::new(file))
     };
     Ok(CopyLock { _offline: offline, _backfill: backfill })
 }
@@ -484,14 +484,14 @@ fn backfill_lock_file(db: &Path) -> Result<fs::File> {
 }
 
 /// The live writer holds the workspace lock. Its chunks defer to copies at this second lock.
-pub(crate) fn try_backfill_lock(db: &Path) -> Result<Option<fs::File>> {
+pub(crate) fn try_backfill_lock(db: &Path) -> Result<Option<LockedFile>> {
     try_lock(backfill_lock_file(db)?, true, &sibling(db, ".krnl-backfill-lock"))
 }
 
-fn try_lock(file: fs::File, exclusive: bool, path: &Path) -> Result<Option<fs::File>> {
+fn try_lock(file: fs::File, exclusive: bool, path: &Path) -> Result<Option<LockedFile>> {
     let locked = if exclusive { file.try_lock() } else { file.try_lock_shared() };
     match locked {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(LockedFile::new(file))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(err)) => Err(err).with_context(|| format!("locking {}", path.display())),
     }

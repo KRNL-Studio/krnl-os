@@ -13,7 +13,7 @@ type OptionSelectProps = {
   className?: string;
   id?: string;
   disabled?: boolean;
-} & Pick<AriaAttributes, 'aria-label'>;
+} & Pick<AriaAttributes, 'aria-label' | 'aria-describedby'>;
 
 /**
  * One choice from a short list, on the system Select: the same menu, keyboard and phone sheet as every other

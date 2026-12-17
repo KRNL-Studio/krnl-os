@@ -18,18 +18,20 @@ export type NotFoundProps = {
   /** The crumbs before "Not found". */
   parent?: Crumb[];
   back: { label: string; href: string };
+  /** In place of the kind's line, for a page that exists but not here: a settings tab this workspace lacks. */
+  line?: string;
 };
 
 export function notFoundLine(kind: 'route' | 'record', noun = 'page'): string {
   return kind === 'route' ? 'This page does not exist' : `This ${noun} does not exist or was deleted`;
 }
 
-export function NotFound({ kind = 'route', noun, parent = [], back }: NotFoundProps) {
+export function NotFound({ kind = 'route', noun, parent = [], back, line }: NotFoundProps) {
   return (
     <>
       <PageHeader trail={[...parent, { label: 'Not found' }]} />
       <div data-slot="not-found" className="relative flex-1">
-        <Empty line={notFoundLine(kind, noun)} action={{ label: back.label, href: back.href }} />
+        <Empty line={line ?? notFoundLine(kind, noun)} action={{ label: back.label, href: back.href }} />
       </div>
     </>
   );

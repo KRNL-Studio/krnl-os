@@ -13,7 +13,7 @@ import { Label } from '@/components/ui/label';
 import { OptionSelect } from '@/components/OptionSelect';
 import { cn } from '@/lib/utils';
 import { cloudHomeOf, openable } from './cloud';
-import { CloudSignIn, useCloudAnswers } from './CloudSignIn';
+import { CloudSignIn, useCloudAnswers, useCloudCommands } from './CloudSignIn';
 import type { HomeEnv } from './connection';
 import { normalizeEndpoint } from './endpoint';
 import { deviceName, parseInvite } from './invite';
@@ -33,18 +33,17 @@ type Props = {
   onOpenChange: (open: boolean) => void;
   registry: HomeRegistry;
   env: HomeEnv;
-  /** The host the form starts on: a VPS unless the caller asks for KRNL Cloud. */
+  /** The host the form starts on: a VPS unless the caller asks for KRNL Cloud (the person chose it already). */
   host?: AddHost;
-  /** Offer the KRNL Cloud sign-in above the form (when KRNL Cloud answers). False where the page offers it already. */
-  cloud?: boolean;
   /** After the home is saved, with it, so the caller can open it. */
   onAdded?: (home: WorkspaceHome) => void;
 };
 
 /**
  * Add Remote Home: a server's core, by address, with an invite or a bearer token, the one sign-in the desktop app
- * has for a server. KRNL Cloud is offered only while its dashboard answers: its workspaces are added by signing in
- * (above the form), which keeps no token on the page, and only then is it a host type to choose.
+ * has for a server. In an app that can sign in to KRNL Cloud, it is the other host to choose. Only once it is chosen
+ * is KRNL Cloud asked anything: whether its dashboard answers. When it does, its workspaces are added by signing in
+ * (above the form), which keeps no token on the page; when it does not, the dialog says so.
  */
 export function AddHomeDialog({ open, onOpenChange, ...rest }: Props) {
   // While a home is being added it cannot be called off: its token or invite is already on its way, and closing
@@ -67,12 +66,17 @@ function AddHomeForm({
   env,
   onAdded,
   host = 'vps',
-  cloud = true,
 }: Omit<Props, 'open'> & { onAdding: (adding: boolean) => void }) {
-  const cloudAnswers = useCloudAnswers(env.bridge) === true;
+  // This device's own answer (its keychain): no request leaves it.
+  const hasCloud = useCloudCommands(env.bridge) === true;
   const [name, setName] = useState('');
   const [chosenHost, setHostType] = useState<NewHome['hostType']>(host);
-  const hostType = cloudAnswers ? chosenHost : 'vps';
+  const hostType = hasCloud ? chosenHost : 'vps';
+  // KRNL Cloud is asked whether it answers only once the person has chosen it.
+  const cloudAnswers = useCloudAnswers(env.bridge, hostType === 'cloud');
+  // KRNL Cloud's workspaces are added by signing in, so its form shows only once its dashboard answers. A home
+  // added by address while it is down would be a server labelled KRNL Cloud.
+  const form = hostType === 'vps' || cloudAnswers === true;
   const [endpoint, setEndpoint] = useState('');
   const [token, setToken] = useState('');
   const [urlError, setUrlError] = useState<string | null>(null);
@@ -152,13 +156,37 @@ function AddHomeForm({
   return (
     <form onSubmit={submit} noValidate>
       <DialogHeader>
-        <DialogTitle>Add remote home</DialogTitle>
+        <DialogTitle>Add a remote home</DialogTitle>
         <DialogDescription>
-          {cloudAnswers ? 'A KRNL OS server on your own VPS or on KRNL Cloud.' : 'A KRNL OS server on your own VPS.'}
+          {hasCloud ? 'A KRNL OS server on your own VPS or on KRNL Cloud.' : 'A KRNL OS server on your own VPS.'}
         </DialogDescription>
       </DialogHeader>
       <div className="my-4 grid gap-4">
-        {cloud && (
+        {hasCloud && (
+          <div className="grid gap-1.5">
+            <Label htmlFor="home-host">Host type</Label>
+            <OptionSelect
+              id="home-host"
+              value={hostType}
+              options={HOSTS}
+              onChange={(v) => {
+                setHostType(v as NewHome['hostType']);
+                forgetProbe();
+              }}
+            />
+          </div>
+        )}
+        {hostType === 'cloud' && cloudAnswers === null && (
+          <p className="text-sm text-muted-foreground" role="status" data-testid="cloud-checking">
+            Checking that KRNL Cloud is open
+          </p>
+        )}
+        {hostType === 'cloud' && cloudAnswers === false && (
+          <p className="text-sm text-muted-foreground" role="status" data-testid="cloud-closed">
+            KRNL Cloud does not answer right now. Try again later, or choose VPS to add your own server.
+          </p>
+        )}
+        {hostType === 'cloud' && cloudAnswers === true && (
           <CloudSignIn
             registry={registry}
             env={env}
@@ -177,100 +205,90 @@ function AddHomeForm({
             }}
           />
         )}
-        <div className="grid gap-1.5">
-          <Label htmlFor="home-name">Name</Label>
-          <Input
-            id="home-name"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="e.g. Work VPS"
-            maxLength={60}
-            autoComplete="off"
-          />
-        </div>
-        {cloudAnswers && (
-          <div className="grid gap-1.5">
-            <Label htmlFor="home-host">Host type</Label>
-            <OptionSelect
-              id="home-host"
-              value={hostType}
-              options={HOSTS}
-              onChange={(v) => {
-                setHostType(v as NewHome['hostType']);
-                forgetProbe();
-              }}
-            />
-          </div>
+        {form && (
+          <>
+            <div className="grid gap-1.5">
+              <Label htmlFor="home-name">Name</Label>
+              <Input
+                id="home-name"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="e.g. Work VPS"
+                maxLength={60}
+                autoComplete="off"
+              />
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="home-url">Server URL</Label>
+              <Input
+                id="home-url"
+                value={endpoint}
+                onChange={(e) => {
+                  // An invite link pasted here: its server goes here, and the link to the invite field.
+                  const pasted = parseInvite(e.target.value);
+                  if (pasted?.origin) {
+                    setEndpoint(pasted.origin);
+                    setToken(e.target.value.trim());
+                  } else setEndpoint(e.target.value);
+                  setUrlError(null);
+                  forgetProbe();
+                }}
+                onBlur={() => endpoint.trim() && checkUrl()}
+                placeholder="https://krnl.example.com"
+                inputMode="url"
+                autoComplete="off"
+                spellCheck={false}
+                aria-invalid={!!urlError}
+                aria-describedby={urlError ? 'home-url-error' : undefined}
+                className="font-mono placeholder:font-sans"
+              />
+              {urlError && (
+                <p id="home-url-error" role="alert" className="text-xs text-danger-fg">
+                  {urlError}
+                </p>
+              )}
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="home-token">Invite or token</Label>
+              <Input
+                id="home-token"
+                type="password"
+                value={token}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setToken(next);
+                  // An invite link names its server: fill the address in if it is empty.
+                  const pasted = parseInvite(next);
+                  if (pasted?.origin && !endpoint.trim()) setEndpoint(pasted.origin);
+                  forgetProbe();
+                }}
+                placeholder="An invite link or code, or a bearer token"
+                autoComplete="off"
+                spellCheck={false}
+                className="font-mono placeholder:font-sans"
+              />
+              <p className="text-xs text-subtle-foreground" data-testid="home-token-hint">
+                {invite
+                  ? 'An invite works once. This device gets a token of its own, kept in your system keychain.'
+                  : 'Kept in your system keychain, never in the app’s storage.'}
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              <Button type="button" variant="secondary" size="sm" onClick={test} disabled={testing || !endpoint.trim()}>
+                {testing ? 'Testing…' : 'Test connection'}
+              </Button>
+              {probe && (
+                <p
+                  role="status"
+                  data-probe={probe.ok ? 'ok' : probe.kind}
+                  className={cn('text-sm', probe.ok ? 'text-success-fg' : 'text-danger-fg')}
+                >
+                  {probe.message}
+                </p>
+              )}
+            </div>
+          </>
         )}
-        <div className="grid gap-1.5">
-          <Label htmlFor="home-url">Server URL</Label>
-          <Input
-            id="home-url"
-            value={endpoint}
-            onChange={(e) => {
-              // An invite link pasted here: its server goes here, and the link to the invite field.
-              const pasted = parseInvite(e.target.value);
-              if (pasted?.origin) {
-                setEndpoint(pasted.origin);
-                setToken(e.target.value.trim());
-              } else setEndpoint(e.target.value);
-              setUrlError(null);
-              forgetProbe();
-            }}
-            onBlur={() => endpoint.trim() && checkUrl()}
-            placeholder="https://krnl.example.com"
-            inputMode="url"
-            autoComplete="off"
-            spellCheck={false}
-            aria-invalid={!!urlError}
-            aria-describedby={urlError ? 'home-url-error' : undefined}
-            className="font-mono placeholder:font-sans"
-          />
-          {urlError && (
-            <p id="home-url-error" role="alert" className="text-xs text-danger-fg">
-              {urlError}
-            </p>
-          )}
-        </div>
-        <div className="grid gap-1.5">
-          <Label htmlFor="home-token">Invite or token</Label>
-          <Input
-            id="home-token"
-            type="password"
-            value={token}
-            onChange={(e) => {
-              const next = e.target.value;
-              setToken(next);
-              // An invite link names its server: fill the address in if it is empty.
-              const pasted = parseInvite(next);
-              if (pasted?.origin && !endpoint.trim()) setEndpoint(pasted.origin);
-              forgetProbe();
-            }}
-            placeholder="An invite link or code, or a bearer token"
-            autoComplete="off"
-            spellCheck={false}
-            className="font-mono placeholder:font-sans"
-          />
-          <p className="text-xs text-subtle-foreground" data-testid="home-token-hint">
-            {invite
-              ? 'An invite works once. This device gets a token of its own, kept in your system keychain.'
-              : 'Kept in your system keychain, never in the app’s storage.'}
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
-          <Button type="button" variant="secondary" size="sm" onClick={test} disabled={testing || !endpoint.trim()}>
-            {testing ? 'Testing…' : 'Test connection'}
-          </Button>
-          {probe && (
-            <p
-              role="status"
-              data-probe={probe.ok ? 'ok' : probe.kind}
-              className={cn('text-sm', probe.ok ? 'text-success-fg' : 'text-danger-fg')}
-            >
-              {probe.message}
-            </p>
-          )}
-        </div>
         {error && (
           <p role="alert" className="text-sm text-danger-fg">
             {error}
@@ -281,9 +299,11 @@ function AddHomeForm({
         <Button type="button" variant="ghost" disabled={busy} onClick={() => onOpenChange(false)}>
           Cancel
         </Button>
-        <Button type="submit" variant="primary" disabled={busy || !name.trim() || !endpoint.trim()}>
-          {busy ? 'Adding…' : 'Add home'}
-        </Button>
+        {form && (
+          <Button type="submit" variant="primary" disabled={busy || !name.trim() || !endpoint.trim()}>
+            {busy ? 'Adding…' : 'Add home'}
+          </Button>
+        )}
       </DialogFooter>
     </form>
   );

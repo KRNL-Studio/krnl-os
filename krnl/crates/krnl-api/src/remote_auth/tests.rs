@@ -1367,24 +1367,23 @@ async fn hosted_sockets_are_limited_must_sign_in_soon_and_close_when_the_core_st
     let listener = crate::bind(0).await.unwrap();
     let (port, task) = crate::serve_on_until(app.clone(), listener, std::future::pending()).unwrap();
 
-    // One socket from an address; a second from the same one is refused while the first is open.
-    let mut first = open_socket(port).await.unwrap();
+    // The first socket must sign in by the deadline, then give its place back.
+    let mut late = open_socket(port).await.unwrap();
+    assert_eq!(closed_with(&mut late, Duration::from_secs(5)).await, Some(1008));
+    drop(late);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !app.sockets.open.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a closed socket's place was never given back");
+
+    // Check the address limit with the socket we keep open for shutdown.
+    app.sockets.auth_deadline_ms.store(60_000, Relaxed);
+    let mut open = open_socket(port).await.unwrap();
     let refused = open_socket(port).await.unwrap_err();
     assert!(refused.to_string().contains("503"), "{refused}");
-    // A socket that sends no realtime pass is closed at the deadline, and its place given back.
-    assert_eq!(closed_with(&mut first, Duration::from_secs(5)).await, Some(1008));
-    drop(first);
-    // The next one, given longer, is let in once the closed one's place is back.
-    app.sockets.auth_deadline_ms.store(60_000, Relaxed);
-    let mut open = None;
-    for _ in 0..50 {
-        if let Ok(ws) = open_socket(port).await {
-            open = Some(ws);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let mut open = open.expect("a closed socket's place was never given back");
 
     // Stopping: the open socket is told, the server stops, and nothing is left running.
     app.begin_shutdown();
@@ -2584,4 +2583,20 @@ async fn the_old_host_sends_pages_to_the_new_one_and_answers_devices_itself() {
             "{path}"
         );
     }
+}
+
+// TS: hub/convex/users.test.ts, "a WorkOS sign-in with no email keeps none, whatever email the browser offers"
+#[tokio::test]
+async fn a_hosted_sign_in_with_no_email_keeps_none_whatever_email_the_app_offers() {
+    let (_app_dir, app) = hosted_app("offered-email", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let bob = bearer(BOB);
+    let calls =
+        json!({ "calls": [{ "kind": "mutation", "path": "users:ensure", "args": { "email": "alice@example.com" } }] });
+    for _ in 0..2 {
+        let got = ask(&app, Method::POST, "/api/rpc", &[("authorization", bob.as_str())], calls.clone()).await;
+        assert_eq!(got.status, StatusCode::OK, "{}", got.body);
+    }
+    let me = rpc(&app, &[("authorization", bob.as_str())], "query", "users:me").await;
+    assert_eq!(me.body["results"][0]["value"]["name"], "Bob", "{}", me.body);
+    assert!(me.body["results"][0]["value"].get("email").is_none(), "{}", me.body);
 }

@@ -19,7 +19,7 @@ use super::agents::{authority_command, authority_digest, authority_id, local_aut
 use super::args::{args, id_arg, optional};
 use super::issues::{add_activity, update_issue, UpdateIssueArgs};
 use super::js::{js_len, js_number, js_number_text, js_slice, js_trim, truthy};
-use super::notify::{notify, Notice};
+use super::notify::{acting_run, notify, Notice};
 use super::runs::{summon, SummonArgs};
 use super::scan::take_visible;
 use super::work_queue_state::{queue_state, OPEN_JOB_STATES};
@@ -217,6 +217,8 @@ fn human(me: &Doc) -> AppResult<()> {
     Ok(())
 }
 
+const JOB_CHANGED: &str = "The job changed. Refresh before trying again";
+
 /// The issue's job, at the revision the caller saw when one is given.
 // TS: hub/convex/workQueue.ts:36
 fn job_of(issue: &Doc, revision: Option<f64>) -> AppResult<Doc> {
@@ -224,7 +226,7 @@ fn job_of(issue: &Doc, revision: Option<f64>) -> AppResult<Doc> {
         return fail("bad_request", "This issue is not in the work queue");
     };
     if revision.is_some_and(|r| r != num(job, "revision")) {
-        return fail("conflict", "The job changed. Refresh before trying again");
+        return fail("conflict", JOB_CHANGED);
     }
     Ok(job.clone())
 }
@@ -483,6 +485,14 @@ fn claim_at_authority(
     binding: ClaimBinding<'_>,
 ) -> AppResult<Value> {
     let issue_id = str_of(issue, "_id");
+    // A stored receipt bypasses claim_job. It only confirms the attempt while it is live.
+    let job = job_of(issue, None)?;
+    let current = num(&job, "revision");
+    let live =
+        current == (revision + 1) as f64 && str_of(&job, "state") == "working" && num(&job, "expiresAt") > now_ms();
+    if current != revision as f64 && !live {
+        return fail("conflict", JOB_CHANGED);
+    }
     let resource = attempt_resource(issue_id, revision + 1);
     QueueRequest {
         issue: issue_id, operation: "claim", revision, resource: &resource,
@@ -759,6 +769,7 @@ fn submit_job(ctx: &Ctx, w: &Write, me: &Doc, issue: &Doc, a: &SubmitArgs, share
         workspace_id: str_of(issue, "workspaceId").to_owned(),
         kind: "comment",
         actor_id: Some(me_id.to_owned()),
+        actor_run_id: acting_run(ctx, w, me)?,
         title: format!("{} ready for review", key_of(&project, issue)),
         preview: Some(js_slice(summary, 300).to_owned()),
         issue_id: Some(issue_id.to_owned()),
@@ -1661,6 +1672,30 @@ mod shared_tests {
             "id":issue, "revision":revision, "summary":"Checked",
             "pull_request":"https://github.com/example/repo/pull/5", "evidence_url":"https://example.com/evidence",
         })
+    }
+
+    #[test]
+    fn a_shared_claim_receipt_only_confirms_the_live_attempt() {
+        let f = Fixture::new("shared-claim-replay");
+        f.activate(true);
+        let issue = f.issue(false);
+        let job = || f.row(Table::Issues, &issue)["workQueue"].clone();
+        f.agent_claim(&issue, 1).unwrap();
+        let mut first = job();
+        f.agent_claim(&issue, 1).unwrap();
+        assert_eq!(job(), first);
+
+        first["expiresAt"] = json!(1);
+        f.w.patch(Table::Issues, &issue, json!({"workQueue":first}));
+        refuses(f.agent_claim(&issue, 1), "conflict");
+        f.reconcile(&issue, 2, false).unwrap();
+        let queued = job();
+        assert_eq!(queued["revision"], 3);
+        refuses(f.agent_claim(&issue, 1), "conflict");
+        assert_eq!(job(), queued);
+        f.agent_claim(&issue, 3).unwrap();
+        refuses(f.agent_claim(&issue, 1), "conflict");
+        assert_eq!(job()["attempts"], 2);
     }
 
     #[test]

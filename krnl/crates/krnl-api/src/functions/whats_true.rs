@@ -26,7 +26,9 @@ mod lib;
 #[cfg(test)]
 mod standin;
 
-pub(super) use lib::{approved_origins, decode_node_base64, is_https_origin, DEFAULT_WHATS_TRUE_ORIGIN};
+pub(super) use lib::{
+    approved_origins, decode_node_base64, encode_uri_component, is_https_origin, DEFAULT_WHATS_TRUE_ORIGIN,
+};
 
 pub const FUNCTIONS: Functions = &[
     ("whatsTrue:status", Run::Query(status)),

@@ -30,23 +30,38 @@ export function ConvexProvider({ client, children }: { client: ConvexReactClient
   return <ClientContext.Provider value={client}>{children}</ClientContext.Provider>;
 }
 
-type UseAuth = () => { isLoading: boolean; isAuthenticated: boolean; fetchAccessToken: (args: { forceRefreshToken: boolean }) => Promise<string | null | undefined> };
+type UseAuth = () => {
+  isLoading: boolean;
+  isAuthenticated: boolean;
+  fetchAccessToken: (args: { forceRefreshToken: boolean }) => Promise<string | null | undefined>;
+  /** The server refused the sign-in even with a token fetched afresh: the sign-in should end, and the page ask for
+   *  a new one. Without it, the calls refused fail with an error. */
+  signedOut?: () => void;
+};
 
 export function ConvexProviderWithAuth({ client, useAuth, children }: { client: ConvexReactClient; useAuth: UseAuth; children: ReactNode }) {
-  const { isLoading, isAuthenticated, fetchAccessToken } = useAuth();
+  const { isLoading, isAuthenticated, fetchAccessToken, signedOut } = useAuth();
   const [confirmed, setConfirmed] = useState<boolean | null>(null);
   useEffect(() => {
     if (isLoading) return;
     if (isAuthenticated) {
       setConfirmed(null);
-      client.setAuth(fetchAccessToken, (ok) => setConfirmed(ok));
+      client.setAuth(
+        fetchAccessToken,
+        (ok) => setConfirmed(ok),
+        signedOut &&
+          (() => {
+            setConfirmed(false);
+            signedOut();
+          }),
+      );
       setErrorReportAuth(() => fetchAccessToken({ forceRefreshToken: false }));
     } else {
       client.clearAuth();
       setErrorReportAuth(null);
       setConfirmed(false);
     }
-  }, [client, isLoading, isAuthenticated, fetchAccessToken]);
+  }, [client, isLoading, isAuthenticated, fetchAccessToken, signedOut]);
   const auth = useMemo<AuthState>(
     () => ({ isLoading: isLoading || (isAuthenticated && confirmed === null), isAuthenticated: isAuthenticated && confirmed === true }),
     [isLoading, isAuthenticated, confirmed],
@@ -82,9 +97,12 @@ function useQueryImpl(ref: any, ...rest: any[]): any {
   return state.loaded ? state.value : undefined;
 }
 
-type MutationFn = ((args?: any) => Promise<any>) & { withOptimisticUpdate: (fn: (store: LocalStore, args: any) => void) => MutationFn };
+/** An optimistic update. It may return a function that is given the server's answer before the optimistic value goes
+ *  (src/backend/client.ts). */
+type Optimistic = (store: LocalStore, args: any) => void | ((value: any) => void);
+type MutationFn = ((args?: any) => Promise<any>) & { withOptimisticUpdate: (fn: Optimistic) => MutationFn };
 
-function mutationFn(client: ConvexReactClient, ref: any, optimistic?: (store: LocalStore, args: any) => void): MutationFn {
+function mutationFn(client: ConvexReactClient, ref: any, optimistic?: Optimistic): MutationFn {
   const fn = ((args?: any) => client.mutation(ref, args, optimistic ? { optimisticUpdate: optimistic } : undefined)) as MutationFn;
   fn.withOptimisticUpdate = (update) => mutationFn(client, ref, update);
   return fn;
@@ -172,6 +190,25 @@ function usePaginatedQueryImpl(ref: any, args: any, options: { initialNumItems: 
     [lastShown, setPages],
   );
   return { results, status, isLoading: status === 'LoadingFirstPage' || status === 'LoadingMore', loadMore };
+}
+
+/** Whether the open home answers (`ConvexReactClient.isAnswering`), when it asks again after the server refused too
+ *  many requests (`retryingAt`, ms since the epoch, or null), and a way to try it again at once. */
+export function useHomeAnswering(): { answering: boolean; retryingAt: number | null; retry: () => void } {
+  const client = useConvex();
+  const subscribe = useCallback((cb: () => void) => client.onAnswering(cb), [client]);
+  const answering = useSyncExternalStore(
+    subscribe,
+    () => client.isAnswering,
+    () => true,
+  );
+  const retryingAt = useSyncExternalStore(
+    subscribe,
+    () => client.retryingAt,
+    () => null,
+  );
+  const retry = useCallback(() => client.retryNow(), [client]);
+  return { answering, retryingAt, retry };
 }
 
 export const useQuery = useQueryImpl as typeof Convex.useQuery;

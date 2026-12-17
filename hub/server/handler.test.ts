@@ -4,6 +4,7 @@
 import postgres from 'postgres';
 import { createHash, createHmac } from 'node:crypto';
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { ddl } from './engine/sql';
 import { dropSchema } from './testing';
 
@@ -390,21 +391,30 @@ test('pairing rejects oversized JSON and unmatched surrogate escapes on either b
   expect(valid.status).toBe(403);
 });
 
+// An address gets twenty pairing tries, and one back every three seconds: the two tests below hold Date
+// still while they use them up, so a slow run is not handed one back part way.
 test('pairing attempts are limited per address, so a flood from one address leaves others alone', async () => {
-  for (let i = 0; i < 20; i++) expect((await pair('198.51.100.9')).status).toBe(403);
-  expect(await message(await pair('198.51.100.9'))).toBe('Too many tries; wait a minute');
-  expect(await message(await pair('203.0.113.20'))).toMatch(/expired/);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    for (let i = 0; i < 20; i++) expect((await pair('198.51.100.9')).status).toBe(403);
+    expect(await message(await pair('198.51.100.9'))).toBe('Too many tries; wait a minute');
+    expect(await message(await pair('203.0.113.20'))).toMatch(/expired/);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test('on Vercel the forwarded address keys the limit, not the platform socket', async () => {
   const previous = process.env.VERCEL;
   process.env.VERCEL = '1';
+  vi.useFakeTimers({ toFake: ['Date'] });
   try {
     const forwarded = (address: string) => pair('10.0.0.1', { 'x-vercel-forwarded-for': address });
     for (let i = 0; i < 20; i++) expect((await forwarded('198.51.100.30')).status).toBe(403);
     expect(await message(await forwarded('198.51.100.30'))).toBe('Too many tries; wait a minute');
     expect(await message(await forwarded('198.51.100.31'))).toMatch(/expired/);
   } finally {
+    vi.useRealTimers();
     if (previous === undefined) delete process.env.VERCEL;
     else process.env.VERCEL = previous;
   }
@@ -663,7 +673,15 @@ test('GitHub setup uses the cookie from RPC and refuses it after sign-out or acc
   for (const [key, value] of Object.entries(settings)) vi.stubEnv(key, value);
   let revoked = false;
   let githubCalls = 0;
-  const fakeAccessToken = 'eyJhbGciOiJub25lIn0.' + Buffer.from(JSON.stringify({ sid: 'dev' })).toString('base64url') + '.';
+  // Sign-out ends the WorkOS session only for a token WorkOS signed, so the fake WorkOS signs one and serves its key.
+  const workos = await generateKeyPair('RS256', { extractable: true });
+  const jwk = { ...(await exportJWK(workos.publicKey)), kid: 'workos-github', alg: 'RS256', use: 'sig' };
+  const fakeAccessToken = await new SignJWT({ sid: 'dev' })
+    .setProtectedHeader({ alg: 'RS256', kid: 'workos-github' })
+    .setIssuer('https://api.workos.com/user_management/client_test')
+    .setSubject('githubowner')
+    .setExpirationTime('5m')
+    .sign(workos.privateKey);
   vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     if (url.pathname === '/user_management/authenticate') {
@@ -671,6 +689,7 @@ test('GitHub setup uses the cookie from RPC and refuses it after sign-out or acc
       const { email } = JSON.parse(init.body);
       return Response.json({ user: { id: email.split('@')[0], email }, access_token: fakeAccessToken, refresh_token: 'refresh-test' });
     }
+    if (url.pathname === '/sso/jwks/client_test') return Response.json({ keys: [jwk] });
     if (url.pathname === '/user_management/sessions/revoke') {
       revoked = true;
       return Response.json({});

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 // S10, signed out and first run (docs/design/kernel-ui-spec.md 6.9 and 7): the frame is the app starting, not a web
 // page (no site links, no panel, the texture), a local workspace never offers invite codes or Sign out, the Terms
-// sit as two inline links, and an invite code is cleaned the way the server cleans it.
+// sit as two inline links (tests/legal-switch.test.ts: never on the Local home), and an invite code is cleaned the way the server cleans it.
 import { act, createElement as h, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -161,14 +161,9 @@ describe('the Terms gate', () => {
     expect(acceptTerms).toHaveBeenCalledOnce();
   });
 
-  test('Sign out is for a hosted account only', async () => {
+  test('offers Sign out: only a hosted or remote home asks, and there is an account to leave', async () => {
     await render(h(TermsGate, { again: false }));
     expect(button('Sign out')).toBeDefined();
-    await act(() => root.unmount());
-    root = createRoot(host);
-    await render(h(TermsGate, { again: false }), 'local');
-    expect(button('Sign out')).toBeUndefined();
-    expect(text()).not.toMatch(/sign out/i);
   });
 });
 

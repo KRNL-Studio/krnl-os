@@ -1,18 +1,20 @@
-import { useRef, useState } from 'react';
+import { useRef, type ReactNode } from 'react';
 import { useConvex, useQuery } from 'convex/react';
-import { Download, FileText, Paperclip, X } from 'lucide-react';
+import { Download, FileText, MoreHorizontal, Paperclip, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Hint } from '@/components/Hint';
-import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { MenuItems } from '@/components/ui/context-menu';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { readableError } from '@/lib/errors';
 import { openFile, savedMessage } from '@/lib/openFile';
 import { cn } from '@/lib/utils';
 import { formatSize, isImage, type AttachedFile } from './files';
 import type { Uploads } from './useUploads';
+import { useRemoveFiles } from './useRemoveFiles';
 
 /** The paperclip that picks files from the device. */
 export function AttachButton({
@@ -164,41 +166,69 @@ function useOpen() {
   };
 }
 
-/** A picture, drawn from its link when the reader may see it. */
+/** A picture, drawn from its link when the reader may see it. Pressing it opens the file. */
 function Picture({ file, onOpen }: { file: AttachedFile; onOpen: () => void }) {
   // A file on a message still on its way has no link yet.
   const shown = useQuery(api.filesAccess.read, file.sending ? 'skip' : { storageId: file.storageId });
   return (
-    <Hint label={`${file.name} · ${formatSize(file.size)}`}>
-      <Button
-        type="button"
-        variant="ghost"
-        onClick={onOpen}
-        disabled={file.sending}
-        className="block h-auto overflow-hidden border-border bg-muted p-0"
-        aria-label={`Open ${file.name}`}
-      >
-        {shown ? (
-          <img
-            src={shown.url}
-            alt={file.name}
-            loading="lazy"
-            className="block max-h-60 max-w-full object-contain sm:max-w-sm"
-          />
-        ) : shown === undefined && !file.sending ? (
-          <Skeleton className="h-24 w-36" />
-        ) : (
-          <span className="flex h-24 w-36 items-center justify-center px-2 text-xs text-subtle-foreground">
-            {file.sending ? file.name : 'Unavailable'}
-          </span>
-        )}
-      </Button>
-    </Hint>
+    <Button
+      type="button"
+      variant="ghost"
+      onClick={onOpen}
+      disabled={file.sending}
+      className="flex h-auto w-full items-center justify-center overflow-hidden rounded-none bg-muted p-0 hover:bg-muted"
+      aria-label={`Open ${file.name}`}
+    >
+      {/* A picture on its way is an empty frame: the row under it says "Sending…". */}
+      {file.sending ? (
+        <span className="block h-24 w-full" />
+      ) : shown ? (
+        <img src={shown.url} alt={file.name} loading="lazy" className="block max-h-60 max-w-full object-contain" />
+      ) : shown === undefined ? (
+        <Skeleton className="h-24 w-full rounded-none" />
+      ) : (
+        <span className="flex h-24 items-center justify-center px-2 text-xs text-subtle-foreground">Unavailable</span>
+      )}
+    </Button>
   );
 }
 
-/** The files a message or comment carries: pictures inline, other files as a row to download. Whoever may
- *  remove one gets a button for it, asked about first. */
+/** A file's name and size, then Download and, where it may go, Remove: the same row under a picture and for any
+ *  other file. */
+function FileFacts({ file, onOpen, remove }: { file: AttachedFile; onOpen: () => void; remove: ReactNode }) {
+  return (
+    <>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-sm" title={file.name}>
+          {file.name}
+        </span>
+        <span className="block text-xs text-subtle-foreground">
+          {file.sending ? 'Sending…' : formatSize(file.size)}
+        </span>
+      </span>
+      <Hint label="Download">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={`Download ${file.name}`}
+          onClick={onOpen}
+          disabled={file.sending}
+        >
+          <Download />
+        </Button>
+      </Hint>
+      {remove}
+    </>
+  );
+}
+
+/**
+ * The files a message or comment carries, or an issue holds: pictures framed with their name, size and Download,
+ * other files as a row with the same. Pass `onRemove` only where the files are still being edited (an issue's own
+ * files): each then gets a Remove button, asked about first. A message or comment that has been sent shows its files
+ * as they are, and takes one off from its own menu (`useRemoveFiles`).
+ */
 export function AttachedFiles<F extends AttachedFile>({
   files,
   onRemove,
@@ -212,11 +242,11 @@ export function AttachedFiles<F extends AttachedFile>({
   className?: string;
 }) {
   const open = useOpen();
-  const [removing, setRemoving] = useState<F | null>(null);
+  const removal = useRemoveFiles(files, onRemove, canRemove);
   if (!files.length) return null;
   const pictures = files.filter((f) => isImage(f.contentType));
   const others = files.filter((f) => !isImage(f.contentType));
-  const remove = (file: F, className?: string) =>
+  const remove = (file: F) =>
     onRemove &&
     !file.sending &&
     (canRemove?.(file) ?? true) && (
@@ -225,9 +255,8 @@ export function AttachedFiles<F extends AttachedFile>({
           type="button"
           variant="ghost"
           size="icon-xs"
-          className={className}
           aria-label={`Remove ${file.name}`}
-          onClick={() => setRemoving(file)}
+          onClick={() => removal.ask(file)}
         >
           <X />
         </Button>
@@ -238,12 +267,15 @@ export function AttachedFiles<F extends AttachedFile>({
       {pictures.length > 0 && (
         <ul aria-label="Pictures" className="flex flex-wrap gap-2">
           {pictures.map((f) => (
-            <li key={f.storageId} className="group/file relative">
+            <li
+              key={f.storageId}
+              data-attached-picture
+              className="w-full max-w-md min-w-0 overflow-hidden rounded-md border bg-background"
+            >
               <Picture file={f} onOpen={() => void open(f)} />
-              {remove(
-                f,
-                'absolute top-1 right-1 bg-background/90 opacity-0 group-hover/file:opacity-100 focus-visible:opacity-100 max-md:opacity-100',
-              )}
+              <div className="flex min-w-0 items-center gap-2 border-t px-2 py-1.5">
+                <FileFacts file={f} onOpen={() => void open(f)} remove={remove(f)} />
+              </div>
             </li>
           ))}
         </ul>
@@ -256,48 +288,49 @@ export function AttachedFiles<F extends AttachedFile>({
               className="flex max-w-md min-w-0 items-center gap-2 rounded-md border bg-background px-2 py-1.5"
             >
               <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm" title={f.name}>
-                  {f.name}
-                </span>
-                <span className="block text-xs text-muted-foreground">
-                  {f.sending ? 'Sending…' : formatSize(f.size)}
-                </span>
-              </span>
-              <Hint label="Download">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label={`Download ${f.name}`}
-                  onClick={() => void open(f)}
-                  disabled={f.sending}
-                >
-                  <Download />
-                </Button>
-              </Hint>
-              {remove(f)}
+              <FileFacts file={f} onOpen={() => void open(f)} remove={remove(f)} />
             </li>
           ))}
         </ul>
       )}
-      <ConfirmDialog
-        open={removing !== null}
-        onOpenChange={(open) => !open && setRemoving(null)}
-        title={`Remove ${removing?.name ?? 'this file'}?`}
-        description="The file is deleted for everyone. This cannot be undone."
-        confirmLabel="Remove file"
-        destructive
-        onConfirm={async () => {
-          if (!removing || !onRemove) return;
-          try {
-            await onRemove(removing);
-            toast.success('File removed');
-          } catch (error) {
-            toast.error(readableError(error));
-          }
-        }}
-      />
+      {removal.dialog}
     </div>
+  );
+}
+
+/** The "⋯" on a sent comment that holds Remove for its files. It shows only to someone who may remove one. */
+export function SentFilesMenu<F extends AttachedFile>({
+  files,
+  onRemove,
+  canRemove,
+  label,
+  className,
+}: {
+  files: F[];
+  onRemove: (file: F) => Promise<unknown>;
+  canRemove?: (file: F) => boolean;
+  /** The trigger's name, saying which post it is for. */
+  label: string;
+  className?: string;
+}) {
+  const { items, dialog } = useRemoveFiles(files, onRemove, canRemove);
+  return (
+    <>
+      {items.length > 0 && (
+        <DropdownMenu>
+          <Hint label="More actions">
+            <DropdownMenuTrigger
+              render={<Button type="button" variant="ghost" size="icon-xs" aria-label={label} className={className} />}
+            >
+              <MoreHorizontal />
+            </DropdownMenuTrigger>
+          </Hint>
+          <DropdownMenuContent align="end" width="md">
+            <MenuItems items={items} />
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+      {dialog}
+    </>
   );
 }

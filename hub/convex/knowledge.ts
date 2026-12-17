@@ -4,6 +4,7 @@ import { takeVisible } from './lib/scan';
 import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
+import { markdownLength } from '../shared/markdownLength';
 import {
   access,
   assertCanAt,
@@ -399,7 +400,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
       id: data._id,
       title: data.title,
       text: [data.title, ...(data.tags ?? []), docBody(data)].join('\n'),
-      body: withoutTitle(docBody(data), data.title),
+      body: pagePreview(data),
       url: resourceUrl(ws, data.projectId, 'docs', data._id),
       projectId: data.projectId,
       folderId: place.folderId === UNRESOLVED ? undefined : place.folderId,
@@ -459,7 +460,21 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
 function docBody(doc: Doc<'docs'>) {
   return doc.blocks ? richText(doc.blocks) : markdownText(doc.markdown);
 }
-/** Pages often open with their own title as a heading; a snippet should not repeat it. */
+/** Check the whole first heading while we can still tell it from the opening sentence. */
+function pagePreview(doc: Doc<'docs'>) {
+  const title = doc.title.trim().toLowerCase();
+  if (Array.isArray(doc.blocks)) {
+    const first = doc.blocks[0];
+    if (first?.type === 'heading' && richText(first.content).trim().toLowerCase() === title)
+      return richText([first.children, ...doc.blocks.slice(1)]);
+  } else if (!doc.blocks) {
+    const heading = /^ {0,3}#{1,6}[ \t]+([^\r\n]+)\r?(?:\n|$)/.exec(doc.markdown);
+    if (heading && heading[1].trim().toLowerCase() === title)
+      return markdownText(doc.markdown.slice(heading[0].length));
+  }
+  return docBody(doc);
+}
+
 function withoutTitle(body: string, title: string) {
   const trimmed = body.trimStart();
   return trimmed.toLowerCase().startsWith(title.toLowerCase()) ? trimmed.slice(title.length) : body;
@@ -659,9 +674,15 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
     const hit = row ? await describe(ctx, ac, r.type, row) : null;
     if (!hit) continue;
     const { body, text, ...shown } = hit;
+    const matches = (value: string) => words.some((word) => matchesWords(value, [word]));
+    let quoted = body;
+    if (!matches(body)) {
+      if (shown.type === 'row' || shown.type === 'board') quoted = text;
+      if (shown.type === 'doc' && row && 'tags' in row) quoted = row.tags?.find(matches) ?? body;
+    }
     page.push({
       ...shown,
-      snippet: snippet(words.some((word) => matchesWords(body, [word])) ? body : text, words),
+      snippet: snippet(quoted, words),
       citation: { id: shown.id, url: shown.url, title: shown.title, revision: shown.revision },
     });
   }
@@ -1131,7 +1152,7 @@ function importValid(args: ImportArgs) {
   }
   if ((args.markdown === undefined) === (args.blocks === undefined))
     fail('bad_request', 'Provide exactly one of markdown or blocks');
-  if ((args.markdown?.length ?? 0) > 900_000 || (args.blocks && JSON.stringify(args.blocks).length > 900_000)) {
+  if (markdownLength(args.markdown ?? '') > 900_000 || (args.blocks && JSON.stringify(args.blocks).length > 900_000)) {
     fail('bad_request', 'Imported document exceeds 900,000 characters');
   }
   if (args.title.length > 200 || !args.title.trim())
@@ -1162,7 +1183,7 @@ export const importCommit = internalMutation({
     if (doc && (await settleEdits(ctx, doc._id))) doc = await ctx.db.get('docs', doc._id);
     let result: { revision: number; baseVersion: number; markdown: string; blocks: unknown[] };
     if (doc) {
-      // A colliding inaccessible source responds just like a missing document: no title/id/revision leak.
+      // A source the caller cannot see fails as a page they cannot read does, with no title, id or revision.
       doc = await editable(ctx, me, doc._id);
       const explicit = a.expectedRevision !== undefined || a.baseVersion !== undefined;
       if (doc.sourceHash === a.sourceHash) {

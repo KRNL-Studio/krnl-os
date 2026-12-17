@@ -194,3 +194,26 @@ test('the assignee list offers only people who can see the issue', async () => {
   await expect(priya.query(api.issues.list, { projectId: vale })).resolves.toBeNull();
   expect(await owner.query(api.issues.assignable, { projectId: vale })).not.toContain(priyaId);
 });
+
+test("an issue's activity names only the mentioned members of its workspace whom the reader may see", async () => {
+  const { t, owner, ws, vale } = await world();
+  const ops = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Ops' });
+  // Gita is a guest of Vale, Olu a guest of Ops: neither sees the other in their directory.
+  const gita = await signIn(t, 'Gita');
+  await gita.mutation(api.rooms.enter, { code: (await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: vale })).display });
+  const olu = await signIn(t, 'Olu');
+  await olu.mutation(api.rooms.enter, { code: (await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: ops })).display });
+  // Sam is a member of another workspace only.
+  const sam = await signIn(t, 'Sam');
+  const elsewhere = await sam.mutation(api.workspaces.create, { name: 'Elsewhere' });
+  const samId = (await sam.query(api.members.list, { workspaceId: elsewhere })).find((m) => m.member.name === 'Sam')!.member._id;
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
+
+  const i = await owner.mutation(api.issues.create, { projectId: vale, title: 'Launch' });
+  await gita.mutation(api.issues.comment, { issueId: i.id, body: `<@${id('Rohit')}> <@${id('Olu')}> <@${samId}>` });
+  const names = async (who: typeof owner) =>
+    (await who.query(api.issues.activity, { issueId: i.id, paginationOpts: { numItems: 10, cursor: null } })).page[0].names;
+  expect(await names(gita)).toEqual({ [id('Rohit')]: 'Rohit' });
+  expect(await names(owner)).toEqual({ [id('Rohit')]: 'Rohit', [id('Olu')]: 'Olu' });
+});

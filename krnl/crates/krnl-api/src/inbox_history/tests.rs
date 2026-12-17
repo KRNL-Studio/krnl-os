@@ -154,3 +154,36 @@ fn import_returns_expired_snoozes_and_batches_future_wakes() {
     check_jobs();
     assert_eq!(badge(), 1);
 }
+
+#[test]
+fn import_keeps_the_run_an_item_was_written_in_when_the_run_moved_too() {
+    let w = World::new("import-inbox-run");
+    let owner = w.ok(&w.owner, "users:me", json!({}))["_id"].as_str().unwrap().to_owned();
+    w.patch(Table::Users, &owner, json!({ "email": "owner@example.test" }));
+    let run = w.put(Table::Runs, json!({ "workspaceId": w.ws, "status": "done", "requestedBy": w.me }));
+    let elsewhere = w.put(Table::Runs, json!({ "workspaceId": new_id(Table::Workspaces), "status": "done" }));
+    let kept = new_id(Table::Notifications);
+    let row = |id: String, run: &str| Notice {
+        id,
+        creation_time: 1.0,
+        doc: fields(json!({
+            "workspaceId": w.ws, "recipientId": w.me, "title": "Legacy", "kind": "mention", "actorRunId": run,
+        })),
+    };
+    let archive = Archive {
+        format: "krnl-os-inbox".into(),
+        version: 1,
+        workspace_id: w.ws.clone(),
+        members: vec![Member {
+            id: w.me.clone(),
+            kind: "human".into(),
+            user_id: Some(owner),
+            email: Some("owner@example.test".into()),
+        }],
+        notices: vec![row(kept.clone(), &run), row(new_id(Table::Notifications), &elsewhere)],
+    };
+    let report = import(&w.app.store, archive).unwrap();
+    assert_eq!((report.imported, report.missing_target), (1, 1));
+    let stored = w.app.store.read(|r| r.get(Table::Notifications, &kept)).unwrap().unwrap();
+    assert_eq!(stored["actorRunId"], json!(run));
+}

@@ -64,7 +64,7 @@ pub(super) fn session_waiting(
         .eq("doneAt", Value::Null);
     let walk = w.walk(&range, Order::Desc, None)?;
     let mut take = Take::new(&viewer, 10, 200);
-    take.feed(walk, &|n| Ok(ac.sees_notice(n)? && may_push(w, &key, n.get("actorId").and_then(Value::as_str))?))?;
+    take.feed(walk, &|n| Ok(ac.sees_notice(n)? && may_push(ctx, w, &key, n)?))?;
     let (rows, _) = take.finish();
     let waiting: Vec<Value> = rows
         .into_iter()

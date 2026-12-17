@@ -60,6 +60,8 @@ import { Hint } from '@/components/Hint';
 import { isImage } from '@/attachments/files';
 import { SegmentedControl } from '@/components/ui/segmented';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { BOARD_GROUPS, NoGroupProperty } from './NoGroupProperty';
+import { listFieldCount, narrowFields } from './listFields';
 
 export type ViewProps = {
   offset?: number;
@@ -88,6 +90,8 @@ export type ViewProps = {
   open: (row: DatabaseRow) => void;
   /** Opens the new property dialog, for a calendar or timeline with no date property. Absent when it cannot be. */
   addProperty?: () => void;
+  /** False where the view's settings cannot change, such as a linked view in a document that cannot be edited. */
+  configurable?: boolean;
 };
 /** A card's properties: names in one column, values in the next. A name sits on its value's first line. */
 function Fields({ row, props, only }: { row: DatabaseRow; props: ViewProps; only?: Property[] }) {
@@ -125,12 +129,13 @@ function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
   const values = property ? row.values[property.id] : undefined;
   const id = Array.isArray(values) ? values[0] : first?.match(/^atlas:\/\/file\/([a-zA-Z0-9_-]+)$/)?.[1];
   const attachment = useQuery(api.filesAccess.read, id ? { storageId: id as Id<'_storage'> } : 'skip');
-  // Only a picture the server sends as one (an SVG too, drawn here in an <img>): other types are files to save.
-  const src = attachment && isImage(attachment.contentType)
-    ? attachment.url
-    : first && /^https?:\/\//.test(first)
-      ? first
-      : undefined;
+  // Show pictures, including SVGs, in an <img>. Other files are for download.
+  const src =
+    attachment && isImage(attachment.contentType)
+      ? attachment.url
+      : first && /^https?:\/\//.test(first)
+        ? first
+        : undefined;
   return src ? <img src={src} alt="" loading="lazy" className="w-full h-36 object-cover rounded-t-lg" /> : null;
 }
 /** A gallery card: cover, the title, four key properties and the owner. */
@@ -188,7 +193,23 @@ function VirtualCards(props: ViewProps) {
   const narrow = width < 640;
   // The sub-item toggle's cell only where a row has sub-items or is one, so a flat list starts at the name.
   const nested = props.type === 'list' && props.rows.some((r) => r.hasChildren || r.ancestors?.length);
+  const fields = props.properties.filter((p) => p.type !== 'title');
+  /* A wide list lays its properties on fixed 112 px columns under a row of labels, as many as fit in 65% of the
+     width (spec 3.1); the Display menu chooses which come first. A narrow list puts them all on the second line. */
+  const listFields = narrow ? fields : fields.slice(0, listFieldCount(width));
   const menuOf = useRowMenuItems(props.databaseId);
+  // The column labels stick to the top of the list, and the virtual rows start below them.
+  const showHead = !gallery && !narrow && rows.length > 0;
+  const head = useRef<HTMLDivElement>(null);
+  const [measuredHead, setMeasuredHead] = useState(0);
+  useEffect(() => {
+    const element = head.current;
+    if (!element) return;
+    const watch = new ResizeObserver(() => setMeasuredHead(element.offsetHeight));
+    watch.observe(element);
+    return () => watch.disconnect();
+  }, [showHead]);
+  const headHeight = showHead ? measuredHead : 0;
   // Atlas does not enable React Compiler; Virtual maintains its own measurements.
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtual = useVirtualizer({
@@ -196,6 +217,8 @@ function VirtualCards(props: ViewProps) {
     getScrollElement: () => scroll.current,
     estimateSize: () => (gallery ? 130 + props.properties.length * 28 : narrow ? 60 : 36),
     overscan: 5,
+    scrollMargin: headHeight,
+    scrollPaddingStart: headHeight,
   });
   /* A virtual List leaves the arrow keys to its owner, since only some rows are mounted: scroll the next row into
      the window, then move the list's one tab stop to it. */
@@ -258,26 +281,52 @@ function VirtualCards(props: ViewProps) {
             ))}
           </div>
         ) : (
-          <List
-            aria-label="Rows"
-            virtual
-            layout="flush"
-            density={narrow ? 'two-line' : 'default'}
-            style={{ height: virtual.getTotalSize(), position: 'relative' }}
-          >
-            {virtual.getVirtualItems().map((v) => {
-              const row = rows[v.index];
-              const properties = (
-                <div
-                  className={cn(
-                    'db-list-properties flex items-center gap-4 overflow-x-auto',
-                    narrow && 'db-list-narrow',
-                  )}
-                >
-                  {props.properties
-                    .filter((p) => p.type !== 'title')
-                    .map((p) => (
-                      <div className="db-fields max-w-48 min-w-24 text-xs" key={p.id}>
+          <>
+            {showHead && (
+              // The column labels: a row of the same shape, inert and hidden from screen readers, which hear each
+              // value's name with it. Both lists keep the "⋯" slot, so the labels sit over their values.
+              <div ref={head} inert aria-hidden className="db-list-head">
+                <List aria-label="Columns" layout="flush" density="compact" reserve={{ menu: true }}>
+                  <ListRow
+                    disabled
+                    lead={nested ? [<span key="toggle" className="inline-flex size-6 shrink-0" />] : undefined}
+                    title={
+                      <span className="text-xs">
+                        {props.allProperties.find((p) => p.type === 'title')?.name ?? 'Name'}
+                      </span>
+                    }
+                    trailing={[
+                      <div key="labels" className="db-list-properties flex items-center gap-4 overflow-hidden">
+                        {listFields.map((p) => (
+                          <span key={p.id} className="w-28 flex-none truncate text-left">
+                            {p.name}
+                          </span>
+                        ))}
+                      </div>,
+                    ]}
+                  />
+                </List>
+              </div>
+            )}
+            <List
+              aria-label="Rows"
+              virtual
+              layout="flush"
+              reserve={{ menu: !narrow }}
+              density={narrow ? 'two-line' : 'default'}
+              style={{ height: virtual.getTotalSize(), position: 'relative' }}
+            >
+              {virtual.getVirtualItems().map((v) => {
+                const row = rows[v.index];
+                const properties = (
+                  <div
+                    className={cn(
+                      'db-list-properties flex items-center gap-4 overflow-hidden',
+                      narrow && 'db-list-narrow',
+                    )}
+                  >
+                    {(narrow ? narrowFields(row, listFields) : listFields).map((p) => (
+                      <div className={cn('db-fields text-xs', narrow ? 'max-w-48' : 'w-28 flex-none')} key={p.id}>
                         <span className={narrow ? 'shrink-0 text-subtle-foreground' : 'sr-only'}>{p.name}</span>
                         <Cell
                           property={p}
@@ -292,46 +341,53 @@ function VirtualCards(props: ViewProps) {
                         />
                       </div>
                     ))}
-                </div>
-              );
-              return (
-                <ListRow
-                  key={row._id}
-                  ref={(el) => {
-                    if (!el) return;
-                    el.dataset.index = String(v.index);
-                    virtual.measureElement(el);
-                  }}
-                  style={{ position: 'absolute', top: v.start, right: 0, left: 0, opacity: row.contextOnly ? 0.5 : 1 }}
-                  lead={
-                    nested
-                      ? [
-                          <SubitemToggle
-                            key="toggle"
-                            row={row}
-                            collapsed={collapsedItems.has(row._id)}
-                            toggle={() =>
-                              setCollapsedItems((old) => {
-                                const next = new Set(old);
-                                if (next.has(row._id)) next.delete(row._id);
-                                else next.add(row._id);
-                                return next;
-                              })
-                            }
-                          />,
-                        ]
-                      : undefined
-                  }
-                  title={title(row, props)}
-                  onOpen={() => props.open(row)}
-                  secondary={narrow ? properties : undefined}
-                  trailing={narrow ? undefined : [properties]}
-                  menu={props.editable ? menuOf(row) : undefined}
-                  menuLabel="Row actions"
-                />
-              );
-            })}
-          </List>
+                  </div>
+                );
+                return (
+                  <ListRow
+                    key={row._id}
+                    ref={(el) => {
+                      if (!el) return;
+                      el.dataset.index = String(v.index);
+                      virtual.measureElement(el);
+                    }}
+                    style={{
+                      position: 'absolute',
+                      top: v.start - headHeight,
+                      right: 0,
+                      left: 0,
+                      opacity: row.contextOnly ? 0.5 : 1,
+                    }}
+                    lead={
+                      nested
+                        ? [
+                            <SubitemToggle
+                              key="toggle"
+                              row={row}
+                              collapsed={collapsedItems.has(row._id)}
+                              toggle={() =>
+                                setCollapsedItems((old) => {
+                                  const next = new Set(old);
+                                  if (next.has(row._id)) next.delete(row._id);
+                                  else next.add(row._id);
+                                  return next;
+                                })
+                              }
+                            />,
+                          ]
+                        : undefined
+                    }
+                    title={title(row, props)}
+                    onOpen={() => props.open(row)}
+                    secondary={narrow ? properties : undefined}
+                    trailing={narrow ? undefined : [properties]}
+                    menu={props.editable ? menuOf(row) : undefined}
+                    menuLabel="Row actions"
+                  />
+                );
+              })}
+            </List>
+          </>
         )}
       </div>
       {props.editable && props.add && (
@@ -541,11 +597,16 @@ function Board(props: ViewProps) {
     estimateSize: () => columnWidth,
     overscan: 2,
   });
-  if (!group || !['select', 'status', 'person'].includes(group.type))
+  if (!group || !(BOARD_GROUPS as readonly string[]).includes(group.type))
     return (
-      <p className="p-6 text-base text-muted-foreground">
-        Choose a select, status or person property in Group by to make board columns.
-      </p>
+      <NoGroupProperty
+        properties={props.allProperties}
+        config={props.config}
+        editable={props.editable}
+        configurable={props.configurable !== false}
+        change={props.change}
+        addProperty={props.addProperty}
+      />
     );
   const move = (event: DragEndEvent) => {
     setActive(undefined);

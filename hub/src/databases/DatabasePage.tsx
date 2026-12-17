@@ -15,6 +15,9 @@ import { SegmentedControl } from '@/components/ui/segmented';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
+import { useLocality } from '@/shell/locality';
+import { isIdOf } from '@/lib/ids';
+import { MissingDatabase, useFoundQuery } from './missing';
 import { useWorkspace, type WorkspaceData } from '@/shell/workspace';
 import type { Crumb } from '@/components/ui/breadcrumb';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -123,6 +126,8 @@ export function DatabasePage() {
   // Deleting it for good from here (KOB-35). The database stops showing as the delete is sent, so none of its
   // queries fails once it has gone, and comes back only if the delete fails.
   const [deleting, setDeleting] = useState<{ leaveTo: string; going: boolean } | null>(null);
+  // A cut-off link, or the id of something else, is Not found with no call.
+  if (!isIdOf(databaseId, 'databases')) return <MissingDatabase />;
   return (
     <>
       {deleting?.going ? (
@@ -171,6 +176,8 @@ function DatabaseLoading() {
           <div className="db-viewbar-lead">
             <Skeleton className="h-2.5 w-12" />
           </div>
+          {/* The tools' place, so on a phone the bar is its two rows tall before the page loads too. */}
+          <div className="db-tools" />
         </div>
         <ViewSkeleton className="mt-2" />
       </div>
@@ -178,8 +185,12 @@ function DatabaseLoading() {
   );
 }
 
+/** The database, or null when there is none to open: Not found, not the error panel. */
+const useOpenDatabase = (databaseId: Id<'databases'>) =>
+  useFoundQuery(api.databases.open, { databaseId }) as DatabaseData | null | undefined;
+
 function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDelete: (leaveTo: string) => void }) {
-  const data = useQuery(api.databases.open, { databaseId }) as DatabaseData | undefined;
+  const data = useOpenDatabase(databaseId);
   const [viewId, setViewId] = useState<string>();
   const [addingView, setAddingView] = useState(false);
   const [viewName, setViewName] = useState('');
@@ -189,10 +200,13 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
   const controls = useRef<HTMLDivElement>(null);
   const deleteView = useMutation(api.databases.deleteView);
   const [visibility, setVisibility] = useState<'shared' | 'personal'>('shared');
+  // A Local home has one person, so who sees a view is not a choice there: a new view is shared, as by default.
+  const local = useLocality() === 'local';
   const [newType, setNewType] = useState<ViewType | 'form'>('table');
   const saveView = useMutation(api.databases.saveView);
   const w = useWorkspace();
   const tabStrip = useSelectedTabInView<HTMLDivElement>(viewId ?? data?.views[0]?._id);
+  if (data === null) return <MissingDatabase />;
   if (!data) return <DatabaseLoading />;
   const { database, views, canEdit } = data;
   const view = views.find((v) => v._id === viewId) ?? views[0];
@@ -220,10 +234,15 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
           ref={tabStrip}
           variant="line"
           aria-label="Database views"
-          className="max-w-full justify-start overflow-x-auto [scrollbar-width:none] group-data-horizontal/tabs:h-9"
+          className="max-w-full justify-start overflow-x-auto [scrollbar-width:none] group-data-horizontal/tabs:h-full"
         >
           {views.map((v) => (
-            <TabsTrigger key={v._id} value={v._id} className="flex-none">
+            <TabsTrigger
+              key={v._id}
+              value={v._id}
+              // The active tab's underline sits on the bar's hairline (spec 3.7), inside the strip that scrolls.
+              className="flex-none group-data-horizontal/tabs:after:bottom-0"
+            >
               {v.visibility === 'personal' && <Lock aria-label="Personal view" />}
               {v.name}
             </TabsTrigger>
@@ -273,7 +292,7 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
                   value={viewName}
                   onChange={(e) => setViewName(e.target.value)}
                 />
-                {canEdit && (
+                {canEdit && !local && (
                   <SegmentedControl
                     aria-label="Who sees it"
                     block
@@ -390,18 +409,20 @@ function Database({ databaseId, onDelete }: { databaseId: Id<'databases'>; onDel
             </div>
             {(canEdit || view.visibility === 'personal') && (
               <div className="space-y-2">
-                <p className="type-label">Duplicate as</p>
+                <p className="type-label">{local ? 'Duplicate' : 'Duplicate as'}</p>
                 <div className="flex flex-wrap items-center gap-2">
-                  <OptionSelect
-                    aria-label="Duplicate view visibility"
-                    className="w-36"
-                    value={visibility}
-                    onChange={(value) => setVisibility(value as typeof visibility)}
-                    options={[
-                      ...(canEdit ? [{ value: 'shared', label: 'Everyone' }] : []),
-                      { value: 'personal', label: 'Only me' },
-                    ]}
-                  />
+                  {!local && (
+                    <OptionSelect
+                      aria-label="Duplicate view visibility"
+                      className="w-36"
+                      value={visibility}
+                      onChange={(value) => setVisibility(value as typeof visibility)}
+                      options={[
+                        ...(canEdit ? [{ value: 'shared', label: 'Everyone' }] : []),
+                        { value: 'personal', label: 'Only me' },
+                      ]}
+                    />
+                  )}
                   <Button
                     variant="secondary"
                     onClick={async () => {
@@ -591,6 +612,8 @@ export function DatabaseView({
   const backend = useConvex();
   const undo = useMutation(api.databases.undo);
   const databaseId = data.database._id;
+  // A Local home has one person: a shared view is saved, not saved for everyone.
+  const local = useLocality() === 'local';
   const w = useWorkspace();
   const { batch: lastBatch, remember: setLastBatch, forget } = useLastDatabaseChange(databaseId, w.me._id);
   const membersData = useQuery(api.members.list, { workspaceId: data.database.workspaceId });
@@ -940,7 +963,9 @@ export function DatabaseView({
             embedded
               ? 'Settings belong to this document block.'
               : mode === 'shared'
-                ? 'Changes apply only to you until you save them for everyone.'
+                ? local
+                  ? 'Changes stay a draft until you save them.'
+                  : 'Changes apply only to you until you save them for everyone.'
                 : view.visibility === 'personal'
                   ? 'Only you see this view.'
                   : 'Everyone who can see this database sees this view.'
@@ -1021,7 +1046,7 @@ export function DatabaseView({
                   else void saveForEveryone().catch((e) => toast.error(errorText(e)));
                 }}
               >
-                Save for everyone
+                {local ? 'Save view' : 'Save for everyone'}
               </Button>
             )}
           </div>
@@ -1071,14 +1096,14 @@ export function DatabaseView({
       <ConfirmDialog
         open={confirmSave}
         onOpenChange={setConfirmSave}
-        title="Hide properties for everyone?"
+        title={local ? 'Hide properties in this view?' : 'Hide properties for everyone?'}
         description={
           <>
             {draftRemoves.length} {draftRemoves.length === 1 ? 'property' : 'properties'} will be hidden in this view
-            for everyone who can see it. The values stay in the database and you can show them again.
+            {local ? '' : ' for everyone who can see it'}. The values stay in the database and you can show them again.
           </>
         }
-        confirmLabel="Save for everyone"
+        confirmLabel={local ? 'Save view' : 'Save for everyone'}
         destructive
         onConfirm={saveForEveryone}
       />
@@ -1169,6 +1194,7 @@ export function DatabaseView({
                       metadata={rows.metadata}
                       members={members}
                       editable={data.canEdit && !data.database.conversion}
+                      configurable={settingsEditable ?? true}
                       request={request}
                       databaseId={databaseId}
                       add={(values) => {

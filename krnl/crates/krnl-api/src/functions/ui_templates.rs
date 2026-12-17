@@ -26,10 +26,12 @@
 //! conflict, and nothing is written. A widget still exactly as the earlier version shipped it takes the new
 //! version's markup; one a person has changed keeps theirs.
 //!
+//! The burn tracker patches the stored spec. It keeps edits and asks before using an old sample balance.
+//!
 //! Built in: `burn-tracker@v1` (ui_templates/burn_tracker_v1.json, as first shipped), `burn-tracker@v2`
-//! (ui_templates/burn_tracker_v2.json, as shipped) and `burn-tracker@v3` (ui_templates/burn_tracker_v3.json,
-//! hub/src/components/intelligent-ui/templates/burnTracker.ts as JSON; the tests check its markup is still the
-//! hub's). `burn-tracker` alone is the latest.
+//! (ui_templates/burn_tracker_v2.json, as shipped), `burn-tracker@v3` (ui_templates/burn_tracker_v3.json, as
+//! shipped) and `burn-tracker@v4` (ui_templates/burn_tracker_v4.json, hub/src/components/intelligent-ui/templates/
+//! burnTracker.ts as JSON; the tests check its markup is still the hub's). `burn-tracker` alone is the latest.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -62,6 +64,10 @@ const BURN_TRACKER_V2: &str = include_str!("ui_templates/burn_tracker_v2.json");
 // v3: v2's databases and pages, with the hub's gauge, which shows a breach in red and not the brand orange. v2 is
 // byte for byte as shipped, like v1. Over a v1 or v2 install it upgrades that install in place (`upgrade`).
 const BURN_TRACKER_V3: &str = include_str!("ui_templates/burn_tracker_v3.json");
+// v4: v3 with no invented cash in the bank (v3 bound everyone's to 4200000) and a description that quotes no cap.
+// v3 is byte for byte as shipped. Over a v1, v2 or v3 install it upgrades that install in place (`upgrade`), and a
+// page whose cash a person set keeps it (`keep_set_values`).
+const BURN_TRACKER_V4: &str = include_str!("ui_templates/burn_tracker_v4.json");
 pub(crate) const MAX_DATABASES: usize = 16;
 pub(crate) const MAX_WIDGETS: usize = 16;
 pub(crate) const MAX_PAGES: usize = 8;
@@ -79,14 +85,15 @@ pub(crate) fn built_in(name: &str) -> Option<Value> {
     match name {
         "burn-tracker@v1" => Some(serde_json::from_str(BURN_TRACKER_V1).expect("the built-in template")),
         "burn-tracker@v2" => Some(serde_json::from_str(BURN_TRACKER_V2).expect("the built-in template")),
-        "burn-tracker@v3" | "burn-tracker" => {
-            Some(serde_json::from_str(BURN_TRACKER_V3).expect("the built-in template"))
+        "burn-tracker@v3" => Some(serde_json::from_str(BURN_TRACKER_V3).expect("the built-in template")),
+        "burn-tracker@v4" | "burn-tracker" => {
+            Some(serde_json::from_str(BURN_TRACKER_V4).expect("the built-in template"))
         }
         _ => None,
     }
 }
 
-pub(crate) const BUILT_IN: &[&str] = &["burn-tracker@v1", "burn-tracker@v2", "burn-tracker@v3"];
+pub(crate) const BUILT_IN: &[&str] = &["burn-tracker@v1", "burn-tracker@v2", "burn-tracker@v3", "burn-tracker@v4"];
 
 /// Whether a key is a built-in template's, at any version: no custom bundle may use one.
 fn reserved(key: &str) -> bool {
@@ -1744,7 +1751,7 @@ fn upgradable(
 
 /// A built-in template's later version over an install of an earlier one: that install, upgraded in place.
 /// Every database, property, widget and page keeps its id, its rows and its name; what the new version adds is
-/// added; the pages take the new specs; the record on every page becomes the new version's. A property the new
+/// added. The record on every page becomes the new version's. A property the new
 /// version has with another type than the database's is a conflict, and nothing is written.
 ///
 /// Properties are matched in two passes, each property of the database taken at most once: first by the
@@ -1940,7 +1947,7 @@ fn upgrade(
         saved.push(json!({ "slug": base, "id": id }));
     }
 
-    // Pages: the earlier install's, in order, given the new specs; any more made.
+    // Patch the stored burn tracker. Any additional pages use the new specs.
     let earlier_pages: Vec<String> = ids(from, "pages").filter_map(Value::as_str).map(str::to_owned).collect();
     let mut page_ids = vec![];
     for (i, p) in list(bundle, "pages", MAX_PAGES, true)?.iter().enumerate() {
@@ -1952,6 +1959,12 @@ fn upgrade(
                 w.rematerialize_if_journaled_v2(Table::UiPages, id).map_err(AppError::Internal)?;
                 let page = page_for(ctx, w, me, id, Level::Edit)?;
                 let version = page["version"].as_f64().unwrap_or(1.0);
+                let spec = if record["source"] == "builtin" && key == "burn-tracker" {
+                    let shipped = earlier.as_ref().and_then(|b| b["pages"].get(i)).ok_or_else(unmapped_tracker)?;
+                    patch_tracker(page["spec"].clone(), &shipped["spec"], &spec, &from_id, &template_id)?
+                } else {
+                    spec
+                };
                 update_page(ctx, w, me, id, version, PageChange { spec: Some(spec), ..PageChange::default() })?
             }
             None => make_page(ctx, w, me, a, install_name, key, first_slug, i, p, spec)?,
@@ -1986,6 +1999,83 @@ fn upgrade(
     let view = template_view(ctx, w, me, &record)?;
     Ok(json!({ "installed": true, "upgradedFrom": from_id, "template": template_id, "source": record["source"],
                "pages": view["pages"], "databases": view["databases"], "widgets": view["widgets"] }))
+}
+
+fn unmapped_tracker() -> AppError {
+    conflict("Could not match this edited burn tracker to the earlier template. Nothing was changed.")
+}
+
+// Only the gauge definition identifies the block. People can move or rename it and repair its reads.
+fn patch_tracker(mut spec: Value, shipped: &Value, next: &Value, from: &str, to: &str) -> AppResult<Value> {
+    fn find<'a>(node: &'a mut Value, wanted: &impl Fn(&Value) -> bool, matches: &mut Vec<&'a mut Value>) {
+        if wanted(node) {
+            matches.push(node);
+            return;
+        }
+        match node {
+            Value::Object(o) => o.values_mut().for_each(|v| find(v, wanted, matches)),
+            Value::Array(a) => a.iter_mut().for_each(|v| find(v, wanted, matches)),
+            _ => {}
+        }
+    }
+    let path = "/root/children/1/children/0";
+    let gauge = next.pointer(path).ok_or_else(unmapped_tracker)?;
+    if spec["description"] == shipped["description"] {
+        spec["description"] = next["description"].clone();
+    }
+    if from == "burn-tracker@v1" {
+        let mut ledgers = Vec::new();
+        find(&mut spec["root"], &|n| n["type"] == "tabs" && n["id"] == "ledger_tabs", &mut ledgers);
+        let [ledger] = ledgers.as_mut_slice() else { return Err(unmapped_tracker()) };
+        let tabs = ledger["tabs"].as_array_mut().ok_or_else(unmapped_tracker)?;
+        let metered = next.pointer("/root/children/2/children/0/tabs/3").ok_or_else(unmapped_tracker)?;
+        if tabs.iter().any(|t| t["id"] == metered["id"]) {
+            return Err(unmapped_tracker());
+        }
+        tabs.push(metered.clone());
+    }
+    let mut matches = Vec::new();
+    find(
+        &mut spec["root"],
+        &|node| {
+            node["type"] == "embedded_widget"
+                && (node.get("widgetId").is_some() || node.get("widgetSlug").is_some())
+                && ["widgetId", "widgetSlug"].iter().all(|k| node.get(*k).is_none_or(|v| v == &gauge[*k]))
+        },
+        &mut matches,
+    );
+    let [block] = matches.as_mut_slice() else { return Err(unmapped_tracker()) };
+    if to == "burn-tracker@v4" {
+        let cash = &mut block["bindings"]["cashInBank"];
+        if cash["kind"] != "value" || !(cash["value"].is_number() || cash["value"].is_null()) {
+            return Err(unmapped_tracker());
+        }
+        cash["valueType"] = json!("number");
+        // Even the exact sample may be the person's real balance. Only they can decide.
+        if cash["value"].as_f64() == Some(4_200_000.0) {
+            cash["unconfirmed"] = json!(true);
+        }
+        let cap = &mut block["bindings"]["hardCap"];
+        if cap["kind"] != "value" || !(cap["value"].is_number() || cap["value"].is_null()) {
+            return Err(unmapped_tracker());
+        }
+        if cap["value"].as_f64() == Some(300_000.0) {
+            cap["valueType"] = json!("number");
+            cap["unconfirmed"] = json!(true);
+            // Only the original linked target follows the gauge. Keep independent targets intact.
+            let mut cards = Vec::new();
+            let target = shipped.pointer("/root/children/0/children/0/capTarget").ok_or_else(unmapped_tracker)?;
+            find(
+                &mut spec["root"],
+                &|node| node["type"] == "kpi_card" && node["id"] == "kpi_month_spend" && &node["capTarget"] == target,
+                &mut cards,
+            );
+            if let [card] = cards.as_mut_slice() {
+                card["capTarget"]["unconfirmed"] = json!(true);
+            }
+        }
+    }
+    Ok(spec)
 }
 
 /// A widget an upgrade keeps takes the new version's markup (`htmlBundle`) when it still has exactly the markup

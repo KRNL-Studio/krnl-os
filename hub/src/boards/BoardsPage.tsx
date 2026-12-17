@@ -18,7 +18,6 @@ import { QueryState } from '@/shell/QueryState';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
-import { useIsMobile } from '@/hooks/use-mobile';
 import { folderMoveItems } from '@/folders/FolderUI';
 import { dragProps, useFileItem, useFolders, type FolderTree } from '@/folders/model';
 import { useChecked, useEscapeClears } from '@/lib/selection';
@@ -53,7 +52,6 @@ export function BoardsPage() {
 
 function BoardsList({ projectId }: { projectId: string | undefined }) {
   const w = useWorkspace();
-  const mobile = useIsMobile();
   const backend = useConvex();
   const listArgs = useMemo(
     () => ({ workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> }),
@@ -167,7 +165,7 @@ function BoardsList({ projectId }: { projectId: string | undefined }) {
           <Toolbar
             filter={{ fields, value: filters, onChange: setFilters, text }}
             action={
-              canEdit && !mobile ? { label: 'New board', icon: Plus, onClick: () => setChoosing(true) } : undefined
+              canEdit ? { label: 'New board', icon: Plus, onClick: () => setChoosing(true) } : undefined
             }
           />
         }
@@ -187,7 +185,7 @@ function BoardsList({ projectId }: { projectId: string | undefined }) {
               <Empty
                 line="No boards yet"
                 action={
-                  canEdit && !mobile ? { label: 'New board', icon: Plus, onClick: () => setChoosing(true) } : undefined
+                  canEdit ? { label: 'New board', icon: Plus, onClick: () => setChoosing(true) } : undefined
                 }
               />
             )

@@ -16,6 +16,7 @@ import {
   type Reply,
   type Shot,
 } from './protocol';
+import { fetchHandoffMode, NO_APP_BEFORE, type HandoffMode } from '../handoffMode';
 
 type Site = { id: string; name: string; origins: string[] };
 
@@ -26,6 +27,8 @@ let parentOrigin: string | null = null;
 let parentProtocol = 0;
 let token: string | null = null;
 let popup: Window | null = null;
+/** How Connect is approved on this KRNL OS: said on the card before anyone presses it (F22). */
+let handoff: HandoffMode | null = null;
 
 function remembered(origin: string): string | null {
   try {
@@ -194,7 +197,10 @@ function render() {
     button.type = 'button';
     button.textContent = popup ? 'Waiting for KRNL OS…' : 'Connect to KRNL OS';
     button.onclick = connect;
-    note.textContent = 'Only people in the project can connect. The site never sees your KRNL OS sign-in.';
+    note.textContent =
+      handoff === 'app'
+        ? NO_APP_BEFORE
+        : 'Only people in the project can connect. The site never sees your KRNL OS sign-in.';
     main.append(h, p, button, note);
   }
   document.body.replaceChildren(main);
@@ -223,3 +229,11 @@ function connect() {
 }
 
 render();
+void fetchHandoffMode().then((mode) => {
+  handoff = mode;
+  // Keep keyboard focus on Connect if the setting arrives after the card.
+  if (mode === 'app' && !token) {
+    const note = document.querySelector('.muted');
+    if (note) note.textContent = NO_APP_BEFORE;
+  }
+});

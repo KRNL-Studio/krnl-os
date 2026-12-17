@@ -61,16 +61,14 @@ import {
 } from '@/components/ui/command';
 import { atLeast, isAdmin, NEW_ISSUE_EVENT, useShellActions, useWorkspace, type WorkspaceData } from './workspace';
 import { listedProjects, offersAgents, offersKnowledge, projectPages } from './projectPages';
-import { markColour } from './projectColour';
+import { markFill } from './projectColour';
 import { useLocality } from './locality';
 import { useRegisteredSuggestions, type CommandSuggestion } from './commandSuggestions';
+import { useProjectTools } from '@/pages/projectTools';
+import { bestPages, menuFilter, PER_GROUP, type Listed } from './commandFilter';
 
 const NewIssueDialog = lazy(() => import('@/issues/NewIssue').then((m) => ({ default: m.NewIssueDialog })));
 
-/** A project's pages the menu offers when you type: the ones the sidebar lists under a project. */
-const PROJECT_PAGES = new Set(['chat', 'issues', 'docs', 'boards', 'apps']);
-/** Records of one kind shown while typing (spec 4.5). */
-const PER_GROUP = 6;
 const SUGGESTIONS = 4;
 
 type Page = 'root' | 'new-issue' | 'theme' | 'texture';
@@ -98,13 +96,13 @@ const TEXTURES: { value: Texture; label: string }[] = [
   { value: 'grain', label: 'Grain' },
 ];
 
-/** The 8 px project mark (spec 2.5): the mapped colour, mixed toward the ground. */
+/** The 8 px project mark (spec 2.5). */
 function Mark({ color }: { color?: string }) {
   return (
     <span className="grid size-4 shrink-0 place-items-center" aria-hidden>
       <span
         className="size-2 rounded-full"
-        style={{ background: `color-mix(in oklab, ${markColour(color)} 65%, var(--background))` }}
+        style={{ background: markFill(color) }}
       />
     </span>
   );
@@ -330,7 +328,8 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
   const { openShortcuts } = useShellActions();
   const local = useLocality() === 'local';
   const registered = useRegisteredSuggestions();
-  // A phone's field row also holds Cancel, so its placeholders are short enough never to be cut.
+  // A phone's field row also holds Cancel, so with a step or a chip in it too the placeholder is short enough never to
+  // be cut. Otherwise it reads in full, as on a computer.
   const phone = useIsMobile();
 
   const [page, setPage] = useState<Page>(start);
@@ -380,14 +379,20 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
   const newDoc = m.newDoc;
   const newBoard = m.newBoard;
 
-  // Suggestions: what the page offers, then the project's other pages when you are in one.
+  /** Every page of a project this person may open: Overview, the working pages, the set-up tools (spec 4.2: reached
+   *  from settings, the "⋯" menu and here) and the project's settings for those who can change them. */
+  const pagesOf = ({ project, perms }: (typeof projects)[number]): Listed[] => {
+    const root = `${base}/p/${project._id}`;
+    const listed: Listed[] = projectPages(root, perms, hasAppPages, local)
+      .filter((t) => t.show)
+      .map((t) => ({ key: t.key, label: t.label, icon: t.icon, to: t.to, tool: t.place === 'tool' }));
+    if (isAdmin(w) || perms.issues === 'edit') listed.push({ key: 'settings', label: 'Project settings', icon: Settings, to: `${root}/settings` });
+    return listed;
+  };
+
+  // Suggestions: what the page on screen offers.
   const suggestions: CommandSuggestion[] = [...registered];
   if (current) {
-    const root = `${base}/p/${current.project._id}`;
-    for (const t of projectPages(root, current.perms, hasAppPages)) {
-      if (!t.show || !PROJECT_PAGES.has(t.key) || pathname.startsWith(t.to)) continue;
-      suggestions.push({ id: `here:${t.key}`, label: t.label, meta: current.project.name, icon: t.icon, onSelect: () => navigate(t.to) });
-    }
     if (matchPath('/w/:workspaceId/p/:projectId/issues/:issueId', pathname)) {
       suggestions.unshift({
         id: 'here:copy-link',
@@ -426,7 +431,7 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
     body = (
       <CommandGroup heading="Projects">
         {issueProjects.map(({ project }) => (
-          <CommandItem key={project._id} value={project.name} onSelect={run(() => setIssueIn(project._id))}>
+          <CommandItem key={project._id} value={`proj:${project._id}`} keywords={[project.name]} onSelect={run(() => setIssueIn(project._id))}>
             <Mark color={project.color} />
             <CommandLabel>{project.name}</CommandLabel>
           </CommandItem>
@@ -491,6 +496,10 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
               </CommandItem>
             ))}
           </CommandGroup>
+        )}
+        {/* In a project, its pages, so none is more than a menu away (spec 4.5). */}
+        {!typing && current && (
+          <HereGroup entry={current} pages={pagesOf(current)} root={`${base}/p/${current.project._id}`} admin={isAdmin(w)} pathname={pathname} go={go} />
         )}
         <CommandGroup heading="Actions">
           {issueProjects.length > 0 && (
@@ -574,40 +583,29 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
         </CommandGroup>
         {projects.length > 0 && (
           <CommandGroup heading="Projects">
-            {projects.map(({ project, perms }) => {
-              const root = `${base}/p/${project._id}`;
+            {projects.map((p) => {
+              const { project } = p;
               return [
-                <CommandItem key={project._id} value={`Project ${project.name}`} onSelect={go(root)}>
+                <CommandItem key={project._id} value={`proj:${project._id}`} keywords={[project.name, 'Project']} onSelect={go(`${base}/p/${project._id}`)}>
                   <Mark color={project.color} />
                   <CommandLabel>{project.name}</CommandLabel>
                 </CommandItem>,
-                // A project's own pages only while typing ("launch iss"), so the empty menu lists each project once.
+                // Any page of any project while typing ("launch rel"), so the empty menu lists each project once. Only the
+                // few that match are rendered, so many projects do not mean thousands of rows on every key.
                 ...(typing
-                  ? projectPages(root, perms, hasAppPages)
-                      .filter((t) => t.show && PROJECT_PAGES.has(t.key))
-                      .map((t) => (
-                        <CommandItem key={`${project._id}:${t.key}`} value={`${project.name} ${t.label}`} onSelect={go(t.to)}>
-                          <t.icon />
-                          <CommandLabel>{t.label}</CommandLabel>
-                          <CommandMeta>{project.name}</CommandMeta>
-                        </CommandItem>
-                      ))
-                      // Project settings, for those who can change them (a guest who reads issues has nothing to set).
-                      .concat(
-                        isAdmin(w) || perms.issues === 'edit'
-                          ? [
-                              <CommandItem
-                                key={`${project._id}:settings`}
-                                value={`${project.name} Project settings`}
-                                onSelect={go(`${root}/settings`)}
-                              >
-                                <Settings />
-                                <CommandLabel>Project settings</CommandLabel>
-                                <CommandMeta>{project.name}</CommandMeta>
-                              </CommandItem>,
-                            ]
-                          : [],
-                      )
+                  ? bestPages(project.name, pagesOf(p), q).map((t) => (
+                      <CommandItem
+                        key={`${project._id}:${t.key}`}
+                        // A pure key keeps two projects with one name apart: cmdk picks a row by its value.
+                        value={`proj:${project._id}:${t.key}`}
+                        keywords={[project.name, t.label]}
+                        onSelect={go(t.to)}
+                      >
+                        <t.icon />
+                        <CommandLabel>{t.label}</CommandLabel>
+                        <CommandMeta>{project.name}</CommandMeta>
+                      </CommandItem>
+                    ))
                   : []),
               ];
             })}
@@ -618,8 +616,8 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
             {w.channels.map((c) => (
               <CommandItem
                 key={c._id}
-                value={`Channel ${c.name}`}
-                keywords={[`#${c.name}`]}
+                value={`chan:${c._id}`}
+                keywords={[`#${c.name}`, 'Channel']}
                 onSelect={go(c.projectId ? `${base}/p/${c.projectId}/chat/${c._id}` : `${base}/chat/${c._id}`)}
               >
                 <Hash />
@@ -648,6 +646,7 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
     <Command
       label="Command menu"
       size="lg"
+      filter={menuFilter}
       loop
       value={selected}
       onValueChange={setSelected}
@@ -660,7 +659,7 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
       }}
     >
       <CommandInput
-        placeholder={phone ? (step ? 'Choose…' : 'Search…') : (step?.placeholder ?? 'Search or type a command…')}
+        placeholder={phone && step ? 'Choose…' : phone && scope && page === 'root' ? 'Search…' : (step?.placeholder ?? 'Search or type a command…')}
         value={q}
         onValueChange={setQ}
         onKeyDown={onKeyDown}
@@ -689,5 +688,40 @@ function Palette({ menu: m, start }: { menu: Menu; start: Page }) {
         ]}
       />
     </Command>
+  );
+}
+
+/**
+ * The project on screen and its pages, before anyone types: Overview, the tabs and its settings, and a set-up tool
+ * only where it is set up here, as the project's "⋯" menu lists them (spec 4.2). Typing reaches every tool.
+ */
+function HereGroup({
+  entry,
+  pages,
+  root,
+  admin,
+  pathname,
+  go,
+}: {
+  entry: ReturnType<typeof listedProjects>[number];
+  pages: Listed[];
+  root: string;
+  admin: boolean;
+  pathname: string;
+  go: (to: string) => () => void;
+}) {
+  const tools = useProjectTools(entry.project._id, root, entry.perms, admin);
+  const on = new Set(tools.filter((t) => t.on).map((t) => t.key));
+  return (
+    <CommandGroup heading={entry.project.name}>
+      {pages
+        .filter((t) => (!t.tool || on.has(t.key)) && t.to !== pathname)
+        .map((t) => (
+          <CommandItem key={t.key} value={`here:${t.key}`} keywords={[t.label]} onSelect={go(t.to)}>
+            <t.icon />
+            <CommandLabel>{t.label}</CommandLabel>
+          </CommandItem>
+        ))}
+    </CommandGroup>
   );
 }

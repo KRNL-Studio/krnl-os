@@ -15,6 +15,7 @@ export const menuRow =
 export const menuWidth = { sm: "w-48", md: "w-60", lg: "w-80" } as const
 
 import { Menu as MenuPrimitive } from "@base-ui/react/menu"
+import { useIsMobile } from "@/hooks/use-mobile"
 import { cn } from "@/lib/utils"
 import { ChevronRightIcon, CheckIcon } from "lucide-react"
 
@@ -252,10 +253,13 @@ function DropdownMenuSeparator({
   )
 }
 
+/** A row's keys. A phone has no keyboard to press them on, so no menu shows them there. */
 function DropdownMenuShortcut({
   className,
   ...props
 }: React.ComponentProps<"span">) {
+  const phone = useIsMobile()
+  if (phone) return null
   return (
     <span
       data-slot="dropdown-menu-shortcut"

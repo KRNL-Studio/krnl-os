@@ -414,6 +414,15 @@ fn bundled_sqlcipher_includes_the_wal_reset_fix() {
     assert!(krnl_store::rusqlite::version_number() >= 3_051_003);
 }
 
+/// RUSTSEC-2026-0459 (CVE-2026-119375): SQLite before 3.54.0 can hand back uninitialised page cache memory
+/// when it opens a database with a `-wal` file of another page size. The store opens its own files, but a
+/// restore or a move opens files from elsewhere.
+#[test]
+fn bundled_sqlcipher_has_the_sqlite_wal_page_size_fix() {
+    let version = krnl_store::rusqlite::version_number();
+    assert!(version >= 3_054_000, "SQLite {}", krnl_store::rusqlite::version());
+}
+
 #[test]
 fn the_path_based_producer_refuses_a_newer_schema_without_pruning() {
     let dir = scratch("newer-schema");

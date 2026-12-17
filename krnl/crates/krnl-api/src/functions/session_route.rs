@@ -15,8 +15,10 @@ use krnl_store::{Doc, Order, Read};
 use serde_json::{json, Value};
 
 use super::js::truthy;
-use super::now_ms;
 use super::scan::take_visible;
+use super::{now_ms, str_of};
+use crate::access::foreign_starters;
+use crate::rpc::Ctx;
 
 /// shared/claims.ts `CLAIM_LAPSE_MS`: how long a claim, and a session, lasts without a word.
 const CLAIM_LAPSE_MS: f64 = 30.0 * 60_000.0;
@@ -82,13 +84,63 @@ pub(crate) fn session_for(r: &Read, viewer: &Viewer, agent_id: &str, n: About) -
     Ok(None)
 }
 
+/// `mayPush` for a stored item, now: `may_push_item`, and `held_starters_may_push` for the device its actor is on.
+pub(crate) fn may_push(ctx: &Ctx, r: &Read, key: &Doc, n: &Doc) -> AppResult<bool> {
+    let actor = n.get("actorId").and_then(Value::as_str);
+    Ok(may_push_item(r, key, n)? && held_starters_may_push(ctx, r, key, actor)?)
+}
+
+/// `mayPush` for a stored item, from what it holds: who acted, the run they wrote in, and for a run's own
+/// notice, that run.
+pub(crate) fn may_push_item(r: &Read, key: &Doc, n: &Doc) -> AppResult<bool> {
+    let text = |field: &str| n.get(field).and_then(Value::as_str);
+    let own = if text("kind") == Some("run") { text("runId") } else { None };
+    may_push_from(r, key, text("actorId"), [text("actorRunId"), own])
+}
+
+/// Whether `id` may push into the sessions on `key`: its owner, or someone the owner turned push on for.
+fn pushes(key: &Doc, id: &str) -> bool {
+    key.get("createdBy") == Some(&json!(id))
+        || key
+            .get("runSettings")
+            .and_then(|s| s.get("push"))
+            .and_then(Value::as_array)
+            .is_some_and(|p| p.iter().any(|x| x == id))
+}
+
+/// While a run someone else started is held on the device an agent is on, its process can call with the device
+/// key (docs/folders.md), so each of that run's starters must be someone who may push too. True for a person, or
+/// an agent on no device. TS: lib/sessionRoute.ts mayPush
+pub(crate) fn held_starters_may_push(ctx: &Ctx, r: &Read, key: &Doc, actor_id: Option<&str>) -> AppResult<bool> {
+    let Some(actor) = given(actor_id).map(|id| r.get(Table::Members, id)).transpose()?.flatten() else {
+        return Ok(true);
+    };
+    let key_id = given(actor.get("agent").and_then(|g| g.get("keyId")).and_then(Value::as_str));
+    let Some(actor_key) = key_id
+        .filter(|_| actor.get("kind") == Some(&json!("agent")))
+        .map(|k| r.get(Table::ApiKeys, k))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(true);
+    };
+    Ok(foreign_starters(ctx, r, &actor_key)?.iter().all(|s| s.as_ref().is_some_and(|s| pushes(key, str_of(s, "_id")))))
+}
+
 /// `mayPush`: whether an item's sender may push into the device owner's running sessions (KOB-15):
-/// the owner, the owner's own agents, or someone the owner turned push on for. Anyone else's items
-/// wait in the inbox.
-pub(crate) fn may_push(r: &Read, key: &Doc, actor_id: Option<&str>) -> AppResult<bool> {
+/// the owner, the owner's own agents, or someone the owner turned push on for. An item a run wrote,
+/// or a run's own notice, is pushed only when every person the run answers to is one of those
+/// people, as a run resumes an interactive session only for its owner (docs/folders.md). Anyone
+/// else's items wait in the inbox.
+pub(crate) fn may_push_from(r: &Read, key: &Doc, actor_id: Option<&str>, runs: [Option<&str>; 2]) -> AppResult<bool> {
     let Some(actor_id) = given(actor_id) else { return Ok(false) };
-    let pushed = key.get("runSettings").and_then(|s| s.get("push")).and_then(Value::as_array);
-    if key.get("createdBy") == Some(&json!(actor_id)) || pushed.is_some_and(|p| p.iter().any(|x| x == actor_id)) {
+    for run_id in runs.into_iter().filter_map(given) {
+        let Some(run) = r.get(Table::Runs, run_id)? else { return Ok(false) };
+        if !answers_to(&run).iter().all(|id| pushes(key, id)) {
+            return Ok(false);
+        }
+    }
+    if pushes(key, actor_id) {
         return Ok(true);
     }
     let actor = r.get(Table::Members, actor_id)?;
@@ -100,6 +152,20 @@ pub(crate) fn may_push(r: &Read, key: &Doc, actor_id: Option<&str>) -> AppResult
         None => None,
     };
     Ok(actor_key.is_some_and(|k| !truthy(k.get("invited")) && k.get("createdBy") == key.get("createdBy")))
+}
+
+/// The people a run answers to: its accountable starters, or for a run from before they were kept,
+/// the one who stood behind it (access/runs.rs, `foreign_run`).
+fn answers_to(run: &Doc) -> Vec<String> {
+    match run.get("accountableStarterIds").and_then(Value::as_array) {
+        Some(ids) => ids.iter().map(|i| i.as_str().unwrap_or_default().to_owned()).collect(),
+        None => ["requesterOwnerId", "starterId", "requestedBy"]
+            .iter()
+            .find_map(|f| run.get(*f).and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -277,7 +343,7 @@ pub(crate) mod tests {
                 json!({ "workspaceId": x.ws, "kind": "agent", "name": "a", "agent": { "keyId": k } }),
             )
         };
-        let push = |key: &Doc, actor: Option<&str>| db.read(|r| may_push(r, key, actor));
+        let push = |key: &Doc, actor: Option<&str>| db.read(|r| may_push_from(r, key, actor, [None, None]));
         assert!(push(&device, Some(&x.rohit)), "the owner");
         assert!(!push(&device, Some(&sam)), "someone else");
         assert!(!push(&device, None));
@@ -286,5 +352,47 @@ pub(crate) mod tests {
         assert!(push(&device, Some(&agent_on(&key(&x.rohit, json!({}))))), "the owner's own agent");
         assert!(!push(&device, Some(&agent_on(&key(&x.rohit, json!({ "invited": true }))))), "an invited key's agent");
         assert!(!push(&device, Some(&agent_on(&key(&sam, json!({}))))), "someone else's agent");
+    }
+
+    #[test]
+    fn an_item_a_run_wrote_is_pushed_only_when_everyone_the_run_answers_to_may_push() {
+        let db = Db::new("route-push-run");
+        let x = room(&db);
+        let sam = db.put(Table::Members, json!({ "workspaceId": x.ws, "kind": "human", "name": "Sam" }));
+        let key = |push: Value| {
+            let k =
+                json!({ "workspaceId": x.ws, "label": "rog", "createdBy": x.rohit, "runSettings": { "push": push } });
+            db.get(Table::ApiKeys, &db.put(Table::ApiKeys, k)).unwrap()
+        };
+        let device = key(json!([]));
+        let mac = db.put(Table::ApiKeys, json!({ "workspaceId": x.ws, "label": "mac", "createdBy": x.rohit }));
+        let codex = db.put(
+            Table::Members,
+            json!({ "workspaceId": x.ws, "kind": "agent", "name": "codex@mac", "agent": { "keyId": mac } }),
+        );
+        let run = |fields: Value| {
+            let mut r = json!({ "workspaceId": x.ws, "agentId": codex, "status": "running", "requestedBy": x.rohit });
+            r.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            db.put(Table::Runs, r)
+        };
+        let rohits = run(json!({ "accountableStarterIds": [x.rohit] }));
+        let sams = run(json!({ "requestedBy": sam, "accountableStarterIds": [sam, x.rohit] }));
+        let older = run(json!({ "requesterOwnerId": x.rohit }));
+        let item = |fields: Value| {
+            let mut n = json!({ "kind": "mention", "actorId": codex });
+            n.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            n.as_object().unwrap().clone()
+        };
+        let push = |key: &Doc, n: Value| db.read(|r| may_push_item(r, key, &item(n)));
+        assert!(push(&device, json!({})), "the owner's own agent, in no run");
+        assert!(push(&device, json!({ "actorRunId": rohits })), "in a run the owner alone stands behind");
+        assert!(push(&device, json!({ "actorRunId": older })), "in a run from before starters were kept");
+        assert!(!push(&device, json!({ "actorRunId": sams })), "in a run someone else started");
+        assert!(!push(&device, json!({ "actorRunId": "gone" })), "in a run that is gone");
+        assert!(push(&key(json!([sam])), json!({ "actorRunId": sams })), "in a run of someone the owner lets push");
+        // A run's own notice is the run's words, whoever it names as the actor.
+        assert!(!push(&device, json!({ "kind": "run", "runId": sams })), "a notice from a run someone else started");
+        assert!(push(&device, json!({ "kind": "run", "runId": rohits })), "a notice from the owner's run");
+        assert!(push(&device, json!({ "runId": sams })), "another kind of item only names a run");
     }
 }

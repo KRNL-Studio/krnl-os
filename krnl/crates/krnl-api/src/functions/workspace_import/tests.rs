@@ -120,6 +120,17 @@ fn seed() -> Source {
 
 /// The export, as the browser builds it from `exports:plan` and `exports:page` (hub/src/export/runner.ts).
 fn export_zip(w: &World, who: &Identity, ws: &str, files: &[(&str, &[u8])]) -> (Vec<u8>, BTreeMap<String, Vec<Value>>) {
+    export_zip_edited(w, who, ws, files, |_| {})
+}
+
+/// An export as `export_zip` makes it, with its tables changed by `edit` first: a hand-made file.
+fn export_zip_edited(
+    w: &World,
+    who: &Identity,
+    ws: &str,
+    files: &[(&str, &[u8])],
+    edit: impl FnOnce(&mut BTreeMap<String, Vec<Value>>),
+) -> (Vec<u8>, BTreeMap<String, Vec<Value>>) {
     let plan = w.ok(who, "exports:plan", json!({ "workspaceId": ws }));
     let mut tables = BTreeMap::new();
     let mut attachments = Vec::new();
@@ -138,6 +149,7 @@ fn export_zip(w: &World, who: &Identity, ws: &str, files: &[(&str, &[u8])]) -> (
         }
         tables.insert(table.to_owned(), rows);
     }
+    edit(&mut tables);
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     zip.start_file("README.md", options).unwrap();
@@ -740,6 +752,392 @@ fn a_long_chain_below_a_missing_parent_leaves_in_one_pass() {
     assert_eq!(lookups, total);
 }
 
+#[test]
+fn a_page_with_a_table_too_wide_to_lay_out_is_named_and_nothing_comes_in() {
+    let w = World::new("import-wide-table");
+    let before = w.ok(&w.owner, "workspaces:mine", json!({})).as_array().unwrap().len();
+    let docs_before = count_all(&w, Table::Docs);
+    // As a page stored before the core's width limit exports: its blocks, and its Markdown carrying the
+    // table in an atlas-block fence.
+    let cell = json!({ "type": "tableCell", "content": [], "props": { "colspan": 600 } });
+    let spanned = json!([{ "id": "t", "type": "table", "props": {}, "children": [],
+        "content": { "type": "tableContent", "columnWidths": [null], "rows": [{ "cells": ["first"] }, { "cells": [cell, cell] }] } }]);
+    let markdown = krnl_docs::blocknote::blocks_to_markdown(spanned.as_array().unwrap());
+    assert!(markdown.contains("atlas-block"), "{markdown}");
+    // As the editor makes a wide table, every row as wide, here with its Markdown a pipe table, as Markdown
+    // written by hand can hold one.
+    let even = json!([{ "id": "t", "type": "table", "props": {}, "children": [], "content": { "type": "tableContent",
+        "columnWidths": vec![Value::Null; 1001], "rows": vec![json!({ "cells": vec![json!("x"); 1001] }); 2] } }]);
+    let row = |cell: &str| format!("|{}", format!(" {cell} |").repeat(1001));
+    let even_markdown = format!("{}\n{}\n{}\n", row("a"), row("---"), row("x"));
+    for (blocks, markdown) in [(spanned, markdown), (even, even_markdown)] {
+        let ws = new_id(Table::Workspaces);
+        let member = new_id(Table::Members);
+        let tables = [
+            ("tables/workspaces.json", json!([{ "_id": ws, "_creationTime": 1.0, "name": "Wide", "color": "blue" }])),
+            (
+                "tables/members.json",
+                json!([{ "_id": member, "_creationTime": 1.0, "workspaceId": ws, "kind": "human",
+                         "name": "Rohit", "role": "owner", "userId": new_id(Table::Users) }]),
+            ),
+            (
+                "tables/docs.json",
+                json!([{ "_id": new_id(Table::Docs), "_creationTime": 1.0, "workspaceId": ws, "title": "Wide sheet",
+                         "markdown": markdown, "blocks": blocks, "createdBy": member, "updatedBy": member,
+                         "updatedAt": 0, "archived": false }]),
+            ),
+        ];
+        let texts: Vec<(&str, String)> = tables.iter().map(|(n, v)| (*n, v.to_string())).collect();
+        let bytes = zip_of(&texts.iter().map(|(n, t)| (*n, t.as_str())).collect::<Vec<_>>());
+        let error = import_into(&w, &w.owner, bytes).unwrap_err();
+        let Some(AppError::App { code: "bad_request", message }) = Some(&error) else { panic!("{error}") };
+        assert_eq!(
+            message,
+            "\"Wide sheet\" has a table with more than 1,000 columns, 1,000 rows or 10,000 cells, so nothing was \
+             imported. Split the table into smaller ones, export again and import the new file"
+        );
+        assert_eq!(w.ok(&w.owner, "workspaces:mine", json!({})).as_array().unwrap().len(), before);
+        assert_eq!(count_all(&w, Table::Docs), docs_before);
+    }
+}
+
+/// Uploads `bytes` through `/api/attachments` for a channel or an issue (`key`), as the composer does, and
+/// returns the stored id.
+async fn attach(app: &Arc<crate::App>, key: &str, id: &str, name: &str, bytes: &[u8]) -> String {
+    use axum::body::{to_bytes, Body};
+    use tower::ServiceExt;
+    let send = |method: &str, path: String, upload_key: Option<String>, body: Vec<u8>| {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:0")
+            .header("authorization", format!("Bearer {}", app.token));
+        if let Some(k) = upload_key {
+            req = req.header("x-atlas-upload-key", k);
+        }
+        let router = crate::router(app.clone());
+        async move {
+            let res = router.oneshot(req.body(Body::from(body)).unwrap()).await.unwrap();
+            let status = res.status().as_u16();
+            let body = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null))
+        }
+    };
+    let start = json!({ key: id, "name": name, "contentType": "application/octet-stream", "size": bytes.len(),
+                        "sha256": hex::encode(sha2::Sha256::digest(bytes)) });
+    let (status, session) = send("POST", "/api/attachments/start".into(), None, start.to_string().into_bytes()).await;
+    assert_eq!(status, 200, "{session}");
+    let (upload, upload_key) =
+        (session["uploadId"].as_str().unwrap().to_owned(), session["uploadKey"].as_str().unwrap().to_owned());
+    let (status, _) =
+        send("PUT", format!("/api/attachments/{upload}/chunk/0"), Some(upload_key.clone()), bytes.to_vec()).await;
+    assert_eq!(status, 200);
+    let (status, done) = send("POST", format!("/api/attachments/{upload}/finish"), Some(upload_key), vec![]).await;
+    assert_eq!(status, 200, "{done}");
+    done["storageId"].as_str().unwrap().to_owned()
+}
+
+fn readable(w: &World, who: &Identity, id: &str) -> bool {
+    !w.ok(who, "filesAccess:read", json!({ "storageId": id })).is_null()
+}
+
+fn content_type(w: &World, id: &str) -> String {
+    w.app.store.read(|r| Ok(str_of(&r.get(Table::Storage, id)?.unwrap(), "contentType").to_owned())).unwrap()
+}
+
+/// The files of every kind of row that holds one (F01): a chat message, an issue's description and comment, a Dev
+/// mode screenshot, a page, a database row's Files cell, and a board image. Exported, imported into an empty core,
+/// and exported again: every file comes back, readable through what holds it, and one the export lacks is named.
+#[tokio::test]
+async fn every_kind_of_file_comes_back_through_an_export_and_an_import_and_a_missing_one_is_reported() {
+    let s = World::new("import-files-source");
+    let ws = s.ws.clone();
+    let bytes = |name: &str| format!("the bytes of {name}").into_bytes();
+    // #general's topic and last message time come over too, since the new workspace has its own #general.
+    s.patch(Table::Channels, &s.general, json!({ "topic": format!("Daily notes, see /w/{ws}/inbox") }));
+
+    // Chat: one message with two files, and one whose file the export will not hold.
+    let notes = attach(&s.app, "channelId", &s.general, "notes.txt", &bytes("notes.txt")).await;
+    let sketch = attach(&s.app, "channelId", &s.general, "sketch.png", &bytes("sketch.png")).await;
+    s.ok(
+        &s.owner,
+        "messages:deliver",
+        json!({ "channelId": s.general, "body": "see attached", "files": [
+            { "storageId": notes, "name": "notes.txt" }, { "storageId": sketch, "name": "sketch.png" }] }),
+    );
+    let lost = attach(&s.app, "channelId", &s.general, "lost.pdf", &bytes("lost.pdf")).await;
+    s.ok(
+        &s.owner,
+        "messages:deliver",
+        json!({ "channelId": s.general, "body": "this one", "files": [{ "storageId": lost, "name": "lost.pdf" }] }),
+    );
+
+    // Issues: a description file, a comment's file and a Dev mode pin's screenshot.
+    let project = s.ok(&s.owner, "projects:create", json!({ "workspaceId": ws, "name": "Website" }));
+    let issue = s.ok(&s.owner, "issues:create", json!({ "projectId": project, "title": "Broken header" }));
+    let issue = issue["id"].as_str().unwrap().to_owned();
+    let spec = attach(&s.app, "issueId", &issue, "spec.txt", &bytes("spec.txt")).await;
+    s.ok(
+        &s.owner,
+        "attachments:attachToIssue",
+        json!({ "issueId": issue, "files": [{ "storageId": spec, "name": "spec.txt" }] }),
+    );
+    let log = attach(&s.app, "issueId", &issue, "log.txt", &bytes("log.txt")).await;
+    s.ok(
+        &s.owner,
+        "issues:comment",
+        json!({ "issueId": issue, "body": "", "files": [{ "storageId": log, "name": "log.txt" }] }),
+    );
+    let shot =
+        s.app.store.write(|t| storage::store_imported(t, &s.app, &ws, &s.me, "image/png", &bytes("shot.png"))).unwrap();
+    s.put(
+        Table::IssueMedia,
+        json!({ "workspaceId": ws, "issueId": issue, "storageId": shot, "createdBy": s.me, "name": "web-1-page.png",
+                "contentType": "image/png", "size": bytes("shot.png").len(), "role": "page" }),
+    );
+
+    // A page's file, and a database row whose Files cell holds its page's file.
+    let page = s.ok(&s.owner, "docs:create", json!({ "workspaceId": ws, "title": "Plan" }));
+    let page = page.as_str().unwrap().to_owned();
+    let deck = s
+        .app
+        .store
+        .write(|t| storage::store_imported(t, &s.app, &ws, &s.me, "application/pdf", &bytes("deck.pdf")))
+        .unwrap();
+    s.put(
+        Table::DocMedia,
+        json!({ "workspaceId": ws, "docId": page, "storageId": deck, "createdBy": s.me, "name": "deck.pdf",
+                "contentType": "application/pdf", "size": bytes("deck.pdf").len() }),
+    );
+    let database = s.put(
+        Table::Databases,
+        json!({ "workspaceId": ws, "name": "Assets", "description": "", "properties": [
+                    { "id": "title", "name": "Name", "type": "title" }, { "id": "f", "name": "Files", "type": "files" }],
+                "rowCount": 1, "nextSequence": 2, "createdBy": s.me, "archived": false }),
+    );
+    let row = s.put(
+        Table::DatabaseRows,
+        json!({ "workspaceId": ws, "databaseId": database, "values": { "title": "Logo" }, "order": 1,
+                "createdBy": s.me, "editedBy": s.me, "editedAt": 1.0, "archived": false, "sequence": 1, "searchText": "logo" }),
+    );
+    let row_page = s.put(
+        Table::Docs,
+        json!({ "workspaceId": ws, "title": "Logo", "markdown": "", "databaseRowId": row, "createdBy": s.me,
+                "updatedBy": s.me, "updatedAt": 1.0, "archived": false }),
+    );
+    let logo =
+        s.app.store.write(|t| storage::store_imported(t, &s.app, &ws, &s.me, "image/png", &bytes("logo.png"))).unwrap();
+    s.put(
+        Table::DocMedia,
+        json!({ "workspaceId": ws, "docId": row_page, "storageId": logo, "createdBy": s.me, "name": "logo.png",
+                "contentType": "image/png", "size": bytes("logo.png").len() }),
+    );
+    s.patch(Table::DatabaseRows, &row, json!({ "pageId": row_page, "values": { "title": "Logo", "f": [logo] } }));
+
+    // A board's image: named by its hash, as `boards:attach` names one, with no type of its own on the row.
+    let board = s.put(
+        Table::Boards,
+        json!({ "workspaceId": ws, "name": "Map", "theme": "light", "board": "{\"cards\":[]}", "snapshotAt": 0,
+                "createdBy": s.me, "updatedBy": s.me, "updatedAt": 1.0, "archived": false }),
+    );
+    let image = s
+        .app
+        .store
+        .write(|t| storage::store_imported(t, &s.app, &ws, &s.me, "image/png", &bytes("board.png")))
+        .unwrap();
+    s.put(Table::BoardMedia, json!({ "boardId": board, "name": "0123456789abcdef.png", "storageId": image }));
+
+    let general_before = s.app.store.read(|r| r.get(Table::Channels, &s.general)).unwrap().unwrap();
+    let named: Vec<(&str, Vec<u8>)> = [
+        (&notes, "notes.txt"),
+        (&sketch, "sketch.png"),
+        (&spec, "spec.txt"),
+        (&log, "log.txt"),
+        (&shot, "shot.png"),
+        (&deck, "deck.pdf"),
+        (&logo, "logo.png"),
+        (&image, "board.png"),
+    ]
+    .into_iter()
+    .map(|(id, name)| (id.as_str(), bytes(name)))
+    .collect();
+    let files: Vec<(&str, &[u8])> = named.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+
+    // The export lists every file, `lost.pdf` included, though the archive will not hold that one.
+    let (zip, exported) = export_zip(&s, &s.owner, &ws, &files);
+    let listed: HashSet<String> = exported["messages"]
+        .iter()
+        .flat_map(|m| m["files"].as_array().cloned().unwrap_or_default())
+        .map(|f| f["storageId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(listed, HashSet::from([notes.clone(), sketch.clone(), lost.clone()]));
+
+    let to = World::new("import-files-target");
+    let report = import_into(&to, &to.owner, zip).unwrap();
+    let new_ws = report["workspaceId"].as_str().unwrap().to_owned();
+    // Eight files came in, and the summary says one did not.
+    assert_eq!(report["files"], 8, "{report}");
+    let left = left_out_of(&report);
+    assert_eq!(left["messageFiles"]["rows"], 1, "{report}");
+    assert!(left["messageFiles"]["why"].as_str().unwrap().contains("not in the export"), "{report}");
+    // The key is not a table's: a table's key counts that table's rows, and no claim row was left out.
+    assert!(!left.contains_key("messageMedia"), "{report}");
+
+    // Each file is readable in the new workspace through what holds it, with its bytes and its type.
+    let read_back = |id: &str, want: &[u8]| {
+        assert!(readable(&to, &to.owner, id), "{id} is not readable");
+        let meta = to.app.store.read(|r| storage::get_metadata(r, id)).unwrap().unwrap();
+        assert_eq!(
+            meta.sha256,
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sha2::Sha256::digest(want))
+        );
+    };
+    let messages = rows_of(&to, &new_ws, Table::Messages);
+    let with_files = messages.iter().find(|m| str_of(m, "body") == "see attached").unwrap();
+    let carried = with_files["files"].as_array().unwrap();
+    assert_eq!(
+        carried.iter().map(|f| f["name"].clone()).collect::<Vec<_>>(),
+        vec![json!("notes.txt"), json!("sketch.png")]
+    );
+    for (f, name) in carried.iter().zip(["notes.txt", "sketch.png"]) {
+        read_back(f["storageId"].as_str().unwrap(), &bytes(name));
+    }
+    let claims = rows_of(&to, &new_ws, Table::MessageMedia);
+    assert_eq!(claims.len(), 2);
+    for c in &claims {
+        assert_eq!(str_of(c, "messageId"), str_of(with_files, "_id"));
+        assert_eq!(str_of(c, "channelId"), str_of(with_files, "channelId"));
+    }
+    // The message whose file stayed behind came in without it, rather than with a name that opens nothing.
+    let without = messages.iter().find(|m| str_of(m, "body") == "this one").unwrap();
+    assert!(without.get("files").is_none(), "{without:?}");
+
+    let media = |t: Table, name: &str| {
+        rows_of(&to, &new_ws, t).into_iter().find(|m| str_of(m, "name") == name).unwrap_or_else(|| panic!("{name}"))
+    };
+    for (name, want) in [("spec.txt", "spec.txt"), ("log.txt", "log.txt"), ("web-1-page.png", "shot.png")] {
+        read_back(str_of(&media(Table::IssueMedia, name), "storageId"), &bytes(want));
+    }
+    let new_deck = str_of(&media(Table::DocMedia, "deck.pdf"), "storageId").to_owned();
+    read_back(&new_deck, &bytes("deck.pdf"));
+    let new_logo = str_of(&media(Table::DocMedia, "logo.png"), "storageId").to_owned();
+    read_back(&new_logo, &bytes("logo.png"));
+    let row = rows_of(&to, &new_ws, Table::DatabaseRows).into_iter().next().unwrap();
+    assert_eq!(row["values"]["f"], json!([new_logo]), "the Files cell names the file again");
+    let board_image = str_of(&media(Table::BoardMedia, "0123456789abcdef.png"), "storageId").to_owned();
+    read_back(&board_image, &bytes("board.png"));
+    assert_eq!(content_type(&to, &board_image), "image/png", "a board shows only an image stored as one");
+
+    // #general kept its topic and when its last message was sent.
+    let general = rows_of(&to, &new_ws, Table::Channels)
+        .into_iter()
+        .find(|c| str_of(c, "name") == "general" && c.get("projectId").is_none())
+        .unwrap();
+    assert_eq!(
+        general["topic"],
+        format!("Daily notes, see /w/{new_ws}/inbox"),
+        "the link in it leads to the new workspace"
+    );
+    assert_eq!(general["lastMessageAt"], general_before["lastMessageAt"]);
+    assert!(general_before["lastMessageAt"].is_number());
+
+    // Exported again from the new core, the same eight files are listed: nothing was lost on the way.
+    let (_, again) = export_zip(&to, &to.owner, &new_ws, &[]);
+    let mut listed_again = 0;
+    for table in ["messages", "issueMedia", "docMedia", "boardMedia"] {
+        for row in &again[table] {
+            listed_again += if table == "messages" { row["files"].as_array().map_or(0, Vec::len) } else { 1 };
+        }
+    }
+    assert_eq!(listed_again, 8);
+}
+
+/// A hand-made export can say anything of a message's files. What the message and its claims show of each (its
+/// name, size and type) is made again from the file as it was stored, as sending one makes it: never a size that is
+/// wrong or not a number, a type the file was not stored with, or a key of the file's own.
+#[tokio::test]
+async fn what_a_message_says_of_its_files_is_made_again_from_the_stored_file() {
+    let s = World::new("import-message-files-source");
+    let bytes = b"the bytes of notes.txt".to_vec();
+    let notes = attach(&s.app, "channelId", &s.general, "notes.txt", &bytes).await;
+    let sketch = attach(&s.app, "channelId", &s.general, "sketch.png", &bytes).await;
+    s.ok(
+        &s.owner,
+        "messages:deliver",
+        json!({ "channelId": s.general, "body": "see attached", "files": [
+            { "storageId": notes, "name": "notes.txt" }, { "storageId": sketch, "name": "sketch.png" }] }),
+    );
+    let page = s.ok(&s.owner, "docs:create", json!({ "workspaceId": s.ws, "title": "Plan" }));
+    let deck =
+        s.app.store.write(|t| storage::store_imported(t, &s.app, &s.ws, &s.me, "application/pdf", &bytes)).unwrap();
+    s.put(
+        Table::DocMedia,
+        json!({ "workspaceId": s.ws, "docId": page, "storageId": deck, "createdBy": s.me, "name": "deck.pdf",
+                "contentType": "application/pdf", "size": bytes.len() }),
+    );
+    let general = s.general.clone();
+    let (zip, _) =
+        export_zip_edited(&s, &s.owner, &s.ws, &[(&notes, &bytes), (&sketch, &bytes), (&deck, &bytes)], |tables| {
+            for m in tables.get_mut("messages").unwrap() {
+                let Some(files) = m.get_mut("files").and_then(Value::as_array_mut) else { continue };
+                for f in files.iter_mut() {
+                    let o = f.as_object_mut().unwrap();
+                    if o["name"] == "notes.txt" {
+                        o.insert("size".into(), json!(999_999_999));
+                        o.insert("contentType".into(), json!("text/html; evil=1"));
+                        o.insert("name".into(), json!("../notes\u{7}.txt"));
+                    } else {
+                        o.insert("size".into(), json!("big"));
+                        o.insert("contentType".into(), json!(12));
+                    }
+                    o.insert("href".into(), json!("https://example.com/x"));
+                }
+                // A file named twice, one that names another row of the export (its channel), and one not an object.
+                let twice = files[1].clone();
+                files.push(twice);
+                files.push(json!({ "storageId": &general, "name": "channel.bin" }));
+                files.push(json!(7));
+                // A second claim would also make the file on the page unreadable.
+                files.push(json!({ "storageId": deck, "name": "deck.pdf" }));
+            }
+        });
+
+    let to = World::new("import-message-files-target");
+    let report = import_into(&to, &to.owner, zip).unwrap();
+    let new_ws = report["workspaceId"].as_str().unwrap().to_owned();
+    let message =
+        rows_of(&to, &new_ws, Table::Messages).into_iter().find(|m| str_of(m, "body") == "see attached").unwrap();
+    let carried = message["files"].as_array().unwrap().clone();
+    assert_eq!(carried.len(), 2);
+    let claims = rows_of(&to, &new_ws, Table::MessageMedia);
+    for f in &carried {
+        let id = f["storageId"].as_str().unwrap();
+        let stored = to.app.store.read(|r| r.get(Table::Storage, id)).unwrap().unwrap();
+        // Only the four fields sending writes, each as the stored file says.
+        let mut keys: Vec<&str> = f.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["contentType", "name", "size", "storageId"], "{f}");
+        assert_eq!(f["size"], json!(bytes.len()), "{f}");
+        assert_eq!(f["contentType"], stored["contentType"], "{f}");
+        assert!(!f["name"].as_str().unwrap().contains(['/', '\\', '\u{7}']), "{f}");
+        // Its claim says the same, and nothing more of the file.
+        let claim = claims.iter().find(|c| str_of(c, "storageId") == id).unwrap();
+        for key in ["name", "size", "contentType"] {
+            assert_eq!(claim[key], f[key], "{key}: {claim:?}");
+        }
+        assert!(claim.get("href").is_none(), "{claim:?}");
+    }
+    let names: Vec<&str> = carried.iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(names, [".._notes_.txt", "sketch.png"]);
+    // The type each was stored with: the export's when it is a valid one, as an upload's is, else by its name.
+    let types: Vec<&str> = carried.iter().map(|f| f["contentType"].as_str().unwrap()).collect();
+    assert_eq!(types, ["text/html; evil=1", "image/png"]);
+    // One claim for each file, so each opens; the four others are left out and said to be.
+    let mine: Vec<_> = claims.iter().filter(|c| c["messageId"] == message["_id"]).collect();
+    assert_eq!(mine.len(), 2, "{mine:?}");
+    assert_eq!(left_out_of(&report)["messageFiles"]["rows"], 4);
+}
+
 /// A board and its changes come in only as a board and changes written here would: within the size, of a depth
 /// the canvas reads, of known change types, and with every place and size a number. The rest stay out and are
 /// reported, and the changes of a board that stays out go with it.
@@ -754,31 +1152,27 @@ fn a_board_or_change_a_write_would_refuse_stays_out_and_is_reported() {
         let ops = json!([op("h1", r#"{"type":"moveCard","cardId":"c","x":1,"y":2}"#)]);
         w.ok(&w.owner, "boards:appendOps", json!({ "boardId": board, "ops": ops }));
     }
-    let (_, mut tables) = export_zip(&w, &w.owner, &ws, &[]);
-    for row in tables.get_mut("boards").unwrap() {
-        if row["_id"] == bad {
-            row["board"] = json!(r#"{"cards":[{"id":"c","x":"0;position:fixed;inset:0","y":0}]}"#);
+    let (bytes, _) = export_zip_edited(&w, &w.owner, &ws, &[], |tables| {
+        for row in tables.get_mut("boards").unwrap() {
+            if row["_id"] == bad {
+                row["board"] = json!(r#"{"cards":[{"id":"c","x":"0;position:fixed;inset:0","y":0}]}"#);
+            }
         }
-    }
-    let ops = tables.get_mut("boardOps").unwrap();
-    let template = ops.iter().find(|o| o["boardId"] == good).unwrap().clone();
-    for (hid, change) in [
-        ("h2", r#"{"type":"constructor"}"#),
-        ("h3", r#"{"type":"moveCard","cardId":"c","x":"1px","y":2}"#),
-        ("h4", "not json"),
-    ] {
-        let mut row = template.clone();
-        row["_id"] = json!(new_id(Table::BoardOps));
-        row["hid"] = json!(hid);
-        row["op"] = json!(change);
-        ops.push(row);
-    }
-    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for (table, rows) in &tables {
-        zip.start_file(format!("tables/{table}.json"), zip::write::SimpleFileOptions::default()).unwrap();
-        zip.write_all(serde_json::to_string(rows).unwrap().as_bytes()).unwrap();
-    }
-    let report = import_into(&w, &w.owner, zip.finish().unwrap().into_inner()).unwrap();
+        let ops = tables.get_mut("boardOps").unwrap();
+        let template = ops.iter().find(|o| o["boardId"] == good).unwrap().clone();
+        for (hid, change) in [
+            ("h2", r#"{"type":"constructor"}"#),
+            ("h3", r#"{"type":"moveCard","cardId":"c","x":"1px","y":2}"#),
+            ("h4", "not json"),
+        ] {
+            let mut row = template.clone();
+            row["_id"] = json!(new_id(Table::BoardOps));
+            row["hid"] = json!(hid);
+            row["op"] = json!(change);
+            ops.push(row);
+        }
+    });
+    let report = import_into(&w, &w.owner, bytes).unwrap();
     let left = left_out_of(&report);
     assert_eq!(left["boards"]["rows"], 1, "{report}");
     assert_eq!(left["boards"]["why"], "Its board has a place or size that is not a number.");

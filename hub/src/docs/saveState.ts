@@ -1,4 +1,4 @@
-import { homeScopedKey } from '@/homes/scope';
+import { homeScopedKey, saveHomeItem } from '@/homes/scope';
 
 /** A blank title saves as "Untitled", so the two are the same title. */
 export function normalizeTitle(value: string) {
@@ -103,6 +103,13 @@ const BACKUP_PREFIX = 'atlas.unsaved.';
 const backupKey = (docId: string, homeId: string) => homeScopedKey(BACKUP_PREFIX + docId, homeId);
 const BACKUP_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
 
+/** The same age and shape checks for recovery and for the removal warning. */
+export function keptPageBackup(raw: string | null, now: number): PageBackup | null {
+  const backup = JSON.parse(raw ?? 'null') as PageBackup | null;
+  return Array.isArray(backup?.blocks) && typeof backup.savedAt === 'number' && now - backup.savedAt <= BACKUP_MAX_AGE
+    ? backup : null;
+}
+
 type Store = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
 function store(): Store | null {
@@ -115,8 +122,7 @@ function store(): Store | null {
 
 export function writeBackup(docId: string, blocks: unknown[], homeId: string, now = Date.now(), storage = store()) {
   try {
-    storage?.setItem(backupKey(docId, homeId), JSON.stringify({ blocks, savedAt: now } satisfies PageBackup));
-    return true;
+    return saveHomeItem(storage, backupKey(docId, homeId), JSON.stringify({ blocks, savedAt: now } satisfies PageBackup));
   } catch {
     // Full or blocked storage: the status line still says the typing is unsaved.
     return false;
@@ -142,21 +148,16 @@ export function readBackup(
   now = Date.now(),
   storage = store(),
 ): PageBackup | null {
-  let backup: PageBackup;
+  let backup: PageBackup | null;
   try {
     const raw = storage?.getItem(backupKey(docId, homeId));
     if (!raw) return null;
-    backup = JSON.parse(raw) as PageBackup;
+    backup = keptPageBackup(raw, now);
   } catch {
     clearBackup(docId, homeId, storage);
     return null;
   }
-  if (
-    !Array.isArray(backup?.blocks) ||
-    typeof backup.savedAt !== 'number' ||
-    now - backup.savedAt > BACKUP_MAX_AGE ||
-    JSON.stringify(backup.blocks) === JSON.stringify(current)
-  ) {
+  if (!backup || JSON.stringify(backup.blocks) === JSON.stringify(current)) {
     clearBackup(docId, homeId, storage);
     return null;
   }

@@ -126,7 +126,21 @@ impl Secrets {
         rand::rngs::OsRng.fill_bytes(&mut s.topic);
         s
     }
+
+    /// The secrets of a core on `store`. Realtime passes are signed with a secret of this database's own,
+    /// derived from its key and its device id (`Store::derive_secret`), so a pass handed out before a restart
+    /// still holds after it until it runs out: a window left open across a restart, or a server's deploy, can
+    /// join again with the pass it has, and its client then asks again for what it shows. A pass from another
+    /// database fails, even one opened with the same key. The topic secret is new on each launch, so the
+    /// topics a window had are not announced on again: the queries it asks again name the new ones.
+    pub fn of(store: &Store) -> Self {
+        let label = format!("{REALTIME_PASS_LABEL}:{}", store.device());
+        Secrets { realtime: store.derive_secret(&label), ..Secrets::random() }
+    }
 }
+
+/// The label of the secret realtime passes are signed with (`Secrets::of`).
+const REALTIME_PASS_LABEL: &str = "realtime-pass";
 
 pub struct App {
     pub store: Store,
@@ -277,7 +291,7 @@ impl Drop for SocketSlot {
 
 impl App {
     pub fn new(store: Store, identity: Identity, ui: Option<PathBuf>) -> Self {
-        let secrets = Secrets::random();
+        let secrets = Secrets::of(&store);
         let mut token = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut token);
         let kit_key = agent_kit::KitKey::from_seed(&store.derive_secret(agent_kit::KEY_LABEL));
@@ -620,7 +634,7 @@ async fn rpc(
         let calls = rpc::calls_of(body).len().max(1);
         let ip = pair::client_address(peer.as_ref().map(|p| p.0 .0));
         let caller = rpc_limit::rpc_caller(who, ip.as_deref());
-        let wait = app.rpc_limit.take(&caller, calls as u64, functions::now_ms(), app.rpc_limit.limit()).err()?;
+        let wait = app.rpc_limit.take(&caller, calls as u64, app.rpc_limit.now(), app.rpc_limit.limit()).err()?;
         let refused = json!({ "status": "error", "errorMessage": rpc_limit::TOO_MANY, "code": "rate_limited" });
         let mut answer = json_answer(StatusCode::TOO_MANY_REQUESTS, json!({ "results": vec![refused; calls] }));
         answer.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
@@ -750,6 +764,7 @@ async fn realtime_token(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
 /// Public: where the agent kit (atlas-live.mjs) listens for changes. Here that is this core itself, at
 /// the origin the request named (local_only has checked it), with the key the desktop UI is built
 /// with (hub/vite.desktop.config.ts). TS: hub/server/handler.ts:455-456, which answers any method.
+/// A token core also says it has invites (`invites: true`), which no other core and not legacy says.
 async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
     // A hosted core is usually behind a proxy that ends TLS.
@@ -761,6 +776,20 @@ async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if let Some(from) = app.moved_from.get() {
         body["movedFrom"] = json!(from);
     }
+    // A token core has invites and devices for its admin (remote_auth/invites.rs). The UI asks for those
+    // routes only where this says so, so no other core is sent a request it answers with 404.
+    if app.remote_auth.mode() == remote_auth::AuthMode::Token {
+        body["invites"] = json!(true);
+    }
+    // How Connect in dev mode is approved here, so the dev mode frame and page can say it before anyone presses
+    // it (hub/src/devmode): in the app's window; by signing in, in the browser (a server); or not at all until
+    // the app is open, on a core for one person with no window, such as krnl-serve started by hand, where a
+    // browser cannot sign in (mcp_handoff/devmode.rs). The hosted web app answers "sign-in".
+    body["devmodeHandoff"] = json!(match (app.devmode_handoff.has_window(), app.remote_auth.mode()) {
+        (true, _) => "window",
+        (false, remote_auth::AuthMode::Local) => "app",
+        (false, _) => "sign-in",
+    });
     json_answer(StatusCode::OK, body)
 }
 
@@ -1389,7 +1418,9 @@ pub fn serve_on(
 /// `serve_on` until `shutdown` resolves or the app shuts down (`App::begin_shutdown`, which `shutdown`
 /// resolving also starts): then no new connection is taken, the realtime sockets, the scheduler and
 /// the offloader are told to stop, and the task ends once the requests in flight have been answered
-/// (krnl-serve bounds how long it waits, with `App::finish_shutdown`).
+/// (krnl-serve bounds how long it waits, with `App::finish_shutdown`). By then no copy of the router, in a
+/// connection or a request, still holds the app. Work that holds the app outside the router (a realtime
+/// socket, a scheduled action) is what `App::finish_shutdown` waits for.
 pub fn serve_on_until(
     app: Arc<App>,
     listener: tokio::net::TcpListener,
@@ -1400,7 +1431,12 @@ pub fn serve_on_until(
     scheduler::start(&app);
     storage::start_offloader(&app);
     functions::github_poll::start(&app);
-    let router = router(app.clone());
+    // axum's graceful shutdown ends once each connection has been answered, which is just before that
+    // connection's task drops its copy of the router, and the router holds the app. So the router is
+    // wrapped with a sender that is dropped after it, wherever a copy goes, and the task ends only once
+    // the last sender has gone.
+    let (serving, mut released) = tokio::sync::mpsc::channel::<()>(1);
+    let router = Router::new().fallback_service(router(app.clone())).layer(axum::Extension(Serving(serving)));
     let stopping = async move {
         tokio::select! {
             _ = shutdown => app.begin_shutdown(),
@@ -1413,9 +1449,17 @@ pub fn serve_on_until(
         if let Err(e) = axum::serve(listener, router).with_graceful_shutdown(stopping).await {
             tracing::error!("server stopped: {e}");
         }
+        // No one sends: this resolves once every copy of the router, and with it each hold on the app,
+        // has been dropped.
+        released.recv().await;
     });
     Ok((port, task))
 }
+
+/// Held by every copy of the served router, and dropped after the router in it (axum's `AddExtension`
+/// drops what it wraps first), for `serve_on_until` to wait on.
+#[derive(Clone)]
+struct Serving(#[allow(dead_code)] tokio::sync::mpsc::Sender<()>);
 
 #[cfg(test)]
 mod tests {
@@ -1435,6 +1479,31 @@ mod tests {
         let store = Store::open_for_test(&dir.path().join("krnl.db"), &[3u8; 32]).unwrap();
         let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: "me@example.com".into() };
         (dir, App::new(store, me, None))
+    }
+
+    #[test]
+    fn a_realtime_pass_still_holds_after_the_core_restarts_on_the_same_database() {
+        // A window left open across a restart joins again with the pass it holds (F04): the new launch has to
+        // take it, while a core on another database refuses it, even one opened with the same key.
+        let (dir, first) = app("pass-restart");
+        let pass = realtime::pass(&first.secrets.realtime, Some("me"), &["w1".to_owned()], None);
+        let token = pass["pass"]["token"].as_str().unwrap().to_owned();
+        let topic = first.secrets.topic;
+        drop(first);
+        let store = Store::open_for_test(&dir.path().join("krnl.db"), &[3u8; 32]).unwrap();
+        let me = Identity { token_identifier: "local|me".into(), name: "Me".into(), email: String::new() };
+        let again = App::new(store, me, None);
+        let claims = realtime::verify(&again.secrets.realtime, &token).expect("the restarted core takes its own pass");
+        assert_eq!(claims.user.as_deref(), Some("me"));
+        assert_ne!(again.secrets.topic, topic, "the topic secret is still new on each launch");
+        let other_dir = test_dir("krnl-caller-pass-other-");
+        let other = Store::open_for_test(&other_dir.path().join("krnl.db"), &[3u8; 32]).unwrap();
+        let other = App::new(
+            other,
+            Identity { token_identifier: "local|me".into(), name: "Me".into(), email: String::new() },
+            None,
+        );
+        assert!(realtime::verify(&other.secrets.realtime, &token).is_none(), "another database's core refuses it");
     }
 
     fn naming(person: &str) -> HeaderMap {
@@ -1512,6 +1581,64 @@ mod tests {
         (out[9..12].parse().unwrap(), body)
     }
 
+    /// Once serving has ended, no connection still holds the app, so the database is free to open again,
+    /// as a core that restarts on the same folder does. Each round leaves connections open after their
+    /// answer, for the shutdown to close: that is when axum's shutdown ends just before a connection's
+    /// task lets go of the router.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn once_serving_has_ended_no_connection_holds_the_app() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for round in 0..100 {
+            let (_dir, app) = app("let-go");
+            let app = Arc::new(app);
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let (port, task) = serve_on_until(app.clone(), bind(0).await.unwrap(), async {
+                stopped.await.ok();
+            })
+            .unwrap();
+            let mut open = Vec::new();
+            for _ in 0..4 {
+                let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let request = format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+                s.write_all(request.as_bytes()).await.unwrap();
+                // Wait for the whole answer, so the connection is idle, not mid-request.
+                let mut answer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !answered(&answer) {
+                    // A bound on a hang, should a change break this: an answer here takes milliseconds.
+                    let n = tokio::time::timeout(std::time::Duration::from_secs(10), s.read(&mut chunk))
+                        .await
+                        .expect("the answer never came")
+                        .unwrap();
+                    assert!(n > 0, "round {round}: the connection closed before its answer");
+                    answer.extend_from_slice(&chunk[..n]);
+                }
+                open.push(s);
+            }
+            stop.send(()).ok();
+            // As above: a copy of the router that is never let go would otherwise hang the test.
+            tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: serving never ended"))
+                .unwrap();
+            let left = app.finish_shutdown(tokio::time::Instant::now() + std::time::Duration::from_secs(10)).await;
+            assert!(left.is_empty(), "round {round}: {left:?}");
+            assert_eq!(Arc::strong_count(&app), 1, "round {round}: something served still holds the app");
+            drop(open);
+        }
+    }
+
+    /// Whether `bytes` hold a whole HTTP answer with a `content-length`.
+    fn answered(bytes: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(bytes);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else { return false };
+        let length = head
+            .lines()
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+        length.is_some_and(|length| body.len() >= length)
+    }
+
     async fn status_of(served: &Served, path: &str, person: &[&str]) -> u16 {
         send(served, "POST", path, person).await.0
     }
@@ -1521,6 +1648,8 @@ mod tests {
     async fn rpc_limits_each_caller_before_running_anything() {
         let served = served("rpc-limit").await;
         served.app.rpc_limit.ceiling.set(2).unwrap();
+        // Keep all three requests in the same minute.
+        served.app.rpc_limit.pinned_now.set(30_000.0).unwrap();
         assert_eq!(status_of(&served, "/api/rpc", &[]).await, 200);
         assert_eq!(status_of(&served, "/api/rpc", &[]).await, 200);
         let (status, body) = send(&served, "POST", "/api/rpc", &[]).await;

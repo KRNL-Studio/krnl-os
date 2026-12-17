@@ -38,7 +38,7 @@ import { activeHomeClient, fetchOn } from '@/homes/active';
 import { HOME_BEARER } from '@/homes/transport';
 
 /*
- * Settings, Move: move this computer's home to a server it is signed in to, or bring it back (krnl-api moves.rs).
+ * Settings, Move: move this computer's home to a server it has added, or bring it back (krnl-api moves.rs).
  * The desktop app runs the move. Only its window shows this, and only where the open home's core answers
  * /api/admin/move for its admin. In a browser, on an older core or for someone else, nothing is drawn.
  */
@@ -125,7 +125,7 @@ function MoveCard() {
       <p className="mb-3 text-xs text-subtle-foreground">{
         remote
           ? `Move every workspace on ${ctx.home.name} back to ${THIS_COMPUTER}. ${ctx.home.name} keeps a read-only copy.`
-          : `Move every workspace on ${THIS_COMPUTER} to a server you are signed in to. Changes pause while it moves, and ${THIS_COMPUTER} keeps a read-only copy.`
+          : `Move every workspace on ${THIS_COMPUTER} to a server you have added. Changes pause while it moves, and ${THIS_COMPUTER} keeps a read-only copy.`
       }</p>
       <Card variant="padded" className="flex flex-wrap items-center gap-3" data-testid="move-card">
         {movedTo ? (
@@ -146,7 +146,7 @@ function MoveCard() {
           </Button>
         ) : servers.length === 0 ? (
           <p className="text-base text-muted-foreground">
-            Add a server in the sidebar first. Then you can move here to it.
+            Add your server first: in the workspace menu, choose Add a remote home. Then you can move this home to it.
           </p>
         ) : (
           <Button variant="secondary" size="sm" onClick={() => setOpen(true)}>
@@ -398,7 +398,7 @@ export function MoveDialog({
         {lost && (
           <p className="text-base" role="alert">
             KRNL OS has not heard how the move stands for about a minute. It may still be running. You can close this
-            and open Move workspace again to see where it got to.
+            and open Move this home again to see where it got to.
           </p>
         )}
 

@@ -1,12 +1,14 @@
 import { Component, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router';
 import { ConvexError } from 'convex/values';
-import { useConvex } from 'convex/react';
+import { useConvex, useHomeAnswering } from 'convex/react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
-import { isChunkError, reloadForUpdate } from '@/lib/chunkReload';
+import { isChunkError } from '@/lib/chunkReload';
+import { PageLoadError } from '@/lib/lazyPages';
 import { reportClientError } from '@/lib/reportError';
 import { NotFound, notFoundLine, LostPage } from './NotFound';
+import { ChunkFailure } from './ChunkFailure';
 import type { Crumb } from './PageHeader';
 
 /**
@@ -15,6 +17,7 @@ import type { Crumb } from './PageHeader';
  * name an ArgumentValidationError. Anything else is a real failure and goes to the error panel.
  */
 export function isMissingRecord(error: unknown): boolean {
+  if (error instanceof PageLoadError) return false;
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
   return /ArgumentValidationError/.test(message);
 }
@@ -46,6 +49,11 @@ export function errorDetails(error: unknown, where: string, now = new Date()): s
   return lines.join('\n');
 }
 
+function PanelChunkFailure() {
+  const { answering } = useHomeAnswering();
+  return <ChunkFailure answering={answering} />;
+}
+
 type Props = {
   children: ReactNode;
   label: string;
@@ -63,8 +71,6 @@ class Boundary extends Component<Props, State> {
   state: State = { error: null, key: this.props.resetKey };
 
   static getDerivedStateFromError(error: unknown): Partial<State> {
-    // A deploy replaced the files this tab was built against: reload once.
-    if (isChunkError(error)) reloadForUpdate();
     return { error };
   }
 
@@ -102,25 +108,36 @@ class Boundary extends Component<Props, State> {
         return <NotFound kind="record" parent={this.props.notFoundParent} back={this.props.notFoundBack} />;
       if (this.props.home) return <LostPage line={notFoundLine('route')} />;
     }
-    const chunk = isChunkError(error);
-    const code = chunk ? null : errorCode(error);
+    if (isChunkError(error)) {
+      return (
+        <>
+          {this.props.header}
+          <PanelChunkFailure key={this.props.resetKey} />
+        </>
+      );
+    }
+    const code = errorCode(error);
     return (
       <>
         {this.props.header}
         <div role="alert" data-slot="error-panel" className="flex flex-1 flex-col items-center px-4 pt-24 pb-16 text-center">
-          <p className="text-sm text-muted-foreground">{chunk ? 'KRNL OS was updated. Reload to get the new version' : `This ${this.props.label} could not load`}</p>
+          <p className="text-sm text-muted-foreground">This {this.props.label} could not load</p>
           {code && <p className="mt-1 font-mono text-xs text-subtle-foreground">{code}</p>}
           <div className="mt-4 flex flex-wrap items-center justify-center gap-1">
-            <Button variant="ghost" size="sm" onClick={chunk ? () => window.location.reload() : this.retry}>
-              {chunk ? 'Reload' : 'Try again'}
-            </Button>
-            {!chunk && (
-              <Button variant="ghost" size="sm" onClick={this.copy}>
-                Copy details
+            {error instanceof PageLoadError || error instanceof SyntaxError ? (
+              <Button variant="ghost" size="sm" onClick={() => window.location.reload()}>
+                Reload
+              </Button>
+            ) : (
+              <Button variant="ghost" size="sm" onClick={this.retry}>
+                Try again
               </Button>
             )}
+            <Button variant="ghost" size="sm" onClick={this.copy}>
+              Copy details
+            </Button>
             {/* A link to a workspace that is gone or mistyped fails again on every try: offer the way out. */}
-            {this.props.home && !chunk && this.props.resetKey !== '/' && (
+            {this.props.home && this.props.resetKey !== '/' && (
               <Button variant="ghost" size="sm" render={<Link to="/" />}>
                 Go to your workspace
               </Button>

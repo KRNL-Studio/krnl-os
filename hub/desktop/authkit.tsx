@@ -231,8 +231,9 @@ let access: { token: string; expiresAt: number } | null = null;
 let fetching: Promise<string | null> | null = null;
 const listeners = new Set<() => void>();
 
-/** The session's person, and a new access token, from the session cookie. */
-async function trade(): Promise<string | null> {
+/** The session's person, and a new access token, from the session cookie. `fresh`: the token held was just
+ *  refused, so it is never given again. */
+async function trade(fresh = false): Promise<string | null> {
   try {
     const response = await fetch('/api/auth/token', {
       ...SAME_ORIGIN,
@@ -250,15 +251,15 @@ async function trade(): Promise<string | null> {
     publish(null);
     return null;
   } catch {
-    // Offline: what is held still answers until it runs out.
+    // Offline: what is held still answers until it runs out, unless the server has just refused it.
     publish(hosted.user);
-    return access && access.expiresAt > Date.now() ? access.token : null;
+    return !fresh && access && access.expiresAt > Date.now() ? access.token : null;
   }
 }
 
 function hostedToken(force = false): Promise<string | null> {
   if (!force && access && access.expiresAt - MARGIN_MS > Date.now()) return Promise.resolve(access.token);
-  fetching ??= trade().finally(() => {
+  fetching ??= trade(force).finally(() => {
     fetching = null;
   });
   return fetching;
@@ -312,6 +313,11 @@ const localAuth = {
 const hostedBase = {
   ...base,
   getAccessToken: ({ forceRefreshToken = false }: { forceRefreshToken?: boolean } = {}) => hostedToken(forceRefreshToken),
+  /** The core refused a token fetched afresh: the session has ended, so the page goes to the core's sign-in. */
+  expire: () => {
+    access = null;
+    publish(null);
+  },
   signIn: () => window.location.assign('/auth/sign-in'),
   signOut: hostedSignOut,
 };

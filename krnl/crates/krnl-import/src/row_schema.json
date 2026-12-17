@@ -6,8 +6,8 @@
   },
   "sources": {
     "hub/convex/lib/purge.ts": "2921d821c3adc15b2b4b6a18185bfd8d115bbf2b11dd8d7e70292b9417d4ffa9",
-    "hub/convex/schema.ts": "ea453581fcddcf26899ee09b62eeecee7c35cd4b7e005b8854f641ebebcc581e",
-    "hub/package-lock.json": "0620cb6188d0c2ef5d1e9ee0c12eacb52900acb8144307007f931bc9f420378a",
+    "hub/convex/schema.ts": "c2fcb03ba5fc3671c1f83f68c8ee6e1b9b1c50eb6f78ecefae65207dea766680",
+    "hub/package-lock.json": "5ff3c18ceedff4edd3584e92cbbcaade2c9ca93d9b278c6f54c5e6a54b84ca05",
     "hub/server/engine/ids.ts": "e47ae3fec56b6554909815d64aff8e963c40ce70d333aa74c1e01b3693a096f8",
     "hub/server/engine/registry.ts": "5f12737407f96f9a05f7bce9d4281c91cd411ed24bd4f820c90f69992c148e89",
     "hub/server/engine/validate.ts": "c06fbd3105af7076d48051509879bb889df26d7a91b9b5360974d0cbb7c6405b",

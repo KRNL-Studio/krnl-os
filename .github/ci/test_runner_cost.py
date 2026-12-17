@@ -7,24 +7,18 @@ validate = policy["validate"]
 LINUX = "[self-hosted, linux, x64, krnl-2604]"
 SAME_REPO = "github.event.pull_request.head.repo.full_name == github.repository"
 GUARD = f"github.event_name != 'pull_request' || {SAME_REPO}"
-FORK = "example: a pull request from a fork could reach a self-hosted or Boat runner; add `if: " + GUARD + "`"
+FORK = "example: a pull request from a fork could reach a self-hosted runner; add `if: " + GUARD + "`"
 
 
 def workflow(runner=LINUX, *, trigger="pull_request", extra=""):
-    # Self-hosted and Boat jobs need the fork guard on pull requests; tests of other rules pass it by default.
-    if (runner.startswith("[self-hosted") or runner == "boat") and "if:" not in extra:
+    # Self-hosted jobs need the fork guard on pull requests; tests of other rules pass it by default.
+    if runner.startswith("[self-hosted") and "if:" not in extra:
         extra = f"    if: {GUARD}\n{extra}"
     return f"on: {trigger}\njobs:\n  example:\n    runs-on: {runner}\n{extra}"
 
 
 def job(condition, runner=LINUX, trigger="pull_request"):
     return f"on: {trigger}\njobs:\n  example:\n    runs-on: {runner}\n" + (f"    if: {condition}\n" if condition else "")
-
-
-def fork_checks(condition="github.event.pull_request.head.repo.full_name != github.repository",
-                trigger="pull_request", timeout="45"):
-    return (f"on: {trigger}\njobs:\n  checks:\n    runs-on: ubuntu-latest\n    if: {condition}\n"
-            f"    timeout-minutes: {timeout}\n")
 
 
 class RunnerCostTests(unittest.TestCase):
@@ -37,15 +31,26 @@ class RunnerCostTests(unittest.TestCase):
         trigger = "\n  schedule:\n    - cron: '0 0 * * *'"
         self.assertEqual(validate("pr.yml", workflow(trigger=trigger)), ["schedule is outside the allowlist"])
 
-    def test_rejects_hosted_desktop_without_opt_in(self):
+    def test_rejects_hosted_desktop_without_a_condition(self):
         for label in ("macos-15", "windows-2025"):
             with self.subTest(label=label):
                 self.assertEqual(validate("krnl-ci.yml", workflow(label, extra="    timeout-minutes: 60\n")),
-                                 ["example: hosted Mac or Windows requires an approved tag or opt-in condition"])
+                                 ["example: hosted Mac or Windows must not run for a label or on a schedule"])
 
-    def test_rejects_opt_in_bypassed_by_plain_pr(self):
+    def test_rejects_hosted_desktop_that_runs_again_for_a_label(self):
         extra = "    timeout-minutes: 60\n    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'\n"
         self.assertTrue(validate("krnl-ci.yml", workflow("macos-15", extra=extra)))
+
+    def test_rejects_hosted_desktop_outside_the_ci_workflows(self):
+        tag = "github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')"
+        for filename, condition in (("krnl-release.yml", tag), ("krnl-release.yml", "github.event_name == 'workflow_dispatch'"),
+                                    ("krnld-release.yml", "github.event_name == 'workflow_dispatch'"),
+                                    ("pr.yml", "github.event_name == 'workflow_dispatch'")):
+            for label in ("macos-15", "windows-2025"):
+                with self.subTest(filename=filename, condition=condition, label=label):
+                    extra = f"    timeout-minutes: 60\n    if: {condition}\n"
+                    self.assertEqual(validate(filename, workflow(label, trigger="push", extra=extra)),
+                                     ["example: hosted Mac or Windows is only for the CI workflows"])
 
     def test_rejects_dynamic_matrix_labels(self):
         extra = "    strategy:\n      matrix:\n        include:\n          - runner: ${{ inputs.runner }}\n"
@@ -61,11 +66,32 @@ class RunnerCostTests(unittest.TestCase):
     def test_allows_shared_linux_runner(self):
         self.assertEqual(validate("pr.yml", workflow(LINUX.replace("krnl-2604", "krnl-linux"))), [])
 
-    def test_allows_boat_only_in_its_pull_request_workflows(self):
+    def test_allows_hosted_ubuntu_only_in_the_ci_workflows(self):
         for filename in ("hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml", "side-by-side.yml"):
             with self.subTest(filename=filename):
-                self.assertEqual(validate(filename, workflow("boat")), [])
+                self.assertEqual(validate(filename, workflow("ubuntu-24.04")), [])
         for filename in ("krnl-release.yml", "krnld-release.yml", "backup.yml", "uptime.yml", "pr.yml"):
+            with self.subTest(filename=filename):
+                self.assertEqual(validate(filename, workflow("ubuntu-24.04")), ["example: runs-on is outside the allowlist"])
+        # Only the pinned x64 label: a larger runner bills even for a public repository, and the Arm
+        # and floating labels are not what the jobs were checked on.
+        for label in ("ubuntu-24.04-arm", "ubuntu-24.04-16core", "[ubuntu-24.04]", "ubuntu-latest"):
+            with self.subTest(label=label):
+                self.assertTrue(validate("hub-ci.yml", workflow(label)))
+
+    def test_hosted_mac_and_windows_run_on_every_pull_request_but_not_for_a_label(self):
+        condition = ("github.event_name == 'workflow_dispatch' || github.event_name == 'push' || "
+                     "(github.event_name == 'pull_request' && github.event.action != 'labeled')")
+        for filename in ("krnl-ci.yml", "krnl-smoke.yml"):
+            for label in ("macos-15", "windows-2025"):
+                with self.subTest(filename=filename, label=label):
+                    extra = f"    timeout-minutes: 60\n    if: {condition}\n"
+                    self.assertEqual(validate(filename, workflow(label, extra=extra)), [])
+                    extra = f"    timeout-minutes: 600\n    if: {condition}\n"
+                    self.assertTrue(validate(filename, workflow(label, extra=extra)))
+
+    def test_boat_is_no_longer_a_ci_runner(self):
+        for filename in ("hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml", "side-by-side.yml", "pr.yml"):
             with self.subTest(filename=filename):
                 self.assertEqual(validate(filename, workflow("boat")), ["example: runs-on is outside the allowlist"])
 
@@ -79,7 +105,7 @@ class RunnerCostTests(unittest.TestCase):
                                                           "cla: runs-on is outside the allowlist"])
 
     def test_rejects_boat_as_a_list_a_larger_size_or_with_options(self):
-        for runner in ("[boat]", "[boat, linux]", "[self-hosted, boat]", "[self-hosted, linux, x64, boat]",
+        for runner in ("boat", "[boat]", "[boat, linux]", "[self-hosted, boat]", "[self-hosted, linux, x64, boat]",
                        "boat-large", "boat-xlarge", "boat-small", "boat/debug", "boat-large/from=ci-base",
                        "Boat", "' boat'", "${{ inputs.runner }}"):
             with self.subTest(runner=runner):
@@ -143,11 +169,10 @@ class ForkPullRequestTests(unittest.TestCase):
             with self.subTest(condition=condition):
                 self.assertEqual(validate("pr.yml", job(condition)), [FORK])
 
-    def test_guard_covers_boat_too(self):
-        # Boat bills per VM second and has no runner-side gate, so the workflow guard is all there is.
-        self.assertEqual(validate("hub-ci.yml", job("", "boat")), [FORK])
-        self.assertEqual(validate("krnl-ci.yml", job("github.event_name != 'schedule'", "boat")), [FORK])
-        self.assertEqual(validate("hub-ci.yml", job(f"({GUARD}) && (needs.changes.outputs.app == 'true')", "boat")), [])
+    def test_hosted_ci_runs_a_forks_pull_request(self):
+        # GitHub's runners give a fork's pull request no secrets and a read-only token, so no guard.
+        self.assertEqual(validate("hub-ci.yml", job("", "ubuntu-24.04")), [])
+        self.assertEqual(validate("krnl-ci.yml", job("github.event_name != 'schedule'", "ubuntu-24.04")), [])
 
     def test_guard_covers_the_mac_runner_too(self):
         self.assertIn(FORK, validate("pr.yml", job("", "[self-hosted, macOS, ARM64, krnl-mac]")))
@@ -176,16 +201,6 @@ class ForkPullRequestTests(unittest.TestCase):
         message = "issue_comment, pull_request_target may only start the GitHub-hosted jobs listed for cla.yml"
         self.assertIn(message, validate("cla.yml", cla + guarded))
         self.assertIn(message, validate("cla.yml", cla.replace("ubuntu-latest", "boat")))
-
-    def test_fork_checks_run_only_for_forks_on_hosted_linux(self):
-        self.assertEqual(validate("fork-pr.yml", fork_checks()), [])
-        self.assertEqual(validate("other.yml", fork_checks()), ["checks: runs-on is outside the allowlist"])
-        self.assertEqual(validate("fork-pr.yml", fork_checks(condition=SAME_REPO)),
-                         ["checks: fork checks require `if: github.event.pull_request.head.repo.full_name != github.repository`"])
-        self.assertEqual(validate("fork-pr.yml", fork_checks(trigger="[pull_request, push]")),
-                         ["checks: fork checks run only for pull requests"])
-        self.assertEqual(validate("fork-pr.yml", fork_checks(timeout="360")),
-                         ["checks: fork checks require a timeout of 1 to 99 minutes"])
 
     def test_condition_parser_respects_quotes_and_parentheses(self):
         excludes = policy["excludes_fork_prs"]

@@ -6,6 +6,8 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { ConvexReactClient } from '../../backend/client';
 import { BoardOutbox, outboxFor, outboxKey } from '../../boards/outbox';
+import { chatDraftKey, writeChatDraft } from '../../chat/drafts';
+import { draftPrefix, parseDraft, saveDraft } from '../../issues/newIssueDraft';
 import { readBackup, writeBackup } from '../../docs/saveState';
 import { fileFetcher } from '../../export/controller';
 import { keyOf } from '../../export/runner';
@@ -14,7 +16,7 @@ import { uploadDocumentAttachment } from '../../knowledge/attachments';
 import { setActiveHomeClient } from '../active';
 import { clientFor, createHomeEnv } from '../connection';
 import { profileHint } from '../localOnly';
-import { forgetHomeData, homeKeyPrefix, homeScopedKey } from '../scope';
+import { markHomeRemoved, forgetHomeData, homeKeyPrefix, homeScopedKey } from '../scope';
 import { homeMediaLinks } from '../links';
 import { imageSource } from '../../boards/boardExport';
 import { forgetStagedExports, memoryStaging, type Run } from '../../export/staging';
@@ -137,6 +139,23 @@ describe('what the browser keeps is filed under its home (#2)', () => {
     expect(outboxKey('b1', 'home_1')).toBe('krnl.home.home_1:atlas.canvas.outbox.b1');
     expect(keyOf({ scope: 'personal', userId: 'u1' }, 'local')).toBe('me:u1');
     expect(keyOf({ scope: 'personal', userId: 'u1' }, 'home_2')).toBe('krnl.home.home_2:me:u1');
+  });
+
+  test('late page, chat, issue and board writes cannot bring back a removed home', () => {
+    const id = 'home_1';
+    const storage = new MemoryStorage();
+    const issue = parseDraft(JSON.stringify({ projectId: 'p', title: 'Review', savedAt: 1 }))!;
+    const draft = { text: 'Review', question: false, mentions: [], unsent: [] };
+    const board = new BoardOutbox('b1', () => new Promise<void>(() => {}), storage, id);
+    markHomeRemoved(id, storage);
+    forgetHomeData(id, storage);
+    expect(writeBackup('d1', [{}], id, 1, storage)).toBe(false);
+    writeChatDraft(chatDraftKey(id, 'me', 'room'), draft, 1, storage);
+    expect(saveDraft(draftPrefix(id, 'w', 'me'), 'entry', issue, storage)).toBe(false);
+    board.add([{ hid: 'h1', label: 'Move', op: '{}', inv: '{}' }]);
+    board.dispose();
+    expect(Array.from({ length: storage.length }, (_, i) => storage.key(i)).some((k) => k?.startsWith(homeKeyPrefix(id)))).toBe(false);
+    expect(writeBackup('d1', [{}], 'home_2', 1, storage)).toBe(true);
   });
 
   test("a page's backup in one home is not offered in another with the same page id", () => {
@@ -315,6 +334,15 @@ describe("a remote home's board pictures (R2 #3)", () => {
 });
 
 describe("a removed home's staged exports (R2 #7)", () => {
+  test('a late export cannot restore a removed home and failed clean-up is reported', async () => {
+    const staging = memoryStaging();
+    const key = keyOf({ scope: 'personal', userId: 'u1' }, 'home_1');
+    markHomeRemoved('home_1');
+    await expect(staging.save({ key } as Run)).rejects.toThrow('removed');
+    staging.clearPrefix = async () => { throw new Error('blocked'); };
+    await expect(forgetStagedExports(homeKeyPrefix('home_1'), staging)).rejects.toThrow('Could not delete unfinished exports');
+  });
+
   test('are forgotten with it, and only its own', async () => {
     const staging = memoryStaging();
     const run = (key: string) => ({ key }) as unknown as Run;

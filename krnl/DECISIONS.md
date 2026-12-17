@@ -4,6 +4,129 @@ Every call the core serves answers as the TypeScript backend on `main` does: the
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.
 
+## 16 Dec 2026 · A hosted WorkOS core deletes a deleted account's WorkOS login, when told to
+
+Work package 12 of the move to the Rust core (docs/cutover.md). Decided by the wave 3 cutover lead while
+Rohit was away, for his review.
+
+On `main`, the day an account is deleted, the same write that purges it schedules `accountDeletion:deleteLogin`
+(`hub/convex/accountDeletion.ts:143-145`), which deletes the person's WorkOS user, counts a 404 as done, and
+tries again hourly up to 24 times. The core now does the same, in the same order, with one difference: it does
+it only on a WorkOS core with its own WorkOS client (`--workos-client-id`, whose API key it uses) that is told
+to with `KRNL_WORKOS_DELETE_LOGINS=1`. A local core and a token core never schedule it, and a job scheduled
+before a core stopped deleting logins sends nothing. `main` needs no switch, as os.krnl.studio is the only
+place it runs; the core also runs as KRNL Cloud workspaces and the pilot, where the WorkOS environment, and
+so the person's login, is shared with other workspaces and must not be deleted from one of them. The same
+goes for os.krnl.studio if decision D1 moves other workspaces to cores of their own on the same WorkOS
+environment, so `fly.prod.toml` ships with the switch off and the runbook (step 1.4) leaves it to the owner.
+Every WorkOS login bound to the account as a sign-in is deleted: `krnl-serve auth rebind --also` can give a
+person a second. The user row's own `tokenIdentifier` is not read, as `main` reads it: on the core a row's
+`tokenIdentifier` never chooses who signs in, so it does not choose whose login goes.
+
+Like `main`, the core does nothing about other apps that share the WorkOS environment: their sign-in goes
+too. The runbook asks the owner to check that before the cutover. A hosted core still cannot schedule an
+account deletion today: `native_auth::require_recent` refuses every caller but the core's own launch
+identity, so a WorkOS member is always asked to sign in again. Until a hosted recent sign-in is ported, this
+runs only for a deletion scheduled some other way.
+
+## 16 Dec 2026 · A hosted core seals what changed? links with the legacy key
+
+Work package 5 of the move to the Rust core (docs/cutover.md, decision D4). Decided by the wave 3 cutover
+lead while Rohit was away, for his review.
+
+The 20 Nov entry below left the core with no key, so every what changed? seal and open answered
+`not_configured`. On a hosted core (token or WorkOS sign-in) the seam, `key` in
+`krnl/crates/krnl-api/src/functions/what_changed/lib.rs`, now reads `WHAT_CHANGED_ENCRYPTION_KEY` as `main`
+reads it (`hub/convex/lib/whatChanged.ts:133-137`, Buffer's base64), so a hosted core seals and opens exactly
+as os.krnl.studio does, and a credential either one sealed opens on the other. what's true? already did the
+same with `WHATS_TRUE_ENCRYPTION_KEY`. A key set but not 32 bytes is named by `/api/health?deep=1`, as
+`main`'s own check names it.
+
+A local core (the desktop) is unchanged: it reads no such key from its environment, and its links stay
+sealed with the device's key (`local:`). Today's export removes the links (`projects.whatChanged`), so after
+the move each project links again; with the key set, that works on the core with a pasted product token.
+Enable releases is still not ported, so it answers `not_set_up` where it answered `not_configured`.
+
+## 16 Dec 2026 · The last `unported!` stops are named refusals
+
+Decided by the wave 2 core lead while Rohit was away, for his review. The core had two paths that answered
+"Not in the desktop app yet" because they could not do what today's backend does. Neither is reachable from a
+valid page, so each is now a refusal that says what is wrong, and nothing is written:
+
+- A page whose content would not read back the same once stored (for example a mark on the document root,
+  which passes `check_document`) is refused with `bad_request` "This page has content that cannot be saved as
+  written" (`functions/doc_content.rs`). Today's backend stores a page as ProseMirror JSON and keeps such a
+  mark. The core stores a page as Yjs data, whose root fragment cannot hold one.
+- A document block that is a bare string with a character outside the Basic Multilingual Plane (an emoji, say)
+  is refused with `bad_request` "A block that is text cannot hold characters outside the Basic Multilingual
+  Plane" when mention names are filled in (`functions/doc_mentions.rs`). Today's backend spreads the string
+  into lone surrogates, which JSON in the core cannot hold. A string block without such characters still
+  answers as today's does.
+
+The agent API's fallback for an action with no implementation (`Action::Unported`) is gone: every action in
+`ACTIONS` has its own arm, and a test fails if one is added without it. `node_to_block` meeting a `bnBlock` node
+other than `blockContainer` now says "Unknown bnBlock node" rather than "Unported": none exists in the core's
+schema, and a test fails if one is added without a reading of its own.
+
+## 16 Dec 2026 · A stored table too large to lay out is named, not half moved
+
+Decided by the wave 2 core lead while Rohit was away, for his review. Today's checks of new blocks refuse a table
+with more than 1,000 rows, 1,000 cells in a row, 10,000 cells or 1,000 column widths, or a span over 1,000. Since
+11 Dec the core also refuses a table wider than 1,000 grid columns, spans counted (`krnl-docs` `document.rs`):
+that bounds the memory of the grid a table is laid out on and the time to place each cell, so it stays. The
+editor runs none of these checks, so a stored page, a revision or an archive can hold such a table, in today's
+backend and in the core. A table 1,001 columns wide as the editor makes one meets today's checks first (its
+column widths), not the core's own. What the core does with any of them now (`holds_oversized_table` measures
+them):
+
+- The agent export (`knowledge_export`) succeeds. When a stored page holds such a table, its Markdown is built
+  straight from its blocks, as a revision's is, so nothing is lost and nothing is written. Today's backend
+  fails the whole export. A stored page that today's checks refuse for anything else still fails it, so an
+  archive never holds a page that would stop a restore part way.
+- Restoring a page from an archive (`knowledge_restore`) refuses with "\"<title>\" has a table with more than
+  1,000 columns, 1,000 rows or 10,000 cells, so it was not restored. Split the table into smaller ones where the
+  archive came from, export again and restore the new archive", before the page is made or changed.
+- The device kit (`hub/public/agent/atlas-knowledge.mjs`) measures every page of an archive the same way (its
+  blocks, or the `atlas-block` fences and pipe tables of a Markdown-only page) before it restores the first one,
+  and on a dry run. So an archive is never left part restored for this reason. The kit says "... so nothing was
+  restored ...".
+- A workspace import (`workspace_import`) names the page and imports nothing: it already runs in one write.
+- Restoring an old revision of a page, from the page's history (`docs:restore`) or as an agent (`doc_restore`),
+  when the table is what refuses it (access and a stale revision keep their own refusals), says "This revision of \"<title>\" has a table with more than 1,000 columns, 1,000 rows or 10,000 cells, so it
+  cannot be restored as it is. Copy what you need from it into the page instead".
+- Writing a table wider than 1,000 grid columns as blocks gets "A table is wider than 1,000 columns, spans
+  counted. Split it into narrower tables". Today's checks of each block run first and keep their messages, so a
+  single span past 1,000 still gets "Invalid table cell span", as today's backend says. Today's later checks of
+  the whole page do not: a page with such a table and also a block the schema refuses gets the width message,
+  where today's backend names the block. Both refuse it.
+
+The page itself still opens and edits in the editor. An agent's `doc_write` that appends to such a page is still
+refused by today's checks, as in today's backend. The kit is served by whichever backend serves the hub, so a hub
+built from this tree refuses such an archive even against today's backend, which would restore its pages up to
+the first such table and then stop. That is deliberate: os.krnl.studio serves its own deployed kit until the
+cutover, and an archive the kit lets through must restore into the core after it.
+
+## 16 Dec 2026 · The core's own agent API fields and actions
+
+Written down here by the wave 2 core lead, so that each entry in `tools/side-by-side/gate/known.json` points
+at a decision. `known.json` files all three calls under KOB-187, but the work came from elsewhere: `expect` and
+`dedupe_key` with the connectors integration (commits `ad98ecedf` and `7a434cf4c`), `schemaHash` and
+`schema_hash` with its sign-off review (`fd2730cb5`), and the Intelligent UI actions with Phase 2B (`907d129ab`
+and `05132a8f8`). The doorbell actions have their own entry (3 Dec). Each is additive: a caller that does not
+use it gets today's behaviour, though `db_schema` always carries the extra field.
+
+- `db_schema` answers with `schemaHash`, a hash of the database's properties. `db_rows_update` takes it back as
+  `schema_hash` and refuses the update with `conflict` if a property was added, removed or changed since, so an
+  agent never writes values against a schema it has not read (`functions/database_agent.rs`).
+- An edit in `db_rows_update` may carry `expect`, the cell values the agent read. If any row no longer holds
+  them the whole update is refused with `conflict` and nothing is written. Because of it, the refusal of an
+  unknown edit field lists `expect` among the fields an edit takes.
+- `post` takes an optional `dedupe_key`, so a connector that retries does not post the same message twice.
+- The Intelligent UI actions `ui_page_create`, `ui_page_update`, `ui_page_get`, `ui_page_list`,
+  `ui_widget_save`, `ui_widget_get`, `ui_widget_list` and `template_install` (`agent_api/ui.rs`), and the
+  doorbell actions of 3 Dec. They appear in the "Unknown action" refusal's list of known actions, which is why
+  that refusal differs from today's.
+
 ## 16 Dec 2026 · Data fixes the TypeScript backend does not have
 
 Fixed in the core by the 11 Dec bug fixes (merge train E), with the TypeScript backend left as it is because
@@ -28,14 +151,16 @@ Before os.krnl.studio moves onto `krnl-serve`, `/api/health?deep=1` on a hosted 
 its configuration, as the TypeScript one does (`hub/server/configCheck.ts`), and answers 503 with `ok: false`
 until they are fixed (`krnl-api/src/functions/config_check.rs`). A local core still lists nothing (21 Nov,
 "desktop health checks the local store"). The core checks only what it reads and starts without: the public
-address (`ATLAS_PUBLIC_URL`, set and https, as remote MCP needs it), what's true?'s key, secret and origin, the
-origins a project may link to, and the dev mode keys. It does not ask the what changed? and what's true?
-services whether they answer, and it says "send events" where the TypeScript says "sign in", since the core
+address (`ATLAS_PUBLIC_URL`, set and https, as remote MCP needs it), what's true?'s key, secret and origin,
+what changed?'s key (since 16 Dec: "A hosted core seals what changed? links with the legacy key"), the origins
+a project may link to, and the dev mode keys. It does not ask the what changed? and what's true? services
+whether they answer, and it says "send events" where the TypeScript says "sign in", since the core
 does not sign people in to what's true? today. Left out, as the core never needs them: the other "is not set"
 checks (krnl-serve will not start without what it needs), the what changed? origin and secret pair and the
 shared secret check (the core does not hand people off to what changed?), the production and preview split
-(every hosted core counts as production), and `WHATS_TRUE_ENCRYPTION_KEY` being unset (the core only opens
-links the TypeScript backend sealed with it). If what's true? sign-in moves to the core, its checks come back
+(every hosted core counts as production), `WHATS_TRUE_ENCRYPTION_KEY` being unset (the core only opens
+links the TypeScript backend sealed with it), and `WHAT_CHANGED_ENCRYPTION_KEY` being unset (keeping what changed?
+links is decision D4 in docs/cutover.md). If what's true? sign-in moves to the core, its checks come back
 with it. This replaces the 21 Nov entry's "returns an empty configuration list" for a hosted core.
 
 ## 3 Dec 2026 · A cloud agent can have a doorbell
@@ -1403,6 +1528,9 @@ saved elsewhere is refused the same way. The key is to be derived later from the
 scope key, so that every member's device can open a link, and the seam is where that goes. The core's
 tests give the seam a key through `WHAT_CHANGED_ENCRYPTION_KEY`, as `main`'s tests do.
 
+A hosted core has the key since 16 Dec 2026 ("A hosted core seals what changed? links with the legacy key").
+This entry still holds for a local core.
+
 ## 20 Nov 2026: outbound redirects use HTTPS only
 
 Recorded in the KOB-187 GitHub port review.
@@ -1676,4 +1804,5 @@ macOS uses LocalAuthentication. Linux support is recorded above. On Windows and 
 the route answers `unavailable` and both schedules refuse with `reauth`.
 
 Deleting the local profile deletes only what is on this computer. The hosted account and its sign-in
-stay, so `accountDeletion:deleteLogin` and the WorkOS call it makes are left out of the core.
+stay, so a local core never makes the WorkOS call `accountDeletion:deleteLogin` makes (a hosted WorkOS core
+may: 16 Dec 2026, "A hosted WorkOS core deletes a deleted account's WorkOS login, when told to").

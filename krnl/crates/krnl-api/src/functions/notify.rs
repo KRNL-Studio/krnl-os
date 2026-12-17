@@ -5,13 +5,15 @@ use std::collections::HashMap;
 
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppResult, Table};
-use krnl_store::{Doc, Order, Write};
+use krnl_store::{Doc, Order, Read, Write};
 use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::fields;
 use super::js::{js_slice, truthy};
 use super::session_route::{session_for, About};
+use crate::access::{held_runs, sealed_run};
+use crate::rpc::Ctx;
 
 /// The longest preview an item keeps.
 pub(crate) const PREVIEW_MAX: usize = 280;
@@ -74,6 +76,23 @@ pub(crate) struct Notice {
     /// The session acting. One session of an agent may name another of the same agent; nothing else reaches yourself.
     #[serde(skip)]
     pub actor_session_id: Option<String>,
+    /// The run the actor wrote in (`acting_run`). Kept only on an item routed to a session, where
+    /// its starters decide whether the item may be pushed (session_route.rs, `may_push`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_run_id: Option<String>,
+}
+
+/// The run an item `actor` writes counts as coming from, for push (session_route.rs, `may_push`): a run someone
+/// else started that is held on the actor's device first, as its process can call with the device key
+/// (docs/folders.md), then the run whose token the actor is calling with. TS: lib/access.ts actingRun
+pub(crate) fn acting_run(ctx: &Ctx, r: &Read, actor: &Doc) -> AppResult<Option<String>> {
+    let key_id = actor.get("agent").and_then(|a| a.get("keyId")).and_then(Value::as_str).filter(|k| !k.is_empty());
+    let held = match key_id.filter(|_| actor.get("kind") == Some(&json!("agent"))) {
+        Some(key_id) => held_runs(ctx, r, key_id)?.and_then(|runs| runs.first().cloned()),
+        None => None,
+    };
+    let run = held.or_else(|| sealed_run(ctx, actor));
+    Ok(run.and_then(|run| run.get("_id").and_then(Value::as_str).map(str::to_owned)))
 }
 
 /// `notify`: drop something in member `to`'s inbox. Never notifies you about yourself, or an
@@ -123,7 +142,10 @@ pub(crate) fn notify_routed(
         return Ok(());
     }
     let preview = n.preview.as_deref().filter(|p| !p.is_empty()).map(|p| js_slice(p, PREVIEW_MAX).to_string());
-    let mut doc = fields(serde_json::to_value(Notice { session_id, preview, ..n }).map_err(anyhow::Error::from)?);
+    // An item a run wrote is pushed into a session only when everyone the run answers to may push (may_push).
+    let actor_run_id = if session_id.is_some() && n.actor_id.is_some() { n.actor_run_id.clone() } else { None };
+    let mut doc =
+        fields(serde_json::to_value(Notice { session_id, preview, actor_run_id, ..n }).map_err(anyhow::Error::from)?);
     doc.insert("recipientId".into(), json!(to));
     w.insert(Table::Notifications, doc)?;
     Ok(())
@@ -204,6 +226,25 @@ mod tests {
         db.patch(Table::LiveSessions, &x.other, json!({ "endedAt": now() }));
         tell(&db, &x.agent, to_session(&x.agent, &x.other, Some(&x.session)));
         assert_eq!(inbox(&db, &x.agent).len(), 2, "nor a sibling that has gone");
+    }
+
+    #[test]
+    fn the_run_an_actor_wrote_in_is_kept_only_on_an_item_routed_to_a_session() {
+        let db = Db::new("notify-acting-run");
+        let x = room(&db);
+        let n = |session: Option<&str>| Notice {
+            workspace_id: x.ws.clone(),
+            kind: "mention",
+            actor_id: Some(x.rohit.clone()),
+            session_id: session.map(str::to_string),
+            actor_run_id: Some("run-1".into()),
+            ..Notice::default()
+        };
+        tell(&db, &x.agent, n(Some(&x.session)));
+        tell(&db, &x.agent, n(None));
+        let got = inbox(&db, &x.agent);
+        assert_eq!(got[0]["actorRunId"], json!("run-1"));
+        assert!(got[1].get("actorRunId").is_none());
     }
 
     fn now() -> f64 {

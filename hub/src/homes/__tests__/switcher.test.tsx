@@ -13,13 +13,18 @@ import { CLOUD_DASHBOARD } from '../cloud';
 import { createHomeEnv, type HomeEnv } from '../connection';
 import { HISTORY_HOME, HomesContext, switchHome } from '../context';
 import { HomesRoot } from '../HomesRoot';
+import { BACK_TO_LOCAL, homeLabel } from '../HomeBadge';
 import { HomeSwitcher } from '../HomeSwitcher';
-import { createHomeRegistry, HOMES_KEY, type HomeRegistry } from '../registry';
-import { homeScopedKey } from '../scope';
+import { createHomeRegistry, HOMES_KEY, LOCAL_HOME, type HomeRegistry } from '../registry';
+import { forgetHomeData, homeScopedKey, markHomeRemoved } from '../scope';
 import type { HomeVault } from '../vault';
 import { rememberDesktopPlace } from '@/lib/desktopNavigation';
 import { asDesktopWindow, fakeNative, MemoryStorage, type FakeNative } from './fakes';
 import { LocalHomeOnly } from '../LocalHomeOnly';
+import { chatDraftKey, writeChatDraft } from '@/chat/drafts';
+import { draftPrefix } from '@/issues/newIssueDraft';
+import { writeBackup } from '@/docs/saveState';
+import { removeLine } from '../removeLine';
 import { STATUS_CHECKS_AT_ONCE } from '../status';
 import { useSaveGuard, type GuardedEditor } from '../../docs/saveGuard';
 import { Sharing } from '../../pages/Settings';
@@ -164,22 +169,30 @@ describe('the sidebar switcher', () => {
       authMode: 'token',
     });
     registry.add({ name: 'KRNL Cloud', hostType: 'cloud', endpointUrl: 'https://me.krnlcloud.app', authMode: 'token' });
+    registry.add({ name: 'Berlin', hostType: 'vps', endpointUrl: 'https://berlin.example.com', authMode: 'token' });
     const client = { close: async () => {} } as unknown as ConvexReactClient;
     render(<Switcher client={client} />);
     await settle();
     const trigger = document.querySelector('[data-testid="home-switcher"]')!;
-    expect(trigger.getAttribute('aria-label')).toBe('Home: Local. Switch home');
-    expect(trigger.querySelector('[data-host="local"]')?.textContent).toBe('Local');
+    // This machine's own home goes by "This Mac" or "This computer", which says where it runs: no "Local" badge.
+    expect(trigger.getAttribute('aria-label')).toBe(`Home: ${homeLabel(LOCAL_HOME)}. Switch home`);
+    expect(trigger.textContent).toContain(homeLabel(LOCAL_HOME));
+    expect(trigger.textContent).not.toMatch(/local/i);
+    expect(trigger.querySelector('[data-host]')).toBeNull();
     expect(trigger.querySelector('[data-status="online"]')).toBeTruthy();
 
     await click(trigger);
     const items = [...document.querySelectorAll<HTMLElement>('[data-home]')];
-    expect(items.map((i) => i.querySelector('[data-host]')?.textContent)).toEqual(['Local', 'VPS', 'Cloud']);
     expect(items.map((i) => i.textContent)).toEqual([
-      expect.stringContaining('Local'),
+      expect.stringMatching(/^(Connected)?This (Mac|computer)$/),
       expect.stringContaining('Work VPS'),
       expect.stringContaining('KRNL Cloud'),
+      expect.stringContaining('Berlin'),
     ]);
+    // A badge only where the name does not already say where the home runs.
+    expect(items.map((i) => i.querySelector('[data-host]')?.textContent ?? null)).toEqual([null, null, null, 'VPS']);
+    // A quiet tag in sentence case and the sans face: no uppercase label, no mono (spec 2.8).
+    expect(items[3].querySelector('[data-host]')?.className).not.toMatch(/uppercase|font-mono/);
     // Remote homes were asked whether they answer, by the native side.
     expect(probes().map((p) => p.endpoint)).toEqual(
       expect.arrayContaining(['https://vps.example.com', 'https://me.krnlcloud.app']),
@@ -231,7 +244,7 @@ describe('Add remote home', () => {
     render(<Switcher client={{} as ConvexReactClient} />);
     await click(document.querySelector('[data-testid="home-switcher"]'));
     await click(byText(/Add a remote home/, '[role="menuitem"]'));
-    expect(byText('Add remote home', 'h2')).toBeTruthy();
+    expect(byText('Add a remote home', 'h2')).toBeTruthy();
   }
 
   test('refuses plain http, tests the connection, and keeps the token in the keychain only', async () => {
@@ -420,13 +433,21 @@ describe('Manage homes', () => {
     registry.setActive(vps.id);
     // Board changes queued for this home, and the Local home's own (#2).
     const queued = homeScopedKey('atlas.canvas.outbox.b1', vps.id);
-    localStorage.setItem(queued, '[]');
+    const change = { label: 'Move', op: '{}', inv: '{}' };
+    localStorage.setItem(queued, JSON.stringify([{ ...change, hid: 'h1' }, { ...change, hid: 'h2' }]));
     localStorage.setItem('atlas.canvas.outbox.b1', '[]');
+    // A board whose queue has emptied holds nothing unsent; two accounts hold typing not yet saved on the server.
+    localStorage.setItem(homeScopedKey('atlas.canvas.outbox.b2', vps.id), '[]');
+    writeBackup('d1', [], vps.id);
+    localStorage.setItem(homeScopedKey('me.atlas.native-doc-draft.v1.d1.s1', vps.id), '{}');
+    localStorage.setItem(homeScopedKey('me.atlas.native-doc-draft.v1.d1.s2', vps.id), '{}');
     render(<Switcher client={{} as ConvexReactClient} />);
     await click(document.querySelector('[data-testid="home-switcher"]'));
     await click(byText(/Manage homes/, '[role="menuitem"]'));
     const local = document.querySelector('li[data-home="local"]')!;
-    expect(local.textContent).toContain('This device');
+    // This computer's home goes by one name: no "This device" or "Local" beside "This Mac".
+    expect(local.textContent).toContain(homeLabel(LOCAL_HOME));
+    expect(local.textContent).not.toMatch(/This device|Local/);
     expect([...local.querySelectorAll('button')].map((b) => b.textContent)).not.toContain('Remove');
 
     const row = () => document.querySelector(`li[data-home="${vps.id}"]`)!;
@@ -436,6 +457,13 @@ describe('Manage homes', () => {
     expect(registry.get(vps.id)?.name).toBe('ROG');
 
     await click([...row().querySelectorAll('button')].find((b) => b.textContent === 'Remove'));
+    // An invite works once, so the confirm promises nothing about adding it back. It says what goes with the
+    // home, and counts what is unsent.
+    const said = [...document.querySelectorAll('[data-slot$="description"]')].map((d) => d.textContent ?? '').join(' ');
+    expect(said).toMatch(
+      /This (Mac|computer) forgets the home and any saved token\. It deletes 2 page drafts, 2 unsent changes to 1 board and any unfinished exports\. This covers every account of this home on this device\. The server and its workspaces stay\./,
+    );
+    expect(said).not.toContain('add it again');
     await click([...document.querySelectorAll('button')].filter((b) => b.textContent === 'Remove').slice(-1)[0]);
     await settle();
     expect(forgotten).toEqual([vps.authRef]);
@@ -444,6 +472,48 @@ describe('Manage homes', () => {
     expect(registry.active().id).toBe('local');
     expect(localStorage.getItem(queued)).toBeNull();
     expect(localStorage.getItem('atlas.canvas.outbox.b1')).toBe('[]');
+  });
+
+  test('counts each account and each valid draft without reviving expired backups', () => {
+    const vps = registry.add({ name: 'Work VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    const now = Date.UTC(2026, 11, 12);
+    const chat = { text: 'draft', question: false, mentions: [], unsent: [] };
+    for (const member of ['one', 'two']) {
+      writeChatDraft(chatDraftKey(vps.id, member, 'channel'), chat, now);
+      localStorage.setItem(homeScopedKey(`${member}.atlas.native-doc-draft.v1.d1.s1`, vps.id), '{}');
+    }
+    writeChatDraft(chatDraftKey(vps.id, 'one', 'channel', 'thread'), chat, now);
+    writeChatDraft(chatDraftKey(vps.id, 'two', 'old'), chat, 1);
+    writeChatDraft(chatDraftKey('another', 'two', 'channel'), chat, now);
+    writeBackup('expired', [], vps.id, 1);
+    const prefix = draftPrefix(vps.id, 'workspace', 'one');
+    localStorage.setItem(prefix + 'fresh', JSON.stringify({ projectId: 'p', title: 'draft', savedAt: now }));
+    localStorage.setItem(prefix + 'old', JSON.stringify({ projectId: 'p', title: 'draft', savedAt: 1 }));
+    localStorage.setItem(prefix + 'blank', JSON.stringify({ projectId: 'p', title: ' ', savedAt: now }));
+    expect(removeLine(vps, localStorage, now)).toContain('2 page drafts, 3 chat drafts, 1 New issue draft');
+    expect(removeLine(vps, null, now)).toContain('and any other drafts');
+  });
+
+  test('a Cloud home has no token of its own and counts only its own changes', () => {
+    const cloud = registry.add({
+      name: 'Studio',
+      hostType: 'cloud',
+      endpointUrl: 'https://studio.example.com',
+      authMode: 'cloud',
+      cloudWorkspace: '12345678-1234-1234-1234-123456789abc',
+    });
+    localStorage.setItem(homeScopedKey('atlas.canvas.outbox.b1', cloud.id), '[{}]');
+    localStorage.setItem(homeScopedKey('atlas.unsaved.d1', 'other'), '{}');
+    expect(removeLine(cloud)).toContain('forgets the home. It deletes 1 unsent change to 1 board and any unfinished exports.');
+  });
+
+  test('a home with nothing unsent is still said to take its drafts and unsent changes with it', () => {
+    const vps = registry.add({ name: 'Work VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    // The Local home's own drafts are not the removed home's.
+    localStorage.setItem('atlas.unsaved.d1', '{"blocks":[],"savedAt":1}');
+    expect(removeLine(vps)).toMatch(
+      /^This (Mac|computer) forgets the home and any saved token\. It deletes any drafts, unsent changes and unfinished exports\. This covers every account of this home on this device\. The server and its workspaces stay\.$/,
+    );
   });
 });
 
@@ -552,7 +622,7 @@ describe('HomesRoot', () => {
       'The workspace list could not be read.',
     );
     expect(document.querySelector('[data-testid="home-switcher"]')).toBeTruthy();
-    await click(byText('Back to Local', 'button'));
+    await click(byText(BACK_TO_LOCAL, 'button'));
     expect(registry.active().id).toBe('local');
   });
 
@@ -586,7 +656,7 @@ describe('HomesRoot', () => {
     expect(routerHeard).not.toHaveBeenCalled();
   });
 
-  test('typing left unsaved when the home changes is kept in the home it was typed in (R2 #1)', async () => {
+  test.each([false, true])('an open editor keeps typing only while its home exists (removed elsewhere %s)', async (removed) => {
     const vps = addVps();
     native.records.set(vps.authRef!, { endpoint: vps.endpointUrl, token: TOKEN });
     registry.setActive(vps.id);
@@ -612,12 +682,20 @@ describe('HomesRoot', () => {
     await settle();
     await settle();
     expect(document.querySelector('[data-testid="app"]')?.textContent).toBe(vps.id);
-    // HomesRoot opens Local (and names it the open home) before this editor's cleanup keeps its typing.
-    await act(async () => switchHome(registry, 'local'));
+    if (removed) {
+      const other = createHomeRegistry(localStorage, { session: new MemoryStorage() });
+      markHomeRemoved(vps.id);
+      other.remove(vps.id);
+      forgetHomeData(vps.id);
+      await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: HOMES_KEY })); });
+    } else {
+      await act(async () => switchHome(registry, 'local'));
+    }
     await settle();
     expect(document.querySelector('[data-testid="app"]')?.textContent).toBe('local');
     const kept = localStorage.getItem(homeScopedKey('atlas.unsaved.d1', vps.id));
-    expect(kept).toContain(`in ${vps.id}`);
+    if (removed) expect(kept).toBeNull();
+    else expect(kept).toContain(`in ${vps.id}`);
     // Local's own backup holds nothing from the VPS (the Local editor's own cleanup has not run yet).
     expect(localStorage.getItem('atlas.unsaved.d1') ?? '').not.toContain(vps.id);
   });
@@ -717,7 +795,9 @@ describe("a local workspace's Sharing tab", () => {
     await settle();
     const card = document.querySelector<HTMLElement>('[data-slot="sharing-card"]')!;
     expect(card.querySelector('h2')?.textContent).toMatch(/^Just you, on this (Mac|computer)$/);
-    expect(card.textContent).toContain('nothing in it moves over');
+    expect(card.textContent).toContain('Nothing in this one moves to KRNL Cloud.');
+    // General can move this home to a server, so Sharing never says it stays; nor does it point there (spec 4.2).
+    expect(card.textContent).not.toMatch(/stays here|never move|move this|your own server/);
     expect(card.textContent).not.toMatch(/Invite|Members|Sign out|room/);
     await click(byText('Set up KRNL Cloud', 'button'));
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
@@ -726,7 +806,7 @@ describe("a local workspace's Sharing tab", () => {
     expect(document.getElementById('home-host')?.textContent).toContain('KRNL Cloud');
   });
 
-  test('while KRNL Cloud does not answer, the dialog it opens is for a server only', async () => {
+  test('KRNL Cloud is asked only once Set up KRNL Cloud is chosen; while it does not answer, a server can be added', async () => {
     native.health.set(CLOUD_DASHBOARD, { ok: false, kind: 'unreachable', message: 'Could not reach the server.' });
     const client = { close: async () => {} } as unknown as ConvexReactClient;
     render(
@@ -735,16 +815,38 @@ describe("a local workspace's Sharing tab", () => {
       </HomesContext.Provider>,
     );
     await settle();
+    const cloudChecks = () =>
+      native.calls.filter((c) => c.command === 'remote_home_probe' && c.args.endpoint === CLOUD_DASHBOARD);
+    expect(cloudChecks()).toHaveLength(0);
     await click(byText('Set up KRNL Cloud', 'button'));
-    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
-    expect(document.getElementById('home-host')).toBeNull();
-    expect(dialog.textContent).not.toMatch(/KRNL Cloud/);
+    expect(cloudChecks()).toHaveLength(1);
+    expect(document.querySelector('[data-testid="cloud-closed"]')).toBeTruthy();
+    expect(byText('Sign in to KRNL Cloud', 'button')).toBeUndefined();
+    // No address form while KRNL Cloud is chosen: a server added there would be labelled KRNL Cloud.
+    expect(document.getElementById('home-url')).toBeNull();
+    expect(byText('Add home', 'button')).toBeUndefined();
+    await click(document.getElementById('home-host'));
+    await click(byText('VPS (self-hosted)', '[role="option"]'));
+    expect(document.querySelector('[data-testid="cloud-closed"]')).toBeNull();
     await type(document.getElementById('home-name'), 'Office');
     await type(document.getElementById('home-url'), 'https://office.example.com');
     await type(document.getElementById('home-token'), TOKEN);
     await click(byText('Add home', 'button'));
     await settle();
     expect(registry.list()[1]).toMatchObject({ name: 'Office', hostType: 'vps', authMode: 'token' });
+  });
+
+  test('an app that cannot sign in to KRNL Cloud does not offer to set it up', async () => {
+    native.cloudCommands = false;
+    const client = { close: async () => {} } as unknown as ConvexReactClient;
+    render(
+      <HomesContext.Provider value={{ registry, env, home: registry.active(), client }}>
+        <Sharing />
+      </HomesContext.Provider>,
+    );
+    await settle();
+    expect(document.querySelector('[data-slot="sharing-card"]')).toBeTruthy();
+    expect(byText('Set up KRNL Cloud', 'button')).toBeUndefined();
   });
 
   test('outside the desktop window there is no home to add, so no button', async () => {

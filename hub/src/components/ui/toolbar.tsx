@@ -493,6 +493,8 @@ export type ToolbarAction = {
   shortcut?: ShortcutId;
   onClick?: () => void;
   href?: string;
+  /** It opens a dialog: said to a screen reader, as a labelled button says it. */
+  haspopup?: 'dialog';
 };
 
 type ToolbarBase = {
@@ -518,6 +520,7 @@ function Action({ action }: { action: ToolbarAction }) {
       variant="ghost"
       size="sm"
       aria-label={action.label}
+      aria-haspopup={action.haspopup}
       data-slot="toolbar-action"
       onClick={action.onClick}
       render={action.href ? <Link to={action.href} /> : undefined}

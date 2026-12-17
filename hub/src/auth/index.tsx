@@ -7,6 +7,8 @@ import type { FunctionArgs } from 'convex/server';
 import type { api } from '../../convex/_generated/api';
 import { authPost, type User } from './api';
 import { forgetExports } from '../export/staging';
+import { forgetChatDrafts } from '../chat/drafts';
+import { forgetIssueDrafts } from '../issues/newIssueDraft';
 
 export type { User };
 
@@ -33,7 +35,11 @@ export type McpHandoff = {
 type Auth = {
   isLoading: boolean;
   user: User | null;
-  getAccessToken: () => Promise<string | null>;
+  /** The access token, fetched again first when it is near its end or `forceRefreshToken` is set. */
+  getAccessToken: (opts?: { forceRefreshToken?: boolean }) => Promise<string | null>;
+  /** The server refused the sign-in even with a token fetched afresh: forget it here, so the page asks for a new
+   *  one. Where it is missing, the calls refused fail with an error instead. */
+  expire?: () => void;
   /** Native builds can request OS authentication for the current local profile. */
   reauthenticate?: (signal?: AbortSignal) => Promise<void>;
   mcpHandoff?: McpHandoff;
@@ -123,11 +129,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     );
   }, [apply, refresh]);
 
-  const getAccessToken = useCallback(async () => {
-    const t = token.current;
-    if (t && t.until - Date.now() > MARGIN_MS) return t.value;
-    return refresh();
-  }, [refresh]);
+  const getAccessToken = useCallback(
+    async (opts?: { forceRefreshToken?: boolean }) => {
+      const t = token.current;
+      // A token the server refused is fetched again even when it has time left: this computer's clock may be
+      // ahead, or the session was ended elsewhere, and then the refresh says the person is signed out.
+      if (!opts?.forceRefreshToken && t && t.until - Date.now() > MARGIN_MS) return t.value;
+      return refresh();
+    },
+    [refresh],
+  );
+
+  const expire = useCallback(() => {
+    token.current = null;
+    setState({ isLoading: false, user: null });
+  }, []);
 
   const signIn = useCallback(() => {
     const back = window.location.pathname + window.location.search;
@@ -141,14 +157,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       token.current = null;
       setState({ isLoading: false, user: null });
+      // Signing out on purpose leaves no half-written chat message on the device. A session that runs out keeps them.
+      forgetChatDrafts();
+      // What was typed into New issue and kept on this device goes too, so the next person here cannot read it.
+      forgetIssueDrafts();
       await forgetExports();
       window.location.assign('/');
     }
   }, []);
 
   const auth = useMemo<Auth>(
-    () => ({ ...state, getAccessToken, signIn, signOut, accept: apply }),
-    [state, getAccessToken, signIn, signOut, apply],
+    () => ({ ...state, getAccessToken, expire, signIn, signOut, accept: apply }),
+    [state, getAccessToken, expire, signIn, signOut, apply],
   );
   return <Ctx.Provider value={auth}>{children}</Ctx.Provider>;
 }

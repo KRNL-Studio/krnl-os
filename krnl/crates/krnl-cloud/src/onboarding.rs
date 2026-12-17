@@ -31,7 +31,7 @@ pub(crate) fn section(workspaces: &[Workspace], may_reserve: bool, trial: bool) 
         (&*checkout, workspaces.iter().any(|w| started(&w.status))),
         (
             "Wait while we set it up. Once it shows Ready, open it here, or in the KRNL OS desktop app choose \
-             Add remote home, then Sign in to KRNL Cloud.",
+             Add a remote home, choose KRNL Cloud as its host, then Sign in to KRNL Cloud.",
             workspaces.iter().any(|w| w.status == "ready"),
         ),
     ];

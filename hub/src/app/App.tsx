@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from 'react';
+import { Suspense, useEffect, useState, useSyncExternalStore } from 'react';
+import { lazyPage as lazy, Shell, Inbox, ProjectPage, Settings, WorkspaceChat, MyIssues, AgentsPage, DatabasePage, BoardRoute, DocPage, AppPageRoute } from '@/lib/lazyPages';
 import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
 import { profileHint } from '@/homes/localOnly';
 import { LocalHomeOnly } from '@/homes/LocalHomeOnly';
@@ -19,29 +20,20 @@ import { Landing } from '@/pages/Landing';
 import { useVisualViewport } from '@/hooks/use-visual-viewport';
 import { useInputModality } from '@/hooks/use-input-modality';
 import { legalShown } from '@/lib/legal';
-import { LEGAL_LIVE, LEGAL_PAGES, needsTerms } from '../../shared/legal';
+import { useLocality } from '@/shell/locality';
+import { HELD_PAGES, LEGAL_LIVE, LEGAL_PAGES, needsTerms } from '../../shared/legal';
 
 const Welcome = lazy(() => import('@/pages/Welcome').then((m) => ({ default: m.Welcome })));
 const AccountClosing = lazy(() => import('@/pages/AccountClosing').then((m) => ({ default: m.AccountClosing })));
 const LegalPage = lazy(() => import('@/pages/Legal').then((m) => ({ default: m.LegalPage })));
+const NotPublished = lazy(() => import('@/pages/NotPublished').then((m) => ({ default: m.NotPublished })));
 const TermsGate = lazy(() => import('@/pages/TermsGate').then((m) => ({ default: m.TermsGate })));
 const Join = lazy(() => import('@/pages/Join').then((m) => ({ default: m.Join })));
-const Shell = lazy(() => import('@/shell/Shell').then((m) => ({ default: m.Shell })));
-const Inbox = lazy(() => import('@/inbox/Inbox').then((m) => ({ default: m.Inbox })));
-const ProjectPage = lazy(() => import('@/pages/Project').then((m) => ({ default: m.ProjectPage })));
-const Settings = lazy(() => import('@/pages/Settings').then((m) => ({ default: m.Settings })));
-const WorkspaceChat = lazy(() => import('@/chat/ChatPage').then((m) => ({ default: m.WorkspaceChat })));
-const MyIssues = lazy(() => import('@/issues/MyIssues').then((m) => ({ default: m.MyIssues })));
 const HistoryPage = lazy(() => import('@/history/HistoryPage').then((m) => ({ default: m.HistoryPage })));
 const HistoryMap = lazy(() => import('@/history/MapPage').then((m) => ({ default: m.MapPage })));
-const AgentsPage = lazy(() => import('@/agents/AgentsPage').then((m) => ({ default: m.AgentsPage })));
 const RowPage = lazy(() => import('@/databases/RowPage').then((m) => ({ default: m.RowPage })));
-const DatabasePage = lazy(() => import('@/databases/DatabasePage').then((m) => ({ default: m.DatabasePage })));
 const DocsPage = lazy(() => import('@/docs/DocsPage').then((m) => ({ default: m.DocsPage })));
 const BoardsPage = lazy(() => import('@/boards/BoardsPage').then((m) => ({ default: m.BoardsPage })));
-const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ default: m.BoardRoute })));
-const DocPage = lazy(() => import('@/docs/DocPage').then((m) => ({ default: m.DocPage })));
-const AppPageRoute = lazy(() => import('@/appPages/AppPageRoute').then((m) => ({ default: m.AppPageRoute })));
 const ConnectMcp = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.ConnectMcp })));
 const McpConnectionsPage = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.McpConnectionsPage })));
 const McpSignIn = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.McpSignIn })));
@@ -61,11 +53,22 @@ const legalRoutes = legalShown
         }
       />
     ))
-  : null;
+  : // While they are off, a link to the download page or a guide reaches a page that says so, not a dead end.
+    HELD_PAGES.map((slug) => (
+      <Route
+        key={slug}
+        path={`/${slug}`}
+        element={
+          <Suspense fallback={<Loading />}>
+            <NotPublished slug={slug} />
+          </Suspense>
+        }
+      />
+    ));
 
 /** Start the shell and the page this URL opens while the user row is ensured. */
 function warmRoutes() {
-  void import('@/shell/Shell');
+  Shell.prefetch();
   prefetchRoute(window.location.pathname);
 }
 // A returning browser will sign in: load that code while WorkOS refreshes the session
@@ -126,6 +129,8 @@ function SignedIn() {
   const [ready, setReady] = useState(hasSession);
   const backend = useConvex();
   const me = useQuery(api.users.me);
+  // The Terms are the hosted service's. The desktop app's own core is no service and has no account to bind.
+  const local = useLocality() === 'local';
   useEffect(() => {
     prefetchData(backend, window.location.pathname);
     markSession(true);
@@ -152,8 +157,8 @@ function SignedIn() {
         <AccountClosing at={me.deletion.at} />
       </Suspense>
     );
-  // The Terms come first, but the pages they link to stay readable (KOB-16).
-  if (me && needsTerms(LEGAL_LIVE, me.terms) && !LEGAL_PAGES.some((p) => matchPath(`/${p.slug}`, pathname)))
+  // The Terms come first on a hosted or remote home, but the pages they link to stay readable (KOB-16).
+  if (me && !local && needsTerms(LEGAL_LIVE, me.terms) && !LEGAL_PAGES.some((p) => matchPath(`/${p.slug}`, pathname)))
     return (
       <Suspense fallback={<Loading />}>
         <TermsGate again={!!me.terms} />

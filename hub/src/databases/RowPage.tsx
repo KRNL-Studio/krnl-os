@@ -1,6 +1,7 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { DocEditor as Editor } from '@/lib/lazyPages';
 import { useConvex, useMutation, useQuery } from 'convex/react';
-import { Link, useParams } from 'react-router';
+import { Link, useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
 import { ChevronDown, ChevronRight, ChevronUp, History, Maximize2, Pin, PinOff, X } from 'lucide-react';
@@ -53,6 +54,8 @@ import {
 import { composing } from '@/lib/keys';
 import { glideIntoView } from '@/lib/motion';
 import { Hint } from '@/components/Hint';
+import { isIdOf } from '@/lib/ids';
+import { MissingDatabase, useFoundQuery } from './missing';
 
 /** Below the two-column layout, the property list sits above the page body and is cut short. */
 const narrowQuery = '(max-width: 1023px)';
@@ -67,7 +70,6 @@ function useNarrow() {
   );
 }
 
-const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
 export type RowData = {
   database: Doc<'databases'>;
   views?: Doc<'databaseViews'>[];
@@ -75,9 +77,23 @@ export type RowData = {
   canComment: boolean;
 };
 export function RowPage() {
-  const { databaseId, rowId, projectId } = useParams();
-  const data = useQuery(api.databases.get, { databaseId: databaseId as Id<'databases'> }) as RowData | undefined;
+  const { databaseId, rowId } = useParams();
+  // A cut-off link, or the id of something else, is Not found with no call for it (spec 3.18). A bad row id under a
+  // good database id is the row's Not found, with the way back to the database.
+  if (!isIdOf(databaseId, 'databases')) return <MissingDatabase />;
+  return (
+    <Row
+      databaseId={databaseId as Id<'databases'>}
+      rowId={isIdOf(rowId, 'databaseRows') ? (rowId as Id<'databaseRows'>) : null}
+    />
+  );
+}
+
+function Row({ databaseId, rowId }: { databaseId: Id<'databases'>; rowId: Id<'databaseRows'> | null }) {
+  const { projectId } = useParams();
+  const data = useFoundQuery(api.databases.get, { databaseId }) as RowData | null | undefined;
   const w = useWorkspace();
+  if (data === null) return <MissingDatabase />;
   // The real header at once, with the trail the route already knows, and the record's body as a skeleton.
   if (!data)
     return (
@@ -86,7 +102,8 @@ export function RowPage() {
         <PageSkeleton kind="record" />
       </>
     );
-  return <RowContent key={rowId} data={data} rowId={rowId as Id<'databaseRows'>} />;
+  if (!rowId) return <MissingDatabase database={data.database} />;
+  return <RowContent key={rowId} data={data} rowId={rowId} />;
 }
 
 /* Prev and next follow the database's first view (its filters and sorts). The ids are fetched once
@@ -195,6 +212,7 @@ export function RowContent({
   const { remember } = useLastDatabaseChange(databaseId, w.me._id);
   const place = `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}`;
   const base = `${place}/databases/${databaseId}`;
+  const navigate = useNavigate();
   // Edits to this row run one at a time, so an older change can't land after a newer one (DB-4).
   // The first edit still applies at once; only a second edit made while one is pending waits for it.
   const pending = useRef(0);
@@ -221,6 +239,8 @@ export function RowContent({
     return settled;
   };
   if (row === undefined) return <PageSkeleton kind="record" />;
+  // A row that was deleted, or is of another database: Not found on its own page, a short line in the peek.
+  if (!row && !side) return <MissingDatabase database={database} />;
   if (!row)
     return (
       <div className="p-5 space-y-3">
@@ -407,7 +427,8 @@ export function RowContent({
         actions={
           <>
             {stepper}
-            {data.canEdit && <RowMenu databaseId={databaseId} row={row} />}
+            {/* An archived row is gone from its page, so go to the database rather than show the row's Not found. */}
+            {data.canEdit && <RowMenu databaseId={databaseId} row={row} onArchived={() => void navigate(base)} />}
           </>
         }
       />
@@ -789,6 +810,7 @@ function CommentBox({
       {data.canComment && (
         <form
           data-field-frame
+          data-toast-clear
           className="record-composer"
           onSubmit={async (e) => {
             e.preventDefault();

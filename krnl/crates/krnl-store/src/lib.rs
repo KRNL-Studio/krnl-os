@@ -20,6 +20,7 @@ mod docs;
 mod index;
 mod numbers;
 mod ops;
+mod readers;
 mod schema;
 mod search;
 pub mod sign_in;
@@ -464,15 +465,38 @@ pub const ALREADY_OPEN: &str = "is already open in another KRNL OS window or pro
 /// app tells the person by these words, so they change only together with it.
 pub const WRITTEN_BY_NEWER: &str = "this database was written by a newer KRNL OS";
 
+/// A file held for the advisory lock taken on it (`File::lock`, `try_lock` or their shared forms),
+/// which is unlocked before the file closes.
+///
+/// A close alone is not enough. A child process started from any thread holds a copy of every
+/// descriptor from its fork until it runs its program, and such a lock belongs to the open file, not
+/// to the descriptor: it would stay with the child's copy, and the next open here would be refused
+/// as "already open". An unlock through any copy releases it for all of them.
+pub struct LockedFile(std::fs::File);
+
+impl LockedFile {
+    /// Keep `file`, which the caller has just locked.
+    pub fn new(file: std::fs::File) -> Self {
+        LockedFile(file)
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // A failed unlock leaves the release to the close, as before.
+        self.0.unlock().ok();
+    }
+}
+
 /// Hold the resolved name through swaps and first creation, then hold the actual database file
 /// against hard-link aliases. Take the name lock before making a key on first launch.
 pub struct DbLock {
     path: PathBuf,
     requested: PathBuf,
     identity: Vec<db_identity::IdentityLock>,
-    // Held only for its lock, which the OS releases when the file closes.
-    _file: std::fs::File,
-    _alias: Option<std::fs::File>,
+    // Held only for their locks.
+    _file: LockedFile,
+    _alias: Option<LockedFile>,
 }
 
 impl DbLock {
@@ -493,7 +517,7 @@ impl DbLock {
         Ok(lock)
     }
 
-    fn take_file(db: &Path) -> Result<std::fs::File> {
+    fn take_file(db: &Path) -> Result<LockedFile> {
         let name = database_sidecar(db, ".krnl-lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -502,7 +526,7 @@ impl DbLock {
             .open(&name)
             .with_context(|| format!("opening {}", name.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(LockedFile::new(file)),
             Err(std::fs::TryLockError::WouldBlock) => {
                 bail!("{} {ALREADY_OPEN}", db.display())
             }
@@ -577,7 +601,8 @@ pub struct Store {
     writer: Mutex<Connection>,
     /// Set by `close_writes`, under the writer's lock: no write starts after.
     writes_closed: std::sync::atomic::AtomicBool,
-    readers: Mutex<Vec<Connection>>,
+    /// Declared before `_lock`: the readers close before the lock is released.
+    readers: readers::Readers,
     sync_write_check: Mutex<Option<std::sync::Arc<SyncWriteCheck>>>,
     // Released after the SQLite connections close.
     _lock: DbLock,
@@ -615,8 +640,6 @@ fn configure_journal(writer: &Connection, path: &Path, mode: JournalMode) -> Res
 
 /// How a write refused after `Store::close_writes` fails.
 pub const WRITES_CLOSED: &str = "the store takes no more writes: it is stopping";
-
-const MAX_IDLE_READERS: usize = 4;
 
 #[derive(Clone, Copy)]
 enum JournalMode {
@@ -815,7 +838,7 @@ impl Store {
             last_created: Mutex::new(last_created),
             writer: Mutex::new(writer),
             writes_closed: std::sync::atomic::AtomicBool::new(false),
-            readers: Mutex::new(Vec::new()),
+            readers: readers::Readers::new(readers::count()),
             sync_write_check: Mutex::new(None),
             _lock: lock,
         })
@@ -828,6 +851,12 @@ impl Store {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// How many reads this store runs at once without waiting: the readers it keeps open. A caller with many reads
+    /// to make (a batch of calls) gains nothing from starting more at once than this.
+    pub fn readers(&self) -> usize {
+        self.readers.count()
     }
 
     /// A secret of this install's own, for `label`: HMAC-SHA256 of the label under the database key.
@@ -870,12 +899,10 @@ impl Store {
     /// fails the read with that error, whatever `f` made of the rows before it: a partial answer is
     /// never given as the whole one. TS: a failed query throws.
     pub fn read_tracked<T>(&self, f: impl FnOnce(&Read) -> Result<T>) -> Result<(T, Scopes)> {
-        let conn = match self.readers.lock().unwrap().pop() {
-            Some(c) => c,
-            None => connect_with_sync(&self.path, &self.key, self.sync_mode)?,
-        };
+        let mut lease = self.readers.take(|| connect_with_sync(&self.path, &self.key, self.sync_mode))?;
+        let conn = lease.conn();
         conn.execute_batch("begin deferred")?;
-        let read = Read::new(&conn, self.record_legacy_ops);
+        let read = Read::new(conn, self.record_legacy_ops);
         let out = f(&read);
         let reads = read.reads.into_inner();
         let out = match read.broken.into_inner() {
@@ -883,12 +910,9 @@ impl Store {
             None => out,
         };
         // A read transaction has nothing to keep, so it always ends with a rollback.
-        let ended = conn.execute_batch("rollback");
-        if ended.is_ok() {
-            let mut idle = self.readers.lock().unwrap();
-            if idle.len() < MAX_IDLE_READERS {
-                idle.push(conn);
-            }
+        // A reader whose transaction did not end is closed rather than lent again.
+        if conn.execute_batch("rollback").is_ok() {
+            lease.keep();
         }
         out.map(|v| (v, reads))
     }
@@ -912,16 +936,18 @@ impl Store {
     /// a key, say). TS: a failed query throws and the mutation rolls back.
     pub fn write_tracked<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<(T, Scopes)> {
         let conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        // A read made inside this write takes a reader at once rather than wait for one.
+        let _holding = readers::Holding::new();
         if self.writes_closed() {
             bail!(WRITES_CLOSED);
         }
-        // A write that panicked or failed to commit can leave its transaction open: end it first.
+        // Retry if the previous rollback failed.
         if !conn.is_autocommit() {
-            conn.execute_batch("rollback").ok();
+            conn.execute_batch("rollback")?;
         }
         conn.execute_batch("begin immediate")?;
         // Declared before `w`, so it drops after the undo callbacks and before the writer is released.
-        let _unwinding = RollbackOnUnwind(&conn);
+        let _rollback = RollbackOpenTransaction(&conn);
         let w = Write {
             read: Read::new(&conn, self.record_legacy_ops),
             store: self,
@@ -947,32 +973,26 @@ impl Store {
             Some(e) => Err(e),
             None => ran,
         };
-        match ran {
-            Ok(v) => {
-                let writes = w.writes.take();
-                // A commit that errs is taken as not made, and its undo runs: SQLite then rolls back
-                // or leaves the transaction for the next write to roll back. Only a WAL hook could
-                // fail after committing, and the store installs none.
-                conn.execute_batch("commit")?;
-                w.committed.set(true);
-                Ok((v, writes))
-            }
-            Err(e) => {
-                conn.execute_batch("rollback").ok();
-                Err(e)
-            }
-        }
+        let value = ran?;
+        let writes = w.writes.take();
+        // Only a WAL hook could fail after committing, and the store installs none.
+        conn.execute_batch("commit")?;
+        w.committed.set(true);
+        Ok((value, writes))
     }
 }
 
-/// Ends the transaction of a write that panics, so SQLite's write lock is not held until the next
-/// write. A checkpoint or another connection could otherwise find the database busy.
-struct RollbackOnUnwind<'a>(&'a Connection);
+/// An error or panic can leave the transaction open. Release SQLite's write lock
+/// before a checkpoint or another connection needs it.
+struct RollbackOpenTransaction<'a>(&'a Connection);
 
-impl Drop for RollbackOnUnwind<'_> {
+impl Drop for RollbackOpenTransaction<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() && !self.0.is_autocommit() {
-            self.0.execute_batch("rollback").ok();
+        if !self.0.is_autocommit() {
+            if let Err(error) = self.0.execute_batch("rollback") {
+                let sqlite_code = error.sqlite_error_code();
+                tracing::error!(?sqlite_code, "Could not roll back the write transaction");
+            }
         }
     }
 }
@@ -1227,6 +1247,55 @@ pub(crate) fn temp_db(name: &str) -> (test_support::TempDir, PathBuf) {
 mod tests {
     use super::*;
 
+    // A child process started while the store is open keeps copies of its lock files until it runs its
+    // program. Closing the store must release the locks all the same, or the next open is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_store_opens_again_while_a_child_process_holds_its_descriptors() {
+        let (_dir, path) = temp_db("lock-fork");
+        let store = Store::open(&path, &[3u8; 32]).unwrap();
+        let child = test_support::ForkedChild::start();
+        drop(store);
+        let again = Store::open(&path, &[3u8; 32]).map(drop);
+        let lock = DbLock::take(&path).map(drop);
+        drop(child);
+        again.unwrap();
+        lock.unwrap();
+    }
+
+    // The same through a link to the database, which takes a second name lock (`DbLock::take`).
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_taken_through_a_link_is_released_while_a_child_process_holds_its_descriptors() {
+        let (dir, path) = temp_db("lock-fork-link");
+        drop(Store::open(&path, &[3u8; 32]).unwrap());
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let lock = DbLock::take(&link).unwrap();
+        assert!(lock._alias.is_some());
+        let child = test_support::ForkedChild::start();
+        drop(lock);
+        let again = DbLock::take(&link).map(drop);
+        drop(child);
+        again.unwrap();
+    }
+
+    /// The store lends its readers again rather than open a SQLCipher connection for each read, and a read inside
+    /// a write takes one at once. How many at once share them is tested in readers.rs.
+    #[test]
+    fn reads_one_after_another_share_one_kept_reader() {
+        let (_dir, path) = temp_db("readers");
+        let store = Store::open(&path, &[3u8; 32]).unwrap();
+        for _ in 0..50 {
+            store
+                .read(|r| Ok(r.conn.query_row("select count(*) from sqlite_master", [], |row| row.get::<_, i64>(0))?))
+                .unwrap();
+        }
+        assert_eq!(store.readers.opened(), 1);
+        store.write(|_| store.read(|_| Ok(()))).unwrap();
+        assert!(store.readers() >= 1);
+    }
+
     #[test]
     fn a_derived_secret_belongs_to_the_key_and_the_label() {
         let (_a_dir, a) = temp_db("derive-a");
@@ -1293,6 +1362,72 @@ mod tests {
         other.execute_batch("begin immediate; insert into t values (2); commit").unwrap();
         let n: i64 = store.read(|r| Ok(r.conn().query_row("select count(*) from t", [], |row| row.get(0))?)).unwrap();
         assert_eq!(n, 1, "the panicked insert rolled back and the other connection's committed");
+    }
+
+    #[test]
+    fn a_writer_and_its_nested_read_never_queue_for_a_busy_reader() {
+        let (_dir, path) = temp_db("busy-reader");
+        let mut store = Store::open(&path, &[3; 32]).unwrap();
+        store.readers = readers::Readers::new(1);
+        store.write(|w| Ok(w.conn().execute("create table t (n integer)", [])?)).unwrap();
+        let count =
+            |r: &Read| -> Result<i64> { Ok(r.conn().query_row("select count(*) from t", [], |row| row.get(0))?) };
+        // Keep the only reader in a real snapshot until the other thread commits.
+        store
+            .read(|r| {
+                assert_eq!(count(r)?, 0);
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        store.write(|w| {
+                            w.conn().execute("insert into t values (1)", [])?;
+                            assert_eq!(store.read(count)?, 0);
+                            Ok(())
+                        })
+                    })
+                    .join()
+                    .unwrap()
+                })?;
+                assert_eq!(count(r)?, 0);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.readers.waits(), 0);
+        assert_eq!(store.read(count).unwrap(), 1);
+    }
+
+    #[test]
+    fn five_warm_readers_close_with_the_encrypted_store() {
+        use std::sync::Arc;
+        // Each connection keeps one reference until SQLite closes it.
+        fn mark(store: &Store, left: usize, live: &Arc<()>) {
+            store
+                .read(|r| {
+                    let marker = live.clone();
+                    r.conn().create_scalar_function(
+                        "marker",
+                        0,
+                        rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                        move |_| Ok(Arc::strong_count(&marker) as i64),
+                    )?;
+                    if left > 1 {
+                        mark(store, left - 1, live);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let (_dir, path) = temp_db("warm-readers");
+        let key = [3; 32];
+        let mut store = Store::open(&path, &key).unwrap();
+        store.readers = readers::Readers::new(5);
+        let live = Arc::new(());
+        mark(&store, 5, &live);
+        assert_eq!(Arc::strong_count(&live), 6);
+        store.close_writes();
+        drop(store);
+        assert_eq!(Arc::strong_count(&live), 1);
+        assert!(Store::open(&path, &[4; 32]).is_err());
+        Store::open(&path, &key).unwrap();
     }
 
     #[test]
@@ -1567,6 +1702,91 @@ mod tests {
         assert!(r.is_err());
         let n: i64 = store.read(|r| Ok(r.conn().query_row("select count(*) from t", [], |row| row.get(0))?)).unwrap();
         assert_eq!(n, 0);
+    }
+
+    // The insert succeeds. Only the commit checks the missing parent.
+    fn missing_parent(w: &Write) -> Result<()> {
+        w.conn().execute_batch(
+            "create table parent (id integer primary key);
+             create table child (id references parent(id) deferrable initially deferred);
+             insert into child values (1)",
+        )?;
+        Ok(())
+    }
+
+    fn on_rollback(store: &Store, check: impl Fn() -> rusqlite::hooks::Authorization + Send + 'static) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+        store
+            .writer
+            .lock()
+            .unwrap()
+            .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Transaction { operation: TransactionOperation::Rollback } => check(),
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_failed_rollback_is_logged_without_replacing_the_commit_error() {
+        use std::io::{Read as _, Seek};
+
+        let (_dir, path) = temp_db("rollback-error");
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        on_rollback(&store, || rusqlite::hooks::Authorization::Deny);
+        let log = std::sync::Arc::new(tempfile::tempfile().unwrap());
+        let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false).with_writer(log.clone()).finish();
+        let error = tracing::subscriber::with_default(subscriber, || store.write(missing_parent)).unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY constraint failed"), "{error}");
+        let mut output = String::new();
+        let mut file = log.as_ref();
+        file.rewind().unwrap();
+        file.read_to_string(&mut output).unwrap();
+        assert!(output.contains("ERROR") && output.contains("roll back"), "{output}");
+    }
+
+    #[test]
+    fn a_callback_that_rolled_back_is_not_rolled_back_again() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let (_dir, path) = temp_db("manual-rollback");
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        on_rollback(&store, move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            rusqlite::hooks::Authorization::Allow
+        });
+        let result: Result<()> = store.write(|w| {
+            w.conn().execute_batch("rollback")?;
+            bail!("original error")
+        });
+        assert_eq!(result.unwrap_err().to_string(), "original error");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_failed_commit_releases_the_writer_before_the_next_write() {
+        let (_dir, path) = temp_db("failed-commit");
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        let other = connect(&path, &[1; 32]).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let undone = std::rc::Rc::new(std::cell::Cell::new(0));
+        let error = store
+            .write(|w| {
+                let calls = undone.clone();
+                w.on_rollback(move || calls.set(calls.get() + 1));
+                missing_parent(w)
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY constraint failed"), "{error}");
+        assert_eq!(undone.get(), 1);
+        other.execute_batch("begin immediate; rollback").unwrap();
+        store.write(|_| Ok(())).unwrap();
     }
 
     #[test]

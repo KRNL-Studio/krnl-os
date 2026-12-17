@@ -227,7 +227,7 @@ fn claim() -> Claim {
     Claim { won: true, level: Some("edit".into()), nonce: Some(NONCE.into()), ..Claim::default() }
 }
 
-async fn eventually(done: impl Fn() -> bool) {
+async fn eventually(mut done: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(20), async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -287,17 +287,36 @@ async fn a_run_killed_by_a_signal_reports_its_node_signal_name() {
 
 #[tokio::test]
 async fn a_long_stdin_prompt_arrives_whole_in_a_private_file_that_is_removed() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // The run waits for the test to inspect the prompt file before it exits.
     let r =
-        Rig::new("cat > received; touch ready; printf received; sleep 0.4", false, Options::default(), answer).await;
+        Rig::new("cat > received; mkfifo go; printf received; read -r reply < go", false, Options::default(), answer)
+            .await;
     let prompt = "a long 😀 prompt with a line break\n".repeat(600);
     assert!(prompt.len() > 8192);
     let run = r.run(&prompt);
     let started = r.start(&run, claim()).await;
-    eventually(|| r.code.join("ready").exists()).await;
+    // A pipe can outlive its reader. Open it without blocking so an early exit fails the test.
+    let mut pipe = None;
+    eventually(|| {
+        assert_ne!(r.daemon.list()[0].state, State::Ended, "child exited before reading the release");
+        match std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(r.code.join("go")) {
+            Ok(writer) => {
+                pipe = Some(writer);
+                true
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENXIO)) => false,
+            Err(e) => panic!("opening the release pipe failed: {e}"),
+        }
+    })
+    .await;
     let file = r.root.join(format!("kit/runs/{}.stdin", run.id));
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), prompt);
     assert_eq!(std::fs::read_to_string(r.code.join("received")).unwrap(), prompt);
+    pipe.unwrap().write_all(b"done\n").unwrap();
     ended(started).await;
     assert!(!file.exists());
     assert_eq!(r.reports()[0]["tail"], "received");

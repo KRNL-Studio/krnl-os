@@ -6,6 +6,12 @@
 //! Kept database rows appear after move-in puts them in the searched table. Template pages are placed by their database through
 //! `Access::list_place` (TS: hub/convex/lib/access.ts:581-586,606-612).
 //!
+//! Three things the core finds that today's backend does not (F06): an issue by its key (`WR-2`, `wr 2`, `WR2`),
+//! listed first; issue and page titles by emoji or other symbols, which the search indexes hold no words for; and
+//! databases by name, listed with the rows under Databases (as `row` hits that link the database, since the
+//! command menu has no kind of their own for them). So a query that names a key or a database answers more than
+//! today's backend does, and everything that backend answers keeps its place and order after the key's issue.
+//!
 //! A message's title is cut at 120 UTF-16 units. Where that splits an emoji, TS keeps half of it and this
 //! drops it, since a Rust string cannot hold half a character.
 
@@ -55,6 +61,40 @@ impl Projects {
     fn name(&self, r: &Read, id: &str) -> AppResult<String> {
         Ok(self.get(r, id)?.0)
     }
+}
+
+/// How many of a workspace's newest issues, pages and databases a search by title alone looks at. Pages and
+/// databases that could never match (row pages, archived ones) are passed over without counting, up to
+/// `TITLE_READS` rows read in all, so a search never reads a whole large workspace.
+const TITLE_SCAN: usize = 2000;
+const TITLE_READS: usize = 4 * TITLE_SCAN;
+
+/// A `take_while` that lets the first `n` rows through.
+fn first<T>(n: usize) -> impl FnMut(&T) -> bool {
+    let mut seen = 0;
+    move |_| {
+        seen += 1;
+        seen <= n
+    }
+}
+
+/// An issue key as people type it: the project's key and the issue's number, with a dash or a space
+/// between them, or none when the key is all letters (`WR-2`, `wr 2`, `WR2`).
+fn issue_key(text: &str) -> Option<(&str, f64)> {
+    static KEY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        regex::Regex::new(r"^(?:([A-Za-z][A-Za-z0-9]{0,15})[-\s]+|([A-Za-z]{1,16}))([0-9]{1,9})$")
+            .expect("a valid pattern")
+    });
+    let c = key.captures(text)?;
+    let project = c.get(1).or_else(|| c.get(2))?.as_str();
+    Some((project, c[3].parse().ok()?))
+}
+
+/// Whether a query holds no word the search indexes keep, yet is more than punctuation: an emoji, or another
+/// symbol outside ASCII. Its matches are found by reading titles instead.
+fn only_symbols(text: &str) -> bool {
+    krnl_core::text_search::engine_query(text).is_none() && !text.is_ascii()
 }
 
 fn opt<'d>(d: &'d Doc, field: &str) -> Option<&'d str> {
@@ -114,14 +154,51 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let projects = Projects::default();
     let mut out: Vec<Visible<Value>> = Vec::new();
 
+    // An issue named by its key comes first: that is what someone who types `WR-2` is after. A key a project
+    // used to have still names its issues (projects_with_key).
+    let mut keyed: Option<String> = None;
+    let mut issue_rows: Vec<Visible<Doc>> = Vec::new();
+    let issue_fields = ["workspaceId", "projectId", "folderId", "title", "number"];
+    if let Some((key, number)) = issue_key(text) {
+        let projects = super::project_keys::workspace_projects(r, &workspace_id)?;
+        for project in super::project_keys::projects_with_key(r, &projects, key)? {
+            let range = Index::get(Table::Issues, "by_projectId_and_number")?
+                .eq("projectId", str_of(project, "_id"))
+                .eq("number", super::js::js_number(number));
+            let (found, _) = ask_page(
+                r.walk_projected(&range, Order::Asc, &issue_fields)?,
+                &viewer,
+                |i| Ok(at(i)?.issues >= Level::View),
+                1,
+            )?;
+            if let Some(i) = found.into_iter().next() {
+                keyed = Some(str_of(i.get(), "_id").to_owned());
+                issue_rows.push(i);
+                break;
+            }
+        }
+    }
+    let not_keyed = |i: &Doc| keyed.as_deref() != Some(str_of(i, "_id"));
+
     // Each kind walks its matches and keeps the first few the member can see, so hits they cannot see do not crowd
     // them out, within the search index's 1024 candidates (as in TS).
-    let issues = r.search_projected(
-        &matching(Table::Issues, "search_title", "title", text, &workspace_id)?,
-        &["workspaceId", "projectId", "folderId", "title", "number"],
-    )?;
-    let (issues, _) = ask_page(issues, &viewer, |i| Ok(at(i)?.issues >= Level::View), 10)?;
-    for i in issues {
+    let lower = text.to_lowercase();
+    let (issues, _) = if only_symbols(text) {
+        let range = Index::get(Table::Issues, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
+        let walk = r.walk_projected(&range, Order::Desc, &issue_fields)?.take_while(first(TITLE_SCAN));
+        ask_page(
+            walk,
+            &viewer,
+            |i| Ok(str_of(i, "title").to_lowercase().contains(&lower) && at(i)?.issues >= Level::View),
+            10,
+        )?
+    } else {
+        let issues =
+            r.search_projected(&matching(Table::Issues, "search_title", "title", text, &workspace_id)?, &issue_fields)?;
+        ask_page(issues, &viewer, |i| Ok(not_keyed(i) && at(i)?.issues >= Level::View), 10)?
+    };
+    issue_rows.extend(issues);
+    for i in issue_rows {
         let (name, key) = projects.get(r, str_of(i.get(), "projectId"))?;
         let number = i.get().get("number").and_then(Value::as_f64).map_or_else(|| "undefined".into(), js_number_text);
         let d = i.get();
@@ -136,7 +213,6 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     }
 
     // Docs match on their title as well as their text.
-    let lower = text.to_lowercase();
     let seen: RefCell<HashSet<String>> = RefCell::default();
     let doc_visible = |d: &Doc| -> AppResult<bool> {
         if seen.borrow().contains(str_of(d, "_id")) || truthy(d.get("databaseRowId")) || truthy(d.get("archived")) {
@@ -154,10 +230,21 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         "archived",
         "title",
     ];
-    let titled =
-        r.search_projected(&matching(Table::Docs, "search_title", "title", text, &workspace_id)?, &doc_fields)?;
-    let (by_title, _) =
-        ask_page(titled, &viewer, |d| Ok(str_of(d, "title").to_lowercase().contains(&lower) && doc_visible(d)?), 5)?;
+    let title_matches =
+        |d: &Doc| -> AppResult<bool> { Ok(str_of(d, "title").to_lowercase().contains(&lower) && doc_visible(d)?) };
+    let (by_title, _) = if only_symbols(text) {
+        let range = Index::get(Table::Docs, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
+        let walk = r
+            .walk_projected(&range, Order::Desc, &doc_fields)?
+            .take_while(first(TITLE_READS))
+            .filter(|d| !truthy(d.get("databaseRowId")) && !truthy(d.get("archived")))
+            .take_while(first(TITLE_SCAN));
+        ask_page(walk, &viewer, title_matches, 5)?
+    } else {
+        let titled =
+            r.search_projected(&matching(Table::Docs, "search_title", "title", text, &workspace_id)?, &doc_fields)?;
+        ask_page(titled, &viewer, title_matches, 5)?
+    };
     for d in &by_title {
         seen.borrow_mut().insert(str_of(d.get(), "_id").to_owned());
     }
@@ -172,6 +259,43 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         };
         let shown = hit("doc", str_of(row, "_id"), str_of(row, "title"), &sub, &[("projectId", opt(row, "projectId"))]);
         out.push(d.map(|_| shown));
+    }
+
+    // Databases by name, ahead of their rows, in the same group. The command menu opens a hit's `url`.
+    let range = Index::get(Table::Databases, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
+    let walk = r
+        .walk_projected(&range, Order::Desc, &["workspaceId", "projectId", "folderId", "name", "archived"])?
+        .take_while(first(TITLE_READS))
+        .filter(|d| !truthy(d.get("archived")))
+        .take_while(first(TITLE_SCAN));
+    let (databases, _) = ask_page(
+        walk,
+        &viewer,
+        |d| {
+            Ok(!truthy(d.get("archived"))
+                && str_of(d, "name").to_lowercase().contains(&lower)
+                && at(d)?.docs >= Level::View)
+        },
+        5,
+    )?;
+    let mut database_hits = Vec::new();
+    for d in databases {
+        let row = d.get();
+        let project_id = opt(row, "projectId");
+        let sub = match project_id {
+            Some(p) => format!("Database · {}", projects.name(r, p)?),
+            None => "Database".to_owned(),
+        };
+        let project = project_id.map(|p| format!("p/{p}/")).unwrap_or_default();
+        let url = format!("/w/{workspace_id}/{project}databases/{}", str_of(row, "_id"));
+        let shown = hit(
+            "row",
+            str_of(row, "_id"),
+            str_of(row, "name"),
+            &sub,
+            &[("projectId", project_id), ("url", Some(&url))],
+        );
+        database_hits.push(d.map(|_| shown));
     }
 
     // TS: search.ts:73, knowledge.ts searchFor for database rows only.
@@ -194,6 +318,7 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         row_hits.push(hit("row", id, row["title"].as_str().unwrap_or_default(), &sub, &fields));
     }
     let rows = page.map(|_| row_hits);
+    out.extend(database_hits);
     let before = Visible::from_rows(std::mem::take(&mut out)).flatten();
 
     // TS: hub/convex/search.ts:77. Only active boards count towards the scan budget.
@@ -312,8 +437,11 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(before.zip(rows).zip(after).map(|((mut all, rows), after)| {
         all.extend(rows);
         all.extend(after);
-        // TS: hub/convex/search.ts:128-129
-        all.sort_by_key(|hit| js_trim(hit["title"].as_str().unwrap_or_default()).to_lowercase() != lower);
+        // TS: hub/convex/search.ts:128-129, after the issue a key names.
+        all.sort_by_key(|hit| {
+            let named = hit["kind"] == "issue" && keyed.as_deref().is_some_and(|k| hit["id"] == k);
+            (!named, js_trim(hit["title"].as_str().unwrap_or_default()).to_lowercase() != lower)
+        });
         Value::from(all)
     }))
 }

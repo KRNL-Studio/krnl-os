@@ -29,8 +29,7 @@ concurrency:
 
 jobs:
   changes:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: boat
+    runs-on: ubuntu-24.04
     outputs:
       app: ${{ steps.tests.outputs.app }}
       legacy: ${{ steps.tests.outputs.legacy }}
@@ -75,14 +74,14 @@ jobs:
           if [[ -n "$legacy" ]]; then echo 'legacy=true' >> "$GITHUB_OUTPUT"; fi
 
   check:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: boat
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: hub
     steps:
       - uses: actions/checkout@v4
-      # The detector's test reads this workflow with PyYAML. The guests and Boat's image have it.
+      # The detector's test reads this workflow with PyYAML, which this installs when the runner lacks it.
       - name: Check for PyYAML
         working-directory: .
         run: python3 -c 'import yaml' 2> /dev/null || (sudo apt-get update -q && sudo apt-get install -y -q python3-yaml)
@@ -107,8 +106,8 @@ jobs:
         run: node scripts/smoke.mjs
 
   devmode-package:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: boat
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: packages/devmode
@@ -122,8 +121,8 @@ jobs:
         run: npm run check
 
   connectors-package:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: boat
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: packages/connectors
@@ -140,10 +139,8 @@ jobs:
   test-app:
     name: test app
     needs: changes
-    if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (needs.changes.outputs.app == 'true')
-    runs-on: boat
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: hub
@@ -160,8 +157,8 @@ jobs:
         working-directory: .
         run: bash .github/ci/user-scopes.sh
       - run: npx vitest run --project=app
-      # The main screens end to end in Chromium (tests/screens), on this same VM so they add no Boat
-      # start: about five more minutes of this job, for Postgres, the browser, the build and the tests.
+      # The main screens end to end in Chromium (tests/screens), in this same job so they add no
+      # runner start: about five more minutes, for Postgres, the browser, the build and the tests.
       - name: Refuse a .verify folder from the commit
         working-directory: .
         run: |
@@ -196,11 +193,9 @@ jobs:
   test-legacy:
     name: test legacy (${{ matrix.shard }}/2)
     needs: changes
-    if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (needs.changes.outputs.legacy == 'true')
-    # postgres.sh installs PostgreSQL 17 when the Boat VM lacks it.
-    runs-on: boat
+    if: needs.changes.outputs.legacy == 'true'
+    # postgres.sh installs PostgreSQL 17 when the runner lacks it.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:

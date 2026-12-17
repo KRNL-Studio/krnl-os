@@ -21,7 +21,7 @@ import {
 import { useWorkspace } from '@/shell/workspace';
 import { CancelWorkspaceDeletion } from '@/shell/ClosingBanner';
 import { errorText } from '@/lib/errors';
-import { composing } from '@/lib/keys';
+import { composing, isMac } from '@/lib/keys';
 import { deletionDay } from '../../shared/deletion';
 import { useAuth } from '@/auth';
 import localProfile from './localProfileConfirm.txt?raw';
@@ -29,6 +29,7 @@ import { useDeletionGrace } from '../lib/useDeletionGrace';
 import { SettingsRow } from './SettingsSection';
 import { useHomesContext } from '@/homes/context';
 import { whereDeleted } from '@/homes/cloud';
+import { useLocality } from '@/shell/locality';
 
 /** The nightly database backups are kept 30 days (docs/go-live.md, Backups). Files are not in them. */
 const BACKUPS = 'Nightly backups of our database keep its records for up to 30 days more; then they are gone for good.';
@@ -39,18 +40,35 @@ const LOCAL_CONFIRM = localProfile.trim();
 /** Signing in again comes back to Settings with this, and the dialog opens again. */
 const REOPEN = 'confirm';
 
-function systemAuthError(e: unknown): string {
+/** Where Linux deletion authentication is explained step by step: the .deb, and an AppImage's one-time setup. */
+export const LINUX_AUTH_HELP = 'https://github.com/KRNL-Studio/krnl-os/blob/main/docs/linux-deletion-auth.md';
+
+/** What stands between the typed name and the deletion. `step` is the system's own check, the normal next step;
+ *  `help` is a Linux machine that cannot ask for it yet, with what to do; `error` is anything that went wrong. */
+type Problem = { text: string; reauth: boolean; tone: 'error' | 'step' | 'help'; link?: { label: string; href: string } };
+
+function systemAuthError(e: unknown): Problem {
   if (e instanceof ConvexError) {
     const code = (e.data as { code?: string })?.code;
     if (code === 'linux_policy_missing') {
-      return 'Linux deletion needs the KRNL OS polkit policy. Install the .deb, or ask an administrator to install the policy from your verified AppImage in /usr/share/polkit-1/actions/.';
+      return {
+        reauth: true,
+        tone: 'help',
+        text: 'Nothing was deleted. This computer is not set up to confirm it is you for KRNL OS. The .deb sets that up; for an AppImage, an administrator sets it up once.',
+        link: { label: 'How to set it up', href: LINUX_AUTH_HELP },
+      };
     }
     if (code === 'linux_auth_session_unavailable') {
-      return 'System authentication is unavailable in this Linux session. Open KRNL OS in an active desktop session with a polkit authentication agent, then try again.';
+      return {
+        reauth: true,
+        tone: 'help',
+        text: 'Nothing was deleted. This Linux session has no system password prompt. Open KRNL OS from your desktop login, then try again.',
+        link: { label: 'What to do', href: `${LINUX_AUTH_HELP}#when-settings-cannot-authenticate` },
+      };
     }
-    return errorText(e);
+    return { reauth: true, tone: 'error', text: errorText(e) };
   }
-  return e instanceof Error ? e.message : errorText(e);
+  return { reauth: true, tone: 'error', text: e instanceof Error ? e.message : errorText(e) };
 }
 
 /** Open when Settings was reached by signing in again for this dialog; the mark is then taken off the address. */
@@ -69,6 +87,8 @@ function useReopen(which: string) {
 export function DeleteWorkspace() {
   const native = !!useAuth().reauthenticate;
   const hostType = useHomesContext()?.home.hostType;
+  // One person's workspace only in the desktop window on its own core. A browser's home is called local too.
+  const local = useLocality() === 'local';
   const w = useWorkspace();
   const schedule = useMutation(api.workspaceDeletion.schedule);
   const [asking, setAsking] = useReopen('delete-workspace');
@@ -81,7 +101,7 @@ export function DeleteWorkspace() {
       ? 'Deletes it on KRNL Cloud'
       : hostType && hostType !== 'local'
         ? 'Deletes it on the server this home runs on'
-        : 'Deletes it from this computer only';
+        : `Deletes it from ${isMac ? 'this Mac' : 'this computer'} only`;
   if (w.me.kind !== 'human' || w.me.role !== 'owner') return null;
   if (deletion)
     return (
@@ -107,8 +127,10 @@ export function DeleteWorkspace() {
         title={`Delete ${name}?`}
         description={
           <>
-            For 14 days it stays read-only: nothing new is written, device keys and invite codes stop, and any owner can
-            cancel. Then every message, issue, page, board, file and run in it is deleted.{!native && ` ${BACKUPS}`}
+            {local
+              ? 'For 14 days it stays read-only: nothing new is written, its device keys stop, and you can cancel.'
+              : 'For 14 days it stays read-only: nothing new is written, device keys and invite codes stop, and any owner can cancel.'}{' '}
+            Then every message, issue, page, board, file and run in it is deleted.{!native && ` ${BACKUPS}`}
             {native && whereDeleted(hostType)}
           </>
         }
@@ -137,7 +159,7 @@ export function DeleteAccount() {
       title={native ? 'Delete local profile' : 'Delete account'}
       description={
         native
-          ? 'Your local profile and History go. Accounts on servers are not touched'
+          ? 'Your local profile and History go. Workspaces on servers are not touched'
           : 'Your account, History and sign-in go. What you wrote for others stays'
       }
     >
@@ -227,7 +249,7 @@ function TypedConfirm({
   const { pathname } = useLocation();
   const [typed, setTyped] = useState('');
   const [pending, setPending] = useState<'saving' | 'authenticating' | null>(null);
-  const [error, setError] = useState<{ text: string; reauth: boolean } | null>(null);
+  const [error, setError] = useState<Problem | null>(null);
   // The system prompt being shown, if any. Editing, cancelling or closing stops it, and nothing is sent.
   const prompt = useRef<AbortController | null>(null);
   const stopPrompt = () => {
@@ -259,7 +281,7 @@ function TypedConfirm({
         if (prompt.current !== controller) return;
         prompt.current = null;
         setPending(null);
-        setError({ text: systemAuthError(e), reauth: true });
+        setError(systemAuthError(e));
         return;
       }
       if (prompt.current !== controller) return;
@@ -272,7 +294,12 @@ function TypedConfirm({
       onOpenChange(false);
     } catch (e) {
       const reauth = e instanceof ConvexError && (e.data as { code?: string })?.code === 'reauth';
-      setError({ text: reauth && reauthenticate ? 'Use system authentication to confirm.' : errorText(e), reauth });
+      // In the desktop app the system's own check is the expected next step, not a failure.
+      setError(
+        reauth && reauthenticate
+          ? { reauth, tone: 'step', text: 'Confirm it is you with system authentication.' }
+          : { reauth, tone: 'error', text: errorText(e) },
+      );
     } finally {
       setPending(null);
     }
@@ -316,12 +343,27 @@ function TypedConfirm({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && composing(e)) e.preventDefault();
             }}
-            aria-invalid={!!error}
+            aria-invalid={error?.tone === 'error'}
             aria-describedby={error ? `${id}-error` : undefined}
           />
-          {error && (
+          {error?.tone === 'error' && (
             <p id={`${id}-error`} role="alert" className="text-xs text-danger-fg">
               {error.text}
+            </p>
+          )}
+          {error?.tone === 'step' && (
+            <p id={`${id}-error`} role="status" className="text-xs text-muted-foreground">
+              {error.text}
+            </p>
+          )}
+          {error?.tone === 'help' && (
+            <p id={`${id}-error`} role="status" className="rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">
+              {error.text}{' '}
+              {error.link && (
+                <a href={error.link.href} target="_blank" rel="noreferrer" className="text-foreground underline underline-offset-4">
+                  {error.link.label}
+                </a>
+              )}
             </p>
           )}
           <DialogFooter className="mt-2">
