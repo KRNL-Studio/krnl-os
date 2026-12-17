@@ -172,6 +172,9 @@ const Selbar = (() => {
     return top;
   }
 
+  // Keep the row's position out of the cached card markup. Moving it must not replace a draft input.
+  let raisedAdder = null;
+
   /* The row that adds a part hangs below a selected card. Where it would be under the bars at the foot of the
      window, it goes above the card instead, when there is room there: that row is how a part is added, so it is
      never left where it cannot be pressed. Returns the row when it is above the card, for this bar to clear. */
@@ -189,11 +192,13 @@ const Selbar = (() => {
       const room = card.top - gap - r.height - bar.offsetHeight - 10;
       up = card.bottom + gap + r.height > footTop(r.left, r.right) - 8 && room >= 8;
     }
-    const was = adderUp;
-    adderUp = up ? id : null;
-    if (was && was !== adderUp) cardElement(was)?.querySelector(':scope > .adder')?.classList.remove('up');
-    if (up) adder.classList.add('up');
-    return up ? adder : null;
+    const above = up ? adder : null;
+    if (raisedAdder !== above) {
+      raisedAdder?.classList.remove('up');
+      above?.classList.add('up');
+      raisedAdder = above;
+    }
+    return above;
   }
 
   function place() {

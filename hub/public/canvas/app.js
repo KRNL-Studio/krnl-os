@@ -2001,7 +2001,7 @@ function cardHTML(c, nested = false, placed = !nested) {
 
   const selected = Atlas.sel.cardId === c.id;
   const kids = c.children.length ? `<div class="kids">${c.children.map(k => cardMarkup(k, true)).join('')}</div>` : '';
-  const adder = `<div class="adder${adderUp === c.id ? ' up' : ''}">
+  const adder = `<div class="adder">
       <button data-add="text">+ Text</button>
       <button data-add="title">+ Title</button>
       <button data-add="headline">+ Headline</button>
@@ -2054,9 +2054,6 @@ const mountedEls = new Map();  // cardId -> element
 /* A card's element is found by its data-c attribute inside #viewport. No element on the board takes its id
    from the board, so the page's own element ids (#hint, #side) and named globals (window.READONLY) are
    always the page's. */
-/* The card whose row that adds a part is drawn above it, clear of the bars at the foot of the window
-   (Selbar.place decides), so a card drawn again keeps it there. */
-let adderUp = null;
 const cardElement = id => document.querySelector(`#viewport [data-c="${CSS.escape(String(id))}"]`);
 let pinned = new Set();   // cards that must stay mounted regardless of the camera
 

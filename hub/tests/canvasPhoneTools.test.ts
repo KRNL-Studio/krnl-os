@@ -78,8 +78,8 @@ describe('the row that adds a part', () => {
     const selbar = read('selbar.js');
     expect(selbar).toContain("for (const id of ['tools', 'status'])");
     expect(selbar).toMatch(/const above = placeAdder\(s\);/);
-    // A card drawn again keeps the row where it was put.
-    expect(read('app.js')).toContain("<div class=\"adder${adderUp === c.id ? ' up' : ''}\">");
+    // Only the selection bar places the row. Its position cannot change the cached card markup.
+    expect(read('app.js')).toContain('<div class="adder">');
   });
 
   test('goes above only when this bar fits over it too, and is let go with the selection', () => {
