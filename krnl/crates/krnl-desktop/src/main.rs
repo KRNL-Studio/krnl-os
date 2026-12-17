@@ -11,7 +11,8 @@
 //!
 //! The UI talks to the core the way it talks to today's backend. Its native commands set the app
 //! appearance, reach the remote homes in the sidebar (src/remote_homes.rs) and run krnld, the runner,
-//! for this core (src/local_runner.rs), all scoped to the core's loopback origin. Rust calls the updater and dialog plugins directly (src/update.rs).
+//! for this core (src/local_runner.rs), and save files into Downloads (src/save_file.rs, src/page_file.rs),
+//! all scoped to the core's loopback origin. Rust calls the updater and dialog plugins directly (src/update.rs).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -34,13 +35,13 @@ use tauri::webview::{DownloadEvent, PageLoadEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod connectors;
-mod downloads;
 mod local_runner;
 #[cfg(target_os = "macos")]
 mod macos;
 mod menu;
 mod native_auth;
 mod navigation;
+mod page_file;
 mod port;
 mod profile;
 mod remote_homes;
@@ -198,7 +199,6 @@ impl Windows {
         let script = token_script(&self.origin, &self.token, &self.name, &label);
         let (windows, opener) = (self.clone(), app.clone());
         let allowed = self.origin.clone();
-        let core = self.origin.clone();
         let started = self.started;
         let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
             .title("KRNL OS")
@@ -264,40 +264,19 @@ impl Windows {
                 }
                 tauri::webview::NewWindowResponse::Deny
             })
-            // A file the page made itself (a board's PNG, an export) goes to Downloads; nothing else is saved.
-            // On Linux every window shares one webview context and the first window's handler decides for
-            // all of them. Tauri runs it only while that window is open, so once the first window closes,
-            // downloads from the others fail. A handler on the shared context is never asked where to save
-            // (WebKitGTK 2.52), so the fix is a native save command the page calls, as save_file.rs is.
-            .on_download(move |w, event| match event {
-                DownloadEvent::Requested { url, destination } => {
-                    let path = w.path();
-                    let folder = downloads::folder(path.download_dir().ok(), path.home_dir().ok());
-                    match downloads::destination(&core, url.as_str(), destination, folder.as_deref()) {
-                        Some(to) => {
-                            *destination = to;
-                            true
-                        }
-                        None => {
-                            tracing::warn!("refused a download: not a file the app made, or no Downloads folder");
-                            false
-                        }
-                    }
+            // The window saves nothing itself. A file kept on the core is saved by save_file.rs, and one the
+            // page made (a board's PNG, an export) by page_file.rs, so the page hears whether it was saved.
+            .on_download(|_, event| {
+                if let DownloadEvent::Requested { .. } = event {
+                    tracing::warn!("refused a download in the window: files are saved through the app's commands");
                 }
-                DownloadEvent::Finished { success, .. } => {
-                    if success {
-                        tracing::info!("saved a download in the Downloads folder");
-                    } else {
-                        tracing::warn!("a download failed");
-                    }
-                    true
-                }
-                _ => true,
+                false
             })
             .on_page_load(move |w, payload| {
                 // The page is going: the remote homes' sockets it opened go with it.
                 if payload.event() == PageLoadEvent::Started {
                     remote_homes::page_gone(w.app_handle(), w.label());
+                    page_file::page_gone(w.app_handle(), w.label());
                 }
                 if payload.event() == PageLoadEvent::Finished {
                     tracing::info!(target: "krnl::timing", "window {} loaded at {} ms", w.label(), started.elapsed().as_millis());
@@ -651,6 +630,9 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     if let Err(error) = save_file::install(&handle, &origin) {
         tracing::warn!(%error, "could not enable saving files");
     }
+    if let Err(error) = page_file::install(&handle, &origin) {
+        tracing::warn!(%error, "could not enable saving files the page makes");
+    }
     // Settings, Connectors: the sidecar runs on the core's threads, and stops with the app (`main`).
     let connectors = connectors::host(&core.handle(), &profile, &db, &origin, resources);
     let maker = Maker {
@@ -750,6 +732,10 @@ fn main() -> Result<()> {
             remote_homes::cloud_home_save,
             remote_homes::cloud_open,
             save_file::save_core_file,
+            page_file::save_page_file_begin,
+            page_file::save_page_file_write,
+            page_file::save_page_file_finish,
+            page_file::save_page_file_cancel,
             local_runner::local_runner_status,
             local_runner::local_runner_start,
             local_runner::local_runner_stop,
@@ -759,7 +745,8 @@ fn main() -> Result<()> {
                 if let Some(app) = window.app_handle().try_state::<Arc<App>>() {
                     app.github_window_focus(window.label(), false);
                 }
-                remote_homes::page_gone(window.app_handle(), window.label())
+                remote_homes::page_gone(window.app_handle(), window.label());
+                page_file::page_gone(window.app_handle(), window.label());
             }
             // The GitHub poller pauses while no window of the app has been in front for long. Each window says
             // so for itself, so the order the system sends focus and blur in does not matter.

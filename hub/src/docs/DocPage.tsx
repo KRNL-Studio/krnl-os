@@ -23,6 +23,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { DocumentDetails } from '@/knowledge/DocumentDetails';
 import { downloadFile } from '@/knowledge/templates';
+import { saveProblem } from '@/lib/saveDownload';
 import { fullTime } from '@/knowledge/time';
 import { documentUrl, markdownHeading } from '@/knowledge/document';
 
@@ -326,9 +327,9 @@ function DocumentPage() {
       if (copy) {
         await navigator.clipboard.writeText(exported.markdown);
         toast.success('Copied as Markdown');
-      } else downloadFile(name, `${markdownHeading(name)}\n\n${exported.markdown}`, 'md');
+      } else await downloadFile(name, `${markdownHeading(name)}\n\n${exported.markdown}`, 'md');
     } catch (error) {
-      toast.error(errorText(error));
+      toast.error(saveProblem(error));
     } finally {
       setBusy(false);
     }
@@ -337,9 +338,9 @@ function DocumentPage() {
     setBusy(true);
     try {
       const exported = await exportPage({ docId: doc._id });
-      downloadFile(doc.title, JSON.stringify(exported, null, 2), 'json');
+      await downloadFile(doc.title, JSON.stringify(exported, null, 2), 'json');
     } catch (error) {
-      toast.error(errorText(error));
+      toast.error(saveProblem(error));
     } finally {
       setBusy(false);
     }

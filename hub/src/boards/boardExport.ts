@@ -248,15 +248,3 @@ export async function exportFile(picture: HTMLCanvasElement, scene: ExportScene,
   }
   return imagePdf({ rgb, pixelsWide: w, pixelsHigh: h, ...pdfPage(scene.width, scene.height), title });
 }
-
-/** Hand a file to the browser to save. */
-export function saveFile(blob: Blob, name: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
-}

@@ -285,3 +285,23 @@ fn the_command_is_only_for_the_main_windows_on_the_launched_origin() {
     assert_eq!(cap.permissions.len(), 1);
     assert_eq!(cap.permissions[0].identifier().get(), "allow-save-core-file");
 }
+
+#[test]
+fn the_downloads_folder_is_the_system_setting_or_home_downloads_on_linux() {
+    let dir = folder("downloads-folder");
+    let system = dir.join("Fetched");
+    std::fs::create_dir(&system).unwrap();
+    assert_eq!(downloads_folder(Some(system.clone()), Some(dir.clone())), Some(system));
+    // Without the setting, only Linux looks in the home folder, and only for a folder that is there.
+    assert_eq!(downloads_folder(None, Some(dir.clone())), None);
+    std::fs::create_dir(dir.join("Downloads")).unwrap();
+    let home = downloads_folder(None, Some(dir.clone()));
+    if cfg!(target_os = "linux") {
+        assert_eq!(home, Some(dir.join("Downloads")));
+    } else {
+        assert_eq!(home, None);
+    }
+    assert_eq!(downloads_folder(Some(PathBuf::from("relative")), None), None);
+    assert_eq!(downloads_folder(Some(dir.join("gone")), None), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

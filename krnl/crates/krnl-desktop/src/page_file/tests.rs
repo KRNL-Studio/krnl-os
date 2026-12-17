@@ -1,0 +1,201 @@
+use super::*;
+
+const MAIN: &str = "main-0";
+
+/// A fresh, empty folder for one test, removed when it ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("krnl-page-file-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn some(&self) -> Option<PathBuf> {
+        Some(self.0.clone())
+    }
+
+    /// What the folder holds, staging files included.
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Save `bytes` as `name` in parts of `part` bytes, as the page does.
+fn save(files: &PageFiles, folder: Option<PathBuf>, name: &str, bytes: &[u8], part: usize) -> Result<PathBuf, String> {
+    let id = files.begin(MAIN, folder, name, bytes.len() as u64)?;
+    for chunk in bytes.chunks(part) {
+        files.write(MAIN, id, chunk)?;
+    }
+    files.finish(MAIN, id)
+}
+
+#[test]
+fn a_file_sent_in_parts_is_saved_whole_and_the_staging_file_goes() {
+    let dir = Scratch::new("whole");
+    let files = PageFiles::default();
+    let bytes: Vec<u8> = (0..10_000u32).map(|n| (n % 251) as u8).collect();
+    let saved = save(&files, dir.some(), "Retrospective.png", &bytes, 4096).unwrap();
+    assert_eq!(saved, dir.0.join("Retrospective.png"));
+    assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+    assert_eq!(dir.names(), ["Retrospective.png"]);
+    // An empty file is a file too.
+    assert_eq!(save(&files, dir.some(), "empty.json", b"", 4096).unwrap(), dir.0.join("empty.json"));
+    assert!(files.open().is_empty());
+}
+
+#[test]
+fn a_name_taken_gets_the_next_number_as_an_attachment_does_and_nothing_is_replaced() {
+    let dir = Scratch::new("taken");
+    let files = PageFiles::default();
+    std::fs::write(dir.0.join("Board.pdf"), b"kept").unwrap();
+    assert_eq!(save(&files, dir.some(), "Board.pdf", b"two", 2).unwrap(), dir.0.join("Board (2).pdf"));
+    assert_eq!(save(&files, dir.some(), "Board.pdf", b"three", 2).unwrap(), dir.0.join("Board (3).pdf"));
+    assert_eq!(std::fs::read(dir.0.join("Board.pdf")).unwrap(), b"kept");
+    assert_eq!(std::fs::read(dir.0.join("Board (2).pdf")).unwrap(), b"two");
+    // The same rule as a file kept on the core (save_file.rs), which publishes the same way.
+    assert_eq!(crate::save_file::with_suffix("Board.pdf", 2), "Board (2).pdf");
+}
+
+#[test]
+fn the_page_never_saves_outside_the_downloads_folder() {
+    let dir = Scratch::new("inside");
+    let files = PageFiles::default();
+    for (given, saved) in [
+        ("../../.ssh/authorized_keys", "_.._.ssh_authorized_keys"),
+        (r"..\..\evil.exe", "_.._evil.exe"),
+        ("/etc/passwd", "_etc_passwd"),
+        ("..", "download"),
+        ("", "download (2)"),
+        (".bashrc", "bashrc"),
+        ("CON.txt", "_CON.txt"),
+    ] {
+        assert_eq!(save(&files, dir.some(), given, b"x", 1).unwrap(), dir.0.join(saved), "{given:?}");
+    }
+    // No Downloads folder, or one given as a relative path, and nothing is saved anywhere.
+    let missing = dir.0.join("missing");
+    for folder in [None, Some(missing.clone()), Some(PathBuf::from("Downloads"))] {
+        assert_eq!(files.begin(MAIN, folder, "a.png", 1).unwrap_err(), NO_DOWNLOADS);
+    }
+    assert!(!missing.exists());
+}
+
+#[test]
+fn a_file_over_the_limit_or_sent_wrong_is_refused_and_leaves_nothing() {
+    let dir = Scratch::new("limits");
+    let files = PageFiles::default();
+    assert_eq!(files.begin(MAIN, dir.some(), "huge.zip", MAX_BYTES + 1).unwrap_err(), TOO_BIG);
+    assert!(files.begin(MAIN, dir.some(), "max.zip", MAX_BYTES).is_ok(), "the limit itself is allowed");
+    files.close_window(MAIN);
+    // More than it said.
+    let id = files.begin(MAIN, dir.some(), "a.png", 3).unwrap();
+    files.write(MAIN, id, b"ab").unwrap();
+    assert_eq!(files.write(MAIN, id, b"cd").unwrap_err(), INTERRUPTED);
+    assert_eq!(files.finish(MAIN, id).unwrap_err(), INTERRUPTED, "the save is over");
+    // Less than it said.
+    let id = files.begin(MAIN, dir.some(), "b.png", 3).unwrap();
+    files.write(MAIN, id, b"ab").unwrap();
+    assert_eq!(files.finish(MAIN, id).unwrap_err(), INTERRUPTED);
+    // A part too big for one message.
+    let id = files.begin(MAIN, dir.some(), "c.png", MAX_BYTES).unwrap();
+    assert_eq!(files.write(MAIN, id, &vec![0; MAX_PART + 1]).unwrap_err(), INTERRUPTED);
+    assert!(dir.names().is_empty(), "{:?}", dir.names());
+    assert!(files.open().is_empty());
+}
+
+#[test]
+fn a_part_is_base64_and_never_larger_than_the_limit() {
+    assert_eq!(decode("aGVsbG8=").unwrap(), b"hello");
+    assert_eq!(decode("not base64!").unwrap_err(), INTERRUPTED);
+    let most = base64::engine::general_purpose::STANDARD.encode(vec![7u8; MAX_PART]);
+    assert_eq!(decode(&most).unwrap().len(), MAX_PART);
+    assert_eq!(decode(&format!("{most}AAAA")).unwrap_err(), INTERRUPTED);
+}
+
+#[test]
+fn only_the_window_that_began_a_save_can_add_to_it_finish_it_or_stop_it() {
+    let dir = Scratch::new("window");
+    let files = PageFiles::default();
+    let id = files.begin(MAIN, dir.some(), "a.png", 2).unwrap();
+    assert_eq!(files.write("main-1", id, b"ab").unwrap_err(), INTERRUPTED);
+    assert_eq!(files.finish("main-1", id).unwrap_err(), INTERRUPTED);
+    files.cancel("main-1", id);
+    files.close_window("main-1");
+    files.write(MAIN, id, b"ab").unwrap();
+    assert_eq!(files.finish(MAIN, id).unwrap(), dir.0.join("a.png"));
+    assert_eq!(files.write(MAIN, 99, b"x").unwrap_err(), INTERRUPTED, "an id never given");
+}
+
+#[test]
+fn a_save_stopped_or_left_by_its_page_leaves_nothing_behind() {
+    let dir = Scratch::new("gone");
+    let files = PageFiles::default();
+    let stopped = files.begin(MAIN, dir.some(), "a.png", 4).unwrap();
+    files.write(MAIN, stopped, b"ab").unwrap();
+    let left = files.begin(MAIN, dir.some(), "b.png", 4).unwrap();
+    let other = files.begin("main-1", dir.some(), "c.png", 1).unwrap();
+    assert_eq!(dir.names().len(), 3, "a staging file each");
+    files.cancel(MAIN, stopped);
+    files.close_window(MAIN);
+    assert_eq!(files.finish(MAIN, left).unwrap_err(), INTERRUPTED);
+    assert_eq!(dir.names().len(), 1, "the other window's save carries on");
+    files.write("main-1", other, b"c").unwrap();
+    assert_eq!(files.finish("main-1", other).unwrap(), dir.0.join("c.png"));
+    assert_eq!(dir.names(), ["c.png"]);
+}
+
+#[test]
+fn only_so_many_saves_are_open_at_once() {
+    let dir = Scratch::new("many");
+    let files = PageFiles::default();
+    let ids: Vec<u64> = (0..MAX_OPEN).map(|n| files.begin(MAIN, dir.some(), &format!("{n}.png"), 1).unwrap()).collect();
+    assert_eq!(files.begin("main-1", dir.some(), "more.png", 1).unwrap_err(), TOO_MANY);
+    files.cancel(MAIN, ids[0]);
+    assert!(files.begin("main-1", dir.some(), "more.png", 1).is_ok());
+    assert_eq!(dir.names().len(), MAX_OPEN, "only the open saves' staging files");
+}
+
+#[test]
+fn a_full_or_closed_downloads_folder_is_said_as_such() {
+    use std::io::{Error, ErrorKind};
+    assert_eq!(write_error(&Error::from(ErrorKind::StorageFull)), crate::save_file::NO_SPACE);
+    assert_eq!(write_error(&Error::from(ErrorKind::QuotaExceeded)), crate::save_file::NO_SPACE);
+    assert_eq!(write_error(&Error::from(ErrorKind::PermissionDenied)), crate::save_file::NOT_ALLOWED);
+    assert_eq!(write_error(&Error::from(ErrorKind::ReadOnlyFilesystem)), crate::save_file::NOT_ALLOWED);
+    assert_eq!(write_error(&Error::other("odd")), NOT_WRITTEN);
+}
+
+#[test]
+fn the_commands_are_only_for_the_main_windows_on_the_launched_origin() {
+    use tauri::ipc::RuntimeCapability;
+    use tauri::utils::acl::capability::CapabilityFile;
+    let CapabilityFile::Capability(cap) = capability("http://127.0.0.1:4321").build() else {
+        panic!("expected one capability");
+    };
+    assert!(!cap.local);
+    assert_eq!(cap.windows, ["main-*"]);
+    assert_eq!(cap.remote.unwrap().urls, ["http://127.0.0.1:4321/*"]);
+    let granted: Vec<String> = cap.permissions.iter().map(|p| p.identifier().get().to_owned()).collect();
+    assert_eq!(
+        granted,
+        [
+            "allow-save-page-file-begin",
+            "allow-save-page-file-write",
+            "allow-save-page-file-finish",
+            "allow-save-page-file-cancel"
+        ]
+    );
+}

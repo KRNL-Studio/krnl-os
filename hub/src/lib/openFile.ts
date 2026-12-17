@@ -18,7 +18,7 @@ export const NOT_A_LOCAL_FILE = 'The app can only open files kept on this comput
 
 /** `link` as a signed file link of this core, or null: the page's own origin, one path segment under
  *  `/api/storage/`, and a query of exactly one `storageId` and one `token`. The desktop's download hook checks
- *  the same shape (file_downloads.rs `is_core_file`). */
+ *  the same shape (save_file.rs `is_core_file`). */
 export function coreFileUrl(link: string): URL | null {
   let url: URL;
   try {

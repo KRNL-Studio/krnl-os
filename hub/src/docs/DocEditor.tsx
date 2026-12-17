@@ -20,6 +20,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { glideIntoView } from '@/lib/motion';
 import { errorText } from '@/lib/errors';
+import { saveDownload, savedText, saveProblem } from '@/lib/saveDownload';
 import { confirmAction } from '@/lib/confirm';
 import {
   NativeDocDraft,
@@ -435,13 +436,14 @@ function NativeDocEditor({
 
   useEffect(() => wake.current(), [updateToken]);
 
-  const download = () => {
-    const url = URL.createObjectURL(new Blob([draft.content], { type: 'application/json' }));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `document-draft-${docId}.json`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const download = async () => {
+    try {
+      const blob = new Blob([draft.content], { type: 'application/json' });
+      const saved = await saveDownload(blob, `document-draft-${docId}.json`);
+      if (saved.where === 'desktop') toast.success(savedText(saved));
+    } catch (error) {
+      toast.error(saveProblem(error));
+    }
   };
   const discard = async () => {
     if (!await confirmAction({
@@ -481,7 +483,7 @@ function NativeDocEditor({
           {memoryOnly && (
             <span className="min-w-0 flex-1">This draft could not be saved on this device. Download it before closing the page.</span>
           )}
-          <Button size="sm" variant="secondary" onClick={download}>Download draft</Button>
+          <Button size="sm" variant="secondary" onClick={() => void download()}>Download draft</Button>
           {conflict && canDiscard && editable && <Button size="sm" variant="ghost" onClick={discard}>Discard edits</Button>}
         </Card>
       )}

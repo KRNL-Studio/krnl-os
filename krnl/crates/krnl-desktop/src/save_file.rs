@@ -12,6 +12,9 @@
 //!   without hard links gets a `create_new` copy instead, which never replaces a file either. The staging file
 //!   always goes.
 //! - Nothing is opened or run: the file manager only shows the file.
+//!
+//! A file the page makes itself (a board's PNG, an export) is saved the same way, from its bytes
+//! (page_file.rs).
 
 use std::hash::{BuildHasher, Hasher};
 use std::io;
@@ -37,6 +40,35 @@ pub const NO_DOWNLOADS: &str = "There is no Downloads folder to save the file in
 pub const NO_ACCESS: &str = "This file is unavailable, or its link expired. Open it again.";
 pub const NOT_READ: &str = "The file could not be read. Try again.";
 pub const NOT_WRITTEN: &str = "The file could not be saved in your Downloads folder.";
+pub const NO_SPACE: &str = "There is not enough space in your Downloads folder to save the file.";
+pub const NOT_ALLOWED: &str = "KRNL OS is not allowed to save in your Downloads folder. Check its permissions.";
+
+/// What to tell the person when writing in the Downloads folder failed with `error`.
+pub fn write_error(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded | io::ErrorKind::FileTooLarge => NO_SPACE,
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => NOT_ALLOWED,
+        _ => NOT_WRITTEN,
+    }
+}
+
+/// The Downloads folder: the system's own setting, or on Linux `~/Downloads` when the desktop session never
+/// wrote `user-dirs.dirs` (a bare window manager). None when there is no such folder.
+pub fn downloads_folder(system: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let usable = |d: &PathBuf| d.is_absolute() && d.is_dir();
+    system.filter(usable).or_else(|| {
+        if cfg!(target_os = "linux") {
+            home.map(|h| h.join("Downloads")).filter(usable)
+        } else {
+            None
+        }
+    })
+}
+
+/// This computer's Downloads folder, as the app finds it.
+pub fn downloads<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    downloads_folder(app.path().download_dir().ok(), app.path().home_dir().ok())
+}
 
 /// Whether `url` is a signed file link of this core: the core's own origin, no user info or fragment, one path
 /// segment under `/api/storage/`, and a query of exactly one `storageId` and one `token`, so no `__path`
@@ -195,17 +227,18 @@ fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// A staging file in the Downloads folder, hidden, removed when this goes whatever happened.
-struct Staging(PathBuf);
+pub struct Staging(pub PathBuf);
 
 impl Staging {
-    async fn create(folder: &Path) -> io::Result<(Self, tokio::fs::File)> {
+    /// A new staging file in `folder`, made with `create_new` under a name nothing else holds.
+    pub fn create(folder: &Path) -> io::Result<(Self, std::fs::File)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let mut random = std::collections::hash_map::RandomState::new().build_hasher();
             random.write_u64(NEXT.fetch_add(1, Ordering::Relaxed));
             random.write_u32(std::process::id());
             let path = folder.join(format!(".krnl-{:016x}.download", random.finish()));
-            match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => return Ok((Staging(path), file)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -238,17 +271,18 @@ pub async fn save(
     }
     let header = answer.headers().get(reqwest::header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok());
     let name = safe_name(&header.and_then(disposition_name).unwrap_or_default());
-    let (staging, mut file) = Staging::create(&folder).await.map_err(|_| NOT_WRITTEN)?;
+    let (staging, file) = Staging::create(&folder).map_err(|e| write_error(&e))?;
+    let mut file = tokio::fs::File::from_std(file);
     let mut received: u64 = 0;
     while let Some(chunk) = answer.chunk().await.map_err(|_| NOT_READ)? {
-        file.write_all(&chunk).await.map_err(|_| NOT_WRITTEN)?;
+        file.write_all(&chunk).await.map_err(|e| write_error(&e))?;
         received += chunk.len() as u64;
     }
     // Tokio's write_all can return before its last OS write finishes, and sync_all keeps that write's
     // error for a later call. Flush first so a failed final write refuses the save, then check the size
     // on disk, so a short file is never published as saved.
-    file.flush().await.map_err(|_| NOT_WRITTEN)?;
-    file.sync_all().await.map_err(|_| NOT_WRITTEN)?;
+    file.flush().await.map_err(|e| write_error(&e))?;
+    file.sync_all().await.map_err(|e| write_error(&e))?;
     let on_disk = file.metadata().await.map_err(|_| NOT_WRITTEN)?.len();
     if on_disk != received {
         tracing::warn!(on_disk, received, "a saved file is shorter than what the core sent");
@@ -260,7 +294,7 @@ pub async fn save(
     drop(staging);
     published.map_err(|_| NOT_WRITTEN)?.map_err(|error| {
         tracing::warn!(%error, "could not publish a saved file");
-        NOT_WRITTEN.to_owned()
+        write_error(&error).to_owned()
     })
 }
 
@@ -287,8 +321,7 @@ impl FileSaver {
 /// Save a core file to Downloads and show it. Answers the name it was saved under.
 #[tauri::command]
 pub async fn save_core_file(app: AppHandle, saver: State<'_, FileSaver>, link: String) -> Result<String, String> {
-    let downloads = crate::downloads::folder(app.path().download_dir().ok(), app.path().home_dir().ok());
-    let file = save(&saver.origin, &saver.http, downloads, &link).await?;
+    let file = save(&saver.origin, &saver.http, downloads(&app), &link).await?;
     reveal(&file);
     Ok(file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
 }
@@ -308,7 +341,7 @@ pub fn install(app: &AppHandle, origin: &str) -> tauri::Result<()> {
 }
 
 /// Show a saved file in the file manager, selected. Only shows it: the file is never opened.
-fn reveal(file: &Path) {
+pub fn reveal(file: &Path) {
     let file = file.to_owned();
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
