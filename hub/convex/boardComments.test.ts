@@ -262,7 +262,7 @@ test("a guest's comment names and tells only the members their directory shows",
   const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'ROG' });
   await t.mutation(internal.agentApi.call, { tokenHash: await sha256(key), agent: 'codex@rog', action: 'checkin', args: {} });
   const members = await owner.query(api.members.list, { workspaceId: ws });
-  const id = (name: string) => members.find((m) => m.member.name === name)!.member._id as Id<'members'>;
+  const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
   const told = (who: string) =>
     t.run((ctx) => ctx.db.query('notifications').withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', id(who))).take(50));
 
