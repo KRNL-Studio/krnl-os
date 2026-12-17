@@ -4,9 +4,11 @@
 //!
 //! Only in the core: `archive:projectCounts`, what Settings > Archive says each project holds, in one call.
 
-use krnl_core::access::{Viewer, Visible, Walk};
+use std::collections::{HashMap, HashSet};
+
+use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppResult, Table};
-use krnl_store::{Doc, Index, Order, Read, Write};
+use krnl_store::{Doc, Index, IndexRange, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -20,7 +22,7 @@ use super::projects::{assert_may_change_project, update_project_for, ProjectPatc
 use super::{str_of, Functions, Run};
 use crate::access::{
     access, assert_can_at, in_workspace, is_admin, require_member, seen_member, visible_project_ids, Access, Feature,
-    Level, Place,
+    Level, Place, MAX_DEPTH,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -159,25 +161,11 @@ struct CountsArgs {
 // The board and channel lists show up to 200 items. At this point the UI says "200+".
 const CAP: usize = 200;
 
-/// Count only rows the viewer can see. A detail request also takes the rows to show.
-/// Stop at the cap itself, even if a long run of inaccessible items follows.
-fn visit(
-    walk: Walk<impl Iterator<Item = Doc>>,
-    viewer: &Viewer,
-    allowed: impl Fn(&Doc) -> AppResult<bool>,
-    mut show: impl FnMut(Visible<Doc>),
-) -> AppResult<usize> {
-    let mut n = 0;
-    for row in walk.visible_rows(viewer, &in_workspace) {
-        if allowed(row.get())? {
-            show(row);
-            n += 1;
-            if n == CAP {
-                break;
-            }
-        }
-    }
-    Ok(n)
+const PAGE_FIELDS: &[&str] =
+    &["workspaceId", "projectId", "folderId", "parentId", "databaseRowId", "databaseTemplateId", "archived"];
+
+fn parent_id(d: &Doc) -> Option<&str> {
+    d.get("parentId").and_then(Value::as_str).filter(|id| !id.is_empty())
 }
 
 struct Archive<'a> {
@@ -189,58 +177,130 @@ struct Archive<'a> {
 }
 
 impl Archive<'_> {
-    fn range(&self, table: Table, index: &str) -> AppResult<krnl_store::IndexRange> {
+    fn range(&self, table: Table, index: &str) -> AppResult<IndexRange> {
         Ok(Index::get(table, index)?.eq("workspaceId", self.workspace).eq("projectId", self.project))
     }
 
-    fn visible_page(&self, d: &Doc) -> AppResult<bool> {
-        Ok(d.get("archived") == Some(&Value::Bool(true))
-            && !d.contains_key("databaseRowId")
-            && !d.contains_key("databaseTemplateId")
-            && self.ac.open(self.ac.list_place(d, None)?.folder_id.as_deref())?)
-    }
-
-    // A child comes back with its parent only when the same archive can show that parent.
-    fn root(&self, d: &Doc) -> AppResult<bool> {
-        if !self.visible_page(d)? {
-            return Ok(false);
-        }
-        if let Some(parent) = d.get("parentId").and_then(Value::as_str) {
-            if let Some(p) = self.r.get(Table::Docs, parent)? {
-                if str_of(&p, "workspaceId") == self.workspace
-                    && str_of(&p, "projectId") == self.project
-                    && self.visible_page(&p)?
-                {
-                    return Ok(false);
+    // Use a key cursor after every batch, including when every row was hidden.
+    fn visit(
+        &self,
+        range: &IndexRange,
+        order: Order,
+        fields: &[&str],
+        allowed: impl Fn(&Doc) -> AppResult<bool>,
+        mut show: impl FnMut(Visible<Doc>),
+    ) -> AppResult<usize> {
+        let mut n = 0;
+        let mut after = None;
+        while n < CAP {
+            let batch = self.r.walk_projected_batch(range, order, fields, after.as_ref(), CAP - n)?;
+            let rows: Vec<_> = batch.visible_rows(self.viewer, &in_workspace).collect();
+            let Some(last) = rows.last() else { break };
+            after = Some(range.index().cursor(last.get()));
+            for row in rows {
+                if allowed(row.get())? {
+                    show(row);
+                    n += 1;
                 }
             }
         }
-        Ok(true)
+        Ok(n)
     }
 
-    fn pages(&self, detail: bool, show: impl FnMut(Visible<Doc>)) -> AppResult<usize> {
-        let range = self.range(Table::Docs, "by_workspaceId_and_projectId_and_archived")?.eq("archived", true);
-        let mut fields =
-            vec!["workspaceId", "projectId", "folderId", "parentId", "databaseRowId", "databaseTemplateId", "archived"];
+    // A visible child inherits its parent's folder. If the parent is an ordinary archived page
+    // in this project, the same archive will show it and restore the child with it.
+    fn covered(&self, parent: &Doc) -> bool {
+        str_of(parent, "workspaceId") == self.workspace
+            && str_of(parent, "projectId") == self.project
+            && parent.get("archived") == Some(&Value::Bool(true))
+            && !parent.contains_key("databaseRowId")
+            && !parent.contains_key("databaseTemplateId")
+    }
+
+    fn pages(&self, detail: bool, mut show: impl FnMut(Visible<Doc>)) -> AppResult<usize> {
+        // List newest first. Count top pages first, then group siblings so we can skip a whole family.
+        let (index, order) = if detail {
+            ("by_workspaceId_and_projectId_and_archived", Order::Desc)
+        } else {
+            ("by_workspaceId_and_projectId_and_archived_and_parentId", Order::Asc)
+        };
+        let base = self.range(Table::Docs, index)?.eq("archived", true);
+        let mut range = base.clone();
+        let mut fields = PAGE_FIELDS.to_vec();
         if detail {
             fields.extend(["title", "updatedAt", "createdBy"]);
         }
-        visit(self.r.walk_projected(&range, Order::Desc, &fields)?, self.viewer, |d| self.root(d), show)
+        let mut after = None;
+        let mut n = 0;
+        while n < CAP {
+            let batch = self.r.walk_projected_batch(&range, order, &fields, after.as_ref(), CAP - n)?;
+            let rows: Vec<_> = batch.visible_rows(self.viewer, &in_workspace).collect();
+            let Some(last) = rows.last() else { break };
+            let parents = self.parents(&rows)?;
+            let covered = |d: &Doc| parent_id(d).and_then(|id| parents.get(id)).is_some_and(|p| self.covered(p));
+            if !detail && covered(last.get()) {
+                range = base.clone().gt("parentId", last.get()["parentId"].clone());
+                after = None;
+            } else {
+                after = Some(range.index().cursor(last.get()));
+            }
+            for row in rows {
+                let d = row.get();
+                if !d.contains_key("databaseRowId")
+                    && !d.contains_key("databaseTemplateId")
+                    && !covered(d)
+                    && self.ac.open(self.ac.list_place(d, Some(&parents))?.folder_id.as_deref())?
+                {
+                    show(row);
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    // Load each level together, keeping only the placement fields for this batch.
+    fn parents(&self, rows: &[Visible<Doc>]) -> AppResult<HashMap<String, Doc>> {
+        let mut parents = HashMap::new();
+        let mut ids: HashSet<_> = rows.iter().filter_map(|row| parent_id(row.get()).map(str::to_owned)).collect();
+        for depth in 0..MAX_DEPTH {
+            if ids.is_empty() {
+                break;
+            }
+            let keys: Vec<_> = ids.drain().map(Value::String).collect();
+            let level =
+                self.r.get_by_ids_projected(Table::Docs, &keys, ("workspaceId", self.workspace), PAGE_FIELDS)?;
+            for page in level {
+                if depth > 0 || !self.covered(&page) {
+                    if let Some(id) = parent_id(&page) {
+                        ids.insert(id.to_owned());
+                    }
+                }
+                parents.insert(str_of(&page, "_id").to_owned(), page);
+            }
+            ids.retain(|id| !parents.contains_key(id));
+        }
+        Ok(parents)
     }
 
     fn boards(&self) -> AppResult<usize> {
         let range = self.range(Table::Boards, "by_workspaceId_and_projectId_and_archived")?.eq("archived", true);
-        let rows = self.r.walk_projected(&range, Order::Asc, &["workspaceId", "projectId", "folderId"])?;
-        visit(rows, self.viewer, |b| self.ac.can(&Place::of(b), Feature::Boards, Level::View), |_| {})
+        self.visit(
+            &range,
+            Order::Asc,
+            &["workspaceId", "projectId", "folderId", "archived"],
+            |b| self.ac.can(&Place::of(b), Feature::Boards, Level::View),
+            |_| {},
+        )
     }
 
     fn channels(&self, show: impl FnMut(Visible<Doc>)) -> AppResult<usize> {
         let range =
             self.range(Table::Channels, "by_workspaceId_and_projectId_and_archivedAt")?.gt("archivedAt", Value::Null);
-        let rows = self.r.walk_projected(&range, Order::Desc, &["workspaceId", "folderId", "archivedAt", "name"])?;
-        visit(
-            rows,
-            self.viewer,
+        self.visit(
+            &range,
+            Order::Desc,
+            &["workspaceId", "projectId", "folderId", "archivedAt", "name"],
             |c| Ok(truthy(c.get("archivedAt")) && self.ac.open(c.get("folderId").and_then(Value::as_str))?),
             show,
         )

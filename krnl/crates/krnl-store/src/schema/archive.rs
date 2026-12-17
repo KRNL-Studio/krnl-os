@@ -14,9 +14,17 @@ pub(super) static SCHEMA: Schema = Schema {
             "create index channels_by_workspaceId_and_projectId_and_archivedAt on channels",
             " (ix_workspaceId_t, ix_workspaceId_v, ix_projectId_t, ix_projectId_v, ix_archivedAt_t, ix_archivedAt_v, created, id);",
         ),
+    }, Migration {
+        name: "archive/002-pages-by-parent",
+        sql: concat!(
+            "create index docs_by_workspaceId_and_projectId_and_archived_and_parentId on docs",
+            " (ix_workspaceId_t, ix_workspaceId_v, ix_projectId_t, ix_projectId_v, ix_archived_t, ix_archived_v,",
+            " ix_parentId_t, ix_parentId_v, created, id);",
+        ),
     }],
     indexes: &[
         Index::new(Table::Docs, "by_workspaceId_and_projectId_and_archived", &["workspaceId", "projectId", "archived"]),
+        Index::new(Table::Docs, "by_workspaceId_and_projectId_and_archived_and_parentId", &["workspaceId", "projectId", "archived", "parentId"]),
         Index::new(Table::Channels, "by_workspaceId_and_projectId_and_archivedAt", &["workspaceId", "projectId", "archivedAt"]),
     ],
 };

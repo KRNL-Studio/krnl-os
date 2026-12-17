@@ -1999,6 +1999,51 @@ fn burn_tracker_v4_preserves_edited_pages_and_repaired_bindings() {
 }
 
 #[test]
+fn burn_tracker_v4_confirms_a_renamed_spending_card_with_the_gauge() {
+    let f = Fixture::new("ui-template-v4-card");
+    f.agent("template_install", json!({ "template": "burn-tracker@v3", "project": "KOB" }));
+    let get = || f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    let page = get();
+    let mut spec = page["spec"].clone();
+    spec["embeddable"]["blockIds"][0] = json!("our_spending");
+    let cards = &mut spec["root"]["children"][0]["children"];
+    cards[0]["id"] = json!("our_spending");
+    // Last month's card has its own target, even if the starting figures happen to agree.
+    cards[1]["capTarget"] = cards[0]["capTarget"].clone();
+    f.agent("ui_page_update", json!({ "page": page["_id"], "expected_version": page["version"], "spec": spec }));
+
+    let mut expected = spec["root"]["children"][0]["children"].clone();
+    expected[0]["capTarget"]["unconfirmed"] = json!(true);
+    for installed in [true, false] {
+        let up = f.agent("template_install", json!({ "template": "burn-tracker", "project": "KOB" }));
+        assert_eq!(up["installed"], installed);
+        let now = get();
+        assert_eq!(now["spec"]["embeddable"], spec["embeddable"]);
+        assert_eq!(now["spec"]["root"]["children"][0]["children"], expected);
+        assert_eq!(now["spec"]["root"]["children"][1]["children"][0]["bindings"]["hardCap"]["unconfirmed"], true);
+    }
+}
+
+#[test]
+fn burn_tracker_v4_refuses_ambiguous_spending_cards_without_changing_the_page() {
+    let f = Fixture::new("ui-template-v4-ambiguous-card");
+    f.agent("template_install", json!({ "template": "burn-tracker@v3", "project": "KOB" }));
+    let get = || f.agent("ui_page_get", json!({ "page": "burn-tracker" }));
+    let page = get();
+    let mut spec = page["spec"].clone();
+    let cards = spec.pointer_mut("/root/children/0/children").unwrap().as_array_mut().unwrap();
+    let mut other = cards[0].clone();
+    other["id"] = json!("another_card");
+    cards.push(other);
+    f.agent("ui_page_update", json!({ "page": page["_id"], "expected_version": page["version"], "spec": spec }));
+    let before = get();
+    let error =
+        f.w.call(&f.key, BOT, "template_install", json!({"template":"burn-tracker","project":"KOB"})).unwrap_err();
+    assert!(code_and_message(error).1.contains("Nothing was changed"));
+    assert_eq!(get(), before);
+}
+
+#[test]
 fn burn_tracker_v4_refuses_an_ambiguous_gauge_without_changing_the_page() {
     let f = Fixture::new("ui-template-v4-ambiguous");
     f.agent("template_install", json!({ "template": "burn-tracker@v3", "project": "KOB" }));
