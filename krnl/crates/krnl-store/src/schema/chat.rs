@@ -31,10 +31,22 @@ pub(super) static SCHEMA: Schema = Schema {
             name: "chat/004-scoped-postings",
             sql: scoped_search!("messages", "search_body", "body", "workspaceId"),
         },
+        Migration {
+            name: "chat/005-send-id",
+            sql: concat!(
+                key!("messages", "sendId"),
+                key!("messages", "authorId"),
+                key!("messages", "channelId"),
+                key!("messages", "parentId"),
+                "create index messages_by_send on messages (ix_sendId_t, ix_sendId_v, ix_authorId_t, ix_authorId_v,",
+                " ix_channelId_t, ix_channelId_v, ix_parentId_t, ix_parentId_v, created, id);",
+            ),
+        },
     ],
     indexes: &[
         Index::new(Table::Channels, "by_folderId", &["folderId"]),
         Index::new(Table::Messages, "by_workspaceId", &["workspaceId"]),
+        Index::new(Table::Messages, "by_send", &["sendId", "authorId", "channelId", "parentId"]),
     ],
 };
 

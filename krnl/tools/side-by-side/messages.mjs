@@ -4,12 +4,15 @@ import { by, idOf, m, NO_MESSAGE, q, signIn } from './lib.mjs';
 
 /** Posting and reading: a channel's first page, a thread, and a cursor. */
 function posting() {
+  const retry = (s) => ({ channelId: s.channel, body: 'Another reply', parentId: s.m1, needsReply: false, sendId: 'one-delivery-12345678' });
   return [
     q('messages:channel', (s) => ({ channelId: s.channel })),
     m('messages:deliver', (s) => ({ channelId: s.channel, body: 'Kick-off: the checklist is in the plan.', needsReply: false }), 'm1', idOf),
     m('messages:deliver', (s) => ({ channelId: s.channel, body: 'Second message', needsReply: false }), 'm2', idOf),
     m('messages:send', (s) => ({ channelId: s.channel, body: 'A reply in the thread', parentId: s.m1 })),
-    m('messages:deliver', (s) => ({ channelId: s.channel, body: 'Another reply', parentId: s.m1, needsReply: false })),
+    m('messages:deliver', retry),
+    m('messages:deliver', retry),
+    m('messages:deliver', (s) => ({ ...retry(s), sendId: '' })),
     q('messages:list', (s) => ({ channelId: s.channel, paginationOpts: { cursor: null, numItems: 40 } })),
     q('messages:list', (s) => ({ channelId: s.channel, paginationOpts: { cursor: null, numItems: 1 } }), 'page1', (v) => v.continueCursor),
     q('messages:list', (s) => ({ channelId: s.channel, paginationOpts: { cursor: s.page1, numItems: 1 } })),

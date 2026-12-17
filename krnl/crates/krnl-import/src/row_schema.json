@@ -6,7 +6,7 @@
   },
   "sources": {
     "hub/convex/lib/purge.ts": "2921d821c3adc15b2b4b6a18185bfd8d115bbf2b11dd8d7e70292b9417d4ffa9",
-    "hub/convex/schema.ts": "a50f8520dd7eb4a8918d51764b01c831a9d8f59705d813866421f3b3ffcc3ad5",
+    "hub/convex/schema.ts": "bd7cc42442b0667d9d79ea3720414aa0417fe557cc2988762fa7ca53c1565d4b",
     "hub/package-lock.json": "568c3cdd24484442601e28db03f38197700e4f9afa589af0d5f64a4b75996380",
     "hub/server/engine/ids.ts": "e47ae3fec56b6554909815d64aff8e963c40ce70d333aa74c1e01b3693a096f8",
     "hub/server/engine/registry.ts": "5f12737407f96f9a05f7bce9d4281c91cd411ed24bd4f820c90f69992c148e89",
@@ -22,7 +22,7 @@
     "@convex-dev/prosemirror-sync/dist/component/schema.js": "373556146d559d32f40427305c03cc453f402cca620301889405f919e81db9a2",
     "@convex-dev/rate-limiter/dist/component/schema.js": "2e1515ae082e38441bddeeb7fb2222dbf949214509542f5ab52fa13adfd0f85b"
   },
-  "digest": "a3b66b11ced146db6d6b86559eb52cac9c288b34c99c4889f1f19f96baecb816",
+  "digest": "e695cf9ae9c4bc2745fca9c3d7a1f5541cd0a5cdccb3f9a4b4307b0c4137c80c",
   "numbers": {
     "_scheduled_functions": 20002,
     "_storage": 540,
@@ -3763,6 +3763,12 @@
               "tableName": "members"
             },
             "optional": false
+          },
+          "sendId": {
+            "fieldType": {
+              "type": "string"
+            },
+            "optional": true
           },
           "body": {
             "fieldType": {

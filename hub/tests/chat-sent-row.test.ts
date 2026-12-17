@@ -203,6 +203,28 @@ test('an edit opened as a message is sent keeps its typing when the server copy 
   expect(chat.bodies()).not.toContain('Frist draft');
 });
 
+test('a refused edit keeps the words in the editor until a retry saves them', async () => {
+  const chat = await mount();
+  chat.server.hold('messages:edit');
+  await chat.key(chat.box(), 'ArrowUp');
+  const editor = () => chat.host.querySelector<HTMLTextAreaElement>('textarea[aria-label="Edit message"]');
+  await chat.type(editor()!, 'Revised note');
+  await act(async () => chat.button(chat.host, 'Save changes')!.click());
+  await vi.waitFor(() => expect(chat.server.heldCount()).toBe(1));
+  const pending = editor()?.value;
+  await act(async () => chat.server.fail());
+  expect(chat.bodies()).toEqual(['Earlier note']);
+  expect(editor()?.value).toBe('Revised note');
+  expect(pending).toBe('Revised note');
+  expect(chat.host.querySelector('[role="alert"]')?.textContent).toContain('Could not save');
+  await act(async () => chat.button(chat.host, 'Try again')!.click());
+  await vi.waitFor(async () => {
+    await chat.server.settle();
+    expect(editor()).toBeNull();
+    expect(chat.bodies()).toEqual(['Revised note']);
+  });
+});
+
 test('"Reply in thread" pressed as a message is sent says it waits, and opens its thread once the server copy arrives', async () => {
   const chat = await mount();
   await chat.send('Thread from here');

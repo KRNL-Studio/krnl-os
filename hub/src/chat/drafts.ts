@@ -27,14 +27,14 @@ import type { Mention } from './mentionText';
  * - A message on its way when its page goes (a reload, a crash, a tab closed): the next box to open shows it as
  *   "Not sent", since nothing can tell whether it reached the server. Once the feed has loaded, a message of mine with
  *   the same text, newer than the newest message the feed held when it was sent, is that message landed after all: it
- *   is dropped (`after`, `alreadySent`). A server receipt (the write's `opId`) would say so for certain, but both
- *   backends keep receipts for a day and a draft is kept for 30.
+ *   is dropped for old messages (`after`, `alreadySent`). New messages carry their send id. A retry uses it again,
+ *   even after a reload. Both backends keep receipts for a day, but the message keeps the id for its whole life.
  * - B opens while A's message is still on its way (a slow connection): A holds a Web Lock named after the send for as
  *   long as it runs (`holdSend`), so B shows it as still sending and waits on that lock (`sendOver`). The browser lets
  *   the lock go when A's send ends or A's tab goes. B then reads the draft again: the message gone means it landed;
  *   still there means it failed or A went first, and B shows it as "Not sent". The same holds for a box that opens
- *   again in the tab still sending. Without Web Locks, B shows it as "Not sent" at once, and restoring and sending it
- *   from B while A's send is still running would post it twice.
+ *   again in the tab still sending. Without Web Locks, B shows it as "Not sent" at once. Restoring and sending it
+ *   from B while A's send is still running uses the same id.
  * - A's tab goes while B follows its send: the lock is let go, and B shows the message as "Not sent".
  * - Storage is full: the old draft is removed rather than left behind, so a sent message never comes back as a draft.
  *   The box still holds what is typed while the page is open.
@@ -54,7 +54,7 @@ export type Aside = Unsent & {
   sending?: true;
 };
 
-export type ChatDraft = Unsent & { unsent: Aside[]; savedAt: number };
+export type ChatDraft = Unsent & { retryId?: string; unsent: Aside[]; savedAt: number };
 
 type Store = Pick<Storage, 'getItem' | 'setItem' | 'removeItem' | 'key' | 'length'>;
 
@@ -86,8 +86,8 @@ const isUnsent = (x: unknown): x is Unsent =>
 const isAside = (x: unknown): x is Aside =>
   isUnsent(x) && typeof (x as Aside).id === 'string' && ['number', 'undefined'].includes(typeof (x as Aside).after);
 
-/** A new id for one send. */
-export const newSendId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+/** A retry keeps its operation id. Older drafts can have short local ids the server would refuse. */
+export const sendIdFor = (id?: string) => typeof id === 'string' && /^[A-Za-z0-9_-]{16,64}$/.test(id) ? id : crypto.randomUUID();
 
 function parse(raw: string | null | undefined): ChatDraft | null {
   if (!raw) return null;
@@ -142,7 +142,7 @@ function changeAside(key: string, id: string, change: (a: Aside) => Aside | null
   const d = readChatDraft(key, now, storage);
   if (!d || !d.unsent.some((u) => u.id === id)) return;
   const unsent = d.unsent.flatMap((u) => (u.id === id ? (change(u) ?? []) : [u]));
-  writeChatDraft(key, { text: d.text, question: d.question, mentions: d.mentions, unsent }, now, storage);
+  writeChatDraft(key, { text: d.text, question: d.question, mentions: d.mentions, retryId: d.retryId, unsent }, now, storage);
 }
 
 /** A message that was on its way has landed: the draft no longer keeps it. */
@@ -161,14 +161,14 @@ export function settled({ id, text, question, mentions, after }: Aside): Aside {
 }
 
 /** What a sent message's body would be: the text with its mentions written in, trimmed as the server trims it. */
-export type Mine = { body: string; at: number };
+export type Mine = { body: string; at: number; sendId?: string };
 
-/** Whether the feed shows this message as sent: a message of mine with its body, newer than the feed's newest when it
- *  was sent. `body` turns the kept text and mentions into what the server stores. */
+/** Match the send itself, even after an edit. Only older messages need the body and time check. */
 export function alreadySent(a: Aside, mine: Mine[], body: (a: Aside) => string): boolean {
+  if (mine.some((m) => m.sendId === a.id)) return true;
   if (a.after === undefined) return false;
   const b = body(a);
-  return mine.some((m) => m.at > a.after! && m.body === b);
+  return mine.some((m) => !m.sendId && m.at > a.after! && m.body === b);
 }
 
 /** Every draft kept for one channel by one member: its own box's and its threads'. */
