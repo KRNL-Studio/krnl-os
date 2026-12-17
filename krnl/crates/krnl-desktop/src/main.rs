@@ -2,10 +2,11 @@
 //! starts the core on 127.0.0.1 at a free port, and opens a window on it. The window is the same
 //! React UI as the hosted app, given the core's launch token before any page script runs.
 //!
-//!   krnl-desktop [--windows N] [--profile NAME] [--db PATH] [--import FILE --as EMAIL]
+//!   krnl-desktop [--windows N] [--profile NAME [--check-updates]] [--db PATH] [--import FILE --as EMAIL]
 //!
 //! `--profile` launches a profile other than the person's, with its own keys, data folder, port file,
-//! log and window storage (src/profile.rs), so a real window can be driven without touching theirs.
+//! log and window storage (src/profile.rs), so a real window can be driven without touching theirs. It
+//! never looks for updates unless `--check-updates` asks, as only the update test does (src/update.rs).
 //! `--import` moves a workspace exported from os.krnl.studio into the database before the window
 //! opens (krnl-import), as the person with that email, and prints what went where.
 //!
@@ -683,7 +684,12 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     tauri_app.manage(opener);
     tauri_app.manage(connectors);
     tauri_app.manage(core);
-    update::check_in_background(handle);
+    let asked = std::env::args().any(|a| a == update::ASKED);
+    if update::wanted(chosen.is_person(), asked) {
+        update::check_in_background(handle);
+    } else {
+        tracing::info!(target: "krnl::update", "update: not looked for, as the profile {profile} is not your own");
+    }
     Ok(())
 }
 
