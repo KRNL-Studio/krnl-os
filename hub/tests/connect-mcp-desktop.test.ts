@@ -2,7 +2,7 @@
 // page (no launch token), the request is reviewed in the app and the page waits for the answer; in the app's window,
 // the answer goes back to that browser. The hosted pages are as on main. The calls themselves are in
 // native-mcp-handoff.test.ts.
-import { createElement } from 'react';
+import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { getFunctionName, type FunctionReference } from 'convex/server';
@@ -211,7 +211,7 @@ test('in a browser, a core that stops answering offers to start again', async ()
 test('the hosted sign-in page is unchanged', async () => {
   ui.handoff = undefined;
   await show(McpSignIn, 'Sign in to review access');
-  press('Sign in to review access');
+  await act(async () => press('Sign in to review access'));
   expect(ui.signIn).toHaveBeenCalledTimes(1);
   expect(text()).not.toContain('KRNL OS app');
   ui.search = '?client_id=nope';
@@ -282,7 +282,8 @@ test('a directly opened request in a signed-in browser and a hosted request retu
   root.unmount();
   root = createRoot(host);
   await show(ConnectMcp, 'Deny');
-  press('Deny');
+  await act(async () => press('Deny'));
+  expect(assign).toHaveBeenCalledTimes(2);
   expect(assign).toHaveBeenLastCalledWith(callback('error=access_denied'));
 });
 
@@ -314,7 +315,7 @@ test('a stale browser wait never navigates after the connect page is left', asyn
   await vi.waitFor(() => expect(ui.handoff!.wait).toHaveBeenCalledTimes(1));
   root.unmount();
   root = createRoot(host);
-  answer.resolve(callback('code=the-code'));
-  await answer.promise;
+  // Flush the page's reply handler and any work it queues after unmount.
+  await act(async () => answer.resolve(callback('code=the-code')));
   expect(assign).not.toHaveBeenCalled();
 });

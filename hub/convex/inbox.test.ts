@@ -455,19 +455,25 @@ test('Mark done on one group touches that group alone, and undo brings back what
 
 test('undo works through more than one page of restored items, and is refused once the items have been done a while', async () => {
   const w = await world();
-  // Two separate clicks usually get different stamps. Seed one stamp that needs two pages to undo.
-  const stamp = Date.UTC(2026, 0, 1);
-  vi.useFakeTimers({ toFake: ['Date'], now: stamp });
-  const batch = { workspaceId: w.ws, recipientId: w.me, kind: 'mention', doneAt: stamp, readAt: stamp };
-  await w.t.run(() => insertDocuments('notifications', Array.from({ length: BULK_LIMIT + 1 }, (_, i) => ({
+  const batch = { workspaceId: w.ws, recipientId: w.me, kind: 'mention' };
+  await w.t.run(() => insertDocuments('notifications', Array.from({ length: 250 }, (_, i) => ({
     ...batch, title: `Item ${i}`,
   }))));
+  const ids = idsOf(await list(w.owner, w.ws));
+  expect(ids).toHaveLength(250);
+  // Give both bulk calls one stamp so undo has to cross a page boundary.
+  const stamp = Date.UTC(2026, 0, 1);
+  vi.useFakeTimers({ toFake: ['Date'], now: stamp });
+  const mark = (items: typeof ids) => w.owner.mutation(api.inbox.markManyDone, { workspaceId: w.ws, ids: items });
+  expect(await mark(ids.slice(0, 200))).toBe(stamp);
+  expect(await openCount(w.t, w.me)).toBe(50);
+  expect(await mark(ids.slice(200))).toBe(stamp);
   expect(await openCount(w.t, w.me)).toBe(0);
   const restore = () => w.owner.mutation(api.inbox.restoreDone, { workspaceId: w.ws, at: stamp });
   expect(await restore()).toBe(true);
   expect(await openCount(w.t, w.me)).toBe(BULK_LIMIT);
   expect(await restore()).toBe(false);
-  expect(await openCount(w.t, w.me)).toBe(BULK_LIMIT + 1);
+  expect(await openCount(w.t, w.me)).toBe(250);
 
   const at = stamp - HOUR;
   await w.t.run((ctx) =>

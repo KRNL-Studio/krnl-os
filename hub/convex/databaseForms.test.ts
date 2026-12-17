@@ -346,7 +346,7 @@ test('an option removed after loading the form is retained with current choices 
   expect(await count()).toBe(1);
 });
 test('persistent per-IP and per-form limits refuse excess submissions visibly and keep the answers', async () => {
-  const { t, formId, publish, post, count } = await fixture();
+  const { t, publish, post, count } = await fixture();
   const token = await publish();
   vi.spyOn(Date, 'now').mockReturnValue(Date.now());
   for (let i = 0; i < 10; i++)
@@ -357,11 +357,17 @@ test('persistent per-IP and per-form limits refuse excess submissions visibly an
   expect(html).toContain('Too many submissions');
   expect(html).toContain('value="Lead 10"');
   expect(await count()).toBe(10);
-  // All eleven attempts count against the form. Leave one for a new address.
-  const spent = await t.run((ctx) => formLimiter.limit(ctx, 'formTotal', { key: formId, count: 88 }));
-  expect(spent.ok).toBe(true);
-  expect(await t.withClient('198.18.0.1').mutation(internal.databaseForms.attempt, { token })).toBe('ok');
-  expect(await t.withClient('198.18.1.1').mutation(internal.databaseForms.attempt, { token })).toBe('limited');
+  // The IP refusal also counts. Check each intervening attempt without saving another row.
+  for (let i = 0; i < 88; i++)
+    expect(await t.withClient(`198.18.0.${i}`).mutation(internal.databaseForms.attempt, { token })).toBe('ok');
+  const last = await post(token, { title: 'Last lead', email: 'ok@example.com' }, '198.18.0.88');
+  expect(last.status).toBe(200);
+  const excess = await post(token, { title: 'Extra lead', email: 'ok@example.com' }, '198.18.1.1');
+  expect(excess.status).toBe(429);
+  const page = await excess.text();
+  expect(page).toContain('Too many submissions');
+  expect(page).toContain('value="Extra lead"');
+  expect(await count()).toBe(11);
 });
 test('a form disabled while a submission is in flight saves nothing and says so', async () => {
   const { t, owner, databaseId, formId, publish, post, count } = await fixture();
