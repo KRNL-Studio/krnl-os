@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, test, vi } from 'vitest';
+import * as scope from '../src/homes/scope';
 
 const { toastError, toastSuccess } = vi.hoisted(() => ({ toastError: vi.fn(), toastSuccess: vi.fn() }));
 vi.mock('sonner', () => ({ toast: { error: toastError, success: toastSuccess } }));
@@ -64,6 +65,17 @@ test('an export the app could not save says why on its row, and saves when asked
     download: { ok: true, text: 'Saved w1 (2).zip to your Downloads folder' },
   });
   stop();
+});
+
+test('a failed save cannot be retried after another window removes the home', async () => {
+  enterDesktop();
+  await exportWorkspace();
+  expect(viewOf(key)).toMatchObject({ kind: 'done', download: { ok: false } });
+  vi.spyOn(scope, 'homeRemoved').mockReturnValue(true);
+  room = true;
+  await saveAgain(key);
+  expect(viewOf(key)).toEqual({ kind: 'idle', saved: null });
+  expect(toastSuccess).not.toHaveBeenCalled();
 });
 
 test('an export that fails to save while no screen shows it says so, and is kept to save again', async () => {

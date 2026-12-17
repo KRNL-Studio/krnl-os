@@ -2,6 +2,7 @@ import { describeError, isCancel, keyOf, runExport, type Progress, type Target }
 import { indexedDbStaging, memoryStaging, type Run, type Staging } from './staging';
 import type { ConvexReactClient } from '../backend/client';
 import { activeHomeClient } from '@/homes/active';
+import { homeRemoved } from '@/homes/scope';
 import { pathOn } from '@/homes/transport';
 import { errorText } from '@/lib/errors';
 import { saveDownload, savedText, saveProblem, toastSaved, type Saved as SavedFile } from '@/lib/saveDownload';
@@ -94,6 +95,10 @@ const savedOf = (run: Run | null): Saved | null =>
 export async function look(key: string) {
   const current = viewOf(key);
   if (current.kind === 'running' || current.kind === 'done') return;
+  if (homeRemoved(key)) {
+    set(key, IDLE);
+    return;
+  }
   const { staging } = await stagingOf();
   const run = await staging.load(key).catch(() => null);
   if (viewOf(key).kind === 'running') return;
@@ -115,6 +120,11 @@ export async function saveBlob(blob: Blob, name: string): Promise<Download> {
 async function saveDone(key: string) {
   const view = viewOf(key);
   if (view.kind !== 'done' || view.saving) return;
+  // Another window may have removed the home before Download again.
+  if (homeRemoved(key)) {
+    set(key, IDLE);
+    return;
+  }
   set(key, { ...view, saving: true });
   const download = await saveBlob(view.blob, view.name);
   const now = viewOf(key);
@@ -168,7 +178,7 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
   // The home this export is from, taken before anything is awaited: a home switched mid-way stops it.
   const client = activeHomeClient();
   const key = keyOf(target, client?.homeId);
-  if (viewOf(key).kind === 'running') return;
+  if (viewOf(key).kind === 'running' || client?.isClosed || homeRemoved(key)) return;
   const controller = new AbortController();
   controllers.set(key, controller);
   const stopWithHome = client?.onClose(() => controller.abort());
@@ -200,6 +210,11 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
         if (viewOf(key).kind === 'running') set(key, { kind: 'running', progress });
       },
     );
+    if (controller.signal.aborted || client?.isClosed || homeRemoved(key)) {
+      await staging.clear(key).catch(() => {});
+      set(key, IDLE);
+      return;
+    }
     set(key, {
       kind: 'done',
       name: done.name,
@@ -213,7 +228,7 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
     // Its staged pages stay until it is saved, so one the app could not save can be built again after a reload.
     await saveDone(key);
   } catch (e) {
-    if (isCancel(e)) {
+    if (isCancel(e) || controller.signal.aborted || client?.isClosed || homeRemoved(key)) {
       await staging.clear(key).catch(() => {});
       set(key, IDLE);
     } else {

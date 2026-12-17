@@ -118,6 +118,17 @@ fn seed() -> Source {
 
 /// The export, as the browser builds it from `exports:plan` and `exports:page` (hub/src/export/runner.ts).
 fn export_zip(w: &World, who: &Identity, ws: &str, files: &[(&str, &[u8])]) -> (Vec<u8>, BTreeMap<String, Vec<Value>>) {
+    export_zip_edited(w, who, ws, files, |_| {})
+}
+
+/// An export as `export_zip` makes it, with its tables changed by `edit` first: a hand-made file.
+fn export_zip_edited(
+    w: &World,
+    who: &Identity,
+    ws: &str,
+    files: &[(&str, &[u8])],
+    edit: impl FnOnce(&mut BTreeMap<String, Vec<Value>>),
+) -> (Vec<u8>, BTreeMap<String, Vec<Value>>) {
     let plan = w.ok(who, "exports:plan", json!({ "workspaceId": ws }));
     let mut tables = BTreeMap::new();
     let mut attachments = Vec::new();
@@ -136,6 +147,7 @@ fn export_zip(w: &World, who: &Identity, ws: &str, files: &[(&str, &[u8])]) -> (
         }
         tables.insert(table.to_owned(), rows);
     }
+    edit(&mut tables);
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     zip.start_file("README.md", options).unwrap();
@@ -964,8 +976,10 @@ async fn every_kind_of_file_comes_back_through_an_export_and_an_import_and_a_mis
     // Eight files came in, and the summary says one did not.
     assert_eq!(report["files"], 8, "{report}");
     let left = left_out_of(&report);
-    assert_eq!(left["messageMedia"]["rows"], 1, "{report}");
-    assert!(left["messageMedia"]["why"].as_str().unwrap().contains("not in the export"), "{report}");
+    assert_eq!(left["messageFiles"]["rows"], 1, "{report}");
+    assert!(left["messageFiles"]["why"].as_str().unwrap().contains("not in the export"), "{report}");
+    // The key is not a table's: a table's key counts that table's rows, and no claim row was left out.
+    assert!(!left.contains_key("messageMedia"), "{report}");
 
     // Each file is readable in the new workspace through what holds it, with its bytes and its type.
     let read_back = |id: &str, want: &[u8]| {
@@ -1034,4 +1048,90 @@ async fn every_kind_of_file_comes_back_through_an_export_and_an_import_and_a_mis
         }
     }
     assert_eq!(listed_again, 8);
+}
+
+/// A hand-made export can say anything of a message's files. What the message and its claims show of each (its
+/// name, size and type) is made again from the file as it was stored, as sending one makes it: never a size that is
+/// wrong or not a number, a type the file was not stored with, or a key of the file's own.
+#[tokio::test]
+async fn what_a_message_says_of_its_files_is_made_again_from_the_stored_file() {
+    let s = World::new("import-message-files-source");
+    let bytes = b"the bytes of notes.txt".to_vec();
+    let notes = attach(&s.app, "channelId", &s.general, "notes.txt", &bytes).await;
+    let sketch = attach(&s.app, "channelId", &s.general, "sketch.png", &bytes).await;
+    s.ok(
+        &s.owner,
+        "messages:deliver",
+        json!({ "channelId": s.general, "body": "see attached", "files": [
+            { "storageId": notes, "name": "notes.txt" }, { "storageId": sketch, "name": "sketch.png" }] }),
+    );
+    let page = s.ok(&s.owner, "docs:create", json!({ "workspaceId": s.ws, "title": "Plan" }));
+    let deck =
+        s.app.store.write(|t| storage::store_imported(t, &s.app, &s.ws, &s.me, "application/pdf", &bytes)).unwrap();
+    s.put(
+        Table::DocMedia,
+        json!({ "workspaceId": s.ws, "docId": page, "storageId": deck, "createdBy": s.me, "name": "deck.pdf",
+                "contentType": "application/pdf", "size": bytes.len() }),
+    );
+    let general = s.general.clone();
+    let (zip, _) =
+        export_zip_edited(&s, &s.owner, &s.ws, &[(&notes, &bytes), (&sketch, &bytes), (&deck, &bytes)], |tables| {
+            for m in tables.get_mut("messages").unwrap() {
+                let Some(files) = m.get_mut("files").and_then(Value::as_array_mut) else { continue };
+                for f in files.iter_mut() {
+                    let o = f.as_object_mut().unwrap();
+                    if o["name"] == "notes.txt" {
+                        o.insert("size".into(), json!(999_999_999));
+                        o.insert("contentType".into(), json!("text/html; evil=1"));
+                        o.insert("name".into(), json!("../notes\u{7}.txt"));
+                    } else {
+                        o.insert("size".into(), json!("big"));
+                        o.insert("contentType".into(), json!(12));
+                    }
+                    o.insert("href".into(), json!("https://example.com/x"));
+                }
+                // A file named twice, one that names another row of the export (its channel), and one not an object.
+                let twice = files[1].clone();
+                files.push(twice);
+                files.push(json!({ "storageId": &general, "name": "channel.bin" }));
+                files.push(json!(7));
+                // A second claim would also make the file on the page unreadable.
+                files.push(json!({ "storageId": deck, "name": "deck.pdf" }));
+            }
+        });
+
+    let to = World::new("import-message-files-target");
+    let report = import_into(&to, &to.owner, zip).unwrap();
+    let new_ws = report["workspaceId"].as_str().unwrap().to_owned();
+    let message =
+        rows_of(&to, &new_ws, Table::Messages).into_iter().find(|m| str_of(m, "body") == "see attached").unwrap();
+    let carried = message["files"].as_array().unwrap().clone();
+    assert_eq!(carried.len(), 2);
+    let claims = rows_of(&to, &new_ws, Table::MessageMedia);
+    for f in &carried {
+        let id = f["storageId"].as_str().unwrap();
+        let stored = to.app.store.read(|r| r.get(Table::Storage, id)).unwrap().unwrap();
+        // Only the four fields sending writes, each as the stored file says.
+        let mut keys: Vec<&str> = f.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["contentType", "name", "size", "storageId"], "{f}");
+        assert_eq!(f["size"], json!(bytes.len()), "{f}");
+        assert_eq!(f["contentType"], stored["contentType"], "{f}");
+        assert!(!f["name"].as_str().unwrap().contains(['/', '\\', '\u{7}']), "{f}");
+        // Its claim says the same, and nothing more of the file.
+        let claim = claims.iter().find(|c| str_of(c, "storageId") == id).unwrap();
+        for key in ["name", "size", "contentType"] {
+            assert_eq!(claim[key], f[key], "{key}: {claim:?}");
+        }
+        assert!(claim.get("href").is_none(), "{claim:?}");
+    }
+    let names: Vec<&str> = carried.iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(names, [".._notes_.txt", "sketch.png"]);
+    // The type each was stored with: the export's when it is a valid one, as an upload's is, else by its name.
+    let types: Vec<&str> = carried.iter().map(|f| f["contentType"].as_str().unwrap()).collect();
+    assert_eq!(types, ["text/html; evil=1", "image/png"]);
+    // One claim for each file, so each opens; the four others are left out and said to be.
+    let mine: Vec<_> = claims.iter().filter(|c| c["messageId"] == message["_id"]).collect();
+    assert_eq!(mine.len(), 2, "{mine:?}");
+    assert_eq!(left_out_of(&report)["messageFiles"]["rows"], 4);
 }

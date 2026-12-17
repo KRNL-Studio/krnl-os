@@ -6,6 +6,7 @@
 // dialogs, with Web Locks or without them.
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
+import { ConvexError } from 'convex/values';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { getFunctionName, type FunctionReference } from 'convex/server';
@@ -588,6 +589,37 @@ describe('in the dialog', () => {
     expect(document.querySelector('[data-slot=dialog-title]')?.textContent).toBe('New issue');
     await createIt();
     expect(backend.create.mock.calls[0][0].parentId).toBeUndefined();
+  });
+
+  test('an archived destination blocks the button and the keyboard shortcut', async () => {
+    await show({ projectId: 'p5' });
+    await type(titleField(), 'Book the venue');
+    expect(createButton()?.disabled).toBe(true);
+    await createIt();
+    expect(backend.create).not.toHaveBeenCalled();
+  });
+
+  test('after a refusal the same draft can go to another project without its old folder or parent', async () => {
+    const message = 'Launch is archived. Restore it to create issues in it.';
+    backend.create.mockRejectedValueOnce(new ConvexError({ code: 'bad_request', message }));
+    await show({ defaults: { folderId: 'f1' as Id<'folders'>, parent: { _id: 'i1' as Id<'issues'>, key: 'LAU-1' } } });
+    await type(titleField(), 'Book the venue');
+    await type(descField(), 'Confirm the date');
+    await createIt();
+    expect(document.body.textContent).toContain(message);
+    const picker = document.querySelector<HTMLButtonElement>('[aria-label="Project"]')!;
+    await act(async () => picker.click());
+    const options = [...document.querySelectorAll<HTMLElement>('[role=option]')];
+    expect(options.map((o) => o.textContent)).not.toContain('Old plans');
+    await act(async () => options.find((o) => o.textContent === 'Ops')!.click());
+    await createIt();
+    expect(backend.create.mock.calls[1][0]).toMatchObject({
+      projectId: 'p2',
+      title: 'Book the venue',
+      description: 'Confirm the date',
+      folderId: undefined,
+      parentId: undefined,
+    });
   });
 
   test('a create that fails keeps the draft', async () => {
@@ -1270,11 +1302,13 @@ describe('the store', () => {
     saveDraft(draftPrefix('h2', 'w1', 'm1'), 'b', draft());
     localStorage.setItem('atlas.issues.view', 'board');
     localStorage.setItem('krnl.home.h2:atlas.docDraft.d1', 'kept');
+    localStorage.setItem('other:atlas.issueDraft.1', 'kept');
     forgetIssueDrafts(localStorage, 1234);
     expect(Object.keys(localStorage).sort()).toEqual([
       'atlas.issueDraftsForgotten',
       'atlas.issues.view',
       'krnl.home.h2:atlas.docDraft.d1',
+      'other:atlas.issueDraft.1',
     ]);
     // Only the time of it is left behind.
     expect(localStorage.getItem('atlas.issueDraftsForgotten')).toBe('1234');

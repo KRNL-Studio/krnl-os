@@ -7,6 +7,7 @@ import { MemoryRouter, Route, Routes } from 'react-router';
 import { getFunctionName } from 'convex/server';
 import { ConvexError } from 'convex/values';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { forgetMissing } from '../missing';
 import { WorkspaceContext, type WorkspaceData } from '@/shell/workspace';
 
 /* A stand-in for the backend: the same subscribe/current interface the app's client has, over a table of
@@ -132,6 +133,8 @@ client.current = (name: string, args: unknown) =>
 let root: Root;
 let host: HTMLDivElement;
 beforeEach(() => {
+  // Each test is a backend of its own: what an earlier one lacked says nothing here.
+  forgetMissing();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal(
     'ResizeObserver',
@@ -257,7 +260,9 @@ describe('the App Page route', () => {
     await act(async () => root.unmount());
     root = createRoot(host);
     await open(`/w/${WS}/apps/other`);
-    expect(host.textContent).toContain('App pages need the KRNL OS core');
+    // A plain fact, with no talk of cores or copies (QH-26).
+    expect(host.textContent).toContain('App pages are not available in this workspace yet.');
+    expect(host.textContent).not.toMatch(/core|copy/);
   });
 
   test('a reader who cannot edit gets no rename, pin, delete or repair', async () => {

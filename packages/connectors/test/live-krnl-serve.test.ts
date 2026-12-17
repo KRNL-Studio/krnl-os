@@ -10,8 +10,8 @@
 //
 //   KRNL_SERVE_BIN=/path/to/target/debug/krnl-serve npx vitest run test/live-krnl-serve.test.ts
 //
-// The cases are written against krnl-serve's target contract: burn-tracker@v3 (three databases,
-// every connector column, stable ids; installed over v1 or v2 in place), `dedupe_key` per caller and
+// The cases are written against krnl-serve's target contract: burn-tracker@v4 (three databases,
+// every connector column, stable ids; installed over v1, v2 or v3 in place), `dedupe_key` per caller and
 // channel, and `expect` by property id that refuses a property it cannot resolve. Cases marked
 // "[target]" need the krnl-serve that ships it. KRNL_LIVE_TEMPLATE names another template slug to
 // install (a krnl-serve from before burn-tracker@v2, whose v1 has the three databases).

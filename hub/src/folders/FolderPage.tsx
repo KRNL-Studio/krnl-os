@@ -69,7 +69,7 @@ function FolderView() {
   const actions = useFolderActions(folder, () => void navigate(folder?.parentId ? `${base}/f/${folder.parentId}` : `${base}/docs`, { replace: true }));
   const can = {
     chat: useCan('chat', 'edit', projectId),
-    issues: useCan('issues', 'edit', projectId),
+    issues: useCan('issues', 'edit', projectId) && entry.project.status !== 'archived',
     docs: useCan('docs', 'edit', projectId),
     boards: useCan('boards', 'edit', projectId),
   };

@@ -3,19 +3,31 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 const sent: { path: string; init?: RequestInit }[] = [];
-let answer: () => Response = () => new Response('{}');
+let answer: () => Response | Promise<Response> = () => new Response('{}');
 let client: unknown = null;
+let homeId = 'local';
 
 vi.mock('../src/homes/active', () => ({
   activeHomeClient: () => client,
+  activeHomeId: () => homeId,
+  pageApiUrl: (path: string) => `http://core.test${path}`,
   fetchOn: (_client: unknown, path: string, init?: RequestInit) => {
     sent.push({ path, init });
     return Promise.resolve(answer());
   },
 }));
 
-const { importWorkspaceExport, IMPORT_PATH, leftOutLabel, NO_REPORT, NOT_HERE, NOT_REMOTE, summary, welcomeHold } =
-  await import('../src/export/importer');
+const {
+  importWorkspaceExport,
+  IMPORT_PATH,
+  leftOutLabel,
+  NO_ANSWER,
+  NO_REPORT,
+  NOT_HERE,
+  NOT_REMOTE,
+  summary,
+  welcomeHold,
+} = await import('../src/export/importer');
 
 const zip = () => new File([new Uint8Array([80, 75, 5, 6])], 'krnl-os-studio.zip', { type: 'application/zip' });
 const token = () => Promise.resolve('launch-token');
@@ -72,6 +84,13 @@ describe('importWorkspaceExport', () => {
     }
   });
 
+  test('a lost reply without progress warns to check workspaces before trying again', async () => {
+    answer = () => Promise.reject(new TypeError('Failed to fetch'));
+    await expect(importWorkspaceExport(zip(), token)).rejects.toThrow(NO_ANSWER);
+    expect(NO_ANSWER).toContain('Check your workspaces before trying again.');
+    expect(NO_ANSWER).not.toContain('could not reach the server');
+  });
+
   test('signed out, nothing is sent', async () => {
     await expect(importWorkspaceExport(zip(), () => Promise.resolve(null))).rejects.toThrow('Sign in again');
     expect(sent).toHaveLength(0);
@@ -109,18 +128,144 @@ describe('leftOutLabel', () => {
 
   test('names the files of chat messages as it names the other attachments', () => {
     expect(leftOutLabel('messageMedia')).toBe('Chat attachments');
+    expect(leftOutLabel('messageFiles')).toBe('Chat attachments');
+  });
+});
+
+/** XMLHttpRequest as far as the import uses it: it records what was sent, and the test plays the upload. */
+class FakeXhr {
+  static last: FakeXhr | null = null;
+  method = '';
+  url = '';
+  headers: Record<string, string> = {};
+  body: unknown = null;
+  status = 0;
+  responseText = '';
+  upload: { onprogress: ((e: { lengthComputable: boolean; loaded: number; total: number }) => void) | null } = {
+    onprogress: null,
+  };
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  onabort: (() => void) | null = null;
+  constructor() {
+    FakeXhr.last = this;
+  }
+  open(method: string, url: string) {
+    this.method = method;
+    this.url = url;
+  }
+  setRequestHeader(name: string, value: string) {
+    this.headers[name] = value;
+  }
+  send(body: unknown) {
+    this.body = body;
+  }
+}
+
+/** The request once it is sent: the token is awaited first. */
+const opened = () =>
+  vi.waitFor(() => {
+    const xhr = FakeXhr.last;
+    if (!xhr?.body) throw new Error('not sent yet');
+    FakeXhr.last = null;
+    return xhr;
+  });
+
+describe('importWorkspaceExport with progress', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    FakeXhr.last = null;
+  });
+
+  test('says how much of the ZIP has gone up, and reads the answer as fetch would', async () => {
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const file = zip();
+    const progress: [number, number][] = [];
+    const done = importWorkspaceExport(file, token, (s, t) => progress.push([s, t]));
+    const xhr = await opened();
+    expect([xhr.method, xhr.url, xhr.body]).toEqual(['POST', `http://core.test${IMPORT_PATH}`, file]);
+    expect(xhr.headers.Authorization).toBe('Bearer launch-token');
+    xhr.upload.onprogress!({ lengthComputable: true, loaded: 40, total: 100 });
+    xhr.upload.onprogress!({ lengthComputable: false, loaded: 0, total: 0 });
+    xhr.upload.onprogress!({ lengthComputable: true, loaded: 100, total: 100 });
+    xhr.status = 200;
+    xhr.responseText = JSON.stringify(report);
+    xhr.onload!();
+    await expect(done).resolves.toEqual(report);
+    expect(progress).toEqual([
+      [40, 100],
+      [100, 100],
+    ]);
+    // Nothing went through fetch as well.
+    expect(sent).toHaveLength(0);
+  });
+
+  test('an aborted upload rejects and says to check before trying again', async () => {
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const pending = importWorkspaceExport(zip(), token, () => {});
+    const xhr = await opened();
+    xhr.onabort!();
+    await expect(pending).rejects.toThrow('Check your workspaces before trying again');
+  });
+
+  test('a refusal and a lost connection read as they do without progress', async () => {
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const refused = importWorkspaceExport(zip(), token, () => {});
+    let xhr = await opened();
+    xhr.status = 405;
+    xhr.onload!();
+    await expect(refused).rejects.toThrow(NOT_HERE);
+
+    const empty = importWorkspaceExport(zip(), token, () => {});
+    xhr = await opened();
+    xhr.status = 204;
+    xhr.onload!();
+    await expect(empty).rejects.toThrow(NO_REPORT);
+
+    const lost = importWorkspaceExport(zip(), token, () => {});
+    xhr = await opened();
+    xhr.onerror!();
+    await expect(lost).rejects.toThrow(NO_ANSWER);
+    await expect(lost).rejects.toThrow('Check your workspaces before trying again.');
   });
 });
 
 describe('welcomeHold', () => {
+  afterEach(() => {
+    welcomeHold.release();
+    homeId = 'local';
+  });
+
   test('tells the root screen to keep the welcome screen while an import is read', () => {
     const seen: boolean[] = [];
     const stop = welcomeHold.subscribe(() => seen.push(welcomeHold.get()));
-    welcomeHold.set(true);
-    welcomeHold.set(false);
+    welcomeHold.start();
+    welcomeHold.release();
     stop();
-    welcomeHold.set(true);
+    welcomeHold.start();
     expect(seen).toEqual([true, false]);
-    welcomeHold.set(false);
+  });
+
+  test("holds only the home the import started in, so another home never shows its report", () => {
+    const ticket = welcomeHold.start();
+    welcomeHold.land(ticket, report);
+    expect(welcomeHold.report()).toBe(report);
+    homeId = 'vps-1';
+    expect(welcomeHold.get()).toBe(false);
+    expect(welcomeHold.report()).toBeNull();
+    homeId = 'local';
+    expect(welcomeHold.report()).toBe(report);
+  });
+
+  test('an import given up on neither lands nor lets go of a newer one', () => {
+    const old = welcomeHold.start();
+    welcomeHold.release(old);
+    const newer = welcomeHold.start();
+    welcomeHold.land(old, report);
+    expect(welcomeHold.report()).toBeNull();
+    welcomeHold.release(old);
+    expect(welcomeHold.get()).toBe(true);
+    welcomeHold.land(newer, report);
+    expect(welcomeHold.report()).toBe(report);
   });
 });

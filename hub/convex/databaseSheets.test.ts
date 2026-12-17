@@ -218,6 +218,8 @@ test('UI fetch requires edit access, agent keys can be denied, and access is che
 test('per-member fetch budget is persistent and shared across target databases and OAuth/browser calls', async () => {
   const f = await fixture();
   const other = await f.owner.mutation(api.databases.create, { workspaceId: f.workspaceId, name: 'Other' });
+  // The budget refills a fetch every three seconds: hold the clock still while it is used up.
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now());
   for (let i = 0; i < 20; i++)
     await f.owner.action(api.databaseSheets.load, { databaseId: i % 2 ? other : f.database, link });
   await expect(f.owner.action(api.databaseSheets.load, { databaseId: f.database, link })).rejects.toThrow(

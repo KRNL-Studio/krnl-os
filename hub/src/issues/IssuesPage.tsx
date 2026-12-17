@@ -224,7 +224,7 @@ export function IssuesPage() {
   const canEdit = !!data?.canEdit;
   // While the list loads, the header already shows New issue when the project lets this person edit issues, so
   // Filter and Display do not jump left when the answer comes.
-  const canCreate = data === undefined ? !!entry && atLeast(entry.perms.issues, 'edit') : canEdit;
+  const canCreate = !!entry && entry.project.status !== 'archived' && (data === undefined ? atLeast(entry.perms.issues, 'edit') : canEdit);
   const listKeys = view === 'list' && shown.length > 0;
   useListKeys(
     {
@@ -239,13 +239,13 @@ export function IssuesPage() {
   );
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!pageKey(e) || modalOpen() || e.shiftKey || e.key.toLowerCase() !== 'c' || !canEdit) return;
+      if (!pageKey(e) || modalOpen() || e.shiftKey || e.key.toLowerCase() !== 'c' || !canCreate) return;
       e.preventDefault();
       setCreating('todo');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [canEdit]);
+  }, [canCreate]);
 
   // The keyboard's row takes the Issue keys the shortcut sheet lists (lib/shortcuts.ts): S and P open its status and
   // priority menus, I assigns it to me. A phone row has no such menus, so there only I does anything.
@@ -381,8 +381,8 @@ export function IssuesPage() {
         ) : !data.rows.length ? (
           <Empty
             line="No issues yet"
-            hint={data.canEdit && !mobile ? 'Press C to add one' : undefined}
-            action={data.canEdit ? { label: 'New issue', icon: Plus, onClick: () => setCreating('todo') } : undefined}
+            hint={canCreate && !mobile ? 'Press C to add one' : undefined}
+            action={canCreate ? { label: 'New issue', icon: Plus, onClick: () => setCreating('todo') } : undefined}
           />
         ) : view === 'list' ? (
           <ListView
@@ -397,7 +397,7 @@ export function IssuesPage() {
             setCursor={setCursor}
             folded={folded}
             onToggle={(s) => setToggled((t) => ({ ...t, [s]: !folded[s] }))}
-            onAdd={setCreating}
+            onAdd={canCreate ? setCreating : undefined}
             onMore={more}
             sorted={!!filters.sort}
             busy={fresh === undefined}
@@ -414,7 +414,7 @@ export function IssuesPage() {
             data={data}
             tree={tree}
             base={base}
-            onAdd={setCreating}
+            onAdd={canCreate ? setCreating : undefined}
             onMore={more}
             busy={fresh === undefined}
             checked={checked}
@@ -537,7 +537,7 @@ function ListView({
   /** Whether each status's group is folded away. */
   folded: Record<Status, boolean>;
   onToggle: (s: Status) => void;
-  onAdd: (s: Status) => void;
+  onAdd?: (s: Status) => void;
   onMore: () => void;
   /** The rows are in a chosen order, not the board's. */
   sorted: boolean;
@@ -611,7 +611,7 @@ function ListView({
               collapsible
               collapsed={isFolded}
               onCollapsedChange={() => onToggle(s)}
-              onAdd={canEdit ? () => onAdd(s) : undefined}
+              onAdd={onAdd ? () => onAdd(s) : undefined}
               addLabel={`New ${STATUS[s].label} issue`}
             />,
             ...(isFolded
@@ -783,7 +783,7 @@ function BoardView({
   data: Data;
   tree: FolderTree;
   base: string;
-  onAdd: (s: Status) => void;
+  onAdd?: (s: Status) => void;
   onMore: () => void;
   busy: boolean;
   checked: ReadonlySet<string>;
@@ -842,7 +842,7 @@ function BoardView({
               <span className="font-normal text-subtle-foreground tabular-nums">
                 {countOf(s, column.length, columns)}
               </span>
-              {canEdit && (
+              {onAdd && (
                 <Hint label={`New ${STATUS[s].label} issue`}>
                   <Button
                     variant="ghost"

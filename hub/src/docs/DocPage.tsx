@@ -139,7 +139,11 @@ function DocumentPage() {
     handle.jump(openAt.current);
     openAt.current = null;
   }, []);
-  const back = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/docs`;
+  const back = `/w/${w.workspace._id}${entry ? `/p/${entry.project._id}` : ''}/docs`;
+  const pageLink = (target: { _id: string; workspaceId: string; projectId?: string }) =>
+    target.projectId && !w.projects.some((p) => p.project._id === target.projectId)
+      ? `/w/${target.workspaceId}/docs/${target._id}`
+      : documentUrl(target);
 
   // The title. What the field shows is the local draft; `known` is the last title the server
   // gave us. A change from elsewhere replaces the draft only while the draft is clean.
@@ -353,7 +357,7 @@ function DocumentPage() {
       await editorHandle.current?.flush();
       await update({ docId: doc._id, archived: true });
       const id = doc._id;
-      const url = documentUrl(doc);
+      const url = pageLink(doc);
       toast.success('Page archived', {
         duration: 8000,
         action: {
@@ -421,7 +425,7 @@ function DocumentPage() {
   const trail: Crumb[] = [
     ...knowledge,
     ...(folder ? [{ label: folder.name, to: `/w/${w.workspace._id}/p/${folder.projectId}/f/${folder._id}` }] : []),
-    ...(parent?.doc ? [{ label: normalizeTitle(parent.doc.title), to: documentUrl(parent.doc) }] : []),
+    ...(parent?.doc ? [{ label: normalizeTitle(parent.doc.title), to: pageLink(parent.doc) }] : []),
     { label: normalizeTitle(title || doc.title) },
   ];
   const panel = (

@@ -163,7 +163,7 @@ function Overview() {
       {nothing ? (
         <Empty
           line="No issues yet"
-          action={perms.issues === 'edit' ? { label: 'New issue', icon: Plus, onClick: () => setNewIssue(true) } : undefined}
+          action={project.status !== 'archived' && perms.issues === 'edit' ? { label: 'New issue', icon: Plus, onClick: () => setNewIssue(true) } : undefined}
         />
       ) : (
         <PageBody width="list">

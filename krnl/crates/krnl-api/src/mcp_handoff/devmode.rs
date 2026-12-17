@@ -105,6 +105,11 @@ impl Default for Handoff {
 }
 
 impl Handoff {
+    /// Whether the app's window is there to approve a request in.
+    pub(crate) fn has_window(&self) -> bool {
+        self.opener.is_some()
+    }
+
     pub(crate) fn install<F: std::future::Future<Output = bool> + Send + 'static>(
         &mut self,
         opener: impl Fn(String) -> F + Send + Sync + 'static,

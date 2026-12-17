@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 import { api } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
-import { localDay, type Filter, type Property, type ViewRequest } from '../shared/databases';
+import type { Filter, Property, ViewRequest } from '../shared/databases';
 
 const TODAY = '2026-10-11';
 const option = (id: string, name: string, color = 'blue') => ({ id, name, color });
@@ -73,7 +73,9 @@ test('relative day conditions count from the viewer day, both ways, and skip emp
 
 test('created time takes the same relative conditions', async () => {
   const { owner, databaseId, title } = await seeded();
-  const today = localDay();
+  // These requests name no time zone, so the server reads created times as UTC days, and today is the UTC
+  // day too. The viewer's local day was a day behind every evening west of UTC.
+  const today = new Date().toISOString().slice(0, 10);
   expect(await owner.query(api.databases.view, { databaseId, request: { today } })).toMatchObject({ total: 5 });
   // Rows were written just now, so every one falls within the past year and none is after today.
   const within = await owner.query(api.databases.view, {

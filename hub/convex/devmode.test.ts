@@ -286,14 +286,20 @@ test('pins on a page show only the issues each member can see', async () => {
 
 test('disconnecting, connecting too often and removing the site each stop dev mode', async () => {
   const { t, owner, priya, siteId, call } = await world();
-  const first = await priya.mutation(api.devmode.connect, { siteId, origin: APP });
-  expect((await call(first, APP, 'disconnect')).status).toBe(200);
-  expect((await call(first, APP, 'hello')).status).toBe(401);
-
-  // Ten connections a minute, then a pause.
-  const tokens = [first];
-  for (let i = 0; i < 9; i++) tokens.push(await priya.mutation(api.devmode.connect, { siteId, origin: APP }));
-  expect(await why(priya.mutation(api.devmode.connect, { siteId, origin: APP }))).toMatch(/Too many connections/);
+  // Ten connections a minute, then a pause. One comes back every six seconds, so the clock is held still
+  // from the first connection to the refusal.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const tokens: string[] = [];
+  try {
+    const first = await priya.mutation(api.devmode.connect, { siteId, origin: APP });
+    expect((await call(first, APP, 'disconnect')).status).toBe(200);
+    expect((await call(first, APP, 'hello')).status).toBe(401);
+    tokens.push(first);
+    for (let i = 0; i < 9; i++) tokens.push(await priya.mutation(api.devmode.connect, { siteId, origin: APP }));
+    expect(await why(priya.mutation(api.devmode.connect, { siteId, origin: APP }))).toMatch(/Too many connections/);
+  } finally {
+    vi.useRealTimers();
+  }
 
   // Archiving the site ends every connection, the frame and the approval popup with it.
   expect((await call(tokens[9], APP, 'hello')).status).toBe(200);

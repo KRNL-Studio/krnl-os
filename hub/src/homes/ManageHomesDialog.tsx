@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -14,7 +14,8 @@ import type { HomeEnv } from './connection';
 import { switchHome, useHomeList } from './context';
 import { homeLabel, HostBadge, StatusDot } from './HomeBadge';
 import type { HomeRegistry } from './registry';
-import { forgetHomeData, homeKeyPrefix } from './scope';
+import { forgetHomeData, homeKeyPrefix, markHomeRemoved } from './scope';
+import { removeLine } from './removeLine';
 import { forgetStagedExports } from '@/export/staging';
 import type { HomeStatus } from './status';
 import { AUTH_LABEL, isRemote, type WorkspaceHome } from './types';
@@ -31,8 +32,22 @@ type Props = {
 export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses }: Props) {
   const homes = useHomeList(registry);
   const [editing, setEditing] = useState<{ id: string; name: string } | null>(null);
-  const [removing, setRemoving] = useState<WorkspaceHome | null>(null);
+  const [removing, setRemoving] = useState<{ home: WorkspaceHome; description: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const removingHome = removing?.home;
+
+  useEffect(() => {
+    if (!removingHome) return;
+    const prefix = homeKeyPrefix(removingHome.id);
+    const refresh = (e: StorageEvent) => {
+      if (e.key !== null && !e.key.startsWith(prefix)) return;
+      setRemoving((current) =>
+        current?.home.id === removingHome.id ? { ...current, description: removeLine(current.home) } : current,
+      );
+    };
+    window.addEventListener('storage', refresh);
+    return () => window.removeEventListener('storage', refresh);
+  }, [removingHome]);
   // The dialog stays mounted while closed, so a rename left open, or its error, would greet the next opening.
   const [shown, setShown] = useState(open);
   if (shown !== open) {
@@ -54,15 +69,32 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
     }
   };
 
-  const remove = async (home: WorkspaceHome) => {
-    // The secret goes first: a home left in the list can be removed again, a token left in the keychain cannot be found.
-    if (home.authRef) await env.vault.forget(home);
-    if (registry.active().id === home.id) switchHome(registry, 'local');
-    registry.remove(home.id);
-    // What this device kept for it (unsent board changes, drafts, staged exports) goes too: no other home may
-    // send it, and none of it is shown again.
-    forgetHomeData(home.id);
-    await forgetStagedExports(homeKeyPrefix(home.id));
+  const remove = async ({ home, description }: { home: WorkspaceHome; description: string }) => {
+    if (!registry.get(home.id)) throw new Error('This home is gone.');
+    const undoMark = markHomeRemoved(home.id);
+    try {
+      const latest = removeLine(home);
+      if (latest !== description) {
+        setRemoving((current) => (current?.home.id === home.id ? { ...current, description: latest } : current));
+        throw new Error('Unsaved changes for this home changed. Review the updated details and confirm again.');
+      }
+      // Keep the home in the list while any clean-up can still fail and be retried.
+      await forgetStagedExports(homeKeyPrefix(home.id));
+      forgetHomeData(home.id);
+      if (home.authRef) await env.vault.forget(home);
+      if (registry.active().id === home.id) switchHome(registry, 'local');
+      registry.remove(home.id);
+    } catch (error) {
+      // Never clear the removal marker if the home is already gone.
+      if (registry.get(home.id) && !(error instanceof Error && error.message === 'This home is gone.')) {
+        try {
+          undoMark();
+        } catch {
+          /* storage blocked */
+        }
+      }
+      throw error;
+    }
   };
 
   return (
@@ -71,7 +103,7 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
         <DialogContent size="md">
           <DialogHeader>
             <DialogTitle>Homes</DialogTitle>
-            <DialogDescription>Removing a home forgets it here. Its server and data stay.</DialogDescription>
+            <DialogDescription>Removing a home forgets it here. Its server and workspaces stay.</DialogDescription>
           </DialogHeader>
           {/* Rows straight on the dialog, no card round them (spec 1.2): a hover fill, and the actions on hover. */}
           <ul className="-mx-2 my-2 grid" aria-label="Homes">
@@ -123,7 +155,8 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
                             <span className="font-mono">{home.endpointUrl}</span> · {AUTH_LABEL[home.authMode]}
                           </>
                         ) : (
-                          'This device'
+                          // Not a second name for it: what sets it apart from the homes below.
+                          'Works without a network'
                         )}
                       </div>
                     </>
@@ -139,7 +172,12 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
                     >
                       Rename
                     </Button>
-                    <Button type="button" size="sm" variant="ghost" onClick={() => setRemoving(home)}>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setRemoving({ home, description: removeLine(home) })}
+                    >
                       Remove
                     </Button>
                   </div>
@@ -162,8 +200,8 @@ export function ManageHomesDialog({ open, onOpenChange, registry, env, statuses 
       <ConfirmDialog
         open={!!removing}
         onOpenChange={(o) => !o && setRemoving(null)}
-        title={removing ? `Remove ${removing.name}?` : 'Remove home?'}
-        description="This forgets its address and token on this device. The server and its workspaces stay, and you can add it again."
+        title={removing ? `Remove ${removing.home.name}?` : 'Remove home?'}
+        description={removing?.description}
         confirmLabel="Remove"
         destructive
         onConfirm={() => (removing ? remove(removing) : undefined)}

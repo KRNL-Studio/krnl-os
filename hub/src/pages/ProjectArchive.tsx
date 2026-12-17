@@ -1,5 +1,8 @@
 import { useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { makeFunctionReference, type FunctionReturnType } from 'convex/server';
+import { useOptionalQuery } from '@/appPages/useOptionalQuery';
+import { Button } from '@/components/ui/button';
+import { useConvex, useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { FileText, Hash, LayoutDashboard, RotateCcw, SquareArrowOutUpRight, Trash2, type LucideIcon } from 'lucide-react';
@@ -18,6 +21,15 @@ import { useChecked, useEscapeClears } from '@/lib/selection';
 import { ItemsBar, type Picked } from '@/components/ItemsBar';
 import { SettingsList } from '@/pages/SettingsSection';
 
+type ProjectItems = {
+  docs: Pick<NonNullable<FunctionReturnType<typeof api.docs.list>>['docs'][number], '_id' | 'title' | 'updatedAt' | 'createdBy'>[];
+  channels: FunctionReturnType<typeof api.channels.archived>;
+  canEdit: boolean;
+  hasBoards: boolean;
+};
+const ARCHIVE_CAP = 200;
+const PROJECT_ITEMS = makeFunctionReference<'query', { workspaceId: string; projectId: string }, ProjectItems | null>('archive:projectItems');
+
 type Item = {
   target: DeleteTarget;
   name: string;
@@ -32,16 +44,24 @@ type Item = {
 /**
  * Project settings > Archive (KOB-35): archived pages, boards and, for owners and admins, channels, as rows. Restore and
  * Delete forever are in each row's menu, or several are ticked at once. Owners and admins are told, in one line at the
- * top, that archived projects and workspace channels are in Settings, Archive (F28).
+ * top, that archived projects and workspace channels are in the workspace's Archive settings.
  */
 export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
   const w = useWorkspace();
-  const entry = useProject(projectId)!;
+  const entry = useProject(projectId);
+  const client = useConvex();
   const ws = w.workspace._id;
   const base = `/w/${ws}/p/${projectId}`;
-  const docs = useQuery(api.docs.list, entry.perms.docs !== 'none' ? { workspaceId: ws, projectId, archived: true } : 'skip');
-  const boards = useQuery(api.boards.archived, entry.perms.boards !== 'none' ? { workspaceId: ws, projectId } : 'skip');
-  const channels = useQuery(api.channels.archived, isAdmin(w) ? { workspaceId: ws } : 'skip');
+  const args = { workspaceId: ws, projectId };
+  const result = useOptionalQuery(PROJECT_ITEMS, args);
+  const items = result.status === 'ok' ? result.value : null;
+  const legacy = result.status === 'missing';
+  const askDocs = !!entry && entry.perms.docs !== 'none';
+  const askBoards = items?.hasBoards ?? (!!entry && entry.perms.boards !== 'none');
+  const docs = useQuery(api.docs.list, legacy && askDocs ? { ...args, archived: true } : 'skip');
+  const boards = useQuery(api.boards.archived, askBoards ? args : 'skip');
+  const oldChannels = useQuery(api.channels.archived, legacy && isAdmin(w) ? { workspaceId: ws } : 'skip');
+  const channels = items?.channels ?? oldChannels;
   const updateDoc = useMutation(api.docs.update);
   const updateBoard = useMutation(api.boards.update);
   const setChannelArchived = useMutation(api.channels.setArchived);
@@ -49,15 +69,17 @@ export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
 
   // A page archived with its parent comes back with it, so only the top one is listed.
   const archivedIds = new Set(docs?.docs.map((d) => d._id));
-  const pages: Item[] = (docs?.docs ?? [])
-    .filter((d) => !d.parentId || !archivedIds.has(d.parentId))
+  const canEdit = items?.canEdit ?? docs?.canEdit;
+  const roots = items?.docs ?? (docs?.docs ?? []).filter((d) => !d.parentId || !archivedIds.has(d.parentId));
+  const pages: Item[] = roots
     .map((d) => ({
       target: { kind: 'doc', id: d._id },
       name: d.title || 'Untitled',
       when: d.updatedAt,
-      to: `${base}/docs/${d._id}`,
-      restore: docs?.canEdit ? () => updateDoc({ docId: d._id, archived: false }) : undefined,
-      mayDelete: !!docs?.canEdit && mayDeleteForever(w, d.createdBy),
+      // A project beyond the sidebar limit has no Project route; open the page by id on the workspace route.
+      to: entry ? `${base}/docs/${d._id}` : `/w/${ws}/docs/${d._id}`,
+      restore: canEdit ? () => updateDoc({ docId: d._id, archived: false }) : undefined,
+      mayDelete: !!canEdit && mayDeleteForever(w, d.createdBy),
     }));
   const boardItems: Item[] = (boards ?? []).map((b) => ({
     target: { kind: 'board', id: b._id },
@@ -77,9 +99,10 @@ export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
     }));
   // Every list it asks for, channels included for an admin: otherwise "Nothing archived" shows before they arrive.
   const loading =
-    (entry.perms.docs !== 'none' && docs === undefined) ||
-    (entry.perms.boards !== 'none' && boards === undefined) ||
-    (isAdmin(w) && channels === undefined);
+    result.status === 'loading' ||
+    (legacy && askDocs && docs === undefined) ||
+    (askBoards && boards === undefined) ||
+    (legacy && isAdmin(w) && channels === undefined);
   // Ticking several, across the sections, to restore or delete them together (KOB-146).
   const all = [...pages, ...boardItems, ...channelItems].filter((i) => i.restore || i.mayDelete);
   const ids = all.map((i) => i.target.id as string);
@@ -91,13 +114,20 @@ export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
   // Settings, Archive is for owners and admins (pages/Settings.tsx), so only they are sent there.
   const elsewhere = isAdmin(w) && (
     <p data-slot="archive-elsewhere" className="mb-6 text-sm text-muted-foreground">
-      Archived projects and workspace channels are in{' '}
+      Archived projects and workspace channels are in the workspace&apos;s{' '}
       <Link to={`/w/${ws}/settings/archive`} className="text-foreground underline-offset-2 hover:underline">
-        Settings, Archive
+        Archive settings
       </Link>
       .
     </p>
   );
+  if (result.status === 'error' || (result.status === 'ok' && !items))
+    return (
+      <div role="alert" className="space-y-2 text-sm">
+        <p>{result.status === 'error' ? errorText(result.error) : 'This archive is unavailable.'}</p>
+        <Button variant="secondary" onClick={() => client.refresh(PROJECT_ITEMS, args)}>Try again</Button>
+      </div>
+    );
   if (loading) return <ListSkeleton density="default" rows={4} trailingColumns={['120px']} />;
   if (!pages.length && !boardItems.length && !channelItems.length)
     return (
@@ -109,9 +139,9 @@ export function ProjectArchive({ projectId }: { projectId: Id<'projects'> }) {
   return (
     <div data-selecting={checked.size ? '' : undefined}>
       {elsewhere}
-      <Section title="Pages" icon={FileText} items={pages} onDelete={setDeleting} ticks={ticks} />
-      <Section title="Boards" icon={LayoutDashboard} items={boardItems} onDelete={setDeleting} ticks={ticks} />
-      <Section title="Channels" icon={Hash} items={channelItems} onDelete={setDeleting} ticks={ticks} />
+      <Section title="Pages" icon={FileText} items={pages} capped={!legacy && pages.length >= ARCHIVE_CAP} onDelete={setDeleting} ticks={ticks} />
+      <Section title="Boards" icon={LayoutDashboard} items={boardItems} capped={boardItems.length >= ARCHIVE_CAP} onDelete={setDeleting} ticks={ticks} />
+      <Section title="Channels" icon={Hash} items={channelItems} capped={channelItems.length >= ARCHIVE_CAP} onDelete={setDeleting} ticks={ticks} />
       {picked.length > 0 && (
         <ItemsBar
           workspaceId={ws}
@@ -143,12 +173,14 @@ function Section({
   title,
   icon: Icon,
   items,
+  capped,
   onDelete,
   ticks,
 }: {
   title: string;
   icon: LucideIcon;
   items: Item[];
+  capped?: boolean;
   onDelete: (item: Item) => void;
   ticks: { checked: ReadonlySet<string>; onCheck: (id: string, range: boolean) => void };
 }) {
@@ -166,7 +198,7 @@ function Section({
     }
   };
   return (
-    <SettingsList title={title} count={items.length} empty={!items.length}>
+    <SettingsList title={title} count={capped ? `${items.length}+` : items.length} empty={!items.length}>
       <List aria-label={`Archived ${title.toLowerCase()}`} density="default" columns={['16px']} trailingColumns={['120px']}>
         {items.map((item) => {
           const menu: MenuItemSpec[] = [

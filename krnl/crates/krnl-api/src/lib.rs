@@ -635,7 +635,7 @@ async fn rpc(
         let calls = rpc::calls_of(body).len().max(1);
         let ip = pair::client_address(peer.as_ref().map(|p| p.0 .0));
         let caller = rpc_limit::rpc_caller(who, ip.as_deref());
-        let wait = app.rpc_limit.take(&caller, calls as u64, functions::now_ms(), app.rpc_limit.limit()).err()?;
+        let wait = app.rpc_limit.take(&caller, calls as u64, app.rpc_limit.now(), app.rpc_limit.limit()).err()?;
         let refused = json!({ "status": "error", "errorMessage": rpc_limit::TOO_MANY, "code": "rate_limited" });
         let mut answer = json_answer(StatusCode::TOO_MANY_REQUESTS, json!({ "results": vec![refused; calls] }));
         answer.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
@@ -782,6 +782,15 @@ async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if app.remote_auth.mode() == remote_auth::AuthMode::Token {
         body["invites"] = json!(true);
     }
+    // How Connect in dev mode is approved here, so the dev mode frame and page can say it before anyone presses
+    // it (hub/src/devmode): in the app's window; by signing in, in the browser (a server); or not at all until
+    // the app is open, on a core for one person with no window, such as krnl-serve started by hand, where a
+    // browser cannot sign in (mcp_handoff/devmode.rs). The hosted web app answers "sign-in".
+    body["devmodeHandoff"] = json!(match (app.devmode_handoff.has_window(), app.remote_auth.mode()) {
+        (true, _) => "window",
+        (false, remote_auth::AuthMode::Local) => "app",
+        (false, _) => "sign-in",
+    });
     json_answer(StatusCode::OK, body)
 }
 
@@ -1674,6 +1683,8 @@ mod tests {
     async fn rpc_limits_each_caller_before_running_anything() {
         let served = served("rpc-limit").await;
         served.app.rpc_limit.ceiling.set(2).unwrap();
+        // Keep all three requests in the same minute.
+        served.app.rpc_limit.pinned_now.set(30_000.0).unwrap();
         assert_eq!(status_of(&served, "/api/rpc", &[]).await, 200);
         assert_eq!(status_of(&served, "/api/rpc", &[]).await, 200);
         let (status, body) = send(&served, "POST", "/api/rpc", &[]).await;

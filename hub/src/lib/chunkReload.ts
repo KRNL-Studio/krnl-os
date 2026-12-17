@@ -52,11 +52,19 @@ export function reloadForUpdate(onRefused?: () => void): (() => void) | undefine
     if (waitUntilVisible()) return;
     let answered = false;
     if (!offline()) {
+      // Give each probe its own deadline. Leaving the page still cancels the whole retry loop.
+      const probe = new AbortController();
+      const abort = () => probe.abort();
+      signal.addEventListener('abort', abort);
+      const deadline = setTimeout(abort, 5_000);
       try {
-        const res = await fetch(href, { method: 'HEAD', cache: 'no-store', signal });
+        const res = await fetch(href, { method: 'HEAD', cache: 'no-store', signal: probe.signal });
         answered = res.status < 500;
       } catch {
         // The home may still be starting.
+      } finally {
+        clearTimeout(deadline);
+        signal.removeEventListener('abort', abort);
       }
     }
     if (signal.aborted || window.location.pathname !== path) return cancel();

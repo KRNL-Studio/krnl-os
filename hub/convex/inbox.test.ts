@@ -3,8 +3,8 @@ import { afterAll, afterEach, expect, test, vi } from 'vitest';
 import { api } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
-import { runDueJobs } from '../server/engine/runtime';
-import { OPEN_LIMIT, STALE_AFTER_MS } from '../shared/inbox';
+import { insertDocuments, runDueJobs } from '../server/engine/runtime';
+import { BULK_LIMIT, OPEN_LIMIT, STALE_AFTER_MS } from '../shared/inbox';
 
 const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', {
   max: 2,
@@ -309,6 +309,9 @@ test('the scheduled wake ends the snooze for the item, so an open page hears abo
   await w.t.withEngine(() => runDueJobs());
   expect((await row(first))!.snoozedUntil).toBe(until);
 
+  // Each snooze also started a run of its wake in the background, which reads the clock. Let those runs end
+  // first: one that read the moved clock woke the item beside the sweep, which then found nothing due.
+  await w.t.finishInProgressScheduledFunctions();
   vi.setSystemTime(until + 1);
   await w.t.withEngine(() => runDueJobs());
   const woken = (await row(first))!;
@@ -452,21 +455,27 @@ test('Mark done on one group touches that group alone, and undo brings back what
 
 test('undo works through more than one page of restored items, and is refused once the items have been done a while', async () => {
   const w = await world();
-  await addInbox(w.t, { ws: w.ws, recipientId: w.me, count: 250 });
+  const batch = { workspaceId: w.ws, recipientId: w.me, kind: 'mention' };
+  await w.t.run(() => insertDocuments('notifications', Array.from({ length: 250 }, (_, i) => ({
+    ...batch, title: `Item ${i}`,
+  }))));
   const ids = idsOf(await list(w.owner, w.ws));
   expect(ids).toHaveLength(250);
-  const stamps = [await w.owner.mutation(api.inbox.markManyDone, { workspaceId: w.ws, ids: ids.slice(0, 200) })];
-  stamps.push(await w.owner.mutation(api.inbox.markManyDone, { workspaceId: w.ws, ids: ids.slice(200) }));
+  // Give both bulk calls one stamp so undo has to cross a page boundary.
+  const stamp = Date.UTC(2026, 0, 1);
+  vi.useFakeTimers({ toFake: ['Date'], now: stamp });
+  const mark = (items: typeof ids) => w.owner.mutation(api.inbox.markManyDone, { workspaceId: w.ws, ids: items });
+  expect(await mark(ids.slice(0, 200))).toBe(stamp);
+  expect(await openCount(w.t, w.me)).toBe(50);
+  expect(await mark(ids.slice(200))).toBe(stamp);
   expect(await openCount(w.t, w.me)).toBe(0);
-  for (const at of new Set(stamps)) {
-    let more = true;
-    for (let rounds = 0; more && rounds < 10; rounds++)
-      more = await w.owner.mutation(api.inbox.restoreDone, { workspaceId: w.ws, at });
-    expect(more).toBe(false);
-  }
+  const restore = () => w.owner.mutation(api.inbox.restoreDone, { workspaceId: w.ws, at: stamp });
+  expect(await restore()).toBe(true);
+  expect(await openCount(w.t, w.me)).toBe(BULK_LIMIT);
+  expect(await restore()).toBe(false);
   expect(await openCount(w.t, w.me)).toBe(250);
 
-  const at = Date.now() - HOUR;
+  const at = stamp - HOUR;
   await w.t.run((ctx) =>
     ctx.db.insert('notifications', {
       recipientId: w.me,

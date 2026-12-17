@@ -140,6 +140,8 @@ async fn a_token_core_says_it_has_invites_in_its_public_config() {
     let (status, body) = core.call("GET", "/api/config", None, None).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["invites"], true);
+    // A server has no window: a browser signs in to connect dev mode.
+    assert_eq!(body["devmodeHandoff"], "sign-in");
     core.stop().await;
 }
 

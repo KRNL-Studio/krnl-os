@@ -19,7 +19,7 @@
    stays open or not, so no other dialog offers or restores it. If the create fails, the draft is kept as it was. A
    sending entry nobody holds was left by a tab that went away mid-send: it is offered with a note that the issue may
    have been made already, rather than lost. */
-import { homeScopedKey } from '@/homes/scope';
+import { homeScopedKey, saveHomeItem, unscopedHomeKey } from '@/homes/scope';
 import { DESCRIPTION_MAX } from './limits';
 
 export type IssueDraft = {
@@ -55,6 +55,7 @@ export type Locks = {
 };
 
 const PREFIX = 'atlas.issueDraft.';
+export const isIssueDraftKey = (key: string) => unscopedHomeKey(key).startsWith(PREFIX);
 /** As long as a page's unsaved typing is kept. */
 export const DRAFT_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
 /** Drafts kept per person, workspace and home: the newest ones. */
@@ -116,7 +117,7 @@ export function saveDraft(prefix: string, id: string, draft: IssueDraft, storage
   if (!storage) return isBlank(draft);
   try {
     if (isBlank(draft)) storage.removeItem(prefix + id);
-    else storage.setItem(prefix + id, JSON.stringify(fitted(draft)));
+    else return saveHomeItem(storage, prefix + id, JSON.stringify(fitted(draft)));
     return true;
   } catch {
     removeDraft(prefix, id, storage);
@@ -162,7 +163,7 @@ export function markSending(prefix: string, id: string, draft: IssueDraft, locks
   sendingHere.add(prefix + id);
   const release = holdDraft(prefix, id, locks);
   try {
-    storage?.setItem(prefix + id, JSON.stringify({ ...fitted(draft), sending: true }));
+    saveHomeItem(storage, prefix + id, JSON.stringify({ ...fitted(draft), sending: true }));
   } catch {
     // Storage full: the older copy goes, as a refused save does, so nothing stale is offered.
     removeDraft(prefix, id, storage);
@@ -201,6 +202,11 @@ export function parseDraft(raw: string | null): IssueDraft | null {
   }
 }
 
+export function keptIssueDraft(raw: string | null, now: number) {
+  const draft = parseDraft(raw);
+  return draft && !isBlank(draft) && now - draft.savedAt <= DRAFT_MAX_AGE ? draft : null;
+}
+
 /**
  * The drafts kept for this person in this workspace, newest first. `skip` names entries not to offer: this dialog's
  * own, and those another open dialog holds. With `prune`, a draft past its age, unreadable, blank or moved is
@@ -231,8 +237,8 @@ export function listDrafts(
     }
     for (const key of keys) {
       const id = key.slice(prefix.length);
-      const draft = parseDraft(storage.getItem(key));
-      if (draft && !isBlank(draft) && now - draft.savedAt <= DRAFT_MAX_AGE)
+      const draft = keptIssueDraft(storage.getItem(key), now);
+      if (draft)
         found.push({ id, draft, skipped: skip.has(id) || sendingHere.has(key) });
       else if (prune && !skip.has(id)) storage.removeItem(key);
     }
@@ -320,7 +326,7 @@ export async function takeDraft(
     const draft = fit(found);
     const kept = saveDraft(prefix, to, { ...draft, savedAt: Date.now() }, storage);
     try {
-      storage?.setItem(prefix + from, MOVED);
+      saveHomeItem(storage, prefix + from, MOVED);
     } catch {
       removeDraft(prefix, from, storage);
     }
@@ -373,7 +379,7 @@ export function forgetIssueDrafts(storage = store(), at = Date.now()) {
     for (let i = 0; i < storage.length; i++) {
       const k = storage.key(i);
       // A remote home's keys carry its prefix (homes/scope.ts): `krnl.home.<id>:atlas.issueDraft.…`.
-      if (k && (k.startsWith(PREFIX) || (k.startsWith('krnl.home.') && k.includes(`:${PREFIX}`)))) keys.push(k);
+      if (k && isIssueDraftKey(k)) keys.push(k);
     }
     for (const k of keys) storage.removeItem(k);
     storage.setItem(FORGOTTEN, String(at));

@@ -102,4 +102,4 @@ const previewClient = {
 export const useConvex = () => previewClient;
 export const useAction = useMutation;
 /** The sample data always answers, so the not-answering bar never shows. */
-export const useHomeAnswering = () => ({ answering: true, retry: () => {} });
+export const useHomeAnswering = () => ({ answering: true, retryingAt: null, retry: () => {} });
