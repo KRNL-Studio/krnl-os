@@ -54,6 +54,7 @@ import { errorText } from '@/lib/errors';
 import type { Crumb } from '@/components/ui/breadcrumb';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { DocProperties, type DocOwner } from './DocProperties';
+import { useTagEditor } from './useTagEditor';
 import { acknowledgeTitle, blurSavesTitle, normalizeTitle, serverTitleChange, TITLE_SAVE_MS } from './saveState';
 import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
@@ -113,6 +114,7 @@ function DocumentPage() {
   const mobile = useIsMobile();
   const [busy, setBusy] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const tagEditor = useTagEditor();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [editorGeneration, setEditorGeneration] = useState(0);
   const [outline, setOutline] = useState<OutlineItem[]>([]);
@@ -286,7 +288,9 @@ function DocumentPage() {
         />
         <div className="relative flex-1">
           <Empty
-            line="This page is archived"
+            line={canEdit && tagEditor.original
+              ? 'This page is archived. Restore it to finish editing tags'
+              : 'This page is archived'}
             action={
               canEdit ? { label: 'Restore', onClick: () => void restore() } : { label: 'Go to Knowledge', href: back }
             }
@@ -613,7 +617,13 @@ function DocumentPage() {
               </div>
             )}
             <div className="mt-3 px-4 sm:px-[54px]">
-              <DocProperties doc={doc} canEdit={canEdit} owner={owner} onSettings={() => setSettingsOpen(true)} />
+              <DocProperties
+                doc={doc}
+                canEdit={canEdit}
+                owner={owner}
+                tagEditor={tagEditor}
+                onSettings={() => setSettingsOpen(true)}
+              />
             </div>
             <div className="mt-6" onFocusCapture={warnBeforeEdit}>
               <Suspense fallback={<BodySkeleton />}>
