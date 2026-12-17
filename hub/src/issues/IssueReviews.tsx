@@ -47,11 +47,13 @@ export function useReviewState(issueId: Id<'issues'>) {
 export function IssueReviews({
   issueId,
   issuesPath,
+  projectArchived,
   recording,
   onRecording,
 }: {
   issueId: Id<'issues'>;
   issuesPath: string;
+  projectArchived: boolean;
   recording: boolean;
   onRecording: (open: boolean) => void;
 }) {
@@ -148,7 +150,7 @@ export function IssueReviews({
                               {f.issueKey ?? 'Issue'}
                             </Link>
                           ) : (
-                            canDecide && (
+                            canDecide && !projectArchived && (
                               <Button
                                 variant="ghost"
                                 size="xs"
