@@ -21,6 +21,7 @@ export type View =
   | { kind: 'error'; message: string; saved: Saved | null }
   | {
       kind: 'done';
+      zipId: string;
       name: string;
       size: number;
       rows: number;
@@ -132,9 +133,9 @@ async function saveDone(key: string) {
   // Said at once: a browser has already started the download, and the staged pages can go after.
   const told: View = { ...now, download, saving: false };
   set(key, told);
-  if (download.ok) {
+  if (download.ok && !view.download?.ok) {
     const { staging } = await stagingOf();
-    await staging.clear(key).catch(() => {});
+    await staging.clear(key, view.zipId).catch(() => {});
   }
   // Anything since (Done, or Download again while the pages were cleared) is the newer word on this export.
   if (viewOf(key) !== told || listeners.get(key)?.size) return;
@@ -217,6 +218,7 @@ export async function start(target: Target, query: Query, { fresh }: { fresh: bo
     }
     set(key, {
       kind: 'done',
+      zipId: done.zipId,
       name: done.name,
       size: done.blob.size,
       rows: Object.values(done.counts).reduce((a, b) => a + b, 0),

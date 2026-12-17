@@ -16,6 +16,8 @@ export type Run = {
   scope: 'workspace' | 'personal';
   workspaceId?: string;
   startedAt: number;
+  /** Set when building the ZIP, so a late save cannot clear another window's pages. */
+  zipId?: string;
   plan: ExportPlan;
   phase: Phase;
   /** The table being read, as an index into `plan.tables`, and the cursor its next page starts at. */
@@ -57,8 +59,8 @@ export interface Staging {
   read(run: Run, path: string): AsyncIterable<Chunk>;
   /** Whether anything is staged under a path. */
   has(run: Run, path: string): Promise<boolean>;
-  /** Forgets a run and everything it fetched. */
-  clear(key: string): Promise<void>;
+  /** Forgets a run and its pages. After a save, only if they still belong to that ZIP. */
+  clear(key: string, zipId?: string): Promise<void>;
   /** Forgets every run whose key starts with `prefix` (a removed home's, src/homes/scope.ts), and what they fetched. */
   clearPrefix(prefix: string): Promise<void>;
 }
@@ -100,7 +102,8 @@ export function memoryStaging(): Staging & { runs: Map<string, Run>; chunks: Map
     async has(run, path) {
       return (chunks.get(at(run.key, path))?.length ?? 0) > 0;
     },
-    async clear(key) {
+    async clear(key, zipId) {
+      if (zipId !== undefined && runs.get(key)?.zipId !== zipId) return;
       runs.delete(key);
       for (const k of [...chunks.keys()]) if (k.startsWith(`${key}\n`)) chunks.delete(k);
     },
@@ -267,11 +270,22 @@ export function indexedDbStaging(): Staging {
       const range = IDBKeyRange.bound([run.key, path, 0], [run.key, path, Number.MAX_SAFE_INTEGER]);
       return (await done(db.transaction(CHUNKS).objectStore(CHUNKS).count(range))) > 0;
     },
-    async clear(key) {
+    async clear(key, zipId) {
       const db = await open();
       const tx = db.transaction([RUNS, CHUNKS], 'readwrite');
-      tx.objectStore(RUNS).delete(key);
-      tx.objectStore(CHUNKS).delete(IDBKeyRange.bound([key, '', 0], [key, '￿', Number.MAX_SAFE_INTEGER]));
+      const runs = tx.objectStore(RUNS);
+      const remove = () => {
+        runs.delete(key);
+        tx.objectStore(CHUNKS).delete(IDBKeyRange.bound([key, '', 0], [key, '￿', Number.MAX_SAFE_INTEGER]));
+      };
+      if (zipId === undefined) remove();
+      else {
+        // Hold both stores while checking ownership and deleting the pages.
+        const probe = runs.get(key);
+        probe.onsuccess = () => {
+          if (probe.result?.zipId === zipId) remove();
+        };
+      }
       await finished(tx);
     },
     async clearPrefix(prefix) {
