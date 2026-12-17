@@ -560,10 +560,11 @@ export const move = mutation({
 
 export async function moveManyFor(ctx: MutationCtx, me: Doc<'members'>, { issueIds, project, folderId }: { issueIds: Id<'issues'>[]; project: Doc<'projects'>; folderId?: Id<'folders'> }, caller: Pick<UpdateIssueArgs, 'runId' | 'sessionId'> = {}) {
   const projectId = project._id;
-  if (project.status === 'archived')
-    fail('bad_request', `${project.name} is archived. Restore it to move issues into it.`);
   if (folderId) await visibleFolder(access(ctx, me), folderId, project._id);
   await assertCanAt(ctx, me, { projectId, folderId }, 'issues', 'edit');
+  // Said after the access check, so only someone who could move issues here learns its name or that it is archived.
+  if (project.status === 'archived')
+    fail('bad_request', `${project.name} is archived. Restore it to move issues into it.`);
   const ids = idsOf(issueIds);
   if (ids.length > MOVE_MAX) fail('bad_request', `Move at most ${MOVE_MAX} issues at once, not ${ids.length}`);
   const audience = audiences(ctx, me.workspaceId);
