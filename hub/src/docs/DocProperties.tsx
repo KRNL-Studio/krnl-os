@@ -149,7 +149,10 @@ export function DocProperties({
         onClick={() => setOpen((v) => !v)}
         className="-ml-2 font-normal text-subtle-foreground aria-expanded:bg-transparent aria-expanded:text-subtle-foreground hover:aria-expanded:bg-fill-hover max-sm:h-11"
       >
-        <ChevronRight aria-hidden className={`transition-transform duration-(--dur-fast) ${open ? 'rotate-90' : ''}`} />
+        <ChevronRight
+          aria-hidden
+          className={`transition-transform duration-(--dur-fast) ${open ? 'rotate-90' : ''}`}
+        />
         Properties
       </Button>
       {open && (
@@ -198,11 +201,7 @@ export function DocProperties({
                     onValueChange={(value) => chooseStatus(value as Status)}
                   >
                     {statuses.map((option) => (
-                      <DropdownMenuRadioItem
-                        key={option}
-                        value={option}
-                        disabled={!transitions[status].includes(option)}
-                      >
+                      <DropdownMenuRadioItem key={option} value={option} disabled={!transitions[status].includes(option)}>
                         <StatusBadge status={option} />
                       </DropdownMenuRadioItem>
                     ))}
@@ -260,20 +259,8 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
-/** The tags a draft lists, in order and without repeats. */
-function tagsIn(text: string) {
-  return [
-    ...new Set(
-      text
-        .split(',')
-        .map((tag) => tag.trim())
-        .filter(Boolean),
-    ),
-  ];
-}
-
 /**
- * Tags as chips. Removing one or typing a new one changes the draft; Enter or leaving saves it.
+ * Tags as chips. Enter or leaving saves the draft.
  * Suggestions are the tags already used on the workspace's pages, so a tag keeps one spelling.
  */
 function TagsEditor({
@@ -291,20 +278,27 @@ function TagsEditor({
   // A live update can change the page while this draft is open.
   const [original, setOriginal] = useState<{ tags: string[]; version: number }>();
   const open = original !== undefined;
+  const [selected, setSelected] = useState<string[]>([]);
   const [draft, setDraft] = useState('');
+  const select = (items: string[]) => {
+    setSelected(items);
+    setDraft('');
+  };
   // The workspace's tags come from its pages; read only while the editor is open.
   const pages = useQuery(
     api.knowledge.page,
     open && canEdit ? { workspaceId: doc.workspaceId, paginationOpts: { numItems: 100, cursor: null } } : 'skip',
   );
-  const chosen = tagsIn(draft);
+  // Saved tags and suggestions can contain commas. Only split what the person typed.
+  const added = draft.split(',').map((tag) => tag.trim()).filter(Boolean);
+  const chosen = [...new Set([...selected, ...added])];
   const typed = (draft.split(',').pop() ?? '').trim().toLowerCase();
   const known = [
     ...new Set<string>((pages?.page ?? []).flatMap((page: { tags?: string[] }) => page.tags ?? [])),
   ].filter((tag) => !chosen.includes(tag) && tag.toLowerCase().includes(typed));
   const commit = async () => {
     setOriginal(undefined);
-    if (!original || draft === original.tags.join(', ')) return;
+    if (!original) return;
     if (chosen.join('\u0000') !== original.tags.join('\u0000')) await onSave(chosen, original.version);
   };
   const list = (
@@ -327,7 +321,7 @@ function TagsEditor({
       onOpenChange={(next) => {
         if (next) {
           setOriginal({ tags, version: doc.metadataVersion ?? 0 });
-          setDraft(tags.join(', '));
+          select(tags);
         } else void commit();
       }}
     >
@@ -349,7 +343,7 @@ function TagsEditor({
                     size="icon-xs"
                     aria-label={`Remove ${tag}`}
                     className="size-4"
-                    onClick={() => setDraft(chosen.filter((item) => item !== tag).join(', '))}
+                    onClick={() => select(chosen.filter((item) => item !== tag))}
                   >
                     <X className="size-3" aria-hidden />
                   </Button>
@@ -377,7 +371,7 @@ function TagsEditor({
             <ul className="flex flex-wrap gap-1.5" aria-label="Suggested tags">
               {known.slice(0, 10).map((tag) => (
                 <li key={tag}>
-                  <Button variant="secondary" size="xs" onClick={() => setDraft([...chosen, tag].join(', '))}>
+                  <Button variant="secondary" size="xs" onClick={() => select([...chosen, tag])}>
                     {tag}
                   </Button>
                 </li>

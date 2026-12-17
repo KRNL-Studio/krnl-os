@@ -77,3 +77,16 @@ test('a refused save returns keyboard focus to the tags button', async () => {
   await act(async () => pending.reject(new Error('The page changed')));
   expect(document.activeElement === trigger()).toBe(true);
 });
+
+test('adding tags keeps a saved tag with a comma intact', async () => {
+  await act(async () => trigger().click());
+  await show('design, QA', 4);
+  await act(async () => trigger().click());
+  await append(', mine, draft');
+  await enter();
+  expect(save).toHaveBeenCalledExactlyOnceWith({
+    docId: 'page',
+    tags: ['design, QA', 'mine', 'draft'],
+    expectedMetadataVersion: 4,
+  });
+});
