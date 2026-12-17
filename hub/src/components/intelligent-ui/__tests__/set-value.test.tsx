@@ -220,7 +220,7 @@ describe("a widget's unset value", () => {
     const onSetValue = vi.fn();
     await act(async () =>
       root.render(
-        <IntelligentUiBlock spec={customSpec} blockId="w_ops" data={data()} context={{ today: TODAY, locale: 'en-GB' }} onSetValue={onSetValue} />,
+        <IntelligentUiBlock spec={customSpec} blockId="w_ops" data={data()} context={{ today: TODAY, locale: 'en-US' }} onSetValue={onSetValue} />,
       ),
     );
     expect(host.textContent).toContain('Target temperature · 40 (unconfirmed). Is this right?');
