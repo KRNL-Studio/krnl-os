@@ -17,10 +17,13 @@ export default async ({ page, state, url, shot }) => {
     ['empty', issues, 'MyIssues', ''],
     ['initialisation', issues, 'MyIssues', 'throw new ReferenceError("Page failed to start")'],
   ]) {
-    await page.route('**/' + file + '-*.js', (route) => route.fulfill(script(body)), { times: 1 });
+    // Keep interception in place while the other startup requests are in flight.
+    const asset = '**/' + file + '-*.js';
+    await page.route(asset, (route) => route.fulfill(script(body)));
     await page.goto(url(path));
     if (path === issues) await page.getByRole('alert').filter({ hasText: 'This page could not load' }).waitFor();
     await page.waitForLoadState('networkidle');
+    await page.unroute(asset);
     await shot(name);
     if (!(await reload.isVisible())) {
       failures.push(name);
@@ -36,7 +39,7 @@ export default async ({ page, state, url, shot }) => {
   // A render error can be retried without loading the file again.
   await page.route('**/MyIssues-*.js', (route) => route.fulfill(script(
     'export function MyIssues() { if (!window.repaired) throw new ReferenceError("Render failed"); return "Working again" }',
-  )), { times: 1 });
+  )));
   await page.goto(url(issues));
   const retry = page.getByRole('alert').getByRole('button', { name: 'Try again' });
   await retry.waitFor();
@@ -44,20 +47,25 @@ export default async ({ page, state, url, shot }) => {
   await retry.click();
   await page.getByText('Working again').waitFor();
   await page.waitForLoadState('networkidle');
+  await page.unroute('**/MyIssues-*.js');
   console.log('Render recovered with Try again');
 
   const reports = [];
-  page.on('response', (r) => {
-    if (r.url().endsWith('/api/client-error')) reports.push([r.status(), r.request().postDataJSON().message]);
+  page.on('request', (r) => {
+    if (r.url().endsWith('/api/client-error')) reports.push(r.postDataJSON().message);
   });
   const editor = page.getByRole('textbox', { name: 'Message #launch' });
-  for (const [name, body] of [['empty', ''], ['syntax', 'export const broken = ('], ['init', 'throw new Error("Tools failed to start")']]) {
+  for (const [name, body, expected] of [
+    ['empty', '', /KnowledgeWebMcp/],
+    ['syntax', 'export const broken = (', /SyntaxError/],
+    ['init', 'throw new Error("Tools failed to start")', /Tools failed to start/],
+  ]) {
     reports.length = 0;
     const gate = Promise.withResolvers();
     await page.route('**/KnowledgeWebMcp-*.js', async (route) => {
       await gate.promise;
       await route.fulfill(script(body));
-    }, { times: 1 });
+    });
     await page.goto(url(state.routes.chat), { waitUntil: 'domcontentloaded' });
     try {
       await editor.fill('Keep this draft');
@@ -65,10 +73,11 @@ export default async ({ page, state, url, shot }) => {
       gate.resolve();
     }
     await page.waitForLoadState('networkidle');
+    await page.unroute('**/KnowledgeWebMcp-*.js');
     await shot('tools-' + name);
     const retained = await editor.evaluateAll(([e]) => e === document.activeElement && e.value === 'Keep this draft');
     console.log(name, { retained, reports });
-    if (!retained || reports.length !== 1 || reports[0][0] !== 204) failures.push('tools-' + name);
+    if (!retained || reports.length !== 1 || !expected.test(reports[0])) failures.push('tools-' + name);
   }
   assert.deepEqual(failures, []);
 };
