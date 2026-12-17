@@ -150,7 +150,7 @@ export function SettingsList({
   children,
 }: {
   title?: string;
-  count?: number;
+  count?: number | string;
   action?: ReactNode;
   empty?: boolean;
   children: ReactNode;
