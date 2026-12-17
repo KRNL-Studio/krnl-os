@@ -313,7 +313,13 @@ function DocumentPage() {
   const exportMarkdown = async (copy: boolean) => {
     setBusy(true);
     try {
-      if (!copy && remoteTitle === null) saveTitle();
+      if (!copy) {
+        if (remoteTitle !== null) {
+          toast.error('Choose which title to keep before downloading.');
+          return;
+        }
+        saveTitle();
+      }
       const [saved] = await Promise.all([copy ? null : savingTitle.current, editorHandle.current?.flush()]);
       if (saved === false) return;
       const exported = await readableExport({ docId: doc._id, images: !copy });

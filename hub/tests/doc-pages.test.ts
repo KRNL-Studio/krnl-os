@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act, createElement, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { toast } from 'sonner';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { DocEditorHandle } from '../src/docs/DocEditor';
@@ -58,6 +59,7 @@ let root: Root;
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   root = createRoot(document.body.appendChild(document.createElement('div')));
+  doc.title = 'Notes';
   phone = false;
   editable = true;
   backend.mutation.mockResolvedValue(null);
@@ -125,7 +127,7 @@ test.each([false, true])('Enter waits for the editor unless the title lost focus
   expect(startBody).toHaveBeenCalledTimes(leave ? 0 : 1);
 });
 
-test.each(['title', 'body', 'refused'])('Download Markdown waits for saves (%s)', async (which) => {
+test.each(['title', 'body', 'refused', 'renamed'])('Download Markdown waits for saves (%s)', async (which) => {
   const title = await render();
   const pending = Promise.withResolvers<void>();
   ready({ flush, startBody });
@@ -138,7 +140,23 @@ test.each(['title', 'body', 'refused'])('Download Markdown waits for saves (%s)'
     title.blur();
   });
   expect(backend.mutation).toHaveBeenCalledOnce();
+  if (which === 'renamed') {
+    doc.title = 'Remote edit';
+    await render();
+    expect(title.value).toBe('Draft');
+    expect(document.body.textContent).toContain('Use new title');
+  }
   await click(button('Page actions'));
+  if (which === 'renamed') {
+    await act(async () => pending.reject(new Error('Save refused')));
+    const notice = vi.spyOn(toast, 'error');
+    await click(menu('Download Markdown'));
+    expect(download).not.toHaveBeenCalled();
+    expect(exportPage).not.toHaveBeenCalled();
+    expect(notice).toHaveBeenCalledWith(expect.stringMatching(/title/i));
+    notice.mockRestore();
+    return;
+  }
   await click(menu('Download Markdown'));
   expect(exportPage).not.toHaveBeenCalled();
   expect(download).not.toHaveBeenCalled();
