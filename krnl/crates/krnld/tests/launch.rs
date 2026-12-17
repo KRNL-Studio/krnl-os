@@ -227,7 +227,7 @@ fn claim() -> Claim {
     Claim { won: true, level: Some("edit".into()), nonce: Some(NONCE.into()), ..Claim::default() }
 }
 
-async fn eventually(done: impl Fn() -> bool) {
+async fn eventually(mut done: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(20), async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(10)).await;
