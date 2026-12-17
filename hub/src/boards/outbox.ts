@@ -12,7 +12,7 @@
  * always had), and the queues of a client are dropped when that client closes, so ops queued in one home are
  * never sent to another.
  */
-import { homeScopedKey, saveHomeItem } from '@/homes/scope';
+import { homeRemoved, homeScopedKey, safeStorage, saveHomeItem } from '@/homes/scope';
 
 export type QueuedOp = { hid: string; label: string; op: string; inv: string };
 
@@ -96,9 +96,27 @@ export class BoardOutbox {
     for (const fn of this.listeners) fn();
   }
 
+  private removed(): boolean {
+    return homeRemoved(this.key, this.storage ?? safeStorage());
+  }
+
+  private drop(): void {
+    this.queue.length = 0;
+    this.known.clear();
+    this.since = null;
+    this.lastError = null;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
   /** Add ops and start sending. An op already queued is not queued twice. */
   add(entries: QueuedOp[]): void {
     if (this.disposed) return;
+    if (this.removed()) {
+      this.drop();
+      this.notify();
+      return;
+    }
     let added = 0;
     if (!this.queue.length) this.since = Date.now();
     for (const e of entries) {
@@ -114,6 +132,12 @@ export class BoardOutbox {
 
   /** Try again now, as if the connection had just come back. */
   retry(): void {
+    if (this.disposed) return;
+    if (this.removed()) {
+      this.drop();
+      this.notify();
+      return;
+    }
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     this.delay = RETRY_MIN_MS;
@@ -122,7 +146,7 @@ export class BoardOutbox {
 
   /** Stored ops left behind by a page that was unloaded before they were sent. */
   private restore(): void {
-    if (!this.storage) return;
+    if (!this.storage || this.removed()) return;
     try {
       const raw = this.storage.getItem(this.key);
       if (!raw) return;
@@ -156,13 +180,25 @@ export class BoardOutbox {
     this.running = true;
     try {
       while (this.queue.length && !this.disposed) {
+        if (this.removed()) {
+          this.drop();
+          return;
+        }
         const batch = this.queue.slice(0, BATCH);
         try {
           await this.send(this.boardId, batch);
         } catch (err) {
           if (this.disposed) return;
+          if (this.removed()) {
+            this.drop();
+            return;
+          }
           this.lastError = err instanceof Error ? err.message : String(err);
           this.schedule();
+          return;
+        }
+        if (this.removed()) {
+          this.drop();
           return;
         }
         this.queue.splice(0, batch.length);
@@ -180,7 +216,7 @@ export class BoardOutbox {
   }
 
   private schedule(): void {
-    if (this.timer || this.disposed) return;
+    if (this.timer || this.disposed || this.removed()) return;
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.drain();

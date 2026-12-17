@@ -9,7 +9,7 @@ import { BoardOutbox, outboxFor, outboxKey } from '../../boards/outbox';
 import { chatDraftKey, writeChatDraft } from '../../chat/drafts';
 import { draftPrefix, parseDraft, saveDraft } from '../../issues/newIssueDraft';
 import { readBackup, writeBackup } from '../../docs/saveState';
-import { fileFetcher } from '../../export/controller';
+import { fileFetcher, start as startExport, viewOf as exportViewOf } from '../../export/controller';
 import { keyOf } from '../../export/runner';
 import { nativeGitHubToken } from '../../github/nativeGitHub';
 import { uploadDocumentAttachment } from '../../knowledge/attachments';
@@ -19,7 +19,7 @@ import { profileHint } from '../localOnly';
 import { markHomeRemoved, forgetHomeData, homeKeyPrefix, homeScopedKey } from '../scope';
 import { homeMediaLinks } from '../links';
 import { imageSource } from '../../boards/boardExport';
-import { forgetStagedExports, memoryStaging, type Run } from '../../export/staging';
+import { forgetStagedExports, indexedDbStaging, memoryStaging, type Run } from '../../export/staging';
 import type { WorkspaceHome } from '../types';
 import { asDesktopWindow, fakeNative, MemoryStorage, settle, type FakeNative } from './fakes';
 
@@ -141,21 +141,62 @@ describe('what the browser keeps is filed under its home (#2)', () => {
     expect(keyOf({ scope: 'personal', userId: 'u1' }, 'home_2')).toBe('krnl.home.home_2:me:u1');
   });
 
-  test('late page, chat, issue and board writes cannot bring back a removed home', () => {
+  test('late page, chat, issue and board writes cannot bring back a removed home', async () => {
     const id = 'home_1';
     const storage = new MemoryStorage();
     const issue = parseDraft(JSON.stringify({ projectId: 'p', title: 'Review', savedAt: 1 }))!;
     const draft = { text: 'Review', question: false, mentions: [], unsent: [] };
-    const board = new BoardOutbox('b1', () => new Promise<void>(() => {}), storage, id);
+    const sent: string[] = [];
+    const board = new BoardOutbox('b1', async (_id, ops) => void sent.push(...ops.map((o) => o.hid)), storage, id);
     markHomeRemoved(id, storage);
     forgetHomeData(id, storage);
     expect(writeBackup('d1', [{}], id, 1, storage)).toBe(false);
     writeChatDraft(chatDraftKey(id, 'me', 'room'), draft, 1, storage);
     expect(saveDraft(draftPrefix(id, 'w', 'me'), 'entry', issue, storage)).toBe(false);
     board.add([{ hid: 'h1', label: 'Move', op: '{}', inv: '{}' }]);
+    await settle();
     board.dispose();
+    expect(sent).toEqual([]);
     expect(Array.from({ length: storage.length }, (_, i) => storage.key(i)).some((k) => k?.startsWith(homeKeyPrefix(id)))).toBe(false);
     expect(writeBackup('d1', [{}], 'home_2', 1, storage)).toBe(true);
+  });
+
+  test('queued board ops are never sent once the home is marked removed', async () => {
+    const id = 'home_1';
+    const storage = new MemoryStorage();
+    let releaseFirst!: () => void;
+    const sent: string[][] = [];
+    const board = new BoardOutbox(
+      'b1',
+      (_boardId, ops) => {
+        sent.push(ops.map((o) => o.hid));
+        if (sent.length === 1) return new Promise<void>((resolve) => (releaseFirst = resolve));
+        return Promise.resolve();
+      },
+      storage,
+      id,
+    );
+    board.add([{ hid: 'h1', label: 'First', op: '{}', inv: '{}' }]);
+    board.add([{ hid: 'h2', label: 'Second', op: '{}', inv: '{}' }]);
+    expect(sent).toEqual([['h1']]);
+    markHomeRemoved(id, storage);
+    forgetHomeData(id, storage);
+    releaseFirst();
+    await settle();
+    expect(sent).toEqual([['h1']]);
+    expect(board.pending).toBe(0);
+    expect(storage.getItem(outboxKey('b1', id))).toBeNull();
+    board.dispose();
+  });
+
+  test('forgetHomeData reports storage deletion failures instead of swallowing them', () => {
+    const storage = new MemoryStorage();
+    storage.setItem(homeScopedKey('atlas.unsaved.d1', 'home_1'), 'x');
+    storage.removeItem = () => {
+      throw new Error('blocked');
+    };
+    expect(() => forgetHomeData('home_1', storage)).toThrow('Could not delete local data for this home');
+    expect(storage.getItem(homeScopedKey('atlas.unsaved.d1', 'home_1'))).toBe('x');
   });
 
   test("a page's backup in one home is not offered in another with the same page id", () => {
@@ -333,14 +374,205 @@ describe("a remote home's board pictures (R2 #3)", () => {
   });
 });
 
+/** Minimal IndexedDB stand-in that serialises readwrite transactions and rolls back on abort. */
+function fakeIndexedDb() {
+  const runs = new Map<string, unknown>();
+  const chunks = new Map<string, unknown>();
+  const cmpKey = (a: unknown, b: unknown): number => {
+    if (Array.isArray(a) && Array.isArray(b)) {
+      const len = Math.min(a.length, b.length);
+      for (let i = 0; i < len; i++) {
+        const d = cmpKey(a[i], b[i]);
+        if (d !== 0) return d;
+      }
+      return a.length - b.length;
+    }
+    return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
+  };
+  const inRange = (k: unknown, range: unknown) => {
+    if (!range || typeof range !== 'object' || !('lower' in range)) return cmpKey(k, range) === 0;
+    const r = range as { lower: unknown; upper: unknown; lowerOpen?: boolean; upperOpen?: boolean };
+    const lo = cmpKey(k, r.lower);
+    const hi = cmpKey(k, r.upper);
+    return (r.lowerOpen ? lo > 0 : lo >= 0) && (r.upperOpen ? hi < 0 : hi <= 0);
+  };
+  const keyText = (k: unknown) => JSON.stringify(k);
+  let tail = Promise.resolve();
+
+  const db = {
+    close: vi.fn(),
+    onversionchange: null as null | (() => void),
+    transaction: () => {
+      const stagedRuns = new Map<string, unknown>();
+      const stagedChunks = new Map<string, unknown>();
+      let aborted = false;
+      const ops: (() => void)[] = [];
+      const tx = {
+        error: null as DOMException | null,
+        oncomplete: null as null | (() => void),
+        onerror: null as null | (() => void),
+        onabort: null as null | (() => void),
+        abort() {
+          aborted = true;
+          tx.error = new DOMException('Aborted', 'AbortError');
+        },
+        objectStore(name: string) {
+          const map = name === 'runs' ? stagedRuns : stagedChunks;
+          return {
+            get(key: unknown) {
+              const req: { result: unknown; error: null; onsuccess?: () => void; onerror?: () => void } = {
+                result: undefined,
+                error: null,
+              };
+              ops.push(() => {
+                if (aborted) return;
+                req.result = map.get(keyText(key));
+                req.onsuccess?.();
+              });
+              return req;
+            },
+            put(value: Record<string, unknown>) {
+              ops.push(() => {
+                if (aborted) return;
+                const k = name === 'runs' ? value.key : [value.key, value.path, value.seq];
+                map.set(keyText(k), structuredClone(value));
+              });
+              return {};
+            },
+            delete(target: unknown) {
+              ops.push(() => {
+                if (aborted) return;
+                for (const k of [...map.keys()]) {
+                  if (inRange(JSON.parse(k), target)) map.delete(k);
+                }
+              });
+              return {};
+            },
+            getAllKeys(range: unknown) {
+              const req: { result: unknown[]; error: null; onsuccess?: () => void; onerror?: () => void } = {
+                result: [],
+                error: null,
+              };
+              ops.push(() => {
+                if (aborted) return;
+                req.result = [...map.keys()].map((k) => JSON.parse(k)).filter((k) => inRange(k, range));
+                req.onsuccess?.();
+              });
+              return req;
+            },
+          };
+        },
+      };
+      const turn = tail.then(() => {
+        for (const [k, v] of runs) stagedRuns.set(k, v);
+        for (const [k, v] of chunks) stagedChunks.set(k, v);
+        for (let i = 0; i < ops.length; i++) ops[i]();
+        if (aborted) {
+          tx.onabort?.();
+        } else {
+          runs.clear();
+          chunks.clear();
+          for (const [k, v] of stagedRuns) runs.set(k, v);
+          for (const [k, v] of stagedChunks) chunks.set(k, v);
+          tx.oncomplete?.();
+        }
+      });
+      tail = turn.catch(() => {});
+      return tx;
+    },
+  };
+  return {
+    runs,
+    chunks,
+    indexedDB: {
+      open: () => {
+        const req: { result: typeof db; onupgradeneeded?: () => void; onsuccess?: () => void } = { result: db };
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      },
+    },
+    IDBKeyRange: {
+      bound: (lower: unknown, upper: unknown, lowerOpen = false, upperOpen = false) => ({
+        lower,
+        upper,
+        lowerOpen,
+        upperOpen,
+      }),
+    },
+  };
+}
+
 describe("a removed home's staged exports (R2 #7)", () => {
-  test('a late export cannot restore a removed home and failed clean-up is reported', async () => {
-    const staging = memoryStaging();
+  test('a late IndexedDB writer paused before its transaction cannot restore a removed home', async () => {
+    const fake = fakeIndexedDb();
+    let pauseFirstOpen = true;
+    let openPaused!: () => void;
+    let releaseOpen!: () => void;
+    const paused = new Promise<void>((resolve) => (openPaused = resolve));
+    const resumed = new Promise<void>((resolve) => (releaseOpen = resolve));
+    vi.stubGlobal('indexedDB', {
+      open: () => {
+        const req = fake.indexedDB.open();
+        if (!pauseFirstOpen) return req;
+        pauseFirstOpen = false;
+        const held: { result: unknown; onupgradeneeded?: () => void; onsuccess?: () => void } = { result: req.result };
+        openPaused();
+        void resumed.then(() => held.onsuccess?.());
+        return held;
+      },
+    });
+    vi.stubGlobal('IDBKeyRange', fake.IDBKeyRange);
+
+    const writer = indexedDbStaging();
+    const remover = indexedDbStaging();
     const key = keyOf({ scope: 'personal', userId: 'u1' }, 'home_1');
+    const pendingSave = writer.save({ key } as Run, [{ path: 'a.md', seq: 0, kind: 'text', text: 'secret' }]);
+    await paused;
+
+    // Another window marks and clears the home completely before the paused writer creates its transaction.
     markHomeRemoved('home_1');
-    await expect(staging.save({ key } as Run)).rejects.toThrow('removed');
-    staging.clearPrefix = async () => { throw new Error('blocked'); };
-    await expect(forgetStagedExports(homeKeyPrefix('home_1'), staging)).rejects.toThrow('Could not delete unfinished exports');
+    await forgetStagedExports(homeKeyPrefix('home_1'), remover);
+    releaseOpen();
+
+    await expect(pendingSave).rejects.toThrow('removed');
+    expect([...fake.runs.keys()]).toEqual([]);
+    expect([...fake.chunks.keys()]).toEqual([]);
+
+    const broken = indexedDbStaging();
+    broken.clearPrefix = async () => { throw new Error('blocked'); };
+    await expect(forgetStagedExports(homeKeyPrefix('home_1'), broken)).rejects.toThrow('Could not delete unfinished exports');
+  });
+
+  test('closing the client or removing the home before download never triggers a download', async () => {
+    const createdUrls = vi.fn(() => 'blob:test');
+    const revokedUrls = vi.fn();
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: createdUrls, revokeObjectURL: revokedUrls }));
+
+    // Case 1: client closes during an export whose build step has no remaining abort checks.
+    const first = remote(1);
+    setActiveHomeClient(first);
+    const closeDuringPlan = vi.fn(async () => {
+      await first.close();
+      return { version: 1, scope: 'personal', workspace: null, tables: [] };
+    });
+    const target1 = { scope: 'personal' as const, userId: 'u1' };
+    await startExport(target1, closeDuringPlan, { fresh: true });
+    expect(createdUrls).not.toHaveBeenCalled();
+    expect(exportViewOf(keyOf(target1, 'home_1'))).toEqual({ kind: 'idle', saved: null });
+
+    // Case 2: another window marks the home removed without closing this client before download.
+    const second = remote(2);
+    setActiveHomeClient(second);
+    const removeDuringPlan = vi.fn(async () => {
+      const plan = { version: 1, scope: 'personal', workspace: null, tables: [] };
+      queueMicrotask(() => markHomeRemoved('home_2'));
+      return plan;
+    });
+    const target2 = { scope: 'personal' as const, userId: 'u2' };
+    await startExport(target2, removeDuringPlan, { fresh: true });
+    expect(createdUrls).not.toHaveBeenCalled();
+    expect(exportViewOf(keyOf(target2, 'home_2'))).toEqual({ kind: 'idle', saved: null });
+    await second.close();
   });
 
   test('are forgotten with it, and only its own', async () => {

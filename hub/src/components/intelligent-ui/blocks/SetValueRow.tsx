@@ -2,23 +2,53 @@ import { useRef, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 
-/** Accept plain digits, groups of three or Indian grouping. A decimal point always starts the fraction. */
+const NUMBER_RE = /^-?(?:\d+|\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?: \d{3})+)(?:\.\d+)?$/;
+
+function canonicalDecimal(text: string): string {
+  const neg = text.startsWith('-');
+  const body = neg ? text.slice(1) : text;
+  const [mantissa, expPart] = body.toLowerCase().split('e');
+  const exp = expPart ? Number(expPart) : 0;
+  const [whole, frac = ''] = mantissa.split('.');
+  let digits = whole + frac;
+  let point = whole.length + exp;
+  if (point <= 0) {
+    digits = '0'.repeat(-point) + digits;
+    point = 0;
+  } else if (point > digits.length) {
+    digits += '0'.repeat(point - digits.length);
+  }
+  const intPart = digits.slice(0, point).replace(/^0+/, '') || '0';
+  const fracPart = digits.slice(point).replace(/0+$/, '');
+  if (intPart === '0' && !fracPart) return '0';
+  return `${neg ? '-' : ''}${intPart}${fracPart ? `.${fracPart}` : ''}`;
+}
+
+/** Accept plain digits, groups of three or Indian grouping. A decimal point always starts the fraction,
+ *  and values that lose precision when converted to a JavaScript number are refused. */
 export function parseNumber(text: string): number | null {
   const t = text.trim();
-  if (!/^-?(?:\d+|\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?: \d{3})+)(?:\.\d+)?$/.test(t)) return null;
-  const n = Number(t.replace(/[ ,]/g, ''));
-  return Number.isFinite(n) ? n : null;
+  if (!NUMBER_RE.test(t)) return null;
+  const raw = t.replace(/[ ,]/g, '');
+  const n = Number(raw);
+  if (!Number.isFinite(n) || Math.abs(n) > Number.MAX_SAFE_INTEGER) return null;
+  if (canonicalDecimal(raw) !== canonicalDecimal(String(n))) return null;
+  return n === 0 ? 0 : n;
 }
 
 /** A numeric read, either unset or waiting for the person to confirm a starting value. */
 export function SetValueRow({
   readKey,
   label,
+  widgetSlug,
+  locale,
   pending,
   onSave,
 }: {
   readKey: string;
   label: string;
+  widgetSlug?: string;
+  locale?: string;
   pending?: number;
   onSave?: (value: number | null) => void | Promise<unknown>;
 }) {
@@ -27,10 +57,14 @@ export function SetValueRow({
   const [busy, setBusy] = useState(false);
   // A second Save while the first runs would send the same page version again, which the server refuses.
   const saving = useRef(false);
-  const cap = readKey === 'hardCap';
+  const burnTracker = widgetSlug === 'burn-runway-gauge';
+  const cap = burnTracker && readKey === 'hardCap';
+  const balance = burnTracker && readKey === 'cashInBank';
+  const trimmed = text.trim();
   const parsed = parseNumber(text);
   const value = cap && parsed !== null && parsed <= 0 ? null : parsed;
-  const wrong = text.trim() !== '' && value === null;
+  const wrong = trimmed !== '' && value === null;
+  const imprecise = wrong && parsed === null && NUMBER_RE.test(trimmed);
 
   const close = () => {
     setOpen(false);
@@ -58,8 +92,8 @@ export function SetValueRow({
     return (
       <div data-confirm-value={readKey} className="flex flex-wrap items-center gap-2 border-t border-border pt-2">
         <p className="min-w-0 text-xs">
-          {cap ? 'Starting cap in rupees' : label} · {pending.toLocaleString('en-IN')} (unconfirmed).
-          {onSave && (cap ? ' You can change it.' : ' Is this your real balance?')}
+          {cap ? 'Starting cap in rupees' : label} · {pending.toLocaleString(burnTracker ? 'en-IN' : locale)} (unconfirmed).
+          {onSave && (cap ? ' You can change it.' : balance ? ' Is this your real balance?' : ' Is this right?')}
         </p>
         {onSave && (
           <div role="group" aria-label={label} className="flex shrink-0 items-center gap-2">
@@ -104,7 +138,13 @@ export function SetValueRow({
           Cancel
         </Button>
       </div>
-      {wrong && <p className="text-xs text-danger-fg">Enter {cap ? 'a positive number' : 'a number'} such as 1850000, 18,50,000 or 12.50.</p>}
+      {wrong && (
+        <p className="text-xs text-danger-fg">
+          {imprecise
+            ? 'That number cannot be saved accurately. Enter a smaller or shorter number.'
+            : `Enter ${cap ? 'a positive number' : 'a number'} such as 1850000, 18,50,000 or 12.50.`}
+        </p>
+      )}
     </form>
   );
 }
