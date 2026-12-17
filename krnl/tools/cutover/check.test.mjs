@@ -7,7 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import http from 'node:http';
 import { gzipSync } from 'node:zlib';
-import { checkHealth, checkKit, compareCounts, compareInbox, footerSummary, INBOX_REPORT, parseImportReport, readExport, sample, spotCheck } from './check.mjs';
+import { checkHealth, checkKit, compareCounts, compareHosted, compareInbox, footerSummary, INBOX_REPORT, parseImportReport, readExport, sample, spotCheck } from './check.mjs';
 
 // As krnl-import prints it (krnl-import/src/lib.rs, impl Display for Report).
 const REPORT = `moved in workspace "Studio" (ws123) as owner@example.com (u1)
@@ -166,4 +166,31 @@ test('the spot check opens by id what the issue list leaves out, and fails only 
   } finally {
     server.close();
   }
+});
+
+test('a hosted move must carry every eligible key and form, and a publication for each link', () => {
+  const exported = {
+    header: { hostedMove: true },
+    lines: [
+      { kind: 'row', table: 'apiKeys' },
+      { kind: 'row', table: 'apiKeys' },
+      { kind: 'row', table: 'databaseForms', doc: {} },
+      { kind: 'row', table: 'databaseForms', doc: { tokenHash: 'never printed' } },
+    ],
+  };
+  const report = parseImportReport(`form links carried: 1\n${REPORT}`);
+  const check = () => compareHosted(exported, report);
+  assert.equal(check().problems.length, 2);
+  report.tables.apiKeys = { inFile: 2, inStore: 2, kept: 0 };
+  report.tables.databaseForms = { inFile: 2, inStore: 2, kept: 0 };
+  assert.deepEqual(check().problems, []);
+  exported.lines[0].withheld = true;
+  assert.equal(check().problems.length, 1);
+  report.tables.apiKeys = { inFile: 2, inStore: 1, kept: 1 };
+  assert.deepEqual(check().problems, []);
+  report.formLinks = 0;
+  assert.deepEqual(check().problems, ['form links: 1 exported, 0 carried']);
+  assert.doesNotMatch(JSON.stringify(check()), /never printed/);
+  report.formLinks = null;
+  assert.equal(check().problems.length, 1);
 });

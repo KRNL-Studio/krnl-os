@@ -30,6 +30,10 @@
 //!   and a scheduled job, which the export never carries and which would run here again. A
 //!   database moves in without the time its next round of clock formulas was due, as that round's
 //!   job stayed behind; it is noted (`TIME_REFRESH`), and the round starts again here.
+//! - Only the operator's hosted move into a fresh database admits device and workspace keys.
+//!   Withheld keys arrive without credentials and stay aside. The move drops deleted projects
+//!   from a key's scope, keeping the scope even if empty. Form links go into private publication
+//!   state by hash. The desktop entry point always refuses such an archive.
 //! - The person running the app is one of the workspace's people (a member not removed), named by
 //!   their email: their account becomes this device's through a local sign-in binding, made after
 //!   the rows. A binding to an account the app made at an earlier launch gives way only when no
@@ -107,6 +111,8 @@ pub struct Report {
     pub queue_jobs: u64,
     /// Rows dated after the export was made, moved in just after its time, in their order.
     pub future_dated: u64,
+    /// Links installed in private publication state during a hosted move.
+    pub form_links: u64,
 }
 
 /// One table's rows: in the file, and where each went.
@@ -119,6 +125,16 @@ pub struct Count {
 
 /// Move the workspace exported to `file` into `store`, as the person with this email.
 pub fn import(store: &Store, file: &Path, email: &str) -> Result<Report> {
+    import_file(store, file, email, false)
+}
+
+/// Only for the operator running krnl-import --hosted-move on a trusted export.
+/// The app always calls `import`. No field in the file can select this path.
+pub fn import_hosted_move(store: &Store, file: &Path, email: &str) -> Result<Report> {
+    import_file(store, file, email, true)
+}
+
+fn import_file(store: &Store, file: &Path, email: &str, hosted_move: bool) -> Result<Report> {
     let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
     let token = format!("local|{}", store.device());
     let mut opened = File::open(file).with_context(|| format!("opening {}", file.display()))?;
@@ -131,6 +147,7 @@ pub fn import(store: &Store, file: &Path, email: &str) -> Result<Report> {
     store.write(|w| {
         let mut reader = BufReader::new(flate2::read::MultiGzDecoder::new(Hashing::new(opened)));
         let mut run = Run::new(w, token, email, device, now);
+        run.hosted_move = hosted_move;
         for (n, line) in (&mut reader).lines().enumerate() {
             let at = || format!("line {} of {}", n + 1, file.display());
             let line = line.with_context(at)?;
@@ -231,6 +248,9 @@ struct Run<'a, 'c> {
     email: String,
     device: u64,
     now: u64,
+    hosted_move: bool,
+    token_hashes: HashSet<String>,
+    form_links: u64,
     header: Option<Header>,
     footer: Option<Value>,
     seq: u64,
@@ -272,6 +292,9 @@ impl<'a, 'c> Run<'a, 'c> {
             email: email.trim().to_lowercase(),
             device,
             now,
+            hosted_move: false,
+            token_hashes: HashSet::new(),
+            form_links: 0,
             header: None,
             footer: None,
             seq: 0,
@@ -328,11 +351,20 @@ impl<'a, 'c> Run<'a, 'c> {
             "the export is of version {}, and this app reads version {VERSION}",
             h["version"]
         );
-        // The validators its rows were made under (export.mts SCHEMA_DIGEST). An export made under
+        if self.hosted_move {
+            ensure!(h["hostedMove"] == true, "--hosted-move requires a hosted move export");
+        } else {
+            ensure!(h.get("hostedMove").is_none(), "a hosted move export requires krnl-import --hosted-move");
+        }
+        // The validators its rows were made under (export.mts digestFor). An export made under
         // others is refused whole, before its first row, not row by row.
         let digest = h.get("schemaDigest");
         ensure!(
-            digest.is_none_or(row_schema::same_schema),
+            if self.hosted_move {
+                digest == Some(&row_schema::snapshot()["hostedDigest"])
+            } else {
+                digest.is_none_or(row_schema::same_schema)
+            },
             "This export was made by a different version of KRNL OS than this app. Update the app, export again, \
              and import again."
         );
@@ -362,6 +394,15 @@ impl<'a, 'c> Run<'a, 'c> {
             checks.push((sql, &workspace));
         }
         let conn = self.w.conn();
+        if self.hosted_move {
+            // Accounts and token lookups are global. Check inside the same write as the import.
+            let private =
+                ["databaseFormPublications", "importedRows", "importedFiles", "ops", "known_rows", "known_workspaces"];
+            for table in Table::ALL.into_iter().map(Table::name).chain(private) {
+                let sql = format!("select exists(select 1 from {table})");
+                ensure!(!conn.query_row(&sql, [], |r| r.get::<_, bool>(0))?, "a hosted move requires a fresh database");
+            }
+        }
         let mut before = self.w.workspace_in_history(&workspace)?;
         for (sql, param) in &checks {
             before |= conn.prepare_cached(sql)?.query_row([param], |_| Ok(())).optional()?.is_some();
@@ -398,6 +439,11 @@ impl<'a, 'c> Run<'a, 'c> {
         Ok(())
     }
 
+    /// A key can precede its projects, just as a page can precede the files it links to.
+    fn needs_inventory(&self, table: &str) -> bool {
+        import_origin::managed_payload(table) || (self.hosted_move && table == "apiKeys")
+    }
+
     fn row(&mut self, r: Value) -> Result<()> {
         // Hosted JSONB exports cannot contain NUL. Refuse it before classification and references.
         krnl_store::refuse_nul(&r, true)?;
@@ -423,12 +469,22 @@ impl<'a, 'c> Run<'a, 'c> {
         ensure!(self.ids.insert(id.clone(), table.clone()).is_none(), "{table} {id} is in the file twice");
         ensure!(!doc.keys().any(|k| k.starts_with('_')), "{table} {id} has a field whose name starts with _");
         let removed = header.removed.get(&table);
-        if let Some(field) = doc.keys().find(|f| never_carried(&table, f) || removed.is_some_and(|r| r.contains(*f))) {
+        if let Some(field) =
+            doc.keys().find(|f| omitted(&table, f, self.hosted_move) || removed.is_some_and(|r| r.contains(*f)))
+        {
             // A person's sign-in, a run's claim, a key's hash: a row carrying one did not come from an
             // export, and here it could act.
             bail!("{table} {id} has {field}, which an export never carries");
         }
-        let mut place = place(&table, &doc)?;
+        // Legacy keys share a label and creator. The exporter records the original kind outside
+        // the document so dropping a workspace key's scope cannot turn it into a device key.
+        let hosted_key = self.hosted_move && table == "apiKeys";
+        if hosted_key {
+            let kind = if doc.contains_key("scope") { "workspace" } else { "device" };
+            ensure!(r["keyKind"] == kind, "apiKeys {id}: missing or inconsistent key kind");
+        }
+        let withheld = hosted_key && r["withheld"] == true;
+        let mut place = if hosted_key && !withheld { Place::Store(Table::ApiKeys) } else { place(&table, &doc)? };
         if table == "databaseRelationEdges" {
             // An older export may contain two rows for one logical edge. Keep
             // the extra ID as provenance until native projection consumes it.
@@ -466,10 +522,12 @@ impl<'a, 'c> Run<'a, 'c> {
                 );
             }
         }
-        if !import_origin::managed_payload(&table) {
+        let staged = self.needs_inventory(&table);
+        if !staged {
             self.ensure_points_inside(&table, &id, &doc)?;
         }
-        row_schema::validate(&table, &id, &doc, digested)?;
+        // A withheld key must match the ordinary export, with neither hash nor hint.
+        row_schema::validate(&table, &id, &doc, digested, self.hosted_move && !withheld)?;
         self.identities.check(self.w, &table, &id, &doc)?;
         let person_here = table == "users" && self.person_here(&id, &doc)?;
         if !person_here {
@@ -484,7 +542,33 @@ impl<'a, 'c> Run<'a, 'c> {
                 }
                 self.member_rows.insert(id.clone(), doc.clone());
             }
-            "databaseForms" => self.forms.push((id.clone(), doc.clone())),
+            "apiKeys" if place == Place::Store(Table::ApiKeys) => {
+                let creator = doc["createdBy"].as_str().context("missing key creator")?;
+                self.needed.push((format!("{table} {id}"), creator.to_owned(), Some("members")));
+                self.check_hash(doc["tokenHash"].as_str().context("missing key hash")?)?;
+                ensure!(doc["hint"].as_str().is_some_and(|s| s.len() == 4), "invalid key hint");
+                if let Some(scope) = doc.get("scope") {
+                    ensure!(scope["expiresAt"].as_f64().is_some(), "invalid workspace key expiry");
+                }
+            }
+            "databaseForms" => {
+                if self.hosted_move {
+                    // The core uses the form id for a legacy publication. Keep the hash out of
+                    // the form document and its change log, just as database_forms/003 does.
+                    if let Some(Value::String(hash)) = doc.remove("tokenHash") {
+                        self.check_hash(&hash)?;
+                        ensure!(doc.contains_key("publishedBy"), "form link has no publisher");
+                        self.form_links += self.w.conn().execute(
+                            "insert into databaseFormPublications (formId, publicationId, token, tokenHash)
+                             values (?1, ?1, null, ?2)",
+                            params![id, hash],
+                        )? as u64;
+                    } else {
+                        ensure!(doc["enabled"] == false && !doc.contains_key("publishedBy"), "missing form link hash");
+                    }
+                }
+                self.forms.push((id.clone(), doc.clone()));
+            }
             "users" => {
                 let email = doc.get("email").and_then(Value::as_str).map(|e| e.trim().to_lowercase());
                 if email.as_deref() == Some(self.email.as_str()) {
@@ -514,7 +598,7 @@ impl<'a, 'c> Run<'a, 'c> {
             }
             _ => {}
         }
-        if import_origin::managed_payload(&table) {
+        if staged {
             let first_clock = self.seq;
             if matches!(place, Place::Store(_)) {
                 self.seq += doc.len() as u64 + 1;
@@ -546,6 +630,13 @@ impl<'a, 'c> Run<'a, 'c> {
             self.land(place, &table, &id, created, doc, person_here)?;
         }
         self.placed.push((place, table, id));
+        Ok(())
+    }
+
+    /// Include rows dated after the export, which have yet to land. Never print the value.
+    fn check_hash(&mut self, hash: &str) -> Result<()> {
+        ensure!(hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "invalid token hash");
+        ensure!(self.token_hashes.insert(hash.to_owned()), "duplicate token hash");
         Ok(())
     }
 
@@ -625,6 +716,32 @@ impl<'a, 'c> Run<'a, 'c> {
         Ok(true)
     }
 
+    /// The hosted app leaves a deleted project in a workspace key's scope (lib/purge.ts, KOB-144).
+    /// Keep only projects in this file. An empty list grants nothing in krnl-api's own_perms.
+    /// Removing the scope itself would turn the key into a device key.
+    fn trim_key_scope(&self, id: &str, doc: &mut krnl_store::Doc) -> Result<()> {
+        let Some(scope) = doc.get_mut("scope") else { return Ok(()) };
+        let projects = scope["projects"].as_array_mut().context("invalid workspace key projects")?;
+        for project in std::mem::take(projects) {
+            let other = project.as_str().context("invalid workspace key project")?;
+            match self.ids.get(other).map(String::as_str) {
+                Some("projects") => projects.push(project),
+                Some(table) => bail!("apiKeys {id} names {other} as a project, but it is a row of {table}"),
+                None => self.check_outside_id("apiKeys", id, other)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn check_outside_id(&self, table: &str, id: &str, other: &str) -> Result<()> {
+        ensure!(
+            !self.here(other)?,
+            "{table} {id} points at {other}, which is in this database already and not in the file: \
+             an import only adds a workspace of its own"
+        );
+        Ok(())
+    }
+
     /// Nothing in a row points at a row this database already has, other than a person. A row may
     /// point at one that is not here at all (the hosted app had deleted it), except a row that lets
     /// someone in (a member, a project, a folder, a channel, a grant, a workspace), the row's parent,
@@ -655,11 +772,7 @@ impl<'a, 'c> Run<'a, 'c> {
             if !mentioned && of == Some(Table::Users) {
                 continue;
             }
-            ensure!(
-                !self.here(other)?,
-                "{table} {id} points at {other}, which is in this database already and not in the file: \
-                 an import only adds a workspace of its own"
-            );
+            self.check_outside_id(table, id, other)?;
             if mentioned || (of.is_some_and(lets_in) && history != Some(other)) {
                 self.needed.push((format!("{table} {id}"), other.to_owned(), None));
             }
@@ -795,7 +908,11 @@ impl<'a, 'c> Run<'a, 'c> {
                 let created = row.get(3)?;
                 let original: String = row.get(4)?;
                 let mut doc = serde_json::from_str(&original)?;
-                import_origin::rewrite(&table, &mut doc, &inventory).with_context(|| format!("{table} {id}"))?;
+                if place == Place::Store(Table::ApiKeys) {
+                    self.trim_key_scope(&id, &mut doc)?;
+                } else {
+                    import_origin::rewrite(&table, &mut doc, &inventory).with_context(|| format!("{table} {id}"))?;
+                }
                 let kept = place == Place::Kept;
                 let backup = (kept && serde_json::to_string(&doc)? != original).then_some(original);
                 self.ensure_points_inside(&table, &id, &doc)?;
@@ -806,7 +923,7 @@ impl<'a, 'c> Run<'a, 'c> {
         }
         w.conn().execute_batch("drop table sync_import_pending_refs_v2")?;
         for (place, table, id) in &self.placed {
-            if !self.reused_people.contains(id) && !import_origin::managed_payload(table) {
+            if !self.reused_people.contains(id) && !self.needs_inventory(table) {
                 import_origin::record_row(w, &workspace, table, id, *place == Place::Kept, None)?;
             }
         }
@@ -851,6 +968,7 @@ impl<'a, 'c> Run<'a, 'c> {
             bytes: self.bytes,
             missing_files: footer["missingFiles"].as_array().map_or(0, |m| m.len() as u64),
             people_here: self.people_here,
+            form_links: self.form_links,
             queue_jobs: self.queue_jobs,
             future_dated: self.future.iter().filter(|row| !row.person_here).count() as u64,
         })
@@ -920,6 +1038,9 @@ impl<'a, 'c> Run<'a, 'c> {
                 text(m, "kind").as_deref() == Some("agent"),
                 "databaseForms {id}: its actor {actor} is not an agent"
             );
+            // databaseForms.save creates just workspaceId, kind, name and role. In particular
+            // a userId or agent record would give this actor another owner.
+            ensure!(m.len() == 4 && m["role"] == "member", "databaseForms {id}: {actor} is not a dedicated form actor");
             let name = text(form, "name").unwrap_or_default();
             ensure!(
                 text(m, "name") == Some(format!("Form: {name}")),
@@ -1183,6 +1304,12 @@ fn never_carried(table: &str, field: &str) -> bool {
         "databaseForms" => matches!(field, "token" | "tokenHash"),
         _ => false,
     }
+}
+
+/// The only exceptions to the desktop policy, selected by the operator.
+fn omitted(table: &str, field: &str, hosted_move: bool) -> bool {
+    let extra = matches!((table, field), ("apiKeys", "tokenHash" | "hint") | ("databaseForms", "tokenHash"));
+    never_carried(table, field) && !(hosted_move && extra)
 }
 
 /// Tables whose rows let someone in, or say where something is.

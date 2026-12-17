@@ -21,6 +21,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import type { Sql } from 'postgres';
+import { newId } from '../../../hub/server/engine/ids';
 import { exportWorkspace } from './export.mts';
 
 const postgres = createRequire(new URL('../../../hub/package.json', import.meta.url))('postgres') as typeof import('postgres');
@@ -32,7 +33,7 @@ const arg = (flag: string) => {
 };
 const ids = JSON.parse(readFileSync(arg('--ids'), 'utf8')) as { verify: string; other: string; schema: string };
 const out = arg('--out');
-const importerDigest = JSON.parse(readFileSync(new URL('../../crates/krnl-import/src/row_schema.json', import.meta.url), 'utf8')).digest;
+const { digest: importerDigest, hostedDigest, numbers } = JSON.parse(readFileSync(new URL('../../crates/krnl-import/src/row_schema.json', import.meta.url), 'utf8'));
 const url = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
 const sql = postgres(url, { max: 1, onnotice: () => {}, connection: { extra_float_digits: 3 } as never }) as unknown as Sql<Record<string, never>>;
 
@@ -48,11 +49,52 @@ const read = (file: string): Line[] =>
     .filter(Boolean)
     .map((l) => JSON.parse(l));
 
-async function exportTo(schema: string, workspace: string, name: string) {
+async function exportTo(schema: string, workspace: string, name: string, hostedMove = false) {
   const file = join(out, name);
   rmSync(file, { force: true });
-  await exportWorkspace(sql, { workspace, out: file, schema, remote: false });
+  await exportWorkspace(sql, { workspace, out: file, schema, remote: false, hostedMove });
   return file;
+}
+
+async function hostedMoveGuards(schema: string) {
+  const workspaceId = ids.verify;
+  const documents = `${schema}.documents`;
+  const insert = async (table: string, doc: Line) => {
+    const id = newId(numbers[table]);
+    await sql.unsafe(`insert into ${documents} (id, tbl, creation_time, doc) values ($1, $2, 1, $3)`, [id, table, { workspaceId, ...doc } as never]);
+    return id;
+  };
+  const [key] = await sql.unsafe(`select id, doc from ${documents} where tbl = 'apiKeys' and doc->>'workspaceId' = $1`, [workspaceId]);
+  const createdBy = key.doc.createdBy;
+  const hosted = async (name: string) => read(await exportTo(schema, workspaceId, name, true));
+  const withheld = (r: Line) => r.withheld === true && !('tokenHash' in r.doc) && !('hint' in r.doc);
+
+  // A redeemed pairing pins a name even before the device has checked in.
+  await insert('pairings', { keyId: key.id, device: 'desk', createdBy, label: 'Desk', perms: key.doc.perms, codeHash: 'c'.repeat(64), expiresAt: 1 });
+  const agent = { kind: 'agent', role: 'member', agent: { runtime: 'local', createdBy, keyId: key.id } };
+  await insert('members', { ...agent, name: 'codex@desk', removed: true });
+  const paired = await hosted('paired.jsonl.gz');
+  check(paired[0].schemaDigest === hostedDigest, 'the hosted export matches the importer');
+  check(withheld(paired.find((r) => r.id === key.id)!), 'a pairing with no remaining agent keeps its key aside');
+  check(!paired.some((r) => r.table === 'pairings'), 'no pairing code moves');
+  await insert('members', { ...agent, name: 'claude@Desk' });
+  const known = (await hosted('known.jsonl.gz')).find((r) => r.id === key.id)!;
+  check(known.keyKind === 'device' && known.doc.tokenHash === key.doc.tokenHash, 'an agent pins the same device name');
+
+  // The publisher owns both kinds of key. The form stays editable without a public link.
+  const [database] = await sql.unsafe(`select id from ${documents} where tbl = 'databases' and doc->>'workspaceId' = $1`, [workspaceId]);
+  const actorId = await insert('members', { kind: 'agent', role: 'member', name: 'Form: Contact' });
+  const form = await insert('databaseForms', { databaseId: database.id, actorId, name: 'Contact', fields: [], defaults: {}, thankYou: 'Thanks',
+    enabled: true, publishedBy: createdBy, tokenHash: 'b'.repeat(64) });
+  const scoped = await insert('apiKeys', { ...key.doc, label: 'Reader', tokenHash: 'a'.repeat(64), scope: { projects: [], level: 'read', expiresAt: 1 } });
+  await sql.unsafe(`update ${documents} set doc = jsonb_set(doc, '{deletion}', $1) where id = (select doc->>'userId' from ${documents} where id = $2)`,
+    [{ at: 2, requestedAt: 1, job: newId(numbers._scheduled_functions) } as never, createdBy]);
+  const pending = await hosted('pending.jsonl.gz');
+  const reader = pending.find((r) => r.id === scoped)!;
+  check(withheld(pending.find((r) => r.id === key.id)!) && reader.keyKind === 'workspace' && withheld(reader), 'pending deletion keeps both keys aside');
+  const draft = pending.find((r) => r.id === form)!.doc;
+  check(draft.enabled === false && !('tokenHash' in draft) && !('publishedBy' in draft), 'pending deletion keeps the form link off');
+  check(!pending.some((r) => r.table === 'users' && 'deletion' in r.doc), 'no deletion record moves');
 }
 
 try {
@@ -140,6 +182,7 @@ try {
       await sql.unsafe(`create table ${broken}.${t} (like ${schema}.${t} including all)`);
       await sql.unsafe(`insert into ${broken}.${t} select * from ${schema}.${t}`);
     }
+    await hostedMoveGuards(broken);
     // A database row of the workspace whose database is gone: no link reaches it, but it names the workspace.
     await sql.unsafe(`insert into ${broken}.documents (id, tbl, creation_time, doc) values ('zs7orphanrow00000000000000000000', 'databaseRows', 1, $1)`, [
       // An object: postgres.js encodes a jsonb parameter itself (a string would become a JSON string).

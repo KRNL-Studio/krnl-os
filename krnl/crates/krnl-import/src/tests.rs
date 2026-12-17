@@ -1064,6 +1064,12 @@ fn a_link_out_of_the_file_that_lets_someone_in_stops_the_import() {
             s.edited(|l| l[ISSUE]["doc"]["projectId"] = json!(new_id(Table::Projects))),
         ),
         (
+            "a key kept aside by an ordinary import still needs its projects",
+            s.edited(|l| {
+                l[2]["doc"]["scope"] = json!({"projects": [new_id(Table::Projects)], "level": "read", "expiresAt": 1});
+            }),
+        ),
+        (
             "a mention of a member it does not hold",
             s.edited(|l| l[ISSUE]["doc"]["title"] = json!(format!("Ask <@{stranger}> about the venue"))),
         ),
@@ -3065,4 +3071,253 @@ fn rows_dated_after_the_export_move_in_just_after_it_in_their_order() {
         .iter()
         .any(|(id, _, value)| id == &bea && value == &Some(json!(exported + 2.0 * FUTURE_STEP))));
     assert_eq!(stamps(&store), stamps(&again));
+}
+
+fn hosted_sample() -> Sample {
+    let mut s = sample();
+    let actor = new_id(Table::Members);
+    let db = new_id(Table::Databases);
+    s.lines = s.edited(|lines| {
+        lines[0]["hostedMove"] = json!(true);
+        lines[0]["schemaDigest"] = row_schema::snapshot()["hostedDigest"].clone();
+        lines[0]["tables"].as_array_mut().unwrap().extend([json!("databases"), json!("databaseForms")]);
+        lines[2]["keyKind"] = json!("workspace");
+        let key = &mut lines[2]["doc"];
+        key["hint"] = json!("abcd");
+        key["tokenHash"] = json!("a".repeat(64));
+        key["scope"] = json!({"projects": [s.project], "level": "read", "expiresAt": 1});
+        lines.push(row("databases", &db, 1.0, database_doc(&s, "Enquiries")));
+        lines.push(row(
+            "members",
+            &actor,
+            2.0,
+            json!({
+                "workspaceId": s.ws, "name": "Form: Contact", "kind": "agent", "role": "member"
+            }),
+        ));
+        lines.push(row(
+            "databaseForms",
+            &new_id(Table::DatabaseForms),
+            3.0,
+            json!({
+                "workspaceId": s.ws, "databaseId": db, "name": "Contact", "fields": [], "defaults": {},
+                "thankYou": "Thanks", "enabled": true, "actorId": actor, "publishedBy": member_of(&s, ME_MEMBER),
+                "tokenHash": "b".repeat(64)
+            }),
+        ));
+    });
+    s
+}
+
+#[test]
+fn hosted_moves_require_a_fresh_database() {
+    let s = hosted_sample();
+    for table in [
+        Table::Users,
+        Table::Workspaces,
+        Table::Members,
+        Table::ApiKeys,
+        Table::DatabaseForms,
+        Table::Runs,
+        Table::McpTokens,
+        Table::SiteConnections,
+    ] {
+        let t = Temp::new("hosted-used");
+        let store = t.store();
+        store
+            .write(|w| {
+                let sql = format!("insert into {} (id, created, doc) values (?1, 1, ?2)", table.name());
+                w.conn().execute(&sql, params![new_id(table), json!({"tokenHash": "c".repeat(64)}).to_string()])?;
+                Ok(())
+            })
+            .unwrap();
+        let err = import_hosted_move(&store, &t.file(&s.lines), "verify@atlas.test").unwrap_err();
+        assert!(format!("{err:#}").contains("fresh database"), "{table:?}: {err:#}");
+        assert_eq!(ops(&store), 0);
+    }
+}
+
+#[test]
+fn hosted_moves_require_the_exported_key_kind_to_match_its_scope() {
+    let t = Temp::new("hosted-kind");
+    let store = t.store();
+    let s = hosted_sample();
+    for lines in [
+        s.edited(|l| {
+            l[2]["doc"].as_object_mut().unwrap().remove("scope");
+        }),
+        s.edited(|l| {
+            l[2].as_object_mut().unwrap().remove("keyKind");
+        }),
+        s.edited(|l| l[2]["keyKind"] = json!("device")),
+    ] {
+        let err = import_hosted_move(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
+        assert!(format!("{err:#}").contains("key kind"), "{err:#}");
+        assert_eq!(ops(&store), 0);
+    }
+}
+
+#[test]
+fn hosted_moves_keep_withheld_keys_aside_and_forms_unpublished() {
+    let t = Temp::new("hosted-withheld");
+    let store = t.store();
+    let s = hosted_sample();
+    let mut lines = s.edited(|l| {
+        l[2]["withheld"] = json!(true);
+        let form = l.last_mut().unwrap()["doc"].as_object_mut().unwrap();
+        form.remove("publishedBy");
+        form.remove("tokenHash");
+        form.insert("enabled".into(), json!(false));
+    });
+    assert!(import_hosted_move(&store, &t.file(&lines), "verify@atlas.test").is_err());
+    let key = lines[2]["doc"].as_object_mut().unwrap();
+    key.remove("hint");
+    key.remove("tokenHash");
+    let report = import_hosted_move(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["apiKeys"], count(1, 0, 1));
+    assert_eq!(report.form_links, 0);
+    assert_eq!(sql_count(&store, "select count(*) from apiKeys"), 0);
+    assert_eq!(sql_count(&store, "select count(*) from databaseFormPublications"), 0);
+}
+
+#[test]
+fn hosted_moves_refuse_a_form_actor_with_another_owner() {
+    let t = Temp::new("hosted-actor");
+    let store = t.store();
+    let s = hosted_sample();
+    let owner = member_of(&s, ME_MEMBER);
+    for extra in [
+        json!({"agent":{"runtime":"local", "createdBy":owner, "keyId":s.key}}),
+        json!({"agent":{"runtime":"local", "createdBy":owner}}),
+        json!({"userId":new_id(Table::Users)}),
+        json!({"role":"owner"}),
+        json!({"mergedInto":owner}),
+    ] {
+        let lines = s.edited(|l| {
+            let actor = l.iter_mut().find(|r| r["doc"]["name"] == "Form: Contact").unwrap();
+            actor["doc"].as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        });
+        let err = import_hosted_move(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
+        assert!(format!("{err:#}").contains("dedicated form actor"), "{err:#}");
+        assert_eq!(sql_count(&store, "select count(*) from databaseFormPublications"), 0);
+    }
+}
+
+#[test]
+fn hosted_credentials_require_both_the_operator_and_the_marked_file() {
+    let t = Temp::new("hosted-opt-in");
+    let store = t.store();
+    let email = "verify@atlas.test";
+    let s = hosted_sample();
+    let err = import(&store, &t.file(&s.lines), email).unwrap_err();
+    assert!(format!("{err:#}").contains("requires krnl-import --hosted-move"));
+    let err = import_hosted_move(&store, &t.file(&sample().lines), email).unwrap_err();
+    assert!(format!("{err:#}").contains("requires a hosted move export"));
+
+    // A forged desktop header cannot admit either credential, even without a digest or removed list.
+    let mut plain = s.edited(|lines| {
+        lines[0].as_object_mut().unwrap().remove("hostedMove");
+        lines[0].as_object_mut().unwrap().remove("schemaDigest");
+    });
+    for table in ["apiKeys", "databaseForms"] {
+        let err = import(&store, &t.file(&plain), email).unwrap_err();
+        assert!(format!("{err:#}").contains("which an export never carries"));
+        let doc = plain.iter_mut().find(|l| l["table"] == table).unwrap()["doc"].as_object_mut().unwrap();
+        doc.remove("tokenHash");
+        doc.remove("hint");
+    }
+    let report = import(&store, &t.file(&plain), email).unwrap();
+    assert_eq!(report.tables["apiKeys"], count(1, 0, 1));
+    assert_eq!(report.tables["databaseForms"], count(1, 1, 0));
+    assert_eq!(sql_count(&store, "select count(*) from databaseFormPublications"), 0);
+}
+
+#[test]
+fn hosted_moves_preserve_expiry_keep_links_private_and_leave_open_runs_aside() {
+    let t = Temp::new("hosted-links");
+    let store = t.store();
+    let s = hosted_sample();
+    let report = import_hosted_move(&store, &t.file(&s.lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["apiKeys"], count(1, 1, 0));
+    assert_eq!(report.tables["runs"], count(2, 1, 1));
+    assert_eq!(report.form_links, 1);
+    let key = store.read(|r| r.get(Table::ApiKeys, &s.key)).unwrap().unwrap();
+    assert_eq!(key["scope"]["expiresAt"], 1);
+    assert_eq!(key["hint"], "abcd");
+    assert_eq!(
+        sql_count(
+            &store,
+            "select count(*) from databaseFormPublications where token is null and formId = publicationId"
+        ),
+        1
+    );
+    assert_eq!(sql_count(&store, "select count(*) from databaseForms where doc ->> '$.tokenHash' is not null"), 0);
+    assert_eq!(sql_count(&store, "select count(*) from ops where tbl = 10131 and field = 'tokenHash'"), 0);
+}
+
+#[test]
+fn hosted_moves_drop_deleted_projects_but_keep_the_key_scoped() {
+    let t = Temp::new("hosted-scope");
+    let store = t.store();
+    let s = hosted_sample();
+    let gone = new_id(Table::Projects);
+    let empty = new_id(Table::ApiKeys);
+    let lines = s.edited(|lines| {
+        // The first key precedes its live project in the file.
+        lines[2]["doc"]["scope"]["projects"] = json!([gone, s.project]);
+        let mut key = lines[2].clone();
+        key["id"] = json!(empty);
+        key["doc"]["tokenHash"] = json!("c".repeat(64));
+        key["doc"]["scope"]["projects"] = json!([gone]);
+        lines.push(key);
+    });
+    let report = import_hosted_move(&store, &t.file(&lines), "verify@atlas.test").unwrap();
+    assert_eq!(report.tables["apiKeys"], count(2, 2, 0));
+    let scope = |id| store.read(|r| Ok(r.get(Table::ApiKeys, id)?.unwrap()["scope"].clone())).unwrap();
+    assert_eq!(scope(&s.key), json!({"projects": [s.project], "level": "read", "expiresAt": 1}));
+    assert_eq!(scope(&empty), json!({"projects": [], "level": "read", "expiresAt": 1}));
+}
+
+#[test]
+fn hosted_moves_refuse_repeated_hashes_and_bad_credentials_atomically() {
+    let t = Temp::new("hosted-refuse");
+    let store = t.store();
+    let s = hosted_sample();
+    let refuse = |lines: Vec<Value>, why: &str| {
+        let err = import_hosted_move(&store, &t.file(&lines), "verify@atlas.test").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains(why));
+        assert!(!message.contains(&"a".repeat(64)));
+        assert_eq!(sql_count(&store, "select count(*) from apiKeys"), 0);
+        assert_eq!(sql_count(&store, "select count(*) from databaseFormPublications"), 0);
+    };
+    for table in ["apiKeys", "databaseForms"] {
+        refuse(
+            s.edited(|l| {
+                let mut copy = l.iter().find(|r| r["table"] == table).unwrap().clone();
+                copy["id"] = json!(other_id(table));
+                l.push(copy);
+            }),
+            "duplicate token hash",
+        );
+    }
+    refuse(s.edited(|l| l[2]["doc"]["hint"] = json!(42)), "doc.hint");
+    refuse(s.edited(|l| l[2]["doc"]["tokenHash"] = json!("bad")), "invalid token hash");
+    refuse(s.edited(|l| l[2]["doc"]["createdBy"] = json!(new_id(Table::Members))), "not in the export");
+    refuse(
+        s.edited(|l| {
+            let id = new_id(Table::Projects);
+            l[2]["doc"]["scope"]["projects"] = json!([id]);
+            l[0]["tables"].as_array_mut().unwrap().push(json!("futureTable"));
+            l.push(row("futureTable", &id, 1.0, json!({"workspaceId": s.ws})));
+        }),
+        "a row of futureTable",
+    );
+    refuse(s.edited(|l| l.last_mut().unwrap()["doc"]["tokenHash"] = json!("a".repeat(64))), "duplicate token hash");
+    refuse(s.edited(|l| l[ENDED_RUN]["doc"]["tokenHash"] = json!("a".repeat(64))), "never carries");
+    refuse(s.edited(|l| l.last_mut().unwrap()["doc"]["token"] = json!("a".repeat(64))), "never carries");
+    refuse(s.edited(|l| l.last_mut().unwrap()["doc"]["actorId"] = member_of(&s, ME_MEMBER).into()), "not an agent");
+    let other = sample();
+    arrived_by_sync(&store, Table::Projects, &other.project, other.lines[PROJECT]["doc"].clone());
+    refuse(s.edited(|l| l[2]["doc"]["scope"]["projects"] = json!([s.project, other.project])), "fresh database");
 }

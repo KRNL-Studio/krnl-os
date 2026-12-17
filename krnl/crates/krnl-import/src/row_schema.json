@@ -13,8 +13,8 @@
     "hub/server/engine/validate.ts": "c06fbd3105af7076d48051509879bb889df26d7a91b9b5360974d0cbb7c6405b",
     "hub/shared/databases.ts": "cf7046bed3909c73435f2af9f87419fe402d675804ef917afceded4992a9c2f2",
     "hub/shared/issueView.ts": "40fd7b06cf46fa70aba077761651deea3e2cc3d9ac74292b2b6f0503219f8d4d",
-    "krnl/tools/export/export.mts": "b099359208b60ff7531cebcee9de3e5bf0dbbd8c337060fceabc0a6b22b21e85",
-    "krnl/tools/export/schema-digest.mts": "750da584e6b196fc1a3e56867c64e25e22c674fbd8658e087340bacc4903b434"
+    "krnl/tools/export/export.mts": "33bfd31c35d798264650d2f005e602dc7a61a6d3d4415f04da3978238ecc730c",
+    "krnl/tools/export/schema-digest.mts": "bce5bf3fb7428cea668d70759783f2fb59906396196c81a37d47680ca476c211"
   },
   "dependencySources": {
     "convex/src/values/value.ts": "f483f659860f24d37c279d3a0314675be0a7a8b3f9f3ed73e16413704ab867e9",
@@ -23,6 +23,7 @@
     "@convex-dev/rate-limiter/dist/component/schema.js": "2e1515ae082e38441bddeeb7fb2222dbf949214509542f5ab52fa13adfd0f85b"
   },
   "digest": "e695cf9ae9c4bc2745fca9c3d7a1f5541cd0a5cdccb3f9a4b4307b0c4137c80c",
+  "hostedDigest": "4ba2e724975551b13e215ad40ea10957cee9c2074144d8e1b15bb83cb49f924c",
   "numbers": {
     "_scheduled_functions": 20002,
     "_storage": 540,

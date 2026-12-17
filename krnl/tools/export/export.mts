@@ -4,7 +4,7 @@
  * REPEATABLE READ transaction, so every table is from the same moment and the database refuses any write.
  *
  *   cd hub && KRNL_EXPORT_DATABASE_URL=postgres://... \
- *     node --import tsx ../krnl/tools/export/export.mts --workspace ID --out FILE [--schema atlas] [--remote] [--inbox]
+ *     node --import tsx ../krnl/tools/export/export.mts --workspace ID --out FILE [--schema atlas] [--remote] [--inbox | --hosted-move]
  *
  * The URL comes from the environment, never the command line, so its password is not in the process list.
  * A database that is not on this machine needs --remote, so it is never read by accident.
@@ -36,7 +36,7 @@ import type { Sql, TransactionSql } from 'postgres';
 import { cascade, engineTables, type ExportRule, type Link } from '../../../hub/convex/lib/purge';
 import { createBlobs, r2ConfigFromEnv, storedFileOf } from '../../../hub/server/blobs';
 import { allTables } from '../../../hub/server/engine/registry';
-import { carriedType, schemaDigest } from './schema-digest.mts';
+import { carriedType, omissions, schemaDigest } from './schema-digest.mts';
 
 const postgres = createRequire(new URL('../../../hub/package.json', import.meta.url))('postgres') as typeof import('postgres');
 
@@ -88,24 +88,27 @@ const fail = (message: string): never => {
   throw new Error(message);
 };
 
-type Args = { workspace: string; out: string; schema: string; remote: boolean };
+type Args = { workspace: string; out: string; schema: string; remote: boolean; hostedMove?: boolean };
 
 function parseArgs(argv: string[]): Args & { inbox: boolean } {
   const value = (flag: string) => {
     const i = argv.indexOf(flag);
     return i >= 0 ? argv[i + 1] : undefined;
   };
-  const known = new Set(['--workspace', '--out', '--schema', '--remote', '--inbox']);
+  const known = new Set(['--workspace', '--out', '--schema', '--remote', '--inbox', '--hosted-move']);
+  let hostedMove = false;
   for (let i = 0; i < argv.length; i++) {
     if (!known.has(argv[i])) fail(`unknown argument ${argv[i]}`);
-    if (argv[i] !== '--remote' && argv[i] !== '--inbox') i++;
+    if (argv[i] === '--hosted-move') hostedMove = true;
+    else if (argv[i] !== '--remote' && argv[i] !== '--inbox') i++;
   }
   const workspace = value('--workspace') ?? fail('--workspace ID is needed');
   const out = value('--out') ?? fail('--out FILE is needed');
   const schema = value('--schema') ?? 'atlas';
   if (!/^[a-z_][a-z0-9_]*$/.test(schema)) fail(`${schema} is not a schema name`);
   if (!/^[a-z0-9]{10,64}$/.test(workspace)) fail(`${workspace} is not a workspace id`);
-  return { workspace, out, schema, remote: argv.includes('--remote'), inbox: argv.includes('--inbox') };
+  if (hostedMove && argv.includes('--inbox')) fail('--hosted-move is for a workspace export only');
+  return { workspace, out, schema, hostedMove, remote: argv.includes('--remote'), inbox: argv.includes('--inbox') };
 }
 
 /** A database on this machine, or one the operator named as remote on purpose. */
@@ -127,8 +130,7 @@ async function output(path: string) {
   if (existsSync(path)) fail(`${path} already exists`);
   const partial = `${path}.partial`;
   // Created new and private: it holds a workspace's content and its members' emails.
-  closeSync(openSync(partial, 'wx', 0o600));
-  const file = createWriteStream(partial, { flags: 'r+' });
+  const file = createWriteStream(partial, { fd: openSync(partial, 'wx', 0o600) });
   const gz = createGzip();
   gz.pipe(file);
   return {
@@ -217,6 +219,30 @@ async function walk(tx: Tx, D: string, workspace: string) {
 
 const ordered = (rows: Map<string, Found>) => [...rows].sort(([a, x], [b, y]) => x.ct - y.ct || (a < b ? -1 : a > b ? 1 : 0)).map(([id]) => id);
 
+/** Pairings stay behind. Only move a paired device if the core can infer the same restriction
+ *  from its first ten remaining agents (agent_api/caller.rs, assert_may_name). */
+async function keysNeedingPairing(tx: Tx, D: string, workspace: string) {
+  const paired = await tx.unsafe(`select doc->>'keyId' as key, doc->>'device' as device from ${D}
+    where tbl = 'pairings' and doc->>'workspaceId' = $1 and doc ? 'keyId' and doc ? 'device'`, [workspace]);
+  const withheld = new Set<string>();
+  if (!paired.length) return withheld;
+  const names = new Map<string, string[]>();
+  const agents = await tx.unsafe(`select doc->'agent'->>'keyId' as key, doc->>'name' as name from ${D}
+    where tbl = 'members' and doc->>'workspaceId' = $1 and doc->'agent' ? 'keyId'
+    and doc->>'removed' is distinct from 'true' order by creation_time, id collate "C"`, [workspace]);
+  for (const { key, name } of agents) {
+    const known = names.get(key) ?? [];
+    if (known.length < 10) known.push(name);
+    names.set(key, known);
+  }
+  const deviceAgent = /^(?:claude-code|claude|codex|cursor|gemini|opencode|agent|feed)@([a-z0-9_-]{1,60})$/i;
+  for (const { key, device } of paired) {
+    const inferred = names.get(key)?.find((n) => deviceAgent.test(n))?.split('@')[1];
+    if (inferred?.toLowerCase() !== device.toLowerCase()) withheld.add(key);
+  }
+  return withheld;
+}
+
 /** Full rows by id, in the order given. */
 async function* rowsById(tx: Tx, D: string, table: string, ids: string[]) {
   for (const part of chunks(ids, 500)) {
@@ -230,7 +256,7 @@ async function* rowsById(tx: Tx, D: string, table: string, ids: string[]) {
 const CARRIED = [...TABLES, 'users', ...EDITOR_TABLES, '_storage'];
 /** The validators the rows were made under, each less the fields left out of it (schema-digest.mts). The desktop
  *  app compares it with its own (krnl-import's row_schema.json) before it reads a row. */
-export const SCHEMA_DIGEST = schemaDigest(
+const digestFor = (hostedMove: boolean) => schemaDigest(
   Object.fromEntries(
     CARRIED.map((table) => {
       const { documentType } = allTables().find((t) => t.key === table) ?? fail(`${table} is not in the engine's registry`);
@@ -240,13 +266,18 @@ export const SCHEMA_DIGEST = schemaDigest(
           : inPlan.has(table)
             ? (rule(table) as Open).never
             : [];
-      return [table, carriedType(documentType, omitted)];
+      return [table, carriedType(documentType, omissions(table, omitted, hostedMove))];
     }),
   ),
+  hostedMove,
 );
+
+export const SCHEMA_DIGEST = digestFor(false);
 
 export async function exportWorkspace(sql: Sql<Record<string, never>>, args: Args) {
   const D = `${args.schema}.documents`;
+  const hostedMove = args.hostedMove === true;
+  const removedFields = (table: string) => omissions(table, (rule(table) as Open).never, hostedMove);
   const out = await output(args.out);
   try {
     await sql.begin('isolation level repeatable read, read only', async (tx) => {
@@ -257,8 +288,17 @@ export async function exportWorkspace(sql: Sql<Record<string, never>>, args: Arg
       // People: the persons behind the workspace's members.
       const userIds = [...new Set([...found.get('members')!.values()].map((m) => m.keys.userId).filter((v): v is string => typeof v === 'string'))];
       const people = new Map<string, Found>();
+      const deleting = new Set<string>();
       for (const part of chunks(userIds))
-        for (const r of await tx.unsafe(`select id, creation_time from ${D} where tbl = 'users' and id = any($1::text[])`, [part])) people.set(r.id, { ct: Number(r.creation_time), keys: {} });
+        for (const r of await tx.unsafe(`select id, creation_time, doc ? 'deletion' as deleting from ${D} where tbl = 'users' and id = any($1::text[])`, [part])) {
+          people.set(r.id, { ct: Number(r.creation_time), keys: {} });
+          if (hostedMove && r.deleting) deleting.add(r.id);
+        }
+      const pending = (member: unknown) => {
+        const user = typeof member === 'string' && found.get('members')!.get(member)?.keys.userId;
+        return typeof user === 'string' && deleting.has(user);
+      };
+      const needsPairing = hostedMove ? await keysNeedingPairing(tx, D, args.workspace) : new Set<string>();
 
       // The editor's copy of each page.
       const pageIds = [...found.get('docs')!.keys()];
@@ -284,14 +324,15 @@ export async function exportWorkspace(sql: Sql<Record<string, never>>, args: Arg
         return r.in.includes('workspace') ? [] : [{ table, why: "in each person's own export, not a workspace's" }];
       });
       const removed = TABLES.flatMap((table) => {
-        const never = (rule(table) as Open).never;
+        const never = removedFields(table);
         return never.length ? [{ table, fields: [...never] }] : [];
       });
       await out.write({
         kind: 'header',
         format: FORMAT,
         version: VERSION,
-        schemaDigest: SCHEMA_DIGEST,
+        ...(hostedMove && { hostedMove: true }),
+        schemaDigest: hostedMove ? digestFor(true) : SCHEMA_DIGEST,
         exportedAt: new Date().toISOString(),
         schema: args.schema,
         workspace: { id: args.workspace, name: workspace?.name ?? null },
@@ -305,13 +346,31 @@ export async function exportWorkspace(sql: Sql<Record<string, never>>, args: Arg
       const emit = async (table: string, rows: Map<string, Found>, shape: (doc: Record<string, unknown>) => Record<string, unknown>) => {
         counts[table] = 0;
         for await (const r of rowsById(tx, D, table, ordered(rows))) {
-          await out.write({ kind: 'row', table, id: r.id, creationTime: Number(r.creation_time), doc: shape(r.doc) });
+          const doc = shape(r.doc);
+          const row = { kind: 'row', table, id: r.id, creationTime: Number(r.creation_time), doc };
+          if (hostedMove && table === 'apiKeys') {
+            // keys.ts sets scope only on workspace keys. Labels and creators overlap.
+            const keyKind = 'scope' in doc ? 'workspace' : 'device';
+            const withheld = pending(doc.createdBy) || (keyKind === 'device' && !doc.invited && needsPairing.has(r.id));
+            if (withheld) {
+              delete doc.tokenHash;
+              delete doc.hint;
+            }
+            await out.write({ ...row, keyKind, withheld });
+          } else {
+            if (hostedMove && table === 'databaseForms' && pending(doc.publishedBy)) {
+              delete doc.tokenHash;
+              delete doc.publishedBy;
+              doc.enabled = false;
+            }
+            await out.write(row);
+          }
           counts[table]++;
         }
         log(`${table}: ${counts[table]}`);
       };
       for (const table of TABLES) {
-        const never = (rule(table) as Open).never;
+        const never = removedFields(table);
         await emit(table, found.get(table)!, (doc) => {
           const out = { ...doc };
           for (const f of never) delete out[f];

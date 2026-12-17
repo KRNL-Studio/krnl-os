@@ -24,13 +24,12 @@ them and does not repeat them.
 
 ## 0. The decisions first
 
-The owner decides these before anything else. Nothing on this page guesses them. Where a step
-depends on one, it says so.
+The owner has decided D2. Settle the remaining decisions before the move.
 
 | | Decision | What waits on it |
 |---|---|---|
 | D1 | Who else is on os.krnl.studio. A hosted core serves one WorkOS organisation (`KRNL_WORKOS_ORG_ID`) or one person (`KRNL_WORKOS_SUBJECT`) | Which workspaces move (this page moves one, `KRNL_CUTOVER_WORKSPACE`; for each other workspace that moves to its own core, run steps 2.2 to 2.5 again with a work folder and a Fly app (1.3) of its own), the WorkOS setting, whether deleting an account deletes its WorkOS login (1.4: never with more than one core on one WorkOS environment), and the notice to people whose workspace does not move |
-| D2 | Carry device keys and form links across (work package 7), or make everyone reconnect | [What each person has to redo](#what-each-person-has-to-redo). If D2 says carry, work package 7 must be built and merged first: today's export and import drop them |
+| D2 | Decided. Carry paired computers, workspace API keys and published form links | Work package 7 is built. Step 2.2 carries them and checks the counts |
 | D3 | Sign-in page: WorkOS AuthKit's hosted page, or port KRNL OS's own email code page | Nothing here, if AuthKit. If port, work package 13 comes first |
 | D4 | Companion apps (what changed?, what's true?): keep their links, or let them lapse | The `WHAT_CHANGED_*` and `WHATS_TRUE_*` secrets in step 1.3. Their sealed links do not move (the export removes them), so each project links again either way. With `WHAT_CHANGED_ENCRYPTION_KEY` set, the core seals and opens what changed? links with the legacy app's own key, so a project links again with a product token pasted from what changed? (Enable releases is not ported); without it, linking is refused as "not configured" |
 | D5 | Personal session history and saved list filters: accept the loss, or build a move for them | Nothing here, if accepted |
@@ -40,23 +39,25 @@ depends on one, it says so.
 
 Everyone signs in again once after the move, at the WorkOS sign-in page (the session cookie is a
 new one). WorkOS gives each person their old account by their verified email, so every member must
-be in the WorkOS organisation first (step 1.4). Beyond that, it depends on D2:
+be in the WorkOS organisation first (step 1.4).
 
-| What | D2: reconnect (no work package 7) | D2: carry (work package 7 built) |
-|---|---|---|
-| The Terms of Service | Agree again, one click on "Before you go on" at first sign-in: the export carries each person's name, email and avatar only, not when they agreed (`PEOPLE_FIELDS` in `krnl/tools/export/export.mts`). The legacy database keeps the record until it is deleted | The same, unless the export is changed to carry `terms` (not built) |
-| A paired computer (the runner, the local MCP server, the history import) | Pair it again: Settings, Connect a device, then run the setup command shown on that computer. The old key is refused | Nothing. It keeps its key, and downloads the kit the core signs |
-| An agent given a workspace API key | A workspace admin makes a new key in Settings and gives it to the agent | Nothing |
-| A published form | Its owner publishes it again and replaces the old link wherever it was shared. The old link answers "not found" | Nothing |
-| A remote MCP connection (Claude, ChatGPT, Claude Code over HTTP) | Remove the connector and add `https://os.krnl.studio/api/mcp` again, then approve it | The same: connections are not carried in either case |
-| A room code | An admin makes a new code and shares it | The same: room codes are not carried |
-| A browser allowed to pin comments on a project's site | Allow it again from the site | The same |
-| A run or work queue job open at the freeze | Start it again (it moves in kept aside, never run, so nothing runs twice) | The same |
-| A project linked to what changed? or what's true? | Link it again (D4) | The same |
-| Saved filters on a list, and personal session history | Gone (D5), unless D5 says build their move | The same |
+| What | What to do |
+|---|---|
+| The Terms of Service | Agree again on "Before you go on" at first sign-in. The export carries each person's name, email and avatar only. The legacy database keeps the record of agreement until it is deleted |
+| A paired computer (the runner, the local MCP server, the history import) | Pair again if no agent has checked in yet or the agents no longer identify the paired device. Otherwise it keeps its key and downloads the kit the core signs |
+| An agent given a workspace API key | Nothing. Its project limits and expiry stay the same. Revoked and expired keys still fail |
+| A published form | Keep using the shared link. The editor shows whether the link is on or off, with no URL to copy. Keep a copy before the move if you need one. "Regenerate link" gives you a new URL and stops the old one working immediately |
+| A remote MCP connection (Claude, ChatGPT, Claude Code over HTTP) | Remove the connector and add `https://os.krnl.studio/api/mcp` again, then approve it |
+| A room code | An admin makes a new code and shares it |
+| A browser allowed to pin comments on a project's site | Allow it again from the site |
+| A run or work queue job open at the freeze | Start it again. Open work stays aside so nothing runs twice |
+| A project linked to what changed? or what's true? | Link it again (D4) |
+| Saved filters on a list and personal session history | These do not move (D5) |
 
-Write the message to members from this table once D2 is decided, and send it before the freeze
-(step 2.1).
+If someone has asked to delete their account, their device keys, workspace keys and public form
+links stay off. The forms remain as drafts.
+
+Write the message to members from this table and send it before the freeze (step 2.1).
 
 ## 1. Before the evening
 
@@ -229,9 +230,10 @@ never values.
 
 ### 1.7 Tell people
 
-A day ahead: the time of the move, that KRNL OS will be read only for about an hour, and what each
-person has to redo afterwards (from [the table above](#what-each-person-has-to-redo)). Ask anyone
-with an agent run going to let it finish before the time.
+A day ahead, tell people when the move starts and that KRNL OS will be read only for about an
+hour. Explain [what each person has to redo](#what-each-person-has-to-redo). Ask form owners to
+save a copy of any link they will want to share again. Ask anyone with an agent run going to
+let it finish before the move.
 
 ## 2. The evening
 
@@ -282,6 +284,21 @@ krnl/tools/cutover/cutover.sh import
 krnl/tools/cutover/cutover.sh verify
 ```
 
+The script passes `--hosted-move` to both the workspace exporter and `krnl-import`. Use only the
+file you just made on the trusted machine. It is marked `hostedMove: true` and private to its
+owner (0600). It holds key hashes, four-character hints and form link hashes. The plain keys,
+form tokens and run credentials stay behind. The importer refuses a marked file without the flag
+and an ordinary file with it. A desktop move cannot opt in. The inbox step is unchanged.
+
+Use a fresh database for each hosted move. The exporter records each key's kind from the
+original scope. Device and workspace keys can have the same label and creator. The importer
+refuses a missing kind or a scope that disagrees with it.
+
+The exporter checks for pending account deletion without copying the deletion record. It
+withholds those members' keys and removes the links from forms they published. Pairing codes
+also stay behind. If the core cannot infer the paired device name from the first ten remaining
+agents on a key, the key stays aside and the device must pair again.
+
 What each checks, and what to do if it fails:
 
 - **export** reads the workspace and its members' inbox in one read-only transaction, then checks
@@ -292,10 +309,11 @@ What each checks, and what to do if it fails:
   refuses the whole file if anything in it does not check out, and says what (`import.txt`). A
   refusal means roll back: the move needs a fix.
 - **verify** compares the counts (every row the export read is moved in or kept aside; every
-  notice is imported, already there, or skipped for a recipient who is not a member), then serves
-  a copy of the database on this machine and reads the workspace, its members, every project, and a
-  sample of issues, messages and pages back against the export (`counts.txt`, `spot.txt`). Any
-  difference fails it. Do not go on: roll back.
+  notice is imported, already there, or skipped for a recipient who is not a member). Check that
+  the exported and carried counts match for eligible keys, forms and form links, including disabled links.
+  Drafts have no link. The check then serves a copy of the database on this machine. It reads the
+  workspace, its members, every project and a sample of issues, messages and pages back against
+  the export (`counts.txt`, `spot.txt`). Any difference fails it. Stop and roll back.
 
 Each step keeps its output in `$KRNL_CUTOVER_DIR` and refuses to run again over it. To do one
 again, add `--again`: its earlier result, and whatever the later steps made from it, are set aside
@@ -396,11 +414,12 @@ Then check as a person would:
 1. Sign in as the owner. The WorkOS page, then "Before you go on" (agree to the Terms again), then the
    workspace, with its projects, pages and chat.
 2. Sign in as one other member, in a private window. They see the workspace.
-3. Connect a device on one computer (Settings, Connect a device). It pairs and checks in.
+3. Check that a computer paired before the move checks in with its existing key. Have an agent
+   read a project with its existing workspace API key.
 4. Add the MCP connector in Claude (`https://os.krnl.studio/api/mcp`). It connects and lists issues.
 5. In the GitHub App's settings (Advanced, Recent deliveries), deliver again the ones that failed
    during the freeze. They succeed.
-6. Open a published form (under D2 carry) or publish one again (under D2 reconnect) and submit it.
+6. Open a form link shared before the move. Submit it and check the response appears in the database.
 7. Within the hour, `fly logs -a "$APP"` shows a `[backup] BackupInfo` line.
 
 If sign-in fails for everyone, check the WorkOS redirect URI (1.4). If it fails for one person,
@@ -462,10 +481,9 @@ there is no tool for that direction. Decide quickly, and note the time.
    `dig` gives Vercel's addresses again.
 4. Keep the core's database: its hourly backups in R2 hold what was written after the move. Do not
    delete the app or the volume.
-5. Tell people: KRNL OS is back on the old server; anything written between the move and now is not
-   there and has to be done again; and anything they redid after the move (a device paired again,
-   a new form link, a new API key, a new MCP connection) has to be redone once more, as the old
-   server has the old ones.
+5. Tell people that KRNL OS is back on the old server. Repeat any changes made since the move,
+   including new pairings, key revocations, link changes and MCP connections. The old server
+   still has the keys and form links it had at the freeze.
 
 ## Trying again
 
@@ -515,8 +533,9 @@ one machine:
 2. `cutover.sh` export, import, verify and rebind (to a token sign-in standing in for WorkOS), and
    backup when `KRNL_BLOB_BACKEND=s3` and `KRNL_S3_*` name an object store such as a local MinIO.
 3. The moved database served as production serves it, with the kit signed as the image signs it
-   (`kit-sign.mjs`, with a key made for the run): `cutover.sh smoke`, then the workspace opened in a
-   browser signed in as its owner (`rehearse-core.mjs`).
+   (`kit-sign.mjs`, with a key made for the run). After `cutover.sh smoke`, the original device and
+   workspace keys check in, a revoked key fails and a submission through the original form link
+   turns up in the database. A browser opens the workspace as its owner (`rehearse-core.mjs`).
 4. The rollback: the core fenced and refusing a write, the legacy app unfrozen, and a write that
    goes through again.
 

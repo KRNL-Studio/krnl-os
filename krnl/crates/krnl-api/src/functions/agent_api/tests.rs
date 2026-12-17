@@ -280,6 +280,104 @@ fn an_agent_key_creates_its_member_and_revocation_stops_later_calls() {
 }
 
 #[test]
+fn a_hosted_move_keeps_the_device_working_but_offers_no_queued_run_or_deleted_project() {
+    use std::io::Write as _;
+
+    use crate::access::{perms_for, visible_project_ids, Projects};
+    use krnl_core::new_id;
+
+    let w = World::new("hosted-move");
+    let ws = new_id(Table::Workspaces);
+    let user = new_id(Table::Users);
+    let owner = new_id(Table::Members);
+    let runner = new_id(Table::Members);
+    let reader = new_id(Table::Members);
+    let device = new_id(Table::ApiKeys);
+    let scoped = new_id(Table::ApiKeys);
+    let run = new_id(Table::Runs);
+    let project = new_id(Table::Projects);
+    let gone = new_id(Table::Projects);
+    let expires = 4_102_444_800_000_u64;
+    let agent = |name: &str, key: &str| {
+        json!({
+            "workspaceId": ws, "name": name, "kind": "agent", "role": "member",
+            "agent": {"runtime": "local", "createdBy": owner, "keyId": key}
+        })
+    };
+    let key = |label: &str| {
+        let raw = w.raw_key(label);
+        json!({"workspaceId": ws, "label": label, "createdBy": owner, "revoked": false,
+            "tokenHash": sha256(&raw), "hint": &raw[raw.len()-4..], "perms": Perms::ALL_EDIT})
+    };
+    let mut workspace_key = key("Reader");
+    workspace_key["scope"] = json!({"projects": [gone], "level": "read", "expiresAt": expires});
+    let schema: Value = serde_json::from_str(include_str!("../../../../krnl-import/src/row_schema.json")).unwrap();
+    let path = w._dir.as_ref().unwrap().path().join("move.jsonl.gz");
+    let mut gz = flate2::write::GzEncoder::new(std::fs::File::create(&path).unwrap(), flate2::Compression::fast());
+    let header = json!({"kind": "header", "format": "krnl-os-workspace", "version": 1, "hostedMove": true,
+        "schemaDigest": schema["hostedDigest"], "exportedAt": "2026-11-06T01:07:28.299Z",
+        "workspace": {"id": ws, "name": "Studio"}, "tables": ["workspaces","users","members","apiKeys","projects","runs"]});
+    writeln!(gz, "{header}").unwrap();
+    for (table, id, doc) in [
+        ("workspaces", &ws, json!({"name": "Studio", "color": "blue", "createdBy": user})),
+        ("users", &user, json!({"name": "Owner", "email": "owner@example.test"})),
+        (
+            "members",
+            &owner,
+            json!({"workspaceId": ws, "name": "Owner", "userId": user, "kind": "human", "role": "owner"}),
+        ),
+        ("members", &runner, agent("runner@desk", &device)),
+        ("members", &reader, agent("Reader", &scoped)),
+        ("apiKeys", &device, key("Desk")),
+        ("apiKeys", &scoped, workspace_key),
+        (
+            "projects",
+            &project,
+            json!({"workspaceId": ws, "name": "Live", "key": "LIV", "nextIssueNumber": 1,
+            "color": "blue", "status": "active", "order": 0}),
+        ),
+        (
+            "runs",
+            &run,
+            json!({"workspaceId": ws, "agentId": runner, "deviceKeyId": device, "requestedBy": owner,
+            "starterId": owner, "status": "queued", "prompt": "Review", "expiresAt": expires}),
+        ),
+    ] {
+        let mut row = json!({"kind": "row", "table": table, "id": id, "creationTime": 1, "doc": doc});
+        if table == "apiKeys" {
+            row["keyKind"] = json!(if id == &scoped { "workspace" } else { "device" });
+        }
+        writeln!(gz, "{row}").unwrap();
+    }
+    let footer = json!({"kind": "footer", "files": 0, "bytes": 0,
+        "rows": {"workspaces": 1, "users": 1, "members": 3, "apiKeys": 2, "projects": 1, "runs": 1}});
+    writeln!(gz, "{footer}").unwrap();
+    gz.finish().unwrap();
+    let report = krnl_import::import_hosted_move(&w.app.store, &path, "owner@example.test").unwrap();
+    assert_eq!(report.tables["runs"].kept, 1);
+    w.app
+        .store
+        .read(|r| {
+            assert!(r.get(Table::Runs, &run)?.is_none());
+            let held: String = r.conn().query_row(
+                "select doc ->> '$.deviceKeyId' from importedRows where tbl = 'runs' and id = ?1",
+                [&run],
+                |row| row.get(0),
+            )?;
+            assert_eq!(held, device);
+            let ctx = Ctx::new(&w.app, &w.app.identity);
+            let me = read_agent_member(&ctx, r, &sha256(&w.raw_key("Reader")), "Reader")?;
+            assert_eq!(perms_for(&ctx, r, &me, None)?, Perms::NONE);
+            assert_eq!(perms_for(&ctx, r, &me, Some(&project))?, Perms::NONE);
+            assert_eq!(visible_project_ids(&ctx, r, &me)?, Projects::Only(vec![]));
+            Ok(())
+        })
+        .unwrap();
+    let args = json!({"device": "desk", "agents": ["runner@desk"], "sealed": true, "levels": true});
+    assert_eq!(w.ok(&sha256(&w.raw_key("Desk")), "runner@desk", "runner_poll", args)["runs"], json!([]));
+}
+
+#[test]
 fn a_refused_first_agent_call_rolls_back_its_member() {
     let w = World::new("first-call-rollback");
     let s = w.studio("Atlas");

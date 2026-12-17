@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { carriedType, schemaDigest } from './schema-digest.mts';
+import { carriedType, omissions as fieldsLeftOut, schemaDigest } from './schema-digest.mts';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const depArg = process.argv.indexOf('--deps');
@@ -96,8 +96,9 @@ for (const p of ['convex/src/values/value.ts', 'convex/src/values/base64.ts',
 // The export header's schemaDigest (export.mts SCHEMA_DIGEST): every table an export carries, which is every
 // selected table but the scheduled jobs, which no export carries.
 const carried = Object.entries(tables).filter(([key]) => key !== '_scheduled_functions');
-const digest = schemaDigest(Object.fromEntries(carried.map(([key, t]) => [key, carriedType(t.documentType, t.omitted)])));
-const snapshot = { versions, sources, dependencySources, digest, numbers, tables };
+const digestFor = (hosted: boolean) => schemaDigest(Object.fromEntries(carried.map(([key, t]) =>
+  [key, carriedType(t.documentType, fieldsLeftOut(key, t.omitted, hosted))])), hosted);
+const snapshot = { versions, sources, dependencySources, digest: digestFor(false), hostedDigest: digestFor(true), numbers, tables };
 const cases = [];
 function control(name, validator, encoded) {
   const d = validator.json;

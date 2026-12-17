@@ -6,6 +6,14 @@
  */
 import { createHash } from 'node:crypto';
 
+/** A hosted move keeps just these extra fields. Run tokens and the form URL stay behind. */
+export function omissions(table: string, never: readonly string[], hostedMove: boolean) {
+  if (!hostedMove) return never;
+  if (table === 'apiKeys') return never.filter((f) => f !== 'tokenHash' && f !== 'hint');
+  if (table === 'databaseForms') return never.filter((f) => f !== 'tokenHash');
+  return never;
+}
+
 /** A table's validator less the fields an export leaves out of its rows; null for a table with none. */
 export function carriedType(documentType: any, omitted: readonly string[]) {
   if (documentType === null) return null;
@@ -25,6 +33,8 @@ const canonical = (v: unknown): string =>
       : JSON.stringify(v);
 
 /** The SHA-256, in hex, of each carried table's `carriedType`, by table name. */
-export function schemaDigest(types: Record<string, unknown>): string {
-  return createHash('sha256').update(canonical(JSON.parse(JSON.stringify(types)))).digest('hex');
+export function schemaDigest(types: Record<string, unknown>, hostedMove = false): string {
+  // Earlier hosted exports did not check deletion or pairing, even in files with only forms.
+  const schema = hostedMove ? { types, hostedMove: 2 } : types;
+  return createHash('sha256').update(canonical(JSON.parse(JSON.stringify(schema)))).digest('hex');
 }

@@ -2,7 +2,7 @@
 /* The checks of the move to the Rust core (docs/cutover.md). cutover.sh runs them; each can be run alone.
 
      node krnl/tools/cutover/check.mjs footer --export FILE
-     node krnl/tools/cutover/check.mjs counts --export FILE --import REPORT [--inbox FILE --inbox-import REPORT]
+     node krnl/tools/cutover/check.mjs counts [--hosted-move] --export FILE --import REPORT [--inbox FILE --inbox-import REPORT]
      node krnl/tools/cutover/check.mjs spot --export FILE --url URL --token-file FILE [--sample N]
      node krnl/tools/cutover/check.mjs kit --json FILE --sig FILE --kit-script FILE [--files DIR]
      node krnl/tools/cutover/check.mjs health --file FILE (--frozen | --not-frozen)
@@ -29,7 +29,14 @@ export class Usage extends Error {}
 
 /** The export file's lines, parsed. A file cut short has no footer, and that is said. */
 export function readExport(file) {
-  const lines = gunzipSync(fs.readFileSync(file)).toString('utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const lines = gunzipSync(fs.readFileSync(file)).toString('utf8').split('\n').filter(Boolean).map((l) => {
+    try {
+      return JSON.parse(l);
+    } catch {
+      // A parser error can quote part of a credential.
+      throw new Error('invalid JSON in the workspace export');
+    }
+  });
   const header = lines[0];
   const footer = lines.at(-1);
   if (header?.kind !== 'header' || header.format !== 'krnl-os-workspace') throw new Error(`${file} is not a workspace export: it does not start with its header`);
@@ -60,7 +67,8 @@ export function parseImportReport(text) {
     if (all) accounted = Number(all[1]);
   }
   if (!workspace || accounted === null) throw new Error('this is not a whole krnl-import report: it has no "moved in workspace" or "every row accounted for" line');
-  return { workspace, tables, accounted };
+  const links = /^form links carried: (\d+)$/m.exec(text);
+  return { workspace, tables, accounted, formLinks: links ? Number(links[1]) : null };
 }
 
 /** What `footer` says, as lines, and the problems that fail it. */
@@ -99,6 +107,27 @@ export function compareCounts(footer, report) {
   }
   for (const table of Object.keys(report.tables)) if (!(table in footer.rows) && report.tables[table].inFile) problems.push(`${table}: in the import report, not in the export's footer`);
   if (report.accounted !== total) problems.push(`the import accounted for ${report.accounted} rows, the export's footer counts ${total}`);
+  return { lines, problems };
+}
+
+/** A form row can be a draft. Check the private publications separately from the form rows. */
+export function compareHosted({ header, lines: all }, report) {
+  const problems = [];
+  if (header.hostedMove !== true) problems.push('expected a hosted move export');
+  const rows = all.filter((l) => l.kind === 'row');
+  const keys = rows.filter((r) => r.table === 'apiKeys' && r.withheld !== true).length;
+  const forms = rows.filter((r) => r.table === 'databaseForms');
+  const links = forms.filter((r) => r.doc.tokenHash !== undefined).length;
+  const lines = [];
+  for (const [name, expected, actual] of [
+    ['keys', keys, report.tables.apiKeys?.inStore ?? 0],
+    ['forms', forms.length, report.tables.databaseForms?.inStore ?? 0],
+    ['form links', links, report.formLinks],
+  ]) {
+    const line = `${name}: ${expected} exported, ${actual ?? 'no count'} carried`;
+    lines.push(line);
+    if (actual !== expected) problems.push(line);
+  }
   return { lines, problems };
 }
 
@@ -261,7 +290,13 @@ export async function main(argv) {
       break;
     case 'counts': {
       const exported = readExport(option(rest, '--export'));
-      out = compareCounts(exported.footer, parseImportReport(fs.readFileSync(option(rest, '--import'), 'utf8')));
+      const report = parseImportReport(fs.readFileSync(option(rest, '--import'), 'utf8'));
+      out = compareCounts(exported.footer, report);
+      if (rest.includes('--hosted-move')) {
+        const hosted = compareHosted(exported, report);
+        out.lines.push(...hosted.lines);
+        out.problems.push(...hosted.problems);
+      }
       const inbox = option(rest, '--inbox', false);
       if (inbox) {
         const archive = JSON.parse(gunzipSync(fs.readFileSync(inbox)).toString('utf8'));
