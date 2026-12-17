@@ -170,12 +170,28 @@ describe('#3 durable webhook spool with its own worker', () => {
 
   it('works the spool on its own, without the scheduler or new traffic', async () => {
     await seedVault(tmp.dir, 'ws_test', { 'webhooks/v': 'whsec_worker_test_01' });
-    const { sidecar } = await openSidecar({ dataDir: tmp.dir, krnl, clock: new ManualClock(T0), connectors, sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 5))) });
+    // The worker asks for its next poll only after it drains the queue.
+    const drained = deferred();
+    const stop = deferred();
+    const { sidecar } = await openSidecar({
+      dataDir: tmp.dir,
+      krnl,
+      clock: new ManualClock(T0),
+      connectors,
+      sleep: () => {
+        drained.resolve();
+        return stop.promise;
+      },
+    });
     sidecar.state.spoolEvent('v', 'e1', spend(10), new Date(T0));
     sidecar.startEventWorker();
-    await expect.poll(() => sidecar.state.eventCounts().processed, { timeout: 4_000 }).toBe(1);
-    expect(sidecar.state.eventCounts()).toMatchObject({ processed: 1, pending: 0 });
-    await sidecar.close();
+    try {
+      await drained.promise;
+      expect(sidecar.state.eventCounts()).toMatchObject({ processed: 1, pending: 0 });
+    } finally {
+      stop.resolve();
+      await sidecar.close();
+    }
   });
 
   it('pages past events it cannot run, backs off, fails visibly, and replays', async () => {
