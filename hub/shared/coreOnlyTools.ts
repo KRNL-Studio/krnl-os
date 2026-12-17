@@ -25,6 +25,7 @@ export const CORE_ONLY_TOOLS: readonly string[] = [
 
 /** Arguments only the core reads, by action. `edits[].expect` is `expect` in each item of `edits`. */
 export const CORE_ONLY_ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
+  issue_update: ['revision'],
   post: ['dedupe_key'],
   db_rows_add: ['by_id'],
   db_rows_update: ['by_id', 'schema_hash', 'edits[].expect'],
