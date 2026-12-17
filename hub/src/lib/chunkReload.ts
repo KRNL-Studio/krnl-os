@@ -8,65 +8,97 @@ export const isChunkError = (e: unknown) =>
     e instanceof Error ? e.message : String(e),
   );
 
-/** Reload, unless we already did in the last minute (then the files really are missing). A file also fails
- *  when the home that serves this page does not answer (a local core stopped or still starting, a server
- *  away): a reload then lands on the browser's own error page, which never comes back by itself. So the
- *  reload waits until this page's address answers again, and happens at once after a deploy. */
-export function reloadForUpdate(): boolean {
-  if (waiting) return true;
+export const offline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+
+function canReload() {
   try {
-    const last = Number(sessionStorage.getItem(KEY) ?? 0);
-    if (Date.now() - last < 60_000) return false;
+    const last = sessionStorage.getItem(KEY);
+    return !last || Date.now() - Number(last) >= 60_000;
   } catch {
     return false;
   }
-  waiting = true;
-  void served().then((waited) => {
-    try {
-      sessionStorage.setItem(KEY, String(Date.now()));
-    } catch {
-      // It was readable a moment ago; reload all the same.
-    }
-    // After a wait the home was away, not updated: the reload says nothing.
-    if (!waited) showUpdating();
-    window.location.reload();
-  });
-  return true;
 }
 
-let waiting = false;
+let waiting: { path: string; cancel: () => void } | undefined;
 
-/** Settles once this page's address answers, asking again with pauses that grow to ten seconds; true when it had
- *  to wait. A 5xx is a proxy or a server still starting, so it is not an answer yet: a reload would show its page. */
-async function served(): Promise<boolean> {
-  for (let pause = 1_000, waited = false; ; pause = Math.min(pause * 2, 10_000), waited = true) {
-    try {
-      const res = await fetch(window.location.href, { method: 'HEAD', cache: 'no-store' });
-      if (res.status < 500) return waited;
-    } catch {
-      // Not answering: ask again after the pause.
-    }
-    await new Promise((r) => setTimeout(r, pause));
+/** Only a mounted failure asks for a reload. Leaving it cancels both the HEAD and the next retry.
+ *  A bare import has no component, so check the path too, including after the request returns. */
+export function reloadForUpdate(onRefused?: () => void): (() => void) | undefined {
+  const { pathname: path, href } = window.location;
+  if (waiting && waiting.path !== path) waiting.cancel();
+  if (waiting || !canReload()) {
+    onRefused?.();
+    return;
   }
+
+  const controller = new AbortController();
+  const { signal } = controller;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  function cancel() {
+    if (waiting?.cancel === cancel) waiting = undefined;
+    clearTimeout(timer);
+    controller.abort();
+  }
+  waiting = { path, cancel };
+
+  function waitUntilVisible() {
+    if (document.visibilityState !== 'hidden') return false;
+    document.addEventListener('visibilitychange', () => void check(1_000), { once: true, signal });
+    return true;
+  }
+
+  async function check(pause: number) {
+    if (signal.aborted || window.location.pathname !== path) return cancel();
+    if (waitUntilVisible()) return;
+    let answered = false;
+    if (!offline()) {
+      try {
+        const res = await fetch(href, { method: 'HEAD', cache: 'no-store', signal });
+        answered = res.status < 500;
+      } catch {
+        // The home may still be starting.
+      }
+    }
+    if (signal.aborted || window.location.pathname !== path) return cancel();
+    if (waitUntilVisible()) return;
+    if (!answered || offline()) {
+      timer = setTimeout(() => void check(Math.min(pause * 2, 10_000)), pause);
+      return;
+    }
+
+    cancel();
+    // A dialog may live outside the failed panel. Leave the choice with the person editing it.
+    if (
+      document.querySelector(
+        ':is(dialog[open], [role="dialog"], [role="alertdialog"]):not([data-closed], [data-ending-style], [hidden], [aria-hidden="true"])',
+      ) ||
+      document.activeElement?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]')
+    ) {
+      return onRefused?.();
+    }
+    try {
+      // Without this stamp a missing file can send the tab into a reload loop.
+      const stamp = String(Date.now());
+      sessionStorage.setItem(KEY, stamp);
+      if (sessionStorage.getItem(KEY) !== stamp) return onRefused?.();
+    } catch {
+      onRefused?.();
+      return;
+    }
+    if (offline()) return onRefused?.();
+    window.location.reload();
+  }
+  void check(1_000);
+  return cancel;
 }
 
-function showUpdating() {
-  if (document.getElementById('atlas-updating')) return;
-  const el = document.createElement('div');
-  el.id = 'atlas-updating';
-  el.setAttribute('role', 'status');
-  el.textContent = 'KRNL OS was updated. Reloading…';
-  el.style.cssText =
-    'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:var(--background,#ffffff);color:var(--foreground,#1c1c1b);font:500 15px system-ui,sans-serif';
-  document.body.appendChild(el);
-}
-
-/** Catch every failed chunk, wherever it was asked for: Vite's preload helper, React.lazy, a bare import(). */
+/**
+ * Catch a failed chunk that a page really asked for: React.lazy reaches the page's boundary, and a bare import() that
+ * nobody caught reaches the handler below. Vite's `vite:preloadError` is not heard: it fires for a prefetch too (a
+ * pointer passing over a sidebar link), and a reload armed by that could throw away what someone was typing. Nor is
+ * it cancelled, or Vite swallows the error and the import gives nothing, so the page's panel could not say why.
+ */
 export function installChunkReload() {
-  window.addEventListener('vite:preloadError', (e) => {
-    e.preventDefault();
-    reloadForUpdate();
-  });
   window.addEventListener('unhandledrejection', (e) => {
     if (isChunkError(e.reason) && reloadForUpdate()) e.preventDefault();
   });

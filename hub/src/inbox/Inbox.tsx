@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type FocusEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } from 'react';
 import { useQuery } from 'convex/react';
 import { useLocation, useSearchParams } from 'react-router';
-import { format } from 'date-fns';
-import { Archive, ArchiveRestore, CheckCheck, Clock, FolderPlus, Hash, ListChecks, MailOpen, Undo2, UserPlus } from 'lucide-react';
+import { Archive, ArchiveRestore, CheckCheck, Clock, FolderPlus, Hash, ListChecks, Mail, MailOpen, Undo2, UserPlus } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
@@ -20,11 +19,13 @@ import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { PageBody, PageHeader, PageSection } from '@/shell/PageHeader';
 import { useSkeletonDelay } from '@/shell/QueryState';
 import { useLocality } from '@/shell/locality';
+import { useCommandSuggestions, type CommandSuggestion } from '@/shell/commandSuggestions';
 import { isAdmin, useShellActions, useWorkspace } from '@/shell/workspace';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { useListKeys } from '@/lib/useKeys';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
+import { weekdayDay } from '@/lib/dates';
 import { OPEN_LIMIT } from '../../shared/inbox';
 import { greeting, groupBySource, useMarkDone, useMarkRead, useReopen, useSnooze, useUnsnooze } from './actions';
 import { QUICK_SNOOZE, rowsOf, stepCursor, useRowActions, type Entry, type Mode, type RowSpec, type Tick } from './model';
@@ -90,11 +91,31 @@ function InboxVisit({ w }: { w: ReturnType<typeof useWorkspace> }) {
     if (kept.length !== checked.size) all(kept);
   }
   useEscapeClears(checked.size > 0, clear);
-  const setTab = (t: Tab) => {
-    clear();
-    setCursor(-1);
-    setTabState(t);
-  };
+  // The same function every render (clear and the setters are), so the menu's suggestions below can hold it.
+  const setTab = useCallback(
+    (t: Tab) => {
+      clear();
+      setCursor(-1);
+      setTabState(t);
+    },
+    [clear],
+  );
+
+  // What the Inbox offers the command menu's Suggestions (spec 4.5): Mark all done when it can run, and the other
+  // views. The list changes only when what it offers does.
+  const canMarkAll = tab === 'open' && current.length > 0;
+  const hasSnoozed = !!asleep?.length;
+  const suggestions = useMemo((): CommandSuggestion[] => {
+    const show = (to: Tab, label: string, icon: CommandSuggestion['icon']): CommandSuggestion[] =>
+      tab === to ? [] : [{ id: `inbox:${to}`, label, icon, onSelect: () => setTab(to) }];
+    return [
+      ...(canMarkAll ? [{ id: 'inbox:mark-all', label: 'Mark all done', icon: CheckCheck, onSelect: () => setConfirming(true) }] : []),
+      ...show('open', 'Show open items', Mail),
+      ...(hasSnoozed ? show('snoozed', 'Show snoozed items', Clock) : []),
+      ...show('done', 'Show done items', Archive),
+    ];
+  }, [tab, canMarkAll, hasSnoozed, setTab]);
+  useCommandSuggestions(suggestions);
   const tickFor = (entry: Entry): Tick => ({
     checked: checked.has(entry.key),
     onCheck: (range) => toggle(keys, keys.indexOf(entry.key), range),
@@ -252,9 +273,10 @@ export function Greeting({ name, empty, now = new Date() }: { name: string; empt
     <div data-slot="inbox-greeting" data-empty={empty ? '' : undefined} className={cn('relative w-full shrink-0', empty ? 'h-50' : 'h-36')}>
       <TextureField surface="band" className="absolute inset-0" />
       <PageBody width="list" className="relative z-1 flex h-full flex-col justify-end pt-0 pb-4">
-        {/* The day in the mono label face (spec 10.12). Grey: it is not a wait. */}
-        <p data-slot="inbox-date" className="font-mono text-2xs font-medium tracking-wider text-subtle-foreground uppercase tabular-nums">
-          {format(now, 'EEE d MMM')}
+        {/* The day in the mono label face, as written: no capitals or tracking (spec 2.8, 10.12). Grey: it is not a
+            wait. */}
+        <p data-slot="inbox-date" className="font-mono text-2xs font-medium text-subtle-foreground tabular-nums">
+          {weekdayDay(now, now)}
         </p>
         <p className="mt-1 type-title text-foreground">
           {greeting()}, {name}

@@ -15,17 +15,24 @@ import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 const shown = (t: Element) => [...t.querySelectorAll('span')].find((x) => !x.closest('[aria-hidden]') && !x.children.length)?.textContent ?? t.textContent;
 import type { Perms } from '../src/shell/access';
 
-vi.mock('../src/backend/react', () => ({ useQuery: () => undefined, useMutation: () => async () => '', useConvex: () => ({ subscribe: () => () => {}, current: () => ({ value: undefined, error: null, loaded: false }) }) }));
+const home = vi.hoisted(() => ({ answering: true }));
+vi.mock('../src/backend/react', () => ({
+  useQuery: () => undefined,
+  useMutation: () => async () => '',
+  useConvex: () => ({ subscribe: () => () => {}, current: () => ({ value: undefined, error: null, loaded: false }) }),
+  useHomeAnswering: () => ({ answering: home.answering, retry: () => {} }),
+}));
 const signOut = vi.fn();
 vi.mock('../src/auth', () => ({ useAuth: () => ({ signOut, user: null }) }));
 
-const { AppSidebar } = await import('../src/shell/Shell');
+const { AppSidebar, UserRow, WorkspaceSwitcher } = await import('../src/shell/Shell');
 const { ThemeProvider } = await import('../src/lib/theme');
 const { SidebarProvider } = await import('../src/components/ui/sidebar');
 const { HomesContext } = await import('../src/homes/context');
 const { Breadcrumb } = await import('../src/components/ui/breadcrumb');
 const { PageHeader, PageSection } = await import('../src/shell/PageHeader');
 const { PanelBoundary, isMissingRecord, errorCode, errorDetails } = await import('../src/shell/PanelBoundary');
+const { chunkLine } = await import('../src/shell/chunkLine');
 const { RouteNotFound } = await import('../src/shell/NotFound');
 const { routeTrail } = await import('../src/shell/routeTrail');
 const { desktopPlatform, titleRow, CHROME, readFullscreen, resetTitleBarForTests } = await import('../src/shell/desktopWindow');
@@ -61,6 +68,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   resetTitleBarForTests();
   localStorage.clear();
+  sessionStorage.clear();
 });
 
 async function render(node: ReactNode, path = '/w/w1/p/p1/issues') {
@@ -171,6 +179,174 @@ describe('the sidebar', () => {
     expect(menu).toContain('Invite people');
     await act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(await open('Maya Chen: account and settings')).toContain('Sign out');
+  });
+
+  test('on a phone the account menu, ten rows, opens as a bottom sheet with the theme checked', async () => {
+    const real = window.matchMedia;
+    window.matchMedia = ((q: string) => Object.defineProperty(real.call(window, q), 'matches', { value: true })) as typeof window.matchMedia;
+    try {
+      const w = workspace();
+      await render(h(ThemeProvider, null, h(WorkspaceContext, { value: w }, h(UserRow, { data: w }))));
+      await open('Maya Chen: account and settings');
+      const sheet = document.querySelector('[data-slot="menu-sheet"]');
+      expect(sheet).not.toBeNull();
+      expect(document.querySelector('[data-slot="dropdown-menu-content"]')).toBeNull();
+      const rows = [...sheet!.querySelectorAll('[role^="menuitem"]')].map((r) => r.textContent?.trim());
+      expect(rows).toEqual(['Settings', 'Connections', 'Keyboard shortcuts', 'System', 'Light', 'Dark', 'None', 'Dither', 'Grain', 'Sign out']);
+      // The theme and texture rows are choices: a screen reader hears which one is chosen, as on a computer.
+      const choices = [...sheet!.querySelectorAll('[role="menuitemradio"]')];
+      expect(choices.map((r) => r.textContent?.trim())).toEqual(['System', 'Light', 'Dark', 'None', 'Dither', 'Grain']);
+      expect(choices.filter((r) => r.getAttribute('aria-checked') === 'true')).toHaveLength(2);
+      expect(choices.filter((r) => r.getAttribute('aria-checked') === 'false')).toHaveLength(4);
+      // The texture rows have no icon of their own (one sparkle for all three told them apart from nothing), so they
+      // keep the icon's place and their words start where every other row's do.
+      for (const row of choices.slice(3)) {
+        expect(row.querySelector('[data-slot="menu-sheet-indent"]'), row.textContent ?? '').not.toBeNull();
+        expect(row.querySelectorAll('svg').length, row.textContent ?? '').toBe(row.getAttribute('aria-checked') === 'true' ? 1 : 0);
+      }
+      expect(sheet!.textContent).toContain('Theme');
+      expect(sheet!.textContent).toContain('Texture');
+      // Each labelled section is a group named by its label, as on a computer.
+      const groups = [...sheet!.querySelectorAll('[role="group"]')].map((g) => ({
+        name: document.getElementById(g.getAttribute('aria-labelledby') ?? '')?.textContent,
+        rows: [...g.querySelectorAll('[role^="menuitem"]')].map((r) => r.textContent?.trim()),
+      }));
+      expect(groups).toEqual([
+        { name: 'Theme', rows: ['System', 'Light', 'Dark'] },
+        { name: 'Texture', rows: ['None', 'Dither', 'Grain'] },
+      ]);
+    } finally {
+      window.matchMedia = real;
+    }
+  });
+
+  test('on a phone the workspace menu opens as a bottom sheet too, not a popup of 28 px rows', async () => {
+    const real = window.matchMedia;
+    window.matchMedia = ((q: string) => Object.defineProperty(real.call(window, q), 'matches', { value: true })) as typeof window.matchMedia;
+    try {
+      const w = workspace();
+      await render(h(ThemeProvider, null, h(WorkspaceContext, { value: w }, h(WorkspaceSwitcher, { data: w }))));
+      await open(/^Workspace:/);
+      const sheet = document.querySelector('[data-slot="menu-sheet"]');
+      expect(sheet).not.toBeNull();
+      expect(document.querySelector('[data-slot="dropdown-menu-content"]')).toBeNull();
+      expect([...sheet!.querySelectorAll('[role^="menuitem"]')].map((r) => r.textContent?.trim())).toEqual([
+        'Create a workspace',
+        'Join with a code',
+        'Invite people',
+      ]);
+    } finally {
+      window.matchMedia = real;
+    }
+  });
+
+  test("on a phone a segmented control at the header's end keeps the page's 16 px from the screen's edge", () => {
+    // The header keeps 4 px and its buttons a 4 px transparent edge; a segmented control (the Inbox's Open and
+    // Done) has no such edge and sat 4 px from the screen's edge.
+    const css = readFileSync(join(__dirname, '../src/mobile.css'), 'utf8');
+    expect(css).toMatch(/\.atlas-header \{[^}]*padding: env\(safe-area-inset-top\) 4px 0;/);
+    expect(css).toMatch(/\[data-header-actions\] > \[data-slot='segmented'\]:last-child \{ margin-right: 12px; \}/);
+  });
+
+  test("on a phone a dialog's heading stops short of the close button's 44 px target", () => {
+    // The heading kept 36 px for the close, and in a dialog that pads its own parts (p-0) the close's target starts
+    // 48 px from the edge, so a long title ran under it.
+    const css = readFileSync(join(__dirname, '../src/mobile.css'), 'utf8');
+    const dialog = readFileSync(join(__dirname, '../src/components/ui/dialog.tsx'), 'utf8');
+    const px = (re: RegExp) => Number(css.match(re)?.[1]);
+    const TARGET = 44;
+    const GAP = 4;
+    // A dialog padded by the sheet: 20 px in, and the close at the corner's right-4 (16 px).
+    const sheetPad = Number(css.match(/\[data-slot='dialog-content'\] \{[^}]*padding: 24px (\d+)px/)?.[1]);
+    expect(dialog).toMatch(/className="absolute top-4 right-4"/);
+    const header = px(/\[data-slot='dialog-content'\]:has\(> \[data-slot='dialog-close'\]\) \[data-slot='dialog-header'\]:not\(\.sr-only\) \{ padding-right: (\d+)px; \}/);
+    expect(sheetPad + header).toBeGreaterThanOrEqual(16 + TARGET + GAP);
+    // A p-0 dialog: the header reaches the edge, and the close sits 4 px in.
+    const closeRight = px(/\[data-slot='dialog-content'\]\.p-0 > \[data-slot='dialog-close'\] \{ top: \d+px; right: (\d+)px; \}/);
+    const flush = px(/\[data-slot='dialog-content'\]\.p-0:has\(> \[data-slot='dialog-close'\]\) \[data-slot='dialog-header'\]:not\(\.sr-only\) \{ padding-right: (\d+)px; \}/);
+    expect(closeRight).toBe(4);
+    expect(flush).toBeGreaterThanOrEqual(closeRight + TARGET + GAP);
+  });
+
+  test("a menu's checked row says it is chosen on a computer too", async () => {
+    const { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } = await import('../src/components/ui/dropdown-menu');
+    const { MenuItems } = await import('../src/components/ui/context-menu');
+    const items = [
+      { id: 'list', label: 'List', checked: true, onSelect: () => {} },
+      { id: 'board', label: 'Board', checked: false, onSelect: () => {} },
+      { separator: true as const },
+      { id: 'copy', label: 'Copy link', onSelect: () => {} },
+    ];
+    await render(h(DropdownMenu, { open: true }, h(DropdownMenuTrigger, null, 'View'), h(DropdownMenuContent, null, h(MenuItems, { items }))));
+    const rows = [...document.querySelectorAll('[data-slot="dropdown-menu-content"] [role^="menuitem"]')].map((r) => [
+      r.textContent?.trim(),
+      r.getAttribute('role'),
+      r.getAttribute('aria-checked'),
+    ]);
+    expect(rows).toEqual([
+      ['List', 'menuitemradio', 'true'],
+      ['Board', 'menuitemradio', 'false'],
+      ['Copy link', 'menuitem', null],
+    ]);
+  });
+
+  test('a phone has no keyboard, so no menu shows shortcut keys there; a computer does', async () => {
+    const { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuShortcut, DropdownMenuTrigger } = await import(
+      '../src/components/ui/dropdown-menu'
+    );
+    const { MenuItems } = await import('../src/components/ui/context-menu');
+    const { ShortcutKeys } = await import('../src/components/Hint');
+    // A short menu stays a popup on a phone, so its rows are the computer's rows: one from data, one written by hand.
+    const items = [{ id: 'shortcuts', label: 'Keyboard shortcuts', shortcut: 'shortcuts.open' as const, onSelect: () => {} }];
+    const menu = () =>
+      render(
+        h(
+          DropdownMenu,
+          { open: true },
+          h(DropdownMenuTrigger, null, 'More'),
+          h(
+            DropdownMenuContent,
+            null,
+            h(MenuItems, { items }),
+            h(DropdownMenuItem, null, 'Help', h(DropdownMenuShortcut, null, h(ShortcutKeys, { id: 'shortcuts.open' }))),
+          ),
+        ),
+      );
+    const keys = () => document.querySelectorAll('[data-slot="dropdown-menu-content"] [data-slot="kbd"]').length;
+    await menu();
+    expect(keys()).toBeGreaterThanOrEqual(2);
+    await act(() => root.unmount());
+    root = createRoot(host);
+    const real = window.matchMedia;
+    window.matchMedia = ((q: string) => Object.defineProperty(real.call(window, q), 'matches', { value: true })) as typeof window.matchMedia;
+    try {
+      await menu();
+      const rows = [...document.querySelectorAll('[data-slot="dropdown-menu-content"] [role="menuitem"]')];
+      expect(rows.map((r) => r.textContent?.trim())).toEqual(['Keyboard shortcuts', 'Help']);
+      expect(keys()).toBe(0);
+    } finally {
+      window.matchMedia = real;
+    }
+  });
+
+  test('a menu sheet opened inside another sheet still dims what is behind it', async () => {
+    // Base UI draws no backdrop for a dialog inside another; the account sheet opens from the phone's sidebar sheet.
+    const { Sheet, SheetContent, SheetTitle } = await import('../src/components/ui/sheet');
+    const { MenuSheet } = await import('../src/components/ui/context-menu');
+    const items = [{ id: 'a', label: 'Settings', onSelect: () => {} }];
+    await render(
+      h(Sheet, { open: true }, h(SheetContent, { side: 'left' }, h(SheetTitle, null, 'Sidebar'), h(MenuSheet, { items, open: true, onOpenChange: () => {} }))),
+    );
+    expect(document.querySelector('[data-slot="menu-sheet"]')).not.toBeNull();
+    expect(document.querySelectorAll('[data-slot="sheet-overlay"]')).toHaveLength(2);
+  });
+
+  test('the account menu has one left edge: the theme and texture choices start where the icon rows start', async () => {
+    await sidebar('hosted');
+    await open('Maya Chen: account and settings');
+    const choices = [...document.querySelectorAll('[data-slot="dropdown-menu-radio-item"]')];
+    expect(choices.map((c) => c.textContent?.trim())).toEqual(['System', 'Light', 'Dark', 'None', 'Dither', 'Grain']);
+    for (const c of choices) expect(c.hasAttribute('data-inset'), c.textContent ?? '').toBe(true);
   });
 
   test('a hosted member who is not an admin is not offered Invite', async () => {
@@ -480,6 +656,87 @@ describe('not found and the error panel', () => {
     await render(h(Routes, null, h(Route, { path: '*', element: h(RouteNotFound) })), '/nowhere');
     expect(host.textContent).toContain('This page does not exist');
     expect(host.querySelector('a[href="/"]')?.textContent).toBe('Go to your workspace');
+  });
+
+  test('offline, a page whose code has not loaded says so, and opens by itself once the connection is back', async () => {
+    // Offline it took the failed file for a deploy and reloaded into the browser's own error page. Then it stopped
+    // reloading offline at all, and the panel promised "This page opens once you reconnect" and never did.
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    let online = false;
+    vi.spyOn(navigator, 'onLine', 'get').mockImplementation(() => online);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        if (!online) throw new TypeError('Failed to fetch');
+        return new Response(null, { status: 204 });
+      }),
+    );
+    const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+    sessionStorage.clear();
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const boom = () => {
+        throw new TypeError('Failed to fetch dynamically imported module: /src/issues/MyIssues.tsx');
+      };
+      await render(h(SidebarProvider, null, h(PanelBoundary, { label: 'page', header: h('header', null, 'My issues') }, h(boom))));
+      expect(host.textContent).toContain('My issues');
+      expect(host.textContent).toContain('You are offline. This page opens once you reconnect');
+      expect(host.textContent).not.toContain('was updated');
+      // A reload is already coming, so there is no button: offline it would show the browser's error page.
+      expect([...host.querySelectorAll('button')].map((b) => b.textContent)).not.toContain('Reload');
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(reload).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem('atlas.chunkReload')).toBeNull();
+
+      online = true;
+      await act(async () => void window.dispatchEvent(new Event('online')));
+      expect(host.textContent).not.toContain('was updated');
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(reload).toHaveBeenCalledTimes(1);
+      // The connection was away, not the version: no "KRNL OS was updated" over the page either.
+      expect(document.getElementById('atlas-updating')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  test('a page whose code has not loaded enables Reload only when a reload can work', () => {
+    // Reload offline, or with the home away, lands on the browser's error page.
+    expect(chunkLine(true, false, true)).toEqual({ text: 'You are offline. This page opens once you reconnect', reload: false });
+    expect(chunkLine(false, false, true)).toEqual({ text: 'You are offline. Reload once you reconnect', reload: false });
+    // The home is away: never "KRNL OS was updated".
+    for (const reloading of [true, false]) {
+      const line = chunkLine(reloading, true, false);
+      expect(line.reload).toBe(false);
+      expect(line.text).not.toMatch(/updated/);
+    }
+    // A HEAD request can hang. Leave a manual way out even while it waits.
+    expect(chunkLine(true, true, true).reload).toBe(true);
+    expect(chunkLine(false, true, true)).toEqual({ text: 'This page could not load. Reload to open it', reload: true });
+    // It failed offline within a minute of a reload (so none is coming), and the connection is back: nothing was
+    // updated, so it does not say so.
+    const back = chunkLine(false, true, true, true);
+    expect(back.reload).toBe(true);
+    expect(back.text).toBe('This page did not load while you were offline. Reload to open it');
+  });
+
+  test('with the home not answering, the panel does not say KRNL OS was updated', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', () => new Promise<Response>(() => {}));
+    home.answering = false;
+    try {
+      const boom = () => {
+        throw new TypeError('Failed to fetch dynamically imported module: /src/docs/DocPage.tsx');
+      };
+      await render(h(SidebarProvider, null, h(PanelBoundary, { label: 'page', header: h('header', null, 'Knowledge') }, h(boom))));
+      expect(host.textContent).toContain('Knowledge');
+      expect(host.textContent).not.toContain('was updated');
+      expect([...host.querySelectorAll('button')].map((b) => b.textContent)).not.toContain('Reload');
+    } finally {
+      home.answering = true;
+      vi.restoreAllMocks();
+    }
   });
 
   test('an id refused by the server is Not found; anything else is the error panel, without the raw message', async () => {
