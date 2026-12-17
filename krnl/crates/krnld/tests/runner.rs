@@ -353,7 +353,11 @@ async fn a_temporary_recovery_failure_is_retried_without_stopping_polls() {
         let runner = runner.clone();
         async move { runner.run_loop().await }
     });
-    eventually("recovery retries on its own cadence", || attempts.load(Ordering::SeqCst) >= 2).await;
+    // Recovery and polling run independently. Either can reach the hub first.
+    eventually("recovery retries and polling continues", || {
+        attempts.load(Ordering::SeqCst) >= 2 && hub.args("runner_poll").len() >= 2
+    })
+    .await;
     runner.stop();
     task.await.unwrap().unwrap();
     assert!(hub.args("runner_poll").len() >= 2);
