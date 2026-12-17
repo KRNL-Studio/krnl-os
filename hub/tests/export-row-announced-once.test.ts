@@ -78,6 +78,10 @@ test('while the app saves the row says so, and its live line says only how it we
   });
   expect(host.textContent).not.toContain('Saving');
   expect(live()).toEqual(['Saved w1.zip to your Downloads folder, 1 KB']);
+  // A long name wraps at word boundaries. On a phone the buttons leave the whole line to it.
+  const line = host.querySelector('[aria-live]')!;
+  expect(line.parentElement!.classList.contains('break-words')).toBe(true);
+  expect(line.closest('[data-slot="settings-row"]')!.firstElementChild!.classList.contains('max-md:flex-col')).toBe(true);
   // Download again: the line goes quiet while it saves, and says how it went once more.
   hold();
   let again!: Promise<void>;

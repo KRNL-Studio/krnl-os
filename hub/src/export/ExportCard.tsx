@@ -83,7 +83,9 @@ export function ExportRow({ target, title, description, action }: { target: Targ
     const file = !view.saving && view.download?.ok ? view.download.file : null;
     const shownId = file?.where === 'desktop' ? file.id : null;
     return (
+      // Wide: on a phone its buttons go under the line, which keeps room to be read.
       <SettingsRow
+        wide
         title={title}
         description={
           view.download && !view.download.ok && !view.saving ? (
