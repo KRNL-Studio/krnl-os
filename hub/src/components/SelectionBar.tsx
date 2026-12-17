@@ -68,7 +68,8 @@ export function SelectionBar({ count, label, actions = [], children, onClear }: 
   const rest = mobile ? overflow(actions, PHONE_ACTIONS) : [];
 
   return (
-    <div ref={ref} className="selection-bar" role="toolbar" aria-label={label} data-slot="selection-bar">
+    // Marked so a toast rises above it: on a phone the bar sits at the foot of the screen, where toasts show.
+    <div ref={ref} className="selection-bar" role="toolbar" aria-label={label} data-slot="selection-bar" data-toast-clear>
       <span className="selection-count tabular-nums" aria-live="polite">
         {count.toLocaleString('en-IN')} selected
       </span>

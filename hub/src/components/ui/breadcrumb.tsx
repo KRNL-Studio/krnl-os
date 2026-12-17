@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { ChevronLeft, type LucideIcon } from 'lucide-react';
 import { Link } from 'react-router';
 import { cn } from '@/lib/utils';
-import { markColour as mapped } from '@/shell/projectColour';
+import { markColour as mapped, markFill } from '@/shell/projectColour';
 
 export type Crumb = {
   label: ReactNode;
@@ -18,7 +18,7 @@ export type Crumb = {
   whole?: boolean;
 };
 
-/** The 8 px project mark: a circle in the project's colour, mixed toward the panel so it never shouts (spec 2.5). */
+/** The 8 px project mark: a circle in the project's colour, softened so it never shouts and still reads (spec 2.5). */
 export function CrumbMark({ colour, className }: { colour: string; className?: string }) {
   const shown = mapped(colour);
   return (
@@ -27,7 +27,7 @@ export function CrumbMark({ colour, className }: { colour: string; className?: s
       data-slot="project-mark"
       data-colour={shown}
       className={cn('size-2 shrink-0 rounded-full', className)}
-      style={{ background: `color-mix(in oklab, ${shown} 65%, var(--background))` }}
+      style={{ background: markFill(shown) }}
     />
   );
 }
@@ -49,8 +49,10 @@ export function CrumbFace({ crumb }: { crumb: Crumb }) {
  * h1, so a title is shown once). On a phone only a back arrow with the parent's name and the title (15/600) remain;
  * below 430 px the back arrow drops its name.
  *
- * `headless` is for pages whose heading is in the body: no h1 is made. Every crumb with `to` is a link, except the
- * last one, which is the current page.
+ * `headless` is for pages whose heading is in the body. The current page and repeated tab names are plain text.
+ *
+ * On a project's tab page (`tabbed`) a phone shows the project as the title and no back arrow: the tabs under the
+ * header reach the project's other pages, and the sidebar's button the rest.
  */
 export function Breadcrumb({
   items,
@@ -61,9 +63,9 @@ export function Breadcrumb({
   items: Crumb[];
   className?: string;
   headless?: boolean;
-  /** The page has project tabs that name it. From 768 px only the project's crumb shows, as the title: the crumbs
-   *  after it are said to a screen reader only, and a last crumb that is a control (a channel switcher) is drawn after
-   *  the tabs by the header instead, so the tabs sit in the same place on every tab page. */
+  /** The page has project tabs that name it. Only the project's crumb shows, as the title: the crumbs after it are
+   *  said to a screen reader only. A last crumb that is a control (a channel switcher) is drawn after the tabs by the
+   *  header from 768 px, so the tabs sit in the same place on every tab page, and after the project on a phone. */
   tabbed?: boolean;
 }) {
   const last = items.length - 1;
@@ -73,35 +75,46 @@ export function Breadcrumb({
   return (
     <nav aria-label="Breadcrumb" data-slot="breadcrumb" className={cn('flex min-w-0 items-center', className)}>
       {/* The phone's way back: the parent, as one 44 px target. */}
-      {parent && parentTo && (
+      {parent && parentTo && !tabbed && (
         <Link
           to={parentTo}
           data-slot="crumb-back"
           aria-label={typeof parent.label === 'string' ? `Back to ${parent.label}` : 'Back'}
-          className="hidden h-11 min-w-0 shrink items-center gap-1 rounded-md pr-2 pl-1 text-muted-foreground max-md:flex"
+          className="hidden h-11 min-w-11 shrink items-center gap-1 rounded-md pr-2 pl-1 text-muted-foreground max-md:flex"
         >
           <ChevronLeft className="size-5 shrink-0" aria-hidden />
-          <span className="truncate text-sm max-[429px]:hidden">{parent.label}</span>
+          <span className="truncate text-sm max-[430px]:hidden">{parent.label}</span>
         </Link>
       )}
       <ol className="flex min-w-0 items-center text-sm">
         {items.map((raw, i) => {
           const c = raw.href && !raw.to ? { ...raw, to: raw.href } : raw;
           const isLast = i === last;
+          const repeated = tabbed && i > 0 && (!isLast || typeof c.label === 'string');
           return (
             <li
               key={i}
               className={cn(
                 'flex min-w-0 items-center',
                 // The last crumb takes the room and truncates unless it is read whole; parents keep their width.
-                isLast ? (whole ? 'shrink-0' : 'min-w-0 shrink') : whole && i === last - 1 ? 'min-w-0 shrink' : 'shrink-0',
-                // A phone keeps the title only: the back arrow above stands for the parents.
-                !isLast && 'max-md:hidden',
-                tabbed && i > 0 && (isLast && typeof c.label !== 'string' ? 'md:hidden' : 'md:sr-only'),
+                // On a tab page the project is the one crumb in view, so it gives way to the tabs and actions.
+                isLast
+                  ? whole ? 'shrink-0' : 'min-w-0 shrink'
+                  : whole && i === last - 1
+                    ? 'min-w-0 shrink'
+                    : tabbed && i === 0
+                      ? 'shrink-0 max-md:min-w-0 max-md:shrink'
+                      : 'shrink-0',
+                // A phone keeps the title only: the back arrow above stands for the parents. A tab page keeps the project.
+                !tabbed && !isLast && 'max-md:hidden',
+                tabbed && i > 0 && (repeated ? 'sr-only' : 'md:hidden'),
               )}
             >
               {i > 0 && (
-                <span aria-hidden className="px-0.5 text-subtle-foreground select-none max-md:hidden">
+                <span
+                  aria-hidden
+                  className={cn('px-0.5 text-subtle-foreground select-none', !(tabbed && isLast) && 'max-md:hidden')}
+                >
                   /
                 </span>
               )}
@@ -112,12 +125,12 @@ export function Breadcrumb({
                 >
                   <CrumbFace crumb={c} />
                 </h1>
-              ) : c.to && !isLast ? (
+              ) : c.to && !isLast && !repeated ? (
                 <Link
                   to={c.to}
                   className={cn(
                     'flex h-7 min-w-0 items-center gap-2 rounded-md px-2 text-subtle-foreground transition-colors duration-(--dur-fast) hover:bg-fill-hover hover:text-foreground hover:duration-0',
-                    tabbed && i === 0 && 'md:font-medium md:text-foreground',
+                    tabbed && i === 0 && 'font-medium text-foreground max-md:px-1 max-md:text-md max-md:font-semibold',
                   )}
                 >
                   <CrumbFace crumb={c} />

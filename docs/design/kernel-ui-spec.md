@@ -191,7 +191,10 @@ Everything else is neutral:
   in both themes (dark measured: warning 8.63, review 6.84, success 7.87, danger 5.47 on the popover).
 - Identity: `--id-c` dark `0.13 -> 0.08`, light `0.15 -> 0.10`; `--tint-c` dark `0.045 -> 0.03`. Avatars stay
   hue-coded but stop glowing pink (`13-project-overview-dark`).
-- Project marks: an 8 px circle in `color-mix(in oklab, markColour(c) 65%, var(--background))`. No 22 px
+- Project marks: an 8 px circle in `markFill(c)`, which is `color-mix(in oklab, markColour(c) 65%, var(--foreground))`:
+  the hue stays and the lightness moves away from every ground (the chroma drops by a third), so a mark reaches 3:1 (WCAG 1.4.11) in
+  both themes, on a hovered or selected row too. Mixed toward `--background` it was 1.1 to 2.3:1 in dark. A check drawn on a mark
+  (the colour picker) is `--background`, the mark's own contrast. No 22 px
   coloured "W" tiles anywhere.
 - Workspace tile: 20 px, `--radius-xs`, `--fill-selected` ground, text-1 initial 11/600 (an initials case,
   see 2.8). The workspace colour is not shown in chrome.
@@ -289,8 +292,8 @@ Letter-spacing is set per step as `--text-*--letter-spacing` in `@theme`, so nob
 | 11 | `text-2xs` | 400, 500 (600 initials only) | +0.01em | Kbd, count badges, workspace tile initial |
 | 12 | `text-xs` | 400, 500 (600 initials only) | 0 | metadata, captions, badges, group labels, mono facts, initials in 24 and 32 px avatars |
 | 13 | `text-sm`, `text-base` | 400, 500 | -0.01em | everything working, workspace name (500) |
-| 15 | `text-md` | 500, 600 | -0.01em | section titles (500), dialog titles (600), doc body (400, 15/24) |
-| 17 | `text-lg` | 400, 600 | -0.012em | serif doc prose (400), phone titles (600) |
+| 15 | `text-md` | 500, 600 | -0.01em | section titles (500), dialog and phone header titles (600), doc body (400, 15/24) |
+| 17 | `text-lg` | 400, 600 | -0.012em | serif doc prose (400) |
 | 20 | `text-xl` | 600 | -0.018em | page and record titles |
 | 28 | `text-2xl` | 600 | -0.024em | doc title, first-run heading only |
 
@@ -444,11 +447,16 @@ clears. Phone: full width minus 16, above the safe area, actions in a "⋯" past
 
 ### 3.3 PageHeader
 
-44 px, panel ground, 1px `--border` bottom only when the body is scrolled (`data-scrolled`), padding 0 16
-(the trail's first crumb has 8 px of its own padding, so its text starts at 24). Left: phone sidebar trigger,
-then the **trail**. Right: `actions` (Toolbar rule, 3.5). Trail: parents 13/400 text-3, separators `/` text-3,
-last crumb 13/500 text-1; a project crumb carries its 8 px mark. Phone: back arrow + parent name, title 15/600.
-The chips row (3.5) is part of the sticky header block, under the 44 px row.
+The header is 44 px on desktop, on the panel ground. It has a 1 px `--border` below when the body scrolls
+(`data-scrolled`). The **trail** sits on the left and `actions` on the right (3.5). The 16 px padding and the
+first crumb's 8 px put its text at 24 px. Parents use 13/400 text-3, separators `/` text-3 and the last crumb
+13/500 text-1. A project crumb carries its 8 px mark.
+
+On a phone the header is 52 px below the safe area. The title is 15/600. Top-level pages start with the
+sidebar button. A child page starts with a back arrow and, from 430 px, its parent's name. A project's tab
+pages (4.2) keep the sidebar button and the project's name, with a channel switcher after a slash in chat.
+The 44 px project tabs sit below the header with a hairline underneath. The chips row (3.5) comes last in
+the sticky block.
 
 ```tsx
 type Crumb = { label: string; href?: string; markColour?: string; icon?: LucideIcon };
@@ -467,9 +475,12 @@ description paragraph. A section with no items does not render (no "None yet" li
 
 ### 3.5 Toolbar, Filter and Display
 
-The rule: **a page header shows at most four controls**, in this order: Filter, Display, view
-SegmentedControl, one creation action. Plus, on record pages only, a "⋯" menu. Search is not a box on list
-pages.
+**A page header shows at most four controls**. Filter comes first, then Display, the view SegmentedControl
+and one creation action. Record pages may add a "⋯" menu. On a phone a list page may use the last of its
+four places for a "⋯" menu. People with edit access to Agents get "New agent" in its header
+and "Start a run" in that menu. Only admins get "Connect a device". The menu also lists History. If
+History is the only action, show it directly. Connections keeps "Connect a client" and puts "Copy server
+URL" in the menu. Both phone menus have rows at least 44 px tall. Search is not a box on list pages.
 - **Filter** (28 px ghost, `ListFilter`, label "Filter" from 1024 px up): a Popover (not a Menu) holding the
   existing cmdk `Command`: a search field over the field list (Assignee, Folder, Status, Priority, Label,
   Pinned, Stale). Enter or click on a field opens its value page in the same popover; Backspace on an empty
@@ -480,7 +491,7 @@ pages.
 - **Chips row**: only when a filter is set; 36 px, inside the sticky header, chips then "Clear" (ghost xs).
 - Below 768 px: Filter and Display are icon buttons, the creation action a 44 px icon button, the view switch
   moves into Display, and the header carries no Search (the palette is in the sidebar title row and sheet).
-  Below 430 px the trail shows its last crumb only. The header never wraps.
+  Below 430 px the back arrow loses its label. Project tab pages keep the project name (3.3). The header never wraps.
 
 ```tsx
 type FilterField = { id: string; label: string; icon: LucideIcon; values: () => FilterValue[] | Promise<FilterValue[]> };
@@ -507,11 +518,14 @@ Phone: 32 px face, 44 hit.
   Open/Done pill and the Knowledge switch.
 - **Tabs** (page-level views: database views, settings on phone does not use tabs): 28 px items, 13/500
   text-2, active text-1 with a 2 px text-1 underline at the bottom of the 36 px bar, `--border` under the bar.
-- **Switch**: 28 x 16 track, full radius; off `--ink-300`, on `--foreground`; thumb 12 px, `--background`
+  On a phone a project's tabs (4.2) fill a 44 px row that scrolls sideways.
+- **Switch**: 28 x 16 track, full radius; off `--faint-foreground` (text-4, the 3:1 level; `--ink-300` was 1.5:1),
+  on `--foreground`; thumb 12 px, `--background`
   when on, `--card` when off (dark) or white (light). Disabled 0.45.
-- **Checkbox**: 16 px, `--radius-xs`, 1px `--input`; checked fill `--foreground`, 12 px check in
+- **Checkbox**: 16 px, `--radius-xs`, 1px `--faint-foreground` (3:1; `--input` was about 1.4:1), hover
+  `--subtle-foreground`; checked fill `--foreground`, 12 px check in
   `--background`. Indeterminate a 8 x 2 bar.
-- **Radio**: 16 px circle, 1px `--input`; selected 6 px `--foreground` centre.
+- **Radio**: 16 px circle, 1px `--faint-foreground`, hover `--subtle-foreground`; selected 6 px `--foreground` centre.
 
 ```tsx
 <SegmentedControl value={view} onValueChange={setView} items={[{ value: 'list', icon: List, label: 'List' }]} iconOnly />
@@ -631,7 +645,7 @@ until wave 5.
 ### 3.16 Avatar
 
 Sizes `xs` 16, `sm` 20, `md` 24, `lg` 32. Full radius, `.id-tint`, initials 10/600 (xs, sm) or 12/600 (md,
-lg). Presence ring per 2.5. Agent avatars: `--radius-xs` square. Stack: -4 px overlap, max 3 then "+n".
+lg). `xs` shows one initial: two 10 px capitals run past a 16 px circle. Presence ring per 2.5. Agent avatars: `--radius-xs` square. Stack: -4 px overlap, max 3 then "+n".
 Old sizes map until wave 5: `2xs`, `xs` to `xs`; `sm` to `sm`; `md`, `default` to `md`; `lg`, `xl`, `2xl` to
 `lg`.
 
@@ -640,9 +654,11 @@ Old sizes map until wave 5: `2xs`, `xs` to `xs`; `sm` to `sm`; `md`, `default` t
 sonner, bottom right 16 px from the panel edge (phone: bottom centre, 16 px above the safe area, and above
 the composer when one is focused), 360 max, popover ground, radius 8, `--elev-float`, padding 12, 13/400
 text-1, optional 16 px icon (success text-2 check, error `--danger-fg`), one optional ghost xs action ("Undo",
-"Open"). 4 s, 8 s with an action. A toast never covers what the reader is about to press: on a computer it
-rises above a box marked `data-toast-clear` (a composer, a dialog's or sheet's footer) that it would cover,
-8 px clear of it (`shell/toastRoom.ts`).
+"Open"). 4 s, 8 s with an action. Several stack open, up to 3 whole toasts 14 px apart: a collapsed stack showed
+the ones behind as empty bars. A toast never covers what the reader is about to press: it rises above a box
+marked `data-toast-clear` (a composer, a dialog's or sheet's footer) that it would cover, 8 px clear of it
+(`shell/toastRoom.ts`). On a phone it also keeps above the keyboard and rises above a whole open dialog or sheet,
+which leaves the toast room at the top of the screen.
 
 ### 3.18 Not found and the error panel
 
@@ -720,12 +736,19 @@ with a "+" on hover (always on touch). From top:
    the header's foot. Apps lists the project's App Pages and shows only where the backend has them (the core, not
    the legacy hosted backend), to whoever can read the project's knowledge (decision 16). The tabs show on those
    pages only (any chat channel counts as Chat); an issue, a doc, an open App Page or settings keep the trail
-   alone. From 768 px only the project's crumb comes before the tabs, so they sit in the same place on every tab
-   page: crumbs that only repeat the tab's name are kept for screen readers and phones, and a channel's switcher
-   follows the tabs after a slash. Below 768 px there are no tabs: the trail's back arrow and the command menu
-   reach every page. Folders, Product docs, Releases, Dev mode, Changelog, Rules and Archive are not tabs: set-up
-   tools live in project settings > Tools, the project "⋯" menu and the command menu. Dropping a doc on a
-   project row moves it out of its folder (`onDropRef`).
+   alone. At every width a crumb that repeats a tab name is plain text for screen readers only. The tab
+   provides the link. From 768 px only the project's crumb shows before the tabs, so they stay in place
+   on every tab page. A channel's switcher follows the tabs after a slash. Below 768 px the same tabs sit
+   under the header in a 44 px row (`PhoneProjectTabs`).
+   The row scrolls sideways and fades at the edge that has more tabs. The header holds the sidebar button
+   and the project's name. A channel's switcher follows the name after a slash. While a field has focus,
+   hide the row if the keyboard shortens the visual viewport below 80% of the layout height before focus.
+   Multiply the visual height by the zoom scale first. This works when both viewports shrink together and
+   keeps the tabs visible on zoom alone. Reset the baseline on rotation. The row returns when the keyboard
+   closes, even if the field keeps focus. Folders, Product docs,
+   Releases, Dev mode, Changelog, Rules and Archive are not tabs. Set-up tools live in project settings > Tools,
+   the project "⋯" menu and the command menu. Dropping a doc on a project row moves it out of its folder
+   (`onDropRef`).
 5. **Foot print**: the signature print (5.2) rises behind the bottom 224 px of the sidebar, under the projects
    and the footer.
 6. **Footer**: one 32 px row: Avatar sm + name 13/500 text-2 + a 28 px Settings icon. Avatar menu `md`:
@@ -762,11 +785,15 @@ with the page ("Knowledge", not "Northwind Studio / All knowledge").
   `--overlay`. Phone: full-screen sheet.
 - Input row 48: 16 px search icon text-4, 15 px input, placeholder "Search or type a command…" (never clipped,
   no close "x", Esc closes). A removable context chip "in Website relaunch" when opened from a project.
-- Empty query groups, in order: **Suggestions** (the current page's actions, max 4), **Actions** (New issue C,
+- Empty query groups, in order: **Suggestions** (the current page's actions, max 4), then, when opened from a
+  project, a group named for it with **every page of the project** the person may open (Overview, Issues, Chat,
+  Knowledge, Boards, Apps, the set-up tools of 4.2 that are set up there and Project settings, less the page on
+  screen; typing reaches every tool), **Actions** (New issue C,
   New doc, New board, New project, Toggle sidebar ⌘\, Switch theme, Texture), **Go to** (Inbox G I, My issues
   G M, Chat G C, Knowledge G K, Agents G A, History G H, Settings G S), **Projects**. Typing: records (issues,
-  docs, boards, databases, channels, people when hosted) mixed with matching actions and settings, grouped by
-  kind, max 6 per group.
+  docs, boards, databases, channels, people when hosted) mixed with matching actions, settings and every page of
+  every project, grouped by kind, max 6 records per group. A row is matched on its words, never on an id. On a phone the placeholder is cut to "Search…" only
+  beside the project chip, and to "Choose…" in a step, where the row also holds Cancel.
 - Rows 40, radius 6, 16 px icon, label 13 text-1, context 12 text-3 (lifts to text-2 on the selected row), Kbd
   right. Selected `--fill-selected`.
 - Footer 36, `--border` top, 12 text-3: "↵ Open", "↑↓ Move", "⌘↵ Open in new window" (desktop window), "Esc Close".
@@ -1037,7 +1064,13 @@ Beat: `21-database-table-*`, `69-database-properties-menu-*`.
 **Agents**. Remove: "Start a run is unavailable" banner, the paragraphs, the MCP block (Connections has it), the
 Devices section (Settings has it). Restructure: sections Waiting on you (gutter dot rows; Answer on the current
 row), Running (two-line: agent glyph, agent, issue, step, elapsed mono), Queue, Recent; each only with items.
-No device connected: Empty "No devices connected" + "Connect a device". Target: `list`. Beat: `22-agents-*`,
+On a phone a waiting row gives the question up to two lines above the sender and place. Remove only whole
+known names at the start. Keep uncertain handles and package names such as `@types/react`. After a quiet
+week a question leaves the waiting count. Show the number of older questions under Waiting on you, even
+if none still wait. The link opens "Older than a week" in the Inbox on each visit, including Back. A
+person can collapse it during that visit. Ticking or expanding a group here leaves current questions
+from the same source alone. With no agents, runs or questions show "No devices connected" and offer
+"Connect a device" to admins only. Target: `list`. Beat: `22-agents-*`,
 `04-empty-agents-*`, `44-settings-agents-*`.
 
 **Dev mode**. Reachable from project settings > Tools and the command menu once set up. `read` width; sites as
@@ -1110,7 +1143,8 @@ email input + primary. Join: "Join with a code", one mono InputOTP with 6 slots,
 **Connect MCP and Connections**. Remove: marketing footer; leaving the shell. Restructure: Connections
 (`/connections`, `McpConnectionsPage` in `agents/ConnectMcp.tsx`) renders inside the shell at `list` width:
 ListRows (client name, scopes text-3, last used, Revoke in the row menu), Empty "No connections yet" + "Connect
-a client". The MCP review (`/connect/mcp`, `ConnectMcp`) and `/connect/devmode` (`devmode/ConnectDevmode.tsx`)
+a client". If copying the server URL fails, show the address in a read-only field and explain how to
+copy it by hand. The MCP review (`/connect/mcp`, `ConnectMcp`) and `/connect/devmode` (`devmode/ConnectDevmode.tsx`)
 keep the first-run frame with a 400 px card: client name, what it may do as three compact rows, primary
 Allow, ghost Deny. Beat: `47-connections-*`.
 
@@ -1266,8 +1300,8 @@ Against after-pictures (1440 light and dark, 1024, 390) and the code on `ui/over
 19. `/w/<ws>/nowhere` shows Not found with a way back.
 20. A malformed and an unknown issue id both show "This issue does not exist or was deleted" on krnl and on
     legacy, never "Server Error".
-21. The header is 44 px, and no page has both a trail title and a matching body H1 except issue, doc,
-    database, release.
+21. The header is 44 px on desktop and 52 px below the safe area on a phone. The phone's 44 px project tab
+    row clears the keyboard (4.2). Only an issue, doc, database or release repeats its trail title in a body H1.
 22. Text selection is grey, the cursor over buttons and rows is the arrow, scrolling past the end does not
     bounce, and resizing the desktop window shows no white.
 

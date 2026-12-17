@@ -80,7 +80,8 @@ type Ids = Id<'notifications'>[];
 export type Entry = { key: string; ids: Ids; unread: boolean };
 
 export const entryOf = (g: Item[]): Entry => ({
-  key: g.length > 1 ? `group:${g[0].source.key}` : g[0].n._id,
+  // One source can have a group in each section. Expanding or ticking one must leave the other alone.
+  key: g.length > 1 ? `${g[0].older ? 'older' : 'group'}:${g[0].source.key}` : g[0].n._id,
   ids: g.map((i) => i.n._id),
   unread: g.some((i) => !i.n.readAt),
 });
