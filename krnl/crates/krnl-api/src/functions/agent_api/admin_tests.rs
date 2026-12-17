@@ -447,13 +447,9 @@ fn remaining_core_refusals_and_existing_project_paths_are_preserved() {
     f.priya_no("member_role", json!({ "member": "Sam", "role": "owner" }), "Only an owner can make or unmake owners");
     f.ok("member_role", json!({ "member": "Sam", "role": "owner" }));
     f.priya_no("member_remove", json!({ "member": "Sam", "confirm": "Sam" }), "Only an owner can remove an owner");
+    // An agent is not an admin, so it hears what a member hears and does not learn the project is going.
     f.w.patch(Table::Projects, &f.vale, json!({ "deletingAt": now_ms() }));
-    f.no(
-        "project_update",
-        json!({ "project": "SS2", "name": "Later" }),
-        "bad_request",
-        "This project is being deleted for good",
-    );
+    f.no("project_update", json!({ "project": "SS2", "name": "Later" }), "forbidden", "You cannot change this project");
 }
 
 #[test]

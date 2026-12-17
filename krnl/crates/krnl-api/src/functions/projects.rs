@@ -106,12 +106,13 @@ fn is_hex_colour(c: &str) -> bool {
 /// Whether `me` may change a project at all: owners, admins and anyone who can edit its issues.
 /// TS: projects.ts assertMayChangeProject
 pub(crate) fn assert_may_change_project(ctx: &Ctx, w: &Write, me: &Doc, project: &Doc) -> AppResult<()> {
-    if truthy(project.get("deletingAt")) {
-        return Err(AppError::app("bad_request", "This project is being deleted for good"));
-    }
     let p = perms_for(ctx, w, me, Some(str_of(project, "_id")))?;
     if !is_admin(me) && p.issues != Level::Edit {
         return Err(AppError::app("forbidden", "You cannot change this project"));
+    }
+    // Said only to someone who may change it, so no one else learns it is going.
+    if truthy(project.get("deletingAt")) {
+        return Err(AppError::app("bad_request", "This project is being deleted for good"));
     }
     Ok(())
 }

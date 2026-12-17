@@ -3,7 +3,10 @@
 
 use serde_json::{json, Value};
 
+use krnl_core::Table;
+
 use super::world::World;
+use crate::access::Perms;
 use crate::Identity;
 
 fn vale(name: &str) -> (World, String, Identity, String) {
@@ -407,6 +410,46 @@ fn an_issues_activity_names_only_mentioned_members_of_its_workspace_the_reader_m
     };
     assert_eq!(names(&gita), json!({ rohit.clone(): "Rohit" }));
     assert_eq!(names(&w.owner), json!({ rohit: "Rohit", olu: "Olu" }));
+}
+
+// TS: hub/convex/issues.test.ts, "a guest's comment names and tells only the members their directory shows"
+#[test]
+fn a_guests_comment_names_and_tells_only_the_members_their_directory_shows() {
+    let (w, vale, priya, _) = vale("comment-directory");
+    let ops = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Ops" }));
+    let guest = |letters: &str, project: &Value| {
+        let who = super::world::person(letters);
+        w.ok(&who, "users:ensure", json!({}));
+        let code = w.ok(&w.owner, "rooms:createCode", json!({ "workspaceId": w.ws, "projectId": project }));
+        w.ok(&who, "rooms:enter", json!({ "code": code["display"] }));
+        who
+    };
+    let gita = guest("gita", &json!(vale));
+    guest("olu", &ops);
+    // An agent on Rohit's device holds a workspace-wide grant: it sees Vale, and a guest of Vale does not see it.
+    let key = w.put(Table::ApiKeys, json!({ "workspaceId": w.ws, "createdBy": w.me, "perms": Perms::ALL_EDIT }));
+    let codex = w.add_agent("codex@rog");
+    w.patch(Table::Members, &codex, json!({ "agent": { "keyId": key } }));
+    w.put(Table::Grants, json!({ "workspaceId": w.ws, "memberId": codex, "perms": Perms::ALL_EDIT }));
+    let members = w.ok(&w.owner, "members:list", json!({ "workspaceId": w.ws }));
+    let olu = members.as_array().unwrap().iter().find(|m| m["member"]["name"] == "Olu").unwrap()["member"]["_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let told = |id: &str| w.app.store.read(|r| r.count(Table::Notifications, &[("recipientId", json!(id))])).unwrap();
+
+    let i = w.ok(&w.owner, "issues:create", json!({ "projectId": vale, "title": "Launch" }));
+    let body = format!("<@{}> <@{olu}> <@{codex}> ready?", w.me);
+    w.ok(&gita, "issues:comment", json!({ "issueId": i["id"], "body": body }));
+    let previews: Vec<Value> = inbox(&w, &w.owner).iter().map(|n| n["preview"].clone()).collect();
+    assert_eq!(previews, [json!("@Rohit @someone @someone ready?")]);
+    assert_eq!(told(&olu), 0);
+    assert_eq!(told(&codex), 0);
+    // A member's comment naming the same agent tells it, by name.
+    w.ok(&priya, "issues:comment", json!({ "issueId": i["id"], "body": format!("<@{codex}> ready?") }));
+    assert_eq!(told(&codex), 1);
+    let codexs = w.app.store.read(|r| r.first(Table::Notifications, &[("recipientId", json!(codex))])).unwrap();
+    assert_eq!(codexs.map(|n| n["preview"].clone()), Some(json!("@codex@rog ready?")));
 }
 
 #[test]

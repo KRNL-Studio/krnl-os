@@ -1,14 +1,15 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
-import { access, actingRun, atLeast, foldersOf, lets, permsFor, sealedRun } from './access';
+import { access, atLeast, foldersOf, lets, permsFor, sealedRun } from './access';
 import { BULK_MAX } from '../../shared/bulk';
 import { mentionIds, plain } from './mentions';
 import { comesBefore, orderOf, summon } from '../runs';
-import { notify } from './notify';
+import { notify, runsBehind } from './notify';
 import { noteReply } from './threads';
 import { takeVisible } from './scan';
 import { deviceFor } from './runPolicy';
-import { mayPush } from './sessionRoute';
+import { directoryOf } from './directory';
+import { mayPush, recordedFrom } from './sessionRoute';
 import { RESUME_QUIET_MS } from './sessions';
 
 /** An agent was mentioned or given an issue. Put it to work:
@@ -54,7 +55,7 @@ export async function onAgentAddressed(
     const device = s && s.agentId === a.agent._id ? await deviceFor(ctx, a.agent) : null;
     // Issue comments already resolved the claim session with the inbox's liveness window.
     const there = a.comment !== undefined || (!!s && s.endedAt === undefined && Date.now() - s.lastSeenAt < RESUME_QUIET_MS);
-    if (there && s && device && (a.comment === undefined || s.keyId === device.key._id) && (await mayPush(ctx, device.key, { actorId: a.by._id, actorRunId: (await actingRun(ctx, a.by))?._id }))) return;
+    if (there && s && device && (a.comment === undefined || s.keyId === device.key._id) && (await pushesHere(ctx, device.key, a.by, a.messageId))) return;
   }
 
   const runsOn = a.agent.agent?.hostId ?? a.agent._id;
@@ -81,11 +82,14 @@ export async function onAgentAddressed(
     const project = (await ctx.db.get('projects', issue.projectId))!;
     const key = `${project.key}-${issue.number}`;
     if (a.comment !== undefined) {
+      // Named as the comment's inbox items name them (issues.ts, commentOn): members of this workspace the writer
+      // may see. Any other id stays an id.
       const names = new Map<string, string>();
+      const directory = await directoryOf(ctx, a.by);
       for (const raw of mentionIds(a.comment)) {
         const id = ctx.db.normalizeId('members', raw);
         const x = id ? await ctx.db.get('members', id) : null;
-        if (x) names.set(raw, x.name);
+        if (x && x.workspaceId === a.agent.workspaceId && (!directory || (await directory(x)))) names.set(raw, x.name);
       }
       said = plain(a.comment, names);
       prompt = `${a.by.name} mentioned you in a comment on ${key}: ${issue.title}\n\n${said}\n\nThe issue says:\n${issue.description ?? '(no description)'}\n\nReply with issue_comment {id: "${key}"}.`;
@@ -151,6 +155,13 @@ export async function onAgentAddressed(
 
 /** The longest prompt a waiting run grows to as more is added to it. */
 const JOINED_MAX = 40_000;
+
+/** Whether what `by` writes now may be pushed into the sessions on `key` (mayPush), with what an item would record
+ *  of the runs it may have been written in (lib/sessionRoute.ts, recordedFrom). Not when those cannot all be read. */
+async function pushesHere(ctx: MutationCtx, key: Doc<'apiKeys'>, by: Doc<'members'>, messageId?: Id<'messages'>) {
+  const runs = await runsBehind(ctx, by, messageId);
+  return !!runs && (await mayPush(ctx, key, { actorId: by._id, ...recordedFrom(key, runs) }));
+}
 
 /** This agent's runs waiting or going in a conversation: about one of these issues (as its first or another of a
  *  batch), or in this thread. Read by index, newest first, so however many other runs the agent has, none is missed. */
