@@ -1371,3 +1371,15 @@ test('search drops a matching raw heading ending in a lone carriage return', asy
   const hits = await allSearch(owner, { workspaceId: ws, q: 'Freshplan', type: 'doc' });
   expect(hits.map((hit) => hit.snippet)).toEqual(['']);
 });
+
+test('board search separates the name from the first card', async () => {
+  const { owner, sam, ws, project } = await world();
+  const board = await owner.mutation(api.boards.create, {
+    workspaceId: ws, projectId: project, name: 'Marshboard',
+    board: JSON.stringify({
+      name: 'Marshboard', cards: [{ id: 'card', components: [{ type: 'text', text: 'Marshcard' }] }],
+    }),
+  });
+  const matches = await allSearch(sam, { workspaceId: ws, q: 'Marshcard', type: 'board' });
+  expect(matches).toMatchObject([{ id: board, snippet: 'Marshcard' }]);
+});

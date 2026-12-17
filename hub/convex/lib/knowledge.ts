@@ -154,7 +154,11 @@ function readRichText(value: unknown, maxDepth: number): string {
     if (node && typeof node === 'object') {
       const inline = inlineNode(node);
       if (!inline) flush();
-      for (const [key, child] of Object.entries(node)) visit(child, depth + 1, keys.has(key));
+      for (const [key, child] of Object.entries(node)) {
+        // A board and its first card can both lack a type. The card starts a new line.
+        if (key === 'cards') flush();
+        visit(child, depth + 1, keys.has(key));
+      }
       if (!inline) flush();
     }
   };
