@@ -108,7 +108,7 @@ const KnowledgeWebMcp = lazy<ComponentType>(() =>
       return { default: m.KnowledgeWebMcp };
     })
     .catch((error) => {
-      void reportClientError(error);
+      void reportClientError(error, window.location.pathname, 'background');
       return { default: () => null };
     }),
 );
