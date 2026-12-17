@@ -24,7 +24,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { DocumentDetails } from '@/knowledge/DocumentDetails';
 import { downloadFile } from '@/knowledge/templates';
 import { fullTime } from '@/knowledge/time';
-import { documentUrl } from '@/knowledge/document';
+import { documentUrl, markdownHeading } from '@/knowledge/document';
 
 import { Button } from '@/components/ui/button';
 import { Empty } from '@/components/ui/empty';
@@ -57,6 +57,7 @@ import { DocProperties, type DocOwner } from './DocProperties';
 import { acknowledgeTitle, blurSavesTitle, normalizeTitle, serverTitleChange, TITLE_SAVE_MS } from './saveState';
 import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
+import { useReadableExport } from './useReadableExport';
 import { composing } from '@/lib/keys';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { Hint } from '@/components/Hint';
@@ -107,6 +108,8 @@ function DocumentPage() {
   const update = useMutation(api.docs.update);
   const metadata = useMutation(api.knowledge.updateMetadata);
   const exportPage = useAction(api.knowledge.exportPage);
+  // Markdown for a person (F13): tables, images inside the file, links without this computer's address.
+  const readableExport = useReadableExport(exportPage);
   const mobile = useIsMobile();
   const [busy, setBusy] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -116,6 +119,8 @@ function DocumentPage() {
   const [panelOpen, setPanelOpen] = useState(readPanel);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [railTab, setRailTab] = useState<RailTab>('outline');
+  const titleRef = useRef<HTMLTextAreaElement>(null);
+  const startWhenReady = useRef(false);
   const editorHandle = useRef<DocEditorHandle | null>(null);
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
@@ -124,7 +129,12 @@ function DocumentPage() {
   const openAt = useRef(params.get('block'));
   const setHandle = useCallback((handle: DocEditorHandle | null) => {
     editorHandle.current = handle;
-    if (!handle || !openAt.current) return;
+    if (!handle) return;
+    if (startWhenReady.current) {
+      startWhenReady.current = false;
+      if (document.activeElement === titleRef.current) handle.startBody();
+    }
+    if (!openAt.current) return;
     handle.jump(openAt.current);
     openAt.current = null;
   }, []);
@@ -136,7 +146,6 @@ function DocumentPage() {
   const titleValue = useRef('');
   const known = useRef<string | undefined>(undefined);
   const [remoteTitle, setRemoteTitle] = useState<string | null>(null);
-  const titleRef = useRef<HTMLTextAreaElement>(null);
   const setTitleText = (value: string) => {
     titleValue.current = value;
     setTitle(value);
@@ -145,6 +154,7 @@ function DocumentPage() {
   // Titles sent that the server has not shown back yet. Saving while the reader types means an
   // earlier save can come back after later typing; it is ours, not someone else's rename.
   const sentTitles = useRef<string[]>([]);
+  const savingTitle = useRef<Promise<boolean> | null>(null);
   const titleTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const saveTitle = useCallback(
     (closing = false) => {
@@ -155,16 +165,23 @@ function DocumentPage() {
       if (next === (sent.length ? sent[sent.length - 1] : known.current)) return;
       sent.push(next);
       // A closing page cannot wait for the answer: `keepalive` lets the request outlive it.
-      void backend
+      const saving = backend
         .mutation(
           api.docs.update,
           { docId: docId as Id<'docs'>, title: next },
           closing ? { keepalive: true } : undefined,
         )
+        .then(() => true)
         .catch((e: unknown) => {
-          sentTitles.current.splice(sentTitles.current.indexOf(next), 1);
+          const index = sentTitles.current.indexOf(next);
+          if (index >= 0) sentTitles.current.splice(index, 1);
           toast.error(errorText(e));
+          return false;
+        })
+        .finally(() => {
+          if (savingTitle.current === saving) savingTitle.current = null;
         });
+      savingTitle.current = saving;
     },
     [backend, docId],
   );
@@ -295,11 +312,21 @@ function DocumentPage() {
   const exportMarkdown = async (copy: boolean) => {
     setBusy(true);
     try {
-      const exported = await exportPage({ docId: doc._id });
+      if (!copy) {
+        if (remoteTitle !== null) {
+          toast.error('Choose which title to keep before downloading.');
+          return;
+        }
+        saveTitle();
+      }
+      const [saved] = await Promise.all([copy ? null : savingTitle.current, editorHandle.current?.flush()]);
+      if (saved === false) return;
+      const exported = await readableExport({ docId: doc._id, images: !copy });
+      const name = normalizeTitle(exported.doc.title);
       if (copy) {
         await navigator.clipboard.writeText(exported.markdown);
         toast.success('Copied as Markdown');
-      } else downloadFile(doc.title, `# ${doc.title}\n\n${exported.markdown}`, 'md');
+      } else downloadFile(name, `${markdownHeading(name)}\n\n${exported.markdown}`, 'md');
     } catch (error) {
       toast.error(errorText(error));
     } finally {
@@ -540,12 +567,16 @@ function DocumentPage() {
                 clearTimeout(titleTimer.current);
                 titleTimer.current = setTimeout(() => saveTitle(), TITLE_SAVE_MS);
               }}
-              onBlur={(e) => blurSavesTitle(e.relatedTarget) && saveTitle()}
+              onBlur={(e) => {
+                startWhenReady.current = false;
+                if (blurSavesTitle(e.relatedTarget)) saveTitle();
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !composing(e)) {
                   e.preventDefault();
                   saveTitle();
-                  document.querySelector<HTMLElement>('.bn-editor')?.focus();
+                  if (editorHandle.current) editorHandle.current.startBody();
+                  else startWhenReady.current = true;
                 }
               }}
               className="type-display w-full bg-transparent px-4 leading-tight max-sm:text-2xl! font-(family-name:--doc-heading-font) placeholder:text-faint-foreground sm:px-[54px]"

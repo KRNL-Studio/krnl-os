@@ -858,3 +858,11 @@ fn superseding_an_approved_page_treats_its_hidden_saved_successor_as_absent() {
     );
     assert_eq!(l.details(&l.w.owner, &doc)["doc"]["supersededBy"], successor);
 }
+
+#[test]
+fn the_import_limit_excludes_one_final_markdown_newline() {
+    let l = library("markdown-newline");
+    let text = "a".repeat(900_000);
+    assert_eq!(l.imported("limit", json!({"markdown":format!("{text}\n")}))["changed"], true);
+    says(l.import("over", json!({"markdown":format!("{text}\n\n")})), "900,000");
+}

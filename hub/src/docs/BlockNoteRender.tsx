@@ -3,6 +3,7 @@ import { useConvex } from 'convex/react';
 import { toast } from 'sonner';
 import { BlockNoteView } from '@blocknote/shadcn';
 import {
+  FilePanelController,
   FormattingToolbar,
   FormattingToolbarController,
   getDefaultReactSlashMenuItems,
@@ -47,8 +48,20 @@ import './blocknote.css';
 import { keyCaps } from './keyCaps';
 import './editor.css';
 import { Hint } from '@/components/Hint';
+import { DocumentFilePanel } from './FilePanel';
+import { cueTables } from './tableCue';
+import { phoneMenuOptions } from './phoneMenu';
 
 type Editor = DocumentEditor;
+
+/** The file panel opens under its block and stays there, 8 px below: it never flips up over the block before, and
+ *  the blocks after it make room for it (FilePanel.tsx). */
+const FILE_PANEL_BELOW = {
+  useFloatingOptions: {
+    placement: 'bottom' as const,
+    middleware: [{ name: 'below', fn: ({ y }: { y: number }) => ({ y: y + 8 }) }],
+  },
+};
 
 const SLASH_GROUPS = ['Text', 'Headings', 'Lists', 'Media', 'Database', 'Board', 'Apps', 'Callout', 'Code'] as const;
 type SlashGroup = (typeof SLASH_GROUPS)[number];
@@ -182,17 +195,7 @@ export function BlockNoteRender({
   useIssueKeyLinks(instance, context?.workspaceId);
   const appPages = useAppPagesAvailable(editable ? context?.workspaceId : undefined);
   // On a phone a menu keeps clear of the screen's edges and the keyboard.
-  const menuOnPhone = mobile
-    ? {
-        elementProps: {
-          style: {
-            maxWidth: 'calc(100vw - 24px)',
-            maxHeight: 'calc(var(--visual-h, 100dvh) * 0.45)',
-            overflowY: 'auto' as const,
-          },
-        },
-      }
-    : undefined;
+  const menuOnPhone = mobile ? phoneMenuOptions : undefined;
   const createDatabase = () => {
     if (!context) return;
     createInlineDatabase(convex, { workspaceId: context.workspaceId, projectId }).then(
@@ -439,7 +442,10 @@ export function BlockNoteRender({
         formattingToolbar={false}
         sideMenu={!mobile}
         tableHandles={!mobile}
+        filePanel={false}
       >
+        {/* The app's own file panel: a button, not the browser's file field, and room made for it (F43). */}
+        <FilePanelController filePanel={DocumentFilePanel} floatingUIOptions={FILE_PANEL_BELOW} />
         {/* BlockNote's toolbar, with a file download that works in the desktop app (documentToolbar.tsx). */}
         <FormattingToolbarController
           formattingToolbar={() => <FormattingToolbar>{documentToolbarItems()}</FormattingToolbar>}
@@ -474,23 +480,4 @@ export function BlockNoteRender({
       </BlockNoteView>
     </div>
   );
-}
-
-/**
- * A wide table scrolls sideways inside its own box. While there is more to the right, the
- * edge fades (see editor.css), so a reader can tell the table goes on.
- */
-function cueTables(root: ParentNode) {
-  for (const table of root.querySelectorAll<HTMLElement>('.tableWrapper')) {
-    if (!table.dataset.cue) {
-      table.dataset.cue = 'on';
-      table.addEventListener('scroll', () => markOverflow(table), { passive: true });
-    }
-    markOverflow(table);
-  }
-}
-function markOverflow(table: HTMLElement) {
-  const more = table.scrollWidth - table.clientWidth - table.scrollLeft > 4;
-  const value = more ? 'true' : 'false';
-  if (table.dataset.more !== value) table.dataset.more = value;
 }
