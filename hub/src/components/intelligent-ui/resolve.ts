@@ -1067,8 +1067,9 @@ export function setWidgetValue(spec: UiPageSpecV1, set: ValueSet): UiPageSpecV1 
     if (next.templateKey === 'burn_tracker' && set.key === 'hardCap' && binding.unconfirmed) {
       const amount = set.value;
       if (amount === null || amount <= 0) return;
+      // The linked card is the one still waiting on this starting cap, whatever its id is now.
       walkBlocks(next.root, (card) => {
-        if (card.type !== 'kpi_card' || card.id !== 'kpi_month_spend') return;
+        if (card.type !== 'kpi_card') return;
         if (card.capTarget?.unconfirmed && card.capTarget.value === binding.value) {
           card.capTarget.value = amount;
           delete card.capTarget.unconfirmed;
