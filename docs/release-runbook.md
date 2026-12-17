@@ -87,7 +87,7 @@ GitHub's `windows-2025` runner compiles the app. A `krnl-2404` runner packs and 
 
 #### Before Windows is ever switched on
 
-- Get the owner's approval for hosted Windows release jobs and check runner availability.
+- Check runner availability. Rohit approved the two hosted jobs in [AGENTS.md](../AGENTS.md). Windows releases remain off until the owner enables them.
 - Restrict the `windows-signing` environment to `main` and `app-v*` tags.
 - Put the certificate, HSM, PKCS#11 module, credentials and time-stamping service in place.
 - Reserve the first opt-in for a signed rehearsal on `main`. Require it to pass before tagging.

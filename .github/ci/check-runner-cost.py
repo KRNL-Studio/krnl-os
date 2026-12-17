@@ -17,6 +17,11 @@ HOSTED_LINUX = {"backup.yml": {"backup", "restore-check"}, "uptime.yml": {"uptim
 HOSTED_CI = "ubuntu-24.04"
 HOSTED_CI_WORKFLOWS = {"hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml", "side-by-side.yml"}
 HOSTED_DESKTOP = {"macos-15", "macos-15-intel", "windows-2025"}
+# Only these release jobs may use windows-2025, for at most this many minutes.
+WINDOWS_RELEASE_LIMITS = {
+    ("krnl-release.yml", "windows"): 120,
+    ("krnl-release.yml", "open-windows"): 30,
+}
 SCHEDULES = {
     "backup.yml": {"17 2 * * *", "47 3 1 * *"},
     "hub-ci.yml": {"47 18 * * *"},
@@ -167,8 +172,8 @@ def validate(filename, text):
             raise ValueError(f"{job_id}: expected a job mapping")
         runner = job.get("runs-on")
         condition = job.get("if", "")
-        windows_release = filename == "krnl-release.yml" and job_id in {"windows", "open-windows"}
-        if windows_release and runner != "windows-2025":
+        windows_limit = WINDOWS_RELEASE_LIMITS.get((filename, job_id))
+        if windows_limit is not None and runner != "windows-2025":
             errors.append(f"{job_id}: requires windows-2025")
             continue
         if (pull_requests and isinstance(runner, list) and runner[:1] == ["self-hosted"] and
@@ -210,7 +215,7 @@ def validate(filename, text):
             continue
         elif isinstance(runner, str) and runner in HOSTED_DESKTOP:
             condition = job.get("if", "")
-            if windows_release:
+            if windows_limit is not None:
                 if not isinstance(condition, str) or normalized(condition) != WINDOWS_RELEASE_CONDITION:
                     errors.append(f"{job_id}: hosted Windows requires the opt-in switch and a release tag or rehearsal")
             elif filename not in HOSTED_CI_WORKFLOWS:
@@ -218,8 +223,9 @@ def validate(filename, text):
             elif not isinstance(condition, str) or normalized(condition) not in HOSTED_DESKTOP_CONDITIONS:
                 errors.append(f"{job_id}: hosted Mac or Windows must not run for a label or on a schedule")
             timeout = job.get("timeout-minutes", "")
-            if not isinstance(timeout, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", timeout) or int(timeout) > 120:
-                errors.append(f"{job_id}: hosted Mac or Windows requires a timeout of 1 to 120 minutes")
+            limit = windows_limit if windows_limit is not None else 120
+            if not isinstance(timeout, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", timeout) or int(timeout) > limit:
+                errors.append(f"{job_id}: hosted Mac or Windows requires a timeout of 1 to {limit} minutes")
         else:
             errors.append(f"{job_id}: runs-on is outside the allowlist")
     return errors

@@ -135,18 +135,18 @@ class RunnerCostTests(unittest.TestCase):
         switch = "needs.ui.outputs.windows == 'true' && "
         gate = ("!github.event.deleted && ( (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v'))"
                 " || github.event_name == 'workflow_dispatch' )")
-        extra = f"    needs: ui\n    timeout-minutes: 120\n    if: ${{{{ {switch}{gate} }}}}\n"
-        template = workflow("windows-2025", trigger="[push, workflow_dispatch, pull_request]", extra=extra)
-        self.assertTrue(validate("krnl-release.yml", template))
-        for name in ("windows", "open-windows"):
+        for name, limit in (("windows", 120), ("open-windows", 30)):
             with self.subTest(name=name):
+                extra = f"    needs: ui\n    timeout-minutes: {limit}\n    if: ${{{{ {switch}{gate} }}}}\n"
+                template = workflow("windows-2025", trigger="[push, workflow_dispatch, pull_request]", extra=extra)
+                self.assertTrue(validate("krnl-release.yml", template))
                 job = template.replace("example:", f"{name}:")
                 self.assertEqual(validate("krnl-release.yml", job), [])
                 for filename in ("krnld-release.yml", "krnl-ci.yml", "other.yml"):
                     self.assertTrue(validate(filename, job))
                 for original, replacement in ((switch, ""), ("needs.ui.outputs.windows", "vars.KRNL_WINDOWS_RELEASE"),
                                               ("refs/tags/app-v", "refs/"), ("workflow_dispatch", "pull_request"),
-                                              ("120", "180")):
+                                              (f"minutes: {limit}", f"minutes: {limit + 1}")):
                     self.assertTrue(validate("krnl-release.yml", job.replace(original, replacement)), original)
 
     def test_windows_release_jobs_refuse_runner_substitutions(self):
