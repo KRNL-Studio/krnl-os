@@ -118,9 +118,11 @@ const LONGEST_ADDRESS = `atlas://file/${'x'.repeat(40)}`;
 type Imported<Id> = { docId: Id; changed: boolean; revision: number; baseVersion: number };
 type ImportArgs = { markdown: string; sourceHash: string; expectedRevision?: number; baseVersion?: number };
 
+type Attachment = { storageId: string; size?: number };
+
 /** A page already imported from this file, as `knowledge.exportPage` describes it. */
 export type ImportedPage<Id> = {
-  attachments?: { storageId: string }[];
+  attachments?: Attachment[];
   doc: { _id: Id; sourceHash?: string; sourceRevision?: number; sourceBaseVersion?: number };
   revision: number;
   baseVersion: number;
@@ -133,15 +135,38 @@ export type ImportedPage<Id> = {
  */
 export type ImageImport<Id> = { result: Imported<Id>; failed?: unknown } | { existing: Id };
 
-export async function importHash(text: string) {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+export async function importHash(data: string | ArrayBuffer) {
+  const digest = await crypto.subtle.digest('SHA-256', typeof data === 'string' ? new TextEncoder().encode(data) : data);
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** Both servers list the files in upload order. Only resume if the same files are still there in that order. */
+/** Both servers list files in upload order. A matching list saves reading their bytes again. */
 async function pendingHash(hash: string, addresses: string[]) {
   if (!addresses.length) return hash + ':images';
   return hash + ':images:' + await importHash(addresses.join('\n'));
+}
+
+/** An upload can reach the page even if its reply never reaches us. Match each file once. */
+async function matchUploads(
+  images: InlineImage[],
+  attachments: Attachment[],
+  read: (storageId: string) => Promise<ArrayBuffer>,
+) {
+  const sizes = new Set(images.map(({ file }) => file.size));
+  const byHash = new Map<string, string[]>();
+  for (const { storageId, size } of attachments) {
+    if (size === undefined || !sizes.has(size)) continue;
+    const hash = await importHash(await read(storageId));
+    const matches = byHash.get(hash) ?? [];
+    matches.push('atlas://file/' + storageId);
+    byHash.set(hash, matches);
+  }
+  const previous = [];
+  for (const { file } of images) {
+    const hash = await importHash(await file.arrayBuffer());
+    previous.push(byHash.get(hash)?.shift());
+  }
+  return previous;
 }
 
 /**
@@ -167,6 +192,7 @@ export async function importWithImages<Id>(
     importDocument: (args: ImportArgs) => Promise<Imported<Id>>;
     upload: (docId: Id, file: File) => Promise<string>;
     detach?: (docId: Id, address: string) => Promise<void>;
+    read?: (storageId: string) => Promise<ArrayBuffer>;
     /**
      * The page imported from this file before, read without writing; undefined when there is none, and 'unknown' when
      * the library was too large to read to the end.
@@ -174,7 +200,7 @@ export async function importWithImages<Id>(
     find: () => Promise<ImportedPage<Id> | undefined | 'unknown'>;
   },
   file: { markdown: string; sourceHash: string },
-  existing?: { docId: Id; expectedRevision: number; baseVersion: number },
+  existing?: { docId: Id; expectedRevision: number; baseVersion: number; attachments?: Attachment[] },
 ): Promise<ImageImport<Id>> {
   const versions = existing ? { expectedRevision: existing.expectedRevision, baseVersion: existing.baseVersion } : {};
   const inline = takeInlineImages(file.markdown);
@@ -182,18 +208,29 @@ export async function importWithImages<Id>(
   const longest = new Map(inline.images.map((image) => [image.marker, LONGEST_ADDRESS]));
   if (tooMuchText(placeImages(inline.markdown, longest))) throw new Error(TOO_MUCH_TEXT);
   if (!inline.images.length) return { result: await steps.importDocument({ ...file, ...versions }) };
-  const previous: string[] = [];
+  let previous: (string | undefined)[] = [];
   let page: Imported<Id>;
   if (existing) {
     page = { docId: existing.docId, changed: false, revision: existing.expectedRevision, baseVersion: existing.baseVersion };
+    if (steps.read && existing.attachments?.length)
+      previous = await matchUploads(inline.images, existing.attachments, steps.read);
   } else {
     const found = await steps.find();
     if (found && found !== 'unknown') {
       const docId = found.doc._id;
       page = { docId, changed: false, revision: found.revision, baseVersion: found.baseVersion };
       if (alreadyImported(found, file.sourceHash)) return { result: page };
-      for (const attachment of found.attachments ?? []) previous.push('atlas://file/' + attachment.storageId);
-      if (!alreadyImported(found, await pendingHash(file.sourceHash, previous))) return { existing: docId };
+      const attachments = found.attachments ?? [];
+      const ordered = attachments.map((item) => 'atlas://file/' + item.storageId);
+      if (alreadyImported(found, await pendingHash(file.sourceHash, ordered))) {
+        previous = ordered;
+      } else {
+        const pending = found.doc.sourceHash;
+        const prefix = file.sourceHash + ':images';
+        if (!pending || (pending !== prefix && !pending.startsWith(prefix + ':'))) return { existing: docId };
+        if (!steps.read || !alreadyImported(found, pending)) return { existing: docId };
+        previous = await matchUploads(inline.images, attachments, steps.read);
+      }
     } else {
       page = await steps.importDocument({
         markdown: withPendingNotes(inline.markdown, longest),
@@ -205,11 +242,16 @@ export async function importWithImages<Id>(
   const { docId, revision: expectedRevision, baseVersion } = page;
   const addresses = new Map<string, string>();
   const added: string[] = [];
+  const discardUploads = async () => {
+    // The server refuses to detach a file that a page still uses. Keep the original error.
+    for (const address of added) await steps.detach?.(docId, address).catch(() => undefined);
+  };
   try {
     let failed: unknown;
     for (const [index, image] of inline.images.entries()) {
-      if (index < previous.length) {
-        addresses.set(image.marker, previous[index]);
+      const reused = previous[index];
+      if (reused) {
+        addresses.set(image.marker, reused);
         continue;
       }
       try {
@@ -230,10 +272,10 @@ export async function importWithImages<Id>(
       expectedRevision,
       baseVersion,
     });
+    if (!result.changed) await discardUploads();
     return failed ? { result, failed } : { result };
   } catch (failed) {
-    // The server refuses to detach a file that a page still uses. Keep the original error.
-    for (const address of added) await steps.detach?.(docId, address).catch(() => undefined);
+    await discardUploads();
     if (existing) throw failed;
     return { result: page, failed };
   }

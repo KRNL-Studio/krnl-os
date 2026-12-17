@@ -1023,3 +1023,65 @@ test.each(['write', 'replace'])('a failed %s detaches only the new uploads', asy
   }
   expect(detach).toHaveBeenCalledExactlyOnceWith('page', 'atlas://file/a');
 });
+
+test('when another import finishes first, only this import’s upload is detached', async () => {
+  const result = { docId: 'page', changed: false, revision: 2, baseVersion: 2 };
+  const detach = vi.fn().mockResolvedValue(undefined);
+  const steps = {
+    find: async () => undefined,
+    importDocument: vi.fn().mockResolvedValueOnce({ ...result, changed: true, revision: 1 }).mockResolvedValue(result),
+    upload: async () => 'atlas://file/late',
+    detach,
+  };
+  expect(await importWithImages(steps, { markdown: `![](${PNG})`, sourceHash: 'h' })).toEqual({ result });
+  expect(detach).toHaveBeenCalledExactlyOnceWith('page', 'atlas://file/late');
+});
+
+test('a retry after a lost upload reply reuses matching bytes once per image', async () => {
+  const file = { markdown: `![](${PNG} "a.png")\n\n![](${PNG} "b.png")`, sourceHash: 'h' };
+  const stored: File[] = [];
+  let saved = { markdown: '', sourceHash: '' };
+  let revision = 0;
+  const steps = {
+    find: async () => revision ? {
+      doc: { _id: 'page', sourceHash: saved.sourceHash, sourceRevision: revision, sourceBaseVersion: revision },
+      revision, baseVersion: revision,
+      attachments: stored.map((f, i) => ({ storageId: String(i), size: f.size })),
+    } : undefined,
+    importDocument: async (args: typeof saved) => {
+      saved = args;
+      revision++;
+      return { docId: 'page', changed: true, revision, baseVersion: revision };
+    },
+    upload: async (_id: string, image: File) => {
+      stored.push(image);
+      if (stored.length === 2) throw new Error('Reply lost');
+      return 'atlas://file/' + (stored.length - 1);
+    },
+    read: (id: string) => stored[Number(id)].arrayBuffer(),
+  };
+  expect(await importWithImages(steps, file)).toHaveProperty('failed');
+  expect(stored).toHaveLength(2);
+  expect(await importWithImages(steps, file)).toMatchObject({ result: { changed: true } });
+  expect(stored).toHaveLength(2);
+  expect(saved.markdown).toBe('![](atlas://file/0 "a.png")\n\n![](atlas://file/1 "b.png")');
+});
+
+test.each([false, true])('a retry checks the bytes and uploads only the missing image (replace: %s)', async (replace) => {
+  const file = { markdown: '![](data:image/png;base64,QQ==)\n\n![](data:image/png;base64,Qg==)', sourceHash: 'h' };
+  const importDocument = vi.fn().mockResolvedValue({ docId: 'page', changed: true, revision: 2, baseVersion: 2 });
+  const upload = vi.fn().mockResolvedValue('atlas://file/new');
+  const attachments = [{ storageId: 'other', size: 1 }, { storageId: 'b', size: 1 }];
+  const steps = {
+    find: async () => ({
+      doc: { _id: 'page', sourceHash: 'h:images', sourceRevision: 1, sourceBaseVersion: 1 },
+      revision: 1, baseVersion: 1, attachments,
+    }),
+    read: async (id: string) => new TextEncoder().encode(id === 'b' ? 'B' : 'C').buffer,
+    importDocument, upload,
+  };
+  const reviewed = { docId: 'page', expectedRevision: 1, baseVersion: 1, attachments };
+  await importWithImages(steps, file, replace ? reviewed : undefined);
+  expect(upload).toHaveBeenCalledOnce();
+  expect(importDocument.mock.calls[0][0].markdown).toBe('![](atlas://file/new)\n\n![](atlas://file/b)');
+});

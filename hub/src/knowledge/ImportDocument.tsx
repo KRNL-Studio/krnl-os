@@ -26,7 +26,7 @@ type PendingImport = ReturnType<typeof parseImportedDocument> & {
   sourceHash: string;
   filename: string;
 };
-type LatestDocument = { doc: Doc<'docs'>; revision: number; baseVersion: number; markdown: string };
+type LatestDocument = ImportedPage<Id<'docs'>> & { doc: Doc<'docs'>; markdown: string };
 
 const versionsOf = (version: LatestDocument) => ({
   expectedRevision: version.revision,
@@ -140,6 +140,12 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
                 importDocument: (args) => importDocument({ ...rest, ...args }),
                 upload: async (docId, image) =>
                   `atlas://file/${(await uploadDocumentAttachment(docId, image, getAccessToken)).storageId}`,
+                read: async (id) => {
+                  const stored = await backend.query(api.filesAccess.read, { storageId: id as Id<'_storage'> });
+                  const response = stored && await fetch(new URL(stored.url, location.href));
+                  if (!response?.ok) throw new Error('Could not check an uploaded image. Try again.');
+                  return response.arrayBuffer();
+                },
                 detach: async (docId, address) => {
                   const storageId = fileId(address);
                   if (storageId) await backend.mutation(api.filesAccess.detach, { docId, storageId });
@@ -148,7 +154,7 @@ export function useImportDocument({ workspaceId, projectId, folderId }: ImportTa
                 find: () => (copy ? Promise.resolve(undefined) : findImported(file.sourceId)),
               },
               { markdown, sourceHash },
-              version && !copy ? { docId: version.doc._id, ...versionsOf(version) } : undefined,
+              version && !copy ? { docId: version.doc._id, attachments: version.attachments, ...versionsOf(version) } : undefined,
             );
       if ('existing' in done) {
         await review(file, done.existing);
