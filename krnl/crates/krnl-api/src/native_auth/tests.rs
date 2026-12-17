@@ -398,8 +398,10 @@ async fn dropped_http_task_cancels_and_late_completion_never_grants() {
     assert!(guard(&app).is_ok());
     assert_eq!(rows(&app), before);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timed_out_or_stale_callback_cannot_publish_and_the_slot_is_released() {
+    // Let Tokio run the deadline only while idle. Both challenges see the same native clock.
+    let _clock = Clock::new();
     let (_app_dir, mut app, _) = app();
     let fake = Fake::default();
     app.install_native_verifier(fake.clone());
@@ -415,15 +417,10 @@ async fn timed_out_or_stale_callback_cannot_publish_and_the_slot_is_released() {
     assert_reauth(guard(&app));
     assert!(!app.native_auth.state.lock().unwrap().pending);
     assert_eq!(rows(&app), before);
-    // A stale answer is refused too. It is checked with the usual time limit, so a slow run cannot time out instead.
-    let (_app_dir, mut app, _) = self::app();
-    let fake = Fake::default();
-    app.install_native_verifier(fake.clone());
-    let app = Arc::new(app);
-    let before = rows(&app);
+    let at = Moment::now().unwrap();
     let old = Authenticated(Some(Moment {
-        monotonic: Moment::now().unwrap().monotonic.saturating_sub(Duration::from_secs(1)),
-        wall: SystemTime::now() - Duration::from_secs(1),
+        monotonic: at.monotonic - Duration::from_secs(1),
+        wall: at.wall - Duration::from_secs(1),
     }));
     let (started, reply) = fake.defer();
     let request = tokio::spawn(authenticate(app.clone()));

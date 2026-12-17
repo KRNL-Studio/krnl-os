@@ -1639,10 +1639,8 @@ mod tests {
     async fn rpc_limits_each_caller_before_running_anything() {
         let served = served("rpc-limit").await;
         served.app.rpc_limit.ceiling.set(2).unwrap();
-        // The limit counts in one-minute windows of the wall clock: pinned to the middle of one, the three
-        // requests cannot fall in two minutes and the third be let through.
-        let minute = (functions::now_ms() / 60_000.0).floor() * 60_000.0;
-        served.app.rpc_limit.pinned_now.set(minute + 30_000.0).unwrap();
+        // Keep all three requests in the same minute.
+        served.app.rpc_limit.pinned_now.set(30_000.0).unwrap();
         assert_eq!(status_of(&served, "/api/rpc", &[]).await, 200);
         assert_eq!(status_of(&served, "/api/rpc", &[]).await, 200);
         let (status, body) = send(&served, "POST", "/api/rpc", &[]).await;
