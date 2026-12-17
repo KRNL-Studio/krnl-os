@@ -522,6 +522,14 @@ jobs:
           security import "$RUNNER_TEMP/developer-id.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign > /dev/null
           rm -f "$RUNNER_TEMP/developer-id.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$kp" "$kc" > /dev/null
+          # codesign looks only in keychains on the search list, even with --keychain. This one goes first,
+          # so its own copy of the key is used. "Remove the keychain" takes it off again.
+          current=$(security list-keychains -d user | sed -E 's/^ *"|" *$//g')
+          keychains=()
+          while IFS= read -r path; do
+            if [ -n "$path" ] && [ "$path" != "$kc" ]; then keychains+=("$path"); fi
+          done <<< "$current"
+          security list-keychains -d user -s "$kc" "${keychains[@]}"
           # Its fingerprint, as the login keychain can hold another certificate with the same name.
           identity=$(security find-identity -v -p codesigning "$kc" | sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) "Developer ID Application: .*"$/\1/p')
           [ "$(printf '%s\n' "$identity" | grep -c .)" = 1 ] || { echo "expected one Developer ID Application identity in the .p12"; exit 1; }

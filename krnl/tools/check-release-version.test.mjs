@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { checkGitHubApp, checkReleaseVersion } from './check-release-version.mjs';
@@ -72,6 +72,28 @@ test('the Mac release signs with the fingerprint of the certificate it imported'
   const signs = body.split('\n').filter((line) => /^\s*codesign .*--sign /.test(line));
   assert.equal(signs.length, 3, 'krnld, the app and the .dmg');
   for (const line of signs) assert.match(line, /--keychain "\$KC" --sign "\$IDENTITY" /);
+});
+
+test('the Mac release puts its signing keychain first on the search list and keeps the others', () => {
+  // codesign finds an identity only in a keychain on the user's search list, even with --keychain.
+  const body = read('.github/workflows/krnl-release.yml');
+  const from = body.indexOf('# codesign looks only in keychains on the search list');
+  const set = 'security list-keychains -d user -s "$kc" "${keychains[@]}"';
+  const to = body.indexOf(set, from);
+  assert.ok(from > 0 && to > from && to < body.indexOf('security find-identity -v -p codesigning "$kc"'));
+  const steps = body.slice(from, to + set.length);
+  const run = (listing) => spawnSync('bash', ['-e', '-c', `set -o pipefail
+    security() { if [[ " $* " == *" -s "* ]]; then shift 4; printf '%s\\n' "$@"; else ${listing}; fi; }
+    kc=/tmp/signing.keychain-db
+    ${steps}`], { encoding: 'utf8' });
+  const listed = run(`printf '    "/Users/a b/login.keychain-db"\\n    "/tmp/signing.keychain-db"\\n    "/Users/a b/other.keychain"\\n'`);
+  assert.equal(listed.stderr, '');
+  assert.deepEqual(listed.stdout.trim().split('\n'), [
+    '/tmp/signing.keychain-db', '/Users/a b/login.keychain-db', '/Users/a b/other.keychain',
+  ]);
+  const failed = run('return 1');
+  assert.notEqual(failed.status, 0);
+  assert.equal(failed.stdout, '', 'a list that cannot be read is never replaced');
 });
 
 test('wrong, prefixed and prerelease tag versions fail', () => {
