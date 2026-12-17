@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import {
   entryMatches,
   feedSummary,
@@ -55,10 +55,13 @@ describe('releases', () => {
     expect(releaseWaits({ state: 'approved' }, undefined)).toBe(false);
   });
 
-  test('a row states one fact', () => {
+  test('a row states one fact', ({ onTestFinished }) => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(NOW);
+    onTestFinished(() => { clock.mockRestore(); });
     expect(releaseFact(release('a', { revision: 3, approvedRevision: 2 }))).toBe('Edited after approval');
     expect(releaseFact(release('a', { state: 'published', publishedAt: NOW }))).toBe('Sent 5 Dec');
     expect(releaseFact(release('a', { state: 'scheduled', scheduledAt: NOW + DAY }))).toBe('Sends 6 Dec');
+    expect(releaseFact(release('a', { state: 'published', publishedAt: new Date(2025, 11, 5).getTime() }))).toBe('Sent 5 Dec 2025');
     expect(releaseFact(release('a', { state: 'publishing' }))).toBe('Sending');
     expect(releaseFact(release('a', { revision: 4 }))).toBe('Revision 4');
   });

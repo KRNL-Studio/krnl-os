@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useUpdateIssue } from './optimistic';
 import { useNavigate, useParams } from 'react-router';
-import { format, formatDistanceToNowStrict } from 'date-fns';
+import { past, shortDay, stamp, timeLeft } from '@/lib/dates';
+import { Ago } from '@/lib/Ago';
 import {
   ArrowRightLeft,
   Bot,
@@ -84,7 +85,7 @@ function ClaimState({ claim }: { claim: { by: string; session?: string; lapsesAt
   return (
     <span className="flex min-w-0 items-baseline gap-1.5 px-2 text-sm">
       <span className="truncate">{who}</span>
-      <span className="shrink-0 text-xs text-subtle-foreground">{formatDistanceToNowStrict(claim.lapsesAt)} left</span>
+      <span className="shrink-0 text-xs text-subtle-foreground">{timeLeft(claim.lapsesAt, now)} left</span>
     </span>
   );
 }
@@ -431,8 +432,8 @@ function Loaded({
   const facts = (
     <>
       <p className="mt-4 text-xs text-subtle-foreground">
-        Updated {formatDistanceToNowStrict(lastTouched, { addSuffix: true })}
-        {issue.completedAt && <> · done {format(issue.completedAt, 'd MMM')}</>}
+        Updated <Ago at={lastTouched} />
+        {issue.completedAt && <> · done {shortDay(issue.completedAt)}</>}
       </p>
       <PanelBoundary label="GitHub section">
         <IssueGitHub issueId={issue._id} />
@@ -592,7 +593,7 @@ function Loaded({
                   }
                 >
                   <b className="font-medium text-foreground">{data.creator?.name}</b> created the issue ·{' '}
-                  {formatDistanceToNowStrict(issue.createdAt ?? issue._creationTime, { addSuffix: true })}
+                  <Ago at={issue.createdAt ?? issue._creationTime} />
                 </ActivityLine>
                 {activity.status === 'CanLoadMore' && (
                   <li>
@@ -613,7 +614,7 @@ function Loaded({
                         >
                           {entry.github.login ? `${entry.github.login} on GitHub` : 'GitHub'}
                         </a>{' '}
-                        {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
+                        {entry.body} · <Ago at={entry._creationTime} />
                       </ActivityLine>
                     ) : entry.source ? (
                       // A linked service opened or moved the issue. It links to its own record.
@@ -626,7 +627,7 @@ function Loaded({
                         >
                           {entry.source.name}
                         </a>{' '}
-                        {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
+                        {entry.body} · <Ago at={entry._creationTime} />
                       </ActivityLine>
                     ) : (
                       <ActivityLine
@@ -641,7 +642,7 @@ function Loaded({
                         }
                       >
                         <b className="font-medium text-foreground">{author?.name}</b> {entry.body} ·{' '}
-                        {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
+                        <Ago at={entry._creationTime} />
                       </ActivityLine>
                     )
                   ) : (
@@ -657,9 +658,9 @@ function Loaded({
                         <div className="issue-activity-heading flex items-baseline gap-2">
                           <span className="text-sm font-medium">{author?.name}</span>
                           {author?.kind === 'agent' && <span className="text-xs text-subtle-foreground">agent</span>}
-                          <Hint label={format(entry._creationTime, 'PPpp')}>
+                          <Hint label={stamp(entry._creationTime)}>
                             <time className="text-xs text-subtle-foreground">
-                              {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
+                              <Ago at={entry._creationTime} />
                             </time>
                           </Hint>
                           {/* A sent comment's files are taken off from its menu, never from the file itself. */}
@@ -667,7 +668,7 @@ function Loaded({
                             files={(files ?? []).filter((f) => f.activityId === entry._id)}
                             onRemove={(f) => removeFile({ issueId: issue._id, storageId: f.storageId })}
                             canRemove={(f) => canComment && mayRemoveFile(f)}
-                            label={`More actions: ${author?.name ?? 'comment'}, ${formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}`}
+                            label={`More actions: ${author?.name ?? 'comment'}, ${past(entry._creationTime)}`}
                             className="-my-1 ml-auto self-center opacity-0 group-hover/comment:opacity-100 focus-visible:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100 max-md:-my-3 max-md:opacity-100"
                           />
                         </div>

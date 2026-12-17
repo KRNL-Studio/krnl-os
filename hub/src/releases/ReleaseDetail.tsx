@@ -1,3 +1,4 @@
+import { past, shortAgo } from '@/lib/dates';
 import { useMemo, useState, type ReactNode } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { toast } from 'sonner';
@@ -28,7 +29,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
 import { AuthorMark, DestinationLogo } from './logos';
 import { NotInLocalApp } from './ReleasesPage';
-import { DELIVERY_LABEL, KIND_LABEL, KINDS, ago, authorOf, draftFrom, productLabel, releaseState, shortDate, useWhatChanged, webHref, type Kind, type Release, type WhatChanged } from './model';
+import { DELIVERY_LABEL, KIND_LABEL, KINDS, authorOf, draftFrom, productLabel, releaseState, shortDate, useWhatChanged, webHref, type Kind, type Release, type WhatChanged } from './model';
 
 const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
@@ -419,7 +420,7 @@ function Editor({ wc, release, trail }: { wc: WhatChanged; release: Release | nu
                         ) : (
                           <span key="state" className="text-muted-foreground">{DELIVERY_LABEL[d.state]}</span>
                         ),
-                        `r${d.revision} · ${ago(d.updatedAt)}`,
+                        `r${d.revision} · ${shortAgo(d.updatedAt)}`,
                       ]}
                     />
                   );
@@ -430,7 +431,7 @@ function Editor({ wc, release, trail }: { wc: WhatChanged; release: Release | nu
 
           {release && (
             <p className="mt-6 text-xs text-subtle-foreground">
-              {published ? `Sent ${shortDate(release.publishedAt)}` : `Updated ${ago(release.updatedAt)}`}
+              {published ? `Sent ${shortDate(release.publishedAt)}` : `Updated ${past(release.updatedAt)}`}
             </p>
           )}
         </aside>

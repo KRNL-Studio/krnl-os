@@ -7,6 +7,7 @@ import {
   sanitizeFilter,
   valueFromText,
 } from '../src/databases/filterRules';
+import { chipParts } from '../src/databases/filterWords';
 import { optionTone } from '../src/databases/optionTone';
 import type { Filter, Property } from '../shared/databases';
 
@@ -22,6 +23,14 @@ const title: Property = { id: 'title', name: 'Name', type: 'title' };
 const properties = [status, due, count, title];
 
 describe('filter conditions', () => {
+  test('a chip names the selected day for both dates and timestamps', () => {
+    const created: Property = { id: 'made', name: 'Made', type: 'created_time' };
+    const at = Date.UTC(2026, 8, 3);
+    expect(chipParts({ propertyId: 'made', op: 'gte', value: at }, created, []).values).toEqual(['3 Sep 2026']);
+    expect(chipParts({ propertyId: 'due', op: 'gte', value: { start: '2026-09-03' } }, due, []).values).toEqual(['3 Sep 2026']);
+    expect(chipParts({ propertyId: 'due', op: 'within_next', value: 1 }, due, []).values).toEqual(['1 day']);
+  });
+
   test('a condition with no value is incomplete until its value is typed', () => {
     expect(completeCondition({ propertyId: 'status', op: 'equals', value: '' }, status)).toBe(false);
     expect(completeCondition({ propertyId: 'status', op: 'equals', value: 'todo' }, status)).toBe(true);

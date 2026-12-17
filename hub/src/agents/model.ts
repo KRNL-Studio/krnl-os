@@ -1,4 +1,4 @@
-import { formatDistanceToNowStrict } from 'date-fns';
+import { past } from '@/lib/dates';
 import type { FunctionReturnType } from 'convex/server';
 import type { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -24,7 +24,7 @@ export function agentState(m: Member, now: number) {
     label: online
       ? s.doing || 'Online'
       : s
-        ? `Seen ${formatDistanceToNowStrict(s.lastSeen, { addSuffix: true })}`
+        ? `Seen ${past(s.lastSeen, now)}`
         : 'Never connected',
     online,
     summonable: !!s?.runner,
@@ -83,15 +83,7 @@ export function stepOf(run: Run['run']): string | undefined {
   return line || undefined;
 }
 
-/** How long, as a short mono fact on the page's minute clock: <1m, 12m, 1h 04m, 3d. */
-export function elapsed(ms: number): string {
-  const m = Math.floor(Math.max(0, ms) / 60_000);
-  if (m < 1) return '<1m';
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ${String(m % 60).padStart(2, '0')}m`;
-  return `${Math.floor(h / 24)}d`;
-}
+export { elapsed } from '@/lib/dates';
 
 export type Device = { keyId: Id<'apiKeys'>; name: string; hosts: Member[]; status: NonNullable<Member['status']> };
 

@@ -22,7 +22,7 @@ import { useWorkspace } from '@/shell/workspace';
 import { CancelWorkspaceDeletion } from '@/shell/ClosingBanner';
 import { errorText } from '@/lib/errors';
 import { composing, isMac } from '@/lib/keys';
-import { deletionDay } from '../../shared/deletion';
+import { deletionDay } from '@/lib/dates';
 import { useAuth } from '@/auth';
 import localProfile from './localProfileConfirm.txt?raw';
 import { useDeletionGrace } from '../lib/useDeletionGrace';

@@ -1,3 +1,4 @@
+import { day } from '@/lib/dates';
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { ChevronRight, X } from 'lucide-react';
@@ -237,10 +238,10 @@ export function DocProperties({
                 size="sm"
                 onClick={() => onSettings('review')}
                 className={`${triggerClass} ${overdue ? 'text-danger-fg' : ''}`}
-                aria-label={`Review by ${new Date(reviewDue).toLocaleDateString()}. Open settings`}
+                aria-label={`Review by ${day(reviewDue)}. Open settings`}
               >
                 {overdue ? 'Overdue, ' : ''}
-                {new Date(reviewDue).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}
+                {day(reviewDue)}
               </Button>
             </Field>
           )}

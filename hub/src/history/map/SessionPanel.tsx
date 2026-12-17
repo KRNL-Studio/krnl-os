@@ -1,5 +1,5 @@
 import { useQuery } from 'convex/react';
-import { format } from 'date-fns';
+import { day } from '@/lib/dates';
 import { ArrowRight, Circle, CircleAlert, Diamond, X } from 'lucide-react';
 import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
@@ -41,7 +41,7 @@ export function SessionPanel({ id, base, onClose, onOpen }: { id: string; base: 
           {data === undefined ? <Skeleton className="h-2.5 w-3/4" /> : <h2 className="type-section">{s?.heading ?? s?.title ?? 'This session does not exist or was deleted'}</h2>}
           {s && (
             <p className="mt-1 text-xs text-subtle-foreground">
-              {s.project} · {sourceName(s.source)}{s.branch ? ` · ${s.branch}` : ''} · {format(s.endedAt, 'd MMM yyyy')} · {s.messageCount} messages
+              {s.project} · {sourceName(s.source)}{s.branch ? ` · ${s.branch}` : ''} · {day(s.endedAt)} · {s.messageCount} messages
             </p>
           )}
         </div>
