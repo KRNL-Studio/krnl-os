@@ -1556,6 +1556,9 @@ pub(crate) fn create_issue(ctx: &Ctx, w: &Write, me: &Doc, a: &CreateIssueArgs) 
     }
     let place = Place { project_id: Some(project_id.clone()), folder_id: a.folder_id.clone(), ..Place::default() };
     assert_can_at(ctx, w, me, &place, Feature::Issues, Level::Edit, "item")?;
+    if str_of(&project, "status") == "archived" {
+        return Err(bad(format!("{} is archived. Restore it to create issues in it.", str_of(&project, "name"))));
+    }
     let title = js_slice(js_trim(&a.title), 300);
     if title.is_empty() {
         return Err(bad("Give the issue a title"));

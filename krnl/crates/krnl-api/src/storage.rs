@@ -142,10 +142,59 @@ pub fn link_expiry(now: u64) -> u64 {
     (now + DOWNLOAD_TTL_MS).div_ceil(LINK_WINDOW_MS) * LINK_WINDOW_MS
 }
 
-// TS: hub/server/files.ts:23
+// TS: hub/server/files.ts (STORED_FILE_CSP)
 /// The policy every stored file is served with: an opaque origin, and nothing it may load or run. An image
 /// shown in place in an `<img>` is not affected (an image's own policy only governs it as a document).
 pub(crate) const STORED_FILE_CSP: &str = "sandbox; default-src 'none'; frame-ancestors 'none'";
+
+// TS: hub/server/files.ts (servedAs). A stored file is someone's bytes, under whatever type they gave it,
+// on the core's own origin. Only a picture, a sound or a video, which the UI shows or plays in place, is
+// sent under its own type. Every other file, whatever its type (HTML, SVG, XML, JavaScript, CSS, JSON, PDF
+// or anything unknown), is sent as plain bytes to save. So no page can load a stored file as a script or a
+// style sheet, and a browser never shows one as a page. The type the uploader gave stays in the file's
+// metadata, for the UI.
+const PICTURES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+const SENT_AS_THEMSELVES: &[&str] = &[
+    "image/avif",
+    "image/bmp",
+    "video/mp4",
+    "video/webm",
+    "video/ogg",
+    "video/quicktime",
+    "video/x-m4v",
+    "video/3gpp",
+    "video/x-matroska",
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/mp4",
+    "audio/x-m4a",
+    "audio/aac",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/wave",
+    "audio/ogg",
+    "audio/webm",
+    "audio/flac",
+    "audio/x-flac",
+    "audio/aiff",
+    "audio/x-aiff",
+];
+/// How a stored file is sent: under its own type (parameters dropped) or as bytes, and whether a browser
+/// shows it in place.
+pub(crate) fn served_as(stored: &str) -> (&'static str, bool) {
+    let bare: String = stored
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || "!#$&^_.+/-".contains(*c))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if let Some(t) = PICTURES.iter().copied().find(|t| *t == bare) {
+        return (t, true);
+    }
+    match SENT_AS_THEMSELVES.iter().copied().find(|t| *t == bare) {
+        Some(t) => (t, false),
+        None => ("application/octet-stream", false),
+    }
+}
 
 fn private_headers() -> [(HeaderName, &'static str); 3] {
     [
@@ -644,8 +693,43 @@ pub fn put_bytes(w: &Write, key: &str, bytes: &[u8]) -> Result<()> {
 
 // TS: hub/server/blobs.ts:134
 pub fn read_range(r: &Read, key: &str, size: u64, start: u64, end: u64) -> Result<Vec<u8>> {
+    finish_range(read_range_here(r, key, size, start, end)?)
+}
+
+fn finish_range((mut out, rest): (Vec<u8>, Option<RestElsewhere>)) -> Result<Vec<u8>> {
+    if let Some(rest) = rest {
+        out.extend(rest.fetch()?);
+    }
+    Ok(out)
+}
+
+/// Fetch remote bytes only after returning the database reader to the pool.
+fn stored_range(app: &App, key: &str, size: u64, start: u64, end: u64) -> Result<Vec<u8>> {
+    finish_range(app.store.read(|r| read_range_here(r, key, size, start, end))?)
+}
+
+/// The part of a stored file's bytes that moved to the object store since a read began, to fetch once it ends.
+struct RestElsewhere {
+    remote: Remote,
+    /// The database's path as SQLite names it, which finds this core's object store client.
+    db: Option<std::path::PathBuf>,
+    from: u64,
+    end: u64,
+    size: u64,
+}
+
+impl RestElsewhere {
+    fn fetch(&self) -> Result<Vec<u8>> {
+        let client = storage_s3::client_for(self.db.as_deref(), &self.remote.bucket)?;
+        client.get_range_of(&self.remote.object, self.from, self.end, Some(self.size))
+    }
+}
+
+/// `read_range`, but the bytes that moved to the object store are left for the caller to fetch after the read:
+/// a fetch can take a long while, and the read holds one of the store's few readers.
+fn read_range_here(r: &Read, key: &str, size: u64, start: u64, end: u64) -> Result<(Vec<u8>, Option<RestElsewhere>)> {
     if size == 0 || end < start {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let chunk_bytes = ATTACHMENT_CHUNK_BYTES as u64;
     let mut offset = start;
@@ -662,16 +746,15 @@ pub fn read_range(r: &Read, key: &str, size: u64, start: u64, end: u64) -> Resul
         let Some(part) = part.filter(|p| !p.is_empty()) else {
             // Moved to the object store since: the rest is read from there.
             if let Some(remote) = remote_object(r, key)? {
-                let client = storage_s3::client_for(r.conn().path().map(std::path::Path::new), &remote.bucket)?;
-                out.extend(client.get_range_of(&remote.object, offset, end, Some(size))?);
-                return Ok(out);
+                let db = r.conn().path().map(std::path::PathBuf::from);
+                return Ok((out, Some(RestElsewhere { remote, db, from: offset, end, size })));
             }
             return Err(AppError::app("not_found", "File removed during download").into());
         };
         offset += part.len() as u64;
         out.extend_from_slice(&part);
     }
-    Ok(out)
+    Ok((out, None))
 }
 
 // TS: hub/server/files.ts:111
@@ -1105,8 +1188,7 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
         _ => (0, size.saturating_sub(1), false),
     };
     let length = if size == 0 { 0 } else { end - start + 1 };
-    let content_type = &file.authorized.content_type;
-    let inline = matches!(content_type.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp");
+    let (served_type, inline) = served_as(&file.authorized.content_type);
     let name = &file.authorized.name;
     let disposition = format!(
         "{}; filename=\"{}\"; filename*=UTF-8''{}",
@@ -1127,7 +1209,7 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
     let values = [
         (header::CACHE_CONTROL, format!("private, max-age={cache_for}")),
         (header::ACCEPT_RANGES, "bytes".into()),
-        (header::CONTENT_TYPE, content_type.clone()),
+        (header::CONTENT_TYPE, served_type.to_owned()),
         (header::CONTENT_LENGTH, length.to_string()),
         (header::CONTENT_DISPOSITION, disposition),
     ];
@@ -1181,7 +1263,7 @@ fn download_body(app: Arc<App>, key: String, size: u64, start: u64, end: u64) ->
                 return None;
             }
             let last = (offset + READ_CHUNK_BYTES - 1).min(end);
-            let read = tokio::task::spawn_blocking(move || app.store.read(|r| read_range(r, &key, size, offset, last)))
+            let read = tokio::task::spawn_blocking(move || stored_range(&app, &key, size, offset, last))
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r);
@@ -1961,7 +2043,7 @@ fn offload_one(app: &App, client: &S3Client, id: &str, key: &str, size: u64) -> 
     })?;
     let mut hash = Sha256::new();
     if size <= client.config.multipart_threshold {
-        let bytes = if size == 0 { Vec::new() } else { app.store.read(|r| read_range(r, key, size, 0, size - 1))? };
+        let bytes = if size == 0 { Vec::new() } else { stored_range(app, key, size, 0, size - 1)? };
         hash.update(&bytes);
         client.put(&remote.object, bytes::Bytes::from(bytes))?;
     } else {
@@ -1980,7 +2062,7 @@ fn offload_one(app: &App, client: &S3Client, id: &str, key: &str, size: u64) -> 
             })
         };
         client.put_multipart(&remote.object, size, started, |offset, length| {
-            let part = app.store.read(|r| read_range(r, key, size, offset, offset + length - 1))?;
+            let part = stored_range(app, key, size, offset, offset + length - 1)?;
             hash.update(&part);
             Ok(part)
         })?;

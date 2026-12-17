@@ -529,7 +529,7 @@ export function resolveKpi(block: KpiCardBlock, source: UiDataSource, ctx: Resol
     const value = aggregate(rows, block.propertyId, block.aggregation);
     const format = block.aggregation === 'count' ? 'number' : block.format;
     let cap: KpiData['cap'];
-    if (block.capTarget) {
+    if (block.capTarget && !block.capTarget.unconfirmed) {
       const ratio = (value ?? 0) / block.capTarget.value;
       const warnAt = block.capTarget.warnAt ?? 0.8;
       const left = block.capTarget.value - (value ?? 0);
@@ -857,7 +857,7 @@ export function resolveWidgetReads(
     out.reads[read.key] = null;
     if (!binding || binding.kind !== read.kind) continue;
     if (binding.kind === 'value') {
-      out.reads[read.key] = { kind: 'value', value: binding.value };
+      out.reads[read.key] = { kind: 'value', value: binding.unconfirmed ? null : binding.value };
       continue;
     }
     const path: BindingPath = ['bindings', read.key];
@@ -1040,6 +1040,42 @@ export function repairBinding(spec: UiPageSpecV1, repair: BindingRepair): UiPage
     if (!at || typeof at !== 'object' || !Object.prototype.hasOwnProperty.call(at, last)) return;
     if (typeof (at as Record<string | number, unknown>)[last] !== 'string') return;
     (at as Record<string | number, unknown>)[last] = repair.propertyId;
+    applied = true;
+  });
+  if (!applied) return null;
+  return validateUiPageSpec(next).ok ? next : null;
+}
+
+/** A number a person gives a widget's `value` read, such as the cash a burn tracker has no way to know. */
+export type ValueSet = { blockId: string; key: string; value: number | null };
+
+/**
+ * A copy of the spec with one embedded widget's `value` binding set to a number, or null when the set is not
+ * one: no such block, a key the block does not bind as a value, a number that is not finite, or a result that
+ * would not validate. The original is left alone.
+ */
+export function setWidgetValue(spec: UiPageSpecV1, set: ValueSet): UiPageSpecV1 | null {
+  if (typeof set.key !== 'string' || RESERVED_KEYS.has(set.key)) return null;
+  if (set.value !== null && !Number.isFinite(set.value)) return null;
+  const next = structuredClone(spec);
+  let applied = false;
+  walkBlocks(next.root, (block) => {
+    if (applied || block.id !== set.blockId || block.type !== 'embedded_widget') return;
+    if (!Object.prototype.hasOwnProperty.call(block.bindings, set.key)) return;
+    const binding = block.bindings[set.key];
+    if (binding.kind !== 'value' || binding.valueType !== 'number') return;
+    if (next.templateKey === 'burn_tracker' && set.key === 'hardCap' && binding.unconfirmed) {
+      const amount = set.value;
+      if (amount === null || amount <= 0) return;
+      walkBlocks(next.root, (card) => {
+        if (card.type !== 'kpi_card' || card.id !== 'kpi_month_spend') return;
+        if (card.capTarget?.unconfirmed && card.capTarget.value === binding.value) {
+          card.capTarget.value = amount;
+          delete card.capTarget.unconfirmed;
+        }
+      });
+    }
+    block.bindings[set.key] = { kind: 'value', valueType: 'number', value: set.value };
     applied = true;
   });
   if (!applied) return null;

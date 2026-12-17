@@ -107,18 +107,18 @@ description what it changes for people and how you checked it.
 
 ## CI for pull requests from forks
 
-Our full CI runs on paid VMs and on our own machines, and its jobs skip a pull request from a
-fork. A fork's pull request gets a smaller set of checks on GitHub's runners
-(`.github/workflows/fork-pr.yml`), once a maintainer has approved its workflows: lint, type
-checks, builds, the package checks and the CI policy, but not the hub and core test suites. Once a maintainer has read the change, they push it to a branch in this repository
-and open a pull request from that branch, which runs the full CI.
+A pull request from a fork runs our checks on GitHub's runners once a maintainer has approved its
+workflows. It gets no secrets and a read-only token. A few jobs skip a fork: the side-by-side
+comparison, and the desktop keychain check and release builds, which run on our own machines. If
+your change needs them, a maintainer will push it to a branch in this repository and open a pull
+request from that branch.
 
 ## Licence and contributor licence agreement
 
 KRNL OS is source available, not open source. It is under the PolyForm Noncommercial License
 1.0.0 (see [LICENSE](LICENSE)): anyone may use, change and share it free of charge for a
-noncommercial purpose, and any commercial use needs a commercial licence, which the licensor,
-Rohit Goyal, sells. The connectors (`packages/connectors/`) and the dev mode SDK
+noncommercial purpose, and any commercial use needs a commercial licence, which Rohit Goyal, who
+holds the copyright, sells. The connectors (`packages/connectors/`) and the dev mode SDK
 (`packages/devmode/`) are under the MIT License.
 
 Because KRNL OS is also sold under commercial licences, we need the right to include your work in

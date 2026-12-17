@@ -13,18 +13,15 @@ import { Button } from '@/components/ui/button';
 import { isMac } from '@/lib/keys';
 import { cn } from '@/lib/utils';
 import { AddHomeDialog, type AddHost } from './AddHomeDialog';
+import { useCloudCommands } from './CloudSignIn';
 import { homesEnabled } from './connection';
 import { switchHome, useDockSwitcher, useHomeList, useHomesContext } from './context';
-import { HostBadge, StatusDot } from './HomeBadge';
+import { homeLabel, HostBadge, StatusDot } from './HomeBadge';
 import { ManageHomesDialog } from './ManageHomesDialog';
 import { useHomeStatuses, type HomeStatus } from './status';
-import { isRemote, type HostType, type WorkspaceHome } from './types';
+import type { HostType, WorkspaceHome } from './types';
 
-/** The name a home goes by in the menus: this machine's own core is "This Mac" or "This computer" (spec 4.2, 6.6). */
-export function homeLabel(home: WorkspaceHome, mac = isMac): string {
-  if (isRemote(home)) return home.name;
-  return mac ? 'This Mac' : 'This computer';
-}
+export { homeLabel };
 
 /** One icon per kind of host, for a remote home in the workspace menu. */
 export const HOST_ICON: Record<HostType, LucideIcon> = { local: isMac ? Laptop : Monitor, vps: Server, cloud: Cloud };
@@ -42,6 +39,8 @@ export function useHomeChoices(): null | {
   open: (id: string) => void;
   /** Opens Add Remote Home, with KRNL Cloud chosen when `host` says so. */
   add: (host?: AddHost) => void;
+  /** Whether this app can sign in to KRNL Cloud (its keychain says; KRNL Cloud is not asked). */
+  cloud: boolean;
   manage: () => void;
   dialogs: ReactNode;
 } {
@@ -57,6 +56,7 @@ function useChoices(ctx: Ctx | null) {
   // The host the dialog opens on, or false while it is closed.
   const [adding, setAdding] = useState<AddHost | false>(false);
   const [managing, setManaging] = useState(false);
+  const cloud = useCloudCommands(ctx?.env.bridge ?? null) === true;
   if (!ctx) return null;
   const { env, home: current } = ctx;
   return {
@@ -65,6 +65,7 @@ function useChoices(ctx: Ctx | null) {
     statuses,
     open: (id: string) => switchHome(ctx.registry, id),
     add: (host?: AddHost) => setAdding(host === 'cloud' ? 'cloud' : 'vps'),
+    cloud,
     manage: () => setManaging(true),
     dialogs: (
       <>
@@ -151,14 +152,14 @@ function Switcher({ className, ctx }: { className?: string; ctx: Ctx }) {
             <Button
               variant="ghost"
               data-testid="home-switcher"
-              aria-label={`Home: ${current.name}. Switch home`}
+              aria-label={`Home: ${homeLabel(current)}. Switch home`}
               className={cn('h-7 w-full min-w-0 justify-start gap-2 border-0 px-2 text-left font-normal max-md:h-11', className)}
             />
           }
         >
           <StatusDot status={status} />
-          <span className="truncate font-medium text-foreground">{current.name}</span>
-          <HostBadge hostType={current.hostType} />
+          <span className="truncate font-medium text-foreground">{homeLabel(current)}</span>
+          <HostBadge hostType={current.hostType} label={homeLabel(current)} />
           <ChevronsUpDown className="ml-auto size-3.5 shrink-0 text-faint-foreground" aria-hidden />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" width="md">
@@ -167,8 +168,8 @@ function Switcher({ className, ctx }: { className?: string; ctx: Ctx }) {
             {homes.map((h) => (
               <DropdownMenuItem key={h.id} data-home={h.id} onClick={() => choices.open(h.id)}>
                 <StatusDot status={statuses[h.id] ?? 'checking'} />
-                <span className="min-w-0 flex-1 truncate">{h.name}</span>
-                <HostBadge hostType={h.hostType} />
+                <span className="min-w-0 flex-1 truncate">{homeLabel(h)}</span>
+                <HostBadge hostType={h.hostType} label={homeLabel(h)} />
                 <Check
                   className={cn('size-3.5', h.id === current.id ? 'opacity-100' : 'opacity-0')}
                   aria-label={h.id === current.id ? 'Open now' : undefined}

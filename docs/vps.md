@@ -220,7 +220,7 @@ runs out after an hour, a day or seven days (a day unless you say otherwise).
 **From the app.** Open the server's home as an admin, then **Settings → Devices**. **Invite a device**
 makes an invite for another device of yours, or for someone else (a new person, by name and email,
 and an admin of the server if you tick it). Copy the link it shows: it is shown only once. The person
-pastes it into **Add remote home**, which fills the server's address in from it. The same page lists
+pastes it into **Add a remote home**, which fills the server's address in from it. The same page lists
 the devices signed in with an invite, with **Revoke** to sign one out at once, and the invites not
 yet used, with **Withdraw**.
 

@@ -170,6 +170,7 @@ pub(crate) struct Mock {
     /// Answer ranged reads with a Content-Range for other bytes than were asked for.
     pub wrong_range: bool,
     pub ignore_range: bool,
+    before_get: Option<Box<dyn FnOnce() + Send>>,
     pub before_head: Option<Box<dyn FnOnce() + Send>>,
     pub fail_head_once: Option<String>,
     /// Answer ranged reads with this many bytes fewer than asked, the range claimed in full.
@@ -409,6 +410,9 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
             StatusCode::OK.into_response()
         }
         ("GET", None, None, false) => {
+            if let Some(before) = mock.before_get.take() {
+                before();
+            }
             let Some(object) = mock.objects.get(&key) else { return s3_error(StatusCode::NOT_FOUND, "NoSuchKey") };
             if mock.ignore_range {
                 return (StatusCode::OK, object.clone()).into_response();
@@ -648,6 +652,32 @@ fn offload(w: &World) -> Offloaded {
 fn with_store(w: &World, config: S3Config) {
     w.app.install_blob_store(config);
     w.app.set_blob_delete_grace(std::time::Duration::ZERO);
+}
+
+#[tokio::test]
+async fn a_download_offloaded_after_the_headers_releases_its_reader_before_the_get() {
+    let s3 = mock_s3();
+    let w = World::new("s3-reader");
+    with_store(&w, s3.config("ws/one"));
+    let bytes = pattern(128);
+    let (_, url) = attached(&w, &bytes);
+    let req = Request::builder().uri(&url[url.find("/api/").unwrap()..]).header(header::RANGE, "bytes=5-9");
+    let answer = storage::serve_file(State(w.app.clone()), req.body(Body::empty()).unwrap()).await;
+    assert_eq!(answer.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(offload(&w).uploaded, 1);
+
+    // Mark the next reader with a connection-local setting. The bucket should find it back in the pool.
+    w.app.store.read(|r| Ok(r.conn().pragma_update(None, "cache_size", 1234)?)).unwrap();
+    let app = w.app.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    s3.state.lock().unwrap().before_get = Some(Box::new(move || {
+        let value =
+            app.store.read(|r| Ok(r.conn().query_row("pragma cache_size", [], |row| row.get::<_, i64>(0))?)).unwrap();
+        tx.send(value).unwrap();
+    }));
+    let part = axum::body::to_bytes(answer.into_body(), 128).await.unwrap();
+    assert_eq!(part[..], bytes[5..=9]);
+    assert_eq!(rx.try_recv().unwrap(), 1234);
 }
 
 #[tokio::test]

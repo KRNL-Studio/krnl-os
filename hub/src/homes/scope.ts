@@ -15,6 +15,30 @@ export function homeScopedKey(key: string, homeId: string | null | undefined): s
   return !homeId || homeId === LOCAL_HOME_ID ? key : `${prefixOf(homeId)}${key}`;
 }
 
+// Outside the home prefix so a late write from another window still sees the removal.
+const removedKey = (id: string) => `krnl.removedHome.${id}`;
+
+export function homeRemoved(key: string, storage: Pick<Storage, 'getItem'> | null = safeStorage()) {
+  const end = key.indexOf(':');
+  if (!key.startsWith(MARK) || end < MARK.length) return false;
+  return storage?.getItem(removedKey(key.slice(MARK.length, end))) === '1';
+}
+
+export function saveHomeItem(storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null, key: string, value: string) {
+  if (!storage || homeRemoved(key, storage)) return false;
+  storage.setItem(key, value);
+  // The other window can remove the home between the check and the write.
+  if (!homeRemoved(key, storage)) return true;
+  storage.removeItem(key);
+  return false;
+}
+
+export function markHomeRemoved(homeId: string, storage = safeStorage()) {
+  if (homeId === LOCAL_HOME_ID || !storage) throw new Error('This device cannot record the removal.');
+  storage.setItem(removedKey(homeId), '1');
+  return () => storage.removeItem(removedKey(homeId));
+}
+
 /** Drop everything kept in `storage` for a home that was removed. */
 export function forgetHomeData(homeId: string, storage: Storage | null = safeStorage()) {
   if (!storage || homeId === LOCAL_HOME_ID) return;
@@ -31,7 +55,7 @@ export function forgetHomeData(homeId: string, storage: Storage | null = safeSto
   }
 }
 
-function safeStorage(): Storage | null {
+export function safeStorage(): Storage | null {
   try {
     return typeof localStorage === 'undefined' ? null : localStorage;
   } catch {

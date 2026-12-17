@@ -64,8 +64,16 @@
   gap: 4px;
   flex: 1 1 auto;
   min-width: 0;
+  /* Over the hairline, so the active tab's underline covers it. */
+  margin-bottom: -1px;
   overflow: hidden;
 }
+.db-viewbar-lead > [data-slot='tabs'],
+.db-viewbar-lead > .db-linked-head,
+.db-viewbar-lead > .db-linked-head > [data-slot='tabs'] { align-self: stretch; }
+/* The strip fills the bar (min-height undoes the phone's 48 px, mobile.css), so the underline lands on the hairline. */
+.db-viewbar-lead [role='tablist'] { height: 100%; min-height: 0; }
+.db-viewbar-lead [data-slot='tabs-trigger']::after { bottom: 0; }
 .db-tools { display: flex; align-items: center; gap: 4px; flex: none; }
 .db-count {
   display: inline-grid;
@@ -99,9 +107,22 @@
 }
 @media (max-width: 767px) {
   .db-page-body { padding: 16px 16px 48px; }
-  /* One 44 px row that never wraps: the tabs scroll in what the tools leave. */
+  /* The tabs get a 44 px row of their own above the tools; its hairline is drawn first, under the underline. */
   .db-viewbar { height: var(--h-44); gap: 4px; }
-  .db-viewbar-lead [role='tablist'] { mask-image: linear-gradient(to right, var(--foreground) calc(100% - 16px), transparent); }
+  .db-viewbar:has(> .db-viewbar-lead) { flex-wrap: wrap; height: auto; border-bottom: 0; }
+  .db-viewbar > .db-viewbar-lead { position: relative; flex: 1 0 100%; height: var(--h-44); margin-bottom: 0; }
+  .db-viewbar > .db-viewbar-lead::before {
+    content: '';
+    position: absolute;
+    inset: auto 0 0;
+    height: 1px;
+    background: var(--border);
+  }
+  .db-viewbar-lead + .db-tools { height: var(--h-44); margin-left: auto; }
+  .db-viewbar-lead [role='tablist'] {
+    padding-inline-end: 16px; /* The fade falls on this, so a tab that fits is never cut. */
+    mask-image: linear-gradient(to right, var(--foreground) calc(100% - 16px), transparent);
+  }
   .db-tools { gap: 0; }
   .db-search-field { width: 9rem; }
   .db-search-field input { height: var(--h-44); }
@@ -149,7 +170,6 @@
   overflow-y: auto;
   border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
   padding: 0 0 env(safe-area-inset-bottom);
-  gap: 0;
 }
 .db-sheet-panel .db-panel-head { padding-right: calc(52px + env(safe-area-inset-right, 0px)); }
 
@@ -172,19 +192,21 @@
   width: 100%;
   overflow: auto;
   font-size: var(--text-sm);
-  outline: none;
   scrollbar-gutter: stable;
 }
 .db-grid:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .db-grid-canvas { background: var(--background); color: var(--foreground); touch-action: pan-x pan-y; }
-.db-grid-header {
-  position: sticky;
-  top: 0;
-  z-index: 10;
-  display: flex;
-  height: var(--h-32);
-  background: var(--background);
-  border-bottom: 1px solid var(--border-strong);
+/* The header and the totals keep to the grid's top and bottom as it scrolls. */
+.db-grid-header,
+.db-grid-totals { position: sticky; z-index: 10; display: flex; background: var(--background); }
+.db-grid-header { top: 0; height: var(--h-32); border-bottom: 1px solid var(--border-strong); }
+.db-grid-totals {
+  bottom: 0;
+  height: var(--h-36);
+  border-top: 1px solid var(--border);
+  font-size: var(--text-xs);
+  color: var(--subtle-foreground);
+  font-variant-numeric: tabular-nums;
 }
 .db-column-header {
   display: flex;
@@ -222,7 +244,6 @@
   width: 32px;
   height: 100%;
 }
-.db-grid-row { display: flex; }
 .db-grid-cell {
   display: flex;
   align-items: center;
@@ -264,18 +285,6 @@
 .db-title-open { width: 44px; padding: 0; }
 .db-cell-input { height: var(--h-28); padding: 0 8px; }
 .db-new-row { position: sticky; left: 0; display: flex; align-items: center; width: max-content; height: var(--h-32); }
-.db-grid-totals {
-  position: sticky;
-  bottom: 0;
-  z-index: 10;
-  display: flex;
-  height: var(--h-36);
-  border-top: 1px solid var(--border);
-  background: var(--background);
-  font-size: var(--text-xs);
-  color: var(--subtle-foreground);
-  font-variant-numeric: tabular-nums;
-}
 .db-table-footer { display: flex; align-items: center; gap: 8px; }
 .db-group-chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .db-inline-text { max-width: 100%; overflow: hidden; white-space: nowrap; font-size: inherit; }
@@ -289,7 +298,6 @@
   border-radius: var(--radius-xs);
   background: var(--fill-selected);
   font-size: var(--text-xs);
-  white-space: nowrap;
 }
 .db-option:hover { background: var(--fill-pressed); }
 .db-date-editor { width: min(300px, calc(100vw - 32px)); }
@@ -301,7 +309,6 @@
   width: 100%;
   height: 4px;
   appearance: none;
-  border: 0;
   border-radius: 9999px;
   overflow: hidden;
   background: var(--fill-selected);
@@ -312,27 +319,37 @@
 .db-progress::-moz-progress-bar { background: var(--foreground); }
 .db-skeleton { min-height: 240px; }
 
-/* Phone table: rows become cards, each with its tick box. */
+/* Phone table: cards 8 px apart, the tick box inside the frame; the rest of the card is the button that opens it. */
 .db-card-list { display: grid; gap: 8px; }
-.db-card-row { display: flex; align-items: center; gap: 8px; }
+.db-card-list > ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.db-card-row {
+  display: flex;
+  align-items: flex-start;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+.db-card-row:has(> .select-check) { padding-left: 12px; }
+.db-card-row > .select-check { margin-top: 12px; }
+.db-card-row:has(> .db-card:hover) { background: var(--fill-hover); transition-duration: 0ms; }
 .db-card {
   display: grid;
-  justify-content: stretch;
-  align-content: start;
   flex: 1;
   gap: 8px;
   min-width: 0;
   height: auto;
   padding: 12px;
+  border-radius: var(--radius-lg);
+  justify-content: stretch;
+  align-content: start;
   justify-items: start;
   text-align: left;
   white-space: normal;
   font-weight: 400;
   color: var(--foreground);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--card);
 }
+.db-card:hover { background: transparent; }
 .db-card-title { font-size: var(--text-md); font-weight: 600; overflow-wrap: anywhere; }
 .db-card-fields { display: grid; gap: 4px; width: 100%; margin: 0; }
 .db-card-field {
@@ -368,12 +385,17 @@
    do not wrap. A narrow list puts them on the row's second line. */
 .db-list-properties [data-pills] { flex-wrap: nowrap; overflow: hidden; }
 [data-slot='row-trailing'] .db-list-properties { max-width: 65cqw; }
-/* The second line of a narrow list row: each property's name, then its value, on one line. */
-.db-list-narrow .db-fields { display: flex; align-items: center; gap: 4px; }
+/* A wide list: fixed columns under sticky labels, and an empty value blank until its row is hovered or focused.
+   A narrow list: the first two set values (listFields.ts), each cut with an ellipsis, and each property's name, then
+   its value, on one line. */
+.db-list-head { position: sticky; top: 0; z-index: 1; background: var(--background); }
+.db-list-properties:not(.db-list-narrow) [data-empty] { visibility: hidden; }
+[data-slot='list-row']:is(:hover, :focus-within) .db-list-properties [data-empty] { visibility: visible; }
+.db-list-narrow > .db-fields { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; }
+.db-list-narrow > .db-fields > :last-child { min-width: 0; }
 @media (min-width: 640px) {
   .db-list-properties .db-fields { display: flex; align-items: center; min-height: var(--h-24); }
 }
-.db-fields { font-size: var(--text-xs); }
 .db-field-label { line-height: 20px; color: var(--subtle-foreground); }
 .db-fields .db-cell-edit { width: var(--h-20); height: var(--h-20); }
 .db-board-column { display: flex; flex-direction: column; gap: 4px; width: 100%; border-radius: var(--radius-lg); }
@@ -390,7 +412,6 @@
   .db-fields button { min-width: var(--h-32); min-height: var(--h-32); }
   .db-fields .db-cell-edit { width: var(--h-32); height: var(--h-32); }
   .db-list-properties { width: 100%; gap: 12px; }
-  .db-list-properties > div { flex-shrink: 0; }
 }
 
 /* Calendar: one hairline between days inside one edge; on a phone the days with rows stack. */
@@ -446,9 +467,7 @@
   align-items: center;
   gap: 8px;
   margin-bottom: 12px;
-  font-size: var(--text-xs);
 }
-.db-timeline-toolbar label { display: flex; align-items: center; gap: 6px; }
 .db-timeline-layout { display: flex; gap: 12px; min-width: 0; }
 .db-timeline-scroll {
   flex: 1;
@@ -467,39 +486,27 @@
   background: var(--background);
   border-bottom: 1px solid var(--border-strong);
 }
-.db-timeline-table {
-  position: sticky;
-  left: 0;
-  z-index: 4;
-  flex: none;
-  height: 100%;
-  overflow-x: auto;
-  scrollbar-width: none;
-  background: var(--background);
-  border-right: 1px solid var(--border);
-}
-/* An opaque gap after the pane, as wide as PANE_GAP in Timeline.tsx: bars slide under it. */
-.db-timeline-header:has(> .db-timeline-table),
-.db-timeline-row:has(> .db-timeline-table) { display: flex; }
+/* The property pane and the gap after it stay in place, opaque, as the timeline scrolls: bars slide under both. */
+.db-timeline-table,
 .db-timeline-header:has(> .db-timeline-table)::after,
 .db-timeline-row:has(> .db-timeline-table)::after {
-  content: '';
   position: sticky;
-  left: var(--timeline-pane);
   z-index: 4;
   flex: none;
-  width: 8px;
   height: 100%;
   background: var(--background);
 }
+.db-timeline-table { left: 0; overflow-x: auto; scrollbar-width: none; border-right: 1px solid var(--border); }
+/* The gap is as wide as PANE_GAP in Timeline.tsx. */
+.db-timeline-header:has(> .db-timeline-table) { display: flex; }
+.db-timeline-header:has(> .db-timeline-table)::after,
+.db-timeline-row:has(> .db-timeline-table)::after { content: ''; left: var(--timeline-pane); width: 8px; }
 .db-timeline-row > .db-timeline-table,
 .db-timeline-row:has(> .db-timeline-table)::after { height: calc(100% + 1px); border-bottom: 1px solid var(--border); }
 .db-timeline-property {
   display: flex;
-  flex-shrink: 0;
   align-items: center;
   height: 100%;
-  min-width: 0;
   padding: 0 8px;
   overflow: hidden;
   font-size: var(--text-xs);
@@ -513,15 +520,10 @@
   font-size: var(--text-2xs);
   color: var(--subtle-foreground);
 }
-.db-timeline-row { position: absolute; width: 100%; border-bottom: 1px solid var(--border); }
-.db-timeline-lane {
-  position: absolute;
-  display: flex;
-  align-items: center;
-  width: 100%;
-  padding: 0 8px;
-  background: var(--fill-hover);
-}
+.db-timeline-row,
+.db-timeline-lane { position: absolute; display: flex; align-items: center; width: 100%; }
+.db-timeline-row { border-bottom: 1px solid var(--border); }
+.db-timeline-lane { padding: 0 8px; background: var(--fill-hover); }
 .db-timeline-lane > button { position: sticky; left: 8px; }
 .db-timeline-lane > button[aria-expanded]:not(:hover),
 .db-group-chip[aria-expanded]:not(:hover) { background: transparent; }
@@ -529,8 +531,8 @@
 .db-timeline-bar {
   position: absolute;
   top: 6px;
+  z-index: 2;
   display: flex;
-  align-items: stretch;
   height: var(--h-32);
   min-width: 20px;
   overflow: clip;
@@ -567,26 +569,29 @@
 }
 .db-timeline-edge { width: 8px; flex-shrink: 0; cursor: ew-resize; touch-action: none; }
 .db-timeline-edge:hover { background: var(--fill-pressed) !important; }
-.db-timeline-open { width: var(--h-24); flex-shrink: 0; }
-.db-timeline-phone { display: none !important; }
-.db-timeline-bar-outside { overflow: visible; }
-.db-timeline-outside-label {
-  position: absolute;
-  top: 50%;
-  left: calc(100% + 8px);
-  transform: translateY(-50%);
-  white-space: nowrap;
-  font-size: var(--text-xs);
+/* The open arrow lies over the bar's end, unseen until hover or focus (always on touch), and stays in reach. */
+.db-timeline-open { position: absolute; inset: 0 8px 0 auto; width: var(--h-24); opacity: 0; }
+.db-timeline-bar > .db-timeline-open,
+.db-timeline-bar > .db-timeline-open:hover { background: inherit; }
+.db-timeline-bar:is(:hover, :focus-within) > .db-timeline-open { opacity: 1; }
+@media (hover: none) {
+  .db-timeline-open { opacity: 1; }
 }
+.db-timeline-phone { display: none !important; }
+/* A bar out of view, or a sliver, gets a chip at that edge; it comes after the pane's gap, which keeps its place. */
+.db-timeline-edge-chip { position: sticky; z-index: 3; order: 1; max-width: 160px; }
+.db-timeline-edge-chip[data-side='before'] { left: calc(var(--timeline-inset, 0px) + 4px); }
+.db-timeline-edge-chip[data-side='after'] { right: 8px; margin-left: auto; }
+/* The today line runs over the rows and lanes, under the bars, their edge chips and the pane. */
 .db-timeline-today {
   position: absolute;
   top: var(--h-40);
   bottom: 0;
-  z-index: 3;
+  z-index: 1;
   border-left: 1px solid var(--faint-foreground);
   pointer-events: none;
 }
-.db-timeline-undated { display: flex; align-items: center; gap: 12px; padding: 0 8px; font-size: var(--text-sm); }
+.db-timeline-undated { gap: 12px; padding: 0 8px; font-size: var(--text-sm); }
 .db-timeline-undated-name { flex: 0 1 260px; min-width: 0; justify-content: flex-start; color: var(--foreground); }
 .db-timeline-undated-status,
 .db-timeline-undated-note { font-size: var(--text-xs); color: var(--subtle-foreground); }
@@ -596,9 +601,8 @@
   max-height: min(65dvh, 640px);
   flex-shrink: 0;
   overflow-y: auto;
-  font-size: var(--text-xs);
 }
-.db-timeline-tray h3 { margin-bottom: 8px; font-size: var(--text-sm); font-weight: 500; }
+.db-timeline-tray h3 { margin-bottom: 8px; }
 .db-timeline-tray-item {
   display: flex;
   align-items: center;
@@ -614,12 +618,15 @@
     position: absolute;
     inset: 0;
     display: block !important;
-    min-width: 44px;
     padding: 0 8px;
     text-align: left;
-    white-space: nowrap;
+    /* clip, not hidden: hidden makes the button the scroller its sticky name keeps to. */
     overflow: clip;
+    text-overflow: ellipsis;
   }
+  /* A row is only a touch target tall: the chip is a 32 px face, unframed and off the hairlines, with a 44 px hit. */
+  .db-timeline-edge-chip { height: var(--h-32); min-height: 0; box-shadow: none; background: var(--background); }
+  .db-timeline-edge-chip::after { content: ''; position: absolute; inset: -6px 0; }
 }
 
 /* A linked view inside a document: one edge, the name and the view tabs leading its view bar. */
@@ -694,3 +701,22 @@
 .bn-shadcn .db-linked-view .db-linked-title svg,
 .bn-shadcn .db-linked-view .db-search-field > svg,
 .bn-shadcn .db-linked-view svg.db-header-icon { width: 14px; height: 14px; }
+
+/* A form's hidden default: a 32 px value and its pencil on one line, in a field's frame (spec 2.7, 3.9). */
+.db-form-default {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+  min-height: var(--h-32);
+  padding: 0 8px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+}
+.db-form-default:hover { background: var(--fill-hover); }
+.db-form-default .db-cell-edit { opacity: 1; color: var(--faint-foreground); }
+.db-form-default > div { flex: 1; align-items: center; }
+@media (max-width: 767px) {
+  .db-form-default { min-height: var(--h-44); }
+}

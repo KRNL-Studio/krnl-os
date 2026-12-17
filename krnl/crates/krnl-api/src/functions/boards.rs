@@ -1,7 +1,8 @@
 //! Board snapshots, operations, history and media. TS: hub/convex/boards.ts.
 use super::args::{args, id_arg, optional};
 use super::board_ops::{
-    assert_board_depth, parse_board_json, parse_board_snapshot, Node, BOARD_OP_TYPES, MAX_BOARD, MAX_OP,
+    assert_board_depth, parse_board_json, parse_board_snapshot, places_are_numbers, Node, BAD_PLACE_BOARD,
+    BAD_PLACE_OP, BOARD_OP_TYPES, MAX_BOARD, MAX_OP,
 };
 use super::files_access::claims_of;
 use super::js::{js_len, js_number, js_slice, js_trim, truthy};
@@ -265,12 +266,16 @@ pub(crate) fn create_board(ctx: &Ctx, w: &Write, me: &Doc, a: CreateBoard) -> Ap
     assert_can_at(ctx, w, me, &place, Feature::Boards, Level::Edit, "folder")?;
     let raw_name = a.name.as_deref().unwrap_or("");
     let starter_name = js_slice(js_trim(raw_name), 120);
+    let given = a.board.is_some();
     let board =
         a.board.unwrap_or_else(|| starter(if starter_name.is_empty() { "Untitled board" } else { starter_name }));
     if js_len(&board) > MAX_BOARD {
         return Err(bad("That board is too large"));
     }
     let theme = theme_of(&board, a.theme.as_ref().map(|s| json!(s)).unwrap_or(json!("paper")), a.theme.is_some())?;
+    if given && !places_are_numbers(&parse_board_snapshot(&board, "Board is not valid JSON")?) {
+        return Err(bad(BAD_PLACE_BOARD));
+    }
     // The host rejects a sliced lone surrogate on insertion, after board size/JSON checks.
     let name = clean_name(raw_name)?;
     let mut row = fields(
@@ -405,9 +410,12 @@ fn ops(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 }
 // TS: hub/convex/boards.ts:229 (checkOpJson)
 fn check_op_json(s: &str) -> AppResult<()> {
-    let p: Value = parse_board_json(s, "That change is not valid JSON")?;
-    if !p.is_object() || !p.get("type").and_then(Value::as_str).is_some_and(|t| BOARD_OP_TYPES.contains(&t)) {
+    let p: Node = parse_board_json(s, "That change is not valid JSON")?;
+    if !p.obj() || !p.get("type").str().is_some_and(|t| BOARD_OP_TYPES.contains(&t)) {
         return Err(bad("That change is not a board operation"));
+    }
+    if !places_are_numbers(&p) {
+        return Err(bad(BAD_PLACE_OP));
     }
     Ok(())
 }
@@ -482,6 +490,9 @@ fn save_snapshot(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         return Err(bad("Board is not valid JSON"));
     }
     let theme = parsed.get("theme").scalar().filter(|v| !v.is_null()).cloned().unwrap_or_else(|| b["theme"].clone());
+    if !places_are_numbers(&parsed) {
+        return Err(bad(BAD_PLACE_BOARD));
+    }
     w.patch(Table::Boards, &board_id, fields(json!({"board":board,"snapshotAt":js_number(at),"theme":theme})))?;
     Ok(Value::Null)
 }

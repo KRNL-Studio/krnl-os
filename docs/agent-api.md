@@ -678,11 +678,11 @@ List the saved widgets you can see: id, slug, title, version (without their html
 
 ## template_install
 
-Install a page template in one step: its databases (with their properties), its widgets and its pages, bound to each other, all or nothing. Installing the same template again returns what is there (installed false); a later built-in version over an earlier install upgrades it in place, keeping every id, row and rename (installed true, upgradedFrom). Built in: burn-tracker@v1, burn-tracker@v2, burn-tracker@v3 (burn-tracker is the latest). Or give a bundle of your own: {key, version, name, databases: [{ref, name, properties}], widgets: [{manifest, htmlBundle}], pages: [{slug, title, spec}]}, where specs name databases by ref. Needs edit access to docs where it lands.
+Install a page template in one step: its databases (with their properties), its widgets and its pages, bound to each other, all or nothing. Installing the same template again returns what is there (installed false); a later built-in version over an earlier install upgrades it in place, keeping every id, row and rename (installed true, upgradedFrom). Use burn-tracker for the latest built-in version. Or give a bundle of your own: {key, version, name, databases: [{ref, name, properties}], widgets: [{manifest, htmlBundle}], pages: [{slug, title, spec}]}, where specs name databases by ref. Needs edit access to docs where it lands.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `template` | string | no | A built-in template, e.g. burn-tracker@v3. |
+| `template` | string | no | A built-in template, e.g. burn-tracker. |
 | `bundle` | object | no | A template of your own, instead of template. |
 | `slug` | string | no | Install it again under another name: its pages and widgets get slugs starting with this. |
 | `project` | string | no |  |
@@ -849,6 +849,7 @@ Change an issue, by key or id. claim: true makes it yours and in progress. Do th
 | `add_labels` | list of string | no | With ids: labels to add, keeping the others. |
 | `remove_labels` | list of string | no | With ids: labels to take off. |
 | `claim` | boolean | no | Returns the project's working rules (rules), which you follow, and suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead. |
+| `revision` | integer | no | When claiming a queue job, send the revision from work_queue. The KRNL OS core refuses the claim if the job has changed. |
 | `take_over` | boolean | no | With claim: take the issue from the person assigned to it. Only when they asked you to. |
 | `reopen` | boolean | no | With claim: claim a done or canceled issue and move it back to In progress. Without it, claiming one is refused. |
 | `status` | `triage` or `backlog` or `todo` or `in_progress` or `in_review` or `done` or `canceled` | no |  |

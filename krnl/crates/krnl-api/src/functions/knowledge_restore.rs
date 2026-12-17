@@ -799,6 +799,20 @@ fn guards(value: &mut Value, a: &RestoreArgs) {
         value["baseVersion"] = json!(version);
     }
 }
+/// An archive page can hold a table the core will not lay out as a page, as the editor never checks a
+/// table's size. The refusal names the page and says what to do (DECISIONS.md, 16 Dec 2026). The kit
+/// checks a whole archive for such tables before it restores any page.
+fn not_restorable(d: &Value, input: &Value, error: AppError) -> AppError {
+    if !super::docs_node::holds_oversized_table(input) {
+        return error;
+    }
+    // `archive` has checked that the page has a title.
+    let title = text(d, "title").unwrap_or_default();
+    bad(format!(
+        "\"{title}\" has {}, so it was not restored. Split the table into smaller ones where the archive came from, export again and restore the new archive",
+        super::docs_node::OVERSIZED_TABLE
+    ))
+}
 #[cfg(test)]
 type CommitHook = Box<dyn FnOnce(&ActionCtx)>;
 #[cfg(test)]
@@ -814,7 +828,8 @@ pub(crate) fn call(ctx: &ActionCtx, value: Value) -> AppResult<Value> {
     } else {
         json!({ "markdown": d.get("markdown") })
     };
-    let prepared = prepare_document(input)?;
+    // Before anything of this page is written: a refusal here leaves it as it was.
+    let prepared = prepare_document(input.clone()).map_err(|error| not_restorable(d, &input, error))?;
     let content = prepared
         .get("content")
         .and_then(Value::as_str)

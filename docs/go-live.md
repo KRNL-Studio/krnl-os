@@ -364,12 +364,15 @@ of record. Dodo's verification reviews the live site: a visitor with no account 
 Pricing, Terms, Privacy, Refunds and Contact from the footer. Production hides these routes and links
 while `LEGAL_LIVE` in `hub/shared/legal.ts` is `false`, and with them the KRNL Cloud guides (`/docs`,
 `/docs/billing`, `/docs/export`), the download page (`/download`) and the pricing section of the landing
-page, which are drafts too. It is `false` until Rohit turns it on. Local development and the verify
+page, which are drafts too. While hidden, `/download` and the three guides say they are not published yet
+(the download page still points at the releases on GitHub), so a link to them is no dead end. It is `false`
+until Rohit turns it on. Local development and the verify
 skill's dev server show the pages with a draft note; `up --built` shows production's view.
 
 Complete the lawyer review first, then set `LEGAL_LIVE = true` to publish the pages (and change the
 test in `hub/tests/pricing.test.ts` that holds it off). Anyone signed in who has yet to accept the current
-`TERMS_VERSION` then sees "Before you go on". `users.acceptTerms` records the version and time
+`TERMS_VERSION` then sees "Before you go on", on os.krnl.studio and on any remote home. The desktop app's own
+Local home never asks: it is no service, and has no account to accept them for. `users.acceptTerms` records the version and time
 on their account. Raise `TERMS_VERSION` when the Terms change in a way people must accept again.
 
 ## Check it

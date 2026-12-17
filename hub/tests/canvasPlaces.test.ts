@@ -88,3 +88,95 @@ describe('card places and sizes from disk or another person', () => {
     expect(board.cards[1].y).toBeUndefined();
   });
 });
+
+describe("a part's size and every id, from disk or another person", () => {
+  const HTML = '"><b id=pwn>x</b>';
+
+  test("a widget's height that is not a number is made one, in a board and in a patch", () => {
+    const board = safeStored({
+      cards: [{ id: 'c1', x: 0, y: 0, components: [{ id: 'w1', kind: 'widget', height: HTML, width: [HTML] }] }],
+    });
+    const [widget] = board.cards[0].components;
+    expect(widget.height).toBe(0);
+    expect(widget.width).toBe(0);
+    const op = safeStored({ type: 'patchComponent', cardId: 'c1', cmpId: 'w1', patch: { height: HTML } });
+    expect(op.patch.height).toBe(0);
+    const add = safeStored({ type: 'addComponent', cardId: 'c1', component: { id: 'w1', kind: 'widget', height: '300' } });
+    expect(add.component.height).toBe(0);
+  });
+
+  test("a widget's height that is a number is kept", () => {
+    const op = safeStored({ type: 'patchComponent', cardId: 'c1', cmpId: 'w1', patch: { height: 420 } });
+    expect(op.patch.height).toBe(420);
+  });
+
+  test('an id that is not a string becomes a safe one', () => {
+    const board = safeStored({
+      arrows: [{ id: [HTML], from: { cardId: { x: HTML } }, to: { cardId: 7 } }],
+      cards: [{ id: 'c1', parentId: null, components: [{ id: true, kind: 'text' }] }],
+    });
+    const [arrow] = board.arrows;
+    expect(arrow.id).toBe('_');
+    expect(arrow.from.cardId).toBe('_');
+    expect(arrow.to.cardId).toBe('7');
+    expect(board.cards[0].parentId).toBeNull();
+    expect(board.cards[0].components[0].id).toBe('_');
+    expect(JSON.stringify(board)).not.toContain('pwn');
+  });
+
+  test('ids written straight into markup are escaped where they are written', () => {
+    // An arrow's id once went into its SVG unescaped. Nothing in a template may write an id raw.
+    // A selector passed to querySelector is not markup, so those lines are left out.
+    const markup = app.split('\n').filter((line) => !line.includes('querySelector'));
+    expect(markup.filter((line) => /="\$\{[A-Za-z_.]*\.id\}"/.test(line))).toEqual([]);
+  });
+});
+
+describe("a card's measured size, the arrows' points and the canvas's own changes", () => {
+  const HTML = '1"/><foreignObject><b id=pwn>x</b></foreignObject><path d="';
+
+  test("a card's measured size that is not a number is made one", () => {
+    const board = safeStored({ cards: [{ id: 'c1', x: 0, y: 0, children: [{ id: 'n1', _w: 'x', _h: HTML }] }] });
+    expect(board.cards[0].children[0]._w).toBe(0);
+    expect(board.cards[0].children[0]._h).toBe(0);
+  });
+
+  test("an arrow's path and head hold only numbers, whatever its points are", () => {
+    const box: Record<string, unknown> = { Safe: sandbox.Safe };
+    runInNewContext(
+      slice('const place = v =>', ';') +
+        slice('function wirePath(points) {', "  return d + ` L ${last.x} ${last.y}`;\n}") +
+        slice('function head(end) {', '  return `${q.x},${q.y} ${p1[0]},${p1[1]} ${p2[0]},${p2[1]}`;\n}') +
+        '\nglobalThis.wirePath = wirePath; globalThis.head = head;',
+      box,
+      { filename: 'app.js (arrows)' },
+    );
+    const wirePath = box.wirePath as (p: unknown[]) => string;
+    const head = box.head as (q: unknown) => string;
+    const path = wirePath([{ x: 0, y: 0 }, { x: HTML, y: 40 }, { x: 80, y: HTML }]);
+    expect(path).toMatch(/^[MLQ0-9 .e+-]+$/);
+    expect(head({ x: HTML, y: 2e7, dir: 'e' })).toMatch(/^[0-9 .,e+-]+$/);
+  });
+
+  test('a place beyond the bound the server takes is brought within it', () => {
+    const op = safeStored({ type: 'resizeCard', cardId: 'c1', width: { mode: 'fixed', value: 2e7 }, height: 99_999_999 });
+    expect(op.width.value).toBe(1e7);
+    expect(op.height).toBe(1e7);
+    expect(safeStored({ type: 'moveCard', cardId: 'c1', x: -2e7, y: 10_000_030 })).toMatchObject({ x: -1e7, y: 1e7 });
+  });
+
+  test("the canvas's own changes go through the same clean-up before they are applied and before they are sent", () => {
+    const apply = slice('  apply(op, {', 'const inverse = OPS[op.type](this, op);');
+    expect(apply).toContain('safePlaces(op);');
+    const own = slice('  appendOwn(entry, holder', 'Store.appendHistory(entry);');
+    expect(own).toMatch(/safePlaces\(entry\.op\);\s*safePlaces\(entry\.inv\);/);
+    // Undo and redo apply an inverse read off the board, and a rebase rewrites inverses.
+    expect(slice('  takeBack(e) {', 'const back = OPS[e.inverse.type](this, e.inverse);')).toContain('safePlaces(e.inverse);');
+    expect(slice('  redo() {', 'const back = OPS[e.inverse.type](this, e.inverse);')).toContain('safePlaces(e.inverse);');
+    expect(slice('reapplied: (item, inverse) => {', 'if (item.hid')).toContain('safePlaces(inverse);');
+    // The snapshot is kept to the same bound.
+    const store = readFileSync(resolve(here, '../public/canvas/store-embed.js'), 'utf8');
+    const flush = store.slice(store.indexOf('async flushBoard()'), store.indexOf("Bridge.call('board.save'"));
+    expect(flush).toContain('safePlaces(board);');
+  });
+});

@@ -93,18 +93,31 @@ impl Launcher for Keeps {
     }
 }
 
-/// A launcher whose runs take a moment to start and to end, or are refused once that moment has
-/// passed. It counts the work it holds krnld with, and `open: false` is a krnld being replaced.
+/// A launcher that holds a successful launch until the test releases it.
+/// It counts the work that prevents krnld from being replaced.
 struct Slow {
     refuse: bool,
     open: bool,
     works: Arc<AtomicUsize>,
     ended: Arc<Mutex<Vec<String>>>,
+    launching: tokio::sync::Notify,
+    resume: Arc<tokio::sync::Notify>,
+    running: Arc<tokio::sync::Notify>,
+    finish: Arc<tokio::sync::Notify>,
 }
 
 impl Slow {
     fn new(refuse: bool, open: bool) -> Slow {
-        Slow { refuse, open, works: Arc::default(), ended: Arc::default() }
+        Slow {
+            refuse,
+            open,
+            works: Arc::default(),
+            ended: Arc::default(),
+            launching: Default::default(),
+            resume: Arc::default(),
+            running: Arc::default(),
+            finish: Arc::default(),
+        }
     }
 }
 
@@ -118,15 +131,18 @@ impl Drop for Work {
 
 impl Launcher for Slow {
     fn launch(&self, _hub: Arc<Hub>, run: Run, _claim: Claim) -> Launch {
-        let (refuse, ended) = (self.refuse, self.ended.clone());
+        self.launching.notify_one();
+        let (refuse, ended, resume) = (self.refuse, self.ended.clone(), self.resume.clone());
+        let (running, finish) = (self.running.clone(), self.finish.clone());
         Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
             if refuse {
                 anyhow::bail!("no room");
             }
+            resume.notified().await;
             let going = Going { id: run.id.clone(), stopped: Arc::default() };
             let ended = Box::pin(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                running.notify_one();
+                finish.notified().await;
                 ended.lock().unwrap().push(run.id);
             });
             Ok(Started { run: Arc::new(going), ended })
@@ -344,7 +360,11 @@ async fn a_temporary_recovery_failure_is_retried_without_stopping_polls() {
         let runner = runner.clone();
         async move { runner.run_loop().await }
     });
-    eventually("recovery retries on its own cadence", || attempts.load(Ordering::SeqCst) >= 2).await;
+    // Recovery and polling run independently. Either can reach the hub first.
+    eventually("recovery retries and polling continues", || {
+        attempts.load(Ordering::SeqCst) >= 2 && hub.args("runner_poll").len() >= 2
+    })
+    .await;
     runner.stop();
     task.await.unwrap().unwrap();
     assert!(hub.args("runner_poll").len() >= 2);
@@ -595,10 +615,22 @@ async fn once_waits_for_a_run_it_is_still_starting() {
         let runner = runner.clone();
         async move { runner.run_loop().await }
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // Claimed, not started yet: it holds krnld from being replaced already.
-    assert_eq!((runner.active(), slow.works.load(Ordering::SeqCst)), (0, 1));
-    tokio::time::timeout(Duration::from_secs(10), looping).await.unwrap().unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // The claim holds krnld open even before the launch completes.
+        slow.launching.notified().await;
+        assert_eq!(hub.args("run_claim").len(), 1);
+        assert_eq!((runner.active(), slow.works.load(Ordering::SeqCst)), (0, 1));
+        assert!(!looping.is_finished());
+        slow.resume.notify_one();
+        // The loop must still own the work while it waits for the run to end.
+        slow.running.notified().await;
+        assert_eq!((runner.active(), runner.busy(), slow.works.load(Ordering::SeqCst)), (1, 1, 1));
+        assert!(!looping.is_finished());
+        slow.finish.notify_one();
+        looping.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(*slow.ended.lock().unwrap(), ["r1"]);
     assert_eq!((runner.busy(), slow.works.load(Ordering::SeqCst)), (0, 0));
 }

@@ -641,3 +641,34 @@ fn only_open_questions_wait_on_the_person_read_or_not_but_not_snoozed_done_older
     assert_eq!(w.waiting(&w.owner), 0);
     assert_eq!(w.waiting(&person("bob")), 0);
 }
+
+#[test]
+fn the_badge_counts_question_groups_even_after_reading_them() {
+    let w = World::new("waiting-groups");
+    let bot = w.add_agent("scout");
+    let other = w.add_agent("planner");
+    let first = w.add_question(&bot, &w.me, "Which venue?", 0.0);
+    let second = w.add_question(&bot, &w.me, "Which venue?", 0.0);
+    let third = w.add_question(&other, &w.me, "Which date?", 0.0);
+    w.add_question(&bot, &w.me, "Old question?", STALE_AFTER_MS + DAY);
+    assert_eq!(w.badge(&w.owner), 2);
+    assert_eq!(w.waiting(&w.owner), 2);
+    w.ok(&w.owner, "inbox:markManyRead", json!({ "workspaceId": w.ws, "ids": [first, second, third] }));
+    assert_eq!(w.badge(&w.owner), 0);
+    assert_eq!(w.waiting(&w.owner), 2);
+    w.ok(&w.owner, "inbox:snooze", json!({ "workspaceId": w.ws, "ids": [first, second], "until": now_ms() + DAY }));
+    assert_eq!(w.waiting(&w.owner), 1);
+    w.ok(&w.owner, "inbox:unsnooze", json!({ "workspaceId": w.ws, "ids": [first, second] }));
+    assert_eq!(w.waiting(&w.owner), 2);
+    assert_eq!(w.badge(&w.owner), 1);
+}
+
+#[test]
+fn the_badge_stops_at_the_same_open_page_as_the_inbox() {
+    let w = World::new("badge-page");
+    let bot = w.add_agent("scout");
+    w.add_question(&bot, &w.me, "Which venue?", HOUR);
+    w.add_notices(&w.me, OPEN_LIMIT, 0);
+    assert_eq!(w.list(&w.owner).len(), OPEN_LIMIT);
+    assert_eq!((w.badge(&w.owner), w.waiting(&w.owner)), (0, 0));
+}

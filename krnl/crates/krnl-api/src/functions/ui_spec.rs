@@ -426,7 +426,20 @@ fn binding(ctx: &mut Ctx, path: &str, value: &Value) {
             filter(ctx, &format!("{path}.filter"), b.get("filter"), 0, &mut 0);
         }
         Some("value") => {
-            only_keys(ctx, path, b, &["kind", "value"]);
+            only_keys(ctx, path, b, &["kind", "value", "valueType", "unconfirmed"]);
+            if let Some(ty) = b.get("valueType") {
+                if ty != "number" || !matches!(b.get("value"), Some(Value::Number(_) | Value::Null)) {
+                    ctx.fail(path, "Expected a numeric binding");
+                }
+            }
+            if let Some(flag) = b.get("unconfirmed") {
+                if flag != true
+                    || b.get("valueType").and_then(Value::as_str) != Some("number")
+                    || !b.get("value").is_some_and(Value::is_number)
+                {
+                    ctx.fail(path, "Expected a number to confirm");
+                }
+            }
             let v = b.get("value");
             if !matches!(v, Some(Value::Null | Value::String(_) | Value::Number(_) | Value::Bool(_))) {
                 ctx.fail(&format!("{path}.value"), "Expected text, a number, true or false");
@@ -543,7 +556,10 @@ fn block(ctx: &mut Ctx, path: &str, value: Option<&Value>, depth: usize) {
                 let cp = p("capTarget");
                 match cap {
                     Value::Object(c) => {
-                        only_keys(ctx, &cp, c, &["value", "warnAt", "label"]);
+                        only_keys(ctx, &cp, c, &["value", "warnAt", "label", "unconfirmed"]);
+                        if c.get("unconfirmed").is_some_and(|v| v != true) {
+                            ctx.fail(&cp, "Expected an unconfirmed cap");
+                        }
                         if !c.get("value").and_then(Value::as_f64).is_some_and(|v| v.is_finite() && v > 0.0) {
                             ctx.fail(&format!("{cp}.value"), "Expected a number above 0");
                         }

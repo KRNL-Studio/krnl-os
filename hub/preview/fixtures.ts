@@ -189,6 +189,38 @@ const messages: Any[] = [
     3 * day,
   ),
 ];
+/* `?files` turns on attached files, as a home on the Rust core has them: a message in #general and a comment on
+   RG-30 carry a picture and a PDF, and RG-30 has a file of its own. Off by default, so every other screen keeps
+   the backend it had. */
+const filesOn = new URLSearchParams(window.location.search).has('files');
+const picture = { storageId: 'st_picture', name: 'a4-preview.jpg', size: 184_320, contentType: 'image/jpeg' };
+const pdfFile = { storageId: 'st_pdf', name: 'resume-a4.pdf', size: 92_160, contentType: 'application/pdf' };
+const specFile = { storageId: 'st_spec', name: 'export-spec.txt', size: 2_048, contentType: 'text/plain' };
+if (filesOn)
+  messages.unshift(msg('c_general', 'mrohit0000', 'The A4 export, and how it should look.', 2 * min, { files: [picture, pdfFile] }));
+const fileUrl = (storageId: string) => (storageId === picture.storageId ? '/og.jpg' : '/robots.txt');
+const fileAnswers: Record<string, (a: Any) => Any> = {
+  'attachments:limits': () => ({ maxBytes: 25 * 1024 * 1024, filesAtOnce: 10 }),
+  'attachments:issueFiles': (a) =>
+    a.issueId === 'i30'
+      ? [
+          { ...specFile, url: fileUrl(specFile.storageId), createdBy: 'mmaya00000' },
+          { ...picture, url: fileUrl(picture.storageId), createdBy: 'mrohit0000', activityId: 'a2' },
+          { ...pdfFile, url: fileUrl(pdfFile.storageId), createdBy: 'mrohit0000', activityId: 'a2' },
+        ]
+      : [],
+  'filesAccess:read': (a) => {
+    const file = [picture, pdfFile, specFile].find((f) => f.storageId === a.storageId);
+    return file ? { ...file, url: fileUrl(file.storageId) } : null;
+  },
+  // The comments the files belong to, newest first as the real list pages them.
+  'issues:activity': (a) => ({
+    page: [...answers['issues:get'](a).activity].sort((x, y) => y.entry._creationTime - x.entry._creationTime),
+    isDone: true,
+    continueCursor: '',
+  }),
+};
+
 for (const c of ['c_vale', 'c_design', 'c_atlas']) {
   messages.push(msg(c, 'mmaya00000', 'Here is the latest pass on the pricing page. Feedback welcome.', 20 * min));
   messages.push(msg(c, 'msam000000', 'Looks good. I would tighten the hero copy a bit.', 15 * min));
@@ -668,7 +700,6 @@ const answers: Record<string, (a: Any) => Any> = {
     canEdit: true,
   }),
   'templates:list': () => [],
-  'uiPages:list': () => [],
   'inbox:list': (a) =>
     inbox
       .filter((i) => !!i.n.doneAt === !!a.done && (a.done || !asleep(i)))
@@ -1075,6 +1106,7 @@ HP.forEach(([project, n], pi) => {
 });
 
 Object.assign(answers, knowledgeAnswers({ NOW }));
+if (filesOn) Object.assign(answers, fileAnswers);
 
 export function answer(name: string, args: Any) {
   const f = answers[name];

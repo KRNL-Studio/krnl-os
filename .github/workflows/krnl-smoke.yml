@@ -6,9 +6,7 @@ name: Desktop smoke
 # core and desktop bundle changes.
 on:
   pull_request:
-    # labeled: adding the "mac smoke" label runs the Mac job. A label event runs nothing else, and no
-    # other label runs anything. The path filter also applies to label events.
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
     paths:
       - 'krnl/**'
       - 'hub/desktop/**'
@@ -33,7 +31,7 @@ on:
       - 'krnl/**'
       - 'hub/**'
       - '.github/workflows/krnl-smoke.yml'
-  # Nightly smoke is Linux only. The Mac is opt-in by label or by Run workflow.
+  # Nightly smoke is Linux only. The Mac runs on pull requests, pushes to main and Run workflow.
   workflow_dispatch:
   schedule:
     - cron: '0 21 * * *'
@@ -58,12 +56,10 @@ jobs:
   linux:
     name: desktop smoke (linux)
     # Labelling a pull request leaves its code as it was, already tested here.
-    if: >-
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event.action != 'labeled')
-    # A Boat VM: Ubuntu 24.04, whose systemd 255 is too old for the keychain fallback. The
+    if: github.event.action != 'labeled'
+    # GitHub's Ubuntu 24.04, whose systemd 255 is too old for the keychain fallback. The
     # linux-keychain job below runs those checks on the 26.04 guest with the app built here.
-    runs-on: boat
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: krnl
@@ -81,7 +77,7 @@ jobs:
       # The app's libraries, and what the test runs it in: a private D-Bus session (dbus-run-session,
       # dbus-send), a GNOME keyring and Xvfb.
       - name: Install WebKitGTK, a keyring and a virtual display
-        # The CI guests' images have them (.github/ci/runner/provision-guest.sh), so this only checks.
+        # GitHub's Ubuntu image lacks them, so this installs them. A self-hosted guest already has them.
         run: |
           packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config
             dbus-daemon dbus-bin gnome-keyring xvfb xauth)
@@ -128,7 +124,7 @@ jobs:
 
   # A machine with no Secret Service: the app keeps its database key as a systemd credential
   # (krnl-keys' Linux fallback), then opens the database with it after a restart. That needs
-  # systemd 256 or newer, which Ubuntu 26.04 has and Boat's 24.04 does not, so these run on the
+  # systemd 256 or newer, which Ubuntu 26.04 has and GitHub's 24.04 does not, so these run on the
   # 26.04 guest rather than being skipped. The app comes from the job above, so this builds only
   # krnl-keys' tests.
   linux-keychain:
@@ -173,13 +169,11 @@ jobs:
           chmod +x "$app/krnl-desktop"
           node tools/smoke.mjs --bin "$app/krnl-desktop" --no-keyring
 
-  # The desktop window and keychain require a Mac, so run only with explicit opt-in.
+  # The desktop window and keychain require a Mac. On demand, on every pull request and on main:
+  # GitHub's runners are free for a public repository.
   mac:
     name: desktop smoke (mac)
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mac smoke') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'mac smoke'))
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'labeled')
     runs-on: macos-15
     timeout-minutes: 60
     defaults:
@@ -198,6 +192,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only main writes the cache, as on Linux: pull request saves would evict main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
       - uses: actions/setup-node@v4
         with:

@@ -11,7 +11,7 @@ import path from 'node:path';
    - snoozing takes an item out of the list and the badge, and Bring back now returns it unread;
    - a question with no activity for a week sits under Older, out of the badge;
    - Mark all done says how many it moves, moves exactly those, and Undo brings them back;
-   - the question that mentioned nobody says "No one asked" in chat, and reached no inbox.
+   - the question that mentioned nobody says "No one mentioned" in chat, and reached no inbox.
    Run it with and without --phone. On a desktop a row's quick actions show when it is hovered; on a phone they are
    in its one menu. */
 
@@ -233,7 +233,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await page.goto(url(`/w/${workspaceId}/chat/${general._id}`));
   await settle();
   // The smallest part of the page holding both the question and its chip: the message itself.
-  const asked = page.getByRole('main').locator('*').filter({ hasText: unasked }).filter({ hasText: 'No one asked' }).last();
+  const asked = page.getByRole('main').locator('*').filter({ hasText: unasked }).filter({ hasText: 'No one mentioned' }).last();
   await asked.waitFor();
   await asked.scrollIntoViewIfNeeded();
   await shot(`inbox-no-one-asked${tag}`);

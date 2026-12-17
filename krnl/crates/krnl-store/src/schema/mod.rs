@@ -88,6 +88,7 @@ mod agent_api;
 mod agent_sessions;
 mod agent_wakes;
 pub(crate) mod alert_keys;
+mod archive;
 mod board_comments;
 mod boards;
 mod chat;
@@ -194,6 +195,7 @@ pub static SCHEMAS: &[&Schema] = &[
     &github::SCHEMA,
     &normalize_text::SCHEMA,
     &chat::SCHEMA,
+    &archive::SCHEMA,
     &deletions::SCHEMA,
     &issue_moves::SCHEMA,
     &boards::SCHEMA,

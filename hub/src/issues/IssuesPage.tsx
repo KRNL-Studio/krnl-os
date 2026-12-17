@@ -31,6 +31,8 @@ import { useListKeys } from '@/lib/useKeys';
 import { modalOpen, pageKey } from '@/lib/keys';
 import { DueLabel, PriorityIcon, STATUS, STATUSES, StatusIcon, priorityOf, type Status } from './meta';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
+import { IssueKey } from './IssueKey';
+import { KEY_COLUMN, keyChars } from './keyColumn';
 import { NewIssueDialog } from './NewIssue';
 import { FolderChip } from '@/folders/FolderUI';
 import { DRAG_TYPE, matchesFolder, useFolders, type FolderTree } from '@/folders/model';
@@ -84,9 +86,11 @@ function useKept<T>(value: T | undefined, key: string): T | undefined {
 
 const CLOSED_STATUSES: readonly Status[] = ['done', 'canceled'];
 
-/** Lead cells of a desktop row: priority, key, status, and the agent glyph's room (spec 7, Project issues). */
-const LEAD = ['24px', '56px', '24px'];
+/** Lead cells of a desktop row: priority, key, status, and the agent glyph's room (spec 7, Project issues). The key's
+ *  column is as wide as the list's longest key (IssueKey.tsx); its skeleton keeps the 56 px it is at least. */
+const LEAD = ['24px', KEY_COLUMN, '24px'];
 const LEAD_LIVE = [...LEAD, '14px'];
+const SKELETON_LEAD = ['24px', '56px', '24px'];
 const TRAIL = ['20px', '64px'];
 
 /** An agent is at work on it now: a queued attempt running, or a run that claimed it while it is in progress. */
@@ -131,6 +135,8 @@ export function IssuesPage() {
   // A group the reader folds or opens stays so; otherwise Done and Canceled start folded unless asked for.
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
   const [deleting, setDeleting] = useState<Id<'issues'> | null>(null);
+  // A row's status or priority menu open, from a click or from S or P on the keyboard's row.
+  const [picking, setPicking] = useState<Picking | null>(null);
   const navigate = useNavigate();
   const { checked, toggle, all: checkAll, clear: clearChecked } = useChecked();
   const bulk = useBulkJob();
@@ -218,7 +224,7 @@ export function IssuesPage() {
   const canEdit = !!data?.canEdit;
   // While the list loads, the header already shows New issue when the project lets this person edit issues, so
   // Filter and Display do not jump left when the answer comes.
-  const canCreate = data === undefined ? !!entry && atLeast(entry.perms.issues, 'edit') : canEdit;
+  const canCreate = !!entry && entry.project.status !== 'archived' && (data === undefined ? atLeast(entry.perms.issues, 'edit') : canEdit);
   const listKeys = view === 'list' && shown.length > 0;
   useListKeys(
     {
@@ -233,24 +239,46 @@ export function IssuesPage() {
   );
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!pageKey(e) || modalOpen() || e.shiftKey || e.key.toLowerCase() !== 'c' || !canEdit) return;
+      if (!pageKey(e) || modalOpen() || e.shiftKey || e.key.toLowerCase() !== 'c' || !canCreate) return;
       e.preventDefault();
       setCreating('todo');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [canEdit]);
+  }, [canCreate]);
 
-  const more = () => setClosedLimit((n) => n + CLOSED_PAGE);
-  const filtering = filterCount(filters) > 0;
-  const loading = useSkeletonDelay(data === undefined);
-
+  // The keyboard's row takes the Issue keys the shortcut sheet lists (lib/shortcuts.ts): S and P open its status and
+  // priority menus, I assigns it to me. A phone row has no such menus, so there only I does anything.
   const update = useUpdateIssue();
   const act = useCallback(
     (issueId: Id<'issues'>, patch: Omit<Parameters<typeof update>[0], 'issueId'>) =>
       void update({ issueId, ...patch }).catch((e) => toast.error(errorText(e))),
     [update],
   );
+  const cursorRow = listKeys && at !== null ? shown[at] : undefined;
+  useEffect(() => {
+    if (!cursorRow || !canEdit) return;
+    const onKey = (e: KeyboardEvent) => {
+      // A held key repeats: one press is one change.
+      if (!pageKey(e) || modalOpen() || e.shiftKey || e.repeat) return;
+      const key = e.key.toLowerCase();
+      const id = cursorRow.issue._id;
+      if ((key === 's' || key === 'p') && !mobile) {
+        e.preventDefault();
+        setPicking({ id, kind: key === 's' ? 'status' : 'priority' });
+      } else if (key === 'i' && w.me.kind === 'human' && cursorRow.issue.assigneeId !== w.me._id) {
+        e.preventDefault();
+        act(id, { assigneeId: w.me._id });
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [cursorRow, canEdit, mobile, w.me, act]);
+
+  const more = () => setClosedLimit((n) => n + CLOSED_PAGE);
+  const filtering = filterCount(filters) > 0;
+  const loading = useSkeletonDelay(data === undefined);
+
   const menuFor = (r: Row) =>
     issueMenu(r.issue, {
       setStatus: canEdit ? (status) => act(r.issue._id, { status }) : undefined,
@@ -260,6 +288,7 @@ export function IssuesPage() {
           ? () => act(r.issue._id, { assigneeId: w.me._id })
           : undefined,
       unassign: canEdit && r.issue.assigneeId ? () => act(r.issue._id, { assigneeId: null }) : undefined,
+      keys: !mobile,
       copyLink: () =>
         void copyText(`${window.location.origin}${base}/${r.issue._id}`).then(
           (ok) => ok && toast.success('Link copied'),
@@ -328,7 +357,7 @@ export function IssuesPage() {
             <ListSkeleton
               layout="full"
               group
-              columns={mobile ? ['56px'] : LEAD}
+              columns={mobile ? ['56px'] : SKELETON_LEAD}
               trailingColumns={mobile ? ['20px'] : TRAIL}
               rows={12}
               menu
@@ -352,8 +381,8 @@ export function IssuesPage() {
         ) : !data.rows.length ? (
           <Empty
             line="No issues yet"
-            hint={data.canEdit && !mobile ? 'Press C to add one' : undefined}
-            action={data.canEdit ? { label: 'New issue', icon: Plus, onClick: () => setCreating('todo') } : undefined}
+            hint={canCreate && !mobile ? 'Press C to add one' : undefined}
+            action={canCreate ? { label: 'New issue', icon: Plus, onClick: () => setCreating('todo') } : undefined}
           />
         ) : view === 'list' ? (
           <ListView
@@ -363,10 +392,12 @@ export function IssuesPage() {
             base={base}
             now={now}
             cursor={at}
+            picking={picking}
+            onPicking={setPicking}
             setCursor={setCursor}
             folded={folded}
             onToggle={(s) => setToggled((t) => ({ ...t, [s]: !folded[s] }))}
-            onAdd={setCreating}
+            onAdd={canCreate ? setCreating : undefined}
             onMore={more}
             sorted={!!filters.sort}
             busy={fresh === undefined}
@@ -383,7 +414,7 @@ export function IssuesPage() {
             data={data}
             tree={tree}
             base={base}
-            onAdd={setCreating}
+            onAdd={canCreate ? setCreating : undefined}
             onMore={more}
             busy={fresh === undefined}
             checked={checked}
@@ -429,6 +460,8 @@ export function IssuesPage() {
       {deleting && (
         <DeleteForeverDialog
           target={{ kind: 'issue', id: deleting }}
+          subject={data?.rows.find((r) => r.issue._id === deleting)?.issue.title}
+          subIssues={data?.rows.find((r) => r.issue._id === deleting)?.issue.children?.total ?? 0}
           open={!!deleting}
           onOpenChange={(o) => !o && setDeleting(null)}
           onDeleted={() => setDeleting(null)}
@@ -437,6 +470,14 @@ export function IssuesPage() {
     </div>
   );
 }
+
+/** Which row's status or priority menu is open. */
+type Picking = { id: string; kind: 'status' | 'priority' };
+/** One row's menu opening or closing. Its closing never closes another's that opened meanwhile. */
+const menuOpen =
+  (id: string, kind: Picking['kind'], open: boolean) =>
+  (now: Picking | null): Picking | null =>
+    open ? { id, kind } : now?.id === id && now.kind === kind ? null : now;
 
 type Act = (issueId: Id<'issues'>, patch: Omit<Parameters<ReturnType<typeof useUpdateIssue>>[0], 'issueId'>) => void;
 
@@ -469,6 +510,8 @@ function ListView({
   now,
   cursor,
   setCursor,
+  picking,
+  onPicking,
   folded,
   onToggle,
   onAdd,
@@ -489,10 +532,12 @@ function ListView({
   now: number;
   cursor: number | null;
   setCursor: (i: number) => void;
+  picking: Picking | null;
+  onPicking: (next: (now: Picking | null) => Picking | null) => void;
   /** Whether each status's group is folded away. */
   folded: Record<Status, boolean>;
   onToggle: (s: Status) => void;
-  onAdd: (s: Status) => void;
+  onAdd?: (s: Status) => void;
   onMore: () => void;
   /** The rows are in a chosen order, not the board's. */
   sorted: boolean;
@@ -510,7 +555,9 @@ function ListView({
   const { canEdit, columns } = data;
   const list = useRef<HTMLDivElement>(null);
   const live = rows.some(isLive);
-  const lead = mobile ? ['56px'] : live ? LEAD_LIVE : LEAD;
+  const lead = mobile ? [KEY_COLUMN] : live ? LEAD_LIVE : LEAD;
+  // Wide enough for the longest key, so every key's number shows ("ABCDE-123" was cut to "ABCDE-1…").
+  const chars = useMemo(() => keyChars(rows.map((r) => r.key)), [rows]);
   // A row that takes focus (a click, Tab, the list's own arrows) becomes the keyboard's row.
   const onFocus = (e: FocusEvent<HTMLDivElement>) => {
     const row = (e.target as Element).closest('[data-slot=list-row]');
@@ -564,7 +611,7 @@ function ListView({
               collapsible
               collapsed={isFolded}
               onCollapsedChange={() => onToggle(s)}
-              onAdd={canEdit ? () => onAdd(s) : undefined}
+              onAdd={onAdd ? () => onAdd(s) : undefined}
               addLabel={`New ${STATUS[s].label} issue`}
             />,
             ...(isFolded
@@ -600,28 +647,26 @@ function ListView({
                       menuLabel={`More actions for ${r.key}`}
                       lead={
                         mobile
-                          ? [
-                              <span key="k" className="font-mono text-xs text-subtle-foreground tabular-nums">
-                                {r.key}
-                              </span>,
-                            ]
+                          ? [<IssueKey key="k" k={r.key} chars={chars} />]
                           : [
                               <span key="p" className="relative z-1">
                                 <PriorityPicker
                                   compact
                                   row={name}
+                                  open={picking?.id === r.issue._id && picking.kind === 'priority'}
+                                  onOpenChange={(o) => onPicking(menuOpen(r.issue._id, 'priority', o))}
                                   value={r.issue.priority}
                                   disabled={!canEdit}
                                   onChange={(priority) => act(r.issue._id, { priority })}
                                 />
                               </span>,
-                              <span key="k" className="truncate font-mono text-xs text-subtle-foreground tabular-nums">
-                                {r.key}
-                              </span>,
+                              <IssueKey key="k" k={r.key} chars={chars} />,
                               <span key="s" className="relative z-1">
                                 <StatusPicker
                                   compact
                                   row={name}
+                                  open={picking?.id === r.issue._id && picking.kind === 'status'}
+                                  onOpenChange={(o) => onPicking(menuOpen(r.issue._id, 'status', o))}
                                   value={r.issue.status}
                                   disabled={!canEdit}
                                   onChange={(status) => act(r.issue._id, { status })}
@@ -656,8 +701,12 @@ function ListView({
                         )
                       }
                       trailing={
+                        // On a phone the avatar is the only trailing cell, and a row with no assignee keeps no empty
+                        // place for it: the title has the room (spec 7: phone rows show the key and avatar only).
                         mobile
-                          ? [avatar]
+                          ? avatar
+                            ? [avatar]
+                            : undefined
                           : [
                               <span key="a" className="relative z-1 flex">
                                 <AssigneePicker
@@ -734,7 +783,7 @@ function BoardView({
   data: Data;
   tree: FolderTree;
   base: string;
-  onAdd: (s: Status) => void;
+  onAdd?: (s: Status) => void;
   onMore: () => void;
   busy: boolean;
   checked: ReadonlySet<string>;
@@ -793,7 +842,7 @@ function BoardView({
               <span className="font-normal text-subtle-foreground tabular-nums">
                 {countOf(s, column.length, columns)}
               </span>
-              {canEdit && (
+              {onAdd && (
                 <Hint label={`New ${STATUS[s].label} issue`}>
                   <Button
                     variant="ghost"
@@ -901,7 +950,8 @@ function BoardCard({
     <>
       <div className="flex h-5 items-center gap-2 text-xs text-subtle-foreground">
         {canEdit && (
-          <span className="relative z-1 -ml-0.5 flex w-0 overflow-hidden transition-[width] duration-(--dur-fast) group-hover/card:w-4 group-focus-within/card:w-4 max-md:hidden [&:has([data-checked])]:w-4 [[data-selecting]_&]:w-4">
+          // Closed, the slot is 0 wide and its -mr-2 takes back the row's gap, so the key lines up with the title.
+          <span className="relative z-1 -mr-2 flex w-0 overflow-hidden transition-[width] duration-(--dur-fast) group-hover/card:w-6 group-focus-within/card:w-6 max-md:hidden [&:has([data-checked])]:w-6 [[data-selecting]_&]:w-6">
             <SelectCheck name={r.key} checked={checked} onCheck={onCheck} />
           </span>
         )}

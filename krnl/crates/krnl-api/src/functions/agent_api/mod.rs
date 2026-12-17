@@ -3,8 +3,8 @@
 //! the name says who is speaking. The first call under a new name makes that agent a member.
 //!
 //! `/api/agent` and the local MCP server both reach it through `agent_dispatch`. Reads run in a
-//! snapshot and write nothing; everything else runs in one write transaction. The actions not ported
-//! yet stop with `unported!`, by today's name.
+//! snapshot and write nothing; everything else runs in one write transaction. Every action in `ACTIONS`
+//! has its own arm in `action_of` (pinned by `every_registered_agent_action_is_implemented`).
 
 mod admin;
 pub(crate) mod args;
@@ -90,20 +90,11 @@ enum Action {
     /// A read that can prepare a query or change a page body in a mutation.
     ReadThatWrites(ReadAction, WriteAction),
     Write(WriteAction),
-    /// An action today's backend has that the core has not ported yet.
-    Unported(&'static str),
 }
 
-/// TS `Object.keys(ACTIONS)`, in its order, for the refusal that lists them, and each as `unported!`
-/// names it until it is ported.
-macro_rules! actions {
-    ($($a:literal),* $(,)?) => {
-        const ACTIONS: [&str; 132] = [$($a),*];
-        const UNPORTED: [&str; 132] = [$(concat!("agentApi:", $a)),*];
-    };
-}
-
-actions! {
+/// TS `Object.keys(ACTIONS)`, in its order, for the refusal that lists them.
+#[rustfmt::skip]
+const ACTIONS: [&str; 132] = [
     "db_list", "db_create", "db_templates", "db_forms", "db_schema", "db_query", "db_update", "db_rows_add",
     "db_rows_duplicate", "db_rows_update", "db_row_move", "db_row_page", "db_property_add", "db_property_update",
     "db_properties_update", "db_property_remove", "db_properties_order", "db_property_convert",
@@ -128,7 +119,7 @@ actions! {
     "ui_widget_list", "template_install",
     // The core's own too: a cloud agent's doorbell (wakes.rs).
     "agent_wake", "agent_wake_set", "agent_wake_clear", "doc_update",
-}
+];
 
 /// The actions that only read (TS `READ_ACTIONS`). They run as a query: no writes, nothing for live
 /// queries to re-run. The first call under a new name still goes through `call`, which creates the member.
@@ -322,10 +313,7 @@ fn action_of(name: &str) -> Option<Action> {
         "agent_wake" => Action::Read(wakes::agent_wake),
         "agent_wake_set" => Action::Write(wakes::agent_wake_set),
         "agent_wake_clear" => Action::Write(wakes::agent_wake_clear),
-        _ => {
-            let at = ACTIONS.iter().position(|a| *a == name)?;
-            Action::Unported(UNPORTED[at])
-        }
+        _ => return None,
     })
 }
 
@@ -359,7 +347,6 @@ pub fn handle_read(ctx: &Ctx, r: &Read, call: &Call) -> AppResult<Answered> {
     let args = args_of(call.args);
     match action_of(call.action) {
         Some(Action::Read(f) | Action::ReadThatWrites(f, _)) => Ok(Answered::Done(f(ctx, r, &me, &args)?)),
-        Some(Action::Unported(what)) => Err(AppError::Unported(what)),
         // Every read action reads; a write here would be a mistake in the tables above.
         Some(Action::Write(_)) | None => {
             Err(AppError::Internal(anyhow::anyhow!("{} is listed as a read", call.action)))
@@ -401,7 +388,6 @@ pub fn handle_call(
     let result = match f {
         Action::Read(f) => f(ctx, w, &me, &args),
         Action::Write(f) | Action::ReadThatWrites(_, f) => f(ctx, w, &me, &args, &verified),
-        Action::Unported(what) => Err(AppError::Unported(what)),
     }?;
     if let Some(s) = session.filter(|_| call.action == "summon" && result.get().get("error").is_none()) {
         super::live_sessions::session_seen(w, &me, &caller.key, s)?;

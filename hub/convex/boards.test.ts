@@ -165,3 +165,66 @@ test('history leaves out whole a step its limit cuts through, so undo never take
   expect(history).toHaveLength(295);
   expect(history.some((h) => h.hid.startsWith('gcall~'))).toBe(false);
 });
+
+test('a place or size that is not a number is refused in a change, a snapshot and a new board', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const boardId = await owner.mutation(api.boards.create, { workspaceId, name: 'Plan' });
+  const markup = '"><b id=pwn>x</b>';
+  const widget = (height: unknown) => ({ id: 'w1', kind: 'widget', file: null, height });
+  const card = (extra: Record<string, unknown>) => ({
+    id: 'c1', x: 10, y: 20, width: { mode: 'fixed', value: 320 }, height: { mode: 'hug' },
+    chrome: { background: true, border: false, fill: 'white' }, components: [], children: [], ...extra,
+  });
+  const change = (op: unknown, inv: unknown = { type: 'noop' }) =>
+    ({ hid: `h${Math.random()}`, label: 'x', op: JSON.stringify(op), inv: JSON.stringify(inv) });
+  const refused = [
+    { type: 'addComponent', cardId: 'c1', component: widget(markup) },
+    { type: 'patchComponent', cardId: 'c1', cmpId: 'w1', patch: { height: '300' } },
+    { type: 'moveCard', cardId: 'c1', x: '0;position:fixed', y: 0 },
+    { type: 'moveCards', moves: [{ cardId: 'c1', x: 0, y: [1] }] },
+    { type: 'resizeCard', cardId: 'c1', width: { mode: 'fixed', value: markup } },
+    { type: 'resizeCard', cardId: 'c1', height: [320] },
+    { type: 'createCard', card: card({ x: 1e8 }) },
+    { type: 'moveCard', cardId: 'c1', x: 10_000_001, y: 0 },
+    { type: 'createCard', parentId: 'c1', card: card({ id: 'n1', _w: 'x', _h: markup }) },
+    { type: 'setFrame', frameId: 'f1', frame: { name: 'F', x: { v: 1 } } },
+  ];
+  for (const op of refused) {
+    await expect(owner.mutation(api.boards.appendOps, { boardId, ops: [change(op)] }), JSON.stringify(op)).rejects.toThrow(/place or size/);
+  }
+  // The inverse is checked too.
+  await expect(owner.mutation(api.boards.appendOps, { boardId, ops: [change({ type: 'noop' }, refused[0])] })).rejects.toThrow(/place or size/);
+  expect(await owner.query(api.boards.ops, { boardId, after: 0 })).toEqual([]);
+
+  // Numbers, a missing place and a text field's print are all fine.
+  const allowed = [
+    { type: 'addComponent', cardId: 'c1', component: widget(260) },
+    { type: 'moveCard', cardId: 'c1', x: -40.5, y: null },
+    { type: 'moveCard', cardId: 'c1', x: 10_000_000, y: -10_000_000 },
+    { type: 'createCard', parentId: 'c1', card: card({ id: 'n2', _w: 320, _h: 96 }) },
+    { type: 'resizeCard', cardId: 'c1', width: { mode: 'hug' }, height: { mode: 'fixed', value: 120 } },
+    { type: 'patchComponent', cardId: 'c1', cmpId: 'k1', patch: { text: 'Bold', marks: { h: 'k3x9a', r: [[0, 4, 'b']] } } },
+  ];
+  await owner.mutation(api.boards.appendOps, { boardId, ops: allowed.map((op) => change(op)) });
+  expect(await owner.query(api.boards.ops, { boardId, after: 0 })).toHaveLength(allowed.length);
+
+  const board = (cards: unknown[]) => JSON.stringify({ id: 'b1', name: 'Plan', theme: 'paper', arrows: [], cards });
+  await expect(owner.mutation(api.boards.saveSnapshot, { boardId, board: board([card({ components: [widget(markup)] })]), at: 1 }))
+    .rejects.toThrow(/place or size/);
+  await expect(owner.mutation(api.boards.create, { workspaceId, name: 'Copy', board: board([card({ y: 'top' })]) }))
+    .rejects.toThrow(/place or size/);
+  await owner.mutation(api.boards.saveSnapshot, { boardId, board: board([card({ components: [widget(260)] })]), at: 1 });
+  expect(JSON.parse((await owner.query(api.boards.load, { boardId }))!.board).cards[0].components[0].height).toBe(260);
+});
+
+test('a board stored before places were checked still opens as it is', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const boardId = await owner.mutation(api.boards.create, { workspaceId, name: 'Old' });
+  const stored = JSON.stringify({ id: 'b1', name: 'Old', theme: 'paper', cards: [{ id: 'c1', x: 'left', components: [{ id: 'w1', kind: 'widget', height: 'tall' }] }] });
+  await t.run((ctx) => ctx.db.patch('boards', boardId, { board: stored }));
+  expect((await owner.query(api.boards.load, { boardId }))?.board).toBe(stored);
+});

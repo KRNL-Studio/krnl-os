@@ -16,13 +16,14 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
-import { cannotUndo, typesName } from '@/lib/deleteForever';
+import { cannotUndo, deleteWords, goesWords, subIssuesStay, typesName } from '@/lib/deleteForever';
 
 export type DeleteTarget = FunctionArgs<typeof api.deleteForever.remove>['target'];
 
 /**
- * Deletes something for good (KOB-35): says what goes with it and what stays. A project or a database asks for
- * its name to be typed; anything else, an issue included, is a plain confirm (spec 3.11).
+ * Deletes something for good (KOB-35). A plain question in the spec's words (3.11): what it is, that it cannot be
+ * undone, and, only when there is any, what goes with it in one line. A project or a database asks for its name to be
+ * typed; anything else, an issue included, is a plain confirm. An issue has no archive, so it is not "forever".
  * The server decides who may; when it refuses, the dialog says why and offers nothing to press.
  */
 export function DeleteForeverDialog({
@@ -33,8 +34,14 @@ export function DeleteForeverDialog({
   onDeleting,
   before,
   archived,
+  subject,
+  subIssues = 0,
 }: {
   target: DeleteTarget;
+  /** What the name alone does not say: an issue's title, shown after its key. */
+  subject?: string;
+  /** An issue's sub-issues. They stay, and the question says so whenever there are any. */
+  subIssues?: number;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onDeleted?: () => void;
@@ -47,7 +54,7 @@ export function DeleteForeverDialog({
   archived?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
-  // Cancel takes the focus first, not the name field or Delete forever: Enter or a stray key never starts a delete.
+  // Cancel takes the focus first, not the name field or the delete button: Enter or a stray key never starts a delete.
   const cancel = useRef<HTMLButtonElement>(null);
   return (
     <AlertDialog
@@ -60,6 +67,8 @@ export function DeleteForeverDialog({
         {open && (
           <Confirm
             target={target}
+            subject={subject}
+            subIssues={subIssues}
             before={before}
             archived={!!archived}
             busy={busy}
@@ -80,6 +89,8 @@ export function DeleteForeverDialog({
 
 function Confirm({
   target,
+  subject,
+  subIssues,
   before,
   archived,
   busy,
@@ -90,6 +101,8 @@ function Confirm({
   cancelRef,
 }: {
   target: DeleteTarget;
+  subject?: string;
+  subIssues: number;
   before?: ReactNode;
   archived: boolean;
   busy: boolean;
@@ -105,6 +118,7 @@ function Confirm({
   const [error, setError] = useState('');
 
   const name = preview?.name ?? '';
+  const words = deleteWords(target.kind, preview ? name : undefined, archived, subject);
   const refused = preview?.refused;
   // Only a project or a database asks for its name. For the rest the name the server sent is the confirmation:
   // both backends check `confirm` against it, so it is sent as it came.
@@ -114,6 +128,8 @@ function Confirm({
   // confirming carries it on.
   const going = !!preview?.deleting && !!refused;
   const resuming = !!preview?.deleting && !refused;
+  const alsoGoes = !!preview && (preview.goes.length > 0 || preview.files > 0);
+  const kept = target.kind === 'issue' && subIssues > 0;
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!matches || busy) return;
@@ -122,7 +138,7 @@ function Confirm({
     onDeleting?.(true);
     try {
       const { done } = await remove({ target, confirm: typing ? typed : name });
-      toast.success(done ? `${name} is deleted for good` : `${name} is going. The rest is deleted in the background.`);
+      toast.success(done ? words.done : `${name} is going. The rest is deleted in the background.`);
       setBusy(false);
       onDeleted();
     } catch (err) {
@@ -139,12 +155,12 @@ function Confirm({
       <AlertDialogHeader>
         <AlertDialogTitle className="break-words">
           {!preview
-            ? 'Delete forever'
+            ? words.title
             : going
               ? `“${name}” is being deleted for good`
               : resuming
                 ? `Finish deleting “${name}”?`
-                : `Delete “${name}” forever?`}
+                : words.title}
         </AlertDialogTitle>
         <AlertDialogDescription>
           {preview === undefined
@@ -169,49 +185,31 @@ function Confirm({
         </p>
       ) : (
         <>
-          <div className="grid gap-1.5 text-sm">
-            {preview.goes.length || preview.files ? (
-              <>
-                <p className="font-medium">{resuming ? 'What is left' : 'Also deleted'}</p>
-                <ul className="list-disc space-y-0.5 pl-5 text-muted-foreground">
-                  {preview.goes.map((g) => (
-                    <li key={g.words}>
-                      {g.count} {g.words}
-                    </li>
-                  ))}
-                  {preview.files > 0 && (
-                    <li>
-                      {preview.files} {preview.files === 1 ? 'file' : 'files'}
-                    </li>
-                  )}
-                </ul>
-              </>
-            ) : (
-              <p className="break-words text-muted-foreground">
-                {resuming ? `Only “${name}” itself is left.` : `Only “${name}” itself is deleted.`}
-              </p>
-            )}
-            {preview.more && (
-              <p className="text-muted-foreground">
-                There is more than this. The count stops early on something this big.
-              </p>
-            )}
-            {preview.pages.length > 0 && (
-              <p className="text-muted-foreground">
-                Pages beneath it include{' '}
-                {preview.pages
-                  .slice(0, 5)
-                  .map((p) => `“${p}”`)
-                  .join(', ')}
-                .
-              </p>
-            )}
-            {preview.stays.map((s) => (
-              <p key={s} className="text-muted-foreground">
-                {s}
-              </p>
-            ))}
-          </div>
+          {(alsoGoes || kept || (preview.stays.length > 0 && target.kind !== 'issue')) && (
+            // What goes with it, as one line, then what stays. An issue with nothing going with it is asked in its one
+            // sentence, since that its chat messages stay is no warning; but its sub-issues staying is said always,
+            // or a person would take them to go with it.
+            <div className="grid gap-1.5 text-sm text-muted-foreground">
+              {alsoGoes && (
+                <p className="break-words">
+                  <span className="font-medium text-foreground">{resuming ? 'Left to delete' : 'Also deleted'}:</span>{' '}
+                  {goesWords(preview.goes, preview.files, preview.more)}.
+                </p>
+              )}
+              {preview.pages.length > 0 && (
+                <p className="break-words">
+                  Pages beneath it include{' '}
+                  {preview.pages
+                    .slice(0, 5)
+                    .map((p) => `“${p}”`)
+                    .join(', ')}
+                  .
+                </p>
+              )}
+              {kept && <p>{subIssuesStay(subIssues)}</p>}
+              {(alsoGoes || target.kind !== 'issue') && preview.stays.map((st) => <p key={st}>{st}</p>)}
+            </div>
+          )}
           {typing && (
             <div className="grid gap-2">
               <Label htmlFor="delete-forever-confirm">
@@ -246,7 +244,7 @@ function Confirm({
         </AlertDialogCancel>
         {preview && !refused && (
           <Button type="submit" variant="danger" disabled={!matches || busy}>
-            {busy ? 'Deleting…' : resuming ? 'Finish deleting' : 'Delete forever'}
+            {busy ? 'Deleting…' : resuming ? 'Finish deleting' : words.button}
           </Button>
         )}
       </AlertDialogFooter>

@@ -9,6 +9,7 @@ import { formulaFunctions, formulaLimits } from '../../shared/databaseFormula';
 import { displayValue, type Property } from '../../shared/databases';
 import { OptionSelect } from '@/components/OptionSelect';
 import { Card } from '@/components/ui/card';
+import { formulaProblem } from './propertyChecks';
 
 export function FormulaEditor({
   databaseId,
@@ -47,8 +48,11 @@ export function FormulaEditor({
     input?.focus();
   };
   const partial = formula.expression.match(/prop\(["']?([^"']*)$/)?.[1] ?? '';
-  // An empty expression is not wrong yet: the problem shows once something has been typed.
-  const error = formula.expression.trim() ? preview?.error : undefined;
+  // An empty expression is not wrong yet: the problem shows once something has been typed. The editor's own check
+  // answers at once, so a fixed expression never shows the error the preview had for the one before it.
+  const error = formula.expression.trim() ? formulaProblem(property, properties) : undefined;
+  // The preview runs the expression on a few rows, so it has nothing to show until the expression works.
+  const working = !!formula.expression.trim() && !error && !preview?.error;
   return (
     <div className="space-y-4">
       <div className="space-y-1.5">
@@ -104,17 +108,19 @@ export function FormulaEditor({
       </div>
       <div aria-live="polite" className="space-y-1.5 rounded-lg bg-ink-50 p-3">
         <p className="text-xs font-medium text-muted-foreground">Preview</p>
-        {preview?.rows.length === 0 && <p className="text-sm text-muted-foreground">No rows yet.</p>}
-        {preview?.rows.map(
-          (row: { id: string; title: string; value: Parameters<typeof displayValue>[0]; error?: string }) => (
-            <p key={row.id} className="flex min-w-0 items-baseline gap-2 text-sm">
-              <span className="min-w-0 truncate text-ink-600">{row.title}</span>
-              <span className={`ml-auto shrink-0 font-mono text-sm ${row.error ? 'text-danger-fg' : ''}`}>
-                {row.error ?? (displayValue(row.value) || 'Empty')}
-              </span>
-            </p>
-          ),
-        )}
+        {!working && <p className="text-sm text-muted-foreground">Values show here once the expression works.</p>}
+        {working && preview?.rows.length === 0 && <p className="text-sm text-muted-foreground">No rows yet.</p>}
+        {working &&
+          preview?.rows.map(
+            (row: { id: string; title: string; value: Parameters<typeof displayValue>[0]; error?: string }) => (
+              <p key={row.id} className="flex min-w-0 items-baseline gap-2 text-sm">
+                <span className="min-w-0 truncate text-ink-600">{row.title}</span>
+                <span className={`ml-auto shrink-0 font-mono text-sm ${row.error ? 'text-danger-fg' : ''}`}>
+                  {row.error ?? (displayValue(row.value) || 'Empty')}
+                </span>
+              </p>
+            ),
+          )}
       </div>
       <Card render={<details />} className="group p-3">
         <summary className="flex cursor-pointer list-none items-center gap-1.5 text-sm font-medium text-ink-700 [&::-webkit-details-marker]:hidden">

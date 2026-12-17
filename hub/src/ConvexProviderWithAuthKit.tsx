@@ -5,7 +5,9 @@ import { ConvexProviderWithAuth, ConvexReactClient } from 'convex/react';
 type UseAuth = () => {
   isLoading: boolean;
   user: unknown;
-  getAccessToken: () => Promise<string | null>;
+  getAccessToken: (opts?: { forceRefreshToken?: boolean }) => Promise<string | null>;
+  /** Forget a sign-in the server refused, so the page asks for a new one (src/auth). */
+  expire?: () => void;
 };
 
 /**
@@ -37,25 +39,28 @@ function useUseAuthFromAuthKit(useAuth: UseAuth) {
   return useMemo(
     () =>
       function useAuthFromWorkOS() {
-        const { isLoading, user, getAccessToken } = useAuth();
+        const { isLoading, user, getAccessToken, expire } = useAuth();
 
-        const fetchAccessToken = useCallback(async () => {
-          try {
-            const token = await getAccessToken();
-            return token;
-          } catch (error) {
-            console.error('Error fetching WorkOS access token:', error);
-            return null;
-          }
-        }, [getAccessToken]);
+        const fetchAccessToken = useCallback(
+          async ({ forceRefreshToken = false }: { forceRefreshToken?: boolean } = {}) => {
+            try {
+              return await getAccessToken({ forceRefreshToken });
+            } catch (error) {
+              console.error('Error fetching WorkOS access token:', error);
+              return null;
+            }
+          },
+          [getAccessToken],
+        );
 
         return useMemo(
           () => ({
             isLoading,
             isAuthenticated: !!user,
             fetchAccessToken,
+            signedOut: expire,
           }),
-          [isLoading, user, fetchAccessToken],
+          [isLoading, user, fetchAccessToken, expire],
         );
       },
     [useAuth],

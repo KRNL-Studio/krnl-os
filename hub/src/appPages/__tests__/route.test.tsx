@@ -1,11 +1,13 @@
 // @vitest-environment happy-dom
 import { act, type ReactNode } from 'react';
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { getFunctionName } from 'convex/server';
 import { ConvexError } from 'convex/values';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { forgetMissing } from '../missing';
 import { WorkspaceContext, type WorkspaceData } from '@/shell/workspace';
 
 /* A stand-in for the backend: the same subscribe/current interface the app's client has, over a table of
@@ -131,6 +133,8 @@ client.current = (name: string, args: unknown) =>
 let root: Root;
 let host: HTMLDivElement;
 beforeEach(() => {
+  // Each test is a backend of its own: what an earlier one lacked says nothing here.
+  forgetMissing();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal(
     'ResizeObserver',
@@ -256,7 +260,9 @@ describe('the App Page route', () => {
     await act(async () => root.unmount());
     root = createRoot(host);
     await open(`/w/${WS}/apps/other`);
-    expect(host.textContent).toContain('App pages need the KRNL OS core');
+    // A plain fact, with no talk of cores or copies (QH-26).
+    expect(host.textContent).toContain('App pages are not available in this workspace yet.');
+    expect(host.textContent).not.toMatch(/core|copy/);
   });
 
   test('a reader who cannot edit gets no rename, pin, delete or repair', async () => {
@@ -278,9 +284,11 @@ describe('the App Page route', () => {
   });
 
   test('both route tables mount it', () => {
+    const pages = readFileSync(join(import.meta.dirname, '../../lib/lazyPages.ts'), 'utf8');
+    expect(pages).toContain("import('@/appPages/AppPageRoute')");
     for (const file of ['../../app/App.tsx', '../../pages/Project.tsx']) {
-      const source = readFileSync(new URL(file, import.meta.url), 'utf8');
-      expect(source).toMatch(/import\('@\/appPages\/AppPageRoute'\)/);
+      const source = readFileSync(join(import.meta.dirname, file), 'utf8');
+      expect(source).toMatch(/import \{[^}]*\bAppPageRoute\b[^}]*\} from '@\/lib\/lazyPages'/);
       expect(source).toMatch(/<Route path="apps\/:pageId" element={.*<AppPageRoute \/>/);
     }
   });

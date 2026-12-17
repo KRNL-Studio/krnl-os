@@ -37,6 +37,7 @@ const ui = vi.hoisted(() => {
     calls: {} as Record<string, ReturnType<typeof vi.fn>>,
     preview: { email: '', blockers: [], alone: [], deletion: null },
     reauthenticate: undefined as undefined | ReturnType<typeof vi.fn>,
+    home: undefined as undefined | { id: string; hostType: string; authMode: string },
     toast: vi.fn(),
     workspace: () => workspace,
     setWorkspace: (next: Workspace) => {
@@ -57,6 +58,10 @@ vi.mock('../src/backend/react', () => ({
     getFunctionName(ref) === 'accountDeletion:preview' ? ui.preview : undefined,
 }));
 vi.mock('../src/auth/index', () => ({ useAuth: () => ({ reauthenticate: ui.reauthenticate }) }));
+vi.mock('../src/homes/context', async (original) => ({
+  ...(await original<typeof import('../src/homes/context')>()),
+  useHomesContext: () => (ui.home ? { home: ui.home } : null),
+}));
 vi.mock('../src/shell/workspace', () => ({
   // Read through useSyncExternalStore, as the app's own client does, so a schedule's write renders first.
   useWorkspace: () => ({
@@ -91,7 +96,7 @@ vi.mock('../src/components/ui/dialog', () => {
   };
 });
 
-const { DeleteAccount, DeleteWorkspace } = await import('../src/pages/SettingsDeletion');
+const { DeleteAccount, DeleteWorkspace, LINUX_AUTH_HELP } = await import('../src/pages/SettingsDeletion');
 
 let root: Root;
 let host: HTMLElement;
@@ -101,6 +106,8 @@ beforeEach(() => {
   ui.calls = {};
   ui.preview = { email: '', blockers: [], alone: [], deletion: null };
   ui.reauthenticate = undefined;
+  ui.home = undefined;
+  Reflect.deleteProperty(dom, '__KRNL_LOCAL__');
   ui.toast.mockReset();
   ui.setWorkspace({ name: 'KRNL', _id: 'ws1' });
   host = document.body.appendChild(document.createElement('div'));
@@ -119,6 +126,8 @@ const dialog = () => document.querySelector('[role="dialog"]');
 const button = (text: string) =>
   [...(dialog() ?? document).querySelectorAll('button')].find((b) => b.textContent === text);
 const alert = () => dialog()?.querySelector('p[role="alert"]')?.textContent ?? null;
+/** A calm line in the dialog: the next step, or what to do about it. Never red. */
+const note = () => dialog()?.querySelector('p[role="status"]') ?? null;
 const input = () => dialog()!.querySelector('input')!;
 const label = () => dialog()!.querySelector('label')!.textContent;
 
@@ -199,7 +208,10 @@ test.each([workspace, account])(
     await type(c.value);
     await press(c.submit);
     expect(schedule).toHaveBeenCalledExactlyOnceWith(c.args);
-    expect(alert()).toBe('Use system authentication to confirm.');
+    // The system's own check is the next step, not a failure: a muted line, not a red alert.
+    expect(alert()).toBeNull();
+    expect(note()?.textContent).toBe('Confirm it is you with system authentication.');
+    expect(note()?.className).not.toContain('danger');
     expect(button('Sign in again')).toBeUndefined();
     await press('Use system authentication');
     expect(os.fn).toHaveBeenCalledTimes(1);
@@ -275,13 +287,15 @@ test.each([
     ...workspace,
     code: 'linux_policy_missing',
     message: 'The KRNL OS polkit policy is missing.',
-    guidance: 'Install the .deb, or ask an administrator to install the policy from your verified AppImage',
+    guidance: 'The .deb sets that up; for an AppImage, an administrator sets it up once.',
+    link: ['How to set it up', LINUX_AUTH_HELP],
   },
   {
     ...account,
     code: 'linux_auth_session_unavailable',
     message: 'System authentication is unavailable in this Linux session.',
-    guidance: 'Open KRNL OS in an active desktop session with a polkit authentication agent',
+    guidance: 'Open KRNL OS from your desktop login, then try again.',
+    link: ['What to do', `${LINUX_AUTH_HELP}#when-settings-cannot-authenticate`],
   },
 ])('desktop $name: $code shows Linux guidance and does not schedule deletion', async (c) => {
   const os = prompt();
@@ -292,7 +306,19 @@ test.each([
   await press(c.submit);
   await press('Use system authentication');
   await os.fail(new ConvexError({ code: c.code, message: c.message }));
-  expect(alert()).toContain(c.guidance);
+  // Said calmly, with what to do and where it is explained: nothing went wrong that the person did.
+  expect(alert()).toBeNull();
+  expect(note()?.textContent).toContain('Nothing was deleted.');
+  expect(note()?.textContent).toContain(c.guidance);
+  // The plain thing, not "this copy of KRNL OS"; and the size of the dialog's other notes.
+  expect(note()?.textContent).not.toMatch(/copy of/i);
+  expect(note()?.className).toContain('text-xs');
+  expect(note()?.className).not.toContain('text-base');
+  const link = note()?.querySelector('a');
+  expect([link?.textContent, link?.getAttribute('href')]).toEqual(c.link);
+  // Guidance, not a mistake in what was typed: the field is not marked invalid, and it points at the note.
+  expect(input().getAttribute('aria-invalid')).toBe('false');
+  expect(input().getAttribute('aria-describedby')).toBe(note()?.id);
   expect(button('Sign in again')).toBeUndefined();
   expect(schedule).toHaveBeenCalledExactlyOnceWith(c.args);
   await enter();
@@ -372,7 +398,9 @@ test.each([
   ui.reauthenticate = os;
   // The app's client renders the write before the mutation's promise settles (backend/client.ts).
   let finish!: (result: { at: number }) => void;
-  const scheduled = new Promise<{ at: number }>((resolve) => { finish = resolve; });
+  const scheduled = new Promise<{ at: number }>((resolve) => {
+    finish = resolve;
+  });
   ui.calls[workspace.path] = vi.fn(() => {
     ui.setWorkspace({ ...ui.workspace(), deletion: { at: AT } });
     return scheduled;
@@ -394,4 +422,31 @@ test('workspace settings hide cancellation once the deadline has passed', async 
   await act(() => root.render(createElement(DeleteWorkspace)));
   expect(button('Cancel deletion')).toBeUndefined();
   expect(host.textContent).toContain('It can no longer be cancelled');
+});
+
+// Every page gets a home from HomesRoot, and outside the desktop window that home is called local too.
+const LOCAL_HOME = { id: 'local', hostType: 'local', authMode: 'local' };
+
+test('in a browser the delete dialog speaks of invite codes and other owners, though its home is called local', async () => {
+  ui.home = LOCAL_HOME;
+  await show(DeleteWorkspace, 'Delete workspace');
+  expect(dialog()!.textContent).toContain('device keys and invite codes stop, and any owner can cancel');
+  expect(dialog()!.textContent).not.toContain('you can cancel');
+});
+
+test('in the desktop window on this computer the delete dialog speaks to one person', async () => {
+  Reflect.set(dom, '__KRNL_LOCAL__', {});
+  ui.reauthenticate = vi.fn();
+  ui.home = LOCAL_HOME;
+  await show(DeleteWorkspace, 'Delete workspace');
+  expect(dialog()!.textContent).toContain('its device keys stop, and you can cancel');
+  expect(dialog()!.textContent).not.toContain('invite codes');
+});
+
+test('in the desktop window on a server the delete dialog speaks of invite codes and other owners', async () => {
+  Reflect.set(dom, '__KRNL_LOCAL__', {});
+  ui.reauthenticate = vi.fn();
+  ui.home = { id: 'vps-1', hostType: 'vps', authMode: 'token' };
+  await show(DeleteWorkspace, 'Delete workspace');
+  expect(dialog()!.textContent).toContain('device keys and invite codes stop, and any owner can cancel');
 });

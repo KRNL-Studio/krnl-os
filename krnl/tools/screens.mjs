@@ -28,8 +28,9 @@
    prints one line a run and exits 1 if any run failed.
 
    With no STEP it opens every screen of the default list (defaultSteps below, which differs by
-   mode), starting with the Terms a new user agrees to. Given STEPs, it agrees to the Terms first if
-   they show, then takes the STEPs. A STEP is one of
+   mode), starting with the welcome screen a new person sees. Hosted, it agrees to the Terms first if
+   they show (only while hub/shared/legal.ts has LEGAL_LIVE on); the Local home never shows them, and
+   a step they cover fails. Then it takes the steps. A STEP is one of
      /w/{ws}/settings          a route, opened in the app as a link click opens it (no reload); it
                                fails if the page ends somewhere else (a tab that is hidden redirects)
      load:/w/{ws}/settings     the same route, opened as a fresh page load
@@ -47,7 +48,7 @@
 
    --out keeps a screenshot of each step there, the core's log, and contact-sheet.png (and .html),
    every screenshot on one sheet; --keep leaves the database too. It exits 1 when any step showed the
-   boundary, had a call fail, threw, had a request to the core fail (but the feature probes in PROBES)
+   boundary, had a call fail, threw, had a request to the core fail (but any feature probe in PROBES)
    or asked the stand-in app for a command it has no answer to. */
 
 import { spawn } from 'node:child_process';
@@ -68,9 +69,7 @@ export function defaultSteps(mode) {
   const local = mode === 'local';
   const only = (yes, steps) => (yes ? steps : []);
   return [
-    // The first run: the Terms come first, then the welcome screen a person with no workspace sees.
-    'see:Before you go on',
-    'click:button:I agree',
+    // The first run: the welcome screen a person with no workspace sees (after the Terms, when they show).
     '/welcome',
     '/w/{ws}/inbox',
     '/w/{ws}/chat/{general}',
@@ -135,10 +134,10 @@ export function defaultSteps(mode) {
   ];
 }
 
-/** Routes the UI asks only to learn whether this core has a feature, and hides the feature on a 404: Settings,
- *  Devices asks for a server's devices and invites (src/pages/SettingsServerDevices.tsx). Such a 404 is no
- *  failure. */
-export const PROBES = new Set(['/api/admin/devices', '/api/admin/invites']);
+/** Routes the UI may ask only to learn whether this core has a feature, where a 404 is no failure. None: no
+ *  request the UI makes in normal use may answer 404. Settings, Devices used to ask every core for a server's
+ *  devices and invites; it now asks only a core whose /api/config says it has invites. */
+export const PROBES = new Set();
 
 /** Whether a request to the core that answered `status` fails the step it came in. */
 export const failsStep = (pathname, status) => status >= 400 && !(status === 404 && PROBES.has(pathname));
@@ -504,9 +503,10 @@ async function main(A, ending) {
   await page.goto(A.local ? `${c.url}/w/${s.ws ?? ''}` : `${c.url}/w/${s.ws ?? ''}#krnl=${c.token}`);
   await settle();
 
-  // Given STEPs, the Terms are agreed to first, as a person does once: the default steps check them themselves.
+  // Hosted, the Terms are agreed to first if they show, as a person does once. The Local home never asks: there
+  // the gate is left up, and the steps it covers fail.
   const agree = page.getByRole('button', { name: 'I agree', exact: true });
-  if (A.steps.length && (await agree.count())) {
+  if (!A.local && (await agree.count())) {
     await agree.first().click({ timeout: 5000 });
     await settle();
   }

@@ -2,8 +2,9 @@
 
 Every workspace has one home, and only that home writes to it. KRNL OS calls these places homes:
 
-- **This Mac** or **This computer**: the database inside the desktop app. Free, private and
-  works offline. A workspace here is for one person, so invite codes and members are hidden.
+- **This Mac** or **This computer**: the database inside the desktop app. Free, and it works
+  offline. Its workspaces stay on your computer (see [What goes online](#what-goes-online)). A
+  workspace here is for one person, so invite codes and members are hidden.
 - **Your own server**: the same core, `krnl-serve`, on a Linux server you control. Your team
   opens it from their desktop apps, and agents keep working while your laptop is shut.
 
@@ -26,6 +27,10 @@ Then, in the desktop app:
    `https://` addresses are accepted, apart from addresses on your own computer.
 4. **Invite or token**: your token, or the one the server's admin gave you.
 5. **Test connection**, then **Add home**.
+
+**Host type** also offers KRNL Cloud, in an app that can sign in to it. KRNL OS asks KRNL Cloud
+nothing until you choose it there, or press **Set up KRNL Cloud** in a workspace's Sharing
+settings: then it checks that KRNL Cloud is open, and offers **Sign in to KRNL Cloud** if it is.
 
 The token is kept in your system keychain and sent only to that server. **Manage homes** in the
 same menu renames a home or removes it. Removing a home only forgets its address and token: the
@@ -67,3 +72,41 @@ planned for a later release. A server can back itself up to any S3-compatible bu
 
 Each page in Knowledge can also be downloaded on its own as Markdown or JSON, and a database view
 as CSV.
+
+## What goes online
+
+The workspaces on this computer stay on it. Nothing in them is sent anywhere unless you move or
+export them, connect an agent or a service to them, or open them from another home.
+
+On its own, the desktop app makes one kind of request: **updates**. When it starts, and every 12
+hours after that, it asks the KRNL OS releases on GitHub (`raw.githubusercontent.com`) whether
+there is a newer version. If there is, it downloads it from that release on GitHub. It sends
+nothing from your workspaces.
+
+Everything else happens only once you have set it up or asked for it:
+
+- **Homes you add.** The app talks to each server or KRNL Cloud workspace you add, and checks every
+  minute or so, while the app is open, that it answers. KRNL Cloud is first asked anything when you
+  choose it as a host.
+- **KRNL Cloud, once you have signed in.** Settings on a KRNL Cloud home asks the KRNL Cloud
+  dashboard for your account's workspaces and their plans.
+- **GitHub**, once you connect repositories: every few minutes, the app asks GitHub for their pull
+  requests, commits, releases and checks, and for pull requests in other repositories your sign-in
+  reaches. It slows down, then stops, when the app has been in the background for 10 minutes.
+- **Connectors** (Gmail, Google Calendar, Stripe, GitHub billing), once you turn one on: each syncs
+  with its service on its own schedule. Turning on the first one may download Node.js from
+  `nodejs.org`.
+- **Agents kept running.** If the runner is set to start when you log in, it checks GitHub for its
+  own updates every 6 hours.
+- **Pictures and link cards.** An image from a web address, anywhere in a workspace (chat, issues,
+  documents, boards, databases, release notes, a profile picture), loads from that address when it
+  is shown. Pasting a link on a board fetches its preview.
+- **Releases and Product docs**, once a project links to them: the page loads them when you open it.
+  With a release feed on, each pull request merged and each push GitHub reports is also sent to the
+  linked releases service, in the background.
+- **Agents' wake-up addresses.** An agent can leave an address to be woken at. When someone
+  mentions that agent or gives it an issue, the app calls it. The call carries ids and the agent's
+  name, never what was said.
+- **What you ask for**: signing in to KRNL Cloud or GitHub, importing a Google Sheet, and links you
+  open, which open in your browser.
+

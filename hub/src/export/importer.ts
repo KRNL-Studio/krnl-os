@@ -1,6 +1,6 @@
 import { useConvex } from 'convex/react';
 import { useAttachLimits } from '@/attachments/useUploads';
-import { activeHomeClient, fetchOn } from '@/homes/active';
+import { activeHomeClient, activeHomeId, fetchOn, pageApiUrl } from '@/homes/active';
 
 /*
  * Importing a workspace export: the ZIP that Export workspace made goes to the core in one request, and the core
@@ -26,14 +26,41 @@ export type ImportReport = {
   leftOut: { table: string; rows: number; why: string }[];
 };
 
-let holding = false;
+/** The welcome screen held by an import: the home it was started in (the hold means nothing in another), which
+ *  import holds it, and that import's report once it lands. */
+let held: { home: string; ticket: number; report: ImportReport | null } | null = null;
+let tickets = 0;
 const holders = new Set<() => void>();
+const tell = () => holders.forEach((l) => l());
+/** Held in the open home: a home switched to while another home's import runs is not held by it. */
+const heldHere = () => (held && held.home === activeHomeId() ? held : null);
 /** Keeps the welcome screen open while an import started there runs and its report is read. */
 export const welcomeHold = {
-  get: () => holding,
-  set: (value: boolean) => {
-    holding = value;
-    holders.forEach((l) => l());
+  get: () => !!heldHere(),
+  /** Holds the screen in the open home for a new import; the ticket names that import to `land` and `release`. */
+  start: (): number => {
+    held = { home: activeHomeId(), ticket: ++tickets, report: null };
+    tell();
+    return held.ticket;
+  },
+  releasePending: (ticket: number) => {
+    if (held?.ticket === ticket && !held.report) welcomeHold.release(ticket);
+  },
+  /** Letting go of the screen forgets what landed too. With a ticket, only that import's hold is let go: an import
+   *  given up on (Stop waiting) that fails later does not let go of a newer one. */
+  release: (ticket?: number) => {
+    if (!held || (ticket !== undefined && held.ticket !== ticket)) return;
+    held = null;
+    tell();
+  },
+  /** The report of the import that landed while held: kept here, not in the screen, so a screen that mounts again
+   *  (Home shows its skeleton for a moment while the new workspace loads) still shows it instead of the question. */
+  report: () => heldHere()?.report ?? null,
+  /** An import's report, kept only while that import still holds the screen: one given up on has let go of it. */
+  land: (ticket: number, report: ImportReport) => {
+    if (held?.ticket !== ticket) return;
+    held = { ...held, report };
+    tell();
   },
   subscribe: (listener: () => void) => {
     holders.add(listener);
@@ -76,20 +103,49 @@ function isReport(body: unknown): body is ImportReport {
   );
 }
 
+export const NO_ANSWER = 'The import could not reach the server. Check the connection and try again.';
+
+/** How far the ZIP has gone up: bytes sent, of the whole. */
+export type Sent = (sent: number, total: number) => void;
+
+/**
+ * POST `file` to the page's own API with XMLHttpRequest, which reports how much of the body has gone up: fetch
+ * cannot, short of a streamed body that HTTP/1.1 and the desktop app's web view refuse. Only for the Local home,
+ * whose requests are plain requests to the page's own API (homes/transport.ts localTransport).
+ */
+function postWithProgress(path: string, headers: Record<string, string>, file: File, onSent: Sent): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', pageApiUrl(path));
+    for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onSent(e.loaded, e.total);
+    };
+    xhr.onload = () => {
+      const empty = [204, 205, 304].includes(xhr.status) || !xhr.responseText;
+      resolve(new Response(empty ? null : xhr.responseText, { status: xhr.status }));
+    };
+    xhr.onerror = xhr.ontimeout = () => reject(new Error(NO_ANSWER));
+    xhr.onabort = () => reject(new Error('The upload stopped. Check your workspaces before trying again.'));
+    xhr.send(file);
+  });
+}
+
 export async function importWorkspaceExport(
   file: File,
   getAccessToken: () => Promise<string | null>,
+  onSent?: Sent,
 ): Promise<ImportReport> {
   if (file.size > IMPORT_MAX_BYTES) throw new Error('A workspace export can be up to 512 MB to import here.');
   const client = activeHomeClient();
   if (client?.transport.remote) throw new Error(NOT_REMOTE);
   const token = await getAccessToken();
   if (!token) throw new Error('Sign in again to import.');
-  const response = await fetchOn(client, IMPORT_PATH, {
-    method: 'POST',
-    headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/zip' },
-    body: file,
-  });
+  const headers = { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/zip' };
+  const response =
+    onSent && typeof XMLHttpRequest !== 'undefined'
+      ? await postWithProgress(IMPORT_PATH, headers, file, onSent)
+      : await fetchOn(client, IMPORT_PATH, { method: 'POST', headers, body: file });
   if (response.status === 404 || response.status === 405) throw new Error(NOT_HERE);
   let body: unknown = null;
   try {
@@ -162,6 +218,9 @@ const LEFT_OUT_LABELS: Record<string, string> = {
   boards: 'Boards',
   boardMedia: 'Board attachments',
   messages: 'Messages',
+  // Older cores reported missing chat files under the claims table.
+  messageMedia: 'Chat attachments',
+  messageFiles: 'Chat attachments',
 };
 
 export function leftOutLabel(table: string) {

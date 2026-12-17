@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { WifiOff } from 'lucide-react';
+import { useLocality } from './locality';
+import { offlineLine } from './offlineLine';
 
 function subscribe(change: () => void) {
   window.addEventListener('online', change);
@@ -21,6 +23,7 @@ export function useOnline(): boolean {
  */
 export function OfflineBar() {
   const online = useOnline();
+  const locality = useLocality();
   if (online) return null;
   return (
     <div
@@ -29,7 +32,7 @@ export function OfflineBar() {
       className="flex h-8 shrink-0 items-center justify-center gap-2 bg-raised px-4 text-xs text-muted-foreground select-none md:rounded-t-2xl"
     >
       <WifiOff className="size-3.5 text-faint-foreground" aria-hidden />
-      You are offline. Changes will sync when you reconnect.
+      {offlineLine(locality)}
     </div>
   );
 }

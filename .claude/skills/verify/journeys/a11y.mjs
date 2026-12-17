@@ -291,6 +291,26 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       else if (ring.ratio < 3) out.badRings.push(`${ring.tag} ${ring.name} ${ring.ratio.toFixed(2)}:1`);
     }
 
+    // The list supplies its own checkbox slot. Press the row itself so the box's own hover cannot help it.
+    if (name === 'issues' && !phone) {
+      const row = page.getByRole('row').filter({ hasText: 'Write the launch checklist' });
+      await row.hover();
+      await page.mouse.down();
+      try {
+        const lifted = await row.getByRole('checkbox').evaluate(async (box) => {
+          await Promise.all(box.getAnimations().map((a) => a.finished.catch(() => {})));
+          const style = getComputedStyle(box);
+          const token = style.getPropertyValue('--subtle-foreground').trim();
+          const rgb = token.slice(1).match(/../g).map((pair) => parseInt(pair, 16));
+          return !box.matches(':hover') && box.getAttribute('aria-checked') === 'false' && style.borderTopColor === `rgb(${rgb.join(', ')})`;
+        });
+        assert.ok(lifted, 'The unchecked edge must lift on a pressed row');
+      } finally {
+        await page.mouse.move(4, 4);
+        await page.mouse.up();
+      }
+    }
+
     if (name === 'issue') {
       const issue = await rpc('query', 'issues:get', { issueId });
       const heading = page.getByRole('heading', { level: 1 });

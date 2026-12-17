@@ -1,5 +1,5 @@
 // KOB-13: each Claude Code session on a device is told apart under its device agent, by the id the MCP server sends.
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
@@ -106,8 +106,14 @@ test('refused or throttled calls leave the session heartbeat alone', async () =>
   expect((await w.http({ agent: 'Reader', action: 'issue_update', args: { id: 'MISSING-1', status: 'done' }, session: { ...session, id: B } }, key)).status).toBe(403);
   expect(await w.rows()).toHaveLength(1);
 
-  await w.t.run(async (ctx) => limiter.limit(ctx, 'agentRead', { key: keyHash, count: 60 }));
-  expect((await w.http({ action: 'issues', session })).status).toBe(429);
+  // The read budget refills a turn a second, so the clock is held still from using it up to the refusal.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    await w.t.run(async (ctx) => limiter.limit(ctx, 'agentRead', { key: keyHash, count: 60 }));
+    expect((await w.http({ action: 'issues', session })).status).toBe(429);
+  } finally {
+    vi.useRealTimers();
+  }
   expect((await w.rows())[0].lastSeenAt).toBe(old);
 });
 

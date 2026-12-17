@@ -140,7 +140,7 @@ export function ChartBlock({ block }: { block: ChartBlockSpec }) {
   const { data } = r;
   const empty = data.series.length === 0 || data.series.every((p) => drawable(p.value) === 0);
   return (
-    <BlockFrame blockId={block.id} kind="chart_block" title={data.title ?? `${data.valueName} by ${data.groupName.toLowerCase()}`} meta={data.formattedTotal}>
+    <BlockFrame blockId={block.id} kind="chart_block" title={data.title ?? `${data.valueName} by ${data.groupName.toLowerCase()}`} meta={data.formattedTotal && <span className="font-mono">{data.formattedTotal}</span>}>
       {r.warnings.length > 0 && <RepairBindingCard inline broken={r.warnings} onRepair={env.onRepairBinding} />}
       {empty ? (
         <EmptyLine>Nothing to chart yet.</EmptyLine>

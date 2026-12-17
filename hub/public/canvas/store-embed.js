@@ -68,6 +68,8 @@ const Store = {
     if (!this._pendingBoard) return;
     const board = this._pendingBoard;
     const meta = this.snapshotMeta();
+    // Places are kept to numbers within the bound the server takes (safePlaces in app.js), as every change is.
+    if (typeof safePlaces === 'function') safePlaces(board);
     const json = JSON.stringify(board, (k, v) => (k === '_w' || k === '_h' ? undefined : v));
     this._pendingBoard = null;
     // The page keeps the newest snapshot only; a failed one is not lost while nothing newer exists.

@@ -45,6 +45,8 @@ function AlertDialogFooter({ className, ...props }: React.ComponentProps<'div'>)
   return (
     <div
       data-slot="dialog-footer"
+      // Its buttons are what the reader presses next, so toasts keep clear of it (src/shell/toastRoom.ts).
+      data-toast-clear
       className={cn(
         'sticky -bottom-5 z-10 -mx-5 -mb-5 flex flex-col-reverse gap-2 rounded-b-2xl bg-popover px-5 py-4 sm:flex-row sm:justify-end',
         className,

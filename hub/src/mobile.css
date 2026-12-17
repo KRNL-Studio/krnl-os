@@ -17,7 +17,6 @@
 .prose-chat img, .prose-chat video, .prose-chat iframe { max-width: 100%; }
 .prose-chat pre { max-width: 100%; white-space: pre; overflow-wrap: normal; }
 .scroll-box { min-width: 0; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border-radius: var(--radius-lg); }
-.scroll-hint { margin-top: 4px; font-size: var(--text-xs); color: var(--muted-foreground); }
 
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   /* Every control's least size on a touch screen. In the base layer, under the utilities and the components' own CSS,
@@ -32,7 +31,13 @@
       min-height: 44px;
       min-width: 44px;
     }
-    input:not([type='checkbox'], [type='radio']), select { min-height: 44px; min-width: 0; }
+    /* A bare text area (a chat or comment composer) sits in a box that frames it, and the box takes the touch. */
+    input:not([type='checkbox'], [type='radio']),
+    select,
+    textarea:not([data-variant='bare']) {
+      min-height: 44px;
+      min-width: 0;
+    }
     textarea { min-width: 0; }
     /* The anchor for the 44 px square below. In the base layer, so a box placed with `absolute` (a library card's
        tick box) stays where its own class puts it. */
@@ -77,8 +82,8 @@
     padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
   }
   [data-slot='sidebar-inset'] {
-    --shell-h: var(--visual-h, 100dvh);
-    height: var(--shell-h);
+    --shell-h: calc(var(--visual-h, 100dvh) - var(--panel-bars, 0px));
+    height: var(--visual-h, 100dvh);
     min-width: 0;
     overflow-y: auto;
     overscroll-behavior-y: contain;
@@ -97,11 +102,38 @@
   .atlas-header h1 { min-width: 0; }
   .atlas-header [data-slot='sidebar-trigger'], [data-mobile-only] { display: inline-flex; }
   [data-header-actions] { gap: 0; padding-right: 0; }
+  /* The header's buttons carry a 4 px transparent edge; a segmented control has none and sat 4 px from the screen's
+     edge (the Inbox's Open and Done), so it keeps the page's 16 px. */
+  [data-header-actions] > [data-slot='segmented']:last-child { margin-right: 12px; }
   /* A 44px target with a 36px face: the transparent border takes the difference, and the fill stops at the padding box.
      The face keeps the control radius (spec 2.6). */
   [data-header-actions] [data-slot='button'], .touch-face { border: 4px solid transparent; box-shadow: none; padding-inline: 8px; border-radius: calc(var(--radius-md) + 4px); }
+  /* A toast's action (sonner.tsx): sonner's own rule sets its corner, which would square the 36 px face. */
+  [data-sonner-toast] [data-button].touch-face { border-radius: calc(var(--radius-md) + 4px); }
   /* The one inset ring (spec 2.10): 2 px inside the visible face, so inside the 4 px transparent border too. */
   [data-header-actions] [data-slot='button']:focus-visible, .touch-face:focus-visible { outline: 2px solid var(--ring); outline-offset: -6px; }
+  /* A project's tabs on a phone (ProjectTabs.tsx): their row draws the hairline under the header block, so the block
+     adds none of its own when scrolled, unless a filter's chips sit under the row. The row shows below 768 px wide
+     only (a phone on its side gets the header's tabs), so the rule asks the same. A row wider than the screen fades
+     at the edge that has more tabs. */
+  @media (max-width: 767px) {
+    [data-slot='page-header']:has(> [data-slot='project-tabs-phone']):not(:has(> [data-header-chips])) {
+      border-bottom-color: transparent;
+    }
+  }
+  [data-slot='project-tabs-scroll'][data-more-end] {
+    mask-image: linear-gradient(to right, var(--foreground) calc(100% - 24px), transparent);
+  }
+  [data-slot='project-tabs-scroll'][data-more-start] {
+    mask-image: linear-gradient(to left, var(--foreground) calc(100% - 24px), transparent);
+  }
+  [data-slot='project-tabs-scroll'][data-more-start][data-more-end] {
+    mask-image: linear-gradient(to right, transparent, var(--foreground) 24px, var(--foreground) calc(100% - 24px), transparent);
+  }
+  /* Keep a focused tab visible even while the keyboard is closing (spec 4.2). */
+  :root[data-keyboard]:has(:is(input, textarea, [contenteditable='true']):focus) [data-slot='project-tabs-phone'] {
+    display: none;
+  }
   [data-mobile='true'] {
     top: var(--visual-top, 0px);
     height: var(--visual-h, 100dvh);
@@ -119,8 +151,9 @@
     right: env(safe-area-inset-right);
     width: auto;
     max-width: none;
-    /* Below any toast showing (--toast-room, src/shell/AppToaster.tsx), so none covers a button in it. */
-    max-height: calc(var(--visual-h, 100dvh) - max(env(safe-area-inset-top), var(--toast-room, 0px)) - 8px);
+    /* Below any toast showing when it opened (--sheet-room, src/shell/AppToaster.tsx), so none covers a button in it.
+       It is fixed at opening: an open sheet never moves when a toast comes or goes. */
+    max-height: calc(var(--visual-h, 100dvh) - max(env(safe-area-inset-top), var(--sheet-room, 0px)) - 8px);
     /* Kept: a running animation beats every normal rule, and the dialog's enter keyframes move it 4 px. */
     transform: none !important;
     translate: none;
@@ -140,8 +173,11 @@
   [data-slot='dialog-content'].p-0 { padding: 0 0 env(safe-area-inset-bottom); }
   /* Its 44 px close centres on the title's line (16 px down), not 22 px under it. */
   [data-slot='dialog-content'].p-0 > [data-slot='dialog-close'] { top: 2px; right: 4px; }
-  /* Room for the close button in the corner. A question (AlertDialog) has none, so its text spans the sheet. */
-  [data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 36px; }
+  /* Room for the close button in the corner: the heading stops 4 px short of its 44 px target, which takes 16 to 60 px
+     from the edge (20 px of it the sheet's padding), or 4 to 48 px in a p-0 dialog. A question (AlertDialog) has no
+     close, so its text spans the sheet. */
+  [data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 44px; }
+  [data-slot='dialog-content'].p-0:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 52px; }
   [data-slot='dialog-title'] { line-height: 1.4; }
   [data-slot='dialog-content'] form { min-width: 0; }
   [data-slot='dialog-footer'] { margin-inline: -20px; margin-bottom: calc(-20px - env(safe-area-inset-bottom)); padding-bottom: calc(16px + env(safe-area-inset-bottom)); border-radius: 0; bottom: calc(-20px - env(safe-area-inset-bottom)); }
@@ -165,9 +201,9 @@
     overflow-y: auto;
   }
   [data-slot='sheet-content'] {
-    top: calc(var(--visual-top, 0px) + var(--toast-room, 0px));
+    top: calc(var(--visual-top, 0px) + var(--sheet-room, 0px));
     bottom: auto;
-    height: calc(var(--visual-h, 100dvh) - var(--toast-room, 0px));
+    height: calc(var(--visual-h, 100dvh) - var(--sheet-room, 0px));
     padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
     gap: 0;
     overflow: hidden;
@@ -227,7 +263,8 @@
      taller than the screen. */
   [data-slot='menu-sheet'] {
     bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh)));
-    max-height: calc(var(--visual-h, 100dvh) - 56px);
+    /* Below any toast showing when it opened too (--sheet-room, src/shell/AppToaster.tsx), so none covers its top rows. */
+    max-height: calc(var(--visual-h, 100dvh) - max(56px, var(--sheet-room, 0px)));
     overflow-y: auto;
     padding: 8px max(8px, env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
   }
@@ -293,7 +330,8 @@
   .issue-board { scroll-snap-type: x mandatory; scroll-padding-inline: 12px; overscroll-behavior-x: contain; }
   .issue-board > section { scroll-snap-align: start; width: min(280px, calc(100vw - 48px)); }
   .issue-activity-heading { flex-wrap: wrap; }
-  .issue-activity-heading time { flex-basis: 100%; margin-left: 28px; }
+  /* The time takes a line of its own under the name, after the comment's ⋯, which stays on the name's line. */
+  .issue-activity-heading time { flex-basis: 100%; margin-left: 28px; order: 1; }
 }
 
 /* == owner: S9 settings and project (overview) == */
